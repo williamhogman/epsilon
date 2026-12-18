@@ -24,11 +24,11 @@ pub mod tools;
 pub mod user_agent;
 
 pub use agent_loop::{
-    AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, DEFAULT_BASH_TAIL_MAX_BYTES,
-    DEFAULT_MAX_TURN_ITERATIONS, DEFAULT_VIEW_IMAGE_MAX_BYTES, ENV_EPSILON_NODE, JsonlLoadReport,
-    QueuedSystemNotice, TurnRunSummary, detect_image_mime, enforce_active_writer_lease,
-    parse_jsonl_bytes_with_tail_quarantine, parse_jsonl_with_tail_quarantine,
-    repair_unmatched_tool_calls, truncate_tail_utf8,
+    AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, CancelFuture,
+    DEFAULT_BASH_TAIL_MAX_BYTES, DEFAULT_MAX_TURN_ITERATIONS, DEFAULT_VIEW_IMAGE_MAX_BYTES,
+    ENV_EPSILON_NODE, JsonlLoadReport, QueuedSystemNotice, TurnRunSummary, detect_image_mime,
+    enforce_active_writer_lease, parse_jsonl_bytes_with_tail_quarantine,
+    parse_jsonl_with_tail_quarantine, repair_unmatched_tool_calls, truncate_tail_utf8,
 };
 pub use base64::{decode_base64, encode_base64};
 pub use bus::{

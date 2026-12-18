@@ -1,7 +1,7 @@
 //! Real OS implementations of `epsilon_core` I/O seams (`Clock`, `RngSource`, `WorkspaceFs`,
 //! `ProcessRunner`, ADR 0003, PR-03).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -667,6 +667,7 @@ pub struct OsProcessRunner {
     direnv_resolver: Arc<OsDirenvResolver>,
     foreground: Arc<StdMutex<BTreeMap<SessionId, ForegroundHandle>>>,
     tasks: Arc<StdMutex<BTreeMap<TaskId, BackgroundTaskHandle>>>,
+    active_pgids: Arc<StdMutex<BTreeSet<i32>>>,
     exit_subscribers: Arc<StdMutex<Vec<mpsc::UnboundedSender<TaskInfo>>>>,
     pending_exit_deliveries: Arc<AtomicUsize>,
 }
@@ -693,6 +694,7 @@ impl OsProcessRunner {
             direnv_resolver,
             foreground: Arc::new(StdMutex::new(BTreeMap::new())),
             tasks: Arc::new(StdMutex::new(BTreeMap::new())),
+            active_pgids: Arc::new(StdMutex::new(BTreeSet::new())),
             exit_subscribers: Arc::new(StdMutex::new(Vec::new())),
             pending_exit_deliveries: Arc::new(AtomicUsize::new(0)),
         }
@@ -711,6 +713,139 @@ impl OsProcessRunner {
     pub fn with_kill_grace_ms(mut self, grace_ms: u64) -> Self {
         self.kill_grace_ms = grace_ms.max(1);
         self
+    }
+
+    /// Return the configured `SIGTERM -> SIGKILL` grace window in milliseconds.
+    pub fn kill_grace_ms(&self) -> u64 {
+        self.kill_grace_ms
+    }
+
+    fn register_active_pgid(&self, pgid: i32) {
+        if is_safe_child_pgid(pgid) {
+            self.active_pgids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(pgid);
+        }
+    }
+
+    fn unregister_active_pgid(&self, pgid: i32) {
+        self.active_pgids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pgid);
+    }
+
+    /// Terminate all active foreground and background `bash` process groups tracked by this
+    /// runner in parallel with bounded `grace_ms`, leaving zero PID-1-reparented orphan children
+    /// on daemon shutdown (`F1-C3`: strictly refuses to signal `pgid <= 0`, our own PID, or our
+    /// own process group ID, and never tracks/kills detached `setsid()` upgrade helpers).
+    ///
+    /// Returns the number of distinct child process groups signaled.
+    pub async fn terminate_all_process_groups(&self, grace_ms: u64) -> usize {
+        let fg_handles: Vec<(Option<i32>, Arc<Notify>, watch::Receiver<bool>)> = {
+            let fg = self
+                .foreground
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            fg.values()
+                .map(|h| {
+                    h.cancelled.store(true, Ordering::SeqCst);
+                    (h.pgid, Arc::clone(&h.cancel_notify), h.exited_rx.clone())
+                })
+                .collect()
+        };
+        for (_, notify, _) in &fg_handles {
+            notify.notify_waiters();
+        }
+
+        let bg_handles: Vec<(i32, watch::Receiver<bool>, Arc<StdMutex<TaskInfo>>)> = {
+            let tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tasks
+                .values()
+                .filter_map(|handle| {
+                    if *handle.exited_rx.borrow() {
+                        return None;
+                    }
+                    handle.killed.store(true, Ordering::SeqCst);
+                    Some((
+                        handle.pgid,
+                        handle.exited_rx.clone(),
+                        Arc::clone(&handle.info),
+                    ))
+                })
+                .collect()
+        };
+
+        let mut pgids: BTreeSet<i32> = {
+            self.active_pgids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .copied()
+                .filter(|&pgid| is_safe_child_pgid(pgid))
+                .collect()
+        };
+        for (pgid_opt, _, _) in &fg_handles {
+            if let Some(pgid) = pgid_opt
+                && is_safe_child_pgid(*pgid)
+            {
+                pgids.insert(*pgid);
+            }
+        }
+        for (pgid, _, _) in &bg_handles {
+            if is_safe_child_pgid(*pgid) {
+                pgids.insert(*pgid);
+            }
+        }
+
+        let terminated_count = pgids.len();
+        if !pgids.is_empty() {
+            let futs = pgids
+                .iter()
+                .copied()
+                .map(|pgid| terminate_process_group(pgid, grace_ms));
+            futures::future::join_all(futs).await;
+        }
+
+        let reap_wait = Duration::from_millis(grace_ms.saturating_add(1_000));
+        let mut exit_waiters: Vec<watch::Receiver<bool>> =
+            Vec::with_capacity(fg_handles.len().saturating_add(bg_handles.len()));
+        for (_, _, rx) in fg_handles {
+            exit_waiters.push(rx);
+        }
+        for (_, rx, _) in &bg_handles {
+            exit_waiters.push(rx.clone());
+        }
+        if !exit_waiters.is_empty() {
+            let _ = tokio::time::timeout(
+                reap_wait,
+                futures::future::join_all(exit_waiters.into_iter().map(|mut rx| async move {
+                    let _ = rx.wait_for(|done| *done).await;
+                })),
+            )
+            .await;
+        }
+
+        let finished_at = self.clock.now_ms();
+        for (_, _, info_arc) in &bg_handles {
+            finalize_killed_task_state(info_arc, finished_at);
+        }
+
+        if !pgids.is_empty() {
+            let mut active = self
+                .active_pgids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for pgid in &pgids {
+                active.remove(pgid);
+            }
+        }
+
+        terminated_count
     }
 
     /// Override the executable directory prepended to `PATH` for spawned `bash` children.
@@ -1005,6 +1140,7 @@ impl OsProcessRunner {
         let killed = Arc::new(AtomicBool::new(false));
         let stdin_slot = Arc::new(AsyncMutex::new(stdin));
 
+        self.register_active_pgid(pgid);
         {
             let mut tasks = self
                 .tasks
@@ -1025,11 +1161,16 @@ impl OsProcessRunner {
         let clock = Arc::clone(&self.clock);
         let subscribers = Arc::clone(&self.exit_subscribers);
         let pending_exit_deliveries = Arc::clone(&self.pending_exit_deliveries);
+        let active_pgids = Arc::clone(&self.active_pgids);
         let kill_grace_ms = self.kill_grace_ms;
 
         tokio::spawn(async move {
             let status = child.wait().await;
             let _ = exited_tx.send(true);
+            active_pgids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&pgid);
             // Close stdin handle once process exits.
             let _ = stdin_slot.lock().await.take();
             // Drain output readers briefly so final chunks hit the log file before notifying.
@@ -1204,16 +1345,36 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+/// Returns `true` iff `pgid` is a valid dedicated child process group safe to signal (`F1-C3`):
+/// strictly positive and never equal to our own PID or our own process group ID.
+#[cfg(unix)]
+pub(crate) fn is_safe_child_pgid(pgid: i32) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+    // SAFETY: `getpgrp()` has no preconditions and is always safe to call.
+    let self_pgrp = unsafe { libc::getpgrp() };
+    pgid != self_pid && pgid != self_pgrp
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_safe_child_pgid(pgid: i32) -> bool {
+    pgid > 0
+}
+
 /// Send `SIGTERM` to the entire Unix process group `-pgid`, wait up to `grace_ms` for every
 /// process in the group to exit, then escalate to `SIGKILL` to guarantee zero leaked grandchildren.
+///
+/// Strictly refuses to signal `pgid <= 0`, our own PID, or our own process group (`F1-C3`).
 #[cfg(unix)]
 pub(crate) async fn terminate_process_group(pgid: i32, grace_ms: u64) {
-    if pgid <= 0 {
+    if !is_safe_child_pgid(pgid) {
         return;
     }
     let target = -pgid;
-    // SAFETY: `target` is strictly negative (`-pgid` where `pgid > 0`), signaling only the
-    // dedicated process group created via `Command::process_group(0)`.
+    // SAFETY: `target` is strictly negative (`-pgid` where `is_safe_child_pgid(pgid)` holds),
+    // signaling only a dedicated child process group created via `Command::process_group(0)`.
     let _ = unsafe { libc::kill(target, libc::SIGTERM) };
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
@@ -1232,6 +1393,18 @@ pub(crate) async fn terminate_process_group(pgid: i32, grace_ms: u64) {
 
     // SAFETY: escalate to SIGKILL on the dedicated process group `-pgid` to reap grandchildren.
     let _ = unsafe { libc::kill(target, libc::SIGKILL) };
+
+    // Briefly wait for the kernel to finish tearing down the SIGKILL'd process group so callers
+    // (such as `DaemonState::shutdown()`) observe 0 remaining processes in `-pgid`.
+    let kill_settle_deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    loop {
+        let alive = unsafe { libc::kill(target, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive || tokio::time::Instant::now() >= kill_settle_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[cfg(not(unix))]
@@ -1437,12 +1610,15 @@ impl ProcessRunner for OsProcessRunner {
             }
         };
 
+        self.register_active_pgid(pgid);
+
         if cancelled_during_spawn {
             drop(child.stdin.take());
             drop(child.stdout.take());
             drop(child.stderr.take());
             terminate_process_group(pgid, self.kill_grace_ms).await;
             let _ = tokio::time::timeout(Duration::from_millis(1_000), child.wait()).await;
+            self.unregister_active_pgid(pgid);
             let _ = exited_tx.send(true);
             drop(output_tx);
             return Ok(BashRunResult {
@@ -1524,6 +1700,7 @@ impl ProcessRunner for OsProcessRunner {
 
         match outcome {
             Outcome::Exited(status_res) => {
+                self.unregister_active_pgid(pgid);
                 let _ = exited_tx.send(true);
                 drop(stdin);
                 let _ = tokio::time::timeout(Duration::from_millis(2_000), async {
@@ -1560,6 +1737,7 @@ impl ProcessRunner for OsProcessRunner {
                 drop(stdin);
                 terminate_process_group(pgid, self.kill_grace_ms).await;
                 let _ = tokio::time::timeout(Duration::from_millis(1_000), child.wait()).await;
+                self.unregister_active_pgid(pgid);
                 let _ = exited_tx.send(true);
                 let _ = tokio::time::timeout(Duration::from_millis(1_000), async {
                     let _ = stdout_task.await;
@@ -2397,5 +2575,117 @@ mod tests {
             .await
             .expect_err("missing manifest must return NotFound");
         assert!(matches!(err, CoreError::NotFound(_)), "err={err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_process_group_refuses_self_pid_self_pgrp_and_preserves_detached_setsid_helper()
+     {
+        let self_pid = i32::try_from(std::process::id()).expect("pid fits i32");
+        // SAFETY: `getpgrp()` is always safe to call.
+        let self_pgrp = unsafe { libc::getpgrp() };
+
+        assert!(!is_safe_child_pgid(0));
+        assert!(!is_safe_child_pgid(-1));
+        assert!(!is_safe_child_pgid(-self_pid));
+        assert!(!is_safe_child_pgid(self_pid));
+        assert!(!is_safe_child_pgid(self_pgrp));
+
+        // Calling terminate_process_group with invalid/self PGIDs MUST be a safe no-op!
+        terminate_process_group(0, 10).await;
+        terminate_process_group(-1, 10).await;
+        terminate_process_group(self_pid, 10).await;
+        terminate_process_group(self_pgrp, 10).await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = OsProcessRunner::new(
+            dir.path().join("logs"),
+            Arc::new(SystemClock),
+            Arc::new(SystemRng),
+        )
+        .with_kill_grace_ms(50);
+
+        // Even if someone attempted to register self_pid/self_pgrp, register_active_pgid refuses it.
+        runner.register_active_pgid(0);
+        runner.register_active_pgid(-1);
+        runner.register_active_pgid(self_pid);
+        runner.register_active_pgid(self_pgrp);
+        assert_eq!(runner.terminate_all_process_groups(50).await, 0);
+
+        // Spawn a detached external helper in its own session (`setsid`) simulating an external
+        // upgrade helper (`epsilon daemon upgrade --detached`). It MUST survive
+        // `terminate_all_process_groups`, while a tracked background bash task MUST be killed.
+        use std::os::unix::process::CommandExt;
+        let mut detached_cmd = std::process::Command::new("sleep");
+        detached_cmd
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setsid()` is async-signal-safe and isolates the helper in its own session/PGID.
+        unsafe {
+            detached_cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut detached_child = detached_cmd.spawn().expect("spawn detached helper");
+        let detached_pid = i32::try_from(detached_child.id()).expect("detached pid fits i32");
+
+        let bg_pid_file = dir.path().join("bg.pid");
+        let bg_task = runner
+            .spawn_background(BashRunRequest {
+                session_id: SessionId::from("sess-f1-c3"),
+                call_id: "call-bg".to_owned(),
+                command: format!("echo $$ > '{}' && exec sleep 60", bg_pid_file.display()),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                env: BTreeMap::new(),
+                wait_ms: None,
+                background: true,
+                direnv_mode: Some(DirenvMode::Off),
+            })
+            .await
+            .expect("spawn bg task");
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let bg_pid: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&bg_pid_file)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "bg task did not write pid file"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        let terminated = runner.terminate_all_process_groups(50).await;
+        assert_eq!(terminated, 1);
+        assert_eq!(
+            runner.task_status(&bg_task.id).await.unwrap().state,
+            TaskState::Killed
+        );
+
+        // Tracked background process group MUST be dead.
+        let bg_alive = unsafe { libc::kill(bg_pid, 0) } == 0;
+        assert!(
+            !bg_alive,
+            "tracked background process {bg_pid} must be terminated"
+        );
+
+        // Detached external setsid helper MUST still be alive!
+        let detached_alive = unsafe { libc::kill(detached_pid, 0) } == 0;
+        assert!(
+            detached_alive,
+            "detached setsid upgrade helper {detached_pid} must NOT be killed by OsProcessRunner"
+        );
+
+        // Clean up our test's detached helper cleanly so zero test processes leak.
+        let _ = detached_child.kill();
+        let _ = detached_child.wait();
     }
 }

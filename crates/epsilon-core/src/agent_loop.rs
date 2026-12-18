@@ -1,13 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use epsilon_proto::{
     AssistantPart, BashArgs, CoreTool, DaemonEvent, DirenvMode, EntryId, EntryKind,
     ImageAttachment, ModelConfig, PromptMode, SessionEntry, SessionId, SessionMeta, SessionState,
     SwarmId, SystemNoticeKind, TaskInfo, TokenUsage, ToolCall, ToolResult, ViewImageArgs,
 };
-use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
+use futures::future::FusedFuture;
+use futures::{FutureExt, StreamExt};
 use serde::{Deserialize, Serialize};
 
 pub use crate::base64::encode_base64;
@@ -135,6 +139,73 @@ struct ControlState {
     follow_up_queue: VecDeque<QueuedInput>,
     cancel_requested: bool,
     cancel_reason: Option<String>,
+    next_waiter_id: u64,
+    cancel_wakers: BTreeMap<u64, Waker>,
+}
+
+/// Pure `futures`-only cancellation future returned by [`AgentControlHandle::cancelled`].
+///
+/// Resolves as soon as [`AgentControlHandle::request_cancel`] flips `cancel_requested` to `true`,
+/// supporting multiple concurrent or sequential waiters without lost wakeups or `tokio`
+/// dependencies (ADR 0011).
+pub struct CancelFuture {
+    inner: Arc<Mutex<ControlState>>,
+    waiter_id: Option<u64>,
+    completed: bool,
+}
+
+impl Future for CancelFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut guard = this
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.cancel_requested {
+            if let Some(id) = this.waiter_id.take() {
+                guard.cancel_wakers.remove(&id);
+            }
+            this.completed = true;
+            return Poll::Ready(());
+        }
+
+        let id = match this.waiter_id {
+            Some(id) => id,
+            None => {
+                let id = guard.next_waiter_id;
+                guard.next_waiter_id = guard.next_waiter_id.wrapping_add(1);
+                this.waiter_id = Some(id);
+                id
+            }
+        };
+        match guard.cancel_wakers.get(&id) {
+            Some(existing) if existing.will_wake(cx.waker()) => {}
+            _ => {
+                guard.cancel_wakers.insert(id, cx.waker().clone());
+            }
+        }
+        Poll::Pending
+    }
+}
+
+impl FusedFuture for CancelFuture {
+    fn is_terminated(&self) -> bool {
+        self.completed
+    }
+}
+
+impl Drop for CancelFuture {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.cancel_wakers.remove(&id);
+        }
+    }
 }
 
 /// Thread-safe control handle allowing concurrent callers (RPC handlers, swarm coordinator, or
@@ -176,11 +247,29 @@ impl AgentControlHandle {
         }
     }
 
-    /// Request explicit cancellation of the active turn / foreground tool.
+    /// Request explicit cancellation of the active turn / foreground tool, immediately waking
+    /// any async waiters registered via [`Self::cancelled`].
     pub fn request_cancel(&self, reason: Option<String>) {
-        let mut guard = self.lock();
-        guard.cancel_requested = true;
-        guard.cancel_reason = reason;
+        let wakers: Vec<Waker> = {
+            let mut guard = self.lock();
+            guard.cancel_requested = true;
+            guard.cancel_reason = reason;
+            std::mem::take(&mut guard.cancel_wakers)
+                .into_values()
+                .collect()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Return a `futures`-only future that resolves when cancellation is requested.
+    pub fn cancelled(&self) -> CancelFuture {
+        CancelFuture {
+            inner: Arc::clone(&self.inner),
+            waiter_id: None,
+            completed: false,
+        }
     }
 
     /// Returns true if at least one urgent `steer` item is queued.
@@ -643,6 +732,11 @@ impl AgentLoop {
         self.transition_state(SessionState::Compacting);
 
         let result = async {
+            if let Some(reason) = self.control.take_cancel() {
+                let _ = self.cancel(reason).await?;
+                return Err(CoreError::InvalidState("compaction cancelled".to_owned()));
+            }
+
             let mut req = self.project_model_request()?;
             req.tools = Vec::new();
             let focus_clause = match focus.map(str::trim).filter(|s| !s.is_empty()) {
@@ -662,9 +756,49 @@ impl AgentLoop {
                 }],
             });
 
-            let mut stream = self.deps.model.stream_turn(req).await?;
+            let stream_res = {
+                let stream_fut = self.deps.model.stream_turn(req).fuse();
+                let cancel_fut = self.control.cancelled();
+                futures::pin_mut!(stream_fut, cancel_fut);
+                futures::select_biased! {
+                    () = cancel_fut => None,
+                    res = stream_fut => Some(res),
+                }
+            };
+            let mut stream = match stream_res {
+                Some(res) => res?,
+                None => {
+                    let reason = self.control.take_cancel().flatten();
+                    let _ = self.cancel(reason).await?;
+                    return Err(CoreError::InvalidState("compaction cancelled".to_owned()));
+                }
+            };
+
             let mut summary = String::new();
-            while let Some(item) = stream.next().await {
+            loop {
+                let next_item = {
+                    let next_fut = stream.next().fuse();
+                    let cancel_fut = self.control.cancelled();
+                    futures::pin_mut!(next_fut, cancel_fut);
+                    futures::select_biased! {
+                        () = cancel_fut => None,
+                        item = next_fut => Some(item),
+                    }
+                };
+                let Some(item_opt) = next_item else {
+                    drop(stream);
+                    let reason = self.control.take_cancel().flatten();
+                    let _ = self.cancel(reason).await?;
+                    return Err(CoreError::InvalidState("compaction cancelled".to_owned()));
+                };
+                let Some(item) = item_opt else {
+                    break;
+                };
+                if let Some(reason) = self.control.take_cancel() {
+                    drop(stream);
+                    let _ = self.cancel(reason).await?;
+                    return Err(CoreError::InvalidState("compaction cancelled".to_owned()));
+                }
                 match item? {
                     ModelStreamEvent::TextDelta { text, .. } => summary.push_str(&text),
                     ModelStreamEvent::Done { .. } => break,
@@ -699,12 +833,25 @@ impl AgentLoop {
         text: impl Into<String>,
         mode: PromptMode,
     ) -> CoreResult<TurnRunSummary> {
+        let mut summary = TurnRunSummary::default();
+        self.submit_prompt_into(text, mode, &mut summary).await?;
+        Ok(summary)
+    }
+
+    /// Submit a user prompt and accumulate turn progress/usage into caller-owned `summary` so
+    /// partial token spend and iteration counts survive transient model retries (`[D62]`).
+    pub async fn submit_prompt_into(
+        &mut self,
+        text: impl Into<String>,
+        mode: PromptMode,
+        summary: &mut TurnRunSummary,
+    ) -> CoreResult<()> {
         self.append_entry(EntryKind::UserMessage {
             text: text.into(),
             mode,
         })
         .await?;
-        self.run_pending().await
+        self.run_pending_into(summary).await
     }
 
     /// Execute model/tool turns from the current `head_id` until no further tool calls, `steer`
@@ -713,26 +860,47 @@ impl AgentLoop {
     /// Always restores `SessionState::Idle` on error paths so the session never stays stuck in
     /// `Streaming` or `RunningTool`.
     pub async fn run_pending(&mut self) -> CoreResult<TurnRunSummary> {
-        let result = self.run_pending_inner().await;
+        let mut summary = TurnRunSummary::default();
+        self.run_pending_into(&mut summary).await?;
+        Ok(summary)
+    }
+
+    /// Execute model/tool turns from the current `head_id`, accumulating `model_turns`,
+    /// `tool_calls_executed`, `tool_calls_skipped`, `cancelled`, `total_usage`, and `final_state`
+    /// into caller-owned `summary` so prior iterations' progress and `[D62]` usage are preserved
+    /// across mid-turn transient retries.
+    ///
+    /// Always restores `SessionState::Idle` and updates `summary.final_state` on error paths.
+    pub async fn run_pending_into(&mut self, summary: &mut TurnRunSummary) -> CoreResult<()> {
+        let result = self.run_pending_inner(summary).await;
         if result.is_err() {
             self.transition_state(SessionState::Idle);
+            summary.final_state = self.state;
         }
         result
     }
 
-    async fn run_pending_inner(&mut self) -> CoreResult<TurnRunSummary> {
+    async fn run_pending_inner(&mut self, summary: &mut TurnRunSummary) -> CoreResult<()> {
         self.check_attached_lease_state().await?;
-        let mut summary = TurnRunSummary::default();
         let max_turns = self.config.max_turn_iterations;
         let soft_warning_at = soft_budget_warning_threshold(max_turns);
-        let mut budget_warning_emitted = false;
+        let mut budget_warning_emitted = self
+            .tree
+            .head_id()
+            .and_then(|id| self.tree.get(id))
+            .is_some_and(|entry| {
+                matches!(
+                    &entry.kind,
+                    EntryKind::SystemNotice { source, .. } if source == "agent_loop:turn_budget"
+                )
+            });
 
         loop {
             if let Some(reason) = self.control.take_cancel() {
                 let _ = self.cancel(reason).await?;
                 summary.cancelled = true;
                 summary.final_state = self.state;
-                return Ok(summary);
+                return Ok(());
             }
 
             if summary.model_turns >= max_turns {
@@ -772,18 +940,60 @@ impl AgentLoop {
             });
 
             let request = self.project_model_request()?;
-            let mut stream = self.deps.model.stream_turn(request).await?;
+            let stream_res = {
+                let stream_fut = self.deps.model.stream_turn(request).fuse();
+                let cancel_fut = self.control.cancelled();
+                futures::pin_mut!(stream_fut, cancel_fut);
+                futures::select_biased! {
+                    () = cancel_fut => None,
+                    res = stream_fut => Some(res),
+                }
+            };
+            let mut stream = match stream_res {
+                Some(res) => res?,
+                None => {
+                    let reason = self.control.take_cancel().flatten();
+                    let _ = self.cancel(reason).await?;
+                    summary.cancelled = true;
+                    summary.final_state = self.state;
+                    return Ok(());
+                }
+            };
             let mut parts: Vec<AssistantPart> = Vec::new();
             let mut usage: Option<TokenUsage> = None;
             let mut finish_reason: Option<String> = None;
             let mut steered_mid_stream = false;
 
-            while let Some(item) = stream.next().await {
-                if let Some(reason) = self.control.take_cancel() {
+            loop {
+                let next_item = {
+                    let next_fut = stream.next().fuse();
+                    let cancel_fut = self.control.cancelled();
+                    futures::pin_mut!(next_fut, cancel_fut);
+                    futures::select_biased! {
+                        () = cancel_fut => None,
+                        item = next_fut => Some(item),
+                    }
+                };
+                let Some(item_opt) = next_item else {
+                    // Cancelled mid-stream: drop stream immediately without committing any
+                    // partial AssistantTurn or executing buffered tool calls (`PR-02`, `PR-07`).
+                    drop(stream);
+                    let reason = self.control.take_cancel().flatten();
                     let _ = self.cancel(reason).await?;
                     summary.cancelled = true;
                     summary.final_state = self.state;
-                    return Ok(summary);
+                    return Ok(());
+                };
+                let Some(item) = item_opt else {
+                    break;
+                };
+
+                if let Some(reason) = self.control.take_cancel() {
+                    drop(stream);
+                    let _ = self.cancel(reason).await?;
+                    summary.cancelled = true;
+                    summary.final_state = self.state;
+                    return Ok(());
                 }
 
                 if self.control.has_pending_steer() {
@@ -791,7 +1001,17 @@ impl AgentLoop {
                     break;
                 }
 
-                match item? {
+                let event = match item {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        if let Some(u) = usage {
+                            summary.total_usage = summary.total_usage.saturating_add(u);
+                        }
+                        return Err(err);
+                    }
+                };
+
+                match event {
                     ModelStreamEvent::ThoughtDelta {
                         text,
                         thought_signature,
@@ -875,12 +1095,12 @@ impl AgentLoop {
 
                 for (idx, call) in tool_calls.iter().enumerate() {
                     if let Some(reason) = self.control.take_cancel() {
-                        self.append_cancelled_skipped_results(&tool_calls[idx..], &mut summary)
+                        self.append_cancelled_skipped_results(&tool_calls[idx..], summary)
                             .await?;
                         let _ = self.cancel(reason).await?;
                         summary.cancelled = true;
                         summary.final_state = self.state;
-                        return Ok(summary);
+                        return Ok(());
                     }
 
                     if steered {
@@ -922,12 +1142,12 @@ impl AgentLoop {
 
                     if bash_cancelled || self.control.is_cancel_requested() {
                         let reason = self.control.take_cancel().flatten();
-                        self.append_cancelled_skipped_results(&tool_calls[idx + 1..], &mut summary)
+                        self.append_cancelled_skipped_results(&tool_calls[idx + 1..], summary)
                             .await?;
                         let _ = self.cancel(reason).await?;
                         summary.cancelled = true;
                         summary.final_state = self.state;
-                        return Ok(summary);
+                        return Ok(());
                     }
 
                     // If a steer arrived while this tool call ran, skip all remaining unstarted
@@ -963,7 +1183,7 @@ impl AgentLoop {
             }
 
             summary.final_state = self.state;
-            return Ok(summary);
+            return Ok(());
         }
     }
 
@@ -2815,5 +3035,467 @@ mod tests {
         let reparsed = SessionTree::from_jsonl(&persisted)
             .expect("reloaded + repaired JSONL must parse cleanly");
         assert_eq!(reparsed.len(), 4);
+    }
+
+    struct HungStreamTurnModel {
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for HungStreamTurnModel {
+        async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<crate::ModelEventStream> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            futures::future::pending::<CoreResult<crate::ModelEventStream>>().await
+        }
+    }
+
+    struct HungStreamNextModel {
+        prefix: Mutex<Vec<CoreResult<ModelStreamEvent>>>,
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for HungStreamNextModel {
+        async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<crate::ModelEventStream> {
+            let prefix = std::mem::take(&mut *self.prefix.lock().unwrap());
+            let entered_tx = self.entered_tx.lock().unwrap().take();
+            let stream = futures::stream::iter(prefix).chain(futures::stream::once(async move {
+                if let Some(tx) = entered_tx {
+                    let _ = tx.send(());
+                }
+                futures::future::pending::<CoreResult<ModelStreamEvent>>().await
+            }));
+            Ok(Box::pin(stream))
+        }
+    }
+
+    struct ScriptedModel {
+        turns: Mutex<VecDeque<Vec<CoreResult<ModelStreamEvent>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for ScriptedModel {
+        async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<crate::ModelEventStream> {
+            let events = self
+                .turns
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted turn available");
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    struct CountingBashProcess {
+        run_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProcessRunner for CountingBashProcess {
+        async fn run_bash(
+            &self,
+            _req: BashRunRequest,
+            _output_tx: Option<UnboundedSender<BashOutputEvent>>,
+        ) -> CoreResult<crate::BashRunResult> {
+            self.run_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::BashRunResult {
+                exit_code: Some(0),
+                tail_output: "ok\n".to_owned(),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: false,
+                direnv_notice: None,
+            })
+        }
+
+        async fn spawn_background(&self, _req: BashRunRequest) -> CoreResult<TaskInfo> {
+            unreachable!()
+        }
+
+        async fn task_status(&self, _task_id: &epsilon_proto::TaskId) -> CoreResult<TaskInfo> {
+            unreachable!()
+        }
+
+        async fn send_input(
+            &self,
+            _task_id: &epsilon_proto::TaskId,
+            _input: &str,
+        ) -> CoreResult<()> {
+            unreachable!()
+        }
+
+        async fn kill_task(&self, _task_id: &epsilon_proto::TaskId) -> CoreResult<()> {
+            unreachable!()
+        }
+
+        async fn cancel_foreground(&self, _session_id: &SessionId) -> CoreResult<bool> {
+            Ok(false)
+        }
+    }
+
+    fn make_test_agent(model: Arc<dyn ModelClient>, process: Arc<dyn ProcessRunner>) -> AgentLoop {
+        let deps = AgentRuntimeDeps {
+            clock: Arc::new(StubClock),
+            rng: Arc::new(StubRng(std::sync::atomic::AtomicU64::new(1))),
+            fs: Arc::new(StubFs::default()),
+            process,
+            model,
+        };
+        let cfg = AgentLoopConfig::new("/sess.jsonl", "/repo", "/state/logs", "/state/daemon.sock");
+        futures::executor::block_on(AgentLoop::create(
+            deps,
+            cfg,
+            Some(SessionId::from("sess-cancel-test")),
+            "proj",
+            ModelConfig::new("gemini-4-neon"),
+            None,
+        ))
+        .expect("create agent")
+    }
+
+    #[test]
+    fn cancel_wakes_multiple_concurrent_and_sequential_waiters_without_lost_wakeups() {
+        let handle = AgentControlHandle::new();
+
+        // 1. Multiple concurrent waiters all wake promptly.
+        let (done_tx1, done_rx1) = std::sync::mpsc::channel();
+        let (done_tx2, done_rx2) = std::sync::mpsc::channel();
+        let h1 = handle.clone();
+        let h2 = handle.clone();
+        let t1 = std::thread::spawn(move || {
+            futures::executor::block_on(h1.cancelled());
+            let _ = done_tx1.send(());
+        });
+        let t2 = std::thread::spawn(move || {
+            futures::executor::block_on(h2.cancelled());
+            let _ = done_tx2.send(());
+        });
+
+        handle.request_cancel(Some("multi".to_owned()));
+        done_rx1
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .expect("waiter 1 woken in <100ms");
+        done_rx2
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .expect("waiter 2 woken in <100ms");
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // 2. Late waiter created after request_cancel resolves immediately.
+        futures::executor::block_on(handle.cancelled());
+
+        // 3. Clearing cancel via take_cancel allows a subsequent sequential waiter to block until next cancel.
+        assert_eq!(handle.take_cancel(), Some(Some("multi".to_owned())));
+        let (done_tx3, done_rx3) = std::sync::mpsc::channel();
+        let h3 = handle.clone();
+        let t3 = std::thread::spawn(move || {
+            futures::executor::block_on(h3.cancelled());
+            let _ = done_tx3.send(());
+        });
+        handle.request_cancel(Some("second".to_owned()));
+        done_rx3
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .expect("sequential waiter woken in <100ms");
+        t3.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_hung_stream_turn_returns_in_under_100ms_with_clean_tree() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let model = Arc::new(HungStreamTurnModel {
+            entered_tx: Mutex::new(Some(entered_tx)),
+        });
+        let process = Arc::new(CountingBashProcess {
+            run_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let mut agent = make_test_agent(model, process);
+        let control = agent.control_handle();
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let res = futures::executor::block_on(agent.submit_prompt("hello", PromptMode::Normal));
+            let _ = result_tx.send((res, agent));
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("stream_turn entered");
+        control.request_cancel(Some("user_abort".to_owned()));
+
+        let (res, agent) = result_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .expect("hung stream_turn must cancel in <100ms");
+        worker.join().unwrap();
+
+        let summary = res.expect("cancel returns Ok summary");
+        assert!(summary.cancelled);
+        assert_eq!(summary.model_turns, 0);
+        assert_eq!(summary.tool_calls_executed, 0);
+        assert_eq!(summary.final_state, SessionState::Idle);
+        assert_eq!(agent.state(), SessionState::Idle);
+
+        let branch = agent.tree().active_branch().unwrap();
+        assert!(
+            !branch
+                .iter()
+                .any(|e| matches!(e.kind, EntryKind::AssistantTurn { .. })),
+            "must not commit partial AssistantTurn on cancel"
+        );
+        assert!(matches!(
+            branch.last().map(|e| &e.kind),
+            Some(EntryKind::Cancelled { reason }) if reason.as_deref() == Some("user_abort")
+        ));
+    }
+
+    #[test]
+    fn cancel_hung_stream_next_drops_partial_turn_and_tool_calls_in_under_100ms() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let run_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let model = Arc::new(HungStreamNextModel {
+            prefix: Mutex::new(vec![
+                Ok(ModelStreamEvent::ThoughtDelta {
+                    text: "thinking...".to_owned(),
+                    thought_signature: Some("sig-1".to_owned()),
+                }),
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "half-written answer".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::ToolCall(make_bash_call(
+                    "call_partial",
+                    "rm -rf /should-never-run",
+                ))),
+            ]),
+            entered_tx: Mutex::new(Some(entered_tx)),
+        });
+        let process = Arc::new(CountingBashProcess {
+            run_calls: Arc::clone(&run_calls),
+        });
+        let mut agent = make_test_agent(model, process);
+        let control = agent.control_handle();
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let res = futures::executor::block_on(
+                agent.submit_prompt("run something", PromptMode::Normal),
+            );
+            let _ = result_tx.send((res, agent));
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("stream.next hung after partial deltas");
+        control.request_cancel(Some("hung_sse".to_owned()));
+
+        let (res, agent) = result_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .expect("hung stream.next must cancel in <100ms");
+        worker.join().unwrap();
+
+        let summary = res.expect("cancel returns Ok summary");
+        assert!(summary.cancelled);
+        assert_eq!(summary.model_turns, 0);
+        assert_eq!(summary.tool_calls_executed, 0);
+        assert_eq!(summary.final_state, SessionState::Idle);
+        assert_eq!(run_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let branch = agent.tree().active_branch().unwrap();
+        assert!(
+            !branch
+                .iter()
+                .any(|e| matches!(e.kind, EntryKind::AssistantTurn { .. })),
+            "PR-02/PR-07: must never commit half-finished AssistantTurn on stream cancel"
+        );
+        assert!(
+            !branch
+                .iter()
+                .any(|e| matches!(e.kind, EntryKind::ToolResult(_))),
+            "must never execute or commit partial tool calls on stream cancel"
+        );
+        assert!(matches!(
+            branch.last().map(|e| &e.kind),
+            Some(EntryKind::Cancelled { reason }) if reason.as_deref() == Some("hung_sse")
+        ));
+    }
+
+    #[test]
+    fn cancel_hung_compact_in_stream_turn_and_stream_next_returns_in_under_100ms() {
+        // Case 1: hung in compact()'s stream_turn().
+        {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let model = Arc::new(HungStreamTurnModel {
+                entered_tx: Mutex::new(Some(entered_tx)),
+            });
+            let process = Arc::new(CountingBashProcess {
+                run_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            });
+            let mut agent = make_test_agent(model, process);
+            let control = agent.control_handle();
+
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let res = futures::executor::block_on(agent.compact(Some("focus")));
+                let _ = result_tx.send((res, agent));
+            });
+
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("compact stream_turn entered");
+            control.request_cancel(Some("cancel_compact_1".to_owned()));
+
+            let (res, agent) = result_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .expect("hung compact stream_turn must cancel in <100ms");
+            worker.join().unwrap();
+
+            assert!(matches!(res, Err(CoreError::InvalidState(ref m)) if m.contains("cancelled")));
+            assert_eq!(agent.state(), SessionState::Idle);
+            let branch = agent.tree().active_branch().unwrap();
+            assert!(
+                !branch
+                    .iter()
+                    .any(|e| matches!(e.kind, EntryKind::Compaction { .. }))
+            );
+        }
+
+        // Case 2: hung in compact()'s stream.next() after partial text.
+        {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let model = Arc::new(HungStreamNextModel {
+                prefix: Mutex::new(vec![Ok(ModelStreamEvent::TextDelta {
+                    text: "partial compaction".to_owned(),
+                    thought_signature: None,
+                })]),
+                entered_tx: Mutex::new(Some(entered_tx)),
+            });
+            let process = Arc::new(CountingBashProcess {
+                run_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            });
+            let mut agent = make_test_agent(model, process);
+            let control = agent.control_handle();
+
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let res = futures::executor::block_on(agent.compact(None));
+                let _ = result_tx.send((res, agent));
+            });
+
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("compact stream.next entered");
+            control.request_cancel(Some("cancel_compact_2".to_owned()));
+
+            let (res, agent) = result_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .expect("hung compact stream.next must cancel in <100ms");
+            worker.join().unwrap();
+
+            assert!(matches!(res, Err(CoreError::InvalidState(ref m)) if m.contains("cancelled")));
+            assert_eq!(agent.state(), SessionState::Idle);
+            let branch = agent.tree().active_branch().unwrap();
+            assert!(
+                !branch
+                    .iter()
+                    .any(|e| matches!(e.kind, EntryKind::Compaction { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn turn_run_summary_preserves_and_accumulates_usage_and_counts_across_retries() {
+        let run_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let u1 = TokenUsage {
+            prompt_tokens: 100,
+            cached_tokens: 20,
+            thought_tokens: 10,
+            output_tokens: 30,
+            total_tokens: 160,
+        };
+        let u_partial = TokenUsage {
+            prompt_tokens: 50,
+            cached_tokens: 0,
+            thought_tokens: 0,
+            output_tokens: 10,
+            total_tokens: 60,
+        };
+        let u2 = TokenUsage {
+            prompt_tokens: 200,
+            cached_tokens: 50,
+            thought_tokens: 15,
+            output_tokens: 40,
+            total_tokens: 305,
+        };
+
+        let model = Arc::new(ScriptedModel {
+            turns: Mutex::new(VecDeque::from(vec![
+                // Iteration 1 succeeds with a tool call.
+                vec![
+                    Ok(ModelStreamEvent::ToolCall(make_bash_call(
+                        "call_1", "echo ok",
+                    ))),
+                    Ok(ModelStreamEvent::Done {
+                        usage: Some(u1),
+                        finish_reason: Some("STOP".to_owned()),
+                    }),
+                ],
+                // Iteration 2 emits partial Usage then fails transiently before Done.
+                vec![
+                    Ok(ModelStreamEvent::Usage(u_partial)),
+                    Err(CoreError::Model("HTTP 503 transient outage".to_owned())),
+                ],
+                // Retry of Iteration 2 succeeds cleanly.
+                vec![
+                    Ok(ModelStreamEvent::TextDelta {
+                        text: "recovered cleanly".to_owned(),
+                        thought_signature: None,
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        usage: Some(u2),
+                        finish_reason: Some("STOP".to_owned()),
+                    }),
+                ],
+            ])),
+        });
+        let process = Arc::new(CountingBashProcess {
+            run_calls: Arc::clone(&run_calls),
+        });
+        let mut agent = make_test_agent(model, process);
+
+        let mut summary = TurnRunSummary::default();
+        let first_attempt = futures::executor::block_on(agent.submit_prompt_into(
+            "run echo",
+            PromptMode::Normal,
+            &mut summary,
+        ));
+        assert!(
+            matches!(first_attempt, Err(CoreError::Model(ref m)) if m.contains("503")),
+            "expected transient error on iteration 2, got {first_attempt:?}"
+        );
+        // Iteration 1 progress + partial iteration 2 usage must survive the error!
+        assert_eq!(summary.model_turns, 1);
+        assert_eq!(summary.tool_calls_executed, 1);
+        assert_eq!(summary.total_usage, u1.saturating_add(u_partial));
+        assert_eq!(summary.final_state, SessionState::Idle);
+        assert_eq!(run_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Retry on the existing head accumulates cleanly into the same TurnRunSummary without
+        // re-executing iteration 1's bash tool call.
+        futures::executor::block_on(agent.run_pending_into(&mut summary)).expect("retry succeeds");
+        assert_eq!(summary.model_turns, 2);
+        assert_eq!(summary.tool_calls_executed, 1);
+        assert_eq!(
+            summary.total_usage,
+            u1.saturating_add(u_partial).saturating_add(u2)
+        );
+        assert_eq!(summary.final_state, SessionState::Idle);
+        assert_eq!(
+            run_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "iteration 1 tool call must NOT re-execute on retry"
+        );
     }
 }

@@ -2136,6 +2136,11 @@ impl DaemonState {
                 warn!("failed to flush final drain revive manifest during shutdown: {err}");
             }
         }
+        if let Some(os_runner) = &self.os_process {
+            os_runner
+                .terminate_all_process_groups(os_runner.kill_grace_ms())
+                .await;
+        }
         if let Some(pool) = &self.global_mcp_pool {
             pool.shutdown().await;
         }
