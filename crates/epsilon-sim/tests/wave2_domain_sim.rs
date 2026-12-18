@@ -692,6 +692,7 @@ async fn user_agent_pinned_init_monotonic_epoch_fence_and_migration() {
             text: "Status across projects?".to_owned(),
             mode: PromptMode::Normal,
         },
+        idempotency_key: None,
     };
     assert!(matches!(
         store.append_entry_fenced(1, entry.clone()).await,

@@ -1123,6 +1123,7 @@ fn cos_messages_hides_trace_by_default_and_exposes_bounded_trace_when_enabled() 
                 text: "Check the workspace status".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         })
         .expect("e1"),
         serde_json::to_value(SessionEntry {
@@ -1145,6 +1146,7 @@ fn cos_messages_hides_trace_by_default_and_exposes_bounded_trace_when_enabled() 
                 usage: None,
                 finish_reason: None,
             },
+            idempotency_key: None,
         })
         .expect("e2"),
         serde_json::to_value(SessionEntry {
@@ -1162,6 +1164,7 @@ fn cos_messages_hides_trace_by_default_and_exposes_bounded_trace_when_enabled() 
                 task_id: None,
                 image: None,
             }),
+            idempotency_key: None,
         })
         .expect("e3"),
         serde_json::to_value(SessionEntry {
@@ -1174,6 +1177,7 @@ fn cos_messages_hides_trace_by_default_and_exposes_bounded_trace_when_enabled() 
                 body: "internal wake-up payload".to_owned(),
                 metadata: BTreeMap::new(),
             },
+            idempotency_key: None,
         })
         .expect("e4"),
         serde_json::to_value(SessionEntry {
@@ -1188,6 +1192,7 @@ fn cos_messages_hides_trace_by_default_and_exposes_bounded_trace_when_enabled() 
                 usage: None,
                 finish_reason: Some("STOP".to_owned()),
             },
+            idempotency_key: None,
         })
         .expect("e5"),
     ];
@@ -1468,6 +1473,9 @@ fn make_test_member(name: &str, state: MemberState) -> SwarmMember {
         last_board_seq: 0,
         host_peer: None,
         ephemeral: false,
+        dispatch_epoch: 0,
+        fault_counters: Default::default(),
+        disposition: None,
     }
 }
 

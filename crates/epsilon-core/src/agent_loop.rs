@@ -1703,6 +1703,58 @@ impl AgentLoop {
         self.append_entry_with_id(id, parent_id, ts_ms, kind).await
     }
 
+    /// Append a `SystemNotice` entry carrying a deterministic `idempotency_key` (`F2-C3`, `F2-C8`).
+    ///
+    /// Returns `Ok(None)` without writing to disk if `idempotency_key` is already committed in
+    /// `self.tree`. Otherwise appends & fsyncs to `session.jsonl` BEFORE returning `Ok(Some(entry))`.
+    pub async fn append_idempotent_system_notice(
+        &mut self,
+        kind: epsilon_proto::SystemNoticeKind,
+        source: impl Into<String>,
+        body: impl Into<String>,
+        metadata: BTreeMap<String, String>,
+        idempotency_key: impl Into<String>,
+    ) -> CoreResult<Option<SessionEntry>> {
+        let key = idempotency_key.into();
+        if key.trim().is_empty() {
+            return Err(CoreError::InvalidEntry(
+                "idempotency_key must not be empty".to_owned(),
+            ));
+        }
+        if self.tree.contains_idempotency_key(&key) {
+            return Ok(None);
+        }
+        self.check_attached_lease_state().await?;
+        let id = EntryId::from(self.deps.rng.next_id("ent"));
+        let parent_id = self.tree.head_id().cloned();
+        let ts_ms = self.deps.clock.now_ms();
+        let entry = SessionEntry {
+            id,
+            parent_id,
+            ts_ms,
+            kind: EntryKind::SystemNotice {
+                kind,
+                source: source.into(),
+                body: body.into(),
+                metadata,
+            },
+            idempotency_key: Some(key),
+        };
+        self.tree.validate_append(&entry)?;
+        let line = serde_json::to_string(&entry)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        self.deps
+            .fs
+            .append_line(&self.config.session_path, &line)
+            .await?;
+        self.tree.append(entry.clone())?;
+        self.emit(DaemonEvent::SessionEntryAppended {
+            session_id: self.session_id.clone(),
+            entry: entry.clone(),
+        });
+        Ok(Some(entry))
+    }
+
     async fn append_entry_with_id(
         &mut self,
         id: EntryId,
@@ -1716,6 +1768,7 @@ impl AgentLoop {
             parent_id,
             ts_ms,
             kind,
+            idempotency_key: None,
         };
         // Validate against the tree before writing, then persist to disk, and only commit
         // in-memory state after persistence succeeds so head_id never desyncs from disk.
@@ -2263,6 +2316,7 @@ pub fn repair_unmatched_tool_calls(
             parent_id,
             ts_ms: clock_ms,
             kind: EntryKind::ToolResult(synthetic_interrupted_tool_result(&call)),
+            idempotency_key: None,
         });
         parent_id = Some(id);
     }
@@ -2713,6 +2767,7 @@ mod tests {
                 is_reflector: false,
                 direnv_mode: None,
             }),
+            idempotency_key: None,
         }
     }
 
@@ -2775,6 +2830,7 @@ mod tests {
                     text: "run checks".to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e2"),
@@ -2792,6 +2848,7 @@ mod tests {
                     usage: None,
                     finish_reason: None,
                 },
+                idempotency_key: None,
             },
         ]);
 
@@ -2839,6 +2896,7 @@ mod tests {
                     text: "first".to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e2"),
@@ -2849,6 +2907,7 @@ mod tests {
                     usage: None,
                     finish_reason: None,
                 },
+                idempotency_key: None,
             },
             // c1 finished and persisted, then process crashed before c2 wrote a result.
             SessionEntry {
@@ -2856,6 +2915,7 @@ mod tests {
                 parent_id: Some(EntryId::from("e2")),
                 ts_ms: 4,
                 kind: EntryKind::ToolResult(r1.clone()),
+                idempotency_key: None,
             },
             // After reload, user sends a follow-up message.
             SessionEntry {
@@ -2866,6 +2926,7 @@ mod tests {
                     text: "continue".to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
         ]);
 
@@ -2908,6 +2969,7 @@ mod tests {
                     text: "hi".to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e2"),
@@ -2921,18 +2983,21 @@ mod tests {
                     usage: None,
                     finish_reason: None,
                 },
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e3"),
                 parent_id: Some(EntryId::from("e2")),
                 ts_ms: 4,
                 kind: EntryKind::ToolResult(r1.clone()),
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e4"),
                 parent_id: Some(EntryId::from("e3")),
                 ts_ms: 5,
                 kind: EntryKind::ToolResult(r2.clone()),
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e5"),
@@ -2946,6 +3011,7 @@ mod tests {
                     usage: None,
                     finish_reason: None,
                 },
+                idempotency_key: None,
             },
         ]);
         let req = matched.project_model_request().expect("project matched");
@@ -2967,6 +3033,7 @@ mod tests {
                 parent_id: Some(EntryId::from("e0")),
                 ts_ms: 2,
                 kind: EntryKind::ToolCall(c1),
+                idempotency_key: None,
             },
         ]);
         let standalone_req = standalone
@@ -3040,6 +3107,7 @@ mod tests {
                 text: "hello".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         })
         .unwrap();
         let valid_jsonl = tree.to_jsonl().unwrap();
@@ -3090,6 +3158,7 @@ mod tests {
                 text: "run".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         })
         .unwrap();
         tree.append(SessionEntry {
@@ -3101,6 +3170,7 @@ mod tests {
                 usage: None,
                 finish_reason: None,
             },
+            idempotency_key: None,
         })
         .unwrap();
         tree.append(SessionEntry {
@@ -3108,6 +3178,7 @@ mod tests {
             parent_id: Some(EntryId::from("e2")),
             ts_ms: 4,
             kind: EntryKind::ToolResult(r1),
+            idempotency_key: None,
         })
         .unwrap();
 
@@ -3243,6 +3314,7 @@ mod tests {
                 text: "run tool".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         })
         .unwrap();
         tree.append(SessionEntry {
@@ -3257,6 +3329,7 @@ mod tests {
                 usage: None,
                 finish_reason: Some("STOP".to_owned()),
             },
+            idempotency_key: None,
         })
         .unwrap();
 

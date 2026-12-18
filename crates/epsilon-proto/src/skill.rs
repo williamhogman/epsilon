@@ -10,6 +10,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::scope::ScopeId;
+
 /// Maximum ASCII byte length for a validated [`SkillRef::name`] (`PR-08`).
 pub const MAX_SKILL_NAME_LEN: usize = 64;
 
@@ -162,11 +164,31 @@ impl BootSkillSnapshot {
     }
 }
 
+/// Structural hop key closing board-indirection oscillation even when every wake creates a fresh
+/// `op_id` (`#7 §3.2`, `F2-C4` Trace B, `PR-01`, `PR-08`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StructuralHopKey {
+    pub scope_id: ScopeId,
+    /// Canonical actor or subscription identifier (e.g. `"member:lead-a"`, `"sub:sub-12"`,
+    /// `"skill:builtin:supervisor"`).
+    pub actor_or_sub_id: String,
+}
+
+impl StructuralHopKey {
+    pub fn new(scope_id: impl Into<ScopeId>, actor_or_sub_id: impl Into<String>) -> Self {
+        Self {
+            scope_id: scope_id.into(),
+            actor_or_sub_id: actor_or_sub_id.into(),
+        }
+    }
+}
+
 /// Daemon-enforced causal provenance propagated across reactive Board wake-ups and subagent spawns
-/// (`OPP-09`, `PR-08`, ADR 0021).
+/// (`OPP-09`, `PR-08`, ADR 0021, `#7 §3.2`).
 ///
-/// Prevents cyclic `A -> B -> A` wake-up recursion bombs and flag-stripping inside `bash` spawns
-/// by recording the root trigger, causal chain, monotonic wake depth, and inherited no-recurse bit.
+/// Prevents cyclic `A -> B -> A` wake-up recursion bombs, cross-subtree board oscillation, and
+/// flag-stripping inside `bash` spawns by recording the root trigger, causal chain, structural
+/// hop chain, monotonic wake depth, bubble ascent hop count, and inherited no-recurse bit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CausalProvenance {
     pub root_trigger_id: String,
@@ -176,6 +198,16 @@ pub struct CausalProvenance {
     pub wake_depth: u32,
     #[serde(default)]
     pub no_recurse_inherited: bool,
+    /// Structural actor/subscription hop chain closing fresh-`op_id` oscillation (`F2-C4`, `PR-02`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structural_chain: Vec<StructuralHopKey>,
+    /// Monotone upward bubble ascent hop count, decoupled from `wake_depth` (`#7 §3.2`, `PR-02`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub bubble_hops: u32,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 impl CausalProvenance {
@@ -185,17 +217,82 @@ impl CausalProvenance {
         self.root_trigger_id == trigger_id || self.causation_chain.iter().any(|id| id == trigger_id)
     }
 
+    /// Returns `true` if `hop` already appears anywhere in `structural_chain` (`F2-C4` Trace B).
+    pub fn has_structural_cycle(&self, hop: &StructuralHopKey) -> bool {
+        self.structural_chain.iter().any(|existing| existing == hop)
+    }
+
     /// Derive child provenance for a downstream wake-up or subagent spawn, incrementing
     /// `wake_depth` with saturating arithmetic and monotonically inheriting `no_recurse_inherited`.
     pub fn child(&self, trigger_id: impl Into<String>, no_recurse: bool) -> Self {
+        self.child_with_hop(trigger_id, None, no_recurse)
+    }
+
+    /// Derive child provenance optionally recording a [`StructuralHopKey`] (`F2-C4`).
+    pub fn child_with_hop(
+        &self,
+        trigger_id: impl Into<String>,
+        hop: Option<StructuralHopKey>,
+        no_recurse: bool,
+    ) -> Self {
         let mut chain = self.causation_chain.clone();
         chain.push(trigger_id.into());
+        let mut structural_chain = self.structural_chain.clone();
+        if let Some(h) = hop {
+            structural_chain.push(h);
+        }
         Self {
             root_trigger_id: self.root_trigger_id.clone(),
             causation_chain: chain,
             wake_depth: self.wake_depth.saturating_add(1),
             no_recurse_inherited: self.no_recurse_inherited || no_recurse,
+            structural_chain,
+            bubble_hops: self.bubble_hops,
         }
+    }
+
+    /// Derive upward bubble-escalation provenance incrementing `bubble_hops` (decoupled from
+    /// `wake_depth`) while enforcing `max_bubble_hops` (`min(tree_depth + 3, 16)`) and structural
+    /// cycle checks (`#7 §3.2`).
+    pub fn bubble_child(
+        &self,
+        trigger_id: impl Into<String>,
+        hop: StructuralHopKey,
+        max_bubble_hops: u32,
+    ) -> Result<Self, String> {
+        let trigger_id = trigger_id.into();
+        if self.has_cycle(&trigger_id) {
+            return Err(format!(
+                "causal bubble cycle detected on trigger '{trigger_id}'"
+            ));
+        }
+        if self.has_structural_cycle(&hop) {
+            return Err(format!(
+                "structural bubble cycle detected at ({}, {})",
+                hop.scope_id, hop.actor_or_sub_id
+            ));
+        }
+        let next_hops = self
+            .bubble_hops
+            .checked_add(1)
+            .ok_or_else(|| "bubble_hops arithmetic overflow".to_owned())?;
+        if next_hops > max_bubble_hops {
+            return Err(format!(
+                "bubble_hops {next_hops} exceeds max_bubble_hops {max_bubble_hops}"
+            ));
+        }
+        let mut chain = self.causation_chain.clone();
+        chain.push(trigger_id);
+        let mut structural_chain = self.structural_chain.clone();
+        structural_chain.push(hop);
+        Ok(Self {
+            root_trigger_id: self.root_trigger_id.clone(),
+            causation_chain: chain,
+            wake_depth: self.wake_depth,
+            no_recurse_inherited: self.no_recurse_inherited,
+            structural_chain,
+            bubble_hops: next_hops,
+        })
     }
 }
 

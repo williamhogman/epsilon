@@ -80,6 +80,7 @@ impl DaemonState {
                 summary,
                 replaces_through_id,
             },
+            idempotency_key: None,
         };
 
         persist_verified_compaction_entry(
@@ -472,6 +473,7 @@ mod tests {
             parent_id: None,
             ts_ms: 1_000,
             kind,
+            idempotency_key: None,
         }
     }
 
@@ -762,6 +764,7 @@ mod tests {
                     is_reflector: false,
                     direnv_mode: None,
                 }),
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("ent-1"),
@@ -771,6 +774,7 @@ mod tests {
                     text: "run cargo check".to_owned(),
                     mode: PromptMode::default(),
                 },
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("ent-2"),
@@ -786,6 +790,7 @@ mod tests {
                     usage: None,
                     finish_reason: Some("STOP".to_owned()),
                 },
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("ent-3"),
@@ -802,6 +807,7 @@ mod tests {
                     task_id: None,
                     image: None,
                 }),
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("ent-4"),
@@ -815,6 +821,7 @@ mod tests {
                     usage: None,
                     finish_reason: Some("STOP".to_owned()),
                 },
+                idempotency_key: None,
             },
         ];
 
@@ -838,6 +845,7 @@ mod tests {
                 summary: "bad cut splitting tool call from tool result".to_owned(),
                 replaces_through_id: EntryId::from("ent-2"),
             },
+            idempotency_key: None,
         };
 
         let err = persist_verified_compaction_entry(&fs, session_path_str, &tree, &bad_compaction)
@@ -864,6 +872,7 @@ mod tests {
                 summary: "safe cut through ToolResult".to_owned(),
                 replaces_through_id: EntryId::from("ent-3"),
             },
+            idempotency_key: None,
         };
         persist_verified_compaction_entry(&fs, session_path_str, &tree, &good_compaction)
             .await

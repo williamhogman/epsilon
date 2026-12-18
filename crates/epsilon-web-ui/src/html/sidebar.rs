@@ -821,6 +821,9 @@ mod tests {
             workspace_mode: WorkspaceMode::Worktree,
             host_peer: None,
             ephemeral: false,
+            dispatch_epoch: 0,
+            fault_counters: Default::default(),
+            disposition: None,
         }
     }
 

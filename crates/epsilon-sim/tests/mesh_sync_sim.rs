@@ -726,6 +726,7 @@ async fn user_agent_epoch_fence_broadcast_and_backup_replication_fail_closed_on_
                     text: "Summarize mesh status".to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
         )
         .await
@@ -887,6 +888,7 @@ async fn user_agent_epoch_fence_broadcast_and_backup_replication_fail_closed_on_
                     text: "Continuing from new home B".to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
         )
         .await
@@ -1024,6 +1026,7 @@ async fn must1_and_must2_rogue_fence_rejected_and_roundtrip_plus_three_node_migr
                     text: "epoch-1 turn".to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
         )
         .await
@@ -1120,6 +1123,7 @@ async fn must1_and_must2_rogue_fence_rejected_and_roundtrip_plus_three_node_migr
                     text: "epoch-2 turn MUST SURVIVE".to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
         )
         .await

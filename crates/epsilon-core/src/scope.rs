@@ -162,6 +162,8 @@ pub fn validate_spawn_provenance(
             causation_chain: Vec::new(),
             wake_depth: 0,
             no_recurse_inherited: requested_no_recurse,
+            structural_chain: Vec::new(),
+            bubble_hops: 0,
         }),
         Some(parent_prov) => {
             validate_trigger_id("parent.root_trigger_id", &parent_prov.root_trigger_id)?;

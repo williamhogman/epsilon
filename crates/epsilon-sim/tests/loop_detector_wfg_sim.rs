@@ -841,6 +841,7 @@ fn sim_loop_detector_jsonl_replay_reproduces_bit_for_bit_identical_state() {
                 is_reflector: false,
                 direnv_mode: None,
             }),
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("ent-1"),
@@ -850,6 +851,7 @@ fn sim_loop_detector_jsonl_replay_reproduces_bit_for_bit_identical_state() {
                 text: "implement feature".to_owned(),
                 mode: PromptMode::default(),
             },
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("ent-2"),
@@ -871,6 +873,7 @@ fn sim_loop_detector_jsonl_replay_reproduces_bit_for_bit_identical_state() {
                 }),
                 finish_reason: Some("STOP".to_owned()),
             },
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("ent-3"),
@@ -887,6 +890,7 @@ fn sim_loop_detector_jsonl_replay_reproduces_bit_for_bit_identical_state() {
                 task_id: None,
                 image: None,
             }),
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("ent-4"),
@@ -902,6 +906,7 @@ fn sim_loop_detector_jsonl_replay_reproduces_bit_for_bit_identical_state() {
                 usage: None,
                 finish_reason: Some("STOP".to_owned()),
             },
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("ent-5"),
@@ -918,6 +923,7 @@ fn sim_loop_detector_jsonl_replay_reproduces_bit_for_bit_identical_state() {
                 task_id: None,
                 image: None,
             }),
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("ent-6"),
@@ -933,6 +939,7 @@ fn sim_loop_detector_jsonl_replay_reproduces_bit_for_bit_identical_state() {
                 usage: None,
                 finish_reason: Some("STOP".to_owned()),
             },
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("ent-7"),
@@ -949,6 +956,7 @@ fn sim_loop_detector_jsonl_replay_reproduces_bit_for_bit_identical_state() {
                 task_id: None,
                 image: None,
             }),
+            idempotency_key: None,
         },
     ];
     for e in &entries {
@@ -985,6 +993,7 @@ fn sim_loop_detector_jsonl_replay_reproduces_bit_for_bit_identical_state() {
                 summary: "rewound failed CLI guessing branch".to_owned(),
                 abandoned_head_id: EntryId::from("ent-7"),
             },
+            idempotency_key: None,
         })
         .expect("append BranchSummary");
     let rewind_jsonl = rewind_tree.to_jsonl().expect("serialize rewind tree");
@@ -1688,6 +1697,7 @@ fn sim_loop_detector_must_fix_3_tree_wide_rewind_counting_and_stage3_consistency
             is_reflector: false,
             direnv_mode: None,
         }),
+        idempotency_key: None,
     })
     .unwrap();
     tree.append(SessionEntry {
@@ -1698,6 +1708,7 @@ fn sim_loop_detector_must_fix_3_tree_wide_rewind_counting_and_stage3_consistency
             text: "attempt 1".to_owned(),
             mode: PromptMode::default(),
         },
+        idempotency_key: None,
     })
     .unwrap();
     // Rewind #1 back to ent-0 -> creates branch 1 (will later be abandoned)
@@ -1709,6 +1720,7 @@ fn sim_loop_detector_must_fix_3_tree_wide_rewind_counting_and_stage3_consistency
             summary: "rewind 1".to_owned(),
             abandoned_head_id: EntryId::from("ent-bad-1"),
         },
+        idempotency_key: None,
     })
     .unwrap();
     tree.append(SessionEntry {
@@ -1719,6 +1731,7 @@ fn sim_loop_detector_must_fix_3_tree_wide_rewind_counting_and_stage3_consistency
             text: "attempt 2".to_owned(),
             mode: PromptMode::default(),
         },
+        idempotency_key: None,
     })
     .unwrap();
     // Rewind #2 back to ent-0 -> ent-bs-1 is now on an abandoned sibling branch, while ent-bs-2 is on active_branch!
@@ -1730,6 +1743,7 @@ fn sim_loop_detector_must_fix_3_tree_wide_rewind_counting_and_stage3_consistency
             summary: "rewind 2".to_owned(),
             abandoned_head_id: EntryId::from("ent-bad-2"),
         },
+        idempotency_key: None,
     })
     .unwrap();
 

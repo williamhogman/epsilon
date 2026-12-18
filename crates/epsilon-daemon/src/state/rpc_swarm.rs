@@ -8,13 +8,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use epsilon_bus::Ed25519Verifier;
 use epsilon_core::{
-    AddWorkerRequest, AgentLoop, CoreError, CoreResult, CreateSwarmConfig, DirtyStatus,
-    SalvageReport, SwarmDeps, SwarmManager, WakeUpDelivery, WakeUpMode, WorkspaceBackend,
-    WorkspaceHandle, join_posix_path, normalize_posix_path, validate_project_slug,
+    AddWorkerRequest, AgentLoop, CoreError, CoreResult, CreateSwarmConfig, DEFAULT_MAX_WAKE_DEPTH,
+    DirtyStatus, DisarmReason, LeaseAuthority, RequirementVictimDecision, SalvageReport, SwarmDeps,
+    SwarmManager, WakeUpDelivery, WakeUpMode, WfgNode, WorkspaceBackend, WorkspaceHandle,
+    join_posix_path, normalize_posix_path, sweep_deadlocks_until_free, validate_project_slug,
 };
 use epsilon_proto::{
-    DaemonEvent, EventScope, MemberState, RpcError, ScheduleId, SessionId, SwarmId, TaskState,
-    WorkspaceMode,
+    DaemonEvent, EventScope, MemberState, RpcError, ScheduleId, ScopeId, SessionId, SwarmId,
+    SystemNoticeKind, TaskState, WorkspaceMode,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -344,10 +345,43 @@ impl DaemonState {
         }))
     }
 
+    /// Alias/entry point for agent-callable `swarm.spawn` routing through the exact same
+    /// server-side `EPSILON_CALLER_TOKEN` provenance & `ScopeRecoveryBudgetState` gate (`#7 §3.2`,
+    /// `F2-C4`, `INT-F2-02`).
+    pub async fn rpc_swarm_spawn(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+        self.rpc_swarm_add(params).await
+    }
+
     pub(crate) async fn rpc_swarm_add(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SwarmAddParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
+
+        // F2-C4: Authenticate `EPSILON_CALLER_TOKEN` server-side, IGNORING any client-supplied
+        // `params.provenance`, and enforce `ScopeRecoveryBudgetState` + `StructuralHopKey`!
+        let _ignored_client_prov = params.provenance;
+        let agent_authored_prov = if let Some(ref raw_token) = params.caller_token {
+            let caller = self.authenticate_caller_token(raw_token).ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "invalid or expired 'caller_token' on swarm.spawn/swarm.add (F2-C4)",
+                )
+            })?;
+            let trigger_id = format!("swarm-spawn:{}:{}", params.name, self.clock.now_ms());
+            let target_actor = format!("member:{}", params.name);
+            Some(
+                self.enforce_agent_spawn_provenance_and_budget(
+                    &caller,
+                    &trigger_id,
+                    &target_actor,
+                    DEFAULT_MAX_WAKE_DEPTH,
+                    false,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
 
         let requester = params
             .requester
@@ -574,6 +608,15 @@ impl DaemonState {
                 .load_swarm_member_session(&params.swarm_id, &name, &workspace_path, &session_path)
                 .await
                 .map_err(map_core_err)?;
+            if let Some(ref prov) = agent_authored_prov {
+                self.register_and_persist_session_provenance(
+                    record.session_id.clone(),
+                    prov.clone(),
+                )
+                .await;
+                let mut scopes = self.scope_store.lock().await;
+                scopes.set_agent_provenance(format!("{}/{}", params.swarm_id, name), prov.clone());
+            }
             if start && !brief.trim().is_empty() {
                 self.enqueue_session_work(record, PendingSessionWork::RunExistingHead, false);
             }
@@ -583,7 +626,97 @@ impl DaemonState {
         self.flush_swarm_events(&params.swarm_id).await;
         self.notify_swarm_activity(&params.swarm_id).await;
         self.sync_swarm_stall_status(&params.swarm_id).await;
-        Ok(json!({ "members": spawned }))
+        let mut response = json!({ "members": spawned });
+        if let Some(prov) = agent_authored_prov {
+            response["provenance"] = serde_json::to_value(prov).unwrap_or(Value::Null);
+        }
+        Ok(response)
+    }
+
+    /// Execute the single-lease Bracha-Toueg WFG sweep on `scope_id` strictly on the Scope's
+    /// single `ActiveWriterLease` holder AFTER `SyncPendingHold` clears (`#7 §2.2`, `F2-C6`).
+    ///
+    /// `[D35]`-safe: NEVER kills processes or touches worktrees; ONLY disarms victim barrier
+    /// subscriptions (`DisarmReason::DeadlockBroken`) and wakes victims via replicated
+    /// `SessionAppend(wake_op_id)`.
+    pub async fn run_scope_wfg_sweep(
+        self: &Arc<Self>,
+        scope_id: &ScopeId,
+        authority: &LeaseAuthority,
+        sync_pending_hold_cleared: bool,
+    ) -> CoreResult<Vec<RequirementVictimDecision>> {
+        let mut all_nodes = BTreeSet::new();
+        let mut wait_reqs = BTreeMap::new();
+        let mut sub_to_session: BTreeMap<String, SessionId> = BTreeMap::new();
+
+        for barrier in self.active_barriers_snapshot().values() {
+            if &barrier.scope_id != scope_id || !barrier.status.is_armed() {
+                continue;
+            }
+            let node = WfgNode::agent(
+                barrier.scope_id.clone(),
+                barrier
+                    .owner_member
+                    .clone()
+                    .unwrap_or_else(|| barrier.owner_session_id.as_str().to_owned()),
+            );
+            let req = crate::agent_rpc::build_wait_requirement(
+                &barrier.scope_id,
+                &barrier.subscription_id,
+                barrier.wait_rank,
+                barrier.armed_lamport_ts,
+                &barrier.predicate,
+                &barrier.latches,
+                &barrier.human_card_ids,
+            );
+            all_nodes.insert(node.clone());
+            for t in &req.pending_targets {
+                all_nodes.insert(t.clone());
+            }
+            sub_to_session.insert(
+                barrier.subscription_id.clone(),
+                barrier.owner_session_id.clone(),
+            );
+            wait_reqs.insert(node, req);
+        }
+
+        let decisions = sweep_deadlocks_until_free(
+            &all_nodes,
+            &mut wait_reqs,
+            authority,
+            sync_pending_hold_cleared,
+        )
+        .map_err(|err| CoreError::InvalidState(err.to_string()))?;
+
+        for decision in &decisions {
+            self.disarm_barrier(&decision.subscription_id, DisarmReason::DeadlockBroken);
+            if let Some(target_sid) = sub_to_session.get(&decision.subscription_id) {
+                let mut metadata = BTreeMap::new();
+                metadata.insert("dedup_key".to_owned(), decision.dedup_key.clone());
+                metadata.insert(
+                    "subscription_id".to_owned(),
+                    decision.subscription_id.clone(),
+                );
+                metadata.insert("op_id".to_owned(), decision.op_id.clone());
+                let wake_op_id = format!("wake:deadlock:{}", decision.dedup_key);
+                let _ = self
+                    .commit_and_dispatch_replicated_wake(
+                        target_sid,
+                        &wake_op_id,
+                        SystemNoticeKind::StallCheck,
+                        "daemon:wfg",
+                        format!(
+                            "DeadlockBroken: disarmed subscription '{}' to break cycle across {} node(s) ([D35] worktrees untouched).",
+                            decision.subscription_id,
+                            decision.deadlocked_nodes.len()
+                        ),
+                        metadata,
+                        true,
+                    )
+                    .await;
+            }
+        }
+        Ok(decisions)
     }
 
     pub(super) async fn rpc_swarm_model(

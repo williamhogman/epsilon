@@ -4,6 +4,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::AgentDisposition;
 use crate::bus::PeerId;
 use crate::card::{CardPayload, CardResponsePayload};
 use crate::model::ModelConfig;
@@ -112,6 +113,42 @@ impl FromStr for WorkspaceMode {
     }
 }
 
+/// Durable per-member monotonic fault & block delivery counters persisted in `ScopeSyncLog` and
+/// `roster.json` (`#7 §3.1`, `F2-H1`). Eliminates ephemeral RAM fault coalescer queues so pending
+/// unsubscribed faults are derived purely from `fault_acked_epoch < fault_epoch`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MemberFaultCounters {
+    /// Monotonically incremented each time the member enters `AgentDisposition::Faulted`.
+    #[serde(default)]
+    pub fault_epoch: u64,
+    /// Highest `fault_epoch` durably delivered to a live parent/ancestor via `SessionAppend`.
+    #[serde(default)]
+    pub fault_acked_epoch: u64,
+    /// Monotonically incremented each time the member enters `Blocked` requiring parent triage.
+    #[serde(default)]
+    pub block_epoch: u64,
+    /// Highest `block_epoch` durably acknowledged to a live parent/ancestor.
+    #[serde(default)]
+    pub block_acked_epoch: u64,
+}
+
+impl MemberFaultCounters {
+    pub const fn is_zero(&self) -> bool {
+        self.fault_epoch == 0
+            && self.fault_acked_epoch == 0
+            && self.block_epoch == 0
+            && self.block_acked_epoch == 0
+    }
+
+    pub const fn has_unacked_fault(&self) -> bool {
+        self.fault_acked_epoch < self.fault_epoch
+    }
+
+    pub const fn has_unacked_block(&self) -> bool {
+        self.block_acked_epoch < self.block_epoch
+    }
+}
+
 /// Roster record for one swarm member (`coordinator` or named worker).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwarmMember {
@@ -135,6 +172,16 @@ pub struct SwarmMember {
     pub host_peer: Option<PeerId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
+    /// Monotonic dispatch epoch incremented on every transition into `AgentDisposition::Working`
+    /// (`#7 §1.2B`, `F2-C2`, `PR-02` additive).
+    #[serde(default)]
+    pub dispatch_epoch: u64,
+    /// Durable unsubscribed fault/block delivery counters (`#7 §3.1`, `F2-H1`, `PR-02` additive).
+    #[serde(default, skip_serializing_if = "MemberFaultCounters::is_zero")]
+    pub fault_counters: MemberFaultCounters,
+    /// Canonical Wait/Block/Yield FSM disposition (`#7 §1.4`, `PR-02` additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<AgentDisposition>,
 }
 
 /// Persistent swarm roster metadata (`roster.json`, ADR 0007, ADR 0014).
@@ -303,6 +350,9 @@ pub enum BoardEventKind {
     StallDetected,
     MemberStateChanged,
     LeaseGranted,
+    External,
+    CardUpdated,
+    BubbleEscalated,
 }
 
 impl BoardEventKind {
@@ -313,6 +363,9 @@ impl BoardEventKind {
         Self::StallDetected,
         Self::MemberStateChanged,
         Self::LeaseGranted,
+        Self::External,
+        Self::CardUpdated,
+        Self::BubbleEscalated,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -323,6 +376,9 @@ impl BoardEventKind {
             Self::StallDetected => "stall_detected",
             Self::MemberStateChanged => "member_state_changed",
             Self::LeaseGranted => "lease_granted",
+            Self::External => "external",
+            Self::CardUpdated => "card_updated",
+            Self::BubbleEscalated => "bubble_escalated",
         }
     }
 
@@ -334,6 +390,9 @@ impl BoardEventKind {
             Self::StallDetected => 4,
             Self::MemberStateChanged => 5,
             Self::LeaseGranted => 6,
+            Self::External => 7,
+            Self::CardUpdated => 8,
+            Self::BubbleEscalated => 9,
         }
     }
 }
@@ -355,8 +414,11 @@ impl FromStr for BoardEventKind {
             "stall_detected" => Ok(Self::StallDetected),
             "member_state_changed" => Ok(Self::MemberStateChanged),
             "lease_granted" => Ok(Self::LeaseGranted),
+            "external" => Ok(Self::External),
+            "card_updated" => Ok(Self::CardUpdated),
+            "bubble_escalated" => Ok(Self::BubbleEscalated),
             other => Err(format!(
-                "unknown board event kind '{other}' (expected session_completed, anomaly_detected, schedule_fired, stall_detected, member_state_changed, or lease_granted)"
+                "unknown board event kind '{other}' (expected session_completed, anomaly_detected, schedule_fired, stall_detected, member_state_changed, lease_granted, external, card_updated, or bubble_escalated)"
             )),
         }
     }
@@ -1008,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn board_event_kind_all_six_variants_roundtrip_with_distinct_tags() {
+    fn board_event_kind_all_nine_variants_roundtrip_with_distinct_tags() {
         let expected = [
             (BoardEventKind::SessionCompleted, "session_completed"),
             (BoardEventKind::AnomalyDetected, "anomaly_detected"),
@@ -1016,8 +1078,11 @@ mod tests {
             (BoardEventKind::StallDetected, "stall_detected"),
             (BoardEventKind::MemberStateChanged, "member_state_changed"),
             (BoardEventKind::LeaseGranted, "lease_granted"),
+            (BoardEventKind::External, "external"),
+            (BoardEventKind::CardUpdated, "card_updated"),
+            (BoardEventKind::BubbleEscalated, "bubble_escalated"),
         ];
-        assert_eq!(BoardEventKind::ALL.len(), 6);
+        assert_eq!(BoardEventKind::ALL.len(), 9);
         let mut tags = std::collections::BTreeSet::new();
         for (idx, (kind, wire)) in expected.into_iter().enumerate() {
             assert_eq!(BoardEventKind::ALL[idx], kind);

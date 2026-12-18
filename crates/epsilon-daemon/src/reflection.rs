@@ -34,7 +34,7 @@ use epsilon_proto::{
     DEFAULT_TELEMETRY_QUERY_LIMIT, DirenvMode, MAX_TELEMETRY_QUERY_LIMIT, ModelConfig, ProjectSlug,
     ReflectionFinding, ReflectionPolicy, ReflectionRecord, ReflectionStatus, ReflectionTarget,
     RpcError, ScheduleId, ScheduleKind, SessionEntry, SessionId, SessionMeta, SessionMetrics,
-    SessionOutcome, SwarmId, SystemNoticeKind,
+    SessionOutcome, SwarmId,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -334,8 +334,8 @@ impl ReflectionSessionTracker {
         max_lamport_ts: u64,
     ) {
         provenance.normalize();
-        for (sid, prov) in provenance.entries {
-            self.provenance.register(sid, prov);
+        for (sid, prov) in provenance.all_entries() {
+            self.provenance.register(sid.clone(), prov.clone());
         }
         let mut highest_lamport = max_lamport_ts;
         for (sub_id, cursor) in &mut cursors {
@@ -737,15 +737,19 @@ impl DaemonState {
         child_prov
     }
 
-    /// Inspect a queued reactive turn (`SwarmMention` / `Notice`) and resolve server-side
-    /// inherited [`CausalProvenance`] from daemon state so indirect `@coordinator <-> self-reflect`
-    /// or `A -> B -> A` wake-ups can never bypass anti-recursion (`OPP-09`, `PR-08`).
+    /// Inspect ANY queued reactive turn (`SwarmMention` / `Notice` including barriers, bubbles,
+    /// coalesced fault waves, schedules, stall checks / `TaskCompleted`) and resolve server-side
+    /// inherited [`CausalProvenance`] from daemon state so barriers, bubbles, and indirect
+    /// `@coordinator <-> self-reflect` or `A -> B -> A` wake-ups NEVER drop to `None` (`OPP-09`,
+    /// `PR-08`, `#7 §3.2`, `F2-C4`).
     pub(crate) async fn resolve_turn_causal_provenance(
         &self,
         work: &PendingSessionWork,
         swarm_id: Option<&SwarmId>,
     ) -> Option<CausalProvenance> {
         let mut sender_names: BTreeSet<String> = BTreeSet::new();
+        let mut fallback_reactive_trigger: Option<String> = None;
+
         let trigger_label = match work {
             PendingSessionWork::SwarmMention {
                 from,
@@ -763,9 +767,25 @@ impl DaemonState {
                 }
                 Some(format!("swarm_mention:{from}"))
             }
-            PendingSessionWork::Notice { notice, .. }
-                if notice.kind == SystemNoticeKind::SwarmMention =>
-            {
+            PendingSessionWork::Notice { notice, .. } => {
+                // If explicit daemon-authored provenance metadata is attached (e.g. barrier wake,
+                // bubble envelope, or coalesced fault wave), derive directly from it!
+                if let Some(raw_prov) = notice.metadata.get("provenance")
+                    && let Ok(parent_prov) = serde_json::from_str::<CausalProvenance>(raw_prov)
+                    && is_active_provenance(&parent_prov)
+                {
+                    let trig = notice
+                        .metadata
+                        .get("wake_op_id")
+                        .or_else(|| notice.metadata.get("op_id"))
+                        .cloned()
+                        .unwrap_or_else(|| format!("notice:{}", notice.source));
+                    return Some(inherit_child_session_provenance(
+                        Some(&parent_prov),
+                        &trig,
+                        false,
+                    ));
+                }
                 if let Some(tail) = notice.source.rsplit('/').next()
                     && !tail.is_empty()
                 {
@@ -776,14 +796,38 @@ impl DaemonState {
                         sender_names.insert(s.to_owned());
                     }
                 }
+                if let Some(root) = notice.metadata.get("root_trigger_id")
+                    && !root.trim().is_empty()
+                {
+                    fallback_reactive_trigger = Some(root.trim().to_owned());
+                } else {
+                    fallback_reactive_trigger = Some(format!(
+                        "notice:{:?}:{}",
+                        notice.kind,
+                        notice
+                            .metadata
+                            .get("wake_op_id")
+                            .or_else(|| notice.metadata.get("subscription_id"))
+                            .unwrap_or(&notice.source)
+                    ));
+                }
                 Some(format!("notice:{}", notice.source))
+            }
+            PendingSessionWork::TaskCompleted(task) => {
+                let trig = format!("task_completed:{}", task.id.as_str());
+                let parent = self
+                    .resolve_authoritative_provenance(&task.session_id)
+                    .await;
+                if let Some(ref p) = parent
+                    && is_active_provenance(p)
+                {
+                    return Some(inherit_child_session_provenance(Some(p), &trig, false));
+                }
+                fallback_reactive_trigger = Some(trig.clone());
+                Some(trig)
             }
             _ => return None,
         };
-
-        if sender_names.is_empty() {
-            return None;
-        }
 
         // 1. Direct built-in reflector origin (`"self-reflect"` / `"builtin:self-reflect"`).
         if sender_names.contains("self-reflect")
@@ -795,6 +839,8 @@ impl DaemonState {
                 causation_chain: vec![root, BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID.to_owned()],
                 wake_depth: 1,
                 no_recurse_inherited: true,
+                structural_chain: Vec::new(),
+                bubble_hops: 0,
             });
         }
 
@@ -829,7 +875,16 @@ impl DaemonState {
             }
         }
 
-        None
+        // 3. Never silently drop reactive Notices (barriers, bubbles, coalesced faults) or
+        // TaskCompleted wakes to `None` (`#7 §3.2`, `F2-C4`): mint a tracked root provenance.
+        fallback_reactive_trigger.map(|root| CausalProvenance {
+            root_trigger_id: root.clone(),
+            causation_chain: vec![root],
+            wake_depth: 0,
+            no_recurse_inherited: false,
+            structural_chain: Vec::new(),
+            bubble_hops: 0,
+        })
     }
 
     /// Zero-token post-session telemetry hook invoked by `run_session_driver` after a turn finishes
@@ -905,6 +960,8 @@ impl DaemonState {
                 },
                 wake_depth: s.wake_depth.max(t.wake_depth),
                 no_recurse_inherited: s.no_recurse_inherited || t.no_recurse_inherited,
+                structural_chain: Vec::new(),
+                bubble_hops: 0,
             }),
             (Some(s), None) => Some(s),
             (None, Some(t)) => Some(t),
@@ -937,6 +994,8 @@ impl DaemonState {
                 causation_chain: vec![op_id.clone()],
                 wake_depth: 0,
                 no_recurse_inherited: false,
+                structural_chain: Vec::new(),
+                bubble_hops: 0,
             });
         let board_event = ReflectionBoardEvent {
             op_id: op_id.clone(),
@@ -1366,6 +1425,8 @@ impl DaemonState {
                 causation_chain: vec![trigger_id.clone()],
                 wake_depth: 0,
                 no_recurse_inherited: false,
+                structural_chain: Vec::new(),
+                bubble_hops: 0,
             },
         };
         if let Err(err) = self.append_board_event(&board_event).await {

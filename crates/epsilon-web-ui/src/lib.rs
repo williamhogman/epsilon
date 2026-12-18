@@ -397,6 +397,7 @@ mod tests {
             parent_id: None,
             ts_ms: 2_000,
             kind: EntryKind::ModelChange { model: cfg },
+            idempotency_key: None,
         };
         state.apply_server_frame(event_frame(
             1,
@@ -508,6 +509,7 @@ mod tests {
                 parent_id: None,
                 ts_ms: 1,
                 kind: EntryKind::SessionMeta(meta.clone()),
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e1"),
@@ -517,6 +519,7 @@ mod tests {
                     text: "Root prompt".to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e2"),
@@ -526,6 +529,7 @@ mod tests {
                     text: "Branch A".to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e3"),
@@ -535,6 +539,7 @@ mod tests {
                     text: "Branch B".to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
         ];
         state.hydrate_session(meta, SessionState::Idle, entries, 0);
@@ -599,6 +604,9 @@ mod tests {
                 depth: 0,
                 host_peer: None,
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         members.insert(
@@ -617,6 +625,9 @@ mod tests {
                 depth: 0,
                 host_peer: None,
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         members.insert(
@@ -635,6 +646,9 @@ mod tests {
                 depth: 0,
                 host_peer: None,
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
 
@@ -732,6 +746,9 @@ mod tests {
                     depth: 0,
                     host_peer: None,
                     ephemeral: false,
+                    dispatch_epoch: 0,
+                    fault_counters: Default::default(),
+                    disposition: None,
                 },
             );
         }
@@ -782,6 +799,9 @@ mod tests {
                 depth: 0,
                 host_peer: None,
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         let mut state = WebUiState::new();
@@ -859,6 +879,7 @@ mod tests {
                 usage: None,
                 finish_reason: Some("STOP".to_owned()),
             },
+            idempotency_key: None,
         };
         state.apply_server_frame(event_frame(
             50,
@@ -1068,6 +1089,7 @@ mod tests {
                 text: "Hello daemon".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         };
         let resp = ServerFrame::Response(RpcResponse::ok(
             reqs[0].id.clone(),
@@ -1284,6 +1306,7 @@ mod tests {
                 head_id: None,
                 ..initial_meta.clone()
             }),
+            idempotency_key: None,
         };
         let e2 = SessionEntry {
             id: EntryId::from("e2"),
@@ -1293,6 +1316,7 @@ mod tests {
                 text: "Before disconnect".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         };
         state.hydrate_session(
             initial_meta,
@@ -1312,6 +1336,7 @@ mod tests {
                 text: "Queued during disconnect".to_owned(),
                 mode: PromptMode::FollowUp,
             },
+            idempotency_key: None,
         };
         let e4 = SessionEntry {
             id: EntryId::from("e4"),
@@ -1330,6 +1355,7 @@ mod tests {
                 }),
                 finish_reason: Some("STOP".to_owned()),
             },
+            idempotency_key: None,
         };
 
         // Feed the EXACT `epsilon-daemon` `build_snapshot_consistent` JSON shape: NO `"meta"` key!
@@ -1402,6 +1428,9 @@ mod tests {
                 depth: 0,
                 host_peer: None,
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         let roster_a = SwarmRoster {
@@ -1541,6 +1570,7 @@ mod tests {
                         usage: Some(usage),
                         finish_reason: Some("STOP".to_owned()),
                     },
+                    idempotency_key: None,
                 },
             },
         ));
@@ -1599,6 +1629,7 @@ mod tests {
                     parent_id: Some(entry_id),
                     ts_ms: 1_100,
                     kind: EntryKind::ToolResult(tool_result.clone()),
+                    idempotency_key: None,
                 },
             },
         ));
@@ -1655,6 +1686,9 @@ mod tests {
                 last_board_seq: 0,
                 host_peer: None,
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         members.insert(
@@ -1673,6 +1707,9 @@ mod tests {
                 last_board_seq: 0,
                 host_peer: None,
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         // `parent` explicitly differs from `spawned_by`: `parent` MUST win.
@@ -1692,6 +1729,9 @@ mod tests {
                 last_board_seq: 0,
                 host_peer: None,
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         // Legacy member without `parent`: MUST fall back to `spawned_by`.
@@ -1711,6 +1751,9 @@ mod tests {
                 last_board_seq: 0,
                 host_peer: None,
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
 
@@ -2405,6 +2448,9 @@ mod tests {
                     depth: 0,
                     host_peer: None,
                     ephemeral: false,
+                    dispatch_epoch: 0,
+                    fault_counters: Default::default(),
+                    disposition: None,
                 },
             );
             SwarmRoster {
@@ -2601,6 +2647,9 @@ mod tests {
                 last_board_seq: 1,
                 host_peer: None,
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         local_members.insert(
@@ -2619,6 +2668,9 @@ mod tests {
                 last_board_seq: 1,
                 host_peer: Some(PeerId::from("peer-dev")),
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         let local_swarm = SwarmRoster {
@@ -2650,6 +2702,9 @@ mod tests {
                 last_board_seq: 0,
                 host_peer: None,
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         let remote_swarm = SwarmRoster {
@@ -2824,6 +2879,7 @@ mod tests {
                 text: "Remote GPU benchmark".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         };
         state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
             proxy_req.id.clone(),
@@ -3147,6 +3203,9 @@ mod tests {
                 last_board_seq: 0,
                 host_peer: None,
                 ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         let roster = SwarmRoster {
@@ -3698,6 +3757,9 @@ mod tests {
                 ephemeral: false,
                 depth: 0,
                 last_board_seq: 0,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         let local_self_host = SwarmRoster {
@@ -3730,6 +3792,9 @@ mod tests {
                 ephemeral: false,
                 depth: 0,
                 last_board_seq: 0,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         remote_members.insert(
@@ -3748,6 +3813,9 @@ mod tests {
                 ephemeral: false,
                 depth: 1,
                 last_board_seq: 0,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             },
         );
         let remote_self_host = SwarmRoster {
@@ -4159,6 +4227,7 @@ mod tests {
                         text: "Build the minimalist UI.".to_owned(),
                         mode: PromptMode::Normal,
                     },
+                    idempotency_key: None,
                 },
                 SessionEntry {
                     id: EntryId::from("e-2"),
@@ -4168,6 +4237,7 @@ mod tests {
                         text: "[System Notice (SwarmMention) from swarm:self-host/coordinator]\ninternal wakeup".to_owned(),
                         mode: PromptMode::Normal,
                     },
+                    idempotency_key: None,
                 },
             ],
             2,
@@ -5097,6 +5167,7 @@ mod tests {
                         usage: None,
                         finish_reason: Some("stop".to_owned()),
                     },
+                    idempotency_key: None,
                 },
             },
         ));
@@ -5678,6 +5749,7 @@ mod tests {
                 text: "hello A".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         };
         let e_a2 = SessionEntry {
             id: EntryId::from("ea2"),
@@ -5691,6 +5763,7 @@ mod tests {
                 usage: None,
                 finish_reason: None,
             },
+            idempotency_key: None,
         };
         let resp_a = RpcResponse::ok(
             open_a_req.id.clone(),
@@ -5733,6 +5806,7 @@ mod tests {
                 text: "hello B".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         };
         let resp_b = RpcResponse::ok(
             prefetch_b.id.clone(),
@@ -5837,6 +5911,7 @@ mod tests {
                 text: "initial".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         };
         state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
             pre_req.id.clone(),

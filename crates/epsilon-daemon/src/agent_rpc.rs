@@ -10,22 +10,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use epsilon_core::{
-    DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, DiscoveryConfig, ScopeStore,
-    USER_AGENT_AGENT_ID, build_agent_tree_from_records, discover_context,
+    BarrierEvaluation, BarrierStatus, BranchKey, BranchLatch, CausalSnapshot,
+    DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, DisarmReason, DiscoveryConfig, JoinPredicate,
+    ScopeStore, USER_AGENT_AGENT_ID, VictimRank, WaitRequirement, WfgNode,
+    build_agent_tree_from_records, detect_deadlocked_nodes, discover_context,
     format_boot_skills_prompt, resolve_boot_skills, user_agent_to_agent_record,
-    validate_spawn_provenance,
+    validate_non_human_wait_timeout, validate_reactive_hop, validate_spawn_provenance,
 };
 use epsilon_proto::{
-    AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, BootSkillSnapshot,
-    CausalProvenance, PeerId, ProjectSlug, RpcError, ScopeId, ScopeKind, SessionId, SkillNamespace,
-    SkillRef, SwarmId, SwarmMember,
+    AgentDisposition, AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode,
+    BootSkillSnapshot, BranchOutcome, CausalProvenance, PeerId, ProjectSlug, RpcError, ScopeId,
+    ScopeKind, SessionId, SkillNamespace, SkillRef, StructuralHopKey, SwarmId, SwarmMember,
+    WaitReason,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::SessionSummary;
 use crate::state::{
-    DaemonState, error_codes, map_core_err, map_serde_err, parse_optional_params, validate_id_slug,
+    ArmedBarrierRecord, CallerIdentity, CallerKind, DaemonState, error_codes, map_core_err,
+    map_serde_err, parse_optional_params, validate_id_slug,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -339,6 +343,12 @@ impl DaemonState {
             }
         };
 
+        // Server-side `EPSILON_CALLER_TOKEN` authentication (`#7 §3.2`, `F2-C4`):
+        // When an agent subprocess authenticates via `caller_token`, daemon IGNORES any
+        // client-supplied `raw_provenance` JSON parameter and enforces server-side provenance +
+        // `ScopeRecoveryBudgetState`.
+        let caller = self.resolve_caller_kind(&mut map)?;
+
         let explicit_kind: Option<AgentKind> = match map.remove("kind") {
             Some(raw_kind) => Some(serde_json::from_value(raw_kind).map_err(|err| {
                 RpcError::new(
@@ -374,6 +384,33 @@ impl DaemonState {
 
         match resolved_kind {
             AgentKind::Solo => {
+                let agent_authored_prov = match &caller {
+                    CallerKind::Agent(id) => {
+                        // F2-C4: strictly IGNORE any client-supplied provenance!
+                        let _ = map.remove("provenance");
+                        let trigger_op = extract_optional_string(&mut map, "trigger_op_id")?
+                            .unwrap_or_else(|| format!("agent-spawn:{}", self.clock().now_ms()));
+                        let req_no_recurse =
+                            extract_optional_bool(&mut map, "no_recurse")?.unwrap_or(false);
+                        let target_actor = map
+                            .get("name")
+                            .or_else(|| map.get("agent_name"))
+                            .and_then(Value::as_str)
+                            .map(|s| format!("solo:{s}"))
+                            .unwrap_or_else(|| format!("solo:{}", trigger_op));
+                        let prov = self
+                            .enforce_agent_spawn_provenance_and_budget(
+                                id,
+                                &trigger_op,
+                                &target_actor,
+                                DEFAULT_MAX_WAKE_DEPTH,
+                                req_no_recurse,
+                            )
+                            .await?;
+                        Some(prov)
+                    }
+                    CallerKind::HumanOperator => None,
+                };
                 if let Some(name_val) = map.remove("name") {
                     if !map.contains_key("agent_name") {
                         map.insert("agent_name".to_owned(), name_val.clone());
@@ -385,6 +422,18 @@ impl DaemonState {
                 let session_val = self.rpc_session_create(Value::Object(map)).await?;
                 let summary: SessionSummary =
                     serde_json::from_value(session_val.clone()).map_err(map_serde_err)?;
+                if let Some(ref prov) = agent_authored_prov {
+                    self.register_and_persist_session_provenance(
+                        summary.session_id.clone(),
+                        prov.clone(),
+                    )
+                    .await;
+                    {
+                        let mut scopes = self.scope_store().lock().await;
+                        scopes.set_agent_provenance(summary.session_id.as_str(), prov.clone());
+                    }
+                    self.persist_scope_store().await.map_err(map_core_err)?;
+                }
                 let agent = self
                     .find_agent(None, Some(&summary.session_id))
                     .await?
@@ -401,7 +450,8 @@ impl DaemonState {
                     let scopes = self.scope_store().lock().await;
                     (
                         scopes.agent_boot_skills(&agent.agent_id).to_vec(),
-                        scopes.agent_provenance(&agent.agent_id).cloned(),
+                        agent_authored_prov
+                            .or_else(|| scopes.agent_provenance(&agent.agent_id).cloned()),
                         scopes.agent_scope(&agent.agent_id).cloned(),
                     )
                 };
@@ -428,7 +478,7 @@ impl DaemonState {
                 }
                 Ok(Value::Object(out))
             }
-            AgentKind::SwarmMember => self.spawn_swarm_member_with_skills(map).await,
+            AgentKind::SwarmMember => self.spawn_swarm_member_with_skills(map, caller).await,
             AgentKind::UserAgent => {
                 // Support optional `skills`/`pinned_node` overrides while keeping PR-02 `user_agent.init` shim.
                 if let Some(pinned) = map.remove("pinned_node")
@@ -519,9 +569,17 @@ impl DaemonState {
     async fn spawn_swarm_member_with_skills(
         self: &Arc<Self>,
         mut map: Map<String, Value>,
+        caller: CallerKind,
     ) -> Result<Value, RpcError> {
         let parsed_skills = extract_optional_skills(&mut map)?;
-        let raw_provenance = extract_optional_provenance(&mut map)?;
+        let raw_provenance = match &caller {
+            // F2-C4: authenticated agent callers CANNOT supply or forge provenance!
+            CallerKind::Agent(_) => {
+                let _ = map.remove("provenance");
+                None
+            }
+            CallerKind::HumanOperator => extract_optional_provenance(&mut map)?,
+        };
         let raw_trigger_op = extract_optional_string(&mut map, "trigger_op_id")?;
         let raw_no_recurse = extract_optional_bool(&mut map, "no_recurse")?;
         let explicit_scope_id = extract_optional_string(&mut map, "scope_id")?;
@@ -588,21 +646,41 @@ impl DaemonState {
             || parsed_skills
                 .iter()
                 .any(|s| s.namespace == SkillNamespace::Builtin && s.name == "self-reflect");
-        let validated_prov: Option<CausalProvenance> =
-            if raw_provenance.is_some() || raw_trigger_op.is_some() || requested_no_recurse {
-                let trigger_id = raw_trigger_op.unwrap_or_else(|| "swarm-spawn".to_owned());
+        let validated_prov: Option<CausalProvenance> = match &caller {
+            CallerKind::Agent(id) => {
+                let member_name = map.get("name").and_then(Value::as_str).unwrap_or("worker");
+                let trigger_id = raw_trigger_op.unwrap_or_else(|| {
+                    format!("swarm-spawn:{}:{}", member_name, self.clock().now_ms())
+                });
+                let target_actor = format!("member:{member_name}");
                 Some(
-                    validate_spawn_provenance(
-                        raw_provenance.as_ref(),
+                    self.enforce_agent_spawn_provenance_and_budget(
+                        id,
                         &trigger_id,
+                        &target_actor,
                         max_wake_depth,
                         requested_no_recurse,
                     )
-                    .map_err(map_core_err)?,
+                    .await?,
                 )
-            } else {
-                None
-            };
+            }
+            CallerKind::HumanOperator => {
+                if raw_provenance.is_some() || raw_trigger_op.is_some() || requested_no_recurse {
+                    let trigger_id = raw_trigger_op.unwrap_or_else(|| "swarm-spawn".to_owned());
+                    Some(
+                        validate_spawn_provenance(
+                            raw_provenance.as_ref(),
+                            &trigger_id,
+                            max_wake_depth,
+                            requested_no_recurse,
+                        )
+                        .map_err(map_core_err)?,
+                    )
+                } else {
+                    None
+                }
+            }
+        };
 
         let boot_snapshots: Vec<BootSkillSnapshot> = if parsed_skills.is_empty() {
             Vec::new()
@@ -665,6 +743,13 @@ impl DaemonState {
                 )
             })?;
 
+        if let Some(ref prov) = validated_prov {
+            self.register_and_persist_session_provenance(
+                first_member.session_id.clone(),
+                prov.clone(),
+            )
+            .await;
+        }
         if !boot_snapshots.is_empty() || validated_prov.is_some() || explicit_scope_id.is_some() {
             {
                 let mut scopes = self.scope_store().lock().await;
@@ -702,6 +787,339 @@ impl DaemonState {
         Ok(Value::Object(out))
     }
 
+    /// Server-side agent spawn provenance & `ScopeRecoveryBudgetState` gate (`#7 §3.2`, `F2-C4`).
+    pub(crate) async fn enforce_agent_spawn_provenance_and_budget(
+        &self,
+        caller: &CallerIdentity,
+        trigger_id: &str,
+        target_actor: &str,
+        max_wake_depth: u32,
+        requested_no_recurse: bool,
+    ) -> Result<CausalProvenance, RpcError> {
+        let parent_prov = self
+            .resolve_authoritative_provenance(&caller.session_id)
+            .await
+            .unwrap_or_else(|| CausalProvenance {
+                root_trigger_id: format!("session:{}", caller.session_id.as_str()),
+                causation_chain: vec![format!("session:{}", caller.session_id.as_str())],
+                wake_depth: 0,
+                no_recurse_inherited: false,
+                structural_chain: vec![StructuralHopKey::new(
+                    caller.scope_id.clone(),
+                    caller
+                        .member_name
+                        .as_deref()
+                        .map(|m| format!("member:{m}"))
+                        .unwrap_or_else(|| format!("session:{}", caller.session_id.as_str())),
+                )],
+                bubble_hops: 0,
+            });
+
+        // Validate provenance hop FIRST so rejected calls never mutate/consume scope budget!
+        let target_hop = StructuralHopKey::new(caller.scope_id.clone(), target_actor.to_owned());
+        let child_prov = validate_reactive_hop(
+            &parent_prov,
+            trigger_id,
+            target_hop,
+            max_wake_depth,
+            0,
+            false,
+            requested_no_recurse,
+        )
+        .map_err(map_core_err)?;
+
+        self.check_and_record_scope_spawn_budget(&caller.scope_id, &parent_prov.root_trigger_id)
+            .map_err(map_core_err)?;
+
+        Ok(child_prov)
+    }
+
+    /// Arm a Wait/Block barrier subscription with server-side `EPSILON_CALLER_TOKEN` auth,
+    /// mandatory finite `expires_at_ms` on non-human waits (`SiblingHandoff` / `ExternalEvent`),
+    /// online Bracha-Toueg WFG admission check, and synchronous pre-latch check (`#7 §1.2`,
+    /// `§2.2`, `F2-C2`, `F2-C5`, `F2-C6`, `INT-F2-04`).
+    pub async fn rpc_wait_arm(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+        let mut map = match params {
+            Value::Object(map) => map,
+            _ => {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "wait.arm params must be a JSON object",
+                ));
+            }
+        };
+        let caller = self.resolve_caller_kind(&mut map)?;
+        // F2-C4: ignore any client-supplied provenance from authenticated agents.
+        if matches!(caller, CallerKind::Agent(_)) {
+            let _ = map.remove("provenance");
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct WaitArmParams {
+            subscription_id: String,
+            #[serde(default)]
+            scope_id: Option<ScopeId>,
+            #[serde(default)]
+            owner_session_id: Option<SessionId>,
+            #[serde(default)]
+            owner_member: Option<String>,
+            wait_reason: WaitReason,
+            predicate: JoinPredicate,
+            #[serde(default)]
+            initial_latches: BTreeMap<BranchKey, BranchOutcome>,
+            #[serde(default)]
+            human_card_ids: BTreeSet<String>,
+            #[serde(default)]
+            expires_at_ms: Option<u64>,
+            #[serde(default)]
+            no_timeout: bool,
+            #[serde(default)]
+            once: Option<bool>,
+            #[serde(default)]
+            wait_rank: Option<VictimRank>,
+        }
+
+        let parsed: WaitArmParams = serde_json::from_value(Value::Object(map)).map_err(|err| {
+            RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("invalid wait.arm params: {err}"),
+            )
+        })?;
+        validate_id_slug("subscription_id", &parsed.subscription_id)?;
+
+        let (scope_id, owner_session_id, owner_member) = match caller {
+            CallerKind::Agent(id) => (
+                parsed.scope_id.unwrap_or(id.scope_id),
+                id.session_id,
+                parsed.owner_member.or(id.member_name),
+            ),
+            CallerKind::HumanOperator => {
+                let sid = parsed.owner_session_id.ok_or_else(|| {
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "wait.arm requires 'owner_session_id' when called without caller_token",
+                    )
+                })?;
+                let scope = parsed
+                    .scope_id
+                    .unwrap_or_else(|| ScopeId::from(DEFAULT_MESH_SCOPE_ID));
+                (scope, sid, parsed.owner_member)
+            }
+        };
+
+        let now_ms = self.clock().now_ms();
+        let timeout_policy = self.non_human_wait_timeout_policy();
+        let resolved_expires_at_ms = validate_non_human_wait_timeout(
+            &parsed.wait_reason,
+            parsed.expires_at_ms,
+            now_ms,
+            parsed.no_timeout,
+            &timeout_policy,
+        )
+        .map_err(map_core_err)?;
+
+        let mut latches = BTreeMap::new();
+        for branch in parsed.predicate.branches() {
+            if let Some(outcome) = parsed.initial_latches.get(branch) {
+                latches.insert(
+                    branch.clone(),
+                    BranchLatch::Settled {
+                        outcome: outcome.clone(),
+                        settled_by_op_id: format!("prelatch:{}", parsed.subscription_id),
+                        settled_lamport_ts: 0,
+                        settled_author_peer: None,
+                    },
+                );
+            } else {
+                latches.insert(branch.clone(), BranchLatch::Pending);
+            }
+        }
+
+        // Pre-latch rule (#7 §1.2A): if already satisfied, return synchronously without arming.
+        if let BarrierEvaluation::Ready { outcome } =
+            parsed.predicate.evaluate(&latches, &parsed.human_card_ids)
+        {
+            return Ok(json!({
+                "armed": false,
+                "ready": true,
+                "subscription_id": parsed.subscription_id,
+                "expires_at_ms": resolved_expires_at_ms,
+                "outcome": outcome,
+            }));
+        }
+
+        // Online Bracha-Toueg WFG admission check (`#7 §2.2 #1`, `F2-C5`, `F2-C6`).
+        let wait_rank = parsed.wait_rank.unwrap_or(match parsed.wait_reason {
+            WaitReason::SiblingHandoff => VictimRank::SiblingHandoff,
+            WaitReason::Compound => VictimRank::Compound,
+            _ => VictimRank::ExplicitChild,
+        });
+        let owner_node = WfgNode::agent(
+            scope_id.clone(),
+            owner_member
+                .clone()
+                .unwrap_or_else(|| owner_session_id.as_str().to_owned()),
+        );
+        let candidate_req = build_wait_requirement(
+            &scope_id,
+            &parsed.subscription_id,
+            wait_rank,
+            now_ms,
+            &parsed.predicate,
+            &latches,
+            &parsed.human_card_ids,
+        );
+
+        let mut all_nodes = BTreeSet::new();
+        let mut wait_reqs = BTreeMap::new();
+        {
+            let guard = self.active_barriers_snapshot();
+            for existing in guard.values() {
+                if existing.scope_id != scope_id || !existing.status.is_armed() {
+                    continue;
+                }
+                let node = WfgNode::agent(
+                    existing.scope_id.clone(),
+                    existing
+                        .owner_member
+                        .clone()
+                        .unwrap_or_else(|| existing.owner_session_id.as_str().to_owned()),
+                );
+                let req = build_wait_requirement(
+                    &existing.scope_id,
+                    &existing.subscription_id,
+                    existing.wait_rank,
+                    existing.armed_lamport_ts,
+                    &existing.predicate,
+                    &existing.latches,
+                    &existing.human_card_ids,
+                );
+                all_nodes.insert(node.clone());
+                for t in &req.pending_targets {
+                    all_nodes.insert(t.clone());
+                }
+                wait_reqs.insert(node, req);
+            }
+        }
+        all_nodes.insert(owner_node.clone());
+        for t in &candidate_req.pending_targets {
+            all_nodes.insert(t.clone());
+        }
+        wait_reqs.insert(owner_node, candidate_req);
+
+        let deadlocked = detect_deadlocked_nodes(&all_nodes, &wait_reqs);
+        if !deadlocked.is_empty() {
+            let names: Vec<String> = deadlocked.iter().map(WfgNode::canonical_key).collect();
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "deadlock detected on wait.arm across {} node(s): [{}] (F2-C5/F2-C6)",
+                    names.len(),
+                    names.join(", ")
+                ),
+            ));
+        }
+
+        let record = ArmedBarrierRecord {
+            subscription_id: parsed.subscription_id.clone(),
+            scope_id,
+            owner_session_id: owner_session_id.clone(),
+            owner_member,
+            wait_reason: parsed.wait_reason.clone(),
+            wait_rank,
+            predicate: parsed.predicate,
+            latches,
+            human_card_ids: parsed.human_card_ids,
+            armed_snapshot: CausalSnapshot::default(),
+            armed_lamport_ts: now_ms,
+            armed_author_peer: PeerId::from("local"),
+            expires_at_ms: resolved_expires_at_ms,
+            once: parsed.once.unwrap_or(true),
+            status: BarrierStatus::Armed,
+        };
+        self.insert_armed_barrier(record);
+        self.set_session_disposition(
+            &owner_session_id,
+            AgentDisposition::Waiting {
+                reason: parsed.wait_reason,
+            },
+        );
+
+        Ok(json!({
+            "armed": true,
+            "ready": false,
+            "subscription_id": parsed.subscription_id,
+            "expires_at_ms": resolved_expires_at_ms,
+        }))
+    }
+
+    /// Resume a `SuspendedBySteer` barrier back to `Armed` (`#7 §1.4` T12, `F2-H2`).
+    pub async fn rpc_wait_resume(
+        self: &Arc<Self>,
+        subscription_id: &str,
+    ) -> Result<Value, RpcError> {
+        let resumed = self.resume_suspended_barrier(subscription_id);
+        if !resumed {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("barrier '{subscription_id}' is not suspended by steer"),
+            ));
+        }
+        Ok(json!({
+            "subscription_id": subscription_id,
+            "status": "armed",
+        }))
+    }
+
+    /// Cancel an armed or suspended barrier (`#7 §1.4` T12).
+    pub async fn rpc_wait_cancel(
+        self: &Arc<Self>,
+        subscription_id: &str,
+    ) -> Result<Value, RpcError> {
+        let cancelled = self.disarm_barrier(subscription_id, DisarmReason::Cancelled);
+        if !cancelled {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("barrier '{subscription_id}' not found"),
+            ));
+        }
+        Ok(json!({
+            "subscription_id": subscription_id,
+            "status": "disarmed",
+            "reason": "cancelled",
+        }))
+    }
+
+    /// Agent-callable disposition update failing closed on daemon-only `Faulted` (`#7 §1.4`,
+    /// `PR-08`).
+    pub async fn rpc_agent_set_disposition(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        disposition: AgentDisposition,
+    ) -> Result<Value, RpcError> {
+        if disposition.is_faulted() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "AgentDisposition::Faulted is daemon-only and forbidden from agent RPCs (PR-08)",
+            ));
+        }
+        if self
+            .session_disposition(session_id)
+            .is_some_and(|cur| cur.is_terminal())
+            && !disposition.is_terminal()
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("session '{session_id}' is in an absorbing terminal disposition (INV-W2)"),
+            ));
+        }
+        self.set_session_disposition(session_id, disposition.clone());
+        Ok(json!({
+            "session_id": session_id,
+            "disposition": disposition,
+        }))
+    }
+
     async fn find_agent(
         &self,
         agent_id: Option<&str>,
@@ -712,6 +1130,61 @@ impl DaemonState {
             agent_id.is_none_or(|id| agent.agent_id == id)
                 && session_id.is_none_or(|sid| &agent.session_id == sid)
         }))
+    }
+}
+
+pub(crate) fn build_wait_requirement(
+    scope_id: &ScopeId,
+    subscription_id: &str,
+    wait_rank: VictimRank,
+    armed_lamport_ts: u64,
+    predicate: &JoinPredicate,
+    latches: &BTreeMap<BranchKey, BranchLatch>,
+    human_card_ids: &BTreeSet<String>,
+) -> WaitRequirement {
+    let mut pending_targets = BTreeSet::new();
+    for branch in predicate.branches() {
+        if latches.get(branch).is_some_and(BranchLatch::is_settled) {
+            continue;
+        }
+        let target_node = match branch {
+            BranchKey::Child { member, .. } => WfgNode::agent(scope_id.clone(), member.clone()),
+            BranchKey::SiblingHandoff { sibling, .. } => {
+                WfgNode::agent(scope_id.clone(), sibling.clone())
+            }
+            BranchKey::Card { card_id } => {
+                if human_card_ids.contains(card_id) {
+                    WfgNode::Sink(epsilon_core::SinkKind::HumanCard {
+                        card_id: card_id.as_str().into(),
+                    })
+                } else {
+                    WfgNode::card(card_id.as_str())
+                }
+            }
+            BranchKey::External { source, topic, .. } => {
+                WfgNode::Sink(epsilon_core::SinkKind::ExternalEvent {
+                    source: source.clone(),
+                    topic: topic.clone(),
+                })
+            }
+        };
+        pending_targets.insert(target_node);
+    }
+
+    let remaining_needed = match predicate.evaluate(latches, human_card_ids) {
+        BarrierEvaluation::Pending {
+            remaining_needed, ..
+        } => remaining_needed,
+        BarrierEvaluation::Ready { .. } => 0,
+    };
+
+    WaitRequirement {
+        subscription_id: subscription_id.to_owned(),
+        wait_rank,
+        armed_lamport_ts,
+        armed_author_peer: PeerId::from("local"),
+        remaining_needed,
+        pending_targets,
     }
 }
 
@@ -1162,6 +1635,8 @@ mod tests {
             causation_chain: vec!["op-b".to_owned()],
             wake_depth: 1,
             no_recurse_inherited: true,
+            structural_chain: Vec::new(),
+            bubble_hops: 0,
         };
         let cycle_resp = state
             .handle_request(RpcRequest::new(
@@ -1185,6 +1660,8 @@ mod tests {
             causation_chain: vec!["op-1".into(), "op-2".into(), "op-3".into(), "op-4".into()],
             wake_depth: DEFAULT_MAX_WAKE_DEPTH,
             no_recurse_inherited: false,
+            structural_chain: Vec::new(),
+            bubble_hops: 0,
         };
         let depth_resp = state
             .handle_request(RpcRequest::new(

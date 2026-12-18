@@ -362,6 +362,7 @@ fn select_lossless_compaction_replaces_idx_forward_advances_or_noops_when_cannot
         parent_id: parent.map(EntryId::from),
         ts_ms: 1,
         kind,
+        idempotency_key: None,
     };
     let meta = || {
         EntryKind::SessionMeta(SessionMeta {
@@ -528,6 +529,7 @@ async fn last_assistant_prompt_tokens_stops_scanning_at_compaction_node() {
             text: "hi".to_owned(),
             mode: PromptMode::Normal,
         },
+        idempotency_key: None,
     };
     let a1 = SessionEntry {
         id: EntryId::from("ent-a1"),
@@ -546,6 +548,7 @@ async fn last_assistant_prompt_tokens_stops_scanning_at_compaction_node() {
                 ..TokenUsage::default()
             }),
         },
+        idempotency_key: None,
     };
     let c1 = SessionEntry {
         id: EntryId::from("ent-c1"),
@@ -555,6 +558,7 @@ async fn last_assistant_prompt_tokens_stops_scanning_at_compaction_node() {
             summary: "compacted".to_owned(),
             replaces_through_id: u1.id.clone(),
         },
+        idempotency_key: None,
     };
     for entry in [&u1, &a1, &c1] {
         let line = serde_json::to_string(entry).unwrap();
@@ -590,6 +594,7 @@ async fn last_assistant_prompt_tokens_stops_scanning_at_compaction_node() {
                 ..TokenUsage::default()
             }),
         },
+        idempotency_key: None,
     };
     state
         .fs

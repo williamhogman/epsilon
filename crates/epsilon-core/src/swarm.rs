@@ -791,6 +791,9 @@ impl SwarmManager {
             last_board_seq: 0,
             host_peer: None,
             ephemeral: false,
+            dispatch_epoch: 0,
+            fault_counters: Default::default(),
+            disposition: None,
         };
 
         let mut members = BTreeMap::new();
@@ -828,6 +831,7 @@ impl SwarmManager {
                 is_reflector: false,
                 direnv_mode: None,
             }),
+            idempotency_key: None,
         })?;
         let coord_session_path = Self::session_path_for(&swarm_dir, COORDINATOR_NAME);
         deps.fs
@@ -953,6 +957,9 @@ impl SwarmManager {
             last_board_seq: 0,
             host_peer: None,
             ephemeral: false,
+            dispatch_epoch: 0,
+            fault_counters: Default::default(),
+            disposition: None,
         };
 
         let mut members = BTreeMap::new();
@@ -1642,6 +1649,9 @@ impl SwarmManager {
                 last_board_seq: self.last_seq,
                 host_peer: None,
                 ephemeral: req.ephemeral,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
             };
 
             if req.workspace_mode != WorkspaceMode::Inherit {
@@ -1732,6 +1742,9 @@ impl SwarmManager {
             last_board_seq: self.last_seq,
             host_peer: Some(host_peer),
             ephemeral: false,
+            dispatch_epoch: 0,
+            fault_counters: Default::default(),
+            disposition: None,
         };
 
         self.roster
@@ -1902,6 +1915,7 @@ impl SwarmManager {
             kind: EntryKind::ModelChange {
                 model: model.clone(),
             },
+            idempotency_key: None,
         };
         tree.validate_append(&entry)?;
         let line = serde_json::to_string(&entry)
@@ -2230,6 +2244,152 @@ impl SwarmManager {
             mon.waiting_since_ms = None;
         }
         self.persist_roster().await?;
+        Ok(())
+    }
+
+    /// Disposition-preserving cold-boot swarm recovery (`#7 §1.4` T14, `#7 §4.2 #1`).
+    ///
+    /// Preserves persisted `AgentDisposition` (`Waiting`, `Blocked`, `Idle`, `Faulted`, `Stopped`,
+    /// `Killed`) instead of clobbering them to `Stopped`, while transitioning any member persisted
+    /// as `Working` (without a live driver) to `Faulted(RuntimeDaemonCrash)` and bumping
+    /// `fault_epoch += 1`. Legacy `MemberState` still transitions non-killed members to `Stopped`
+    /// for PR-02 backwards compatibility with legacy callers.
+    pub async fn reload_recover_dispositions(&mut self) -> CoreResult<()> {
+        let names: Vec<String> = self.roster.members.keys().cloned().collect();
+        for name in names {
+            let mut emit_stopped = false;
+            if let Some(member) = self.roster.members.get_mut(&name) {
+                let recovered_disposition = match member.disposition.take() {
+                    Some(epsilon_proto::AgentDisposition::Working) => {
+                        let next_epoch = member.fault_counters.fault_epoch.saturating_add(1);
+                        member.fault_counters.fault_epoch = next_epoch;
+                        epsilon_proto::AgentDisposition::Faulted {
+                            class: epsilon_proto::FaultClass::RuntimeDaemonCrash,
+                            summary: "daemon restarted while turn was active".to_owned(),
+                            side_effect_safety: epsilon_proto::SideEffectSafety::Unknown,
+                            recoverable: true,
+                            fault_epoch: next_epoch,
+                        }
+                    }
+                    Some(preserved) => preserved,
+                    None => match member.state {
+                        MemberState::Killed => epsilon_proto::AgentDisposition::Killed {
+                            reason: "persisted killed".to_owned(),
+                        },
+                        MemberState::Stopped => epsilon_proto::AgentDisposition::Stopped {
+                            reason: "persisted stopped".to_owned(),
+                        },
+                        MemberState::Waiting => epsilon_proto::AgentDisposition::Idle {
+                            implicit: true,
+                            summary: None,
+                        },
+                        MemberState::Working => {
+                            let next_epoch = member.fault_counters.fault_epoch.saturating_add(1);
+                            member.fault_counters.fault_epoch = next_epoch;
+                            epsilon_proto::AgentDisposition::Faulted {
+                                class: epsilon_proto::FaultClass::RuntimeDaemonCrash,
+                                summary: "daemon restarted while turn was active".to_owned(),
+                                side_effect_safety: epsilon_proto::SideEffectSafety::Unknown,
+                                recoverable: true,
+                                fault_epoch: next_epoch,
+                            }
+                        }
+                    },
+                };
+                member.disposition = Some(recovered_disposition);
+                if member.state != MemberState::Killed {
+                    member.state = MemberState::Stopped;
+                    emit_stopped = true;
+                }
+            }
+            if emit_stopped {
+                self.emit(DaemonEvent::MemberStateChanged {
+                    swarm_id: self.roster.swarm_id.clone(),
+                    member: name,
+                    state: MemberState::Stopped,
+                });
+            }
+        }
+        if let Some(ref mut mon) = self.stall_monitor {
+            mon.waiting_since_ms = None;
+        }
+        self.persist_roster().await?;
+        Ok(())
+    }
+
+    /// Persist canonical [`AgentDisposition`] for `member_name`, bumping `dispatch_epoch` on every
+    /// transition into `Working` (`#7 §1.2B`, T1) and `fault_epoch` / `block_epoch` when entering
+    /// `Faulted` or parent-triage `Blocked` (`#7 §3.1`, T3).
+    pub async fn set_member_disposition(
+        &mut self,
+        member_name: &str,
+        disposition: epsilon_proto::AgentDisposition,
+    ) -> CoreResult<u64> {
+        let member = self
+            .roster
+            .members
+            .get_mut(member_name)
+            .ok_or_else(|| CoreError::NotFound(format!("swarm member '{member_name}'")))?;
+        if member
+            .disposition
+            .as_ref()
+            .is_some_and(epsilon_proto::AgentDisposition::is_terminal)
+            && !disposition.is_terminal()
+        {
+            return Err(CoreError::InvalidState(format!(
+                "swarm member '{member_name}' is in absorbing terminal disposition and cannot transition"
+            )));
+        }
+        match &disposition {
+            epsilon_proto::AgentDisposition::Working => {
+                member.dispatch_epoch = member.dispatch_epoch.saturating_add(1);
+                member.state = MemberState::Working;
+            }
+            epsilon_proto::AgentDisposition::Faulted { fault_epoch, .. } => {
+                let next = (*fault_epoch).max(member.fault_counters.fault_epoch.saturating_add(1));
+                member.fault_counters.fault_epoch = next;
+                member.state = MemberState::Waiting;
+            }
+            epsilon_proto::AgentDisposition::Blocked { reason } => {
+                if reason.needs_parent_triage() {
+                    member.fault_counters.block_epoch =
+                        member.fault_counters.block_epoch.saturating_add(1);
+                }
+                member.state = MemberState::Waiting;
+            }
+            epsilon_proto::AgentDisposition::Waiting { .. }
+            | epsilon_proto::AgentDisposition::Idle { .. } => {
+                member.state = MemberState::Waiting;
+            }
+            epsilon_proto::AgentDisposition::Stopped { .. } => {
+                member.state = MemberState::Stopped;
+            }
+            epsilon_proto::AgentDisposition::Killed { .. } => {
+                member.state = MemberState::Killed;
+            }
+        }
+        let epoch = member.dispatch_epoch;
+        member.disposition = Some(disposition);
+        self.persist_roster().await?;
+        Ok(epoch)
+    }
+
+    /// Durably advance `fault_acked_epoch` (and `block_acked_epoch` if needed) for a child member
+    /// once its fault wave has been committed to a live parent (`#7 §3.1 Rule 2`).
+    pub async fn ack_member_fault_epoch(
+        &mut self,
+        member_name: &str,
+        acked_fault_epoch: u64,
+    ) -> CoreResult<()> {
+        let member = self
+            .roster
+            .members
+            .get_mut(member_name)
+            .ok_or_else(|| CoreError::NotFound(format!("swarm member '{member_name}'")))?;
+        if acked_fault_epoch > member.fault_counters.fault_acked_epoch {
+            member.fault_counters.fault_acked_epoch = acked_fault_epoch;
+            self.persist_roster().await?;
+        }
         Ok(())
     }
 
@@ -4022,6 +4182,7 @@ impl SwarmManager {
                 is_reflector: false,
                 direnv_mode: self.direnv_mode,
             }),
+            idempotency_key: None,
         })?;
 
         if !brief.trim().is_empty() {
@@ -4034,6 +4195,7 @@ impl SwarmManager {
                     text: brief.to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             })?;
         }
         Ok(tree)
@@ -4096,6 +4258,7 @@ impl SwarmManager {
                 kind: EntryKind::ModelChange {
                     model: model.clone(),
                 },
+                idempotency_key: None,
             })?;
         }
 
@@ -4109,6 +4272,7 @@ impl SwarmManager {
                     text: brief.to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             })?;
         }
         Ok(cloned)

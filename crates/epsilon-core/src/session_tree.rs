@@ -21,6 +21,7 @@ pub struct SessionTree {
     entries: BTreeMap<EntryId, SessionEntry>,
     order: Vec<EntryId>,
     head_id: Option<EntryId>,
+    idempotency_keys: BTreeSet<String>,
 }
 
 impl SessionTree {
@@ -93,6 +94,12 @@ impl SessionTree {
         self.order.is_empty()
     }
 
+    /// Returns `true` iff any committed entry in this session tree carries `idempotency_key == Some(key)`
+    /// (`#7 §1.3`, `F2-C3`, `F2-C8`).
+    pub fn contains_idempotency_key(&self, key: &str) -> bool {
+        self.idempotency_keys.contains(key)
+    }
+
     /// Validate that `entry` can be appended to this tree without mutating state.
     ///
     /// Fails closed on empty or duplicate IDs, missing parents, non-root entries missing
@@ -154,10 +161,27 @@ impl SessionTree {
     pub fn append(&mut self, entry: SessionEntry) -> CoreResult<&SessionEntry> {
         self.validate_append(&entry)?;
         let id = entry.id.clone();
+        if let Some(ref key) = entry.idempotency_key
+            && !key.is_empty()
+        {
+            self.idempotency_keys.insert(key.clone());
+        }
         self.entries.insert(id.clone(), entry);
         self.order.push(id.clone());
         self.head_id = Some(id.clone());
         self.entries.get(&id).ok_or(CoreError::EntryNotFound(id))
+    }
+
+    /// Idempotently append `entry`: if `entry.idempotency_key` is `Some(k)` and already present
+    /// in this tree, returns `Ok(None)` without mutating history (`F2-C3`, `F2-C8`).
+    pub fn append_idempotent(&mut self, entry: SessionEntry) -> CoreResult<Option<&SessionEntry>> {
+        if let Some(ref key) = entry.idempotency_key
+            && !key.is_empty()
+            && self.idempotency_keys.contains(key)
+        {
+            return Ok(None);
+        }
+        self.append(entry).map(Some)
     }
 
     fn is_on_ancestor_chain(&self, start: Option<&EntryId>, target: &EntryId) -> CoreResult<bool> {
@@ -370,6 +394,7 @@ mod tail_tests {
                     text: format!("msg {i}"),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             })
             .expect("append");
             prev = Some(id);
