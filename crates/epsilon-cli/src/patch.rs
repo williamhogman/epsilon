@@ -238,6 +238,22 @@ const RAW_REPLACE_MARKER: &str = ">>>>>>> REPLACE";
 const HASHLINE_END_MARKER: &str = "END";
 const HASHLINE_ALT_END_MARKER: &str = ">>>>>>> END";
 
+const RAW_CONFLICT_MARKER_HINT: &str = "use JSON stdin (`{\"file\":\"<path>\",\"edits\":[{\"old\":\"...\",\"new\":\"...\"}]}`) or `--file <path> --old <old> --new <new>` when editing files containing literal conflict or patch markers (`<<<<<<<`, `=======`, `>>>>>>>`)";
+
+/// Returns `true` for column-0 git merge-conflict opening markers (`<<<<<<<` or
+/// `<<<<<<< <label>`, including nested `<<<<<<< SEARCH` variants).
+fn is_conflict_start_marker(line: &str) -> bool {
+    line.strip_prefix("<<<<<<<")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// Returns `true` for column-0 git merge-conflict closing markers (`>>>>>>>` or
+/// `>>>>>>> <label>`, including nested `>>>>>>> REPLACE` variants).
+fn is_conflict_end_marker(line: &str) -> bool {
+    line.strip_prefix(">>>>>>>")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
 const MAX_NEAR_MISS_FILE_LINES: usize = 20_000;
 const MAX_NEAR_MISS_OLD_LINES: usize = 200;
 const MAX_NEAR_MISS_DIFF_LINES: usize = 24;
@@ -301,6 +317,16 @@ pub fn parse_stdin_spec(raw: &str) -> PatchResult<Vec<FileEdit>> {
 }
 
 /// Parse one or more raw multiline delimited SEARCH/REPLACE and/or hashline blocks fail-closed (`PR-08`).
+///
+/// Structural fail-closed invariants for raw `SEARCH/REPLACE` blocks:
+/// - Every block between `<<<<<<< SEARCH` and `>>>>>>> REPLACE` must contain strictly one
+///   `=======` divider line (`0` or `>= 2` fails closed, matching `trim_end_matches([' ', '\t'])`
+///   consistently so trailing spaces/tabs cannot bypass delimiter checks).
+/// - Neither `SEARCH` nor `REPLACE` payloads may contain nested `<<<<<<< SEARCH` /
+///   `>>>>>>> REPLACE` delimiters or column-0 git merge-conflict markers (`<<<<<<<`,
+///   `<<<<<<< <ref>`, `>>>>>>>`, `>>>>>>> <ref>`).
+/// - All blocks in the input are parsed and validated before any [`FileEdit`] is returned or any
+///   file is written on disk.
 pub fn parse_raw_block_spec(raw: &str) -> PatchResult<Vec<FileEdit>> {
     enum State<'a> {
         Header,
@@ -318,6 +344,7 @@ pub fn parse_raw_block_spec(raw: &str) -> PatchResult<Vec<FileEdit>> {
             line_range: Option<(usize, usize)>,
             strict: bool,
             start_line: usize,
+            divider_line: usize,
             old: String,
             replace_lines: Vec<(&'a str, &'a str)>,
         },
@@ -354,120 +381,124 @@ pub fn parse_raw_block_spec(raw: &str) -> PatchResult<Vec<FileEdit>> {
             (raw_line, "")
         };
 
+        let trimmed_end = body.trim_end_matches([' ', '\t']);
+
         state = match state {
             State::Header => {
                 if body.trim().is_empty() {
                     State::Header
-                } else {
-                    let trimmed_end = body.trim_end_matches([' ', '\t']);
-                    if trimmed_end == RAW_SEARCH_MARKER {
-                        let Some(file) = current_file.clone() else {
-                            return Err(PatchError::InvalidSpec(format!(
-                                "line {line_no}: missing 'FILE: <path>' header before '{RAW_SEARCH_MARKER}'"
-                            )));
-                        };
-                        let replace_all = pending_replace_all.take().unwrap_or(false);
-                        let line_range = pending_line_range.take();
-                        let strict = pending_strict.take().unwrap_or(false);
-                        has_unconsumed_header = false;
-                        State::Search {
-                            file,
-                            replace_all,
-                            line_range,
-                            strict,
-                            start_line: line_no,
-                            search_lines: Vec::new(),
-                        }
-                    } else if let Some(directive) =
-                        try_parse_hashline_directive(trimmed_end, line_no)?
-                    {
-                        let Some(file) = current_file.clone() else {
-                            return Err(PatchError::InvalidSpec(format!(
-                                "line {line_no}: missing 'FILE: <path>' header before hashline directive '{trimmed_end}'"
-                            )));
-                        };
-                        if pending_replace_all.is_some()
-                            || pending_line_range.is_some()
-                            || pending_strict.is_some()
-                        {
-                            return Err(PatchError::InvalidSpec(format!(
-                                "line {line_no}: 'LINES:', 'STRICT:', and 'replace_all:' headers apply only to '{RAW_SEARCH_MARKER}' blocks, not hashline directives"
-                            )));
-                        }
-                        has_unconsumed_header = false;
-                        match directive {
-                            ParsedHashlineDirective::Replace { start, end } => {
-                                State::HashlineReplace {
-                                    file,
-                                    start,
-                                    end,
-                                    start_line: line_no,
-                                    lines: Vec::new(),
-                                }
-                            }
-                            ParsedHashlineDirective::InsertAfter { anchor } => {
-                                State::HashlineInsertAfter {
-                                    file,
-                                    anchor,
-                                    start_line: line_no,
-                                    lines: Vec::new(),
-                                }
-                            }
-                            ParsedHashlineDirective::Delete { start, end } => {
-                                edits.push(FileEdit {
-                                    file,
-                                    old: String::new(),
-                                    new: String::new(),
-                                    replace_all: false,
-                                    line_range: None,
-                                    strict: false,
-                                    hashline: Some(HashlineOp::Delete { start, end }),
-                                });
-                                State::Header
-                            }
-                        }
-                    } else if let Some((key, val)) = body.split_once(':') {
-                        match key.trim().to_ascii_lowercase().as_str() {
-                            "file" => {
-                                let path_str = val.trim();
-                                if path_str.is_empty() {
-                                    return Err(PatchError::InvalidSpec(format!(
-                                        "line {line_no}: empty path in 'FILE:' header"
-                                    )));
-                                }
-                                current_file = Some(PathBuf::from(path_str));
-                                has_unconsumed_header = true;
-                                State::Header
-                            }
-                            "replace_all" | "replace-all" => {
-                                let parsed_bool = parse_bool_header(val, "replace_all", line_no)?;
-                                pending_replace_all = Some(parsed_bool);
-                                has_unconsumed_header = true;
-                                State::Header
-                            }
-                            "lines" => {
-                                let range = parse_lines_header(val, line_no)?;
-                                pending_line_range = Some(range);
-                                has_unconsumed_header = true;
-                                State::Header
-                            }
-                            "strict" => {
-                                let parsed_bool = parse_bool_header(val, "STRICT", line_no)?;
-                                pending_strict = Some(parsed_bool);
-                                has_unconsumed_header = true;
-                                State::Header
-                            }
-                            _ => {
-                                return Err(PatchError::InvalidSpec(format!(
-                                    "line {line_no}: unexpected header '{body}' (expected 'FILE: <path>', 'LINES: A-B', 'STRICT: true|false', 'replace_all: true|false', '{RAW_SEARCH_MARKER}', or hashline directive)"
-                                )));
-                            }
-                        }
-                    } else {
+                } else if trimmed_end == RAW_SEARCH_MARKER {
+                    let Some(file) = current_file.clone() else {
                         return Err(PatchError::InvalidSpec(format!(
-                            "line {line_no}: unexpected line '{body}' outside SEARCH/REPLACE block (expected 'FILE: <path>', 'LINES: A-B', 'STRICT: true|false', 'replace_all: true|false', '{RAW_SEARCH_MARKER}', or hashline directive)"
+                            "line {line_no}: missing 'FILE: <path>' header before '{RAW_SEARCH_MARKER}'"
+                        )));
+                    };
+                    let replace_all = pending_replace_all.take().unwrap_or(false);
+                    let line_range = pending_line_range.take();
+                    let strict = pending_strict.take().unwrap_or(false);
+                    has_unconsumed_header = false;
+                    State::Search {
+                        file,
+                        replace_all,
+                        line_range,
+                        strict,
+                        start_line: line_no,
+                        search_lines: Vec::new(),
+                    }
+                } else if trimmed_end == RAW_DIVIDER_MARKER
+                    || trimmed_end == RAW_REPLACE_MARKER
+                    || is_conflict_start_marker(trimmed_end)
+                    || is_conflict_end_marker(trimmed_end)
+                {
+                    return Err(PatchError::InvalidSpec(format!(
+                        "line {line_no}: unexpected delimiter/conflict marker '{trimmed_end}' outside SEARCH/REPLACE block (expected 'FILE: <path>', 'LINES: A-B', 'STRICT: true|false', 'replace_all: true|false', '{RAW_SEARCH_MARKER}', or hashline directive); {RAW_CONFLICT_MARKER_HINT}"
+                    )));
+                } else if let Some(directive) = try_parse_hashline_directive(trimmed_end, line_no)?
+                {
+                    let Some(file) = current_file.clone() else {
+                        return Err(PatchError::InvalidSpec(format!(
+                            "line {line_no}: missing 'FILE: <path>' header before hashline directive '{trimmed_end}'"
+                        )));
+                    };
+                    if pending_replace_all.is_some()
+                        || pending_line_range.is_some()
+                        || pending_strict.is_some()
+                    {
+                        return Err(PatchError::InvalidSpec(format!(
+                            "line {line_no}: 'LINES:', 'STRICT:', and 'replace_all:' headers apply only to '{RAW_SEARCH_MARKER}' blocks, not hashline directives"
                         )));
                     }
+                    has_unconsumed_header = false;
+                    match directive {
+                        ParsedHashlineDirective::Replace { start, end } => State::HashlineReplace {
+                            file,
+                            start,
+                            end,
+                            start_line: line_no,
+                            lines: Vec::new(),
+                        },
+                        ParsedHashlineDirective::InsertAfter { anchor } => {
+                            State::HashlineInsertAfter {
+                                file,
+                                anchor,
+                                start_line: line_no,
+                                lines: Vec::new(),
+                            }
+                        }
+                        ParsedHashlineDirective::Delete { start, end } => {
+                            edits.push(FileEdit {
+                                file,
+                                old: String::new(),
+                                new: String::new(),
+                                replace_all: false,
+                                line_range: None,
+                                strict: false,
+                                hashline: Some(HashlineOp::Delete { start, end }),
+                            });
+                            State::Header
+                        }
+                    }
+                } else if let Some((key, val)) = body.split_once(':') {
+                    match key.trim().to_ascii_lowercase().as_str() {
+                        "file" => {
+                            let path_str = val.trim();
+                            if path_str.is_empty() {
+                                return Err(PatchError::InvalidSpec(format!(
+                                    "line {line_no}: empty path in 'FILE:' header"
+                                )));
+                            }
+                            current_file = Some(PathBuf::from(path_str));
+                            has_unconsumed_header = true;
+                            State::Header
+                        }
+                        "replace_all" | "replace-all" => {
+                            let parsed_bool = parse_bool_header(val, "replace_all", line_no)?;
+                            pending_replace_all = Some(parsed_bool);
+                            has_unconsumed_header = true;
+                            State::Header
+                        }
+                        "lines" => {
+                            let range = parse_lines_header(val, line_no)?;
+                            pending_line_range = Some(range);
+                            has_unconsumed_header = true;
+                            State::Header
+                        }
+                        "strict" => {
+                            let parsed_bool = parse_bool_header(val, "STRICT", line_no)?;
+                            pending_strict = Some(parsed_bool);
+                            has_unconsumed_header = true;
+                            State::Header
+                        }
+                        _ => {
+                            return Err(PatchError::InvalidSpec(format!(
+                                "line {line_no}: unexpected header '{body}' (expected 'FILE: <path>', 'LINES: A-B', 'STRICT: true|false', 'replace_all: true|false', '{RAW_SEARCH_MARKER}', or hashline directive)"
+                            )));
+                        }
+                    }
+                } else {
+                    return Err(PatchError::InvalidSpec(format!(
+                        "line {line_no}: unexpected line '{body}' outside SEARCH/REPLACE block (expected 'FILE: <path>', 'LINES: A-B', 'STRICT: true|false', 'replace_all: true|false', '{RAW_SEARCH_MARKER}', or hashline directive)"
+                    )));
                 }
             }
             State::Search {
@@ -478,23 +509,32 @@ pub fn parse_raw_block_spec(raw: &str) -> PatchResult<Vec<FileEdit>> {
                 start_line,
                 mut search_lines,
             } => {
-                if body.trim_end_matches([' ', '\t']) == RAW_DIVIDER_MARKER {
+                if trimmed_end == RAW_DIVIDER_MARKER {
                     let old = join_block_lines(&search_lines);
-                    if old.is_empty() {
-                        return Err(PatchError::InvalidSpec(format!(
-                            "line {start_line}: empty SEARCH block for '{}'",
-                            file.display()
-                        )));
-                    }
                     State::Replace {
                         file,
                         replace_all,
                         line_range,
                         strict,
                         start_line,
+                        divider_line: line_no,
                         old,
                         replace_lines: Vec::new(),
                     }
+                } else if trimmed_end == RAW_SEARCH_MARKER {
+                    return Err(PatchError::InvalidSpec(format!(
+                        "line {line_no}: nested '{RAW_SEARCH_MARKER}' delimiter inside raw SEARCH block starting at line {start_line}; {RAW_CONFLICT_MARKER_HINT}"
+                    )));
+                } else if trimmed_end == RAW_REPLACE_MARKER {
+                    return Err(PatchError::InvalidSpec(format!(
+                        "line {line_no}: unexpected '{RAW_REPLACE_MARKER}' inside raw SEARCH block starting at line {start_line} before any '{RAW_DIVIDER_MARKER}' divider (missing '{RAW_DIVIDER_MARKER}' or nested marker); {RAW_CONFLICT_MARKER_HINT}"
+                    )));
+                } else if is_conflict_start_marker(trimmed_end)
+                    || is_conflict_end_marker(trimmed_end)
+                {
+                    return Err(PatchError::InvalidSpec(format!(
+                        "line {line_no}: conflict marker '{trimmed_end}' is not allowed inside raw SEARCH block starting at line {start_line}; {RAW_CONFLICT_MARKER_HINT}"
+                    )));
                 } else {
                     search_lines.push((body, ending));
                     State::Search {
@@ -513,10 +553,17 @@ pub fn parse_raw_block_spec(raw: &str) -> PatchResult<Vec<FileEdit>> {
                 line_range,
                 strict,
                 start_line,
+                divider_line,
                 old,
                 mut replace_lines,
             } => {
-                if body.trim_end_matches([' ', '\t']) == RAW_REPLACE_MARKER {
+                if trimmed_end == RAW_REPLACE_MARKER {
+                    if old.is_empty() {
+                        return Err(PatchError::InvalidSpec(format!(
+                            "line {start_line}: empty SEARCH block for '{}'",
+                            file.display()
+                        )));
+                    }
                     let new = join_block_lines(&replace_lines);
                     edits.push(FileEdit {
                         file,
@@ -528,6 +575,20 @@ pub fn parse_raw_block_spec(raw: &str) -> PatchResult<Vec<FileEdit>> {
                         hashline: None,
                     });
                     State::Header
+                } else if trimmed_end == RAW_DIVIDER_MARKER {
+                    return Err(PatchError::InvalidSpec(format!(
+                        "line {line_no}: ambiguous extra '{RAW_DIVIDER_MARKER}' delimiter inside raw SEARCH/REPLACE block starting at line {start_line} (first '{RAW_DIVIDER_MARKER}' at line {divider_line}); raw SEARCH/REPLACE blocks must contain strictly one '{RAW_DIVIDER_MARKER}' divider — {RAW_CONFLICT_MARKER_HINT}"
+                    )));
+                } else if trimmed_end == RAW_SEARCH_MARKER {
+                    return Err(PatchError::InvalidSpec(format!(
+                        "line {line_no}: nested '{RAW_SEARCH_MARKER}' delimiter inside raw REPLACE block starting at line {start_line}; {RAW_CONFLICT_MARKER_HINT}"
+                    )));
+                } else if is_conflict_start_marker(trimmed_end)
+                    || is_conflict_end_marker(trimmed_end)
+                {
+                    return Err(PatchError::InvalidSpec(format!(
+                        "line {line_no}: conflict marker '{trimmed_end}' is not allowed inside raw REPLACE block starting at line {start_line}; {RAW_CONFLICT_MARKER_HINT}"
+                    )));
                 } else {
                     replace_lines.push((body, ending));
                     State::Replace {
@@ -536,6 +597,7 @@ pub fn parse_raw_block_spec(raw: &str) -> PatchResult<Vec<FileEdit>> {
                         line_range,
                         strict,
                         start_line,
+                        divider_line,
                         old,
                         replace_lines,
                     }
@@ -3874,5 +3936,370 @@ mod tests {
             vec![MatchTier::HashlineAnchor, MatchTier::Exact]
         );
         assert_eq!(fs::read_to_string(&file).unwrap(), "FIRST\nsecond\nthird");
+    }
+
+    #[test]
+    fn raw_stdin_rejects_git_merge_conflict_markers_in_search_and_replace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("conflict.rs");
+        let original = concat!(
+            "fn before() {}\n",
+            "<<<<<<< HEAD\n",
+            "let x = 1;\n",
+            "=======\n",
+            "let x = 2;\n",
+            ">>>>>>> main\n",
+            "fn after() {}\n",
+        );
+        fs::write(&file, original).expect("write conflict file");
+
+        // 1. Classic self-host #336 repro: git conflict inside SEARCH + real ======= divider.
+        let conflict_in_search = format!(
+            concat!(
+                "FILE: {}\n",
+                "<<<<<<< SEARCH\n",
+                "<<<<<<< HEAD\n",
+                "let x = 1;\n",
+                "=======\n",
+                "let x = 2;\n",
+                ">>>>>>> main\n",
+                "=======\n",
+                "let x = 3;\n",
+                ">>>>>>> REPLACE\n",
+            ),
+            file.display()
+        );
+        let err = parse_stdin_spec(&conflict_in_search).unwrap_err();
+        assert!(matches!(err, PatchError::InvalidSpec(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("JSON stdin") && msg.contains("--old"),
+            "expected JSON / --old hint in error: {msg}"
+        );
+
+        // 2. CRLF variant of git conflict inside SEARCH.
+        let crlf_conflict = conflict_in_search.replace('\n', "\r\n");
+        assert!(matches!(
+            parse_stdin_spec(&crlf_conflict),
+            Err(PatchError::InvalidSpec(_))
+        ));
+
+        // 3. Malformed raw patch: pasted git conflict with ONLY ONE `=======` total (missing real divider).
+        let conflict_single_divider = format!(
+            concat!(
+                "FILE: {}\n",
+                "<<<<<<< SEARCH\n",
+                "<<<<<<< HEAD\n",
+                "let x = 1;\n",
+                "=======\n",
+                "let x = 2;\n",
+                ">>>>>>> main\n",
+                ">>>>>>> REPLACE\n",
+            ),
+            file.display()
+        );
+        let err = parse_stdin_spec(&conflict_single_divider).unwrap_err();
+        assert!(matches!(err, PatchError::InvalidSpec(_)));
+
+        // 4. Git conflict markers inside REPLACE (with or without extra `=======`).
+        let conflict_in_replace = format!(
+            concat!(
+                "FILE: {}\n",
+                "<<<<<<< SEARCH\n",
+                "fn after() {{}}\n",
+                "=======\n",
+                "<<<<<<< HEAD\n",
+                "fn after() {{ 1 }}\n",
+                "=======\n",
+                "fn after() {{ 2 }}\n",
+                ">>>>>>> feature\n",
+                ">>>>>>> REPLACE\n",
+            ),
+            file.display()
+        );
+        assert!(matches!(
+            parse_stdin_spec(&conflict_in_replace),
+            Err(PatchError::InvalidSpec(_))
+        ));
+
+        // 5. Bare `<<<<<<<` / `>>>>>>>`, lone `>>>>>>> main` in REPLACE, and extra token on `>>>>>>> REPLACE extra`.
+        for bad in [
+            format!(
+                "FILE: {}\n<<<<<<< SEARCH\n<<<<<<<\nlet x = 1;\n=======\nlet x = 3;\n>>>>>>> REPLACE\n",
+                file.display()
+            ),
+            format!(
+                "FILE: {}\n<<<<<<< SEARCH\nfn after() {{}}\n=======\nlet x = 2;\n>>>>>>> main\n>>>>>>> REPLACE\n",
+                file.display()
+            ),
+            format!(
+                "FILE: {}\n<<<<<<< SEARCH\nfn after() {{}}\n=======\n>>>>>>>\n>>>>>>> REPLACE\n",
+                file.display()
+            ),
+            format!(
+                "FILE: {}\n<<<<<<< SEARCH\nfn before() {{}}\n=======\nfn before() {{ 1 }}\n>>>>>>> REPLACE extra\n>>>>>>> REPLACE\n",
+                file.display()
+            ),
+        ] {
+            let err = parse_stdin_spec(&bad).unwrap_err();
+            assert!(
+                matches!(err, PatchError::InvalidSpec(_)),
+                "expected InvalidSpec for: {bad:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("JSON stdin") && msg.contains("--old"),
+                "expected JSON / --old hint for {bad:?}, got: {msg}"
+            );
+        }
+
+        // File on disk must remain byte-for-byte untouched.
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn raw_stdin_rejects_extra_dividers_and_nested_search_replace_markers() {
+        for (label, bad) in [
+            (
+                "extra ======= in SEARCH",
+                concat!(
+                    "FILE: doc.md\n",
+                    "<<<<<<< SEARCH\n",
+                    "Heading\n",
+                    "=======\n",
+                    "old body\n",
+                    "=======\n",
+                    "new body\n",
+                    ">>>>>>> REPLACE\n",
+                ),
+            ),
+            (
+                "extra ======= in REPLACE",
+                concat!(
+                    "FILE: doc.md\n",
+                    "<<<<<<< SEARCH\n",
+                    "old body\n",
+                    "=======\n",
+                    "Heading\n",
+                    "=======\n",
+                    "new body\n",
+                    ">>>>>>> REPLACE\n",
+                ),
+            ),
+            (
+                "extra ======= with trailing spaces/tabs in REPLACE",
+                concat!(
+                    "FILE: doc.md\n",
+                    "<<<<<<< SEARCH\n",
+                    "old body\n",
+                    "=======\n",
+                    "Heading\n",
+                    "=======  \t\n",
+                    "new body\n",
+                    ">>>>>>> REPLACE\n",
+                ),
+            ),
+            (
+                "SEARCH starts with ======= plus real =======",
+                concat!(
+                    "FILE: doc.md\n",
+                    "<<<<<<< SEARCH\n",
+                    "=======\n",
+                    "old body\n",
+                    "=======\n",
+                    "new body\n",
+                    ">>>>>>> REPLACE\n",
+                ),
+            ),
+            (
+                "nested <<<<<<< SEARCH inside SEARCH",
+                concat!(
+                    "FILE: doc.md\n",
+                    "<<<<<<< SEARCH\n",
+                    "<<<<<<< SEARCH\n",
+                    "a\n",
+                    "=======\n",
+                    "b\n",
+                    ">>>>>>> REPLACE\n",
+                    "=======\n",
+                    "c\n",
+                    ">>>>>>> REPLACE\n",
+                ),
+            ),
+            (
+                "nested <<<<<<< SEARCH with trailing spaces inside REPLACE",
+                concat!(
+                    "FILE: doc.md\n",
+                    "<<<<<<< SEARCH\n",
+                    "old\n",
+                    "=======\n",
+                    "<<<<<<< SEARCH  \t\n",
+                    "new\n",
+                    ">>>>>>> REPLACE\n",
+                ),
+            ),
+            (
+                "unexpected >>>>>>> REPLACE with trailing spaces inside SEARCH before =======",
+                concat!(
+                    "FILE: doc.md\n",
+                    "<<<<<<< SEARCH\n",
+                    "old\n",
+                    ">>>>>>> REPLACE  \n",
+                ),
+            ),
+            (
+                "missing ======= smuggled across two blocks",
+                concat!(
+                    "FILE: doc.md\n",
+                    "<<<<<<< SEARCH\n",
+                    "old1\n",
+                    ">>>>>>> REPLACE\n",
+                    "\n",
+                    "<<<<<<< SEARCH\n",
+                    "old2\n",
+                    "=======\n",
+                    "new2\n",
+                    ">>>>>>> REPLACE\n",
+                ),
+            ),
+            (
+                "nested >>>>>>> REPLACE inside REPLACE",
+                concat!(
+                    "FILE: doc.md\n",
+                    "<<<<<<< SEARCH\n",
+                    "old\n",
+                    "=======\n",
+                    "inner\n",
+                    ">>>>>>> REPLACE\n",
+                    ">>>>>>> REPLACE\n",
+                ),
+            ),
+        ] {
+            let err = parse_stdin_spec(bad).unwrap_err();
+            assert!(
+                matches!(err, PatchError::InvalidSpec(_)),
+                "case '{label}' must fail closed with InvalidSpec"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("JSON stdin") && msg.contains("--old"),
+                "case '{label}' error must include JSON / --old hint, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_stdin_multi_file_parse_error_leaves_all_files_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_a = dir.path().join("a.txt");
+        let file_b = dir.path().join("b.txt");
+        fs::write(&file_a, "alpha\n").expect("write a");
+        fs::write(&file_b, "beta\n=======\ngamma\n").expect("write b");
+
+        // Block 1 is completely valid for file_a, Block 2 has ambiguous `=======` for file_b.
+        let spec = format!(
+            concat!(
+                "FILE: {}\n",
+                "<<<<<<< SEARCH\n",
+                "alpha\n",
+                "=======\n",
+                "ALPHA\n",
+                ">>>>>>> REPLACE\n",
+                "\n",
+                "FILE: {}\n",
+                "<<<<<<< SEARCH\n",
+                "beta\n",
+                "=======\n",
+                "gamma\n",
+                "=======\n",
+                "BETA_GAMMA\n",
+                ">>>>>>> REPLACE\n",
+            ),
+            file_a.display(),
+            file_b.display()
+        );
+        let err = parse_stdin_spec(&spec).unwrap_err();
+        assert!(matches!(err, PatchError::InvalidSpec(_)));
+
+        // Neither file could have been written.
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), "alpha\n");
+        assert_eq!(
+            fs::read_to_string(&file_b).unwrap(),
+            "beta\n=======\ngamma\n"
+        );
+    }
+
+    #[test]
+    fn raw_stdin_allows_non_conflict_banners_and_json_or_single_edit_resolves_conflicts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("mixed.rs");
+        let original = concat!(
+            "// ======== banner ========\n",
+            "const BANNER: &str = \"<<<<<<< HEAD\";\n",
+            "fn unrelated() -> i32 { 1 }\n",
+            "<<<<<<< HEAD\n",
+            "let v = 10;\n",
+            "=======\n",
+            "let v = 20;\n",
+            ">>>>>>> branch\n",
+        );
+        fs::write(&file, original).expect("write mixed");
+
+        // 1. Raw SEARCH/REPLACE still handles 8+ `=`, quoted markers, and edits outside the conflict.
+        let raw_ok = format!(
+            concat!(
+                "FILE: {}\n",
+                "<<<<<<< SEARCH\n",
+                "// ======== banner ========\n",
+                "const BANNER: &str = \"<<<<<<< HEAD\";\n",
+                "fn unrelated() -> i32 {{ 1 }}\n",
+                "=======\n",
+                "// ======== banner v2 ========\n",
+                "const BANNER: &str = \"<<<<<<< HEAD\";\n",
+                "fn unrelated() -> i32 {{ 2 }}\n",
+                ">>>>>>> REPLACE\n",
+            ),
+            file.display()
+        );
+        let edits = parse_stdin_spec(&raw_ok).expect("parse safe raw block");
+        apply_edits(&edits).expect("apply safe raw block");
+
+        // 2. JSON stdin cleanly resolves the git merge conflict block.
+        let json_spec = serde_json::json!({
+            "file": file,
+            "edits": [{
+                "old": "<<<<<<< HEAD\nlet v = 10;\n=======\nlet v = 20;\n>>>>>>> branch",
+                "new": "let v = 30;"
+            }]
+        })
+        .to_string();
+        let json_edits = parse_stdin_spec(&json_spec).expect("parse json conflict edit");
+        apply_edits(&json_edits).expect("apply json conflict edit");
+
+        let expected = concat!(
+            "// ======== banner v2 ========\n",
+            "const BANNER: &str = \"<<<<<<< HEAD\";\n",
+            "fn unrelated() -> i32 { 2 }\n",
+            "let v = 30;\n",
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+
+        // 3. Single edit (--old / --new path) can also insert and remove conflict markers cleanly.
+        apply_single_edit(&simple_edit(
+            file.clone(),
+            "let v = 30;",
+            "<<<<<<< HEAD\nlet v = 30;\n=======\nlet v = 40;\n>>>>>>> topic",
+        ))
+        .expect("insert conflict via apply_single_edit");
+        apply_single_edit(&simple_edit(
+            file.clone(),
+            "<<<<<<< HEAD\nlet v = 30;\n=======\nlet v = 40;\n>>>>>>> topic",
+            "let v = 40;",
+        ))
+        .expect("resolve conflict via apply_single_edit");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            expected.replace("let v = 30;", "let v = 40;")
+        );
     }
 }
