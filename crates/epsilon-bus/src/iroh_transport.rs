@@ -2416,7 +2416,7 @@ impl RpcProtocolHandler {
             Ok(proto) => proto,
             Err(err) => {
                 send_rpc_welcome_rejection(&mut send, Some("version_skew"), err.to_string()).await;
-                return Err(StreamFailure::Unauthorized);
+                return Err(StreamFailure::Protocol(err.to_string()));
             }
         };
 
