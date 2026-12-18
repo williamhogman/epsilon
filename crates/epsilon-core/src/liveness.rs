@@ -273,6 +273,14 @@ impl ProcessNodeSample {
             || self.disk_read_bytes.is_permission_denied()
             || self.disk_write_bytes.is_permission_denied()
             || self.threads.is_permission_denied()
+            || self.tracer_pid.is_permission_denied()
+            || self.sockets.is_permission_denied()
+            || self.external_unix_ipc.is_permission_denied()
+            || self.file_locks.is_permission_denied()
+            || self
+                .threads
+                .as_available()
+                .is_some_and(|ts| ts.iter().any(|t| t.wchan.is_permission_denied()))
     }
 }
 
@@ -597,7 +605,10 @@ pub struct LivenessClassifier {
     last_meaningful_output_at_ms: Option<u64>,
     quiescent_since_ms: Option<u64>,
     quiescent_windows: u32,
+    stdin_quiescent_since_ms: Option<u64>,
     stdin_quiescent_windows: u32,
+    timer_sleep_since_ms: Option<u64>,
+    timer_sleep_windows: u32,
     external_wait_since_ms: Option<u64>,
     last_sample: Option<ProcessTreeSample>,
 }
@@ -611,7 +622,10 @@ impl LivenessClassifier {
             last_meaningful_output_at_ms: None,
             quiescent_since_ms: None,
             quiescent_windows: 0,
+            stdin_quiescent_since_ms: None,
             stdin_quiescent_windows: 0,
+            timer_sleep_since_ms: None,
+            timer_sleep_windows: 0,
             external_wait_since_ms: None,
             last_sample: None,
         }
@@ -629,10 +643,21 @@ impl LivenessClassifier {
         self.quiescent_windows
     }
 
-    fn reset_quiescence(&mut self) {
+    fn reset_rule6_quiescence(&mut self) {
         self.quiescent_windows = 0;
         self.quiescent_since_ms = None;
+    }
+
+    fn reset_timer_sleep(&mut self) {
+        self.timer_sleep_windows = 0;
+        self.timer_sleep_since_ms = None;
+    }
+
+    fn reset_quiescence(&mut self) {
+        self.reset_rule6_quiescence();
         self.stdin_quiescent_windows = 0;
+        self.stdin_quiescent_since_ms = None;
+        self.reset_timer_sleep();
     }
 
     /// Evaluate the next [`ProcessTreeSample`] in strict top-to-bottom rule priority order:
@@ -952,7 +977,8 @@ impl LivenessClassifier {
             detect_resource_starvation(sample, prev.as_ref(), &self.config)
         {
             self.external_wait_since_ms = None;
-            // Do NOT advance deadlock quiescence counters under resource starvation!
+            // Rule 6 Key-3: any Rule 2 firing resets deadlock confirmation counters!
+            self.reset_quiescence();
             self.last_sample = Some(sample.clone());
             return LivenessVerdict::Classified(Box::new(base_classification(
                 LivenessTier::ResourceStarved,
@@ -960,9 +986,8 @@ impl LivenessClassifier {
                 sample.completeness,
                 2,
                 elapsed_ms,
-                self.quiescent_since_ms
-                    .map_or(0, |since| now.saturating_sub(since)),
-                self.quiescent_windows,
+                0,
+                0,
                 primary_leaf_node,
                 None,
                 false,
@@ -1040,12 +1065,14 @@ impl LivenessClassifier {
         if let Some(stdin_leaf) =
             detect_foreground_stdin_starvation(sample, &leaves, &in_tree_endpoints)
         {
+            // Rule 6 Key-3: Rule 4 uses dedicated stdin counters and resets Rule 6 counters!
+            self.reset_rule6_quiescence();
+            self.reset_timer_sleep();
             self.stdin_quiescent_windows = self.stdin_quiescent_windows.saturating_add(1);
-            let q_since = *self
-                .quiescent_since_ms
+            let stdin_since = *self
+                .stdin_quiescent_since_ms
                 .get_or_insert(prev_sample.sampled_at_ms);
-            let quiescent_ms = now.saturating_sub(q_since);
-            self.quiescent_windows = self.quiescent_windows.saturating_add(1);
+            let stdin_quiescent_ms = now.saturating_sub(stdin_since);
             let confirmed = self.stdin_quiescent_windows >= self.config.stdin_confirm_windows;
             let (tier, confidence) = if confirmed {
                 (LivenessTier::ConfirmedWedged, LivenessConfidence::High)
@@ -1059,21 +1086,22 @@ impl LivenessClassifier {
                 sample.completeness,
                 4,
                 elapsed_ms,
-                quiescent_ms,
-                self.quiescent_windows,
+                stdin_quiescent_ms,
+                self.stdin_quiescent_windows,
                 Some(stdin_leaf),
                 None,
                 false,
                 None,
                 None,
                 Some(SubprocessStuckCause::StdinBlocked),
-                Some(FaultClass::ToolStdinBlocked),
+                confirmed.then_some(FaultClass::ToolStdinBlocked),
                 None,
                 None,
                 None,
             )));
         } else {
             self.stdin_quiescent_windows = 0;
+            self.stdin_quiescent_since_ms = None;
         }
 
         // ------------------------------------------------------------------
@@ -1084,11 +1112,9 @@ impl LivenessClassifier {
             || sample.completeness == SignalCompleteness::Opaque
             || any_candidate_leaf_opaque
         {
-            let q_since = *self
-                .quiescent_since_ms
-                .get_or_insert(prev_sample.sampled_at_ms);
-            let quiescent_ms = now.saturating_sub(q_since);
-            self.quiescent_windows = self.quiescent_windows.saturating_add(1);
+            // Rule 6 Key-3: Rule 5 resets Rule 6 confirmation counters so degraded windows
+            // can NEVER accumulate toward ConfirmedWedged!
+            self.reset_quiescence();
             self.last_sample = Some(sample.clone());
             return LivenessVerdict::Classified(Box::new(base_classification(
                 LivenessTier::SuspectedQuiescent,
@@ -1096,8 +1122,8 @@ impl LivenessClassifier {
                 SignalCompleteness::Opaque,
                 5,
                 elapsed_ms,
-                quiescent_ms,
-                self.quiescent_windows,
+                0,
+                0,
                 primary_leaf_node,
                 None,
                 false,
@@ -1114,24 +1140,25 @@ impl LivenessClassifier {
         // ------------------------------------------------------------------
         // Rule 6: Quiescence -> 4-Key Safety Interlock for ConfirmedWedged
         // ------------------------------------------------------------------
-        let q_since = *self
-            .quiescent_since_ms
-            .get_or_insert(prev_sample.sampled_at_ms);
-        let quiescent_ms = now.saturating_sub(q_since);
-        self.quiescent_windows = self.quiescent_windows.saturating_add(1);
 
         // Special tag: explicit `sleep` in `hrtimer_nanosleep` routes to Soft Nudge,
-        // never falsely promoted to `DeadlockFutex`.
+        // never falsely promoted to `DeadlockFutex` and never accumulating toward Rule 6!
         if let Some(sleep_leaf) = detect_timer_sleep_leaf(&leaves) {
-            let needs_probe = self.quiescent_windows >= self.config.suspect_windows;
+            self.reset_rule6_quiescence();
+            let sleep_since = *self
+                .timer_sleep_since_ms
+                .get_or_insert(prev_sample.sampled_at_ms);
+            let sleep_ms = now.saturating_sub(sleep_since);
+            self.timer_sleep_windows = self.timer_sleep_windows.saturating_add(1);
+            let needs_probe = self.timer_sleep_windows >= self.config.suspect_windows;
             let mut cls = base_classification(
                 LivenessTier::SuspectedQuiescent,
                 LivenessConfidence::Medium,
                 sample.completeness,
                 6,
                 elapsed_ms,
-                quiescent_ms,
-                self.quiescent_windows,
+                sleep_ms,
+                self.timer_sleep_windows,
                 Some(sleep_leaf),
                 None,
                 false,
@@ -1147,6 +1174,13 @@ impl LivenessClassifier {
             self.last_sample = Some(sample.clone());
             return LivenessVerdict::Classified(Box::new(cls));
         }
+        self.reset_timer_sleep();
+
+        let q_since = *self
+            .quiescent_since_ms
+            .get_or_insert(prev_sample.sampled_at_ms);
+        let quiescent_ms = now.saturating_sub(q_since);
+        self.quiescent_windows = self.quiescent_windows.saturating_add(1);
 
         let mult = if sample.completeness == SignalCompleteness::Partial {
             self.config.partial_completeness_multiplier.max(1)
@@ -1546,11 +1580,17 @@ fn detect_waiting_external<'a>(
     None
 }
 
+/// Returns `true` if any leaf holds an active external socket/IPC OR if socket/IPC telemetry
+/// is [`Sampled::Unavailable`] (fail-closed negative proof: `Unavailable` MUST NEVER be
+/// coerced to "0 external sockets").
 fn has_any_external_socket_or_ipc(
     leaves: &[&ProcessNodeSample],
     in_tree_endpoints: &BTreeSet<(String, u16)>,
 ) -> bool {
     for leaf in leaves {
+        if leaf.sockets.is_unavailable() || leaf.external_unix_ipc.is_unavailable() {
+            return true;
+        }
         if let Some(socks) = leaf.sockets.as_available()
             && socks.iter().any(|s| {
                 s.is_established_or_syn && !is_internal_loopback_socket(s, in_tree_endpoints)
@@ -1619,8 +1659,9 @@ fn detect_timer_sleep_leaf<'a>(leaves: &[&'a ProcessNodeSample]) -> Option<&'a P
     for &leaf in leaves {
         let is_sleep_comm = leaf.comm == "sleep";
         let is_nanosleep_wchan = leaf.threads.as_available().is_some_and(|threads| {
-            !threads.is_empty()
-                && threads.iter().filter(|t| t.is_non_idle()).all(|t| {
+            let mut non_idle = threads.iter().filter(|t| t.is_non_idle()).peekable();
+            non_idle.peek().is_some()
+                && non_idle.all(|t| {
                     matches!(
                         t.wchan_str(),
                         Some("hrtimer_nanosleep" | "do_nanosleep" | "clock_nanosleep")

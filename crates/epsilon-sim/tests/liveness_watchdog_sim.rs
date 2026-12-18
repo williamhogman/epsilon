@@ -1855,3 +1855,390 @@ async fn f1_c5_and_f1_h6_watchdog_kills_under_enospc_degraded_forensics_and_bail
     assert_eq!(report.surviving_pids, vec![2000]);
     assert_eq!(report.leaked_pipe_pids, vec![2000]);
 }
+
+// =========================================================================
+// ADR 0015 Review MUST-FIX 1..4 Regression Proofs
+// =========================================================================
+
+#[test]
+fn must_fix_1_unavailable_sockets_fail_closed_and_full_is_opaque_leaf_coverage() {
+    let root = id(3100, 1);
+    let daemon_pipe = PipeEndpoint::linux_inode(77_777);
+
+    // (a) Unavailable(Truncated) sockets MUST NOT be coerced to "0 external sockets" in Rule 4!
+    let mut clf_r4 = LivenessClassifier::new(fast_liveness_config());
+    for tick in 0..4u64 {
+        let mut reader = node(
+            root,
+            1,
+            3100,
+            "cli",
+            "cli",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 3100,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Available("pipe_read".to_owned()),
+                blocked_on_stdin_pipe: Some(daemon_pipe),
+                blocked_on_socket_wait: false,
+            }],
+        );
+        reader.sockets = Sampled::Unavailable(UnavailableReason::Truncated);
+        let mut s = sample(tick * 1_000, root, vec![reader]);
+        s.foreground_non_interactive = true;
+        s.daemon_stdin_pipe = Some(daemon_pipe);
+        let c = expect_classified(clf_r4.classify(&s));
+        assert_ne!(
+            c.winning_rule, 4,
+            "Unavailable sockets must NEVER satisfy Rule 4 zero-external-socket negative proof!"
+        );
+        assert_ne!(c.fault_class, Some(FaultClass::ToolStdinBlocked));
+    }
+
+    // (b) Unavailable(NotFound) external_unix_ipc MUST NOT satisfy Rule 6 zero-external-socket ep_poll!
+    let mut clf_r6 = LivenessClassifier::new(fast_liveness_config());
+    for tick in 0..8u64 {
+        let mut poller = node(
+            root,
+            1,
+            3100,
+            "poller",
+            "poller",
+            true,
+            100,
+            0,
+            vec![thread(3100, ThreadRunState::Sleeping, "ep_poll")],
+        );
+        poller.external_unix_ipc = Sampled::Unavailable(UnavailableReason::NotFound);
+        let c = expect_classified(clf_r6.classify(&sample(tick * 5_000, root, vec![poller])));
+        assert_ne!(
+            c.tier,
+            LivenessTier::ConfirmedWedged,
+            "Unavailable external_unix_ipc must NEVER satisfy Rule 6 zero-external-socket ep_poll!"
+        );
+    }
+
+    // (c) Permission denied on tracer_pid / sockets / external_unix_ipc / file_locks / thread wchan
+    // MUST trigger Rule 5 OpaqueDescendant cap at SuspectedQuiescent(Low)!
+    for case in 0..5u8 {
+        let mut clf_op = LivenessClassifier::new(fast_liveness_config());
+        for tick in 0..6u64 {
+            let mut leaf = node(
+                root,
+                1,
+                3100,
+                "restricted",
+                "restricted",
+                true,
+                100,
+                0,
+                vec![thread(3100, ThreadRunState::Sleeping, "futex_do_wait")],
+            );
+            match case {
+                0 => leaf.tracer_pid = Sampled::Unavailable(UnavailableReason::Eperm),
+                1 => leaf.sockets = Sampled::Unavailable(UnavailableReason::Eacces),
+                2 => leaf.external_unix_ipc = Sampled::Unavailable(UnavailableReason::Eacces),
+                3 => leaf.file_locks = Sampled::Unavailable(UnavailableReason::Eperm),
+                _ => {
+                    leaf.threads = Sampled::Available(vec![ThreadSample {
+                        tid: 3100,
+                        state: ThreadRunState::Sleeping,
+                        wchan: Sampled::Unavailable(UnavailableReason::Eacces),
+                        blocked_on_stdin_pipe: None,
+                        blocked_on_socket_wait: false,
+                    }]);
+                }
+            }
+            let c = expect_classified(clf_op.classify(&sample(tick * 5_000, root, vec![leaf])));
+            assert_ne!(c.tier, LivenessTier::ConfirmedWedged);
+            if tick >= 1 {
+                assert_eq!(
+                    c.winning_rule, 5,
+                    "case {case} must hit Rule 5 OpaqueDescendant"
+                );
+                assert_eq!(c.tier, LivenessTier::SuspectedQuiescent);
+                assert_eq!(c.confidence, LivenessConfidence::Low);
+            }
+        }
+    }
+}
+
+#[test]
+fn must_fix_2_rule6_key3_resets_counters_across_rules_2_4_5_and_timer_sleep() {
+    let root = id(3200, 1);
+    let mut cfg = fast_liveness_config();
+    cfg.confirm_windows = 3;
+    cfg.confirm_duration_ms = 15_000;
+
+    let futex_leaf = || {
+        node(
+            root,
+            1,
+            3200,
+            "worker",
+            "worker",
+            true,
+            100,
+            0,
+            vec![thread(3200, ThreadRunState::Sleeping, "futex_do_wait")],
+        )
+    };
+
+    // (a) Rule 2 (ResourceStarved) MUST reset Rule 6 counters!
+    let mut clf_r2 = LivenessClassifier::new(cfg.clone());
+    let _ = clf_r2.classify(&sample(0, root, vec![futex_leaf()]));
+    let _ = clf_r2.classify(&sample(5_000, root, vec![futex_leaf()]));
+    let _ = clf_r2.classify(&sample(10_000, root, vec![futex_leaf()]));
+    assert_eq!(clf_r2.quiescent_windows(), 2);
+    let mut s_starved = sample(15_000, root, vec![futex_leaf()]);
+    s_starved.pressure.psi_mem_some_avg10_x100 = Sampled::Available(8_000);
+    let c_starved = expect_classified(clf_r2.classify(&s_starved));
+    assert_eq!(c_starved.tier, LivenessTier::ResourceStarved);
+    assert_eq!(clf_r2.quiescent_windows(), 0);
+    let c_after = expect_classified(clf_r2.classify(&sample(20_000, root, vec![futex_leaf()])));
+    assert_ne!(c_after.tier, LivenessTier::ConfirmedWedged);
+    assert_eq!(c_after.quiescent_windows, 1);
+
+    // (b) Rule 5 (OpaqueDescendant) MUST NOT accumulate toward Rule 6!
+    let mut clf_r5 = LivenessClassifier::new(cfg.clone());
+    let _ = clf_r5.classify(&sample(0, root, vec![futex_leaf()]));
+    for tick in 1..=3u64 {
+        let mut op = futex_leaf();
+        op.sockets = Sampled::Unavailable(UnavailableReason::Eacces);
+        let c = expect_classified(clf_r5.classify(&sample(tick * 5_000, root, vec![op])));
+        assert_eq!(c.winning_rule, 5);
+        assert_eq!(clf_r5.quiescent_windows(), 0);
+    }
+    let c_recover = expect_classified(clf_r5.classify(&sample(20_000, root, vec![futex_leaf()])));
+    assert_ne!(c_recover.tier, LivenessTier::ConfirmedWedged);
+    assert_eq!(c_recover.quiescent_windows, 1);
+
+    // (c) Rule 4 (StdinPipeStarvation) and TimerSleep MUST NOT accumulate toward Rule 6!
+    let mut clf_r4 = LivenessClassifier::new(cfg.clone());
+    let pipe = PipeEndpoint::linux_inode(99_999);
+    let _ = clf_r4.classify(&sample(0, root, vec![futex_leaf()]));
+    let stdin_node = node(
+        root,
+        1,
+        3200,
+        "worker",
+        "worker",
+        true,
+        100,
+        0,
+        vec![ThreadSample {
+            tid: 3200,
+            state: ThreadRunState::Sleeping,
+            wchan: Sampled::Available("pipe_read".to_owned()),
+            blocked_on_stdin_pipe: Some(pipe),
+            blocked_on_socket_wait: false,
+        }],
+    );
+    let mut s_stdin = sample(5_000, root, vec![stdin_node]);
+    s_stdin.foreground_non_interactive = true;
+    s_stdin.daemon_stdin_pipe = Some(pipe);
+    let c_stdin = expect_classified(clf_r4.classify(&s_stdin));
+    assert_eq!(c_stdin.winning_rule, 4);
+    assert_eq!(clf_r4.quiescent_windows(), 0);
+
+    let sleep_node = node(
+        root,
+        1,
+        3200,
+        "worker",
+        "worker",
+        true,
+        100,
+        0,
+        vec![thread(3200, ThreadRunState::Sleeping, "hrtimer_nanosleep")],
+    );
+    for tick in 2..=4u64 {
+        let c_sl = expect_classified(clf_r4.classify(&sample(
+            tick * 5_000,
+            root,
+            vec![sleep_node.clone()],
+        )));
+        assert_eq!(c_sl.stuck_cause, Some(SubprocessStuckCause::TimerSleep));
+        assert_eq!(clf_r4.quiescent_windows(), 0);
+    }
+    let c_futex = expect_classified(clf_r4.classify(&sample(25_000, root, vec![futex_leaf()])));
+    assert_ne!(c_futex.tier, LivenessTier::ConfirmedWedged);
+    assert_eq!(c_futex.quiescent_windows, 1);
+}
+
+#[test]
+fn must_fix_3_unconfirmed_stdin_has_no_fault_class_and_stage5_enforces_inv_s3_without_stale_fault()
+{
+    // (a) Unconfirmed Rule 4 tick 1 emits `fault_class == None`!
+    let mut cfg = fast_liveness_config();
+    cfg.stdin_confirm_windows = 2;
+    let mut clf = LivenessClassifier::new(cfg);
+    let root = id(3300, 1);
+    let pipe = PipeEndpoint::linux_inode(44_444);
+    let make_stdin = |ts: u64| {
+        let n = node(
+            root,
+            1,
+            3300,
+            "bash",
+            "read -r x",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 3300,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Available("pipe_read".to_owned()),
+                blocked_on_stdin_pipe: Some(pipe),
+                blocked_on_socket_wait: false,
+            }],
+        );
+        let mut s = sample(ts, root, vec![n]);
+        s.foreground_non_interactive = true;
+        s.daemon_stdin_pipe = Some(pipe);
+        s
+    };
+    let _ = clf.classify(&make_stdin(0)); // baseline
+    let tick1 = expect_classified(clf.classify(&make_stdin(1_000)));
+    assert_eq!(tick1.tier, LivenessTier::SuspectedQuiescent);
+    assert_eq!(tick1.fault_class, None);
+    let tick2 = expect_classified(clf.classify(&make_stdin(2_000)));
+    assert_eq!(tick2.tier, LivenessTier::ConfirmedWedged);
+    assert_eq!(tick2.fault_class, Some(FaultClass::ToolStdinBlocked));
+
+    // (b) enter_stage5_interrupt enforces INV-S3 first and NEVER falls back to stale `self.fault_class`!
+    let sid = SessionId::from("sess-mf3");
+    let mut eng = StuckRecoveryEngine::new(
+        "peer-1",
+        sid.clone(),
+        "rec-mf3",
+        StuckRecoveryConfig {
+            watchdog_mode: WatchdogMode::Enforce,
+            ..StuckRecoveryConfig::default()
+        },
+    );
+    // Record forensics with ProviderStreamStalled -> sets stale self.fault_class!
+    let _ = eng.record_forensic_capture(ForensicBundle {
+        bundle_id: "for-mf3".to_owned(),
+        session_id: sid,
+        captured_at_ms: 1_000,
+        status: ForensicCaptureStatus::Committed,
+        fault_class: FaultClass::ProviderStreamStalled,
+        bundle_path: Some("/sim/for-mf3.json".to_owned()),
+        bundle_sha256: Some("abc".to_owned()),
+        summary: "prior stream stall".to_owned(),
+        process_tree: Vec::new(),
+        deduplicated_tail: String::new(),
+        lock_holder_summary: None,
+        pressure_summary: None,
+        platform_tracking_mode: None,
+        extra_notes: BTreeMap::new(),
+    });
+
+    // Agent recovered to SlowActive -> MUST reject with HealthyOrHumanBlockedImmune!
+    let slow = base_health(LivenessTier::SlowActive, None);
+    assert_eq!(
+        eng.enter_stage5_interrupt(&slow, 2_000, false).unwrap_err(),
+        PlaybookGuardViolation::HealthyOrHumanBlockedImmune
+    );
+
+    // Agent blocked on human Inbox Card -> MUST reject with HealthyOrHumanBlockedImmune!
+    let mut human_blocked = base_health(
+        LivenessTier::SuspectedQuiescent,
+        Some(FaultClass::ProviderStreamStalled),
+    );
+    human_blocked.is_blocked_human_or_cap = true;
+    assert_eq!(
+        eng.enter_stage5_interrupt(&human_blocked, 2_000, false)
+            .unwrap_err(),
+        PlaybookGuardViolation::HealthyOrHumanBlockedImmune
+    );
+
+    // Unconfirmed SuspectedQuiescent (even with stale self.fault_class = ProviderStreamStalled!)
+    // MUST reject with NotConfirmedWedged!
+    let suspected = base_health(LivenessTier::SuspectedQuiescent, None);
+    assert_eq!(
+        eng.enter_stage5_interrupt(&suspected, 2_000, false)
+            .unwrap_err(),
+        PlaybookGuardViolation::NotConfirmedWedged {
+            observed_tier: LivenessTier::SuspectedQuiescent,
+        }
+    );
+
+    // Unconfirmed SuspectedQuiescent with ToolStdinBlocked MUST also reject (must be ConfirmedWedged)!
+    let suspected_stdin = base_health(
+        LivenessTier::SuspectedQuiescent,
+        Some(FaultClass::ToolStdinBlocked),
+    );
+    assert_eq!(
+        eng.enter_stage5_interrupt(&suspected_stdin, 2_000, false)
+            .unwrap_err(),
+        PlaybookGuardViolation::NotConfirmedWedged {
+            observed_tier: LivenessTier::SuspectedQuiescent,
+        }
+    );
+}
+
+#[test]
+fn must_fix_4_split_pipe_slow_ansi_heartbeat_and_non_vacuous_timer_sleep() {
+    use epsilon_core::{OutputActivityTracker, parse_nextest_slow_heartbeat};
+
+    // (a) ANSI escapes inside duration token still match!
+    assert_eq!(
+        parse_nextest_slow_heartbeat(
+            "        \x1b[33mSLOW\x1b[0m [> \x1b[1m60.000\x1b[0ms] epsilon-daemon hung_test"
+        )
+        .as_deref(),
+        Some("60.000s")
+    );
+
+    // (b) Split pipe chunks for `SLOW [> Ns]` MUST NOT advance meaningful output, and split
+    // meaningful chunks MUST NOT double-count bytes!
+    let mut tracker = OutputActivityTracker::new(1_000, 64);
+    tracker.ingest_chunk("        SLOW ", 2_000);
+    assert_eq!(tracker.meaningful_bytes_total, 0);
+    assert_eq!(tracker.last_meaningful_output_ms, 1_000);
+    tracker.ingest_chunk("[> \x1b[33m60.000\x1b[0ms] test_a\n", 3_000);
+    assert_eq!(tracker.meaningful_bytes_total, 0);
+    assert_eq!(tracker.last_meaningful_output_ms, 1_000);
+    assert_eq!(tracker.wrapper_heartbeat_lines, 1);
+
+    tracker.ingest_chunk("PASS [0.1s] ", 4_000);
+    assert_eq!(tracker.meaningful_bytes_total, 12);
+    assert_eq!(tracker.last_meaningful_output_ms, 4_000);
+    tracker.ingest_chunk("test_a\n", 5_000);
+    assert_eq!(
+        tracker.meaningful_bytes_total, 19,
+        "split meaningful line must not double-count bytes"
+    );
+    assert_eq!(tracker.last_meaningful_output_ms, 5_000);
+
+    // (c) Zombie/idle-only leaf (0 non-idle threads) MUST NOT vacuously classify as TimerSleep!
+    let mut clf = LivenessClassifier::new(fast_liveness_config());
+    let root = id(3400, 1);
+    let zombie_leaf = || {
+        node(
+            root,
+            1,
+            3400,
+            "defunct_proc",
+            "defunct_proc",
+            true,
+            100,
+            0,
+            vec![
+                thread(3400, ThreadRunState::Zombie, "do_exit"),
+                thread(3401, ThreadRunState::Idle, "worker_thread"),
+            ],
+        )
+    };
+    let _ = clf.classify(&sample(0, root, vec![zombie_leaf()]));
+    let c = expect_classified(clf.classify(&sample(5_000, root, vec![zombie_leaf()])));
+    assert_ne!(
+        c.stuck_cause,
+        Some(SubprocessStuckCause::TimerSleep),
+        "zombie/idle-only leaf must NOT vacuously match TimerSleep!"
+    );
+}

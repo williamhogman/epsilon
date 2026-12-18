@@ -18,10 +18,10 @@ use crate::liveness::{
 };
 use crate::seams::{PipeLeakCheckOutcome, SignalDeliveryOutcome, SignalTarget};
 
-/// Returns `true` if `line` is a `cargo-nextest` `SLOW [> Ns]` wrapper heartbeat
-/// (`^\s*SLOW \[>\s*[0-9]+(?:\.[0-9]+)?s\]`), optionally returning the extracted duration token
-/// (e.g. `"60.000s"`).
-pub fn parse_nextest_slow_heartbeat(line: &str) -> Option<&str> {
+/// Parses a `cargo-nextest` `SLOW [> Ns]` wrapper heartbeat
+/// (`^\s*SLOW \[>\s*[0-9]+(?:\.[0-9]+)?s\]`), handling ANSI escapes anywhere inside the line
+/// and returning the extracted duration token (e.g. `"60.000s"`).
+pub fn parse_nextest_slow_heartbeat(line: &str) -> Option<String> {
     let stripped = strip_ansi_escapes_trimmed(line);
     let rest = stripped.strip_prefix("SLOW [>")?;
     let rest = rest.trim_start();
@@ -45,9 +45,7 @@ pub fn parse_nextest_slow_heartbeat(line: &str) -> Option<&str> {
     if !seen_digit {
         return None;
     }
-    // Find the matching slice in `line` (or return static slice fallback via byte scan).
-    let raw_idx = line.find(inner)?;
-    Some(&line[raw_idx..raw_idx + inner.len()])
+    Some(inner.to_owned())
 }
 
 /// Returns `true` if `line` is a pure `\r` spinner / progress redraw line carrying no
@@ -101,6 +99,7 @@ pub struct OutputActivityTracker {
     pub wrapper_heartbeat_lines: u64,
     max_lines: usize,
     pending_fragment: String,
+    pending_counted_meaningful_bytes: u64,
     lines: VecDeque<String>,
 }
 
@@ -113,15 +112,17 @@ impl OutputActivityTracker {
             wrapper_heartbeat_lines: 0,
             max_lines: max_lines.max(16),
             pending_fragment: String::new(),
+            pending_counted_meaningful_bytes: 0,
             lines: VecDeque::new(),
         }
     }
 
     /// Ingest a live stdout/stderr chunk at `now_ms`.
     ///
-    /// Wrapper heartbeat lines (`SLOW [> Ns]`, pure `\r` spinners) increment
-    /// `raw_bytes_total` and are retained for folded forensic tails, but NEVER increment
-    /// `meaningful_bytes_total` or `last_meaningful_output_ms`.
+    /// Wrapper heartbeat lines (`SLOW [> Ns]`, pure `\r` spinners), including fragments split
+    /// across pipe reads or containing ANSI escapes, increment `raw_bytes_total` and are
+    /// retained for folded forensic tails, but NEVER increment `meaningful_bytes_total` or
+    /// `last_meaningful_output_ms`.
     pub fn ingest_chunk(&mut self, chunk: &str, now_ms: u64) {
         if chunk.is_empty() {
             return;
@@ -132,20 +133,27 @@ impl OutputActivityTracker {
         while let Some(pos) = self.pending_fragment.find('\n') {
             let line = self.pending_fragment[..pos].to_owned();
             self.pending_fragment.drain(..=pos);
-            self.record_complete_line(line, now_ms);
+            let already_counted = std::mem::take(&mut self.pending_counted_meaningful_bytes);
+            self.record_complete_line(line, now_ms, already_counted);
         }
 
-        // If a chunk contains only `\r` spinner updates with no `\n`, classify without
-        // advancing meaningful output.
-        if !self.pending_fragment.is_empty()
-            && !self.pending_fragment.contains('\n')
-            && !is_pure_cr_spinner_line(&self.pending_fragment)
-            && parse_nextest_slow_heartbeat(&self.pending_fragment).is_none()
-        {
-            self.meaningful_bytes_total = self
-                .meaningful_bytes_total
-                .saturating_add(chunk.len() as u64);
-            self.last_meaningful_output_ms = now_ms;
+        // For unterminated trailing fragments, hold off advancing meaningful output while the
+        // fragment could still be whitespace, a `\r` spinner, or a split `SLOW [>` heartbeat.
+        if !self.pending_fragment.is_empty() {
+            let stripped = strip_ansi_escapes_trimmed(&self.pending_fragment);
+            let potentially_heartbeat = stripped.is_empty()
+                || "SLOW [>".starts_with(&stripped)
+                || stripped.starts_with("SLOW [>")
+                || is_pure_cr_spinner_line(&self.pending_fragment);
+            if !potentially_heartbeat {
+                let total_pending = self.pending_fragment.len() as u64;
+                let delta = total_pending.saturating_sub(self.pending_counted_meaningful_bytes);
+                if delta > 0 {
+                    self.meaningful_bytes_total = self.meaningful_bytes_total.saturating_add(delta);
+                    self.pending_counted_meaningful_bytes = total_pending;
+                    self.last_meaningful_output_ms = now_ms;
+                }
+            }
         }
     }
 
@@ -153,17 +161,18 @@ impl OutputActivityTracker {
     pub fn flush_pending(&mut self, now_ms: u64) {
         if !self.pending_fragment.is_empty() {
             let line = std::mem::take(&mut self.pending_fragment);
-            self.record_complete_line(line, now_ms);
+            let already_counted = std::mem::take(&mut self.pending_counted_meaningful_bytes);
+            self.record_complete_line(line, now_ms, already_counted);
         }
     }
 
-    fn record_complete_line(&mut self, line: String, now_ms: u64) {
+    fn record_complete_line(&mut self, line: String, now_ms: u64, already_counted: u64) {
         if is_wrapper_heartbeat_line(&line) {
             self.wrapper_heartbeat_lines = self.wrapper_heartbeat_lines.saturating_add(1);
-        } else if !line.trim().is_empty() {
-            self.meaningful_bytes_total = self
-                .meaningful_bytes_total
-                .saturating_add((line.len() + 1) as u64);
+        } else if !strip_ansi_escapes_trimmed(&line).is_empty() {
+            let line_total = (line.len() + 1) as u64;
+            let remaining = line_total.saturating_sub(already_counted);
+            self.meaningful_bytes_total = self.meaningful_bytes_total.saturating_add(remaining);
             self.last_meaningful_output_ms = now_ms;
         }
         self.lines.push_back(line);
@@ -216,9 +225,9 @@ impl OutputActivityTracker {
                     );
                 }
                 if slow_first.is_none() {
-                    slow_first = Some(dur.to_owned());
+                    slow_first = Some(dur.clone());
                 }
-                slow_last = Some(dur.to_owned());
+                slow_last = Some(dur);
                 slow_run_count += 1;
             } else if is_pure_cr_spinner_line(line) {
                 if slow_run_count > 0 {
@@ -995,11 +1004,12 @@ mod tests {
     #[test]
     fn heartbeat_filter_detects_nextest_slow_and_cr_spinners_and_folds_tail() {
         assert_eq!(
-            parse_nextest_slow_heartbeat("        SLOW [> 60.000s] (1/4) epsilon-daemon test_a"),
+            parse_nextest_slow_heartbeat("        SLOW [> 60.000s] (1/4) epsilon-daemon test_a")
+                .as_deref(),
             Some("60.000s")
         );
         assert_eq!(
-            parse_nextest_slow_heartbeat("SLOW [>36600.000s] test_b"),
+            parse_nextest_slow_heartbeat("SLOW [>36600.000s] test_b").as_deref(),
             Some("36600.000s")
         );
         assert!(is_pure_cr_spinner_line("\r⠋ "));

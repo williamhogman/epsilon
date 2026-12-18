@@ -349,13 +349,16 @@ impl StuckRecoveryEngine {
         Ok(self.emit_stage_event(StuckRecoveryStage::SoftNudge, "nudge", "soft_nudge_started"))
     }
 
-    /// **Stage 5 (`Interrupt`) Guard (`INV-S1` + F1-C5)**:
+    /// **Stage 5 (`Interrupt`) Guard (`INV-S1` + `INV-S3` + F1-C5)**:
     ///
     /// Structurally unreachable unless:
-    /// 1. `WatchdogMode::Enforce` (or explicit `operator_override`),
-    /// 2. `ConfirmedWedged` (or `ToolStdinBlocked` / `ProviderStreamStalled` / `operator_override`),
-    /// 3. `GraceSnooze` is NOT active at `now_ms`, AND
-    /// 4. Stage 3 `ForensicBundle` was captured (`Committed` OR **F1-C5** `Degraded` when enabled).
+    /// 1. `GraceSnooze` is NOT active at `now_ms` (`INV-S4`),
+    /// 2. Target is NOT immune under `INV-S3` (`Active`, `SlowActive`, `WaitingExternal`,
+    ///    `ResourceStarved`, `is_blocked_human_or_cap`, `is_idle_or_stopped`),
+    /// 3. `WatchdogMode::Enforce` (or explicit `operator_override`),
+    /// 4. `snapshot.tier == ConfirmedWedged` or `snapshot.fault_class == Some(ProviderStreamStalled)`
+    ///    (never falling back to stale `self.fault_class`!), AND
+    /// 5. Stage 3 `ForensicBundle` was captured (`Committed` OR **F1-C5** `Degraded` when enabled).
     pub fn enter_stage5_interrupt(
         &mut self,
         snapshot: &AgentHealthSnapshot,
@@ -370,16 +373,29 @@ impl StuckRecoveryEngine {
             return Err(PlaybookGuardViolation::GraceSnoozeActive);
         }
 
+        // INV-S3: Healthy, slow-active, waiting, starved, human-blocked, or idle/stopped
+        // sessions are strictly immune to automatic Stage-5 interruption!
+        if !operator_override
+            && (snapshot.is_blocked_human_or_cap
+                || snapshot.is_idle_or_stopped
+                || matches!(
+                    snapshot.tier,
+                    LivenessTier::Active
+                        | LivenessTier::SlowActive
+                        | LivenessTier::WaitingExternal
+                        | LivenessTier::ResourceStarved
+                ))
+        {
+            return Err(PlaybookGuardViolation::HealthyOrHumanBlockedImmune);
+        }
+
         if !operator_override && self.config.watchdog_mode == WatchdogMode::Observe {
             return Err(PlaybookGuardViolation::ObserveModeBlocksInterrupt);
         }
 
-        let fault = snapshot.fault_class.or(self.fault_class);
+        // INV-S1: Require current snapshot confirmation (never fall back to stale `self.fault_class`!).
         let tier_allows = snapshot.tier == LivenessTier::ConfirmedWedged
-            || matches!(
-                fault,
-                Some(FaultClass::ToolStdinBlocked | FaultClass::ProviderStreamStalled)
-            );
+            || snapshot.fault_class == Some(FaultClass::ProviderStreamStalled);
         if !operator_override && !tier_allows {
             return Err(PlaybookGuardViolation::NotConfirmedWedged {
                 observed_tier: snapshot.tier,
