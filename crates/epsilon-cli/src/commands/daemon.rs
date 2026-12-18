@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient};
-use epsilon_proto::{ModelConfig, PromptMode};
+use epsilon_proto::{DirenvMode, ModelConfig, PromptMode};
 use serde_json::{Value, json};
 
 use epsilon_bus::RelayConfig;
@@ -16,12 +16,15 @@ use epsilon_bus::RelayConfig;
 use super::{
     CliError, CliResult, DaemonAction, DaemonArgs, DaemonStatusArgs, DaemonStopArgs,
     DaemonUpgradeArgs, DaemonUpgradeWorkerArgs, non_empty_env_string, parse_duration_ms,
-    parse_iroh_relay_arg, print_json, resolve_daemon_iroh_relay, resolve_daemon_model,
+    parse_iroh_relay_arg, parse_nonzero_port_arg, print_json, resolve_daemon_direnv_mode,
+    resolve_daemon_iroh_port, resolve_daemon_iroh_relay, resolve_daemon_model,
+    resolve_upgrade_direnv_mode_from, resolve_upgrade_iroh_port_from,
     resolve_upgrade_iroh_relay_from,
 };
 use crate::connect::{
-    DETACHED_CHILD_STRIP_ENV_VARS, DaemonEndpoints, ENV_EPSILON_HOME, ENV_EPSILON_IROH_RELAY,
-    ENV_EPSILON_SESSION, ENV_EPSILON_SOCK, connect_local_daemon, connect_local_daemon_with_options,
+    DETACHED_CHILD_STRIP_ENV_VARS, DaemonEndpoints, DaemonLaunchOptions, ENV_EPSILON_DIRENV,
+    ENV_EPSILON_HOME, ENV_EPSILON_IROH_PORT, ENV_EPSILON_IROH_RELAY, ENV_EPSILON_SESSION,
+    ENV_EPSILON_SOCK, connect_local_daemon, connect_local_daemon_with_launch_options,
     open_private_log_file, spawn_detached_helper,
 };
 
@@ -42,6 +45,16 @@ pub(super) async fn run_daemon_command(
                     "`--iroh-relay` cannot be combined with `epsilon daemon status`".to_owned(),
                 ));
             }
+            if args.iroh_port.is_some() {
+                return Err(CliError::Usage(
+                    "`--iroh-port` cannot be combined with `epsilon daemon status`".to_owned(),
+                ));
+            }
+            if args.direnv.is_some() {
+                return Err(CliError::Usage(
+                    "`--direnv` cannot be combined with `epsilon daemon status`".to_owned(),
+                ));
+            }
             return run_daemon_status(endpoints, status_args).await;
         }
         Some(DaemonAction::Stop(stop_args)) => {
@@ -53,6 +66,16 @@ pub(super) async fn run_daemon_command(
             if args.iroh_relay.is_some() {
                 return Err(CliError::Usage(
                     "`--iroh-relay` cannot be combined with `epsilon daemon stop`".to_owned(),
+                ));
+            }
+            if args.iroh_port.is_some() {
+                return Err(CliError::Usage(
+                    "`--iroh-port` cannot be combined with `epsilon daemon stop`".to_owned(),
+                ));
+            }
+            if args.direnv.is_some() {
+                return Err(CliError::Usage(
+                    "`--direnv` cannot be combined with `epsilon daemon stop`".to_owned(),
                 ));
             }
             return run_daemon_stop(endpoints, stop_args).await;
@@ -74,6 +97,22 @@ pub(super) async fn run_daemon_command(
                 }
                 upgrade_args.iroh_relay = Some(top_relay);
             }
+            if let Some(top_port) = args.iroh_port {
+                if upgrade_args.iroh_port.is_some() {
+                    return Err(CliError::Usage(
+                        "`--iroh-port` was specified both before and after `upgrade`".to_owned(),
+                    ));
+                }
+                upgrade_args.iroh_port = Some(top_port);
+            }
+            if let Some(top_direnv) = args.direnv {
+                if upgrade_args.direnv.is_some() {
+                    return Err(CliError::Usage(
+                        "`--direnv` was specified both before and after `upgrade`".to_owned(),
+                    ));
+                }
+                upgrade_args.direnv = Some(top_direnv);
+            }
             return run_daemon_upgrade(endpoints, upgrade_args).await;
         }
         Some(DaemonAction::UpgradeWorker(worker_args)) => {
@@ -85,6 +124,16 @@ pub(super) async fn run_daemon_command(
             if args.iroh_relay.is_some() {
                 return Err(CliError::Usage(
                     "`--iroh-relay` cannot be passed before `upgrade-worker`".to_owned(),
+                ));
+            }
+            if args.iroh_port.is_some() {
+                return Err(CliError::Usage(
+                    "`--iroh-port` cannot be passed before `upgrade-worker`".to_owned(),
+                ));
+            }
+            if args.direnv.is_some() {
+                return Err(CliError::Usage(
+                    "`--direnv` cannot be passed before `upgrade-worker`".to_owned(),
                 ));
             }
             return run_daemon_upgrade_worker(endpoints, worker_args).await;
@@ -106,6 +155,22 @@ pub(super) async fn run_daemon_command(
                 }
                 install_args.iroh_relay = Some(top_relay);
             }
+            if let Some(top_port) = args.iroh_port {
+                if install_args.iroh_port.is_some() {
+                    return Err(CliError::Usage(
+                        "`--iroh-port` was specified both before and after `install`".to_owned(),
+                    ));
+                }
+                install_args.iroh_port = Some(top_port);
+            }
+            if let Some(top_direnv) = args.direnv {
+                if install_args.direnv.is_some() {
+                    return Err(CliError::Usage(
+                        "`--direnv` was specified both before and after `install`".to_owned(),
+                    ));
+                }
+                install_args.direnv = Some(top_direnv);
+            }
             return super::service::run_daemon_install(endpoints, explicit_sock, install_args)
                 .await;
         }
@@ -120,12 +185,24 @@ pub(super) async fn run_daemon_command(
                     "`--iroh-relay` cannot be combined with `epsilon daemon uninstall`".to_owned(),
                 ));
             }
+            if args.iroh_port.is_some() {
+                return Err(CliError::Usage(
+                    "`--iroh-port` cannot be combined with `epsilon daemon uninstall`".to_owned(),
+                ));
+            }
+            if args.direnv.is_some() {
+                return Err(CliError::Usage(
+                    "`--direnv` cannot be combined with `epsilon daemon uninstall`".to_owned(),
+                ));
+            }
             return super::service::run_daemon_uninstall(endpoints, uninstall_args).await;
         }
         None => {}
     }
 
     let relay_cfg = resolve_daemon_iroh_relay(args.iroh_relay.as_deref())?;
+    let iroh_bind_port = resolve_daemon_iroh_port(args.iroh_port)?;
+    let direnv_mode = resolve_daemon_direnv_mode(args.direnv)?;
     let enable_listener = matches!(
         relay_cfg,
         RelayConfig::PublicDefault | RelayConfig::Custom(_)
@@ -145,6 +222,8 @@ pub(super) async fn run_daemon_command(
     let mut cfg = endpoints
         .to_daemon_config()
         .with_iroh_relay_config(relay_cfg)
+        .with_iroh_bind_port(iroh_bind_port)
+        .with_direnv_mode(direnv_mode)
         .with_enable_iroh_listener(enable_listener)
         .with_enable_auto_reflection(auto_reflect);
     if let Some(model) = resolve_daemon_model(args.model) {
@@ -428,6 +507,8 @@ pub(super) fn build_upgrade_worker_args(
     force: bool,
     model: Option<&str>,
     iroh_relay: Option<&str>,
+    iroh_port: Option<u16>,
+    direnv_mode: Option<DirenvMode>,
     revive_session: Option<&str>,
     revive_message: Option<&str>,
     log_path: &Path,
@@ -453,6 +534,12 @@ pub(super) fn build_upgrade_worker_args(
     }
     if let Some(r) = iroh_relay.map(str::trim).filter(|s| !s.is_empty()) {
         args.push(OsString::from(format!("--iroh-relay={r}")));
+    }
+    if let Some(port) = iroh_port {
+        args.push(OsString::from(format!("--iroh-port={port}")));
+    }
+    if let Some(mode) = direnv_mode {
+        args.push(OsString::from(format!("--direnv={}", mode.as_str())));
     }
     if let Some(sid) = revive_session.map(str::trim).filter(|s| !s.is_empty()) {
         args.push(OsString::from(format!("--revive-session={sid}")));
@@ -483,6 +570,33 @@ fn extract_iroh_relay_mode(info: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+fn extract_direnv_mode(info: &Value) -> Option<String> {
+    info.get("direnv_mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_iroh_bind_port(info: &Value) -> CliResult<Option<u16>> {
+    match info.get("iroh_bind_port") {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => {
+            let raw = val.as_u64().ok_or_else(|| {
+                CliError::Usage(format!(
+                    "running daemon reported non-numeric iroh_bind_port '{val}'"
+                ))
+            })?;
+            if raw == 0 || raw > u64::from(u16::MAX) {
+                return Err(CliError::Usage(format!(
+                    "running daemon reported invalid iroh_bind_port {raw} (expected 1..=65535)"
+                )));
+            }
+            Ok(Some(raw as u16))
+        }
+    }
 }
 
 pub(super) async fn drain_running_daemon(
@@ -571,6 +685,19 @@ pub(super) fn format_daemon_status_human(info: &Value) -> String {
         .get("iroh_relay_mode")
         .and_then(Value::as_str)
         .unwrap_or("-");
+    let iroh_bind_port_line = info
+        .get("iroh_bind_port")
+        .and_then(Value::as_u64)
+        .map(|port| format!("  iroh_bind_port:  {port}\n"))
+        .unwrap_or_default();
+    let direnv_mode = info
+        .get("direnv_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let direnv_available = info
+        .get("direnv_available")
+        .and_then(Value::as_bool)
+        .map_or("-", |v| if v { "true" } else { "false" });
     let draining = info
         .get("draining")
         .and_then(Value::as_bool)
@@ -599,6 +726,9 @@ pub(super) fn format_daemon_status_human(info: &Value) -> String {
          \x20 home:            {home}\n\
          \x20 default_model:   {default_model}\n\
          \x20 iroh_relay_mode: {iroh_relay_mode}\n\
+         {iroh_bind_port_line}\
+         \x20 direnv_mode:     {direnv_mode}\n\
+         \x20 direnv_available: {direnv_available}\n\
          \x20 draining:        {draining}\n\
          \x20 sessions:        {sessions}\n\
          \x20 swarms:          {swarms}\n\
@@ -677,6 +807,8 @@ struct UpgradeOutcome {
     drain_outcome: DrainOutcome,
     new_default_model: Option<String>,
     new_iroh_relay_mode: Option<String>,
+    new_iroh_bind_port: Option<u16>,
+    new_direnv_mode: Option<String>,
 }
 
 #[cfg(unix)]
@@ -688,6 +820,8 @@ async fn perform_daemon_upgrade(
     force: bool,
     model_override: Option<String>,
     iroh_relay_override: Option<String>,
+    iroh_port_override: Option<u16>,
+    direnv_override: Option<DirenvMode>,
     revive_session: Option<&str>,
     revive_message: Option<&str>,
     log_path: Option<&Path>,
@@ -710,19 +844,38 @@ async fn perform_daemon_upgrade(
     }
 
     let env_iroh_relay = non_empty_env_string(ENV_EPSILON_IROH_RELAY);
-    // Validate explicit or env relay override fail-closed BEFORE touching any running daemon.
+    let env_iroh_port = non_empty_env_string(ENV_EPSILON_IROH_PORT);
+    let env_direnv = non_empty_env_string(ENV_EPSILON_DIRENV);
+    // Validate explicit or env overrides fail-closed BEFORE touching any running daemon.
     if let Some(ref raw) = iroh_relay_override {
         let _ = parse_iroh_relay_arg(raw)?;
     } else if let Some(ref raw) = env_iroh_relay {
         let _ = parse_iroh_relay_arg(raw)?;
     }
+    if iroh_port_override == Some(0) {
+        return Err(CliError::Usage(
+            "iroh port must be in 1..=65535 (0 is not allowed)".to_owned(),
+        ));
+    } else if iroh_port_override.is_none()
+        && let Some(ref raw) = env_iroh_port
+    {
+        let _ = parse_nonzero_port_arg(raw).map_err(CliError::Usage)?;
+    }
+    if direnv_override.is_none()
+        && let Some(ref raw) = env_direnv
+    {
+        let _ = DirenvMode::parse(raw).map_err(CliError::Usage)?;
+    }
 
     // 2. Query running daemon.info (or detect cleanly that no daemon is currently running).
-    let (old_pid, target_model, target_iroh_relay, drain_outcome) = match query_daemon_info(
-        &daemon_cfg.socket_path,
-    )
-    .await
-    {
+    let (
+        old_pid,
+        target_model,
+        target_iroh_relay,
+        target_iroh_port,
+        target_direnv_mode,
+        drain_outcome,
+    ) = match query_daemon_info(&daemon_cfg.socket_path).await {
         Ok(info) => {
             let old_pid = info.get("pid").and_then(Value::as_u64).ok_or_else(|| {
                 CliError::Usage("running daemon.info response missing numeric 'pid'".to_owned())
@@ -736,6 +889,18 @@ async fn perform_daemon_upgrade(
                 preserved_relay.as_deref(),
             )?
             .mode_str();
+            let preserved_port = extract_iroh_bind_port(&info)?;
+            let target_iroh_port = resolve_upgrade_iroh_port_from(
+                iroh_port_override,
+                env_iroh_port.as_deref(),
+                preserved_port,
+            )?;
+            let preserved_direnv = extract_direnv_mode(&info);
+            let target_direnv_mode = resolve_upgrade_direnv_mode_from(
+                direnv_override,
+                env_direnv.as_deref(),
+                preserved_direnv.as_deref(),
+            )?;
 
             if let Some(lp) = log_path {
                 append_upgrade_log(
@@ -770,7 +935,14 @@ async fn perform_daemon_upgrade(
                 );
             }
 
-            (Some(old_pid), target_model, target_iroh_relay, outcome)
+            (
+                Some(old_pid),
+                target_model,
+                target_iroh_relay,
+                target_iroh_port,
+                target_direnv_mode,
+                outcome,
+            )
         }
         Err(err) if is_rpc_not_running(&err) => {
             // Confirm no live daemon still holds the lockfile before starting a fresh one.
@@ -794,10 +966,16 @@ async fn perform_daemon_upgrade(
                 None,
             )?
             .mode_str();
+            let target_iroh_port =
+                resolve_upgrade_iroh_port_from(iroh_port_override, env_iroh_port.as_deref(), None)?;
+            let target_direnv_mode =
+                resolve_upgrade_direnv_mode_from(direnv_override, env_direnv.as_deref(), None)?;
             (
                 None,
                 model_override,
                 target_iroh_relay,
+                target_iroh_port,
+                target_direnv_mode,
                 DrainOutcome {
                     drained: true,
                     revive_count: 0,
@@ -820,12 +998,16 @@ async fn perform_daemon_upgrade(
     }
 
     // 5. Spawn the replacement detached daemon binary and verify readiness.
-    let client = connect_local_daemon_with_options(
+    let client = connect_local_daemon_with_launch_options(
         endpoints,
         true,
         Some(target_binary),
-        target_model.as_deref(),
-        Some(target_iroh_relay.as_str()),
+        DaemonLaunchOptions {
+            model: target_model.as_deref(),
+            iroh_relay: Some(target_iroh_relay.as_str()),
+            iroh_port: target_iroh_port,
+            direnv_mode: Some(target_direnv_mode),
+        },
         std::time::Duration::from_secs(15),
     )
     .await?;
@@ -843,6 +1025,8 @@ async fn perform_daemon_upgrade(
     }
     let new_default_model = extract_default_model_name(&new_info);
     let new_iroh_relay_mode = extract_iroh_relay_mode(&new_info);
+    let new_iroh_bind_port = extract_iroh_bind_port(&new_info)?;
+    let new_direnv_mode = extract_direnv_mode(&new_info);
 
     if let Some(lp) = log_path {
         let old_label = old_pid
@@ -911,6 +1095,8 @@ async fn perform_daemon_upgrade(
         drain_outcome,
         new_default_model,
         new_iroh_relay_mode,
+        new_iroh_bind_port,
+        new_direnv_mode,
     })
 }
 
@@ -938,6 +1124,25 @@ async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs
         None
     };
     let explicit_or_env_relay = validated_cli_relay.or(validated_env_relay);
+    let explicit_or_env_port = match args.iroh_port {
+        Some(0) => {
+            return Err(CliError::Usage(
+                "iroh port must be in 1..=65535 (0 is not allowed)".to_owned(),
+            ));
+        }
+        Some(port) => Some(port),
+        None => non_empty_env_string(ENV_EPSILON_IROH_PORT)
+            .as_deref()
+            .map(|raw| parse_nonzero_port_arg(raw).map_err(CliError::Usage))
+            .transpose()?,
+    };
+    let explicit_or_env_direnv = match args.direnv {
+        Some(mode) => Some(mode),
+        None => non_empty_env_string(ENV_EPSILON_DIRENV)
+            .as_deref()
+            .map(|raw| DirenvMode::parse(raw).map_err(CliError::Usage))
+            .transpose()?,
+    };
     let revive_session = resolve_revive_session(
         args.revive_session,
         args.no_revive,
@@ -947,7 +1152,14 @@ async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs
 
     #[cfg(not(unix))]
     {
-        let _ = (endpoints, drain_timeout_ms, revive_session, args);
+        let _ = (
+            endpoints,
+            drain_timeout_ms,
+            explicit_or_env_port,
+            explicit_or_env_direnv,
+            revive_session,
+            args,
+        );
         Err(CliError::Usage(
             "`epsilon daemon upgrade` is only supported on Unix platforms".to_owned(),
         ))
@@ -973,6 +1185,8 @@ async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs
                 args.force,
                 args.model.as_deref(),
                 explicit_or_env_relay.as_deref(),
+                explicit_or_env_port,
+                explicit_or_env_direnv,
                 revive_session.as_deref(),
                 args.revive_message.as_deref(),
                 &log_path,
@@ -1011,6 +1225,8 @@ async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs
             args.force,
             args.model,
             explicit_or_env_relay,
+            explicit_or_env_port,
+            explicit_or_env_direnv,
             revive_session.as_deref(),
             args.revive_message.as_deref(),
             None,
@@ -1026,6 +1242,8 @@ async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs
                 "drained": outcome.drain_outcome.drained,
                 "default_model": outcome.new_default_model,
                 "iroh_relay_mode": outcome.new_iroh_relay_mode,
+                "iroh_bind_port": outcome.new_iroh_bind_port,
+                "direnv_mode": outcome.new_direnv_mode,
             });
             println!("{}", serde_json::to_string_pretty(&summary)?);
         } else if let Some(old) = outcome.old_pid {
@@ -1093,6 +1311,8 @@ async fn run_daemon_upgrade_worker(
                 args.force,
                 args.model,
                 args.iroh_relay,
+                args.iroh_port,
+                args.direnv,
                 args.revive_session.as_deref(),
                 args.revive_message.as_deref(),
                 Some(&log_path),

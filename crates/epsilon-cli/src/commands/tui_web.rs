@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use epsilon_daemon::RpcClient;
-use epsilon_proto::{DaemonEvent, EventScope, PromptMode, SessionId, StreamChannel};
+use epsilon_proto::{DaemonEvent, DirenvMode, EventScope, PromptMode, SessionId, StreamChannel};
 use epsilon_tui::{AppState, ConnectionTarget, SessionSnapshot, TuiTransport, run_tui};
 use epsilon_web::{WASM_MAGIC, WasmAssetSource, WebServer, WebServerConfig};
 use serde_json::{Value, json};
@@ -216,6 +216,7 @@ pub(super) async fn run_tui_command(
             model: args.model,
             gemini_tools: args.gemini_tools,
             persistent: args.persistent,
+            direnv: args.direnv,
         };
         return run_ssh_tui_command(ssh_args, ssh_key).await;
     }
@@ -231,6 +232,7 @@ pub(super) async fn run_tui_command(
         args.model.as_deref(),
         &args.gemini_tools,
         args.persistent,
+        args.direnv,
     )
     .await?;
     run_tui(transport, initial_state).await?;
@@ -254,12 +256,14 @@ pub(super) async fn run_ssh_tui_command(args: SshArgs, ssh_key: Option<&Path>) -
         args.model.as_deref(),
         &args.gemini_tools,
         args.persistent,
+        args.direnv,
     )
     .await?;
     run_tui(transport, initial_state).await?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn hydrate_tui_state<T: TuiTransport>(
     transport: &T,
     target: ConnectionTarget,
@@ -268,6 +272,7 @@ pub(super) async fn hydrate_tui_state<T: TuiTransport>(
     model: Option<&str>,
     gemini_tools: &GeminiToolFlags,
     persistent: bool,
+    direnv_mode: Option<DirenvMode>,
 ) -> CliResult<AppState> {
     let mut state = AppState::new(target);
 
@@ -298,8 +303,15 @@ pub(super) async fn hydrate_tui_state<T: TuiTransport>(
         match existing {
             Some(id) => (id, false),
             None => (
-                create_session_via_transport(transport, ws, model, gemini_tools, persistent)
-                    .await?,
+                create_session_via_transport(
+                    transport,
+                    ws,
+                    model,
+                    gemini_tools,
+                    persistent,
+                    direnv_mode,
+                )
+                .await?,
                 true,
             ),
         }
@@ -317,8 +329,15 @@ pub(super) async fn hydrate_tui_state<T: TuiTransport>(
             .unwrap_or(".")
             .to_owned();
         (
-            create_session_via_transport(transport, &remote_ws, model, gemini_tools, persistent)
-                .await?,
+            create_session_via_transport(
+                transport,
+                &remote_ws,
+                model,
+                gemini_tools,
+                persistent,
+                direnv_mode,
+            )
+            .await?,
             true,
         )
     };
@@ -388,6 +407,7 @@ async fn create_session_via_transport<T: TuiTransport>(
     model: Option<&str>,
     gemini_tools: &GeminiToolFlags,
     persistent: bool,
+    direnv_mode: Option<DirenvMode>,
 ) -> CliResult<SessionId> {
     let mut params = json!({ "workspace_path": workspace_path });
     if let Some(obj) = params.as_object_mut() {
@@ -397,6 +417,9 @@ async fn create_session_via_transport<T: TuiTransport>(
         gemini_tools.insert_enabled_into(obj, true);
         if persistent {
             obj.insert("persistent_mode".to_owned(), json!(true));
+        }
+        if let Some(mode) = direnv_mode {
+            obj.insert("direnv_mode".to_owned(), json!(mode));
         }
     }
     let created = transport.call("session.create", params).await?;
@@ -471,6 +494,9 @@ pub(super) async fn run_prompt_command(
                 args.gemini_tools.insert_enabled_into(obj, true);
                 if args.persistent {
                     obj.insert("persistent_mode".to_owned(), json!(true));
+                }
+                if let Some(mode) = args.direnv {
+                    obj.insert("direnv_mode".to_owned(), json!(mode));
                 }
             }
             let created = client.call("session.create", create_params).await?;

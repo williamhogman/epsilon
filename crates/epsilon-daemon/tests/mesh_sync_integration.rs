@@ -359,20 +359,25 @@ async fn two_daemons_sync_board_via_loopback_rendezvous_zero_plaintext_and_zero_
     assert_eq!(wakes.len(), 1);
     assert_eq!(wakes[0]["member"], "worker-b");
 
-    // Verify DaemonEvent::BoardPosted was published on B's EventHub.
-    let mut saw_board_posted = false;
-    while let Ok(env) = sub_b.rx.try_recv() {
-        if let DaemonEvent::BoardPosted { message } = env.event
-            && message.body == secret_body
-        {
-            saw_board_posted = true;
-            break;
+    // Deterministically await BOTH the pulled post AND `worker-b`'s automatic
+    // `[daemon completion notice]` on B's EventHub (zero sleeps) before restarting Node B so
+    // `sync_log.jsonl` and `board.jsonl` are guaranteed flushed before teardown.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut saw_board_posted = false;
+        let mut saw_completion_notice = false;
+        while !(saw_board_posted && saw_completion_notice) {
+            let env = sub_b.rx.recv().await.expect("event recv on B");
+            if let DaemonEvent::BoardPosted { message } = env.event {
+                if message.body == secret_body {
+                    saw_board_posted = true;
+                } else if message.body.contains("[daemon completion notice]") {
+                    saw_completion_notice = true;
+                }
+            }
         }
-    }
-    assert!(
-        saw_board_posted,
-        "DaemonEvent::BoardPosted must fire on pull"
-    );
+    })
+    .await
+    .expect("DaemonEvent::BoardPosted must fire for pulled post and worker-b completion notice");
 
     // 6. Repeated pull on B -> ZERO double-wakes!
     let pull_b2 = rpc_b
@@ -407,9 +412,12 @@ async fn two_daemons_sync_board_via_loopback_rendezvous_zero_plaintext_and_zero_
         .call("swarm.sync.status", json!({ "swarm_id": swarm_id }))
         .await
         .expect("status B after restart");
+    // `sync_log_len` is 1 (the signed synced op from Node A; local `[daemon completion notice]`
+    // emitted by `driver.rs` via `post_board` is local-only and unsigned), while
+    // `canonical_board_count` is deterministically 2 (synced post + local completion notice).
     assert_eq!(status_b_restart["sync_log_len"], 1);
     assert_eq!(status_b_restart["last_poll_seq"], 1);
-    assert_eq!(status_b_restart["canonical_board_count"], 1);
+    assert_eq!(status_b_restart["canonical_board_count"], 2);
 
     let pull_b_restart = rpc_b
         .call("swarm.sync.pull", json!({ "swarm_id": swarm_id }))
@@ -471,9 +479,11 @@ async fn two_daemons_sync_board_via_loopback_rendezvous_zero_plaintext_and_zero_
         .expect("board.post A for supervisor");
 
     // Await the synced DaemonEvent::BoardPosted on Node B directly via broadcast channel.
+    // On Node B, seq 1 is the pulled post, seq 2 is worker-b's local `[daemon completion notice]`,
+    // and seq 3 is `supervisor_body`.
     let received_msg = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let env = live_sub_b.rx.recv().await.expect("event recv");
+            let env = live_sub_b.rx.recv().await.expect("event recv on B");
             if let DaemonEvent::BoardPosted { message } = env.event
                 && message.body == supervisor_body
             {
@@ -482,10 +492,11 @@ async fn two_daemons_sync_board_via_loopback_rendezvous_zero_plaintext_and_zero_
         }
     })
     .await
-    .expect("supervisor synced post within timeout");
-    assert_eq!(received_msg.seq, 2);
+    .expect("supervisor synced post within timeout on B");
+    assert_eq!(received_msg.seq, 3);
 
-    // Both nodes agree on canonical board order!
+    // Both nodes agree on canonical board order across all synced ops, while Node B also retains
+    // worker-b's local unsigned `[daemon completion notice]`.
     let tail_a: Vec<BoardMessage> = serde_json::from_value(
         rpc_a
             .call(
@@ -509,10 +520,23 @@ async fn two_daemons_sync_board_via_loopback_rendezvous_zero_plaintext_and_zero_
     )
     .unwrap();
     assert_eq!(tail_a.len(), 2);
-    assert_eq!(tail_b.len(), 2);
+    assert_eq!(tail_b.len(), 3);
+    let local_notices_b: Vec<_> = tail_b
+        .iter()
+        .filter(|m| m.op_id.is_none() && m.body.contains("[daemon completion notice]"))
+        .collect();
+    assert_eq!(
+        local_notices_b.len(),
+        1,
+        "expected exactly one local worker-b completion notice on Node B"
+    );
     let keys_a: Vec<_> = tail_a.iter().map(|m| (&m.op_id, &m.body)).collect();
-    let keys_b: Vec<_> = tail_b.iter().map(|m| (&m.op_id, &m.body)).collect();
-    assert_eq!(keys_a, keys_b);
+    let synced_keys_b: Vec<_> = tail_b
+        .iter()
+        .filter(|m| m.op_id.is_some())
+        .map(|m| (&m.op_id, &m.body))
+        .collect();
+    assert_eq!(keys_a, synced_keys_b);
 
     drop(rpc_a);
     drop(rpc_b);

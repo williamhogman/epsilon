@@ -5,8 +5,8 @@ use epsilon_daemon::RpcClient;
 use std::str::FromStr;
 
 use epsilon_proto::{
-    BoardMessage, ProjectRecord, ProjectSlugResolution, ReflectionPolicy, SwarmMember, SwarmRoster,
-    SwarmTreeNode, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
+    BoardMessage, DirenvMode, ProjectRecord, ProjectSlugResolution, ReflectionPolicy, SwarmMember,
+    SwarmRoster, SwarmTreeNode, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
 use serde_json::{Value, json};
 
@@ -34,6 +34,7 @@ pub(super) async fn run_swarm_command(
             gemini_tools,
             persistent,
             stall_timeout_ms,
+            direnv,
         } => {
             let base_repo_path = if is_remote {
                 let remote_repo = repo.as_deref().ok_or_else(|| {
@@ -72,6 +73,9 @@ pub(super) async fn run_swarm_command(
                 }
                 if let Some(ms) = stall_timeout_ms {
                     obj.insert("stall_timeout_ms".to_owned(), json!(ms));
+                }
+                if let Some(mode) = direnv {
+                    obj.insert("direnv_mode".to_owned(), json!(mode));
                 }
             }
             let val = client.call("swarm.create", params).await?;
@@ -522,6 +526,7 @@ pub(super) async fn run_project_command(
             mcp_config,
             skills_paths,
             reflect,
+            direnv,
         } => {
             let parsed_reflect = reflect
                 .as_deref()
@@ -564,6 +569,9 @@ pub(super) async fn run_project_command(
                 if let Some(policy) = parsed_reflect {
                     obj.insert("reflection_policy".to_owned(), json!(policy));
                 }
+                if let Some(mode) = direnv {
+                    obj.insert("direnv_mode".to_owned(), json!(mode));
+                }
             }
             let val = client.call("project.create", params).await?;
             if json_out {
@@ -587,6 +595,8 @@ pub(super) async fn run_project_command(
             title,
             model,
             reflect,
+            direnv,
+            clear_direnv,
         } => {
             let parsed_reflect = reflect
                 .as_deref()
@@ -613,6 +623,11 @@ pub(super) async fn run_project_command(
                 }
                 if let Some(policy) = parsed_reflect {
                     obj.insert("reflection_policy".to_owned(), json!(policy));
+                }
+                if clear_direnv {
+                    obj.insert("direnv_mode".to_owned(), Value::Null);
+                } else if let Some(mode) = direnv {
+                    obj.insert("direnv_mode".to_owned(), json!(mode));
                 }
             }
             let val = client.call("project.update", params).await?;
@@ -700,6 +715,12 @@ pub(super) async fn run_project_command(
                 println!("project {} ({})", proj.slug, proj.title);
                 println!("  repo:  {}", proj.repo_path);
                 println!("  reflect: {}", proj.reflection_policy);
+                println!(
+                    "  direnv_mode: {}",
+                    proj.direnv_mode
+                        .as_ref()
+                        .map_or("inherit", DirenvMode::as_str)
+                );
                 if let Some(ref remote) = proj.canonical_git_remote {
                     println!("  remote: {remote}");
                 }
