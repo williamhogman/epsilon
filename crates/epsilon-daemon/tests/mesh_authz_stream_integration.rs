@@ -20,12 +20,14 @@ use epsilon_daemon::{
     DaemonConfig, DaemonServer, DaemonState, MeshControlFrame, RpcClient, RpcClientError,
 };
 use epsilon_proto::{
-    DaemonEvent, EventScope, MeshErrorKind, PeerId, RpcProxyRequest, RpcProxyWireFrame,
-    SignedPeerEndpointRecord, SwarmId, TokenUsage,
+    DaemonEvent, EventScope, InboxProjectionSnapshot, MeshErrorKind, PeerId, RpcError,
+    RpcProxyRequest, RpcProxyWireFrame, SignedPeerEndpointRecord, SwarmId, TokenUsage,
 };
 use futures::stream;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 
 #[derive(Debug)]
 struct ManualClock {
@@ -1097,4 +1099,760 @@ async fn self_healing_endpoint_refresh_layer0_and_rendezvous_contact_card_after_
     rdv_server.shutdown().await;
     dev.shutdown().await;
     owner.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_stream_bounded_line_reader_handles_split_and_oversized_frames_across_expiry_ticks()
+{
+    let clock = Arc::new(ManualClock::new(1_770_010_000_000));
+    let owner = TestNode::start(Arc::clone(&clock), "owner-ack").await;
+    let dev = TestNode::start(Arc::clone(&clock), "dev-ack").await;
+
+    let rpc_owner = owner.client().await;
+    let rpc_dev = dev.client().await;
+
+    let init = rpc_owner
+        .call("mesh.init", json!({ "label": "owner-line-target" }))
+        .await
+        .expect("mesh.init");
+    let _peer_dev = pair_node(
+        &rpc_owner,
+        &init,
+        &rpc_dev,
+        "dev-line-caller",
+        "dev_server",
+        vec![],
+        None,
+    )
+    .await;
+
+    // Open a raw Unix stream and upgrade via `mesh.tunnel.open` onto `owner`'s remote
+    // `/epsilon/rpc/1` `serve_stream_with_caller` loop (which polls 50ms expiry slices).
+    let stream = UnixStream::connect(&dev.socket_path)
+        .await
+        .expect("connect raw unix stream");
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let open_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "mesh.tunnel.open",
+        "params": { "node": "owner-line-target" }
+    });
+    write_half
+        .write_all(format!("{open_req}\n").as_bytes())
+        .await
+        .expect("write mesh.tunnel.open");
+    write_half.flush().await.expect("flush mesh.tunnel.open");
+
+    let mut open_resp_line = String::new();
+    reader
+        .read_line(&mut open_resp_line)
+        .await
+        .expect("read tunnel open response");
+    let open_resp: Value = serde_json::from_str(&open_resp_line).expect("parse open response");
+    assert_eq!(
+        open_resp["result"]["attached"],
+        json!(true),
+        "tunnel must attach: {open_resp}"
+    );
+
+    // 1. Valid JSON-RPC line split across >50ms (`REMOTE_EXPIRY_CHECK_SLICE_MS = 50`) chunks
+    //    must parse cleanly without prefix corruption.
+    write_half
+        .write_all(br#"{"jsonrpc":"2.0","id":101,"#)
+        .await
+        .expect("write chunk 1");
+    write_half.flush().await.expect("flush chunk 1");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    write_half
+        .write_all(br#""method":"daemon.ping","params":{}}"#)
+        .await
+        .expect("write chunk 2");
+    write_half.write_all(b"\n").await.expect("write newline");
+    write_half.flush().await.expect("flush chunk 2");
+
+    let mut ping_resp_line = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        reader.read_line(&mut ping_resp_line),
+    )
+    .await
+    .expect("timeout reading split ping response")
+    .expect("read split ping response");
+    let ping_resp: Value = serde_json::from_str(&ping_resp_line).expect("parse split ping resp");
+    assert_eq!(ping_resp["id"], json!(101));
+    assert_eq!(
+        ping_resp["result"]["ok"],
+        json!(true),
+        "split remote frame must succeed without PARSE_ERROR: {ping_resp}"
+    );
+
+    // 2. Oversized multi-chunk line (>16 MiB MAX_FRAME_BYTES) split across >50ms chunks must
+    //    still fail closed with INVALID_REQUEST (-32600) instead of resetting cumulative size.
+    let chunk_a = vec![b'a'; 9 * 1024 * 1024];
+    let chunk_b = vec![b'b'; 8 * 1024 * 1024];
+    write_half
+        .write_all(&chunk_a)
+        .await
+        .expect("write oversized chunk 1");
+    write_half.flush().await.expect("flush oversized chunk 1");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    write_half
+        .write_all(&chunk_b)
+        .await
+        .expect("write oversized chunk 2");
+    write_half.write_all(b"\n").await.expect("write newline");
+    write_half.flush().await.expect("flush oversized chunk 2");
+
+    let mut oversize_resp_line = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        reader.read_line(&mut oversize_resp_line),
+    )
+    .await
+    .expect("timeout reading oversized frame response")
+    .expect("read oversized frame response");
+    let oversize_resp: Value =
+        serde_json::from_str(&oversize_resp_line).expect("parse oversized resp");
+    assert_eq!(
+        oversize_resp["error"]["code"],
+        json!(RpcError::INVALID_REQUEST),
+        "oversized multi-chunk frame must fail closed with INVALID_REQUEST: {oversize_resp}"
+    );
+
+    // 3. Stream remains usable for subsequent valid frames after draining the oversized line.
+    write_half
+        .write_all(br#"{"jsonrpc":"2.0","id":102,"method":"daemon.ping","params":{}}"#)
+        .await
+        .expect("write follow-up ping");
+    write_half.write_all(b"\n").await.expect("write newline");
+    write_half.flush().await.expect("flush follow-up ping");
+
+    let mut follow_up_line = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        reader.read_line(&mut follow_up_line),
+    )
+    .await
+    .expect("timeout reading follow-up ping")
+    .expect("read follow-up ping");
+    let follow_up_resp: Value = serde_json::from_str(&follow_up_line).expect("parse follow-up");
+    assert_eq!(follow_up_resp["id"], json!(102));
+    assert_eq!(follow_up_resp["result"]["ok"], json!(true));
+
+    drop(reader);
+    drop(write_half);
+    dev.shutdown().await;
+    owner.shutdown().await;
+}
+
+#[tokio::test]
+async fn review_fix_round1_authz_containment_projection_and_antiloop_regressions() {
+    let clock = Arc::new(ManualClock::new(1_770_020_000_000));
+
+    let target = TestNode::start(Arc::clone(&clock), "target-ack").await;
+    let scoped_dev = TestNode::start(Arc::clone(&clock), "scoped-dev-ack").await;
+    let scoped_owner = TestNode::start(Arc::clone(&clock), "scoped-owner-ack").await;
+    let unscoped_owner = TestNode::start(Arc::clone(&clock), "unscoped-owner-ack").await;
+    let vm = TestNode::start(Arc::clone(&clock), "vm-ack").await;
+
+    let rpc_target = target.client().await;
+    let rpc_scoped_dev = scoped_dev.client().await;
+    let rpc_scoped_owner = scoped_owner.client().await;
+    let rpc_unscoped_owner = unscoped_owner.client().await;
+    let rpc_vm = vm.client().await;
+
+    let init = rpc_target
+        .call("mesh.init", json!({ "label": "target-node" }))
+        .await
+        .expect("mesh.init target");
+
+    let _peer_scoped_dev = pair_node(
+        &rpc_target,
+        &init,
+        &rpc_scoped_dev,
+        "scoped-dev",
+        "dev_server",
+        vec!["alpha"],
+        None,
+    )
+    .await;
+
+    let _peer_scoped_owner = pair_node(
+        &rpc_target,
+        &init,
+        &rpc_scoped_owner,
+        "scoped-owner",
+        "owner_device",
+        vec!["alpha"],
+        None,
+    )
+    .await;
+
+    let _peer_vm = pair_node(
+        &rpc_target,
+        &init,
+        &rpc_vm,
+        "scoped-vm",
+        "ephemeral_vm",
+        vec!["alpha"],
+        None,
+    )
+    .await;
+
+    // Pair `unscoped_owner` with explicit capability tags so `node_selector` resolves to it.
+    let peer_unscoped_owner = PeerId::parse(
+        rpc_unscoped_owner
+            .call("bus.id", json!({}))
+            .await
+            .expect("bus.id unscoped_owner")["peer_id"]
+            .as_str()
+            .expect("peer_id"),
+    )
+    .expect("valid peer_id");
+    let inv_unscoped = rpc_target
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_unscoped_owner,
+                "label": "unscoped-owner",
+                "trust_tier": "owner_device",
+                "can_enroll_ephemeral": false,
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await
+        .expect("mesh.invite unscoped_owner");
+    let joined_unscoped = rpc_unscoped_owner
+        .call("mesh.join", json!({ "token": inv_unscoped["token"] }))
+        .await
+        .expect("mesh.join unscoped_owner");
+    rpc_target
+        .call(
+            "mesh.pair",
+            json!({
+                "cert": inv_unscoped["token"]["issued_cert"],
+                "direct_addrs": joined_unscoped["bound_addrs"],
+                "capabilities": {
+                    "os": "macos",
+                    "arch": "aarch64",
+                    "tags": ["owner-macos-tag"],
+                    "has_gui": true,
+                    "has_gpu": false
+                }
+            }),
+        )
+        .await
+        .expect("target mesh.pair unscoped_owner with capabilities");
+    rpc_unscoped_owner
+        .call(
+            "mesh.pair",
+            json!({
+                "cert": init["node_cert"],
+                "direct_addrs": init["bound_addrs"],
+            }),
+        )
+        .await
+        .expect("unscoped_owner mesh.pair target");
+
+    // Create git repos with an initial commit for projects `"alpha"` and `"beta"`.
+    let alpha_dir = target.repo_dir.join("alpha");
+    let beta_dir = target.repo_dir.join("beta");
+    for dir in [&alpha_dir, &beta_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("README.md"), "# repo\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@epsilon.local"],
+            vec!["config", "user.name", "Epsilon Test"],
+            vec!["add", "README.md"],
+            vec!["commit", "-q", "-m", "initial"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(dir)
+                    .status()
+                    .expect("git cmd")
+                    .success(),
+                "git {:?} failed in {}",
+                args,
+                dir.display()
+            );
+        }
+    }
+
+    rpc_target
+        .call(
+            "project.create",
+            json!({ "slug": "alpha", "repo_path": alpha_dir.display().to_string() }),
+        )
+        .await
+        .expect("create project alpha");
+    rpc_target
+        .call(
+            "project.create",
+            json!({ "slug": "beta", "repo_path": beta_dir.display().to_string() }),
+        )
+        .await
+        .expect("create project beta");
+
+    rpc_target
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-alpha",
+                "title": "Alpha Swarm",
+                "project": "alpha",
+                "base_repo_path": alpha_dir.display().to_string(),
+            }),
+        )
+        .await
+        .expect("create sw-alpha");
+    rpc_target
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-beta",
+                "title": "Beta Swarm",
+                "project": "beta",
+                "base_repo_path": beta_dir.display().to_string(),
+            }),
+        )
+        .await
+        .expect("create sw-beta");
+
+    // Grant `DevServer` Auto on `"alpha"` only (default remains Ask).
+    rpc_target
+        .call(
+            "policy.set",
+            json!({
+                "default_dev_server": "ask",
+                "project": { "slug": "alpha", "mode": "auto" },
+            }),
+        )
+        .await
+        .expect("policy.set alpha auto");
+
+    // Create a solo session inside `alpha` for MUST-5 (`session.promote`).
+    let alpha_sess = rpc_target
+        .call(
+            "session.create",
+            json!({ "workspace_path": alpha_dir.display().to_string() }),
+        )
+        .await
+        .expect("create alpha solo session");
+    let alpha_session_id = alpha_sess["session_id"].as_str().unwrap().to_owned();
+
+    // Seed inbox items on BOTH `sw-alpha` (1 Question) and `sw-beta` (1 Question + 1 Alert)
+    // for MUST-3 (`inbox.list` projection filtering).
+    let alpha_q = rpc_target
+        .call(
+            "card.ask",
+            json!({
+                "swarm_id": "sw-alpha",
+                "from": "coordinator",
+                "to": ["user"],
+                "title": "Alpha Question",
+                "prompt": "Approve alpha plan?",
+                "choices": [{ "id": "yes", "label": "Yes" }]
+            }),
+        )
+        .await
+        .expect("card.ask on sw-alpha");
+    let alpha_card_id = alpha_q["card_id"].as_str().unwrap().to_owned();
+
+    let beta_q = rpc_target
+        .call(
+            "card.ask",
+            json!({
+                "swarm_id": "sw-beta",
+                "from": "coordinator",
+                "to": ["user"],
+                "title": "Secret Beta Question",
+                "prompt": "Secret beta choice?",
+                "choices": [{ "id": "yes", "label": "Yes" }]
+            }),
+        )
+        .await
+        .expect("card.ask on sw-beta");
+    let beta_q_id = beta_q["card_id"].as_str().unwrap().to_owned();
+
+    let beta_alert = rpc_target
+        .call(
+            "card.post",
+            json!({
+                "swarm_id": "sw-beta",
+                "from": "coordinator",
+                "to": ["user"],
+                "title": "Secret Beta Alert",
+                "kind": {
+                    "card_kind": "alert",
+                    "severity": "warning",
+                    "code": "beta_warn",
+                    "summary": "Secret beta alert summary"
+                }
+            }),
+        )
+        .await
+        .expect("card.post alert on sw-beta");
+    let beta_alert_id = beta_alert["card_id"].as_str().unwrap().to_owned();
+
+    let (dev_to_target, _) = open_tunnel(&scoped_dev.socket_path, "target-node").await;
+    let (scoped_owner_to_target, _) = open_tunnel(&scoped_owner.socket_path, "target-node").await;
+    let (unscoped_owner_to_target, _) =
+        open_tunnel(&unscoped_owner.socket_path, "target-node").await;
+    let (vm_to_target, _) = open_tunnel(&vm.socket_path, "target-node").await;
+
+    // =========================================================================
+    // MUST-2: `agent.spawn` with `swarm_id` + unauthorized `workspace_path` fails closed!
+    // =========================================================================
+    let sessions_before = rpc_target.call("session.list", json!({})).await.unwrap()["sessions"]
+        .as_array()
+        .unwrap()
+        .len();
+    let beta_worktrees_before = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&beta_dir)
+            .output()
+            .expect("git worktree list")
+            .stdout,
+    )
+    .unwrap();
+
+    for (label, client) in [
+        ("scoped_dev", &dev_to_target),
+        ("scoped_owner", &scoped_owner_to_target),
+    ] {
+        // Explicit `kind: "solo"` + `swarm_id: "sw-alpha"` + `workspace_path: "<beta>"`
+        let err_solo = client
+            .call(
+                "agent.spawn",
+                json!({
+                    "kind": "solo",
+                    "swarm_id": "sw-alpha",
+                    "workspace_path": beta_dir.display().to_string(),
+                    "workspace_mode": "worktree",
+                }),
+            )
+            .await
+            .expect_err("agent.spawn solo with beta workspace_path must fail closed");
+        assert_rpc_code(
+            &err_solo,
+            MeshErrorKind::AuthDenied,
+            &format!("{label} agent.spawn solo beta workspace_path"),
+        );
+
+        // Omitted `kind` and omitted `name` (resolves to Solo) + `swarm_id` + `workspace_path: "<beta>"`
+        let err_implicit = client
+            .call(
+                "agent.spawn",
+                json!({
+                    "swarm_id": "sw-alpha",
+                    "workspace_path": beta_dir.display().to_string(),
+                    "workspace_mode": "worktree",
+                }),
+            )
+            .await
+            .expect_err("agent.spawn implicit solo with beta workspace_path must fail closed");
+        assert_rpc_code(
+            &err_implicit,
+            MeshErrorKind::AuthDenied,
+            &format!("{label} agent.spawn implicit solo beta workspace_path"),
+        );
+    }
+
+    let sessions_after = rpc_target.call("session.list", json!({})).await.unwrap()["sessions"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(
+        sessions_after, sessions_before,
+        "denied agent.spawn must not create any session"
+    );
+    let beta_worktrees_after = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&beta_dir)
+            .output()
+            .expect("git worktree list")
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        beta_worktrees_after, beta_worktrees_before,
+        "denied agent.spawn must not create any worktree in beta"
+    );
+
+    // =========================================================================
+    // MUST-3: `inbox.list` filters BOTH top-level fields AND `projection` (`InboxProjectionSnapshot`)!
+    // =========================================================================
+    // Sanity check: local target sees all 3 items (2 questions, 1 alert).
+    let local_inbox = rpc_target.call("inbox.list", json!({})).await.unwrap();
+    let local_proj: InboxProjectionSnapshot =
+        serde_json::from_value(local_inbox["projection"].clone()).expect("local projection");
+    assert_eq!(local_proj.items.len(), 3);
+    assert_eq!(local_proj.counts.questions, 2);
+    assert_eq!(local_proj.counts.alerts_and_updates, 1);
+
+    for (label, client) in [
+        ("ephemeral_vm", &vm_to_target),
+        ("scoped_dev", &dev_to_target),
+    ] {
+        let inbox = client
+            .call("inbox.list", json!({}))
+            .await
+            .unwrap_or_else(|e| panic!("{label} inbox.list failed: {e:?}"));
+
+        // Top-level filtered arrays and counts must include ONLY `alpha`.
+        assert_eq!(
+            inbox["open_cards_count"],
+            json!(1),
+            "{label} open_cards_count"
+        );
+        let open_card_ids: Vec<&str> = inbox["open_cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["card_id"].as_str())
+            .collect();
+        assert_eq!(open_card_ids, vec![alpha_card_id.as_str()]);
+
+        assert_eq!(inbox["items_count"], json!(1), "{label} items_count");
+        let raw_json = inbox.to_string();
+        assert!(
+            !raw_json.contains(&beta_q_id)
+                && !raw_json.contains(&beta_alert_id)
+                && !raw_json.contains("Secret Beta"),
+            "{label} inbox.list MUST NOT leak any beta item anywhere in response: {raw_json}"
+        );
+
+        // `projection` (`InboxProjectionSnapshot`) must contain ONLY `alpha` and recomputed counts!
+        let proj: InboxProjectionSnapshot =
+            serde_json::from_value(inbox["projection"].clone()).expect("parse scoped projection");
+        assert_eq!(proj.items.len(), 1, "{label} projection.items len");
+        assert_eq!(
+            proj.items[0].card_id.as_deref(),
+            Some(alpha_card_id.as_str()),
+            "{label} projection retained alpha card"
+        );
+        assert_eq!(proj.counts.questions, 1, "{label} projection questions");
+        assert_eq!(
+            proj.counts.alerts_and_updates, 0,
+            "{label} projection alerts_and_updates"
+        );
+        assert_eq!(proj.counts.needs_approval, 0);
+        assert_eq!(proj.counts.snoozed, 0);
+        assert_eq!(proj.counts.resolved, 0);
+    }
+
+    // =========================================================================
+    // MUST-4: Scoped `OwnerDevice` cannot escape `allowed_projects` via `project.{create,delete,update}`!
+    // =========================================================================
+    let alpha_before = rpc_target
+        .call("project.get", json!({ "slug": "alpha" }))
+        .await
+        .expect("project.get alpha before");
+    let orig_repo_path = alpha_before["project"]["repo_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let err_upd_repo = scoped_owner_to_target
+        .call(
+            "project.update",
+            json!({ "slug": "alpha", "repo_path": "/" }),
+        )
+        .await
+        .expect_err("scoped owner project.update repo_path='/' must fail closed");
+    assert_rpc_code(
+        &err_upd_repo,
+        MeshErrorKind::AuthDenied,
+        "scoped owner project.update repo_path",
+    );
+
+    let err_upd_mcp = scoped_owner_to_target
+        .call(
+            "project.update",
+            json!({ "slug": "alpha", "mcp_config_path": "/etc/passwd" }),
+        )
+        .await
+        .expect_err("scoped owner project.update mcp_config_path must fail closed");
+    assert_rpc_code(
+        &err_upd_mcp,
+        MeshErrorKind::AuthDenied,
+        "scoped owner project.update mcp_config_path",
+    );
+
+    let err_upd_skills = scoped_owner_to_target
+        .call(
+            "project.update",
+            json!({ "slug": "alpha", "skills_paths": ["/tmp"] }),
+        )
+        .await
+        .expect_err("scoped owner project.update skills_paths must fail closed");
+    assert_rpc_code(
+        &err_upd_skills,
+        MeshErrorKind::AuthDenied,
+        "scoped owner project.update skills_paths",
+    );
+
+    let err_del = scoped_owner_to_target
+        .call("project.delete", json!({ "slug": "alpha" }))
+        .await
+        .expect_err("scoped owner project.delete must fail closed");
+    assert_rpc_code(
+        &err_del,
+        MeshErrorKind::AuthDenied,
+        "scoped owner project.delete",
+    );
+
+    let err_create = scoped_owner_to_target
+        .call(
+            "project.create",
+            json!({ "slug": "alpha", "repo_path": "/" }),
+        )
+        .await
+        .expect_err("scoped owner project.create must fail closed");
+    assert_rpc_code(
+        &err_create,
+        MeshErrorKind::AuthDenied,
+        "scoped owner project.create",
+    );
+
+    // Safe non-path metadata update for authorized slug still works.
+    scoped_owner_to_target
+        .call(
+            "project.update",
+            json!({ "slug": "alpha", "title": "Alpha Updated Title" }),
+        )
+        .await
+        .expect("scoped owner non-path project.update title should succeed");
+
+    let alpha_after = rpc_target
+        .call("project.get", json!({ "slug": "alpha" }))
+        .await
+        .expect("project.get alpha after");
+    assert_eq!(
+        alpha_after["project"]["repo_path"].as_str().unwrap(),
+        orig_repo_path,
+        "alpha repo_path MUST remain completely untouched"
+    );
+
+    // =========================================================================
+    // MUST-5: `session.promote` validates explicit `project` against session project!
+    // =========================================================================
+    let err_promote = dev_to_target
+        .call(
+            "session.promote",
+            json!({
+                "session_id": alpha_session_id,
+                "swarm_id": "sw-x",
+                "project": "beta",
+            }),
+        )
+        .await
+        .expect_err("scoped dev session.promote with mismatched project='beta' must fail closed");
+    assert_rpc_code(
+        &err_promote,
+        MeshErrorKind::AuthDenied,
+        "scoped dev session.promote cross-project",
+    );
+
+    let swarms = rpc_target.call("swarm.list", json!({})).await.unwrap();
+    let swarm_ids: Vec<&str> = swarms["swarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["swarm_id"].as_str())
+        .collect();
+    assert!(
+        !swarm_ids.contains(&"sw-x"),
+        "denied session.promote must not create swarm sw-x"
+    );
+
+    // =========================================================================
+    // MUST-6: Remote `OwnerDevice` `swarm.add` anti-loop for trimmed `node` & `node_selector`!
+    // =========================================================================
+    let padded_peer = format!(" {} ", peer_unscoped_owner.as_str());
+    let err_padded_node = unscoped_owner_to_target
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-alpha",
+                "name": "loop-padded-peer",
+                "node": padded_peer,
+            }),
+        )
+        .await
+        .expect_err("swarm.add with whitespace-padded caller peer_id must fail closed");
+    assert_rpc_code(
+        &err_padded_node,
+        MeshErrorKind::ProxyHopLimit,
+        "swarm.add whitespace-padded caller peer_id",
+    );
+
+    let err_padded_label = unscoped_owner_to_target
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-alpha",
+                "name": "loop-padded-label",
+                "node": " unscoped-owner ",
+            }),
+        )
+        .await
+        .expect_err("swarm.add with whitespace-padded caller label must fail closed");
+    assert_rpc_code(
+        &err_padded_label,
+        MeshErrorKind::ProxyHopLimit,
+        "swarm.add whitespace-padded caller label",
+    );
+
+    let err_selector_tag = unscoped_owner_to_target
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-alpha",
+                "name": "loop-selector-tag",
+                "node_selector": "tag=owner-macos-tag",
+            }),
+        )
+        .await
+        .expect_err("swarm.add with node_selector matching caller tag must fail closed");
+    assert_rpc_code(
+        &err_selector_tag,
+        MeshErrorKind::ProxyHopLimit,
+        "swarm.add node_selector tag=<caller_tag>",
+    );
+
+    let err_selector_bare = unscoped_owner_to_target
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-alpha",
+                "name": "loop-selector-bare",
+                "node_selector": "owner-macos-tag",
+            }),
+        )
+        .await
+        .expect_err("swarm.add with bare node_selector matching caller tag must fail closed");
+    assert_rpc_code(
+        &err_selector_bare,
+        MeshErrorKind::ProxyHopLimit,
+        "swarm.add bare node_selector <caller_tag>",
+    );
+
+    drop(vm_to_target);
+    drop(unscoped_owner_to_target);
+    drop(scoped_owner_to_target);
+    drop(dev_to_target);
+    vm.shutdown().await;
+    unscoped_owner.shutdown().await;
+    scoped_owner.shutdown().await;
+    scoped_dev.shutdown().await;
+    target.shutdown().await;
 }
