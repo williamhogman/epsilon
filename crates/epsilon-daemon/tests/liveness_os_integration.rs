@@ -5,22 +5,22 @@
 //!   and default `Observe` mode verification.
 
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
-use epsilon_core::{
-    LivenessClassifier, LivenessConfig, LivenessVerdict, PipeEndpoint, ProcessIdentity,
-    WorktreeLivenessInspector,
-};
+#[cfg(target_os = "linux")]
+use epsilon_core::{LivenessClassifier, LivenessConfig, LivenessVerdict, PipeEndpoint};
+use epsilon_core::{ProcessIdentity, WorktreeLivenessInspector};
+#[cfg(target_os = "linux")]
 use epsilon_daemon::liveness::{
     ActiveTaskRecord, ActiveTasksStore, CgroupV2Manager, GraduatedTeardownEngine, KillGuardRefused,
     KillSafetyGuard, ProcessWatchdogRegistry, TeardownOutcome, build_forensic_bundle_in_memory,
     persist_forensic_bundle_or_degrade,
 };
 use epsilon_daemon::{DaemonConfig, DaemonState};
-use epsilon_proto::{
-    EnforcementMode, FaultClass, ForensicCaptureStatus, LivenessTier, Sampled, SessionId,
-    UnavailableReason, WatchdogMode, WorktreeLivenessCheck,
-};
+use epsilon_proto::{EnforcementMode, SessionId, WatchdogMode, WorktreeLivenessCheck};
+#[cfg(target_os = "linux")]
+use epsilon_proto::{FaultClass, ForensicCaptureStatus, LivenessTier, Sampled, UnavailableReason};
 use serde_json::json;
 
 #[cfg(target_os = "linux")]

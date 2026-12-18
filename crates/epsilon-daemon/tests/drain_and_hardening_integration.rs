@@ -22,22 +22,26 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+#[cfg(target_os = "linux")]
+use epsilon_core::SubprocessWatchdogConfig;
 use epsilon_core::{
     ActiveWriterLease, BarrierStatus, BashOutputEvent, BashRunRequest, BashRunResult, CoreError,
     CoreResult, DirtyStatus, DisarmReason, ModelClient, ModelEventStream, ModelMessageRole,
     ModelRequest, ModelStreamEvent, ProcessRunner, SalvageReport, ScopeSyncLog, ScopeSyncOpKind,
-    SubprocessWatchdogConfig, WorkspaceBackend, WorkspaceHandle,
+    WorkspaceBackend, WorkspaceHandle,
 };
 use epsilon_daemon::{
     DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonServer, DrainReviveEntry, DrainReviveManifest,
-    DrainReviveWork, OsProcessRunner, RpcClient, ScopeSyncReviveOutcome, SystemClock, SystemRng,
-    error_codes,
+    DrainReviveWork, RpcClient, ScopeSyncReviveOutcome, error_codes,
 };
+#[cfg(target_os = "linux")]
+use epsilon_daemon::{OsProcessRunner, SystemClock, SystemRng};
+#[cfg(target_os = "linux")]
+use epsilon_proto::LivenessTier;
 use epsilon_proto::{
     AgentDisposition, BlockReason, CardLifecycleState, CoreTool, DrainInterruptPhase, DrainPhase,
-    DrainPolicy, EntryId, EntryKind, LivenessTier, MemberState, PeerId, PromptMode, ScopeId,
-    SessionEntry, SessionId, SwarmId, TaskId, TaskInfo, TaskState, TokenUsage, ToolCall,
-    WorkspaceMode,
+    DrainPolicy, EntryId, EntryKind, MemberState, PeerId, PromptMode, ScopeId, SessionEntry,
+    SessionId, SwarmId, TaskId, TaskInfo, TaskState, TokenUsage, ToolCall, WorkspaceMode,
 };
 use futures::stream;
 use serde_json::{Value, json};

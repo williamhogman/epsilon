@@ -152,11 +152,10 @@ impl KillSafetyGuard {
 
     /// Fail closed if `cgroup_path` contains our own cgroup or ANY protected PID (`F1-C3`).
     pub fn verify_cgroup_safe(&self, cgroup_path: &Path) -> Result<(), KillGuardRefused> {
-        let canon_target =
-            std::fs::canonicalize(cgroup_path).unwrap_or_else(|_| cgroup_path.to_path_buf());
-
         #[cfg(target_os = "linux")]
         if let Some(self_rel) = cgroup_v2::read_self_cgroup_v2_rel_path() {
+            let canon_target =
+                std::fs::canonicalize(cgroup_path).unwrap_or_else(|_| cgroup_path.to_path_buf());
             let self_cg = PathBuf::from("/sys/fs/cgroup").join(self_rel.trim_start_matches('/'));
             let canon_self = std::fs::canonicalize(&self_cg).unwrap_or(self_cg);
             if canon_self == canon_target || canon_self.starts_with(&canon_target) {
@@ -852,6 +851,22 @@ fn handle_sampler_cmd(
             }
             #[cfg(target_os = "macos")]
             {
+                let tracked_list: Vec<macos_libproc::MacosTrackedWorktreeTask> = tasks
+                    .values()
+                    .map(|t| macos_libproc::MacosTrackedWorktreeTask {
+                        task_id: t
+                            .reg
+                            .task_id
+                            .as_ref()
+                            .map(|id| id.as_str().to_owned())
+                            .unwrap_or_else(|| t.reg.task_key.clone()),
+                        pid: t.reg.root.pid,
+                        start_token: t.reg.root.start_token,
+                        comm: "bash".to_owned(),
+                        cwd: t.reg.cwd.clone(),
+                    })
+                    .collect();
+                worktree_inspector.set_tracked_tasks(tracked_list);
                 let res = worktree_inspector.check_worktree_in_use(&worktree_root, &session_id);
                 let _ = reply_tx.send(res);
             }
