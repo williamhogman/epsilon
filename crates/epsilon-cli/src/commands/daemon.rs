@@ -27,6 +27,7 @@ use crate::connect::{
 
 pub(super) async fn run_daemon_command(
     endpoints: &DaemonEndpoints,
+    explicit_sock: Option<&Path>,
     args: DaemonArgs,
 ) -> CliResult<()> {
     match args.action {
@@ -87,6 +88,39 @@ pub(super) async fn run_daemon_command(
                 ));
             }
             return run_daemon_upgrade_worker(endpoints, worker_args).await;
+        }
+        Some(DaemonAction::Install(mut install_args)) => {
+            if let Some(top_model) = args.model {
+                if install_args.model.is_some() {
+                    return Err(CliError::Usage(
+                        "`--model` was specified both before and after `install`".to_owned(),
+                    ));
+                }
+                install_args.model = Some(top_model);
+            }
+            if let Some(top_relay) = args.iroh_relay {
+                if install_args.iroh_relay.is_some() {
+                    return Err(CliError::Usage(
+                        "`--iroh-relay` was specified both before and after `install`".to_owned(),
+                    ));
+                }
+                install_args.iroh_relay = Some(top_relay);
+            }
+            return super::service::run_daemon_install(endpoints, explicit_sock, install_args)
+                .await;
+        }
+        Some(DaemonAction::Uninstall(uninstall_args)) => {
+            if args.model.is_some() {
+                return Err(CliError::Usage(
+                    "`--model` cannot be combined with `epsilon daemon uninstall`".to_owned(),
+                ));
+            }
+            if args.iroh_relay.is_some() {
+                return Err(CliError::Usage(
+                    "`--iroh-relay` cannot be combined with `epsilon daemon uninstall`".to_owned(),
+                ));
+            }
+            return super::service::run_daemon_uninstall(endpoints, uninstall_args).await;
         }
         None => {}
     }

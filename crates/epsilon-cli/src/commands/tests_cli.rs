@@ -2780,3 +2780,185 @@ fn cli_parses_swarm_archive_list_include_archived_and_session_list_include_syste
         other => panic!("expected Commands::Session, got {other:?}"),
     }
 }
+
+#[test]
+fn cli_parses_daemon_install_and_uninstall_flags() {
+    let cli = parse_cli_from([
+        "epsilon",
+        "daemon",
+        "install",
+        "--service",
+        "system",
+        "--binary",
+        "/usr/local/bin/epsilon",
+        "--home",
+        "/var/lib/epsilon",
+        "--sock",
+        "/var/lib/epsilon/daemon.sock",
+        "--model",
+        "gemini-4-neon",
+        "--iroh-relay",
+        "local",
+        "--env-stdin",
+        "--force-env",
+        "--user",
+        "epsilon",
+        "--group",
+        "epsilon",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse daemon install");
+    assert_eq!(cli.home.as_deref(), Some(Path::new("/var/lib/epsilon")));
+    assert_eq!(
+        cli.sock.as_deref(),
+        Some(Path::new("/var/lib/epsilon/daemon.sock"))
+    );
+    match cli.command {
+        Some(Commands::Daemon(d)) => match d.action {
+            Some(DaemonAction::Install(inst)) => {
+                assert_eq!(inst.service, DaemonServiceScope::System);
+                assert_eq!(
+                    inst.binary.as_deref(),
+                    Some(Path::new("/usr/local/bin/epsilon"))
+                );
+                assert_eq!(inst.model.as_deref(), Some("gemini-4-neon"));
+                assert_eq!(inst.iroh_relay.as_deref(), Some("local"));
+                assert!(inst.env_stdin);
+                assert!(inst.env_file.is_none());
+                assert!(inst.force_env);
+                assert_eq!(inst.user.as_deref(), Some("epsilon"));
+                assert_eq!(inst.group.as_deref(), Some("epsilon"));
+                assert!(inst.dry_run);
+                assert!(inst.json);
+            }
+            other => panic!("expected DaemonAction::Install, got {other:?}"),
+        },
+        other => panic!("expected Commands::Daemon, got {other:?}"),
+    }
+
+    // `--env-file` and `--env-stdin` are mutually exclusive.
+    assert!(
+        parse_cli_from([
+            "epsilon",
+            "daemon",
+            "install",
+            "--env-file",
+            "/tmp/a.env",
+            "--env-stdin",
+        ])
+        .is_err()
+    );
+
+    let cli = parse_cli_from([
+        "epsilon",
+        "daemon",
+        "uninstall",
+        "--service",
+        "user",
+        "--purge-env",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse daemon uninstall");
+    match cli.command {
+        Some(Commands::Daemon(d)) => match d.action {
+            Some(DaemonAction::Uninstall(un)) => {
+                assert_eq!(un.service, DaemonServiceScope::User);
+                assert!(un.purge_env);
+                assert!(un.dry_run);
+                assert!(un.json);
+            }
+            other => panic!("expected DaemonAction::Uninstall, got {other:?}"),
+        },
+        other => panic!("expected Commands::Daemon, got {other:?}"),
+    }
+}
+
+#[test]
+fn cli_parses_mesh_bootstrap_local_and_remote_ssh_and_rejects_global_node() {
+    let local = parse_cli_from([
+        "epsilon",
+        "mesh",
+        "bootstrap",
+        "--local",
+        "--service",
+        "user",
+        "--iroh-relay",
+        "local",
+        "--strict-linger",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse mesh bootstrap --local");
+    match local.command {
+        Some(Commands::Mesh(m)) => match m.command {
+            crate::mesh::MeshCommands::Bootstrap(b) => {
+                assert!(b.local);
+                assert_eq!(b.service, DaemonServiceScope::User);
+                assert_eq!(b.iroh_relay.as_deref(), Some("local"));
+                assert!(b.strict_linger);
+                assert!(b.dry_run);
+                assert!(b.json);
+            }
+            other => panic!("expected MeshCommands::Bootstrap, got {other:?}"),
+        },
+        other => panic!("expected Commands::Mesh, got {other:?}"),
+    }
+
+    let remote = parse_cli_from([
+        "epsilon",
+        "--ssh",
+        "ops@vm.example.com",
+        "mesh",
+        "bootstrap",
+        "--flake",
+        "github:example/epsilon",
+        "--label",
+        "vm-01",
+        "--tier",
+        "dev-server",
+        "--can-enroll-ephemeral",
+        "--env-file",
+        "/tmp/secrets.env",
+        "--force-env",
+        "--ssh-port",
+        "2222",
+        "--json",
+    ])
+    .expect("parse mesh bootstrap --ssh");
+    assert_eq!(remote.ssh.as_deref(), Some("ops@vm.example.com"));
+    match remote.command {
+        Some(Commands::Mesh(m)) => match m.command {
+            crate::mesh::MeshCommands::Bootstrap(b) => {
+                assert!(!b.local);
+                assert_eq!(b.flake.as_deref(), Some("github:example/epsilon"));
+                assert_eq!(b.label.as_deref(), Some("vm-01"));
+                assert_eq!(b.tier, Some(crate::mesh::BootstrapTrustTierArg::DevServer));
+                assert!(b.can_enroll_ephemeral);
+                assert_eq!(b.env_file.as_deref(), Some(Path::new("/tmp/secrets.env")));
+                assert!(b.force_env);
+                assert_eq!(b.ssh_port, Some(2222));
+                assert!(b.json);
+            }
+            other => panic!("expected MeshCommands::Bootstrap, got {other:?}"),
+        },
+        other => panic!("expected Commands::Mesh, got {other:?}"),
+    }
+
+    // Fail-closed global `--node` rejection on mutating/local-only commands.
+    for argv in [
+        vec!["epsilon", "--node", "dev", "daemon", "install"],
+        vec!["epsilon", "--node", "dev", "daemon", "uninstall"],
+        vec!["epsilon", "--node", "dev", "mesh", "bootstrap", "--local"],
+    ] {
+        let cli = parse_cli_from(argv.clone()).expect("parse with --node");
+        assert!(
+            crate::status::validate_global_node_usage(&cli).is_err(),
+            "expected global `--node` to fail closed for {argv:?}"
+        );
+    }
+
+    // Fail-closed `--ssh` rejection on `daemon install|uninstall`.
+    assert!(reject_ssh_for_local_command(Some("vm.example.com"), "daemon").is_err());
+}

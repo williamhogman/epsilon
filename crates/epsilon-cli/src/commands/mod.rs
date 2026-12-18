@@ -4,6 +4,7 @@ mod args;
 mod board_v2;
 mod daemon;
 mod gemini;
+pub mod service;
 mod session;
 mod swarm;
 mod transfer;
@@ -162,7 +163,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
                 return Ok(());
             }
             reject_ssh_for_local_command(ssh_host, "daemon")?;
-            run_daemon_command(&endpoints, args).await
+            run_daemon_command(&endpoints, cli.sock.as_deref(), args).await
         }
         Some(Commands::Attach(args)) => {
             reject_ssh_for_local_command(ssh_host, "attach")?;
