@@ -4742,8 +4742,13 @@ impl WebUiState {
                     self.dirty_mask |= DIRTY_MODAL;
                 }
             }
-            DaemonEvent::ScheduleFired { .. } => {}
-            DaemonEvent::Unknown { .. } => {}
+            DaemonEvent::ScheduleFired { .. }
+            | DaemonEvent::AgentHealthUpdated { .. }
+            | DaemonEvent::ForensicCaptured { .. }
+            | DaemonEvent::SubprocessStuckDetected { .. }
+            | DaemonEvent::StuckRecoveryStageChanged { .. }
+            | DaemonEvent::TurnRetryScheduled { .. }
+            | DaemonEvent::Unknown { .. } => {}
         }
         true
     }

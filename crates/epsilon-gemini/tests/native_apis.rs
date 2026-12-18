@@ -1625,8 +1625,35 @@ async fn loopback_sse_executable_code_grounding_and_thought_signature_pr07() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     let _ = server_task.await.expect("server join");
 
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: epsilon_proto::StreamWatchdogPhase::ServerToolInProgress,
+                is_comment_only: false,
+                ..
+            }
+        )),
+        "expected ServerToolInProgress StreamProgress after executableCode chunk, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: epsilon_proto::StreamWatchdogPhase::AwaitingDone,
+                is_comment_only: false,
+                ..
+            }
+        )),
+        "expected AwaitingDone StreamProgress after finishReason chunk, got: {events:?}"
+    );
+
+    let semantic_events: Vec<ModelStreamEvent> = events
+        .into_iter()
+        .filter(|ev| !matches!(ev, ModelStreamEvent::StreamProgress { .. }))
+        .collect();
     assert_eq!(
-        events,
+        semantic_events,
         vec![
             ModelStreamEvent::ThoughtDelta {
                 text: "run python".to_owned(),

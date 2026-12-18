@@ -1,7 +1,7 @@
 //! Real OS implementations of `epsilon_core` I/O seams (`Clock`, `RngSource`, `WorkspaceFs`,
 //! `ProcessRunner`, ADR 0003, PR-03).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,182 @@ pub const DEFAULT_BASH_WAIT_MS: u64 = 120_000;
 /// Proposed default grace window between `SIGTERM` and `SIGKILL` when cancelling a process group
 /// (north-star default is `"TBD, measure first"`).
 pub const DEFAULT_KILL_GRACE_MS: u64 = 500;
+
+/// Default bounded drain window for stdout/stderr readers after a `bash` child exits before
+/// aborting any reader kept open by a detached pipe-holding grandchild (`S0.2`).
+pub const DEFAULT_PIPE_DRAIN_TIMEOUT_MS: u64 = 2_000;
+
+/// Commands larger than 64 KiB are spilled to a private (`0600`) temporary script file and
+/// executed via `bash -- <script_path>` instead of `bash -c <argv>` to avoid OS `E2BIG` (`S0.2`).
+pub const BASH_SCRIPT_SPILL_THRESHOLD_BYTES: usize = 64 * 1024;
+
+/// Safe non-interactive environment defaults injected into `bash` children ONLY when not already
+/// present in the inherited environment, `direnv` delta, or explicit `req.env` (`S0.2`).
+const NON_INTERACTIVE_BASH_ENV_DEFAULTS: [(&str, &str); 7] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_PAGER", "cat"),
+    ("PAGER", "cat"),
+    ("EDITOR", "true"),
+    ("VISUAL", "true"),
+    ("DEBIAN_FRONTEND", "noninteractive"),
+    ("CI", "1"),
+];
+
+/// RAII cleanup guard for spilled temporary `bash` scripts (>64 KiB).
+///
+/// Guarantees the private `0600` script file is removed when the child completes, on spawn error,
+/// or if the owning future/task is dropped.
+struct SpilledScriptGuard {
+    path: PathBuf,
+}
+
+impl Drop for SpilledScriptGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn missing_non_interactive_env_defaults<F>(is_set: F) -> Vec<(&'static str, &'static str)>
+where
+    F: Fn(&str) -> bool,
+{
+    NON_INTERACTIVE_BASH_ENV_DEFAULTS
+        .iter()
+        .copied()
+        .filter(|(key, _)| !is_set(key))
+        .collect()
+}
+
+/// Extract a POSIX-compatible exit code and optional Unix terminating signal from [`ExitStatus`].
+///
+/// When a child terminates by signal `sig` (`ExitStatus::code()` is `None`), returns
+/// `(128 + sig, Some(sig))` so callers never mistake signal death (e.g. `SIGKILL`/OOM -> `137`)
+/// for a clean exit (`S0.2`).
+fn exit_code_and_signal(status: &ExitStatus) -> (i32, Option<i32>) {
+    if let Some(code) = status.code() {
+        return (code, None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return (128i32.saturating_add(sig), Some(sig));
+        }
+    }
+    (-1, None)
+}
+
+#[cfg(unix)]
+fn unix_signal_name(sig: i32) -> Option<&'static str> {
+    match sig {
+        libc::SIGHUP => Some("SIGHUP"),
+        libc::SIGINT => Some("SIGINT"),
+        libc::SIGQUIT => Some("SIGQUIT"),
+        libc::SIGILL => Some("SIGILL"),
+        libc::SIGABRT => Some("SIGABRT"),
+        libc::SIGFPE => Some("SIGFPE"),
+        libc::SIGKILL => Some("SIGKILL"),
+        libc::SIGSEGV => Some("SIGSEGV"),
+        libc::SIGPIPE => Some("SIGPIPE"),
+        libc::SIGALRM => Some("SIGALRM"),
+        libc::SIGTERM => Some("SIGTERM"),
+        libc::SIGBUS => Some("SIGBUS"),
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn unix_signal_name(_sig: i32) -> Option<&'static str> {
+    None
+}
+
+fn format_signal_termination_note(sig: i32, exit_code: i32) -> String {
+    match unix_signal_name(sig) {
+        Some(name) => {
+            format!("[process terminated by signal {sig} ({name}); exit_code={exit_code}]")
+        }
+        None => format!("[process terminated by signal {sig}; exit_code={exit_code}]"),
+    }
+}
+
+fn format_pipe_drain_timeout_note(timeout_ms: u64) -> String {
+    format!(
+        "[warning: stdout/stderr pipe drain timed out after {timeout_ms}ms (a detached child likely inherited open pipe FDs); output readers were aborted]\n"
+    )
+}
+
+async fn append_diagnostic_note(
+    capture: &Arc<AsyncMutex<OutputCapture>>,
+    live_tx: Option<&Arc<StdMutex<Option<UnboundedSender<BashOutputEvent>>>>>,
+    note: &str,
+) {
+    {
+        let mut cap = capture.lock().await;
+        if cap.total_bytes > 0 && !cap.tail_buf.ends_with('\n') {
+            cap.append_chunk("\n").await;
+        }
+        cap.append_chunk(note).await;
+    }
+    if let Some(live_tx) = live_tx {
+        let tx_opt = {
+            let guard = live_tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.clone()
+        };
+        if let Some(tx) = tx_opt {
+            let _ = tx.unbounded_send(BashOutputEvent {
+                channel: StreamChannel::Stderr,
+                chunk: note.to_owned(),
+            });
+        }
+    }
+}
+
+/// Drain `stdout_task` and `stderr_task` concurrently up to `drain_timeout`.
+///
+/// Any reader that has not reached EOF by the deadline is explicitly `.abort()`ed and awaited to
+/// completion so Tokio tasks, pipe FDs, and log file handles never leak when a detached
+/// grandchild inherits stdout/stderr (`S0.2`).
+///
+/// Returns `true` if at least one reader timed out and had to be aborted.
+async fn drain_stream_readers(
+    mut stdout_task: tokio::task::JoinHandle<()>,
+    mut stderr_task: tokio::task::JoinHandle<()>,
+    drain_timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + drain_timeout;
+    let mut stdout_done = false;
+    let mut stderr_done = false;
+
+    loop {
+        if stdout_done && stderr_done {
+            return false;
+        }
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+
+        tokio::select! {
+            _ = &mut stdout_task, if !stdout_done => {
+                stdout_done = true;
+            }
+            _ = &mut stderr_task, if !stderr_done => {
+                stderr_done = true;
+            }
+            () = &mut sleep => {
+                if !stdout_done {
+                    stdout_task.abort();
+                    let _ = stdout_task.await;
+                }
+                if !stderr_done {
+                    stderr_task.abort();
+                    let _ = stderr_task.await;
+                }
+                return true;
+            }
+        }
+    }
+}
 
 /// Wall-clock `Clock` implementation backed by `SystemTime::now()`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -541,6 +717,7 @@ impl WorkspaceFs for OsWorkspaceFs {
 /// Normal exits yield `(Some(code), None)`. On Unix, signal terminations yield
 /// `(Some(128 + sig), Some(sig))` per POSIX convention so callers never confuse signal death
 /// with exit code `0`.
+#[cfg(test)]
 pub(crate) fn exit_status_code_and_signal(status: &ExitStatus) -> (Option<i32>, Option<i32>) {
     if let Some(code) = status.code() {
         return (Some(code), None);
@@ -556,6 +733,7 @@ pub(crate) fn exit_status_code_and_signal(status: &ExitStatus) -> (Option<i32>, 
 }
 
 /// Map common POSIX signal numbers to canonical symbolic names for diagnostic footers.
+#[cfg(test)]
 pub(crate) fn signal_name(sig: i32) -> &'static str {
     match sig {
         1 => "SIGHUP",
@@ -833,6 +1011,7 @@ impl OutputCapture {
 }
 
 struct ForegroundHandle {
+    #[allow(dead_code)]
     pgid: Option<i32>,
     cancel_notify: Arc<Notify>,
     cancelled: Arc<AtomicBool>,
@@ -841,9 +1020,11 @@ struct ForegroundHandle {
 
 struct BackgroundTaskHandle {
     info: Arc<StdMutex<TaskInfo>>,
+    #[allow(dead_code)]
     pgid: i32,
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
     killed: Arc<AtomicBool>,
+    kill_notify: Arc<Notify>,
     exited_rx: watch::Receiver<bool>,
 }
 
@@ -858,11 +1039,13 @@ pub struct OsProcessRunner {
     default_wait_ms: u64,
     tail_max_bytes: usize,
     kill_grace_ms: u64,
+    pipe_drain_timeout_ms: u64,
     exe_dir: Option<PathBuf>,
     default_direnv_mode: DirenvMode,
     direnv_resolver: Arc<OsDirenvResolver>,
     foreground: Arc<StdMutex<BTreeMap<SessionId, ForegroundHandle>>>,
     tasks: Arc<StdMutex<BTreeMap<TaskId, BackgroundTaskHandle>>>,
+    active_pgids: Arc<StdMutex<BTreeSet<i32>>>,
     exit_subscribers: Arc<StdMutex<Vec<mpsc::UnboundedSender<TaskInfo>>>>,
     pending_exit_deliveries: Arc<AtomicUsize>,
 }
@@ -885,11 +1068,13 @@ impl OsProcessRunner {
             default_wait_ms: DEFAULT_BASH_WAIT_MS,
             tail_max_bytes: DEFAULT_BASH_TAIL_MAX_BYTES,
             kill_grace_ms: DEFAULT_KILL_GRACE_MS,
+            pipe_drain_timeout_ms: DEFAULT_PIPE_DRAIN_TIMEOUT_MS,
             exe_dir: default_exe_dir(),
             default_direnv_mode: DirenvMode::Auto,
             direnv_resolver,
             foreground: Arc::new(StdMutex::new(BTreeMap::new())),
             tasks: Arc::new(StdMutex::new(BTreeMap::new())),
+            active_pgids: Arc::new(StdMutex::new(BTreeSet::new())),
             exit_subscribers: Arc::new(StdMutex::new(Vec::new())),
             pending_exit_deliveries: Arc::new(AtomicUsize::new(0)),
         }
@@ -982,6 +1167,173 @@ impl OsProcessRunner {
     pub fn with_kill_grace_ms(mut self, grace_ms: u64) -> Self {
         self.kill_grace_ms = grace_ms.max(1);
         self
+    }
+
+    /// Override the stdout/stderr pipe drain deadline after child exit before aborting readers.
+    pub fn with_pipe_drain_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.pipe_drain_timeout_ms = timeout_ms.max(1);
+        self
+    }
+
+    /// Return the configured `SIGTERM -> SIGKILL` grace window in milliseconds.
+    pub fn kill_grace_ms(&self) -> u64 {
+        self.kill_grace_ms
+    }
+
+    fn register_active_pgid(&self, pgid: i32) {
+        if is_safe_child_pgid(pgid) {
+            self.active_pgids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(pgid);
+        }
+    }
+
+    fn unregister_active_pgid(&self, pgid: i32) {
+        self.active_pgids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pgid);
+    }
+
+    /// Terminate all active foreground and background `bash` process groups tracked by this
+    /// runner in parallel with bounded `grace_ms`, leaving zero PID-1-reparented orphan children
+    /// on daemon shutdown (`F1-C3`: strictly refuses to signal `pgid <= 0`, our own PID, or our
+    /// own process group ID, and never tracks/kills detached `setsid()` upgrade helpers; `F1-H1`:
+    /// wakes `child`-owning foreground/background tasks so `terminate_process_group(pgid)` runs
+    /// strictly before `child.wait()`, sweeping only any remaining untracked/orphaned `active_pgids`
+    /// afterward).
+    ///
+    /// Returns the number of distinct child process groups signaled.
+    pub async fn terminate_all_process_groups(&self, grace_ms: u64) -> usize {
+        let fg_handles: Vec<(Option<i32>, Arc<Notify>, watch::Receiver<bool>)> = {
+            let fg = self
+                .foreground
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            fg.values()
+                .map(|h| {
+                    h.cancelled.store(true, Ordering::SeqCst);
+                    (h.pgid, Arc::clone(&h.cancel_notify), h.exited_rx.clone())
+                })
+                .collect()
+        };
+
+        struct BgShutdownTarget {
+            pgid: i32,
+            kill_notify: Arc<Notify>,
+            exited_rx: watch::Receiver<bool>,
+            info: Arc<StdMutex<TaskInfo>>,
+        }
+
+        let bg_handles: Vec<BgShutdownTarget> = {
+            let tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tasks
+                .values()
+                .filter_map(|handle| {
+                    if *handle.exited_rx.borrow() {
+                        return None;
+                    }
+                    handle.killed.store(true, Ordering::SeqCst);
+                    Some(BgShutdownTarget {
+                        pgid: handle.pgid,
+                        kill_notify: Arc::clone(&handle.kill_notify),
+                        exited_rx: handle.exited_rx.clone(),
+                        info: Arc::clone(&handle.info),
+                    })
+                })
+                .collect()
+        };
+
+        let mut pgids: BTreeSet<i32> = {
+            self.active_pgids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .copied()
+                .filter(|&pgid| is_safe_child_pgid(pgid))
+                .collect()
+        };
+        for (pgid_opt, _, _) in &fg_handles {
+            if let Some(pgid) = pgid_opt
+                && is_safe_child_pgid(*pgid)
+            {
+                pgids.insert(*pgid);
+            }
+        }
+        for bg in &bg_handles {
+            if is_safe_child_pgid(bg.pgid) {
+                pgids.insert(bg.pgid);
+            }
+        }
+
+        // Wake foreground and background child-owning tasks so each signals `-pgid` strictly
+        // BEFORE reaping `child.wait()` (F1-H1 pre-reap PGID safety).
+        for (_, notify, _) in &fg_handles {
+            notify.notify_waiters();
+        }
+        for bg in &bg_handles {
+            bg.kill_notify.notify_waiters();
+        }
+
+        let reap_wait =
+            Duration::from_millis(grace_ms.max(self.kill_grace_ms).saturating_add(2_000));
+        let mut exit_waiters: Vec<watch::Receiver<bool>> =
+            Vec::with_capacity(fg_handles.len().saturating_add(bg_handles.len()));
+        for (_, _, rx) in fg_handles {
+            exit_waiters.push(rx);
+        }
+        for bg in &bg_handles {
+            exit_waiters.push(bg.exited_rx.clone());
+        }
+        if !exit_waiters.is_empty() {
+            let _ = tokio::time::timeout(
+                reap_wait,
+                futures::future::join_all(exit_waiters.into_iter().map(|mut rx| async move {
+                    let _ = rx.wait_for(|done| *done).await;
+                })),
+            )
+            .await;
+        }
+
+        // Fallback sweep for any `active_pgids` whose owning task was dropped or did not complete
+        // within `reap_wait` (skipping PGIDs already cleanly reaped and removed from `active_pgids`).
+        let remaining_pgids: BTreeSet<i32> = {
+            self.active_pgids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .copied()
+                .filter(|&pgid| is_safe_child_pgid(pgid))
+                .collect()
+        };
+        if !remaining_pgids.is_empty() {
+            let futs = remaining_pgids
+                .iter()
+                .copied()
+                .map(|pgid| terminate_process_group(pgid, grace_ms));
+            futures::future::join_all(futs).await;
+        }
+
+        let finished_at = self.clock.now_ms();
+        for bg in &bg_handles {
+            finalize_killed_task_state(&bg.info, finished_at);
+        }
+
+        if !pgids.is_empty() || !remaining_pgids.is_empty() {
+            let mut active = self
+                .active_pgids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for pgid in pgids.iter().chain(remaining_pgids.iter()) {
+                active.remove(pgid);
+            }
+        }
+
+        pgids.len()
     }
 
     /// Override the executable directory prepended to `PATH` for spawned `bash` children.
@@ -1086,22 +1438,80 @@ impl OsProcessRunner {
             .into_owned()
     }
 
-    fn spawn_bash_child(
+    async fn write_spilled_script(&self, command: &str) -> CoreResult<SpilledScriptGuard> {
+        fs::create_dir_all(&self.log_dir).await.map_err(|err| {
+            CoreError::Io(format!(
+                "create bash script spill dir '{}': {err}",
+                self.log_dir.display()
+            ))
+        })?;
+
+        let script_id = sanitize_filename(&self.rng.next_id("script"));
+        let path = self.log_dir.join(format!("{script_id}.sh"));
+
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+
+        let mut file = opts.open(&path).await.map_err(|err| {
+            CoreError::Io(format!(
+                "create spilled bash script '{}': {err}",
+                path.display()
+            ))
+        })?;
+
+        let guard = SpilledScriptGuard { path };
+        file.write_all(command.as_bytes()).await.map_err(|err| {
+            CoreError::Io(format!(
+                "write spilled bash script '{}': {err}",
+                guard.path.display()
+            ))
+        })?;
+        file.flush().await.map_err(|err| {
+            CoreError::Io(format!(
+                "flush spilled bash script '{}': {err}",
+                guard.path.display()
+            ))
+        })?;
+        drop(file);
+
+        Ok(guard)
+    }
+
+    async fn spawn_bash_child(
         &self,
         req: &BashRunRequest,
         effective_mode: DirenvMode,
         direnv_delta: Option<&DirenvDelta>,
-    ) -> CoreResult<(Child, i32)> {
+    ) -> CoreResult<(Child, i32, Option<SpilledScriptGuard>)> {
+        let spilled_script = if req.command.len() > BASH_SCRIPT_SPILL_THRESHOLD_BYTES {
+            Some(self.write_spilled_script(&req.command).await?)
+        } else {
+            None
+        };
+
         let mut cmd = Command::new("bash");
-        cmd.arg("-c")
-            .arg(&req.command)
-            .current_dir(&req.cwd)
+        if let Some(ref script) = spilled_script {
+            cmd.arg("--").arg(&script.path);
+        } else {
+            cmd.arg("-c").arg(&req.command);
+        }
+        cmd.current_dir(&req.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
 
         // Exact env merge order:
+        // 0. Non-interactive env defaults ONLY when unset in the inherited daemon environment
+        //    (both `direnv_delta` in step 2 and `req.env` in step 3 override them cleanly).
+        for (key, default_val) in
+            missing_non_interactive_env_defaults(|k| std::env::var_os(k).is_some())
+        {
+            cmd.env(key, default_val);
+        }
+
         // 1. Base daemon env (strip inherited `DIRENV_*` when mode != `Off`).
         if effective_mode != DirenvMode::Off {
             for (k, _) in std::env::vars_os() {
@@ -1136,7 +1546,7 @@ impl OsProcessRunner {
         }
 
         // 3. Apply `req.env` LAST so `.envrc` can NEVER clobber `EPSILON_SOCK`, `EPSILON_AGENT`,
-        //    `EPSILON_SESSION`, `EPSILON_SWARM`.
+        //    `EPSILON_SESSION`, `EPSILON_SWARM` (and explicit overrides always win).
         cmd.envs(&req.env);
 
         // 4. `PATH`: `exe_dir` ALWAYS first ahead of `req_env_path.or(direnv_path)`.
@@ -1176,7 +1586,7 @@ impl OsProcessRunner {
         let pgid = i32::try_from(pid).map_err(|_| {
             CoreError::Process(format!("spawned child pid {pid} does not fit into i32"))
         })?;
-        Ok((child, pgid))
+        Ok((child, pgid, spilled_script))
     }
 
     async fn spawn_background_with_direnv(
@@ -1206,8 +1616,9 @@ impl OsProcessRunner {
             .await
             .map_err(|err| CoreError::Io(format!("open task log '{log_path}': {err}")))?;
 
-        let (mut child, pgid) =
-            self.spawn_bash_child(&req, effective_mode, direnv_delta.as_ref())?;
+        let (mut child, pgid, spilled_script) = self
+            .spawn_bash_child(&req, effective_mode, direnv_delta.as_ref())
+            .await?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -1246,7 +1657,9 @@ impl OsProcessRunner {
             Some(log_path),
             pgid,
             child,
+            spilled_script,
             stdin,
+            capture,
             stdout_task,
             stderr_task,
             exited_tx,
@@ -1265,7 +1678,9 @@ impl OsProcessRunner {
         log_path: Option<String>,
         pgid: i32,
         mut child: Child,
+        spilled_script: Option<SpilledScriptGuard>,
         stdin: Option<ChildStdin>,
+        capture: Arc<AsyncMutex<OutputCapture>>,
         stdout_task: tokio::task::JoinHandle<()>,
         stderr_task: tokio::task::JoinHandle<()>,
         exited_tx: watch::Sender<bool>,
@@ -1284,8 +1699,10 @@ impl OsProcessRunner {
 
         let shared_info = Arc::new(StdMutex::new(info.clone()));
         let killed = Arc::new(AtomicBool::new(false));
+        let kill_notify = Arc::new(Notify::new());
         let stdin_slot = Arc::new(AsyncMutex::new(stdin));
 
+        self.register_active_pgid(pgid);
         {
             let mut tasks = self
                 .tasks
@@ -1298,6 +1715,7 @@ impl OsProcessRunner {
                     pgid,
                     stdin: Arc::clone(&stdin_slot),
                     killed: Arc::clone(&killed),
+                    kill_notify: Arc::clone(&kill_notify),
                     exited_rx,
                 },
             );
@@ -1307,22 +1725,60 @@ impl OsProcessRunner {
         let subscribers = Arc::clone(&self.exit_subscribers);
         let pending_exit_deliveries = Arc::clone(&self.pending_exit_deliveries);
         let kill_grace_ms = self.kill_grace_ms;
+        let pipe_drain_timeout_ms = self.pipe_drain_timeout_ms;
+        let active_pgids = Arc::clone(&self.active_pgids);
 
         tokio::spawn(async move {
-            let status = child.wait().await;
+            // Keep any >64 KiB spilled script alive until the bash child has fully exited.
+            let _spilled_script_guard = spilled_script;
+
+            // Register kill waiter BEFORE checking `killed` (lost-wakeup-free pattern).
+            let kill_wait = kill_notify.notified();
+            tokio::pin!(kill_wait);
+            kill_wait.as_mut().enable();
+
+            // F1-H1: NEVER reap `root_pid` (`child.wait()`) before calling
+            // `terminate_process_group(pgid)`! While `child` remains unreaped, its PID/PGID
+            // stays pinned in the kernel process table and CANNOT be recycled before `-pgid`
+            // signaling completes. If `child.wait()` wins first (natural exit), NEVER call
+            // `terminate_process_group(pgid)` post-reap.
+            let status = if killed.load(Ordering::SeqCst) {
+                if let Ok(mut guard) = stdin_slot.try_lock() {
+                    let _ = guard.take();
+                }
+                terminate_process_group(pgid, kill_grace_ms).await;
+                child.wait().await
+            } else {
+                tokio::select! {
+                    biased;
+                    () = &mut kill_wait => {
+                        if let Ok(mut guard) = stdin_slot.try_lock() {
+                            let _ = guard.take();
+                        }
+                        terminate_process_group(pgid, kill_grace_ms).await;
+                        child.wait().await
+                    }
+                    status = child.wait() => status,
+                }
+            };
             let _ = exited_tx.send(true);
+            active_pgids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&pgid);
             // Close stdin handle once process exits.
             let _ = stdin_slot.lock().await.take();
-            // Drain output readers briefly so final chunks hit the log file before notifying.
-            let _ = tokio::time::timeout(Duration::from_millis(2_000), async {
-                let _ = stdout_task.await;
-                let _ = stderr_task.await;
-            })
+            // Drain output readers briefly so final chunks hit the log file before notifying;
+            // explicitly `.abort()` any reader held open by a detached grandchild (`S0.2`).
+            let drain_timed_out = drain_stream_readers(
+                stdout_task,
+                stderr_task,
+                Duration::from_millis(pipe_drain_timeout_ms),
+            )
             .await;
-
-            // Mop up any lingering background grandchildren in this process group if killed.
-            if killed.load(Ordering::SeqCst) {
-                terminate_process_group(pgid, kill_grace_ms).await;
+            if drain_timed_out {
+                let note = format_pipe_drain_timeout_note(pipe_drain_timeout_ms);
+                append_diagnostic_note(&capture, None, &note).await;
             }
 
             let finished_at = clock.now_ms();
@@ -1375,10 +1831,8 @@ fn finalize_reaped_task_state(
     } else {
         match status {
             Ok(exit_status) => {
-                let (code, _sig) = exit_status_code_and_signal(exit_status);
-                TaskState::Exited {
-                    exit_code: code.unwrap_or(-1),
-                }
+                let (exit_code, _) = exit_code_and_signal(exit_status);
+                TaskState::Exited { exit_code }
             }
             Err(err) => TaskState::Failed {
                 message: err.to_string(),
@@ -1596,16 +2050,36 @@ fn ensure_private_dir_0700_no_follow(path: &Path) -> CoreResult<()> {
     Ok(())
 }
 
+/// Returns `true` iff `pgid` is a valid dedicated child process group safe to signal (`F1-C3`):
+/// strictly positive and never equal to our own PID or our own process group ID.
+#[cfg(unix)]
+pub(crate) fn is_safe_child_pgid(pgid: i32) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+    // SAFETY: `getpgrp()` has no preconditions and is always safe to call.
+    let self_pgrp = unsafe { libc::getpgrp() };
+    pgid != self_pid && pgid != self_pgrp
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_safe_child_pgid(pgid: i32) -> bool {
+    pgid > 0
+}
+
 /// Send `SIGTERM` to the entire Unix process group `-pgid`, wait up to `grace_ms` for every
 /// process in the group to exit, then escalate to `SIGKILL` to guarantee zero leaked grandchildren.
+///
+/// Strictly refuses to signal `pgid <= 0`, our own PID, or our own process group (`F1-C3`).
 #[cfg(unix)]
 pub(crate) async fn terminate_process_group(pgid: i32, grace_ms: u64) {
-    if pgid <= 0 {
+    if !is_safe_child_pgid(pgid) {
         return;
     }
     let target = -pgid;
-    // SAFETY: `target` is strictly negative (`-pgid` where `pgid > 0`), signaling only the
-    // dedicated process group created via `Command::process_group(0)`.
+    // SAFETY: `target` is strictly negative (`-pgid` where `is_safe_child_pgid(pgid)` holds),
+    // signaling only a dedicated child process group created via `Command::process_group(0)`.
     let _ = unsafe { libc::kill(target, libc::SIGTERM) };
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
@@ -1624,6 +2098,18 @@ pub(crate) async fn terminate_process_group(pgid: i32, grace_ms: u64) {
 
     // SAFETY: escalate to SIGKILL on the dedicated process group `-pgid` to reap grandchildren.
     let _ = unsafe { libc::kill(target, libc::SIGKILL) };
+
+    // Briefly wait for the kernel to finish tearing down the SIGKILL'd process group so callers
+    // (such as `DaemonState::shutdown()`) observe 0 remaining processes in `-pgid`.
+    let kill_settle_deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    loop {
+        let alive = unsafe { libc::kill(target, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive || tokio::time::Instant::now() >= kill_settle_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[cfg(not(unix))]
@@ -1788,22 +2274,24 @@ impl ProcessRunner for OsProcessRunner {
         let spill_id = format!("{}-{}", req.session_id.as_str(), req.call_id);
         let spill_log_path = self.log_path_for(&spill_id);
 
-        let (mut child, pgid) =
-            match self.spawn_bash_child(&req, effective_mode, direnv_delta.as_ref()) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    {
-                        let mut fg = self
-                            .foreground
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        fg.remove(&req.session_id);
-                    }
-                    let _ = exited_tx.send(true);
-                    drop(output_tx);
-                    return Err(err);
+        let (mut child, pgid, spilled_script) = match self
+            .spawn_bash_child(&req, effective_mode, direnv_delta.as_ref())
+            .await
+        {
+            Ok(triple) => triple,
+            Err(err) => {
+                {
+                    let mut fg = self
+                        .foreground
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    fg.remove(&req.session_id);
                 }
-            };
+                let _ = exited_tx.send(true);
+                drop(output_tx);
+                return Err(err);
+            }
+        };
 
         // Atomically record `pgid` and check `cancelled` under the same `self.foreground` lock.
         // Because `cancel_foreground` also sets `cancelled` under this lock before reading `pgid`,
@@ -1829,12 +2317,15 @@ impl ProcessRunner for OsProcessRunner {
             }
         };
 
+        self.register_active_pgid(pgid);
+
         if cancelled_during_spawn {
             drop(child.stdin.take());
             drop(child.stdout.take());
             drop(child.stderr.take());
             terminate_process_group(pgid, self.kill_grace_ms).await;
             let _ = tokio::time::timeout(Duration::from_millis(1_000), child.wait()).await;
+            self.unregister_active_pgid(pgid);
             let _ = exited_tx.send(true);
             drop(output_tx);
             return Ok(BashRunResult {
@@ -1914,41 +2405,82 @@ impl ProcessRunner for OsProcessRunner {
             fg.remove(&req.session_id);
         }
 
+        // If cancellation arrived in the narrow window after `select!` chose `Backgrounded`
+        // (before `fg.remove`), handle it as `Cancelled` so `cancel_foreground` never waits on a
+        // promoted background task and `terminate_process_group` runs strictly before reaping.
+        let outcome = match outcome {
+            Outcome::Backgrounded if cancelled.load(Ordering::SeqCst) => Outcome::Cancelled,
+            other => other,
+        };
+
         match outcome {
             Outcome::Exited(status_res) => {
+                self.unregister_active_pgid(pgid);
                 let _ = exited_tx.send(true);
                 drop(stdin);
-                let _ = tokio::time::timeout(Duration::from_millis(2_000), async {
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
-                })
+                let drain_timeout_ms = self.pipe_drain_timeout_ms;
+                let drain_timed_out = drain_stream_readers(
+                    stdout_task,
+                    stderr_task,
+                    Duration::from_millis(drain_timeout_ms),
+                )
                 .await;
-                // Drop live_tx so AgentLoop's drain_fut finishes cleanly.
+                if drain_timed_out {
+                    let note = format_pipe_drain_timeout_note(drain_timeout_ms);
+                    append_diagnostic_note(&capture, Some(&live_tx), &note).await;
+                }
+
+                let was_cancelled = cancelled.load(Ordering::SeqCst);
+                let status = status_res
+                    .map_err(|err| CoreError::Process(format!("wait bash child: {err}")))?;
+                let (exit_code, signal) = exit_code_and_signal(&status);
+                let footer = if !was_cancelled && let Some(sig) = signal {
+                    let note = format_signal_termination_note(sig, exit_code);
+                    // Forward to live stream subscribers (e.g. AgentLoop BoundedStreamAccumulator)
+                    // without double-appending into `capture`, since `tail_and_spill_with_suffix`
+                    // guarantees the footer stays intact at the end even when output was truncated.
+                    let tx_opt = {
+                        live_tx
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone()
+                    };
+                    if let Some(tx) = tx_opt {
+                        let needs_nl = {
+                            let cap = capture.lock().await;
+                            cap.total_bytes > 0 && !cap.tail_buf.ends_with('\n')
+                        };
+                        let chunk = if needs_nl {
+                            format!("\n{note}")
+                        } else {
+                            note.clone()
+                        };
+                        let _ = tx.unbounded_send(BashOutputEvent {
+                            channel: StreamChannel::Stderr,
+                            chunk,
+                        });
+                    }
+                    Some(note)
+                } else {
+                    None
+                };
+
+                // Drop live_tx AFTER any diagnostic notes so AgentLoop's drain_fut receives them
+                // and finishes cleanly.
                 let _ = live_tx
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
 
-                let was_cancelled = cancelled.load(Ordering::SeqCst);
-                let exit_status = status_res
-                    .map_err(|err| CoreError::Process(format!("wait bash child: {err}")))?;
-                let (code, sig_opt) = exit_status_code_and_signal(&exit_status);
-                let footer = if !was_cancelled && let Some(sig) = sig_opt {
-                    let exit_code_val = code.unwrap_or(128 + sig);
-                    let name = signal_name(sig);
-                    Some(format!(
-                        "[process terminated by signal {sig} ({name}); exit_code={exit_code_val}]"
-                    ))
-                } else {
-                    None
-                };
                 let (tail_output, truncated, spilled_log_path) = {
                     let cap = capture.lock().await;
                     cap.tail_and_spill_with_suffix(footer.as_deref())
                 };
 
+                drop(spilled_script);
+
                 Ok(BashRunResult {
-                    exit_code: if was_cancelled { None } else { code },
+                    exit_code: if was_cancelled { None } else { Some(exit_code) },
                     tail_output,
                     truncated,
                     spilled_log_path,
@@ -1959,14 +2491,23 @@ impl ProcessRunner for OsProcessRunner {
             }
             Outcome::Cancelled => {
                 drop(stdin);
+                // F1-H1: Signal `-pgid` strictly BEFORE reaping `child` so `pgid` cannot be
+                // recycled while SIGTERM/SIGKILL executes.
                 terminate_process_group(pgid, self.kill_grace_ms).await;
                 let _ = tokio::time::timeout(Duration::from_millis(1_000), child.wait()).await;
+                self.unregister_active_pgid(pgid);
                 let _ = exited_tx.send(true);
-                let _ = tokio::time::timeout(Duration::from_millis(1_000), async {
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
-                })
+                let cancel_drain_ms = self.pipe_drain_timeout_ms.min(1_000);
+                let drain_timed_out = drain_stream_readers(
+                    stdout_task,
+                    stderr_task,
+                    Duration::from_millis(cancel_drain_ms),
+                )
                 .await;
+                if drain_timed_out {
+                    let note = format_pipe_drain_timeout_note(cancel_drain_ms);
+                    append_diagnostic_note(&capture, Some(&live_tx), &note).await;
+                }
                 let _ = live_tx
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1976,6 +2517,8 @@ impl ProcessRunner for OsProcessRunner {
                     let cap = capture.lock().await;
                     cap.tail_and_spill()
                 };
+
+                drop(spilled_script);
 
                 Ok(BashRunResult {
                     exit_code: None,
@@ -2025,7 +2568,9 @@ impl ProcessRunner for OsProcessRunner {
                     active_log_path.clone(),
                     pgid,
                     child,
+                    spilled_script,
                     stdin,
+                    capture,
                     stdout_task,
                     stderr_task,
                     exited_tx,
@@ -2105,7 +2650,7 @@ impl ProcessRunner for OsProcessRunner {
     }
 
     async fn kill_task(&self, task_id: &TaskId) -> CoreResult<()> {
-        let (pgid, killed, mut exited_rx, info_arc) = {
+        let (killed, kill_notify, mut exited_rx, info_arc) = {
             let tasks = self
                 .tasks
                 .lock()
@@ -2114,8 +2659,8 @@ impl ProcessRunner for OsProcessRunner {
                 .get(task_id)
                 .ok_or_else(|| CoreError::NotFound(format!("task '{task_id}'")))?;
             (
-                handle.pgid,
                 Arc::clone(&handle.killed),
+                Arc::clone(&handle.kill_notify),
                 handle.exited_rx.clone(),
                 Arc::clone(&handle.info),
             )
@@ -2126,10 +2671,13 @@ impl ProcessRunner for OsProcessRunner {
             return Ok(());
         }
 
+        // F1-H1: Delegate process-group termination exclusively to the background reaper task,
+        // which pins `root_pid` (unreaped) until `terminate_process_group(pgid)` finishes so a
+        // reaped PGID can never be recycled and cross-killed.
         killed.store(true, Ordering::SeqCst);
-        terminate_process_group(pgid, self.kill_grace_ms).await;
+        kill_notify.notify_waiters();
         let _ = tokio::time::timeout(
-            Duration::from_millis(self.kill_grace_ms.saturating_add(1_000)),
+            Duration::from_millis(self.kill_grace_ms.saturating_add(2_000)),
             exited_rx.wait_for(|done| *done),
         )
         .await;
@@ -2148,20 +2696,19 @@ impl ProcessRunner for OsProcessRunner {
                 // Set `cancelled` while holding `self.foreground` so `run_bash` cannot race
                 // between spawning a child and storing `handle.pgid = Some(pgid)`.
                 h.cancelled.store(true, Ordering::SeqCst);
-                (h.pgid, Arc::clone(&h.cancel_notify), h.exited_rx.clone())
+                (Arc::clone(&h.cancel_notify), h.exited_rx.clone())
             })
         };
 
-        let Some((pgid, notify, mut exited_rx)) = active else {
+        let Some((notify, mut exited_rx)) = active else {
             return Ok(false);
         };
 
+        // F1-H1: Delegate process-group termination exclusively to `run_bash`, which owns `child`
+        // and runs `terminate_process_group(pgid)` strictly BEFORE reaping `child.wait()`.
         notify.notify_waiters();
-        if let Some(pgid) = pgid {
-            terminate_process_group(pgid, self.kill_grace_ms).await;
-        }
         let _ = tokio::time::timeout(
-            Duration::from_millis(self.kill_grace_ms.saturating_add(1_000)),
+            Duration::from_millis(self.kill_grace_ms.saturating_add(2_000)),
             exited_rx.wait_for(|done| *done),
         )
         .await;
@@ -3099,5 +3646,588 @@ mod tests {
             "MUST-5: signal footer must remain intact at the end: {:?}",
             &res.tail_output[res.tail_output.len().saturating_sub(140)..]
         );
+    }
+
+    #[cfg(unix)]
+    fn make_test_runner(log_dir: &Path) -> OsProcessRunner {
+        OsProcessRunner::new(log_dir, Arc::new(SystemClock), Arc::new(SystemRng))
+            .with_direnv_mode(DirenvMode::Off)
+            .with_kill_grace_ms(100)
+    }
+
+    fn make_test_req(command: impl Into<String>, cwd: &Path) -> BashRunRequest {
+        BashRunRequest {
+            session_id: SessionId::from("sess-os-seams-test"),
+            call_id: "call-1".to_owned(),
+            command: command.into(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+            wait_ms: Some(10_000),
+            background: false,
+            direnv_mode: Some(DirenvMode::Off),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigkill_foreground_and_background_report_exit_137_and_signal_note() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = make_test_runner(&dir.path().join("logs"));
+
+        // 1. Foreground `kill -9 $$` -> exit_code Some(137), cancelled = false, clear signal note.
+        let res = runner
+            .run_bash(make_test_req("kill -9 $$", dir.path()), None)
+            .await
+            .expect("run_bash returns result on SIGKILL");
+        assert!(!res.cancelled);
+        assert_eq!(res.exit_code, Some(137));
+        assert!(
+            res.tail_output.contains("signal 9 (SIGKILL)") && res.tail_output.contains("137"),
+            "expected clear signal diagnostic in output, got: {:?}",
+            res.tail_output
+        );
+        // Verify fail-closed AgentLoop `is_error` invariant: `res.cancelled || res.exit_code != Some(0)`.
+        assert!(res.cancelled || res.exit_code != Some(0));
+
+        // 2. Background `kill -9 $$` -> TaskState::Exited { exit_code: 137 }.
+        let mut exit_rx = runner.on_task_exit();
+        let mut bg_req = make_test_req("kill -9 $$", dir.path());
+        bg_req.background = true;
+        let task = runner.spawn_background(bg_req).await.expect("spawn bg");
+        let completed = tokio::time::timeout(Duration::from_secs(5), exit_rx.recv())
+            .await
+            .expect("bg task exit timely")
+            .expect("task info");
+        runner.ack_task_exit_handled();
+        assert_eq!(completed.id, task.id);
+        assert_eq!(completed.state, TaskState::Exited { exit_code: 137 });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oversized_200kib_bash_script_spills_with_0600_executes_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_dir = dir.path().join("logs");
+        let runner = make_test_runner(&log_dir);
+
+        // Construct a >200 KiB script that records its own script path ($0) and prints sentinel.
+        let path_capture = dir.path().join("script_path.txt");
+        let mode_capture = dir.path().join("script_mode.txt");
+        let mut big_cmd = format!(
+            "printf '%s' \"$0\" > '{}'\nls -ld \"$0\" > '{}'\n",
+            path_capture.display(),
+            mode_capture.display()
+        );
+        let comment_line = "# ".to_owned() + &"a".repeat(98) + "\n";
+        while big_cmd.len() < 205 * 1024 {
+            big_cmd.push_str(&comment_line);
+        }
+        big_cmd.push_str("echo BIG_SCRIPT_OK\n");
+        assert!(big_cmd.len() > 200 * 1024);
+
+        let res = runner
+            .run_bash(make_test_req(big_cmd.clone(), dir.path()), None)
+            .await
+            .expect("200 KiB script executes without E2BIG");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(
+            res.tail_output.contains("BIG_SCRIPT_OK"),
+            "output={:?}",
+            res.tail_output
+        );
+
+        let captured_script_path =
+            std::fs::read_to_string(&path_capture).expect("read captured script path");
+        assert!(
+            captured_script_path.ends_with(".sh"),
+            "expected spilled .sh script path, got {captured_script_path}"
+        );
+        let ls_out = std::fs::read_to_string(&mode_capture).expect("read ls output");
+        assert!(
+            ls_out.starts_with("-rw-------"),
+            "expected private 0600 script permissions, got: {ls_out}"
+        );
+
+        // Temporary script file must be cleaned up after completion.
+        assert!(
+            !Path::new(&captured_script_path).exists(),
+            "spilled script must be removed after completion: {captured_script_path}"
+        );
+        let remaining_scripts: Vec<_> = std::fs::read_dir(&log_dir)
+            .expect("read log_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sh"))
+            .collect();
+        assert!(
+            remaining_scripts.is_empty(),
+            "expected zero leftover .sh scripts, found {remaining_scripts:?}"
+        );
+
+        // Also verify `write_spilled_script` directly creates mode 0600 and cleans up on Drop.
+        {
+            let guard = runner
+                .write_spilled_script("echo check")
+                .await
+                .expect("write spilled script");
+            let meta = std::fs::metadata(&guard.path).expect("stat spilled script");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            let p = guard.path.clone();
+            drop(guard);
+            assert!(!p.exists());
+        }
+
+        // Spawn error (nonexistent cwd) must also clean up spilled script immediately.
+        let mut bad_cwd_req = make_test_req(big_cmd, &dir.path().join("does-not-exist-cwd"));
+        bad_cwd_req.session_id = SessionId::from("sess-bad-cwd");
+        let spawn_err = runner.run_bash(bad_cwd_req, None).await;
+        assert!(spawn_err.is_err());
+        let remaining_after_err: Vec<_> = std::fs::read_dir(&log_dir)
+            .expect("read log_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sh"))
+            .collect();
+        assert!(
+            remaining_after_err.is_empty(),
+            "spilled script must be removed on spawn error, found {remaining_after_err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leaked_pipe_holder_grandchild_does_not_hang_and_aborts_readers() {
+        // 1. Direct unit check that `drain_stream_readers` explicitly aborts hung reader tasks
+        //    (verifying the Drop guard inside the hung task fires immediately on timeout).
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let flag_clone = Arc::clone(&dropped);
+        let hung_reader = tokio::spawn(async move {
+            let _guard = DropFlag(flag_clone);
+            std::future::pending::<()>().await;
+        });
+        let fast_reader = tokio::spawn(async {});
+        let timed_out =
+            drain_stream_readers(hung_reader, fast_reader, Duration::from_millis(50)).await;
+        assert!(timed_out, "expected drain_stream_readers to report timeout");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "hung reader task must be explicitly aborted and dropped on timeout"
+        );
+
+        // 2. End-to-end `OsProcessRunner::run_bash` with detached `(sleep 30 &)` inheriting pipes.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("sleeper.pid");
+        let runner = make_test_runner(&dir.path().join("logs")).with_pipe_drain_timeout_ms(200);
+
+        let cmd = format!(
+            "echo PARENT_DONE; sleep 30 & echo $! > '{}'; exit 0",
+            pid_file.display()
+        );
+        let started = tokio::time::Instant::now();
+        let res = runner
+            .run_bash(make_test_req(cmd, dir.path()), None)
+            .await
+            .expect("run_bash must not hang on leaked pipe holder");
+        let elapsed = started.elapsed();
+
+        // Clean up the detached sleeper immediately so the test leaves zero background processes.
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw_pid.trim().parse::<i32>()
+            && pid > 0
+        {
+            // SAFETY: killing the child `sleep 30` PID spawned by this test.
+            let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "run_bash hung for {elapsed:?} despite 200ms pipe drain timeout"
+        );
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.tail_output.contains("PARENT_DONE"));
+        assert!(
+            res.tail_output.contains("pipe drain timed out")
+                && res.tail_output.contains("readers were aborted"),
+            "expected pipe-drain timeout diagnostic, got: {:?}",
+            res.tail_output
+        );
+    }
+
+    #[tokio::test]
+    async fn non_interactive_env_defaults_injected_and_explicit_overrides_respected() {
+        // 1. Pure precedence check on `missing_non_interactive_env_defaults`.
+        let all_missing = missing_non_interactive_env_defaults(|_| false);
+        assert_eq!(all_missing, NON_INTERACTIVE_BASH_ENV_DEFAULTS.to_vec());
+
+        let some_set = missing_non_interactive_env_defaults(|k| k == "EDITOR" || k == "CI");
+        assert!(!some_set.iter().any(|(k, _)| *k == "EDITOR" || *k == "CI"));
+        assert_eq!(some_set.len(), NON_INTERACTIVE_BASH_ENV_DEFAULTS.len() - 2);
+
+        // 2. Real subprocess test: unset defaults are injected, inherited values are preserved.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = make_test_runner(&dir.path().join("logs"));
+        let print_cmd = "for k in GIT_TERMINAL_PROMPT GIT_PAGER PAGER EDITOR VISUAL DEBIAN_FRONTEND CI; do printf '%s=%s\\n' \"$k\" \"${!k}\"; done";
+
+        let res_default = runner
+            .run_bash(make_test_req(print_cmd, dir.path()), None)
+            .await
+            .expect("default env run");
+        assert_eq!(res_default.exit_code, Some(0));
+        for (key, default_val) in NON_INTERACTIVE_BASH_ENV_DEFAULTS {
+            let expected = std::env::var(key).unwrap_or_else(|_| default_val.to_owned());
+            let expected_line = format!("{key}={expected}");
+            assert!(
+                res_default.tail_output.lines().any(|l| l == expected_line),
+                "expected '{expected_line}' in default output:\n{}",
+                res_default.tail_output
+            );
+        }
+
+        // 3. Explicit overrides in `req.env` MUST win over both defaults and inherited env.
+        let mut req_override = make_test_req(print_cmd, dir.path());
+        let overrides = [
+            ("GIT_TERMINAL_PROMPT", "1"),
+            ("GIT_PAGER", "less -R"),
+            ("PAGER", "more"),
+            ("EDITOR", "custom-editor"),
+            ("VISUAL", "custom-visual"),
+            ("DEBIAN_FRONTEND", "readline"),
+            ("CI", "0"),
+        ];
+        for (k, v) in overrides {
+            req_override.env.insert(k.to_owned(), v.to_owned());
+        }
+        let res_override = runner
+            .run_bash(req_override, None)
+            .await
+            .expect("override env run");
+        assert_eq!(res_override.exit_code, Some(0));
+        for (key, val) in overrides {
+            let expected_line = format!("{key}={val}");
+            assert!(
+                res_override.tail_output.lines().any(|l| l == expected_line),
+                "expected explicit override '{expected_line}' in output:\n{}",
+                res_override.tail_output
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f1_h1_kill_signals_pgid_before_reap_and_natural_exit_never_signals_post_reap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = Arc::new(make_test_runner(&dir.path().join("logs")));
+
+        // 1. Background kill_task: child in process group must be killed while root is pinned
+        //    unreaped (zero post-reap PGID recycle hazard), state becomes Killed, no wake-up.
+        let child_pid_file = dir.path().join("bg_child.pid");
+        let mut bg_req = make_test_req(
+            format!("sleep 30 & echo $! > '{}'; wait", child_pid_file.display()),
+            dir.path(),
+        );
+        bg_req.background = true;
+        let task = runner.spawn_background(bg_req).await.expect("spawn bg");
+
+        // Wait for grandchild PID to be recorded.
+        let mut child_pid = None;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&child_pid_file)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+                && pid > 0
+            {
+                child_pid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let child_pid = child_pid.expect("grandchild pid recorded");
+
+        runner.kill_task(&task.id).await.expect("kill_task");
+        let info = runner.task_status(&task.id).await.expect("task_status");
+        assert_eq!(info.state, TaskState::Killed);
+
+        // Grandchild in the same PGID must be dead.
+        let mut child_dead = false;
+        for _ in 0..50 {
+            // SAFETY: probe liveness with signal 0.
+            let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+            if !alive {
+                child_dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            child_dead,
+            "grandchild pid {child_pid} must be killed before root reap"
+        );
+
+        // 2. Natural exit followed by `kill_task`: must preserve Exited(0) and not re-signal PGID.
+        let mut exit_rx = runner.on_task_exit();
+        let mut fast_req = make_test_req("exit 0", dir.path());
+        fast_req.background = true;
+        let fast_task = runner.spawn_background(fast_req).await.expect("spawn fast");
+        let exited = tokio::time::timeout(Duration::from_secs(5), exit_rx.recv())
+            .await
+            .expect("fast exit")
+            .expect("info");
+        runner.ack_task_exit_handled();
+        assert_eq!(exited.id, fast_task.id);
+        assert_eq!(exited.state, TaskState::Exited { exit_code: 0 });
+        runner
+            .kill_task(&fast_task.id)
+            .await
+            .expect("post-exit kill_task is a safe no-op");
+        assert_eq!(
+            runner.task_status(&fast_task.id).await.unwrap().state,
+            TaskState::Exited { exit_code: 0 }
+        );
+
+        // 3. Foreground cancel_foreground: signals PGID strictly before reaping child.
+        let fg_child_pid_file = dir.path().join("fg_child.pid");
+        let fg_req = make_test_req(
+            format!(
+                "sleep 30 & echo $! > '{}'; wait",
+                fg_child_pid_file.display()
+            ),
+            dir.path(),
+        );
+        let session_id = fg_req.session_id.clone();
+        let runner_clone = Arc::clone(&runner);
+        let fg_handle = tokio::spawn(async move { runner_clone.run_bash(fg_req, None).await });
+
+        let mut fg_child_pid = None;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&fg_child_pid_file)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+                && pid > 0
+            {
+                fg_child_pid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let fg_child_pid = fg_child_pid.expect("fg grandchild pid recorded");
+
+        assert!(
+            runner
+                .cancel_foreground(&session_id)
+                .await
+                .expect("cancel_foreground")
+        );
+        let fg_res = fg_handle.await.expect("fg join").expect("fg result");
+        assert!(fg_res.cancelled);
+
+        let mut fg_child_dead = false;
+        for _ in 0..50 {
+            // SAFETY: probe liveness with signal 0.
+            let alive = unsafe { libc::kill(fg_child_pid, 0) } == 0;
+            if !alive {
+                fg_child_dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            fg_child_dead,
+            "foreground grandchild pid {fg_child_pid} must be killed before root reap"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_task_does_not_deadlock_with_blocked_send_input() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = Arc::new(make_test_runner(&dir.path().join("logs")));
+
+        // Spawn a background process that never reads stdin so a multi-MiB `send_input`
+        // fills the OS pipe buffer and blocks inside `stdin.write_all` while holding `stdin_slot`.
+        let pid_file = dir.path().join("unread_stdin.pid");
+        let mut bg_req = make_test_req(
+            format!("echo $$ > '{}'; exec sleep 30", pid_file.display()),
+            dir.path(),
+        );
+        bg_req.background = true;
+        let task = runner.spawn_background(bg_req).await.expect("spawn bg");
+
+        let mut pid = None;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<i32>()
+                && parsed > 0
+            {
+                pid = Some(parsed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pid = pid.expect("background pid recorded");
+
+        // 4 MiB exceeds OS pipe buffer capacity, guaranteeing `send_input` blocks holding `stdin_slot`.
+        let runner_for_input = Arc::clone(&runner);
+        let task_id_for_input = task.id.clone();
+        let send_handle = tokio::spawn(async move {
+            let payload = "x".repeat(4 * 1024 * 1024);
+            runner_for_input
+                .send_input(&task_id_for_input, &payload)
+                .await
+        });
+
+        // Give `send_input` time to acquire `stdin_slot`, fill the kernel pipe buffer, and block.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !send_handle.is_finished(),
+            "send_input should be blocked on full unread stdin pipe"
+        );
+
+        // `kill_task` MUST NOT deadlock waiting for `stdin_slot` before signaling `-pgid`.
+        tokio::time::timeout(Duration::from_secs(5), runner.kill_task(&task.id))
+            .await
+            .expect("kill_task must complete promptly without deadlocking on stdin_slot")
+            .expect("kill_task ok");
+
+        // Killing the child closes the read end of stdin, unwinding `send_input` with an error (EPIPE).
+        let send_res = tokio::time::timeout(Duration::from_secs(5), send_handle)
+            .await
+            .expect("send_input must unwind promptly once child is killed")
+            .expect("send_input task join");
+        assert!(
+            send_res.is_err(),
+            "blocked send_input must fail with pipe error after kill_task, got {send_res:?}"
+        );
+
+        assert_eq!(
+            runner.task_status(&task.id).await.unwrap().state,
+            TaskState::Killed
+        );
+
+        let mut dead = false;
+        for _ in 0..50 {
+            // SAFETY: probe liveness with signal 0.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(dead, "background pid {pid} must be terminated");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_process_group_refuses_self_pid_self_pgrp_and_preserves_detached_setsid_helper()
+     {
+        let self_pid = i32::try_from(std::process::id()).expect("pid fits i32");
+        // SAFETY: `getpgrp()` is always safe to call.
+        let self_pgrp = unsafe { libc::getpgrp() };
+
+        assert!(!is_safe_child_pgid(0));
+        assert!(!is_safe_child_pgid(-1));
+        assert!(!is_safe_child_pgid(-self_pid));
+        assert!(!is_safe_child_pgid(self_pid));
+        assert!(!is_safe_child_pgid(self_pgrp));
+
+        // Calling terminate_process_group with invalid/self PGIDs MUST be a safe no-op!
+        terminate_process_group(0, 10).await;
+        terminate_process_group(-1, 10).await;
+        terminate_process_group(self_pid, 10).await;
+        terminate_process_group(self_pgrp, 10).await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = OsProcessRunner::new(
+            dir.path().join("logs"),
+            Arc::new(SystemClock),
+            Arc::new(SystemRng),
+        )
+        .with_kill_grace_ms(50);
+
+        // Even if someone attempted to register self_pid/self_pgrp, register_active_pgid refuses it.
+        runner.register_active_pgid(0);
+        runner.register_active_pgid(-1);
+        runner.register_active_pgid(self_pid);
+        runner.register_active_pgid(self_pgrp);
+        assert_eq!(runner.terminate_all_process_groups(50).await, 0);
+
+        // Spawn a detached external helper in its own session (`setsid`) simulating an external
+        // upgrade helper (`epsilon daemon upgrade --detached`). It MUST survive
+        // `terminate_all_process_groups`, while a tracked background bash task MUST be killed.
+        use std::os::unix::process::CommandExt;
+        let mut detached_cmd = std::process::Command::new("sleep");
+        detached_cmd
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setsid()` is async-signal-safe and isolates the helper in its own session/PGID.
+        unsafe {
+            detached_cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut detached_child = detached_cmd.spawn().expect("spawn detached helper");
+        let detached_pid = i32::try_from(detached_child.id()).expect("detached pid fits i32");
+
+        let bg_pid_file = dir.path().join("bg.pid");
+        let bg_task = runner
+            .spawn_background(BashRunRequest {
+                session_id: SessionId::from("sess-f1-c3"),
+                call_id: "call-bg".to_owned(),
+                command: format!("echo $$ > '{}' && exec sleep 60", bg_pid_file.display()),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                env: BTreeMap::new(),
+                wait_ms: None,
+                background: true,
+                direnv_mode: Some(DirenvMode::Off),
+            })
+            .await
+            .expect("spawn bg task");
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let bg_pid: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&bg_pid_file)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "bg task did not write pid file"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        let terminated = runner.terminate_all_process_groups(50).await;
+        assert_eq!(terminated, 1);
+        assert_eq!(
+            runner.task_status(&bg_task.id).await.unwrap().state,
+            TaskState::Killed
+        );
+
+        // Tracked background process group MUST be dead.
+        let bg_alive = unsafe { libc::kill(bg_pid, 0) } == 0;
+        assert!(
+            !bg_alive,
+            "tracked background process {bg_pid} must be terminated"
+        );
+
+        // Detached external setsid helper MUST still be alive!
+        let detached_alive = unsafe { libc::kill(detached_pid, 0) } == 0;
+        assert!(
+            detached_alive,
+            "detached setsid upgrade helper {detached_pid} must NOT be killed by OsProcessRunner"
+        );
+
+        // Clean up our test's detached helper cleanly so zero test processes leak.
+        let _ = detached_child.kill();
+        let _ = detached_child.wait();
     }
 }

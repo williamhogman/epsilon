@@ -309,13 +309,17 @@ impl HyperrepoBackend {
 
     /// Probe both `hr --json hello` and `hr --json doctor` in `repo_path`.
     pub async fn probe_health(&self, repo_path: &Path) -> CoreResult<HyperrepoHealth> {
-        if !repo_path.is_dir() {
+        let is_dir = tokio::fs::metadata(repo_path)
+            .await
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        if !is_dir {
             return Err(CoreError::NotFound(format!(
                 "repository path '{}' does not exist or is not a directory",
                 repo_path.display()
             )));
         }
-        if !is_executable_available(&self.hr_bin) {
+        if !is_executable_available_async(&self.hr_bin).await {
             return Err(CoreError::NotFound(format!(
                 "hyperrepo CLI '{}' is not installed or not executable",
                 self.hr_bin.display()
@@ -436,7 +440,7 @@ impl HyperrepoBackend {
         );
         let stdout = run_hr_ok(&self.hr_bin, cfg.as_deref(), root, &sub_args).await?;
         let info = parse_hr_created_reply(&stdout)?;
-        let wt_path = resolve_created_worktree_path(&info, root, name)?;
+        let wt_path = resolve_created_worktree_path(&info, root, name).await?;
 
         if is_inside_work_tree(&self.git_bin, &wt_path).await? {
             let marker_sha = git_head_sha
@@ -534,7 +538,7 @@ impl HyperrepoBackend {
         );
         let stdout = run_hr_ok(&self.hr_bin, cfg.as_deref(), &hr_cwd, &sub_args).await?;
         let info = parse_hr_created_reply(&stdout)?;
-        let wt_path = resolve_created_worktree_path(&info, &hr_cwd, new_name)?;
+        let wt_path = resolve_created_worktree_path(&info, &hr_cwd, new_name).await?;
 
         if is_inside_work_tree(&self.git_bin, &wt_path).await? {
             let marker_sha = base_sha
@@ -839,12 +843,16 @@ impl HyperrepoBackend {
                 Ok(stdout) => match parse_hr_salvage_reply(&stdout) {
                     Ok(parsed) => {
                         let rescued_dir = PathBuf::from(&parsed.dest);
-                        let scan_root = if rescued_dir.is_dir() {
-                            rescued_dir.as_path()
+                        let scan_root = if tokio::fs::metadata(&rescued_dir)
+                            .await
+                            .map(|m| m.is_dir())
+                            .unwrap_or(false)
+                        {
+                            rescued_dir
                         } else {
-                            abs_dest.as_path()
+                            abs_dest.clone()
                         };
-                        let preserved_files = collect_relative_files(scan_root);
+                        let preserved_files = collect_relative_files_async(scan_root).await;
                         if parsed.files > 0 || !preserved_files.is_empty() {
                             return Ok(SalvageReport {
                                 patch_path: None,
@@ -973,7 +981,7 @@ impl HyperrepoBackend {
         // Fall back to querying `hr --json list` when the agent is reachable.
         let stdout = run_hr_ok(&self.hr_bin, cfg, hr_cwd, &["list"]).await.ok()?;
         let worktrees = parse_hr_list_reply(&stdout).ok()?;
-        let canonical_handle = std::fs::canonicalize(wt_path).ok();
+        let canonical_handle = tokio::fs::canonicalize(wt_path).await.ok();
 
         for wt in &worktrees {
             if wt.name == handle.name && is_valid_worktree_id(&wt.id) {
@@ -983,7 +991,7 @@ impl HyperrepoBackend {
         if let Some(ref canon) = canonical_handle {
             for wt in &worktrees {
                 if let Some(ref p) = wt.path
-                    && std::fs::canonicalize(p).ok().as_ref() == Some(canon)
+                    && tokio::fs::canonicalize(p).await.ok().as_ref() == Some(canon)
                     && is_valid_worktree_id(&wt.id)
                 {
                     return Some(wt.id.clone());
@@ -1002,11 +1010,15 @@ impl WorkspaceBackend for HyperrepoBackend {
 
     async fn detect(&self, repo_path: &str) -> CoreResult<bool> {
         let root = Path::new(repo_path);
-        if !root.is_dir() {
+        let is_dir = tokio::fs::metadata(root)
+            .await
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        if !is_dir {
             return Ok(false);
         }
 
-        if !is_executable_available(&self.hr_bin) {
+        if !is_executable_available_async(&self.hr_bin).await {
             return Ok(false);
         }
 
@@ -1214,7 +1226,7 @@ async fn run_hr_ok(
     Ok(raw.stdout)
 }
 
-fn resolve_created_worktree_path(
+async fn resolve_created_worktree_path(
     info: &HrWorktreeInfo,
     base_dir: &Path,
     worker_name: &str,
@@ -1236,13 +1248,17 @@ fn resolve_created_worktree_path(
     } else {
         base_dir.join(candidate)
     };
-    if !resolved.is_dir() {
+    let is_dir = tokio::fs::metadata(&resolved)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    if !is_dir {
         return Err(CoreError::Workspace(format!(
             "hr reported workspace path '{}' for worker '{worker_name}', which does not exist",
             resolved.display()
         )));
     }
-    Ok(std::fs::canonicalize(&resolved).unwrap_or(resolved))
+    Ok(tokio::fs::canonicalize(&resolved).await.unwrap_or(resolved))
 }
 
 async fn record_hr_worktree_id(git_bin: &Path, wt_path: &Path, id: &str) -> CoreResult<()> {
@@ -1309,6 +1325,12 @@ async fn detect_git_branch(git_bin: &Path, wt_path: &Path) -> Option<String> {
     } else {
         Some(branch)
     }
+}
+
+async fn collect_relative_files_async(root: PathBuf) -> Vec<String> {
+    tokio::task::spawn_blocking(move || collect_relative_files(&root))
+        .await
+        .unwrap_or_default()
 }
 
 fn collect_relative_files(root: &Path) -> Vec<String> {
@@ -2084,6 +2106,13 @@ impl<'a> JsonParser<'a> {
         }
         Ok(JsonNumber::F64(f))
     }
+}
+
+async fn is_executable_available_async(bin: &Path) -> bool {
+    let bin = bin.to_path_buf();
+    tokio::task::spawn_blocking(move || is_executable_available(&bin))
+        .await
+        .unwrap_or(false)
 }
 
 fn is_executable_available(bin: &Path) -> bool {

@@ -4,6 +4,7 @@ pub mod bus;
 pub mod clock;
 pub mod compute;
 pub mod fs;
+pub mod liveness;
 pub mod mcp;
 pub mod model;
 pub mod process;
@@ -16,6 +17,9 @@ pub use bus::{
 pub use clock::{SeededRng, SleepGapEvent, VirtualClock};
 pub use compute::FakeComputeProvider;
 pub use fs::FakeFs;
+pub use liveness::{
+    FakeProcessInspector, FakeProcessTelemetrySampler, RecordedSignalCall, SampleCallRecord,
+};
 pub use mcp::FakeMcpClient;
 pub use model::FakeModelClient;
 pub use process::{FakeProcessRunner, ForegroundKillEvent, ScriptedBashOutcome};

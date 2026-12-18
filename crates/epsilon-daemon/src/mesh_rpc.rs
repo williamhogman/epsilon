@@ -30,7 +30,7 @@ use epsilon_core::{
     sign_peer_endpoint_record,
 };
 use epsilon_proto::{
-    ALPN_DISPATCH, ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, DispatchWireFrame,
+    ALPN_DISPATCH, ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, DispatchAck, DispatchWireFrame,
     MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION, MeshInviteToken, NodeCapabilities,
     NodeCertClaims, NodeHealthState, NodeTrustTier, PeerId, PeerRecord, ProjectSlug,
     RemoteDispatchRequest, RpcError, RpcProxyRequest, RpcProxyWireFrame, SignedNodeCert,
@@ -73,9 +73,18 @@ const IROH_ONLINE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INBOUND_IROH_CONCURRENCY: usize = 16;
 
 /// Bounded FIFO buffer for inbound `iroh` request frames awaiting a concurrency permit so
-/// `transport.recv_authenticated_frame()` NEVER blocks on `Semaphore::acquire_owned()` and inline
+/// `transport.recv_authenticated_frame()` NEVER blocks on `Semaphore::acquire_owned()` and
 /// `RpcProxyResponse` / `DispatchAck` delivery can never be starved (`PR-08`).
 const MAX_INBOUND_IROH_QUEUE: usize = 128;
+
+/// Bounded maximum concurrent in-flight inbound `DispatchAck` handler tasks (`PR-08`).
+/// Dedicated semaphore separate from `MAX_INBOUND_IROH_CONCURRENCY` so ACK handling is offloaded
+/// off the inline supervisor loop (preventing `swarm_arc` contention from stalling other ALPNs)
+/// while never being starved behind saturated inbound request permits.
+const MAX_INBOUND_IROH_ACK_CONCURRENCY: usize = 16;
+
+/// Bounded FIFO buffer for inbound `DispatchAck` frames awaiting an ACK concurrency permit.
+const MAX_INBOUND_IROH_ACK_QUEUE: usize = 128;
 
 /// Bounded maximum concurrent active `/epsilon/rpc/1` remote RPC streams per daemon (`SEC-12`).
 const MAX_CONCURRENT_REMOTE_RPC_STREAMS: usize = 64;
@@ -168,6 +177,21 @@ fn spawn_inbound_request_job(
                     warn!("rejecting inbound ALPN_SWARM_SYNC frame from '{from_peer}': {err}");
                 }
             }
+        }
+    });
+}
+
+fn spawn_inbound_dispatch_ack_job(
+    in_flight: &mut JoinSet<()>,
+    state: Arc<DaemonState>,
+    permit: OwnedSemaphorePermit,
+    from_peer: PeerId,
+    ack: DispatchAck,
+) {
+    in_flight.spawn(async move {
+        let _permit = permit;
+        if let Err(err) = state.handle_inbound_dispatch_ack(&from_peer, ack).await {
+            warn!("rejecting inbound ALPN_DISPATCH ack from '{from_peer}': {err}");
         }
     });
 }
@@ -1898,12 +1922,15 @@ impl DaemonState {
         let handle = tokio::spawn(async move {
             let _guard = guard;
             let permits = Arc::new(Semaphore::new(MAX_INBOUND_IROH_CONCURRENCY));
+            let ack_permits = Arc::new(Semaphore::new(MAX_INBOUND_IROH_ACK_CONCURRENCY));
             let mut in_flight: JoinSet<()> = JoinSet::new();
             let mut pending_requests: VecDeque<InboundRequestJob> = VecDeque::new();
+            let mut pending_acks: VecDeque<(PeerId, DispatchAck)> = VecDeque::new();
 
-            // Cancel-safe 3-branch select loop: `transport.recv_frame()` is ALWAYS polled so
-            // inline `RpcProxyResponse` and `DispatchAck` frames are NEVER starved behind
-            // saturated inbound request permits (`PR-08`).
+            // Cancel-safe 4-branch select loop: `transport.recv_authenticated_frame()` is ALWAYS
+            // polled so `RpcProxyResponse` and offloaded `DispatchAck` frames are NEVER starved
+            // behind saturated inbound request permits AND slow `DispatchAck` (`swarm_arc`) waits
+            // can never stall the supervisor loop (`PR-08`).
             loop {
                 tokio::select! {
                     frame_res = transport.recv_authenticated_frame() => {
@@ -1974,15 +2001,27 @@ impl DaemonState {
                                 } else {
                                     match serde_json::from_slice::<DispatchWireFrame>(&payload) {
                                         Ok(DispatchWireFrame::Ack(ack)) => {
-                                            let Some(state) = weak_state.upgrade() else {
-                                                break;
-                                            };
-                                            if let Err(err) = state
-                                                .handle_inbound_dispatch_ack(&from_peer, ack)
-                                                .await
+                                            if pending_acks.is_empty()
+                                                && let Ok(permit) =
+                                                    ack_permits.clone().try_acquire_owned()
                                             {
+                                                let Some(state) = weak_state.upgrade() else {
+                                                    break;
+                                                };
+                                                spawn_inbound_dispatch_ack_job(
+                                                    &mut in_flight,
+                                                    state,
+                                                    permit,
+                                                    from_peer,
+                                                    ack,
+                                                );
+                                            } else if pending_acks.len()
+                                                < MAX_INBOUND_IROH_ACK_QUEUE
+                                            {
+                                                pending_acks.push_back((from_peer, ack));
+                                            } else {
                                                 warn!(
-                                                    "rejecting inbound ALPN_DISPATCH ack from '{from_peer}': {err}"
+                                                    "dropping inbound ALPN_DISPATCH ack from '{from_peer}': bounded ACK queue saturated ({MAX_INBOUND_IROH_ACK_QUEUE})"
                                                 );
                                             }
                                             None
@@ -2060,6 +2099,23 @@ impl DaemonState {
                         };
                         if let Some(job) = pending_requests.pop_front() {
                             spawn_inbound_request_job(&mut in_flight, state, permit, job);
+                        }
+                    }
+                    ack_permit_res = ack_permits.clone().acquire_owned(), if !pending_acks.is_empty() => {
+                        let Ok(permit) = ack_permit_res else {
+                            break;
+                        };
+                        let Some(state) = weak_state.upgrade() else {
+                            break;
+                        };
+                        if let Some((from_peer, ack)) = pending_acks.pop_front() {
+                            spawn_inbound_dispatch_ack_job(
+                                &mut in_flight,
+                                state,
+                                permit,
+                                from_peer,
+                                ack,
+                            );
                         }
                     }
                     Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}

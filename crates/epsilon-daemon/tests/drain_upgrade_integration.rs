@@ -1713,3 +1713,907 @@ async fn daemon_drain_preserves_popped_work_when_agent_lock_contended() {
     drop(client);
     running.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn clean_drain_worker_completion_posts_notice_and_wakes_coordinator_post_restart() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    // Daemon #1: coordinator completes its initial turn and settles to Waiting; worker-1's turn
+    // is gated open until daemon.drain is active.
+    let model1 = Arc::new(GatedModelClient::new(Some("worker-silent-drain-finish")));
+    let cfg1 = DaemonConfig::for_home_dir(home.path()).with_model(model1.clone());
+    let running1 = DaemonServer::bind(cfg1)
+        .await
+        .expect("bind daemon #1")
+        .spawn();
+    let client1 = RpcClient::connect_unix(running1.socket_path())
+        .await
+        .expect("connect daemon #1");
+
+    let swarm_resp = client1
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Clean Drain Completion Swarm",
+                "swarm_id": "sw-clean-drain-notice",
+                "base_repo_path": repo.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    let coord_sid = swarm_resp["roster"]["members"]["coordinator"]["session_id"]
+        .as_str()
+        .expect("coordinator sid")
+        .to_owned();
+
+    // Put coordinator cleanly into Waiting before spawning the worker.
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": coord_sid, "text": "coord-init-wait", "wait": true }),
+        )
+        .await
+        .expect("coord init prompt");
+
+    let worker_entered = model1.entered_notify.notified();
+    tokio::pin!(worker_entered);
+    worker_entered.as_mut().enable();
+
+    client1
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-clean-drain-notice",
+                "name": "worker-1",
+                "workspace_mode": "inherit",
+                "brief": "worker-silent-drain-finish",
+                "start": true,
+            }),
+        )
+        .await
+        .expect("swarm.add");
+
+    // Wait until worker-1's model turn is in-flight and gated.
+    tokio::time::timeout(Duration::from_secs(10), worker_entered)
+        .await
+        .expect("worker-1 turn entered");
+
+    // Start daemon.drain in a background task while worker-1 is actively running.
+    let sock1 = running1.socket_path().to_path_buf();
+    let drain_task = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&sock1)
+            .await
+            .expect("connect drain");
+        c.call("daemon.drain", json!({ "timeout_ms": 15_000 }))
+            .await
+            .expect("daemon.drain")
+    });
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let c = &client1;
+        async move {
+            c.call("daemon.info", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["draining"].as_bool())
+                == Some(true)
+        }
+    })
+    .await;
+
+    // Release worker-1 so it completes cleanly WITHOUT mentioning @coordinator while draining!
+    model1.release_notify.notify_waiters();
+    let drain_resp = drain_task.await.expect("join drain");
+    assert_eq!(drain_resp["drained"], json!(true));
+    assert_eq!(drain_resp["active_turns"], json!(0));
+
+    // Board MUST contain the automatic `[daemon completion notice]` addressed to @coordinator!
+    let tail = client1
+        .call(
+            "board.tail",
+            json!({ "swarm_id": "sw-clean-drain-notice", "since_seq": 0 }),
+        )
+        .await
+        .expect("board.tail");
+    let msgs = tail["messages"].as_array().expect("messages");
+    assert!(
+        msgs.iter().any(|m| {
+            m["body"].as_str().is_some_and(|b| {
+                b.contains("[daemon completion notice]") && b.contains("@coordinator")
+            })
+        }),
+        "clean-drain worker completion MUST post [daemon completion notice]: {msgs:?}"
+    );
+
+    // `drain_revive.json` MUST contain coordinator's queued SwarmMention for post-restart wake!
+    let revive_path = home.path().join(DRAIN_REVIVE_FILENAME);
+    let manifest: DrainReviveManifest =
+        serde_json::from_str(&std::fs::read_to_string(&revive_path).expect("read drain_revive"))
+            .expect("parse drain_revive");
+    assert!(
+        manifest.entries.iter().any(|e| {
+            e.session_id.as_str() == coord_sid
+                && e.member.as_deref() == Some("coordinator")
+                && e.pending_work
+                    .iter()
+                    .any(|w| matches!(w, DrainReviveWork::SwarmMention { .. }))
+        }),
+        "coordinator wake must be persisted in drain_revive.json: {:?}",
+        manifest.entries
+    );
+
+    drop(client1);
+    running1.shutdown().await.expect("shutdown daemon #1");
+
+    // Daemon #2 restarts on the same home_dir -> @coordinator MUST wake up automatically!
+    let model2 = Arc::new(GatedModelClient::new(None));
+    let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2.clone());
+    let running2 = DaemonServer::bind(cfg2)
+        .await
+        .expect("bind daemon #2")
+        .spawn();
+
+    wait_for_condition(Duration::from_secs(10), || {
+        let m = model2.clone();
+        async move {
+            m.requests()
+                .iter()
+                .any(|r| GatedModelClient::request_text(r).contains("[daemon completion notice]"))
+        }
+    })
+    .await;
+
+    running2.shutdown().await.expect("shutdown daemon #2");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_shutdown_terminates_active_foreground_and_background_bash_process_groups() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let fg_pid_file = repo.path().join("fg.pid");
+    let fg_grandchild_pid_file = repo.path().join("fg_grandchild.pid");
+    let bg_pid_file = repo.path().join("bg.pid");
+
+    let fg_cmd = format!(
+        "echo $$ > '{}' && (sleep 60 & echo $! > '{}' && wait)",
+        fg_pid_file.display(),
+        fg_grandchild_pid_file.display()
+    );
+    let bg_cmd = format!("echo $$ > '{}' && exec sleep 60", bg_pid_file.display());
+
+    struct ScriptedTurnsModel {
+        turns: Mutex<VecDeque<Vec<CoreResult<ModelStreamEvent>>>>,
+    }
+
+    #[async_trait]
+    impl ModelClient for ScriptedTurnsModel {
+        async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
+            let events = self.turns.lock().unwrap().pop_front().unwrap_or_else(|| {
+                vec![Ok(ModelStreamEvent::Done {
+                    usage: Some(TokenUsage::default()),
+                    finish_reason: Some("STOP".to_owned()),
+                })]
+            });
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    // Script a single model turn that starts a background task first, then blocks in foreground bash.
+    let model = Arc::new(ScriptedTurnsModel {
+        turns: Mutex::new(VecDeque::from(vec![
+            vec![
+                Ok(ModelStreamEvent::ToolCall(ToolCall {
+                    id: "call_bg_sleep".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: json!({ "command": bg_cmd, "background": true }),
+                    thought_signature: None,
+                })),
+                Ok(ModelStreamEvent::ToolCall(ToolCall {
+                    id: "call_fg_sleep".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: json!({ "command": fg_cmd, "wait_ms": 60_000 }),
+                    thought_signature: None,
+                })),
+                Ok(ModelStreamEvent::Done {
+                    usage: Some(TokenUsage::default()),
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ],
+            vec![
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "done".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::Done {
+                    usage: Some(TokenUsage::default()),
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ],
+        ])),
+    });
+
+    let os_runner = Arc::new(
+        OsProcessRunner::new(
+            home.path().join("logs"),
+            Arc::new(SystemClock),
+            Arc::new(SystemRng),
+        )
+        .with_kill_grace_ms(100),
+    );
+    let cfg = DaemonConfig::for_home_dir(home.path())
+        .with_model(model)
+        .with_os_process(os_runner);
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let sid = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": repo.path().to_string_lossy(), "title": "orphan-check" }),
+        )
+        .await
+        .expect("session.create")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "spawn fg and bg", "wait": false }),
+        )
+        .await
+        .expect("session.prompt");
+
+    // Wait until all 3 PIDs (bg child, fg child, fg grandchild) are written and alive.
+    let read_pid = |p: &Path| -> Option<i32> {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+    };
+    wait_for_condition(Duration::from_secs(10), || {
+        let fg = fg_pid_file.clone();
+        let fg_gc = fg_grandchild_pid_file.clone();
+        let bg = bg_pid_file.clone();
+        async move {
+            read_pid(&fg).is_some() && read_pid(&fg_gc).is_some() && read_pid(&bg).is_some()
+        }
+    })
+    .await;
+
+    let fg_pid = read_pid(&fg_pid_file).expect("fg pid");
+    let fg_gc_pid = read_pid(&fg_grandchild_pid_file).expect("fg grandchild pid");
+    let bg_pid = read_pid(&bg_pid_file).expect("bg pid");
+
+    let is_alive = |pid: i32| -> bool {
+        // SAFETY: signal 0 only checks process existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    };
+    assert!(is_alive(fg_pid), "fg child must be alive before shutdown");
+    assert!(
+        is_alive(fg_gc_pid),
+        "fg grandchild must be alive before shutdown"
+    );
+    assert!(is_alive(bg_pid), "bg child must be alive before shutdown");
+
+    drop(client);
+    running.shutdown().await.expect("daemon shutdown");
+
+    // All foreground + grandchild + background processes MUST be dead (0 PID-1 orphans!).
+    assert!(
+        !is_alive(fg_pid),
+        "foreground bash child {fg_pid} leaked as orphan after DaemonState::shutdown"
+    );
+    assert!(
+        !is_alive(fg_gc_pid),
+        "foreground bash grandchild {fg_gc_pid} leaked as orphan after DaemonState::shutdown"
+    );
+    assert!(
+        !is_alive(bg_pid),
+        "background bash child {bg_pid} leaked as orphan after DaemonState::shutdown"
+    );
+}
+
+#[tokio::test]
+async fn transient_retry_interrupted_by_drain_persists_run_existing_head_and_resumes_post_restart()
+{
+    struct FailOnceTransientModel {
+        entered: Arc<Notify>,
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl ModelClient for FailOnceTransientModel {
+        async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
+            let mut n = self.calls.lock().unwrap();
+            *n += 1;
+            self.entered.notify_waiters();
+            Err(CoreError::Model(
+                "Gemini API server error (HTTP 503): service unavailable".to_owned(),
+            ))
+        }
+    }
+
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let entered = Arc::new(Notify::new());
+    let model1 = Arc::new(FailOnceTransientModel {
+        entered: Arc::clone(&entered),
+        calls: Mutex::new(0),
+    });
+    let cfg1 = DaemonConfig::for_home_dir(home.path())
+        .with_model(model1.clone())
+        .with_transient_retry_base_backoff_ms(10_000);
+    let running1 = DaemonServer::bind(cfg1)
+        .await
+        .expect("bind daemon #1")
+        .spawn();
+    let client1 = RpcClient::connect_unix(running1.socket_path())
+        .await
+        .expect("connect daemon #1");
+
+    let sid = client1
+        .call(
+            "session.create",
+            json!({ "workspace_path": repo.path().to_string_lossy(), "title": "f2-c7" }),
+        )
+        .await
+        .expect("session.create")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let attempt1_done = entered.notified();
+    tokio::pin!(attempt1_done);
+    attempt1_done.as_mut().enable();
+
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "retry-survives-drain", "wait": false }),
+        )
+        .await
+        .expect("session.prompt");
+
+    tokio::time::timeout(Duration::from_secs(5), attempt1_done)
+        .await
+        .expect("attempt 1 entered");
+    let drain_resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        client1.call("daemon.drain", json!({ "timeout_ms": 5_000 })),
+    )
+    .await
+    .expect("drain finished promptly")
+    .expect("drain ok");
+    assert_eq!(drain_resp["drained"], json!(true));
+    assert_eq!(drain_resp["active_turns"], json!(0));
+
+    // F2-C7: `drain_revive.json` MUST contain `RunExistingHead` for the interrupted retry!
+    let revive_path = home.path().join(DRAIN_REVIVE_FILENAME);
+    let manifest: DrainReviveManifest =
+        serde_json::from_str(&std::fs::read_to_string(&revive_path).expect("read revive"))
+            .expect("parse revive");
+    assert!(
+        manifest.entries.iter().any(|e| {
+            e.session_id.as_str() == sid
+                && e.pending_work
+                    .iter()
+                    .any(|w| matches!(w, DrainReviveWork::RunExistingHead))
+        }),
+        "F2-C7: interrupted retry must be persisted as RunExistingHead: {:?}",
+        manifest.entries
+    );
+
+    drop(client1);
+    running1.shutdown().await.expect("shutdown daemon #1");
+
+    // Restart daemon #2 with a healthy model -> interrupted turn MUST resume automatically!
+    let model2 = Arc::new(GatedModelClient::new(None));
+    let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2.clone());
+    let running2 = DaemonServer::bind(cfg2)
+        .await
+        .expect("bind daemon #2")
+        .spawn();
+
+    wait_for_condition(Duration::from_secs(10), || {
+        let m = model2.clone();
+        async move {
+            m.requests()
+                .iter()
+                .any(|r| GatedModelClient::request_text(r).contains("retry-survives-drain"))
+        }
+    })
+    .await;
+
+    running2.shutdown().await.expect("shutdown daemon #2");
+}
+
+#[tokio::test]
+async fn cancel_drain_is_idempotent_and_revive_skips_stopped_members() {
+    use epsilon_daemon::DrainReviveEntry;
+    use epsilon_proto::SwarmId;
+
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model1 = Arc::new(GatedModelClient::new(None));
+    let cfg1 = DaemonConfig::for_home_dir(home.path()).with_model(model1.clone());
+    let running1 = DaemonServer::bind(cfg1)
+        .await
+        .expect("bind daemon #1")
+        .spawn();
+    let client1 = RpcClient::connect_unix(running1.socket_path())
+        .await
+        .expect("connect daemon #1");
+
+    // 1. cancel_drain when NOT draining is an idempotent no-op (`cancelled == false`).
+    let noop_cancel = client1
+        .call("daemon.drain", json!({ "cancel_drain": true }))
+        .await
+        .expect("noop cancel_drain");
+    assert_eq!(noop_cancel["draining"], json!(false));
+    assert_eq!(noop_cancel["cancelled"], json!(false));
+
+    // Enter drain, then call cancel_drain twice: first cancels (`true`), second is a no-op (`false`).
+    let drained = client1
+        .call("daemon.drain", json!({ "timeout_ms": 5_000 }))
+        .await
+        .expect("drain");
+    assert_eq!(drained["drained"], json!(true));
+
+    let cancel1 = client1
+        .call("daemon.drain", json!({ "cancel_drain": true }))
+        .await
+        .expect("first cancel_drain");
+    assert_eq!(cancel1["cancelled"], json!(true));
+    assert_eq!(cancel1["draining"], json!(false));
+
+    let cancel2 = client1
+        .call("daemon.drain", json!({ "cancel_drain": true }))
+        .await
+        .expect("second cancel_drain");
+    assert_eq!(cancel2["cancelled"], json!(false));
+    assert_eq!(cancel2["draining"], json!(false));
+
+    // 2. Create swarm with `worker-stopped-explicit`, `worker-stopped-legacy`, and `worker-live`.
+    client1
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Stopped Skip Swarm",
+                "swarm_id": "sw-skip-stopped",
+                "base_repo_path": repo.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+
+    let mut sids = BTreeMap::new();
+    for name in [
+        "worker-stopped-explicit",
+        "worker-stopped-legacy",
+        "worker-live",
+    ] {
+        let resp = client1
+            .call(
+                "swarm.add",
+                json!({
+                    "swarm_id": "sw-skip-stopped",
+                    "name": name,
+                    "workspace_mode": "inherit",
+                    "start": false,
+                }),
+            )
+            .await
+            .expect("swarm.add");
+        let sid = resp["members"][0]["session_id"]
+            .as_str()
+            .expect("sid")
+            .to_owned();
+        sids.insert(name.to_owned(), sid);
+    }
+
+    drop(client1);
+    running1.shutdown().await.expect("shutdown daemon #1");
+
+    // Write a drain_revive.json containing:
+    // - `worker-stopped-explicit` with `member_state: Some(MemberState::Stopped)` -> MUST SKIP!
+    // - `worker-stopped-legacy` with `member_state: None` (roster is Stopped on boot) -> MUST SKIP!
+    // - `worker-live` with `member_state: Some(MemberState::Working)` -> MUST REVIVE!
+    let manifest = DrainReviveManifest {
+        version: 1,
+        created_at_ms: 1,
+        entries: vec![
+            DrainReviveEntry {
+                session_id: SessionId::from(sids["worker-stopped-explicit"].clone()),
+                swarm_id: Some(SwarmId::from("sw-skip-stopped")),
+                member: Some("worker-stopped-explicit".to_owned()),
+                member_state: Some(MemberState::Stopped),
+                queued_prompts: vec![],
+                pending_work: vec![DrainReviveWork::Prompt {
+                    text: "must-not-run-explicit-stopped".to_owned(),
+                    mode: epsilon_proto::PromptMode::FollowUp,
+                    expected_epoch: None,
+                }],
+            },
+            DrainReviveEntry {
+                session_id: SessionId::from(sids["worker-stopped-legacy"].clone()),
+                swarm_id: Some(SwarmId::from("sw-skip-stopped")),
+                member: Some("worker-stopped-legacy".to_owned()),
+                member_state: None,
+                queued_prompts: vec![],
+                pending_work: vec![DrainReviveWork::Prompt {
+                    text: "must-not-run-legacy-stopped".to_owned(),
+                    mode: epsilon_proto::PromptMode::FollowUp,
+                    expected_epoch: None,
+                }],
+            },
+            DrainReviveEntry {
+                session_id: SessionId::from(sids["worker-live"].clone()),
+                swarm_id: Some(SwarmId::from("sw-skip-stopped")),
+                member: Some("worker-live".to_owned()),
+                member_state: Some(MemberState::Working),
+                queued_prompts: vec![],
+                pending_work: vec![DrainReviveWork::Prompt {
+                    text: "must-run-live-worker".to_owned(),
+                    mode: epsilon_proto::PromptMode::FollowUp,
+                    expected_epoch: None,
+                }],
+            },
+        ],
+    };
+    let revive_path = home.path().join(DRAIN_REVIVE_FILENAME);
+    std::fs::write(&revive_path, serde_json::to_vec_pretty(&manifest).unwrap())
+        .expect("write manifest");
+
+    // Boot daemon #2 -> ONLY `worker-live` may revive; both stopped members MUST stay Stopped!
+    let model2 = Arc::new(GatedModelClient::new(None));
+    let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2.clone());
+    let running2 = DaemonServer::bind(cfg2)
+        .await
+        .expect("bind daemon #2")
+        .spawn();
+    let client2 = RpcClient::connect_unix(running2.socket_path())
+        .await
+        .expect("connect daemon #2");
+
+    wait_for_condition(Duration::from_secs(10), || {
+        let m = model2.clone();
+        async move {
+            m.requests()
+                .iter()
+                .any(|r| GatedModelClient::request_text(r).contains("must-run-live-worker"))
+        }
+    })
+    .await;
+
+    // Wait until live worker finishes and check that zero requests ran for stopped members.
+    wait_for_condition(Duration::from_secs(5), || {
+        let c = &client2;
+        async move {
+            c.call("daemon.info", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["active_turns"].as_u64())
+                == Some(0)
+        }
+    })
+    .await;
+
+    let all_texts: Vec<String> = model2
+        .requests()
+        .iter()
+        .map(GatedModelClient::request_text)
+        .collect();
+    assert!(
+        !all_texts
+            .iter()
+            .any(|t| t.contains("must-not-run-explicit-stopped")),
+        "explicit MemberState::Stopped agent was resurrected: {all_texts:?}"
+    );
+    assert!(
+        !all_texts
+            .iter()
+            .any(|t| t.contains("must-not-run-legacy-stopped")),
+        "legacy MemberState::Stopped agent was resurrected: {all_texts:?}"
+    );
+
+    let status = client2
+        .call("swarm.status", json!({ "swarm_id": "sw-skip-stopped" }))
+        .await
+        .expect("swarm.status");
+    assert_eq!(
+        status["roster"]["members"]["worker-stopped-explicit"]["state"],
+        json!("stopped")
+    );
+    assert_eq!(
+        status["roster"]["members"]["worker-stopped-legacy"]["state"],
+        json!("stopped")
+    );
+
+    drop(client2);
+    running2.shutdown().await.expect("shutdown daemon #2");
+}
+
+#[tokio::test]
+async fn session_cancel_on_hung_model_stream_returns_promptly_and_unblocks_swarm_kill() {
+    struct ForeverHungModel {
+        entered: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ModelClient for ForeverHungModel {
+        async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
+            self.entered.notify_waiters();
+            futures::future::pending::<CoreResult<ModelEventStream>>().await
+        }
+    }
+
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let entered = Arc::new(Notify::new());
+    let model = Arc::new(ForeverHungModel {
+        entered: Arc::clone(&entered),
+    });
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model);
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Hung Cancel Swarm",
+                "swarm_id": "sw-hung-cancel",
+                "base_repo_path": repo.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    entered_wait.as_mut().enable();
+
+    client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-hung-cancel",
+                "name": "worker-hung",
+                "workspace_mode": "inherit",
+                "brief": "hang forever on model stream",
+                "start": true,
+            }),
+        )
+        .await
+        .expect("swarm.add");
+
+    tokio::time::timeout(Duration::from_secs(5), entered_wait)
+        .await
+        .expect("worker-hung entered hung stream_turn");
+
+    // `swarm.kill` cancels the hung model stream and acquires `record.agent.lock()` — previously
+    // deadlocked forever; now MUST complete promptly!
+    let kill_started = tokio::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call(
+            "swarm.kill",
+            json!({ "swarm_id": "sw-hung-cancel", "member": "worker-hung", "force": true }),
+        ),
+    )
+    .await
+    .expect("swarm.kill must NOT deadlock on hung model stream")
+    .expect("swarm.kill ok");
+    assert!(
+        kill_started.elapsed() < Duration::from_secs(1),
+        "swarm.kill took too long: {:?}",
+        kill_started.elapsed()
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn session_cancel_and_swarm_kill_unblock_hung_session_compact() {
+    struct HungCompactModel {
+        compact_entered: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ModelClient for HungCompactModel {
+        async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+            let is_compact = req
+                .system_instruction
+                .as_deref()
+                .is_some_and(|s| s.contains("compaction summary"));
+            if is_compact {
+                self.compact_entered.notify_waiters();
+                return futures::future::pending::<CoreResult<ModelEventStream>>().await;
+            }
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "ok".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::Done {
+                    usage: Some(TokenUsage::default()),
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ])))
+        }
+    }
+
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let compact_entered = Arc::new(Notify::new());
+    let model = Arc::new(HungCompactModel {
+        compact_entered: Arc::clone(&compact_entered),
+    });
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model);
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    // 1. Solo session: hung `session.compact` must be unblocked promptly by `session.cancel`.
+    let sid = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": repo.path().to_string_lossy(), "title": "hung-compact-solo" }),
+        )
+        .await
+        .expect("session.create")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "seed history", "wait": true }),
+        )
+        .await
+        .expect("seed prompt");
+
+    let entered1 = compact_entered.notified();
+    tokio::pin!(entered1);
+    entered1.as_mut().enable();
+
+    let sock1 = running.socket_path().to_path_buf();
+    let sid_clone = sid.clone();
+    let compact_task1 = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&sock1).await.expect("connect");
+        c.call("session.compact", json!({ "session_id": sid_clone }))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered1)
+        .await
+        .expect("solo session.compact entered hung model stream");
+
+    let cancel_started = tokio::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        client.call(
+            "session.cancel",
+            json!({ "session_id": sid, "reason": "abort hung compact" }),
+        ),
+    )
+    .await
+    .expect("session.cancel must not deadlock on hung session.compact")
+    .expect("session.cancel ok");
+
+    let compact_res1 = tokio::time::timeout(Duration::from_secs(3), compact_task1)
+        .await
+        .expect("hung session.compact must return promptly after session.cancel")
+        .expect("join compact task");
+    assert!(
+        compact_res1.is_err(),
+        "cancelled compaction must return error, got {compact_res1:?}"
+    );
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(4),
+        "session.cancel on hung compact took too long: {:?}",
+        cancel_started.elapsed()
+    );
+
+    // 2. Swarm worker: hung `session.compact` must be unblocked promptly by `swarm.kill`.
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Hung Compact Swarm",
+                "swarm_id": "sw-hung-compact",
+                "base_repo_path": repo.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    let worker_sid = client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-hung-compact",
+                "name": "worker-compact",
+                "workspace_mode": "inherit",
+                "start": false,
+            }),
+        )
+        .await
+        .expect("swarm.add")["members"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": worker_sid, "text": "seed worker history", "wait": true }),
+        )
+        .await
+        .expect("seed worker prompt");
+
+    let entered2 = compact_entered.notified();
+    tokio::pin!(entered2);
+    entered2.as_mut().enable();
+
+    let sock2 = running.socket_path().to_path_buf();
+    let wsid_clone = worker_sid.clone();
+    let compact_task2 = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&sock2).await.expect("connect");
+        c.call("session.compact", json!({ "session_id": wsid_clone }))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered2)
+        .await
+        .expect("worker session.compact entered hung model stream");
+
+    let kill_started = tokio::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        client.call(
+            "swarm.kill",
+            json!({ "swarm_id": "sw-hung-compact", "member": "worker-compact", "force": true }),
+        ),
+    )
+    .await
+    .expect("swarm.kill must not deadlock on hung session.compact")
+    .expect("swarm.kill ok");
+
+    let compact_res2 = tokio::time::timeout(Duration::from_secs(3), compact_task2)
+        .await
+        .expect("worker session.compact must return promptly after swarm.kill")
+        .expect("join worker compact task");
+    assert!(
+        compact_res2.is_err(),
+        "killed compaction must return error, got {compact_res2:?}"
+    );
+    // Must complete strictly faster than `SWARM_KILL_AGENT_LOCK_TIMEOUT` (5s), proving
+    // cancellation unblocked `session.compact` rather than hitting the lock-wait timeout.
+    assert!(
+        kill_started.elapsed() < Duration::from_secs(4),
+        "swarm.kill on hung compact took too long: {:?}",
+        kill_started.elapsed()
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}

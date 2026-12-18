@@ -11,25 +11,33 @@ pub mod discovery;
 pub mod dispatch;
 pub mod error;
 pub mod inbox;
+pub mod liveness;
+pub mod loop_detector;
 pub mod mesh;
 pub mod project;
 pub mod reflection;
+pub mod retry;
 pub mod safety;
 pub mod scheduler;
 pub mod scope;
 pub mod seams;
 pub mod session_tree;
+pub mod stream_watchdog;
+pub mod stuck_recovery;
+pub mod subprocess_watchdog;
 pub mod swarm;
 pub mod tools;
 pub mod user_agent;
+pub mod wfg;
 
 pub use agent_loop::{
-    AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, DEFAULT_BASH_TAIL_MAX_BYTES,
-    DEFAULT_COMMAND_SUMMARY_MAX_CHARS, DEFAULT_MAX_TURN_ITERATIONS, DEFAULT_VIEW_IMAGE_MAX_BYTES,
-    ENV_EPSILON_NODE, JsonlLoadReport, QueuedSystemNotice, TurnRunSummary, detect_image_mime,
-    enforce_active_writer_lease, parse_jsonl_bytes_with_tail_quarantine,
-    parse_jsonl_with_tail_quarantine, repair_unmatched_tool_calls, truncate_command_summary,
-    truncate_head_tail_utf8, truncate_tail_utf8,
+    AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, CancelFuture,
+    DEFAULT_BASH_TAIL_MAX_BYTES, DEFAULT_COMMAND_SUMMARY_MAX_CHARS, DEFAULT_MAX_TURN_ITERATIONS,
+    DEFAULT_VIEW_IMAGE_MAX_BYTES, ENV_EPSILON_NODE, JsonlLoadReport, QueuedSystemNotice,
+    TurnRunSummary, detect_image_mime, enforce_active_writer_lease,
+    parse_jsonl_bytes_with_tail_quarantine, parse_jsonl_with_tail_quarantine,
+    repair_unmatched_tool_calls, truncate_command_summary, truncate_head_tail_utf8,
+    truncate_tail_utf8,
 };
 pub use base64::{decode_base64, encode_base64};
 pub use bus::{
@@ -66,6 +74,21 @@ pub use inbox::{
     CardTriageStore, InboxProjectionInput, cmp_inbox_projection_items, merge_inbox_snapshots,
     project_inbox,
 };
+pub use liveness::{
+    ExplicitWaitHint, ExternalUnixIpc, ExternalWaitReason, FileLockWait, LivenessClassification,
+    LivenessClassifier, LivenessConfig, LivenessVerdict, LockHolderState, PipeEndpoint,
+    PressureSample, PressureScope, ProcessIdentity, ProcessNodeSample, ProcessTreeSample,
+    ResourceStarvationCause, SocketEndpoint, ThreadRunState, ThreadSample,
+};
+pub use loop_detector::{
+    CommandOutcomeClass, CompactionObservation, CounterfactualObservation, InterventionAction,
+    InterventionStage, LoopDetector, LoopDetectorConfig, LoopEvaluation, LoopSignalKind,
+    ProgressEntropy, ReadIntent, RewindWorkspacePolicy, TurnObservation, TurnToolObservation,
+    WorkspaceDigest, classify_command_outcome, compute_error_fingerprint, compute_ratio_milli,
+    compute_reclamation_milli, contains_inline_interpreter_sleep_poll,
+    contains_shell_sleep_command, extract_cmd_family, extract_primary_binary,
+    normalize_command_hash, parse_read_intent, parse_test_counts, strip_volatile_tokens,
+};
 pub use mesh::{
     AuthorizedNode, DEFAULT_MAX_RPC_PROXY_TTL_MS, DaemonRpcMethod, MAX_ENDPOINT_ADDR_LEN,
     MAX_ENDPOINT_DIRECT_ADDRS, MAX_REPLAY_ENTRIES_GLOBAL, MAX_REPLAY_ENTRIES_PER_PEER,
@@ -98,6 +121,10 @@ pub use reflection::{
     is_synthesis_trigger_id, legacy_no_recurse_provenance, match_and_advance_subscription,
     should_reflect, synthesis_schedule_trigger_id,
 };
+pub use retry::{
+    RetryConfig, RetryDecision, RetryEngine, RetryFaultClass, SideEffectCommitPhase,
+    classify_provider_error, compute_equal_jitter_delay_ms,
+};
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
 pub use scope::{
@@ -108,9 +135,25 @@ pub use scope::{
 pub use seams::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, DirtyStatus, McpClient, ModelClient,
     ModelEventStream, ModelMessage, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
-    ProcessRunner, RngSource, SalvageReport, WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
+    PipeLeakCheckOutcome, ProcessInspector, ProcessRunner, ProcessTelemetrySampler, RngSource,
+    SalvageReport, SignalDeliveryOutcome, SignalTarget, WorkspaceBackend, WorkspaceFs,
+    WorkspaceHandle,
 };
 pub use session_tree::{ActiveBranchTail, SessionTree};
+pub use stream_watchdog::{
+    ModelStreamTelemetryRecord, StreamWatchdog, StreamWatchdogConfig, StreamWatchdogDecision,
+    WatchdogEnforcement, estimate_prompt_tokens,
+};
+pub use stuck_recovery::{
+    MobileInterventionKind, PlaybookGuardViolation, PlaybookOpMeta,
+    RetryDecision as PlaybookRetryDecision, StuckRecoveryConfig, StuckRecoveryEngine,
+    project_agent_status_badge,
+};
+pub use subprocess_watchdog::{
+    OutputActivityTracker, SubprocessWatchdogConfig, SubprocessWatchdogFsm, WatchdogAction,
+    WatchdogState, format_subprocess_stuck_report, is_pure_cr_spinner_line,
+    is_wrapper_heartbeat_line, parse_nextest_slow_heartbeat,
+};
 pub use swarm::{
     AddWorkerRequest, AppliedSyncOutcome, BOARD_EVENT_TYPE_TAG, BROADCAST_TARGET_NAME,
     BUILTIN_SCOPE_SKILL_ACTORS, BoardEventPayload, CARD_TRIAGE_TYPE_TAG, COORDINATOR_NAME,
@@ -129,4 +172,8 @@ pub use user_agent::{
     sign_backup_snapshot, sign_epoch_fence, user_agent_from_agent_record,
     user_agent_to_agent_record, user_agent_to_scope_node, validate_server_id,
     verify_backup_snapshot, verify_epoch_fence,
+};
+pub use wfg::{
+    CardId, DeadlockAnalysis, DeadlockBreakDecision, JoinCondition, LeaseAuthority, MemberKey,
+    SinkKind, VictimSelectionError, WaitEdgeKind, WaitForGraph, WfgEdge, WfgNode, WfgNodeState,
 };

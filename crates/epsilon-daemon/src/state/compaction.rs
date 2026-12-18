@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use epsilon_core::{AgentLoop, CoreError, CoreResult};
+use epsilon_core::{AgentLoop, CoreError, CoreResult, SessionTree, WorkspaceFs};
 use epsilon_proto::{
     AssistantPart, CoreTool, DaemonEvent, EntryId, EntryKind, SessionEntry, ToolCall,
 };
@@ -82,12 +82,13 @@ impl DaemonState {
             },
         };
 
-        agent.tree().validate_append(&entry)?;
-        let line = serde_json::to_string(&entry)
-            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
-        self.fs
-            .append_line(&agent.config().session_path, &line)
-            .await?;
+        persist_verified_compaction_entry(
+            self.fs.as_ref(),
+            &agent.config().session_path,
+            agent.tree(),
+            &entry,
+        )
+        .await?;
 
         let mut reloaded = AgentLoop::load(self.agent_deps(), agent.config().clone()).await?;
         let post_projected = reloaded.tree().project_context()?;
@@ -117,6 +118,29 @@ impl DaemonState {
 
         Ok(Some(entry))
     }
+}
+
+/// Verify a candidate `Compaction` entry against a trial `SessionTree` clone strictly BEFORE
+/// writing to disk (`compaction.rs:86` pre-write verify fix, `PR-02`, `PR-08`).
+pub(super) async fn persist_verified_compaction_entry(
+    fs: &dyn WorkspaceFs,
+    session_path: &str,
+    tree: &SessionTree,
+    entry: &SessionEntry,
+) -> CoreResult<()> {
+    tree.validate_append(entry)?;
+    let mut trial_tree = tree.clone();
+    trial_tree.append(entry.clone())?;
+    let trial_projected = trial_tree.project_context()?;
+    if has_orphaned_tool_result(&trial_projected) {
+        return Err(CoreError::InvalidState(
+            "lossless compaction invariant violated: orphaned ToolResult in projected context"
+                .to_owned(),
+        ));
+    }
+    let line =
+        serde_json::to_string(entry).map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+    fs.append_line(session_path, &line).await
 }
 
 pub(super) fn has_orphaned_tool_result(entries: &[&SessionEntry]) -> bool {
@@ -710,5 +734,148 @@ mod tests {
         assert!(omit_pos < recent_410_pos);
         assert!(recent_410_pos < newest_res_pos);
         assert!(newest_res_pos < newest_cmd_pos);
+    }
+
+    #[tokio::test]
+    async fn pre_write_verify_rejects_orphaned_tool_result_without_modifying_session_jsonl() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session_path = dir.path().join("session.jsonl");
+        let session_path_str = session_path.to_str().expect("utf8 path");
+        let fs = crate::os_seams::OsWorkspaceFs::new();
+
+        let mut tree = SessionTree::new();
+        let seed_entries = vec![
+            SessionEntry {
+                id: EntryId::from("ent-0"),
+                parent_id: None,
+                ts_ms: 1_000,
+                kind: EntryKind::SessionMeta(SessionMeta {
+                    session_id: SessionId::from("sess-prewrite"),
+                    project_key: "epsilon".to_owned(),
+                    workspace_path: "/work/epsilon".to_owned(),
+                    title: None,
+                    model: ModelConfig::new("gemini-4-neon"),
+                    created_at_ms: 1_000,
+                    head_id: None,
+                    swarm_id: None,
+                    agent_name: None,
+                    is_reflector: false,
+                    direnv_mode: None,
+                }),
+            },
+            SessionEntry {
+                id: EntryId::from("ent-1"),
+                parent_id: Some(EntryId::from("ent-0")),
+                ts_ms: 1_001,
+                kind: EntryKind::UserMessage {
+                    text: "run cargo check".to_owned(),
+                    mode: PromptMode::default(),
+                },
+            },
+            SessionEntry {
+                id: EntryId::from("ent-2"),
+                parent_id: Some(EntryId::from("ent-1")),
+                ts_ms: 1_002,
+                kind: EntryKind::AssistantTurn {
+                    parts: vec![AssistantPart::ToolCall(ToolCall {
+                        id: "call-orphan-1".to_owned(),
+                        tool: CoreTool::Bash,
+                        arguments: json!({ "command": "cargo check" }),
+                        thought_signature: None,
+                    })],
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                },
+            },
+            SessionEntry {
+                id: EntryId::from("ent-3"),
+                parent_id: Some(EntryId::from("ent-2")),
+                ts_ms: 1_003,
+                kind: EntryKind::ToolResult(ToolResult {
+                    call_id: "call-orphan-1".to_owned(),
+                    tool: CoreTool::Bash,
+                    output: "Finished dev profile".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: Some(0),
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                }),
+            },
+            SessionEntry {
+                id: EntryId::from("ent-4"),
+                parent_id: Some(EntryId::from("ent-3")),
+                ts_ms: 1_004,
+                kind: EntryKind::AssistantTurn {
+                    parts: vec![AssistantPart::Text {
+                        text: "check passed".to_owned(),
+                        thought_signature: None,
+                    }],
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                },
+            },
+        ];
+
+        for e in seed_entries {
+            tree.append(e.clone()).expect("append seed entry");
+            let line = serde_json::to_string(&e).expect("serialize seed entry");
+            fs.append_line(session_path_str, &line)
+                .await
+                .expect("write seed line");
+        }
+
+        let before_bytes = std::fs::read(&session_path).expect("read session.jsonl before");
+
+        // Replacing through ent-2 compacts away AssistantTurn(ToolCall("call-orphan-1")) while
+        // leaving ent-3 ToolResult("call-orphan-1") orphaned in the projected context!
+        let bad_compaction = SessionEntry {
+            id: EntryId::from("ent-bad-compact"),
+            parent_id: Some(EntryId::from("ent-4")),
+            ts_ms: 1_005,
+            kind: EntryKind::Compaction {
+                summary: "bad cut splitting tool call from tool result".to_owned(),
+                replaces_through_id: EntryId::from("ent-2"),
+            },
+        };
+
+        let err = persist_verified_compaction_entry(&fs, session_path_str, &tree, &bad_compaction)
+            .await
+            .expect_err("must reject compaction that orphans ToolResult BEFORE writing to disk");
+        assert!(
+            matches!(err, CoreError::InvalidState(ref msg) if msg.contains("orphaned ToolResult")),
+            "unexpected error: {err:?}"
+        );
+
+        let after_bytes = std::fs::read(&session_path).expect("read session.jsonl after");
+        assert_eq!(
+            before_bytes, after_bytes,
+            "session.jsonl on disk MUST be 100% unmodified when pre-write verification fails"
+        );
+
+        // Sanity: a safe compaction replacing through ent-3 (after the ToolResult) succeeds and
+        // persists exactly one valid Compaction line.
+        let good_compaction = SessionEntry {
+            id: EntryId::from("ent-good-compact"),
+            parent_id: Some(EntryId::from("ent-4")),
+            ts_ms: 1_006,
+            kind: EntryKind::Compaction {
+                summary: "safe cut through ToolResult".to_owned(),
+                replaces_through_id: EntryId::from("ent-3"),
+            },
+        };
+        persist_verified_compaction_entry(&fs, session_path_str, &tree, &good_compaction)
+            .await
+            .expect("safe compaction must succeed");
+
+        let reloaded = SessionTree::from_jsonl(
+            &std::fs::read_to_string(&session_path).expect("read updated session.jsonl"),
+        )
+        .expect("reloaded session.jsonl must parse cleanly");
+        assert_eq!(reloaded.len(), 6);
+        assert!(!has_orphaned_tool_result(
+            &reloaded.project_context().expect("project reloaded")
+        ));
     }
 }

@@ -1454,6 +1454,9 @@ pub enum SwarmCommands {
         /// Force-remove dirty isolated worktrees (`PR-09`).
         #[arg(long)]
         force: bool,
+        /// Salvage uncommitted worktree changes before removing (`[D35]`/`PR-09`).
+        #[arg(long)]
+        salvage: bool,
         /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
         #[arg(long, value_name = "NAME")]
         requester: Option<String>,

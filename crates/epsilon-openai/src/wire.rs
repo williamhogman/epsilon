@@ -7,7 +7,9 @@ use epsilon_core::{
     CoreError, CoreResult, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
     ToolRegistry,
 };
-use epsilon_proto::{ImageAttachment, ThinkingLevel, TokenUsage, ToolCall, ToolResult};
+use epsilon_proto::{
+    ImageAttachment, StreamWatchdogPhase, ThinkingLevel, TokenUsage, ToolCall, ToolResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tracing::debug;
@@ -1047,17 +1049,35 @@ struct ReasoningTrack {
 
 /// Stateful incremental converter translating OpenAI Responses API SSE JSON events into
 /// canonical `epsilon_core::ModelStreamEvent`s (`[D46]`, `[D51]`, `PR-03`, `PR-08`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ResponsesStreamConverter {
     allocator: CallIdAllocator,
     seen_any_event: bool,
     done_emitted: bool,
+    current_phase: StreamWatchdogPhase,
     pending_calls: BTreeMap<String, PendingFunctionCall>,
     call_key_by_index: BTreeMap<usize, String>,
     reasoning_items: BTreeMap<String, ReasoningTrack>,
     reasoning_key_by_index: BTreeMap<usize, String>,
     streamed_message_keys: BTreeSet<String>,
     message_key_by_index: BTreeMap<usize, String>,
+}
+
+impl Default for ResponsesStreamConverter {
+    fn default() -> Self {
+        Self {
+            allocator: CallIdAllocator::default(),
+            seen_any_event: false,
+            done_emitted: false,
+            current_phase: StreamWatchdogPhase::AwaitingFirstByte,
+            pending_calls: BTreeMap::new(),
+            call_key_by_index: BTreeMap::new(),
+            reasoning_items: BTreeMap::new(),
+            reasoning_key_by_index: BTreeMap::new(),
+            streamed_message_keys: BTreeSet::new(),
+            message_key_by_index: BTreeMap::new(),
+        }
+    }
 }
 
 impl ResponsesStreamConverter {
@@ -1072,6 +1092,11 @@ impl ResponsesStreamConverter {
     /// Returns `true` if a terminal `ModelStreamEvent::Done` has already been emitted.
     pub fn is_done(&self) -> bool {
         self.done_emitted
+    }
+
+    /// Most recent stream watchdog phase observed by this converter.
+    pub const fn current_phase(&self) -> StreamWatchdogPhase {
+        self.current_phase
     }
 
     /// Process one SSE event frame (`event:` header + `data:` JSON string).
@@ -1102,20 +1127,26 @@ impl ResponsesStreamConverter {
         let mut events = Vec::new();
 
         match event_type.as_str() {
-            "response.created" | "response.in_progress" | "response.queued" => {}
+            "response.created" | "response.in_progress" | "response.queued" => {
+                self.current_phase = StreamWatchdogPhase::AwaitingFirstByte;
+            }
             "response.output_item.added" => {
                 self.handle_output_item_added(&payload, secret_to_redact)?;
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                self.current_phase = StreamWatchdogPhase::StreamingThinking;
                 self.handle_reasoning_delta(&payload, &mut events);
             }
             "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
+                self.current_phase = StreamWatchdogPhase::StreamingThinking;
                 self.handle_reasoning_text_done(&payload, &mut events);
             }
             "response.output_text.delta" => {
+                self.current_phase = StreamWatchdogPhase::StreamingContent;
                 self.handle_output_text_delta(&payload, &mut events);
             }
             "response.output_text.done" => {
+                self.current_phase = StreamWatchdogPhase::StreamingContent;
                 self.handle_output_text_done(&payload, &mut events);
             }
             "response.refusal.delta" | "response.refusal.done" => {
@@ -1128,16 +1159,20 @@ impl ResponsesStreamConverter {
                 return Err(CoreError::Model(format!("OpenAI model refusal: {safe}")));
             }
             "response.function_call_arguments.delta" => {
+                self.current_phase = StreamWatchdogPhase::StreamingToolCallArgs;
                 self.handle_function_call_args_delta(&payload);
             }
             "response.function_call_arguments.done" => {
+                self.current_phase = StreamWatchdogPhase::StreamingToolCallArgs;
                 self.handle_function_call_args_done(&payload, secret_to_redact, &mut events)?;
             }
             "response.output_item.done" => {
                 self.handle_output_item_done(&payload, secret_to_redact, &mut events)?;
+                self.current_phase = StreamWatchdogPhase::AwaitingDone;
             }
             "response.completed" | "response.incomplete" => {
                 self.handle_terminal_response(&payload, secret_to_redact, &mut events)?;
+                self.current_phase = StreamWatchdogPhase::Idle;
             }
             "response.cancelled" | "response.canceled" => {
                 return Err(CoreError::Cancelled);
@@ -1162,14 +1197,19 @@ impl ResponsesStreamConverter {
                 let safe = redact_secret(&err_summary, secret_to_redact);
                 return Err(CoreError::Model(format!("OpenAI SSE error: {safe}")));
             }
+            "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
+                self.current_phase = StreamWatchdogPhase::StreamingThinking;
+            }
             "response.content_part.added"
             | "response.content_part.done"
-            | "response.reasoning_summary_part.added"
-            | "response.reasoning_summary_part.done"
-            | "response.output_text.annotation.added"
-            | "response.web_search_call.in_progress"
+            | "response.output_text.annotation.added" => {
+                self.current_phase = StreamWatchdogPhase::StreamingContent;
+            }
+            "response.web_search_call.in_progress"
             | "response.web_search_call.searching"
-            | "response.web_search_call.completed" => {}
+            | "response.web_search_call.completed" => {
+                self.current_phase = StreamWatchdogPhase::ServerToolInProgress;
+            }
             other => {
                 debug!(
                     event_type = other,
@@ -1246,6 +1286,7 @@ impl ResponsesStreamConverter {
                 encrypted_content,
                 ..
             } => {
+                self.current_phase = StreamWatchdogPhase::StreamingThinking;
                 let key = item_slot_key(id.as_deref(), output_index, "reasoning");
                 if let Some(idx) = output_index {
                     self.reasoning_key_by_index.insert(idx, key.clone());
@@ -1265,6 +1306,7 @@ impl ResponsesStreamConverter {
                 arguments,
                 ..
             } => {
+                self.current_phase = StreamWatchdogPhase::StreamingToolCallArgs;
                 // Enforce PR-03 early as soon as a function call item is announced.
                 if !name.is_empty() {
                     ToolRegistry::validate_tool_name(&name)?;
@@ -1287,12 +1329,24 @@ impl ResponsesStreamConverter {
                 }
             }
             WireOutputItem::Message { id, .. } => {
+                self.current_phase = StreamWatchdogPhase::StreamingContent;
                 let key = item_slot_key(id.as_deref(), output_index, "msg");
                 if let Some(idx) = output_index {
                     self.message_key_by_index.insert(idx, key);
                 }
             }
-            WireOutputItem::WebSearchCall { .. } | WireOutputItem::Unknown => {}
+            WireOutputItem::WebSearchCall { .. } => {
+                self.current_phase = StreamWatchdogPhase::ServerToolInProgress;
+            }
+            WireOutputItem::Unknown => {
+                if item_val
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.ends_with("_call"))
+                {
+                    self.current_phase = StreamWatchdogPhase::ServerToolInProgress;
+                }
+            }
         }
 
         Ok(())

@@ -202,6 +202,7 @@ pub(crate) enum PendingSessionWork {
 struct DispatchState {
     running: bool,
     in_turn: bool,
+    in_compact: bool,
     /// Count of live `run_session_driver` tasks for this session (including post-loop
     /// swarm state teardown). Incremented alongside `running = true` in `begin_driver`
     /// and decremented in `SessionDriverGuard::drop`.
@@ -372,7 +373,7 @@ impl DaemonState {
         ) {
             (Some(m), g, _o) => (m, g, None, None),
             (None, None, None) => {
-                let init = MultiProviderModelClient::from_env();
+                let init = MultiProviderModelClient::from_env_with_home_dir(&config.home_dir);
                 let combined_err = init.combined_auth_error();
                 if let Some(ref reason) = combined_err {
                     warn!("No model provider clients are configured: {reason}");
@@ -398,7 +399,8 @@ impl DaemonState {
             (Some(client), None)
         } else {
             let global_mcp_path = config.global_config_dir.join("mcp.json");
-            let mcp_cfg = McpConfig::load_merged(Some(global_mcp_path.as_path()), None)?;
+            let mcp_cfg =
+                McpConfig::load_merged_async(Some(global_mcp_path.as_path()), None).await?;
             (None, Some(Arc::new(McpPool::from_config(mcp_cfg))))
         };
 
@@ -2137,6 +2139,11 @@ impl DaemonState {
                 warn!("failed to flush final drain revive manifest during shutdown: {err}");
             }
         }
+        if let Some(os_runner) = &self.os_process {
+            os_runner
+                .terminate_all_process_groups(os_runner.kill_grace_ms())
+                .await;
+        }
         if let Some(pool) = &self.global_mcp_pool {
             pool.shutdown().await;
         }
@@ -2197,8 +2204,11 @@ impl DaemonState {
             }
             let global_path = self.config.global_config_dir.join("mcp.json");
             let project_path = McpConfig::project_path(&norm);
-            let cfg =
-                McpConfig::load_merged(Some(global_path.as_path()), Some(project_path.as_path()))?;
+            let cfg = McpConfig::load_merged_async(
+                Some(global_path.as_path()),
+                Some(project_path.as_path()),
+            )
+            .await?;
             let pool = Arc::new(McpPool::from_config(cfg));
             pools.insert(norm, Arc::clone(&pool));
             let dyn_client: Arc<dyn McpClient> = pool;

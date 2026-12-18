@@ -2,15 +2,21 @@
 //! SSE streaming, Persistent mode background polling/resume, retry/backoff, and strict secret
 //! redaction (`[D46]`, `[D48]`, `[D51]`, `PR-08`).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use epsilon_core::{
     CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
 };
+use epsilon_proto::StreamWatchdogPhase;
 use futures::{Stream, StreamExt, stream};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
@@ -45,6 +51,193 @@ pub struct BackgroundResponseHandle {
     pub status: ResponseStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+}
+
+/// Persisted metadata for an in-flight OpenAI Persistent / `background: true` response recorded
+/// strictly BEFORE entering the polling loop so crashes, cancellations, or restarts never lose
+/// the server-side `response_id` (`[D48]`, `PR-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingBackgroundResponse {
+    pub response_id: String,
+    pub status: ResponseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Lifecycle observer invoked for OpenAI `background: true` responses so callers can persist
+/// `response_id` before polling begins and clear it once a terminal state is confirmed.
+pub trait BackgroundResponseObserver: Send + Sync {
+    /// Called right after `POST /v1/responses` returns a validated `response_id` and strictly
+    /// BEFORE entering the polling loop.
+    fn on_created(&self, pending: &PendingBackgroundResponse);
+
+    /// Called once the background response reaches a confirmed terminal status
+    /// (`completed`, `failed`, `cancelled`, or `incomplete`).
+    fn on_finished(&self, response_id: &str, terminal_status: ResponseStatus);
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingBackgroundResponsesFile {
+    version: u32,
+    pending: Vec<PendingBackgroundResponse>,
+}
+
+const PENDING_BACKGROUND_FILE_VERSION: u32 = 1;
+
+/// Atomic `0600` + `fsync` file-backed [`BackgroundResponseObserver`] persisting in-flight OpenAI
+/// `background: true` `response_id`s across crashes, cancellations, and restarts (`[D48]`, `PR-02`).
+pub struct FileBackgroundResponseStore {
+    path: PathBuf,
+    entries: StdMutex<BTreeMap<String, PendingBackgroundResponse>>,
+    temp_seq: AtomicU64,
+}
+
+impl FileBackgroundResponseStore {
+    /// Create a file-backed store at `path`, preloading any existing valid persisted entries.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let mut entries = BTreeMap::new();
+        if let Ok(existing) = read_pending_responses_file(&path) {
+            for item in existing {
+                entries.insert(item.response_id.clone(), item);
+            }
+        }
+        Self {
+            path,
+            entries: StdMutex::new(entries),
+            temp_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Path of the persisted pending-responses JSON file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Load all currently persisted pending background responses from disk.
+    pub fn load_pending(&self) -> CoreResult<Vec<PendingBackgroundResponse>> {
+        read_pending_responses_file(&self.path)
+    }
+
+    fn flush_locked(
+        &self,
+        entries: &BTreeMap<String, PendingBackgroundResponse>,
+    ) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let manifest = PendingBackgroundResponsesFile {
+            version: PENDING_BACKGROUND_FILE_VERSION,
+            pending: entries.values().cloned().collect(),
+        };
+        let payload = serde_json::to_vec_pretty(&manifest).map_err(|err| {
+            std::io::Error::other(format!("serialize pending background responses: {err}"))
+        })?;
+
+        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("openai_background_responses.json");
+        let tmp_path = self
+            .path
+            .with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+        let write_res = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            let mut file = {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)?;
+                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+                f
+            };
+            #[cfg(not(unix))]
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        })();
+
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_res
+    }
+}
+
+impl BackgroundResponseObserver for FileBackgroundResponseStore {
+    fn on_created(&self, pending: &PendingBackgroundResponse) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(pending.response_id.clone(), pending.clone());
+        if let Err(err) = self.flush_locked(&guard) {
+            warn!(
+                path = %self.path.display(),
+                response_id = %pending.response_id,
+                error = %err,
+                "failed to persist OpenAI background response_id before polling"
+            );
+        }
+    }
+
+    fn on_finished(&self, response_id: &str, _terminal_status: ResponseStatus) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.remove(response_id).is_some()
+            && let Err(err) = self.flush_locked(&guard)
+        {
+            warn!(
+                path = %self.path.display(),
+                response_id,
+                error = %err,
+                "failed to update persisted OpenAI background responses after completion"
+            );
+        }
+    }
+}
+
+fn read_pending_responses_file(path: &Path) -> CoreResult<Vec<PendingBackgroundResponse>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(CoreError::Io(format!(
+                "read pending OpenAI background responses '{}': {err}",
+                path.display()
+            )));
+        }
+    };
+    let parsed: PendingBackgroundResponsesFile = serde_json::from_str(&raw).map_err(|err| {
+        CoreError::Io(format!(
+            "parse pending OpenAI background responses '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if parsed.version != PENDING_BACKGROUND_FILE_VERSION {
+        return Err(CoreError::Io(format!(
+            "unsupported pending OpenAI background responses version {} in '{}'",
+            parsed.version,
+            path.display()
+        )));
+    }
+    Ok(parsed.pending)
 }
 
 /// Configurable retry policy for transient OpenAI HTTP and transport errors (proposed operational defaults).
@@ -123,32 +316,117 @@ pub fn parse_retry_after(header_value: &str) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
+/// Typed HTTP/TLS transport keepalive and connection-establishment settings for [`OpenAiClient`]
+/// (Proposed ADR 0026 §2.3).
+///
+/// All durations are `"TBD, measure first"` proposed operational defaults pending Observe-mode
+/// calibration. Intentionally omits any global total-request `.timeout()` (`AP-2`) so deep
+/// reasoning turns are never aborted by a fixed wall-clock ceiling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpTransportConfig {
+    /// DNS + TCP + TLS handshake timeout (`"TBD, measure first"`).
+    pub connect_timeout: Duration,
+    /// HTTP/2 PING keepalive cadence (`"TBD, measure first"`).
+    pub http2_keep_alive_interval: Duration,
+    /// HTTP/2 PING ACK deadline (`"TBD, measure first"`).
+    pub http2_keep_alive_timeout: Duration,
+    /// Continue sending HTTP/2 PINGs while connection has no outbound frames.
+    pub http2_keep_alive_while_idle: bool,
+    /// TCP `SO_KEEPALIVE` idle time before first probe (`"TBD, measure first"`).
+    pub tcp_keepalive: Duration,
+    /// Idle HTTP connection pool eviction ceiling (`"TBD, measure first"`).
+    pub pool_idle_timeout: Duration,
+    /// Throttle interval for repeated same-phase `StreamProgress` emissions (`"TBD, measure first"`).
+    pub progress_emit_interval: Duration,
+}
+
+impl Default for HttpTransportConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(15),
+            http2_keep_alive_interval: Duration::from_secs(20),
+            http2_keep_alive_timeout: Duration::from_secs(10),
+            http2_keep_alive_while_idle: true,
+            tcp_keepalive: Duration::from_secs(30),
+            pool_idle_timeout: Duration::from_secs(45),
+            progress_emit_interval: Duration::from_millis(250),
+        }
+    }
+}
+
+/// Construct a `reqwest::Client` configured with transport dead-peer keepalives (HTTP/2 PING +
+/// TCP `SO_KEEPALIVE` + connect/pool bounds) and **NEVER** a global `.timeout()` (`AP-2`).
+pub fn build_http_client(config: &HttpTransportConfig) -> CoreResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(config.connect_timeout)
+        .http2_keep_alive_interval(Some(config.http2_keep_alive_interval))
+        .http2_keep_alive_timeout(config.http2_keep_alive_timeout)
+        .http2_keep_alive_while_idle(config.http2_keep_alive_while_idle)
+        .tcp_keepalive(Some(config.tcp_keepalive))
+        .pool_idle_timeout(Some(config.pool_idle_timeout))
+        .build()
+        .map_err(|err| CoreError::Model(format!("failed to initialize HTTP client: {err}")))
+}
+
 /// Native direct OpenAI Responses API client implementing `epsilon_core::ModelClient` (`[D46]`, `[D48]`, `[D51]`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAiClient {
     auth: OpenAiAuth,
     http: reqwest::Client,
     retry_policy: RetryPolicy,
+    transport_config: HttpTransportConfig,
     base_url_override: Option<String>,
     poll_interval: Duration,
     max_polls: usize,
+    background_observer: Option<Arc<dyn BackgroundResponseObserver>>,
+    in_flight_background: Arc<StdMutex<BTreeMap<String, PendingBackgroundResponse>>>,
+    cancel_background_on_drop: bool,
+}
+
+impl fmt::Debug for OpenAiClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiClient")
+            .field("auth", &self.auth)
+            .field("retry_policy", &self.retry_policy)
+            .field("transport_config", &self.transport_config)
+            .field("base_url_override", &self.base_url_override)
+            .field("poll_interval", &self.poll_interval)
+            .field("max_polls", &self.max_polls)
+            .field(
+                "has_background_observer",
+                &self.background_observer.is_some(),
+            )
+            .field("cancel_background_on_drop", &self.cancel_background_on_drop)
+            .finish()
+    }
 }
 
 impl OpenAiClient {
-    /// Construct a new `OpenAiClient` using `reqwest` with `rustls` TLS and redirects disabled.
+    /// Construct a new `OpenAiClient` using `reqwest` with `rustls` TLS, redirects disabled,
+    /// HTTP/2 PING keepalives, TCP keepalive, and NO global total-request timeout (`AP-2`).
     pub fn new(auth: OpenAiAuth) -> CoreResult<Self> {
-        let http = reqwest::Client::builder()
-            .use_rustls_tls()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| CoreError::Model(format!("failed to initialize HTTP client: {err}")))?;
+        Self::with_transport_config(auth, HttpTransportConfig::default())
+    }
+
+    /// Construct a new `OpenAiClient` with explicit [`HttpTransportConfig`] settings.
+    pub fn with_transport_config(
+        auth: OpenAiAuth,
+        transport_config: HttpTransportConfig,
+    ) -> CoreResult<Self> {
+        let http = build_http_client(&transport_config)?;
         Ok(Self {
             auth,
             http,
             retry_policy: RetryPolicy::default(),
+            transport_config,
             base_url_override: None,
             poll_interval: DEFAULT_POLL_INTERVAL,
             max_polls: DEFAULT_MAX_POLLS,
+            background_observer: None,
+            in_flight_background: Arc::new(StdMutex::new(BTreeMap::new())),
+            cancel_background_on_drop: true,
         })
     }
 
@@ -163,9 +441,13 @@ impl OpenAiClient {
             auth,
             http,
             retry_policy: RetryPolicy::default(),
+            transport_config: HttpTransportConfig::default(),
             base_url_override: None,
             poll_interval: DEFAULT_POLL_INTERVAL,
             max_polls: DEFAULT_MAX_POLLS,
+            background_observer: None,
+            in_flight_background: Arc::new(StdMutex::new(BTreeMap::new())),
+            cancel_background_on_drop: true,
         }
     }
 
@@ -173,6 +455,17 @@ impl OpenAiClient {
     pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
         self.retry_policy = retry_policy;
         self
+    }
+
+    /// Override the `StreamProgress` throttle interval for SSE progress updates.
+    pub fn with_progress_emit_interval(mut self, interval: Duration) -> Self {
+        self.transport_config.progress_emit_interval = interval;
+        self
+    }
+
+    /// Access the configured HTTP/TLS transport settings.
+    pub fn transport_config(&self) -> &HttpTransportConfig {
+        &self.transport_config
     }
 
     /// Override the base URL for all requests (e.g. local loopback mock servers).
@@ -186,6 +479,41 @@ impl OpenAiClient {
         self.poll_interval = poll_interval;
         self.max_polls = max_polls;
         self
+    }
+
+    /// Attach a [`BackgroundResponseObserver`] invoked immediately after `POST /v1/responses`
+    /// creates a `background: true` response and strictly BEFORE polling begins (`[D48]`, `PR-02`).
+    pub fn with_background_observer(
+        mut self,
+        observer: Arc<dyn BackgroundResponseObserver>,
+    ) -> Self {
+        self.background_observer = Some(observer);
+        self
+    }
+
+    /// Persist in-flight `background: true` `response_id`s atomically (`0600` + `fsync`) to `path`
+    /// before entering the polling loop.
+    pub fn with_pending_responses_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.background_observer = Some(Arc::new(FileBackgroundResponseStore::new(path)));
+        self
+    }
+
+    /// Configure whether dropping an unfinished Persistent mode stream spawns a best-effort
+    /// `POST /v1/responses/{id}/cancel` request (enabled by default).
+    pub fn with_cancel_background_on_drop(mut self, enabled: bool) -> Self {
+        self.cancel_background_on_drop = enabled;
+        self
+    }
+
+    /// Return a deterministic snapshot of all currently tracked in-flight `background: true`
+    /// responses created through this client (and its clones).
+    pub fn in_flight_background_responses(&self) -> Vec<PendingBackgroundResponse> {
+        self.in_flight_background
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Access the configured authentication settings (API key redacted in `Debug`).
@@ -208,20 +536,90 @@ impl OpenAiClient {
         self.max_polls
     }
 
+    fn record_background_created(&self, obj: &OpenAiResponseObject) {
+        let pending = PendingBackgroundResponse {
+            response_id: obj.id.clone(),
+            status: obj.status,
+            model: obj.model.clone(),
+        };
+        {
+            let mut guard = self
+                .in_flight_background
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(pending.response_id.clone(), pending.clone());
+        }
+        if let Some(obs) = &self.background_observer {
+            obs.on_created(&pending);
+        }
+    }
+
+    fn record_background_finished(&self, response_id: &str, terminal_status: ResponseStatus) {
+        {
+            let mut guard = self
+                .in_flight_background
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(response_id);
+        }
+        if let Some(obs) = &self.background_observer {
+            obs.on_finished(response_id, terminal_status);
+        }
+    }
+
     /// Create a Persistent / background OpenAI response (`POST /v1/responses` with `background: true`,
     /// `store: true`, and `reasoning.effort` strictly omitted, `[D48]`).
     ///
-    /// Does NOT blindly retry non-idempotent POST creation on transient errors.
+    /// Persists/surfaces the created `response_id` immediately before returning and does NOT
+    /// blindly retry non-idempotent POST creation on transient errors.
     pub async fn create_background_response(
         &self,
         req: &ModelRequest,
     ) -> CoreResult<BackgroundResponseHandle> {
         let obj = self.create_background_response_object(req).await?;
+        self.record_background_created(&obj);
+        if obj.status.is_terminal() {
+            self.record_background_finished(&obj.id, obj.status);
+        }
         Ok(BackgroundResponseHandle {
             response_id: obj.id,
             status: obj.status,
             model: obj.model,
         })
+    }
+
+    /// Resume polling an already-persisted OpenAI `background: true` `response_id` as a canonical
+    /// [`ModelEventStream`] without creating a duplicate remote `POST /v1/responses` call (`[D48]`).
+    pub fn resume_background_stream(
+        &self,
+        response_id: &str,
+        used_call_ids: BTreeSet<String>,
+    ) -> CoreResult<ModelEventStream> {
+        let validated_id = validate_response_id(response_id)?.to_owned();
+        if self.max_polls == 0 {
+            return Err(CoreError::Model(
+                "configuration error: OpenAiClient max_polls must be greater than 0 for persistent_mode"
+                    .to_owned(),
+            ));
+        }
+        let initial = OpenAiResponseObject {
+            id: validated_id,
+            status: ResponseStatus::InProgress,
+            model: None,
+            output: Vec::new(),
+            usage: None,
+            error: None,
+            incomplete_details: None,
+            background: Some(true),
+            created_at: None,
+        };
+        Ok(build_persistent_event_stream(
+            self.clone(),
+            initial,
+            used_call_ids,
+            self.poll_interval,
+            self.max_polls,
+        ))
     }
 
     async fn create_background_response_object(
@@ -286,6 +684,9 @@ impl OpenAiClient {
         let obj: OpenAiResponseObject =
             read_json_response(response, self.auth.secret(), "OpenAI cancel response").await?;
         obj.validated_id()?;
+        if obj.status.is_terminal() {
+            self.record_background_finished(&obj.id, obj.status);
+        }
         Ok(obj)
     }
 
@@ -311,6 +712,7 @@ impl OpenAiClient {
             let response = self.get_response(validated_id).await?;
             last_status = response.status;
             if response.status.is_terminal() {
+                self.record_background_finished(&response.id, response.status);
                 return Ok(response);
             }
             if poll + 1 < max_polls && !poll_interval.is_zero() {
@@ -435,6 +837,9 @@ impl ModelClient for OpenAiClient {
                 ));
             }
             let initial = self.create_background_response_object(&req).await?;
+            // Persist/surface the created `response_id` strictly BEFORE entering the polling loop
+            // so a crash, cancellation, or daemon restart can never lose the server-side job.
+            self.record_background_created(&initial);
             let client = self.clone();
             let poll_interval = self.poll_interval;
             let max_polls = self.max_polls;
@@ -468,7 +873,53 @@ impl ModelClient for OpenAiClient {
             response,
             self.auth.secret().to_owned(),
             used_call_ids,
+            self.transport_config.progress_emit_interval,
         ))
+    }
+}
+
+/// RAII guard for an in-flight OpenAI `background: true` polling stream.
+///
+/// If the stream is dropped before the server reaches a confirmed terminal state (e.g. on
+/// explicit cancellation via `select_biased!`), spawns a best-effort
+/// `POST /v1/responses/{id}/cancel` so the remote background job does not leak uncancelled.
+/// If polling failed with a non-terminal error (e.g. network drop or `max_polls`), leaves the
+/// persisted `response_id` intact for resume or explicit operator cancellation.
+struct PersistentResponseGuard {
+    client: OpenAiClient,
+    response_id: String,
+    finished: bool,
+    poll_failed: bool,
+}
+
+impl PersistentResponseGuard {
+    fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+
+    fn mark_poll_failed(&mut self) {
+        self.poll_failed = true;
+    }
+}
+
+impl Drop for PersistentResponseGuard {
+    fn drop(&mut self) {
+        if self.finished || self.poll_failed || !self.client.cancel_background_on_drop {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let client = self.client.clone();
+            let response_id = self.response_id.clone();
+            handle.spawn(async move {
+                if let Err(err) = client.cancel_response(&response_id).await {
+                    warn!(
+                        response_id = %response_id,
+                        error = %err,
+                        "best-effort cancel of dropped OpenAI background response failed; response_id remains persisted"
+                    );
+                }
+            });
+        }
     }
 }
 
@@ -478,6 +929,7 @@ struct PersistentPollState {
     used_call_ids: BTreeSet<String>,
     poll_interval: Duration,
     max_polls: usize,
+    guard: PersistentResponseGuard,
 }
 
 enum PersistentStreamPhase {
@@ -493,12 +945,19 @@ fn build_persistent_event_stream(
     poll_interval: Duration,
     max_polls: usize,
 ) -> ModelEventStream {
+    let guard = PersistentResponseGuard {
+        client: client.clone(),
+        response_id: initial.id.clone(),
+        finished: false,
+        poll_failed: false,
+    };
     let phase = PersistentStreamPhase::NeedPoll(Box::new(PersistentPollState {
         client,
         initial,
         used_call_ids,
         poll_interval,
         max_polls,
+        guard,
     }));
 
     Box::pin(stream::unfold(phase, |phase| async move {
@@ -520,16 +979,29 @@ fn build_persistent_event_stream(
                     used_call_ids,
                     poll_interval,
                     max_polls,
+                    mut guard,
                 } = *state;
                 let terminal = if initial.status.is_terminal() {
+                    client.record_background_finished(&initial.id, initial.status);
+                    guard.mark_finished();
                     Ok(initial)
                 } else {
                     if !poll_interval.is_zero() {
                         tokio::time::sleep(poll_interval).await;
                     }
-                    client
+                    match client
                         .poll_background_response(&initial.id, poll_interval, max_polls)
                         .await
+                    {
+                        Ok(resp) => {
+                            guard.mark_finished();
+                            Ok(resp)
+                        }
+                        Err(err) => {
+                            guard.mark_poll_failed();
+                            Err(err)
+                        }
+                    }
                 };
 
                 let events_res = terminal.and_then(|resp| {
@@ -562,9 +1034,36 @@ struct SseStreamState {
     pending: VecDeque<CoreResult<ModelStreamEvent>>,
     finished: bool,
     secret_to_redact: String,
+    wire_bytes_received: u64,
+    progress_emit_interval: Duration,
+    last_progress_emit: Option<Instant>,
+    last_progress_phase: Option<StreamWatchdogPhase>,
+    last_progress_was_comment: bool,
 }
 
 impl SseStreamState {
+    fn maybe_emit_progress(&mut self, phase: StreamWatchdogPhase, is_comment_only: bool) {
+        let now = Instant::now();
+        let should_emit = match self.last_progress_emit {
+            None => true,
+            Some(last) => {
+                self.last_progress_phase != Some(phase)
+                    || self.last_progress_was_comment != is_comment_only
+                    || now.saturating_duration_since(last) >= self.progress_emit_interval
+            }
+        };
+        if should_emit {
+            self.last_progress_emit = Some(now);
+            self.last_progress_phase = Some(phase);
+            self.last_progress_was_comment = is_comment_only;
+            self.pending.push_back(Ok(ModelStreamEvent::StreamProgress {
+                phase,
+                wire_bytes_received: self.wire_bytes_received,
+                is_comment_only,
+            }));
+        }
+    }
+
     fn ingest_frames(&mut self, frames: Vec<SseFrame>) {
         for frame in frames {
             match frame {
@@ -577,6 +1076,10 @@ impl SseStreamState {
                     self.finished = true;
                     break;
                 }
+                SseFrame::Comment(_) => {
+                    let phase = self.converter.current_phase();
+                    self.maybe_emit_progress(phase, true);
+                }
                 SseFrame::Event { event, data } => {
                     match self.converter.push_sse_event(
                         event.as_deref(),
@@ -584,7 +1087,14 @@ impl SseStreamState {
                         &self.secret_to_redact,
                     ) {
                         Ok(events) => {
-                            self.pending.extend(events.into_iter().map(Ok));
+                            if events.is_empty() {
+                                let phase = self.converter.current_phase();
+                                self.maybe_emit_progress(phase, false);
+                            } else {
+                                self.last_progress_was_comment = false;
+                                self.last_progress_phase = Some(self.converter.current_phase());
+                                self.pending.extend(events.into_iter().map(Ok));
+                            }
                             if self.converter.is_done() {
                                 self.finished = true;
                                 break;
@@ -606,6 +1116,7 @@ fn build_sse_event_stream(
     response: reqwest::Response,
     secret_to_redact: String,
     used_call_ids: BTreeSet<String>,
+    progress_emit_interval: Duration,
 ) -> ModelEventStream {
     let state = SseStreamState {
         bytes_stream: Box::pin(response.bytes_stream()),
@@ -614,6 +1125,11 @@ fn build_sse_event_stream(
         pending: VecDeque::new(),
         finished: false,
         secret_to_redact,
+        wire_bytes_received: 0,
+        progress_emit_interval,
+        last_progress_emit: None,
+        last_progress_phase: None,
+        last_progress_was_comment: false,
     };
 
     Box::pin(stream::unfold(state, |mut state| async move {
@@ -629,13 +1145,17 @@ fn build_sse_event_stream(
             }
 
             match state.bytes_stream.next().await {
-                Some(Ok(chunk)) => match state.parser.push_bytes(&chunk) {
-                    Ok(frames) => state.ingest_frames(frames),
-                    Err(err) => {
-                        state.finished = true;
-                        return Some((Err(err), state));
+                Some(Ok(chunk)) => {
+                    state.wire_bytes_received =
+                        state.wire_bytes_received.saturating_add(chunk.len() as u64);
+                    match state.parser.push_bytes(&chunk) {
+                        Ok(frames) => state.ingest_frames(frames),
+                        Err(err) => {
+                            state.finished = true;
+                            return Some((Err(err), state));
+                        }
                     }
-                },
+                }
                 Some(Err(err)) => {
                     state.finished = true;
                     let safe =

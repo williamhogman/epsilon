@@ -784,7 +784,48 @@ async fn loopback_streaming_sse_reasoning_text_web_search_multi_tool_and_usage()
     assert!(sent_body.get("background").is_none());
     assert_eq!(sent_body["tools"][2], json!({ "type": "web_search" }));
 
-    // Verify exact event sequence: reasoning deltas + signature, text deltas, 2 tool calls, usage, done.
+    // Verify StreamProgress liveness events were emitted for reasoning, server-side web_search_call,
+    // and buffered function_call_arguments.delta frames.
+    use epsilon_proto::StreamWatchdogPhase;
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: StreamWatchdogPhase::StreamingThinking,
+                is_comment_only: false,
+                ..
+            }
+        )),
+        "expected StreamingThinking StreamProgress, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: StreamWatchdogPhase::ServerToolInProgress,
+                is_comment_only: false,
+                ..
+            }
+        )),
+        "expected ServerToolInProgress StreamProgress, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: StreamWatchdogPhase::StreamingToolCallArgs,
+                is_comment_only: false,
+                ..
+            }
+        )),
+        "expected StreamingToolCallArgs StreamProgress, got: {events:?}"
+    );
+
+    // Verify exact semantic event sequence: reasoning deltas + signature, text deltas, 2 tool calls, usage, done.
+    let semantic_events: Vec<ModelStreamEvent> = events
+        .into_iter()
+        .filter(|ev| !matches!(ev, ModelStreamEvent::StreamProgress { .. }))
+        .collect();
     let expected_usage = TokenUsage {
         prompt_tokens: 1200,
         cached_tokens: 400,
@@ -793,7 +834,7 @@ async fn loopback_streaming_sse_reasoning_text_web_search_multi_tool_and_usage()
         total_tokens: 1550,
     };
     assert_eq!(
-        events,
+        semantic_events,
         vec![
             ModelStreamEvent::ThoughtDelta {
                 text: "Inspecting ".to_owned(),
@@ -1426,6 +1467,7 @@ async fn loopback_transport_error_redacts_api_key_and_sse_parser_handles_edge_ca
     assert_eq!(
         frames,
         vec![
+            SseFrame::Comment("keepalive".to_owned()),
             SseFrame::Event {
                 event: Some("response.output_text.delta".to_owned()),
                 data: "{\"a\":1}".to_owned(),
@@ -1917,4 +1959,396 @@ async fn loopback_sse_cancelled_premature_done_and_mismatched_terminal_status_fa
     );
 
     let _ = handle.await.expect("join server");
+}
+
+#[tokio::test]
+async fn loopback_persistent_mode_persists_response_id_before_polling_on_failure_and_cancel() {
+    use epsilon_openai::{
+        BackgroundResponseObserver, FileBackgroundResponseStore, PendingBackgroundResponse,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingObserver {
+        inner: FileBackgroundResponseStore,
+        created: Mutex<Vec<PendingBackgroundResponse>>,
+        finished: Mutex<Vec<(String, ResponseStatus)>>,
+    }
+
+    impl BackgroundResponseObserver for RecordingObserver {
+        fn on_created(&self, pending: &PendingBackgroundResponse) {
+            self.inner.on_created(pending);
+            self.created.lock().unwrap().push(pending.clone());
+        }
+
+        fn on_finished(&self, response_id: &str, terminal_status: ResponseStatus) {
+            self.inner.on_finished(response_id, terminal_status);
+            self.finished
+                .lock()
+                .unwrap()
+                .push((response_id.to_owned(), terminal_status));
+        }
+    }
+
+    let (base_url, count, handle) = spawn_mock_server(vec![
+        // Scenario 1: POST creates resp_persist_fail, 1 GET poll still in_progress -> fails max_polls=1.
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_fail",
+                "status": "queued",
+                "model": "gpt-6.3-astra",
+                "background": true
+            }),
+        ),
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_fail",
+                "status": "in_progress",
+                "model": "gpt-6.3-astra"
+            }),
+        ),
+        // Scenario 1b: Resume polling resp_persist_fail -> completed.
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_fail",
+                "status": "completed",
+                "model": "gpt-6.3-astra",
+                "output": [{
+                    "id": "msg_resumed",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Resumed cleanly." }]
+                }]
+            }),
+        ),
+        // Scenario 2: POST creates resp_persist_cancel; stream dropped BEFORE polling -> best-effort /cancel!
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_cancel",
+                "status": "queued",
+                "model": "gpt-6.3-astra",
+                "background": true
+            }),
+        ),
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_cancel",
+                "status": "cancelled",
+                "model": "gpt-6.3-astra"
+            }),
+        ),
+    ])
+    .await;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("epsilon-openai-bg-persist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let pending_path = tmp_dir.join("pending_responses.json");
+
+    let observer = Arc::new(RecordingObserver {
+        inner: FileBackgroundResponseStore::new(&pending_path),
+        created: Mutex::new(Vec::new()),
+        finished: Mutex::new(Vec::new()),
+    });
+
+    let auth = OpenAiAuth::with_base_url("sk-persist-obs", &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries())
+        .with_poll_config(Duration::ZERO, 1)
+        .with_background_observer(Arc::clone(&observer) as Arc<dyn BackgroundResponseObserver>);
+
+    let mut model = ModelConfig::new("gpt-6.3-astra");
+    model.persistent_mode = true;
+
+    // 1. Call stream_turn() -> POST returns immediately; response_id MUST be persisted BEFORE any GET poll!
+    let mut stream = client
+        .stream_turn(sample_request(model.clone()))
+        .await
+        .expect("create persistent stream");
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let on_disk_before_poll = observer.inner.load_pending().expect("load pending");
+    assert_eq!(on_disk_before_poll.len(), 1);
+    assert_eq!(on_disk_before_poll[0].response_id, "resp_persist_fail");
+    assert_eq!(client.in_flight_background_responses().len(), 1);
+    assert_eq!(
+        client.in_flight_background_responses()[0].response_id,
+        "resp_persist_fail"
+    );
+
+    // Poll fails (max_polls=1, still in_progress) -> response_id MUST remain persisted on disk!
+    let poll_err = stream.next().await.expect("poll err item").unwrap_err();
+    assert!(
+        matches!(poll_err, CoreError::Model(ref m) if m.contains("did not reach a terminal state")),
+        "unexpected error: {poll_err:?}"
+    );
+    drop(stream);
+
+    let on_disk_after_fail = observer.inner.load_pending().expect("load after fail");
+    assert_eq!(on_disk_after_fail.len(), 1);
+    assert_eq!(on_disk_after_fail[0].response_id, "resp_persist_fail");
+
+    // 1b. Resume polling the persisted response_id -> completes cleanly and clears persisted entry.
+    let mut resumed = client
+        .resume_background_stream("resp_persist_fail", BTreeSet::new())
+        .expect("resume stream");
+    let mut resumed_events = Vec::new();
+    while let Some(item) = resumed.next().await {
+        resumed_events.push(item.expect("resumed event"));
+    }
+    assert_eq!(
+        resumed_events[0],
+        ModelStreamEvent::TextDelta {
+            text: "Resumed cleanly.".to_owned(),
+            thought_signature: None,
+        }
+    );
+    assert!(observer.inner.load_pending().expect("cleared").is_empty());
+    assert!(client.in_flight_background_responses().is_empty());
+
+    // 2. Create a second persistent stream and drop it BEFORE polling completes ->
+    //    response_id is persisted before drop, and Drop fires best-effort POST .../cancel.
+    let stream2 = client
+        .stream_turn(sample_request(model))
+        .await
+        .expect("create second persistent stream");
+    let on_disk_before_cancel = observer.inner.load_pending().expect("load before cancel");
+    assert_eq!(on_disk_before_cancel.len(), 1);
+    assert_eq!(on_disk_before_cancel[0].response_id, "resp_persist_cancel");
+
+    drop(stream2);
+
+    // Wait for the spawned best-effort cancel request to finish cleanly on the loopback server.
+    let captured = handle.await.expect("join server");
+    assert_eq!(captured.len(), 5);
+    assert_eq!(captured[4].method, "POST");
+    assert_eq!(captured[4].path, "/v1/responses/resp_persist_cancel/cancel");
+
+    // Once /cancel confirms terminal `cancelled`, persisted store is cleaned up.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if observer
+            .inner
+            .load_pending()
+            .expect("load final")
+            .is_empty()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "persisted response_id was not cleared after confirmed cancel"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let created = observer.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0].response_id, "resp_persist_fail");
+    assert_eq!(created[1].response_id, "resp_persist_cancel");
+
+    let finished = observer.finished.lock().unwrap().clone();
+    assert_eq!(
+        finished,
+        vec![
+            ("resp_persist_fail".to_owned(), ResponseStatus::Completed),
+            ("resp_persist_cancel".to_owned(), ResponseStatus::Cancelled),
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn openai_buffered_50kib_tool_args_and_sse_comments_emit_stream_progress() {
+    use epsilon_openai::client::HttpTransportConfig;
+    use epsilon_proto::StreamWatchdogPhase;
+
+    let mut frames = Vec::new();
+    frames.push(": proxy-heartbeat\n".to_owned());
+    frames.push(sse_frame(
+        "response.output_item.added",
+        &json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "id": "rs_silent",
+                "type": "reasoning",
+                "summary": []
+            }
+        }),
+    ));
+    frames.push(sse_frame(
+        "response.web_search_call.searching",
+        &json!({
+            "type": "response.web_search_call.searching",
+            "item_id": "ws_live",
+            "output_index": 1
+        }),
+    ));
+    frames.push(sse_frame(
+        "response.output_item.added",
+        &json!({
+            "type": "response.output_item.added",
+            "output_index": 2,
+            "item": {
+                "id": "fc_big",
+                "type": "function_call",
+                "call_id": "call_big_patch",
+                "name": "bash",
+                "arguments": ""
+            }
+        }),
+    ));
+
+    // Stream ~50 KiB of buffered function_call_arguments.delta chunks.
+    let payload_chunk = "x".repeat(1024);
+    let mut full_cmd = String::with_capacity(52 * 1024);
+    frames.push(sse_frame(
+        "response.function_call_arguments.delta",
+        &json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_big",
+            "output_index": 2,
+            "delta": "{\"command\":\"echo "
+        }),
+    ));
+    full_cmd.push_str("echo ");
+    for _ in 0..50 {
+        frames.push(sse_frame(
+            "response.function_call_arguments.delta",
+            &json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_big",
+                "output_index": 2,
+                "delta": payload_chunk
+            }),
+        ));
+        full_cmd.push_str(&payload_chunk);
+    }
+    frames.push(sse_frame(
+        "response.function_call_arguments.delta",
+        &json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_big",
+            "output_index": 2,
+            "delta": "\"}"
+        }),
+    ));
+    let full_args = json!({ "command": full_cmd }).to_string();
+    frames.push(sse_frame(
+        "response.function_call_arguments.done",
+        &json!({
+            "type": "response.function_call_arguments.done",
+            "item_id": "fc_big",
+            "output_index": 2,
+            "arguments": full_args
+        }),
+    ));
+    frames.push(sse_frame(
+        "response.completed",
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_big_args",
+                "status": "completed",
+                "model": "gpt-6.3-astra",
+                "output": [{
+                    "id": "fc_big",
+                    "type": "function_call",
+                    "call_id": "call_big_patch",
+                    "name": "bash",
+                    "arguments": full_args
+                }],
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 500,
+                    "total_tokens": 600
+                }
+            }
+        }),
+    ));
+
+    let sse_body = frames.concat();
+    let (base_url, _hits, _handle) = spawn_mock_server(vec![MockHttpResponse::sse(sse_body)]).await;
+    let auth = OpenAiAuth::with_base_url("sk-big-args", &base_url).expect("auth");
+    let cfg = HttpTransportConfig {
+        progress_emit_interval: Duration::ZERO,
+        ..HttpTransportConfig::default()
+    };
+    let client = OpenAiClient::with_transport_config(auth, cfg)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let events: Vec<ModelStreamEvent> = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open stream")
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|ev| ev.expect("ok event"))
+        .collect();
+
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        ModelStreamEvent::StreamProgress {
+            is_comment_only: true,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        ModelStreamEvent::StreamProgress {
+            phase: StreamWatchdogPhase::StreamingThinking,
+            is_comment_only: false,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        ModelStreamEvent::StreamProgress {
+            phase: StreamWatchdogPhase::ServerToolInProgress,
+            is_comment_only: false,
+            ..
+        }
+    )));
+    let tool_arg_progress_count = events
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                ModelStreamEvent::StreamProgress {
+                    phase: StreamWatchdogPhase::StreamingToolCallArgs,
+                    is_comment_only: false,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(
+        tool_arg_progress_count >= 50,
+        "expected continuous StreamingToolCallArgs progress over 50 KiB payload, got {tool_arg_progress_count}"
+    );
+    let max_wire_bytes = events
+        .iter()
+        .filter_map(|ev| match ev {
+            ModelStreamEvent::StreamProgress {
+                wire_bytes_received,
+                ..
+            } => Some(*wire_bytes_received),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_wire_bytes >= 50 * 1024,
+        "expected >= 50 KiB wire bytes tracked, got {max_wire_bytes}"
+    );
 }

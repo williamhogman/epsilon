@@ -1,13 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use epsilon_proto::{
     AssistantPart, BashArgs, CoreTool, DaemonEvent, DirenvMode, EntryId, EntryKind,
     ImageAttachment, ModelConfig, PromptMode, SessionEntry, SessionId, SessionMeta, SessionState,
     SwarmId, SystemNoticeKind, TaskInfo, TokenUsage, ToolCall, ToolResult, ViewImageArgs,
 };
-use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
+use futures::future::FusedFuture;
+use futures::{FutureExt, StreamExt};
 use serde::{Deserialize, Serialize};
 
 pub use crate::base64::encode_base64;
@@ -139,6 +143,73 @@ struct ControlState {
     follow_up_queue: VecDeque<QueuedInput>,
     cancel_requested: bool,
     cancel_reason: Option<String>,
+    next_waiter_id: u64,
+    cancel_wakers: BTreeMap<u64, Waker>,
+}
+
+/// Pure `futures`-only cancellation future returned by [`AgentControlHandle::cancelled`].
+///
+/// Resolves as soon as [`AgentControlHandle::request_cancel`] flips `cancel_requested` to `true`,
+/// supporting multiple concurrent or sequential waiters without lost wakeups or `tokio`
+/// dependencies (ADR 0011).
+pub struct CancelFuture {
+    inner: Arc<Mutex<ControlState>>,
+    waiter_id: Option<u64>,
+    completed: bool,
+}
+
+impl Future for CancelFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut guard = this
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.cancel_requested {
+            if let Some(id) = this.waiter_id.take() {
+                guard.cancel_wakers.remove(&id);
+            }
+            this.completed = true;
+            return Poll::Ready(());
+        }
+
+        let id = match this.waiter_id {
+            Some(id) => id,
+            None => {
+                let id = guard.next_waiter_id;
+                guard.next_waiter_id = guard.next_waiter_id.wrapping_add(1);
+                this.waiter_id = Some(id);
+                id
+            }
+        };
+        match guard.cancel_wakers.get(&id) {
+            Some(existing) if existing.will_wake(cx.waker()) => {}
+            _ => {
+                guard.cancel_wakers.insert(id, cx.waker().clone());
+            }
+        }
+        Poll::Pending
+    }
+}
+
+impl FusedFuture for CancelFuture {
+    fn is_terminated(&self) -> bool {
+        self.completed
+    }
+}
+
+impl Drop for CancelFuture {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.cancel_wakers.remove(&id);
+        }
+    }
 }
 
 /// Thread-safe control handle allowing concurrent callers (RPC handlers, swarm coordinator, or
@@ -180,11 +251,29 @@ impl AgentControlHandle {
         }
     }
 
-    /// Request explicit cancellation of the active turn / foreground tool.
+    /// Request explicit cancellation of the active turn / foreground tool, immediately waking
+    /// any async waiters registered via [`Self::cancelled`].
     pub fn request_cancel(&self, reason: Option<String>) {
-        let mut guard = self.lock();
-        guard.cancel_requested = true;
-        guard.cancel_reason = reason;
+        let wakers: Vec<Waker> = {
+            let mut guard = self.lock();
+            guard.cancel_requested = true;
+            guard.cancel_reason = reason;
+            std::mem::take(&mut guard.cancel_wakers)
+                .into_values()
+                .collect()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Return a `futures`-only future that resolves when cancellation is requested.
+    pub fn cancelled(&self) -> CancelFuture {
+        CancelFuture {
+            inner: Arc::clone(&self.inner),
+            waiter_id: None,
+            completed: false,
+        }
     }
 
     /// Returns true if at least one urgent `steer` item is queued.
@@ -649,6 +738,11 @@ impl AgentLoop {
         self.transition_state(SessionState::Compacting);
 
         let result = async {
+            if let Some(reason) = self.control.take_cancel() {
+                let _ = self.cancel(reason).await?;
+                return Err(CoreError::InvalidState("compaction cancelled".to_owned()));
+            }
+
             let mut req = self.project_model_request()?;
             req.tools = Vec::new();
             let focus_clause = match focus.map(str::trim).filter(|s| !s.is_empty()) {
@@ -668,15 +762,56 @@ impl AgentLoop {
                 }],
             });
 
-            let mut stream = self.deps.model.stream_turn(req).await?;
+            let stream_res = {
+                let stream_fut = self.deps.model.stream_turn(req).fuse();
+                let cancel_fut = self.control.cancelled();
+                futures::pin_mut!(stream_fut, cancel_fut);
+                futures::select_biased! {
+                    () = cancel_fut => None,
+                    res = stream_fut => Some(res),
+                }
+            };
+            let mut stream = match stream_res {
+                Some(res) => res?,
+                None => {
+                    let reason = self.control.take_cancel().flatten();
+                    let _ = self.cancel(reason).await?;
+                    return Err(CoreError::InvalidState("compaction cancelled".to_owned()));
+                }
+            };
+
             let mut summary = String::new();
-            while let Some(item) = stream.next().await {
+            loop {
+                let next_item = {
+                    let next_fut = stream.next().fuse();
+                    let cancel_fut = self.control.cancelled();
+                    futures::pin_mut!(next_fut, cancel_fut);
+                    futures::select_biased! {
+                        () = cancel_fut => None,
+                        item = next_fut => Some(item),
+                    }
+                };
+                let Some(item_opt) = next_item else {
+                    drop(stream);
+                    let reason = self.control.take_cancel().flatten();
+                    let _ = self.cancel(reason).await?;
+                    return Err(CoreError::InvalidState("compaction cancelled".to_owned()));
+                };
+                let Some(item) = item_opt else {
+                    break;
+                };
+                if let Some(reason) = self.control.take_cancel() {
+                    drop(stream);
+                    let _ = self.cancel(reason).await?;
+                    return Err(CoreError::InvalidState("compaction cancelled".to_owned()));
+                }
                 match item? {
                     ModelStreamEvent::TextDelta { text, .. } => summary.push_str(&text),
                     ModelStreamEvent::Done { .. } => break,
                     ModelStreamEvent::ThoughtDelta { .. }
                     | ModelStreamEvent::ToolCall(_)
-                    | ModelStreamEvent::Usage(_) => {}
+                    | ModelStreamEvent::Usage(_)
+                    | ModelStreamEvent::StreamProgress { .. } => {}
                 }
             }
 
@@ -705,12 +840,25 @@ impl AgentLoop {
         text: impl Into<String>,
         mode: PromptMode,
     ) -> CoreResult<TurnRunSummary> {
+        let mut summary = TurnRunSummary::default();
+        self.submit_prompt_into(text, mode, &mut summary).await?;
+        Ok(summary)
+    }
+
+    /// Submit a user prompt and accumulate turn progress/usage into caller-owned `summary` so
+    /// partial token spend and iteration counts survive transient model retries (`[D62]`).
+    pub async fn submit_prompt_into(
+        &mut self,
+        text: impl Into<String>,
+        mode: PromptMode,
+        summary: &mut TurnRunSummary,
+    ) -> CoreResult<()> {
         self.append_entry(EntryKind::UserMessage {
             text: text.into(),
             mode,
         })
         .await?;
-        self.run_pending().await
+        self.run_pending_into(summary).await
     }
 
     /// Execute model/tool turns from the current `head_id` until no further tool calls, `steer`
@@ -719,26 +867,47 @@ impl AgentLoop {
     /// Always restores `SessionState::Idle` on error paths so the session never stays stuck in
     /// `Streaming` or `RunningTool`.
     pub async fn run_pending(&mut self) -> CoreResult<TurnRunSummary> {
-        let result = self.run_pending_inner().await;
+        let mut summary = TurnRunSummary::default();
+        self.run_pending_into(&mut summary).await?;
+        Ok(summary)
+    }
+
+    /// Execute model/tool turns from the current `head_id`, accumulating `model_turns`,
+    /// `tool_calls_executed`, `tool_calls_skipped`, `cancelled`, `total_usage`, and `final_state`
+    /// into caller-owned `summary` so prior iterations' progress and `[D62]` usage are preserved
+    /// across mid-turn transient retries.
+    ///
+    /// Always restores `SessionState::Idle` and updates `summary.final_state` on error paths.
+    pub async fn run_pending_into(&mut self, summary: &mut TurnRunSummary) -> CoreResult<()> {
+        let result = self.run_pending_inner(summary).await;
         if result.is_err() {
             self.transition_state(SessionState::Idle);
+            summary.final_state = self.state;
         }
         result
     }
 
-    async fn run_pending_inner(&mut self) -> CoreResult<TurnRunSummary> {
+    async fn run_pending_inner(&mut self, summary: &mut TurnRunSummary) -> CoreResult<()> {
         self.check_attached_lease_state().await?;
-        let mut summary = TurnRunSummary::default();
         let max_turns = self.config.max_turn_iterations;
         let soft_warning_at = soft_budget_warning_threshold(max_turns);
-        let mut budget_warning_emitted = false;
+        let mut budget_warning_emitted = self
+            .tree
+            .head_id()
+            .and_then(|id| self.tree.get(id))
+            .is_some_and(|entry| {
+                matches!(
+                    &entry.kind,
+                    EntryKind::SystemNotice { source, .. } if source == "agent_loop:turn_budget"
+                )
+            });
 
         loop {
             if let Some(reason) = self.control.take_cancel() {
                 let _ = self.cancel(reason).await?;
                 summary.cancelled = true;
                 summary.final_state = self.state;
-                return Ok(summary);
+                return Ok(());
             }
 
             if summary.model_turns >= max_turns {
@@ -778,18 +947,60 @@ impl AgentLoop {
             });
 
             let request = self.project_model_request()?;
-            let mut stream = self.deps.model.stream_turn(request).await?;
+            let stream_res = {
+                let stream_fut = self.deps.model.stream_turn(request).fuse();
+                let cancel_fut = self.control.cancelled();
+                futures::pin_mut!(stream_fut, cancel_fut);
+                futures::select_biased! {
+                    () = cancel_fut => None,
+                    res = stream_fut => Some(res),
+                }
+            };
+            let mut stream = match stream_res {
+                Some(res) => res?,
+                None => {
+                    let reason = self.control.take_cancel().flatten();
+                    let _ = self.cancel(reason).await?;
+                    summary.cancelled = true;
+                    summary.final_state = self.state;
+                    return Ok(());
+                }
+            };
             let mut parts: Vec<AssistantPart> = Vec::new();
             let mut usage: Option<TokenUsage> = None;
             let mut finish_reason: Option<String> = None;
             let mut steered_mid_stream = false;
 
-            while let Some(item) = stream.next().await {
-                if let Some(reason) = self.control.take_cancel() {
+            loop {
+                let next_item = {
+                    let next_fut = stream.next().fuse();
+                    let cancel_fut = self.control.cancelled();
+                    futures::pin_mut!(next_fut, cancel_fut);
+                    futures::select_biased! {
+                        () = cancel_fut => None,
+                        item = next_fut => Some(item),
+                    }
+                };
+                let Some(item_opt) = next_item else {
+                    // Cancelled mid-stream: drop stream immediately without committing any
+                    // partial AssistantTurn or executing buffered tool calls (`PR-02`, `PR-07`).
+                    drop(stream);
+                    let reason = self.control.take_cancel().flatten();
                     let _ = self.cancel(reason).await?;
                     summary.cancelled = true;
                     summary.final_state = self.state;
-                    return Ok(summary);
+                    return Ok(());
+                };
+                let Some(item) = item_opt else {
+                    break;
+                };
+
+                if let Some(reason) = self.control.take_cancel() {
+                    drop(stream);
+                    let _ = self.cancel(reason).await?;
+                    summary.cancelled = true;
+                    summary.final_state = self.state;
+                    return Ok(());
                 }
 
                 if self.control.has_pending_steer() {
@@ -797,7 +1008,17 @@ impl AgentLoop {
                     break;
                 }
 
-                match item? {
+                let event = match item {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        if let Some(u) = usage {
+                            summary.total_usage = summary.total_usage.saturating_add(u);
+                        }
+                        return Err(err);
+                    }
+                };
+
+                match event {
                     ModelStreamEvent::ThoughtDelta {
                         text,
                         thought_signature,
@@ -824,6 +1045,7 @@ impl AgentLoop {
                     ModelStreamEvent::Usage(u) => {
                         usage = Some(u);
                     }
+                    ModelStreamEvent::StreamProgress { .. } => {}
                     ModelStreamEvent::Done {
                         usage: done_usage,
                         finish_reason: done_reason,
@@ -881,12 +1103,12 @@ impl AgentLoop {
 
                 for (idx, call) in tool_calls.iter().enumerate() {
                     if let Some(reason) = self.control.take_cancel() {
-                        self.append_cancelled_skipped_results(&tool_calls[idx..], &mut summary)
+                        self.append_cancelled_skipped_results(&tool_calls[idx..], summary)
                             .await?;
                         let _ = self.cancel(reason).await?;
                         summary.cancelled = true;
                         summary.final_state = self.state;
-                        return Ok(summary);
+                        return Ok(());
                     }
 
                     if steered {
@@ -928,12 +1150,12 @@ impl AgentLoop {
 
                     if bash_cancelled || self.control.is_cancel_requested() {
                         let reason = self.control.take_cancel().flatten();
-                        self.append_cancelled_skipped_results(&tool_calls[idx + 1..], &mut summary)
+                        self.append_cancelled_skipped_results(&tool_calls[idx + 1..], summary)
                             .await?;
                         let _ = self.cancel(reason).await?;
                         summary.cancelled = true;
                         summary.final_state = self.state;
-                        return Ok(summary);
+                        return Ok(());
                     }
 
                     // If a steer arrived while this tool call ran, skip all remaining unstarted
@@ -969,7 +1191,7 @@ impl AgentLoop {
             }
 
             summary.final_state = self.state;
-            return Ok(summary);
+            return Ok(());
         }
     }
 
@@ -1114,13 +1336,19 @@ impl AgentLoop {
             };
         }
 
+        let segment_cap = self
+            .config
+            .bash_tail_max_bytes
+            .min(MAX_STREAMED_SEGMENT_BYTES);
         let (out_tx, mut out_rx) = futures::channel::mpsc::unbounded::<BashOutputEvent>();
         let run_fut = async {
             let tx = out_tx;
             self.deps.process.run_bash(req, Some(tx)).await
         };
         let drain_fut = async {
+            let mut streamed = BoundedStreamAccumulator::new(segment_cap, segment_cap);
             while let Some(ev) = out_rx.next().await {
+                streamed.push_chunk(&ev.chunk);
                 self.emit(DaemonEvent::BashOutputChunk {
                     session_id: self.session_id.clone(),
                     call_id: call.id.clone(),
@@ -1129,8 +1357,10 @@ impl AgentLoop {
                     chunk: ev.chunk,
                 });
             }
+            streamed.finalize();
+            streamed
         };
-        let (run_res, ()) = futures::future::join(run_fut, drain_fut).await;
+        let (run_res, streamed) = futures::future::join(run_fut, drain_fut).await;
 
         let res = match run_res {
             Ok(res) => res,
@@ -1199,13 +1429,19 @@ impl AgentLoop {
             ));
         }
 
-        let full_output = res.tail_output;
+        let use_streamed = streamed.total_bytes() > res.tail_output.len();
+        let total_output_len = if use_streamed {
+            streamed.total_bytes()
+        } else {
+            res.tail_output.len()
+        };
+        let exceeded_cap = total_output_len > self.config.bash_tail_max_bytes;
+        let was_truncated = res.truncated || exceeded_cap || streamed.dropped_middle();
 
-        let exceeded_cap = full_output.len() > self.config.bash_tail_max_bytes;
-        let was_truncated = res.truncated || exceeded_cap;
-
-        let spilled_log_path = if was_truncated {
-            match res.spilled_log_path {
+        let (spilled_log_path, bounded_output, used_head_tail) = if use_streamed
+            && streamed.dropped_middle()
+        {
+            let spilled_log_path = match res.spilled_log_path {
                 Some(existing) => Some(existing),
                 None => {
                     let safe_session = sanitize_filename_component(self.session_id.as_str());
@@ -1214,22 +1450,53 @@ impl AgentLoop {
                         &self.config.spilled_log_dir,
                         &format!("{safe_session}-{safe_call}.log"),
                     );
+                    let (fallback_body, _) = streamed
+                        .format_head_tail(streamed.buffered_bytes().saturating_add(128), None);
                     self.deps
                         .fs
-                        .write_bytes(&path, full_output.as_bytes())
+                        .write_bytes(&path, fallback_body.as_bytes())
                         .await?;
                     Some(path)
                 }
-            }
+            };
+            let (bounded, used_ht) = streamed
+                .format_head_tail(self.config.bash_tail_max_bytes, spilled_log_path.as_deref());
+            (spilled_log_path, bounded, used_ht)
         } else {
-            res.spilled_log_path
-        };
+            let full_output = if use_streamed {
+                streamed.into_contiguous()
+            } else {
+                res.tail_output.clone()
+            };
 
-        let (bounded_output, _, used_head_tail) = truncate_head_tail_utf8_inner(
-            &full_output,
-            self.config.bash_tail_max_bytes,
-            spilled_log_path.as_deref(),
-        );
+            let spilled_log_path = if was_truncated {
+                match res.spilled_log_path {
+                    Some(existing) => Some(existing),
+                    None => {
+                        let safe_session = sanitize_filename_component(self.session_id.as_str());
+                        let safe_call = sanitize_filename_component(&call.id);
+                        let path = join_posix_path(
+                            &self.config.spilled_log_dir,
+                            &format!("{safe_session}-{safe_call}.log"),
+                        );
+                        self.deps
+                            .fs
+                            .write_bytes(&path, full_output.as_bytes())
+                            .await?;
+                        Some(path)
+                    }
+                }
+            } else {
+                res.spilled_log_path
+            };
+
+            let (bounded, _, used_ht) = truncate_head_tail_utf8_inner(
+                &full_output,
+                self.config.bash_tail_max_bytes,
+                spilled_log_path.as_deref(),
+            );
+            (spilled_log_path, bounded, used_ht)
+        };
 
         let already_has_head_tail_marker = bounded_output.contains(
             "
@@ -1256,6 +1523,8 @@ impl AgentLoop {
             None => base_output,
         };
 
+        // Fail closed: any foreground command that was cancelled, exited with a non-zero
+        // status, or terminated without an exit code (e.g. killed by a signal) is an error.
         let is_error = res.cancelled || res.exit_code != Some(0);
 
         Ok((
@@ -1678,6 +1947,168 @@ pub fn truncate_command_summary(cmd: &str, max_chars: usize) -> String {
     }
     let prefix: String = normalized.chars().take(max_chars).collect();
     format!("{prefix}... ({} bytes total)", cmd.len())
+}
+
+/// Upper bound on each head/tail segment buffered in memory while draining live foreground
+/// `bash` output chunks (`S0.2`), preventing noisy subprocesses from OOMing the daemon while
+/// `OsProcessRunner` spills the full lossless log to disk.
+const MAX_STREAMED_SEGMENT_BYTES: usize = 256 * 1024;
+
+/// Memory-bounded head+tail accumulator for live foreground `bash` chunks.
+///
+/// Guarantees total in-memory bytes stay strictly `O(head_cap + tail_cap)` regardless of how
+/// many megabytes a subprocess streams, while preserving exact lossless output when small and
+/// exact head + omitted byte count + tail when truncated.
+struct BoundedStreamAccumulator {
+    head_cap: usize,
+    tail_cap: usize,
+    head: String,
+    head_complete: bool,
+    tail: String,
+    total_bytes: usize,
+    dropped_middle: bool,
+}
+
+impl BoundedStreamAccumulator {
+    fn new(head_cap: usize, tail_cap: usize) -> Self {
+        Self {
+            head_cap,
+            tail_cap,
+            head: String::new(),
+            head_complete: head_cap == 0,
+            tail: String::new(),
+            total_bytes: 0,
+            dropped_middle: false,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+
+        if !self.head_complete {
+            let remaining = self.head_cap.saturating_sub(self.head.len());
+            if chunk.len() <= remaining {
+                self.head.push_str(chunk);
+                if self.head.len() == self.head_cap {
+                    self.head_complete = true;
+                }
+                return;
+            }
+            let mut split = remaining;
+            while split > 0 && !chunk.is_char_boundary(split) {
+                split -= 1;
+            }
+            self.head.push_str(&chunk[..split]);
+            self.head_complete = true;
+            self.push_tail(&chunk[split..]);
+            return;
+        }
+
+        self.push_tail(chunk);
+    }
+
+    fn push_tail(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if self.tail_cap == 0 {
+            self.dropped_middle = true;
+            return;
+        }
+        if s.len() >= self.tail_cap {
+            if !self.tail.is_empty() || s.len() > self.tail_cap {
+                self.dropped_middle = true;
+            }
+            let (suffix, _) = truncate_tail_utf8(s, self.tail_cap);
+            self.tail.clear();
+            self.tail.push_str(suffix);
+            return;
+        }
+        self.tail.push_str(s);
+        if self.tail.len() > self.tail_cap {
+            self.dropped_middle = true;
+            if self.tail.len() > self.tail_cap.saturating_mul(2) {
+                self.compact_tail();
+            }
+        }
+    }
+
+    fn compact_tail(&mut self) {
+        if self.tail.len() > self.tail_cap {
+            let mut start = self.tail.len() - self.tail_cap;
+            while start < self.tail.len() && !self.tail.is_char_boundary(start) {
+                start += 1;
+            }
+            self.tail.drain(..start);
+        }
+    }
+
+    fn finalize(&mut self) {
+        self.compact_tail();
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.head.len().saturating_add(self.tail.len())
+    }
+
+    fn dropped_middle(&self) -> bool {
+        self.dropped_middle
+    }
+
+    fn into_contiguous(mut self) -> String {
+        self.head.push_str(&self.tail);
+        self.head
+    }
+
+    fn format_head_tail(&self, max_bytes: usize, spilled_log_path: Option<&str>) -> (String, bool) {
+        let format_marker = |omitted: usize| -> String {
+            match spilled_log_path {
+                Some(path) => format!("\n... [{omitted} bytes omitted; full log: {path}] ...\n"),
+                None => format!("\n... [{omitted} bytes omitted] ...\n"),
+            }
+        };
+
+        let max_marker_len = format_marker(self.total_bytes).len();
+        if max_bytes <= max_marker_len {
+            let (tail, _) = truncate_tail_utf8(&self.tail, max_bytes);
+            return (tail.to_owned(), false);
+        }
+
+        let content_budget = max_bytes - max_marker_len;
+        let head_budget = content_budget / 4;
+        let tail_budget = content_budget - head_budget;
+
+        let mut head_end = head_budget.min(self.head.len());
+        while head_end > 0 && !self.head.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+
+        let (tail_slice, _) = truncate_tail_utf8(&self.tail, tail_budget);
+
+        if head_end == 0 || tail_slice.is_empty() {
+            let (tail, _) = truncate_tail_utf8(&self.tail, max_bytes);
+            return (tail.to_owned(), false);
+        }
+
+        let omitted = self
+            .total_bytes
+            .saturating_sub(head_end)
+            .saturating_sub(tail_slice.len());
+        let marker = format_marker(omitted);
+        let mut out = String::with_capacity(head_end + marker.len() + tail_slice.len());
+        out.push_str(&self.head[..head_end]);
+        out.push_str(&marker);
+        out.push_str(tail_slice);
+        debug_assert!(out.len() <= max_bytes);
+        (out, true)
+    }
 }
 
 /// Result of loading an append-only session JSONL log with trailing-line quarantine
@@ -3092,5 +3523,749 @@ mod tests {
                 Some("/repo/worktree-1")
             );
         }
+    }
+
+    #[test]
+    fn bounded_stream_accumulator_caps_ram_and_preserves_head_tail_and_utf8() {
+        let cap = 1024;
+        let mut acc = BoundedStreamAccumulator::new(cap, cap);
+
+        // Head with multi-byte UTF-8 characters.
+        acc.push_chunk("HEAD_🦀_START\n");
+        // Stream 4 MiB of noisy middle chunks (1024 chunks of 4 KiB each).
+        let mid_chunk = "M".repeat(4096);
+        for _ in 0..1024 {
+            acc.push_chunk(&mid_chunk);
+            assert!(
+                acc.buffered_bytes() <= cap * 3,
+                "in-memory buffer must stay strictly bounded during streaming, got {}",
+                acc.buffered_bytes()
+            );
+        }
+        // Tail with multi-byte UTF-8 characters.
+        acc.push_chunk("\nTAIL_中_END");
+        acc.finalize();
+
+        let expected_total = "HEAD_🦀_START\n".len() + 1024 * 4096 + "\nTAIL_中_END".len();
+        assert_eq!(acc.total_bytes(), expected_total);
+        assert!(acc.dropped_middle());
+        assert!(
+            acc.buffered_bytes() <= cap * 2,
+            "finalized buffer must stay <= 2*cap, got {}",
+            acc.buffered_bytes()
+        );
+
+        let (formatted, used_head_tail) = acc.format_head_tail(512, Some("/logs/huge.log"));
+        assert!(used_head_tail);
+        assert!(formatted.len() <= 512);
+        assert!(formatted.starts_with("HEAD_🦀_START\n"));
+        assert!(formatted.ends_with("\nTAIL_中_END"));
+        assert!(formatted.contains("bytes omitted; full log: /logs/huge.log] ..."));
+    }
+
+    #[test]
+    fn execute_bash_bounds_streamed_output_and_marks_signal_or_missing_exit_as_error() {
+        use std::collections::VecDeque;
+
+        struct ScriptedModel(std::sync::Mutex<VecDeque<Vec<CoreResult<ModelStreamEvent>>>>);
+        #[async_trait::async_trait]
+        impl ModelClient for ScriptedModel {
+            async fn stream_turn(
+                &self,
+                _req: crate::seams::ModelRequest,
+            ) -> CoreResult<crate::seams::ModelEventStream> {
+                let events = self.0.lock().unwrap().pop_front().unwrap_or_else(|| {
+                    vec![Ok(ModelStreamEvent::Done {
+                        usage: None,
+                        finish_reason: Some("STOP".to_owned()),
+                    })]
+                });
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        struct ScriptedProcess(
+            std::sync::Mutex<VecDeque<(Vec<String>, crate::seams::BashRunResult)>>,
+        );
+        #[async_trait::async_trait]
+        impl ProcessRunner for ScriptedProcess {
+            async fn run_bash(
+                &self,
+                _req: crate::seams::BashRunRequest,
+                output_tx: Option<futures::channel::mpsc::UnboundedSender<BashOutputEvent>>,
+            ) -> CoreResult<crate::seams::BashRunResult> {
+                let (chunks, res) = self.0.lock().unwrap().pop_front().expect("scripted run");
+                if let Some(tx) = output_tx {
+                    for chunk in chunks {
+                        let _ = tx.unbounded_send(BashOutputEvent {
+                            channel: epsilon_proto::StreamChannel::Stdout,
+                            chunk,
+                        });
+                    }
+                }
+                Ok(res)
+            }
+            async fn spawn_background(
+                &self,
+                _req: crate::seams::BashRunRequest,
+            ) -> CoreResult<epsilon_proto::TaskInfo> {
+                Err(CoreError::Io("unused".to_owned()))
+            }
+            async fn task_status(
+                &self,
+                _task_id: &epsilon_proto::TaskId,
+            ) -> CoreResult<epsilon_proto::TaskInfo> {
+                Err(CoreError::Io("unused".to_owned()))
+            }
+            async fn send_input(
+                &self,
+                _task_id: &epsilon_proto::TaskId,
+                _input: &str,
+            ) -> CoreResult<()> {
+                Err(CoreError::Io("unused".to_owned()))
+            }
+            async fn kill_task(&self, _task_id: &epsilon_proto::TaskId) -> CoreResult<()> {
+                Err(CoreError::Io("unused".to_owned()))
+            }
+            async fn cancel_foreground(
+                &self,
+                _session_id: &epsilon_proto::SessionId,
+            ) -> CoreResult<bool> {
+                Ok(false)
+            }
+        }
+
+        // 4 bash calls: huge streamed output (exit 0), SIGKILL (137), missing exit_code (None), exit 2.
+        let mut huge_chunks = Vec::with_capacity(514);
+        huge_chunks.push("HUGE_HEAD_MARKER\n".to_owned());
+        let filler = "x".repeat(4096);
+        for _ in 0..512 {
+            huge_chunks.push(filler.clone());
+        }
+        huge_chunks.push("\nHUGE_TAIL_MARKER".to_owned());
+
+        let process = Arc::new(ScriptedProcess(std::sync::Mutex::new(VecDeque::from([
+            (
+                huge_chunks,
+                crate::seams::BashRunResult {
+                    exit_code: Some(0),
+                    tail_output: "\nHUGE_TAIL_MARKER".to_owned(),
+                    truncated: true,
+                    spilled_log_path: Some("/logs/os-spilled-huge.log".to_owned()),
+                    backgrounded_task: None,
+                    cancelled: false,
+                    direnv_notice: None,
+                },
+            ),
+            (
+                vec!["[process terminated by signal 9 (SIGKILL); exit code 137]\n".to_owned()],
+                crate::seams::BashRunResult {
+                    exit_code: Some(137),
+                    tail_output: "[process terminated by signal 9 (SIGKILL); exit code 137]\n"
+                        .to_owned(),
+                    truncated: false,
+                    spilled_log_path: None,
+                    backgrounded_task: None,
+                    cancelled: false,
+                    direnv_notice: None,
+                },
+            ),
+            (
+                vec![],
+                crate::seams::BashRunResult {
+                    exit_code: None,
+                    tail_output: "terminated by signal".to_owned(),
+                    truncated: false,
+                    spilled_log_path: None,
+                    backgrounded_task: None,
+                    cancelled: false,
+                    direnv_notice: None,
+                },
+            ),
+            (
+                vec![],
+                crate::seams::BashRunResult {
+                    exit_code: Some(2),
+                    tail_output: "bad arg".to_owned(),
+                    truncated: false,
+                    spilled_log_path: None,
+                    backgrounded_task: None,
+                    cancelled: false,
+                    direnv_notice: None,
+                },
+            ),
+        ]))));
+
+        let model = Arc::new(ScriptedModel(std::sync::Mutex::new(VecDeque::from([
+            vec![
+                Ok(ModelStreamEvent::ToolCall(ToolCall {
+                    id: "call-huge".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: serde_json::json!({ "command": "cat huge" }),
+                    thought_signature: None,
+                })),
+                Ok(ModelStreamEvent::ToolCall(ToolCall {
+                    id: "call-sigkill".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: serde_json::json!({ "command": "kill -9 $$" }),
+                    thought_signature: None,
+                })),
+                Ok(ModelStreamEvent::ToolCall(ToolCall {
+                    id: "call-none-exit".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: serde_json::json!({ "command": "sig-none" }),
+                    thought_signature: None,
+                })),
+                Ok(ModelStreamEvent::ToolCall(ToolCall {
+                    id: "call-exit2".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: serde_json::json!({ "command": "exit 2" }),
+                    thought_signature: None,
+                })),
+                Ok(ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ],
+            vec![
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "done".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ],
+        ]))));
+
+        let fs = Arc::new(StubFs::default());
+        let deps = AgentRuntimeDeps {
+            clock: Arc::new(StubClock),
+            rng: Arc::new(StubRng(std::sync::atomic::AtomicU64::new(1))),
+            fs,
+            process,
+            model,
+        };
+        let mut cfg =
+            AgentLoopConfig::new("/sess.jsonl", "/repo", "/state/logs", "/state/daemon.sock");
+        cfg.bash_tail_max_bytes = 512;
+
+        let mut agent = futures::executor::block_on(AgentLoop::create(
+            deps,
+            cfg,
+            Some(epsilon_proto::SessionId::from("sess-s02")),
+            "proj-s02",
+            epsilon_proto::ModelConfig::new("gemini-3.1-pro-preview"),
+            None,
+        ))
+        .expect("create agent");
+
+        futures::executor::block_on(
+            agent.submit_prompt("run checks", epsilon_proto::PromptMode::Normal),
+        )
+        .expect("submit prompt");
+
+        let results: Vec<ToolResult> = agent
+            .tree()
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match &e.kind {
+                EntryKind::ToolResult(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 4);
+
+        // 0: Huge streamed output (exit 0) preserves head, tail, and OS spilled log path.
+        assert!(!results[0].is_error);
+        assert_eq!(results[0].exit_code, Some(0));
+        assert_eq!(
+            results[0].spilled_log_path.as_deref(),
+            Some("/logs/os-spilled-huge.log")
+        );
+        assert!(results[0].output.len() <= 512);
+        assert!(results[0].output.starts_with("HUGE_HEAD_MARKER\n"));
+        assert!(results[0].output.ends_with("\nHUGE_TAIL_MARKER"));
+        assert!(
+            results[0]
+                .output
+                .contains("bytes omitted; full log: /logs/os-spilled-huge.log] ...")
+        );
+
+        // 1: SIGKILL (137) -> is_error = true.
+        assert!(results[1].is_error);
+        assert_eq!(results[1].exit_code, Some(137));
+
+        // 2: Missing exit code (None, non-backgrounded, non-cancelled) -> fail-closed is_error = true.
+        assert!(results[2].is_error);
+        assert_eq!(results[2].exit_code, None);
+
+        // 3: Non-zero exit code (2) -> is_error = true.
+        assert!(results[3].is_error);
+        assert_eq!(results[3].exit_code, Some(2));
+    }
+
+    struct HungStreamTurnModel {
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for HungStreamTurnModel {
+        async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<crate::ModelEventStream> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            futures::future::pending::<CoreResult<crate::ModelEventStream>>().await
+        }
+    }
+
+    struct HungStreamNextModel {
+        prefix: Mutex<Vec<CoreResult<ModelStreamEvent>>>,
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for HungStreamNextModel {
+        async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<crate::ModelEventStream> {
+            let prefix = std::mem::take(&mut *self.prefix.lock().unwrap());
+            let entered_tx = self.entered_tx.lock().unwrap().take();
+            let stream = futures::stream::iter(prefix).chain(futures::stream::once(async move {
+                if let Some(tx) = entered_tx {
+                    let _ = tx.send(());
+                }
+                futures::future::pending::<CoreResult<ModelStreamEvent>>().await
+            }));
+            Ok(Box::pin(stream))
+        }
+    }
+
+    struct ScriptedModel {
+        turns: Mutex<VecDeque<Vec<CoreResult<ModelStreamEvent>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for ScriptedModel {
+        async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<crate::ModelEventStream> {
+            let events = self
+                .turns
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted turn available");
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    struct CountingBashProcess {
+        run_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProcessRunner for CountingBashProcess {
+        async fn run_bash(
+            &self,
+            _req: BashRunRequest,
+            _output_tx: Option<UnboundedSender<BashOutputEvent>>,
+        ) -> CoreResult<crate::BashRunResult> {
+            self.run_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::BashRunResult {
+                exit_code: Some(0),
+                tail_output: "ok\n".to_owned(),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: false,
+                direnv_notice: None,
+            })
+        }
+
+        async fn spawn_background(&self, _req: BashRunRequest) -> CoreResult<TaskInfo> {
+            unreachable!()
+        }
+
+        async fn task_status(&self, _task_id: &epsilon_proto::TaskId) -> CoreResult<TaskInfo> {
+            unreachable!()
+        }
+
+        async fn send_input(
+            &self,
+            _task_id: &epsilon_proto::TaskId,
+            _input: &str,
+        ) -> CoreResult<()> {
+            unreachable!()
+        }
+
+        async fn kill_task(&self, _task_id: &epsilon_proto::TaskId) -> CoreResult<()> {
+            unreachable!()
+        }
+
+        async fn cancel_foreground(&self, _session_id: &SessionId) -> CoreResult<bool> {
+            Ok(false)
+        }
+    }
+
+    fn make_test_agent(model: Arc<dyn ModelClient>, process: Arc<dyn ProcessRunner>) -> AgentLoop {
+        let deps = AgentRuntimeDeps {
+            clock: Arc::new(StubClock),
+            rng: Arc::new(StubRng(std::sync::atomic::AtomicU64::new(1))),
+            fs: Arc::new(StubFs::default()),
+            process,
+            model,
+        };
+        let cfg = AgentLoopConfig::new("/sess.jsonl", "/repo", "/state/logs", "/state/daemon.sock");
+        futures::executor::block_on(AgentLoop::create(
+            deps,
+            cfg,
+            Some(SessionId::from("sess-cancel-test")),
+            "proj",
+            ModelConfig::new("gemini-4-neon"),
+            None,
+        ))
+        .expect("create agent")
+    }
+
+    #[test]
+    fn cancel_wakes_multiple_concurrent_and_sequential_waiters_without_lost_wakeups() {
+        let handle = AgentControlHandle::new();
+
+        // 1. Multiple concurrent waiters all wake promptly.
+        let (done_tx1, done_rx1) = std::sync::mpsc::channel();
+        let (done_tx2, done_rx2) = std::sync::mpsc::channel();
+        let h1 = handle.clone();
+        let h2 = handle.clone();
+        let t1 = std::thread::spawn(move || {
+            futures::executor::block_on(h1.cancelled());
+            let _ = done_tx1.send(());
+        });
+        let t2 = std::thread::spawn(move || {
+            futures::executor::block_on(h2.cancelled());
+            let _ = done_tx2.send(());
+        });
+
+        handle.request_cancel(Some("multi".to_owned()));
+        done_rx1
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .expect("waiter 1 woken in <100ms");
+        done_rx2
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .expect("waiter 2 woken in <100ms");
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // 2. Late waiter created after request_cancel resolves immediately.
+        futures::executor::block_on(handle.cancelled());
+
+        // 3. Clearing cancel via take_cancel allows a subsequent sequential waiter to block until next cancel.
+        assert_eq!(handle.take_cancel(), Some(Some("multi".to_owned())));
+        let (done_tx3, done_rx3) = std::sync::mpsc::channel();
+        let h3 = handle.clone();
+        let t3 = std::thread::spawn(move || {
+            futures::executor::block_on(h3.cancelled());
+            let _ = done_tx3.send(());
+        });
+        handle.request_cancel(Some("second".to_owned()));
+        done_rx3
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .expect("sequential waiter woken in <100ms");
+        t3.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_hung_stream_turn_returns_in_under_100ms_with_clean_tree() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let model = Arc::new(HungStreamTurnModel {
+            entered_tx: Mutex::new(Some(entered_tx)),
+        });
+        let process = Arc::new(CountingBashProcess {
+            run_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let mut agent = make_test_agent(model, process);
+        let control = agent.control_handle();
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let res = futures::executor::block_on(agent.submit_prompt("hello", PromptMode::Normal));
+            let _ = result_tx.send((res, agent));
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("stream_turn entered");
+        control.request_cancel(Some("user_abort".to_owned()));
+
+        let (res, agent) = result_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .expect("hung stream_turn must cancel in <100ms");
+        worker.join().unwrap();
+
+        let summary = res.expect("cancel returns Ok summary");
+        assert!(summary.cancelled);
+        assert_eq!(summary.model_turns, 0);
+        assert_eq!(summary.tool_calls_executed, 0);
+        assert_eq!(summary.final_state, SessionState::Idle);
+        assert_eq!(agent.state(), SessionState::Idle);
+
+        let branch = agent.tree().active_branch().unwrap();
+        assert!(
+            !branch
+                .iter()
+                .any(|e| matches!(e.kind, EntryKind::AssistantTurn { .. })),
+            "must not commit partial AssistantTurn on cancel"
+        );
+        assert!(matches!(
+            branch.last().map(|e| &e.kind),
+            Some(EntryKind::Cancelled { reason }) if reason.as_deref() == Some("user_abort")
+        ));
+    }
+
+    #[test]
+    fn cancel_hung_stream_next_drops_partial_turn_and_tool_calls_in_under_100ms() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let run_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let model = Arc::new(HungStreamNextModel {
+            prefix: Mutex::new(vec![
+                Ok(ModelStreamEvent::ThoughtDelta {
+                    text: "thinking...".to_owned(),
+                    thought_signature: Some("sig-1".to_owned()),
+                }),
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "half-written answer".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::ToolCall(make_bash_call(
+                    "call_partial",
+                    "rm -rf /should-never-run",
+                ))),
+            ]),
+            entered_tx: Mutex::new(Some(entered_tx)),
+        });
+        let process = Arc::new(CountingBashProcess {
+            run_calls: Arc::clone(&run_calls),
+        });
+        let mut agent = make_test_agent(model, process);
+        let control = agent.control_handle();
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let res = futures::executor::block_on(
+                agent.submit_prompt("run something", PromptMode::Normal),
+            );
+            let _ = result_tx.send((res, agent));
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("stream.next hung after partial deltas");
+        control.request_cancel(Some("hung_sse".to_owned()));
+
+        let (res, agent) = result_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .expect("hung stream.next must cancel in <100ms");
+        worker.join().unwrap();
+
+        let summary = res.expect("cancel returns Ok summary");
+        assert!(summary.cancelled);
+        assert_eq!(summary.model_turns, 0);
+        assert_eq!(summary.tool_calls_executed, 0);
+        assert_eq!(summary.final_state, SessionState::Idle);
+        assert_eq!(run_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let branch = agent.tree().active_branch().unwrap();
+        assert!(
+            !branch
+                .iter()
+                .any(|e| matches!(e.kind, EntryKind::AssistantTurn { .. })),
+            "PR-02/PR-07: must never commit half-finished AssistantTurn on stream cancel"
+        );
+        assert!(
+            !branch
+                .iter()
+                .any(|e| matches!(e.kind, EntryKind::ToolResult(_))),
+            "must never execute or commit partial tool calls on stream cancel"
+        );
+        assert!(matches!(
+            branch.last().map(|e| &e.kind),
+            Some(EntryKind::Cancelled { reason }) if reason.as_deref() == Some("hung_sse")
+        ));
+    }
+
+    #[test]
+    fn cancel_hung_compact_in_stream_turn_and_stream_next_returns_in_under_100ms() {
+        // Case 1: hung in compact()'s stream_turn().
+        {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let model = Arc::new(HungStreamTurnModel {
+                entered_tx: Mutex::new(Some(entered_tx)),
+            });
+            let process = Arc::new(CountingBashProcess {
+                run_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            });
+            let mut agent = make_test_agent(model, process);
+            let control = agent.control_handle();
+
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let res = futures::executor::block_on(agent.compact(Some("focus")));
+                let _ = result_tx.send((res, agent));
+            });
+
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("compact stream_turn entered");
+            control.request_cancel(Some("cancel_compact_1".to_owned()));
+
+            let (res, agent) = result_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .expect("hung compact stream_turn must cancel in <100ms");
+            worker.join().unwrap();
+
+            assert!(matches!(res, Err(CoreError::InvalidState(ref m)) if m.contains("cancelled")));
+            assert_eq!(agent.state(), SessionState::Idle);
+            let branch = agent.tree().active_branch().unwrap();
+            assert!(
+                !branch
+                    .iter()
+                    .any(|e| matches!(e.kind, EntryKind::Compaction { .. }))
+            );
+        }
+
+        // Case 2: hung in compact()'s stream.next() after partial text.
+        {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let model = Arc::new(HungStreamNextModel {
+                prefix: Mutex::new(vec![Ok(ModelStreamEvent::TextDelta {
+                    text: "partial compaction".to_owned(),
+                    thought_signature: None,
+                })]),
+                entered_tx: Mutex::new(Some(entered_tx)),
+            });
+            let process = Arc::new(CountingBashProcess {
+                run_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            });
+            let mut agent = make_test_agent(model, process);
+            let control = agent.control_handle();
+
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let res = futures::executor::block_on(agent.compact(None));
+                let _ = result_tx.send((res, agent));
+            });
+
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("compact stream.next entered");
+            control.request_cancel(Some("cancel_compact_2".to_owned()));
+
+            let (res, agent) = result_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .expect("hung compact stream.next must cancel in <100ms");
+            worker.join().unwrap();
+
+            assert!(matches!(res, Err(CoreError::InvalidState(ref m)) if m.contains("cancelled")));
+            assert_eq!(agent.state(), SessionState::Idle);
+            let branch = agent.tree().active_branch().unwrap();
+            assert!(
+                !branch
+                    .iter()
+                    .any(|e| matches!(e.kind, EntryKind::Compaction { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn turn_run_summary_preserves_and_accumulates_usage_and_counts_across_retries() {
+        let run_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let u1 = TokenUsage {
+            prompt_tokens: 100,
+            cached_tokens: 20,
+            thought_tokens: 10,
+            output_tokens: 30,
+            total_tokens: 160,
+        };
+        let u_partial = TokenUsage {
+            prompt_tokens: 50,
+            cached_tokens: 0,
+            thought_tokens: 0,
+            output_tokens: 10,
+            total_tokens: 60,
+        };
+        let u2 = TokenUsage {
+            prompt_tokens: 200,
+            cached_tokens: 50,
+            thought_tokens: 15,
+            output_tokens: 40,
+            total_tokens: 305,
+        };
+
+        let model = Arc::new(ScriptedModel {
+            turns: Mutex::new(VecDeque::from(vec![
+                // Iteration 1 succeeds with a tool call.
+                vec![
+                    Ok(ModelStreamEvent::ToolCall(make_bash_call(
+                        "call_1", "echo ok",
+                    ))),
+                    Ok(ModelStreamEvent::Done {
+                        usage: Some(u1),
+                        finish_reason: Some("STOP".to_owned()),
+                    }),
+                ],
+                // Iteration 2 emits partial Usage then fails transiently before Done.
+                vec![
+                    Ok(ModelStreamEvent::Usage(u_partial)),
+                    Err(CoreError::Model("HTTP 503 transient outage".to_owned())),
+                ],
+                // Retry of Iteration 2 succeeds cleanly.
+                vec![
+                    Ok(ModelStreamEvent::TextDelta {
+                        text: "recovered cleanly".to_owned(),
+                        thought_signature: None,
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        usage: Some(u2),
+                        finish_reason: Some("STOP".to_owned()),
+                    }),
+                ],
+            ])),
+        });
+        let process = Arc::new(CountingBashProcess {
+            run_calls: Arc::clone(&run_calls),
+        });
+        let mut agent = make_test_agent(model, process);
+
+        let mut summary = TurnRunSummary::default();
+        let first_attempt = futures::executor::block_on(agent.submit_prompt_into(
+            "run echo",
+            PromptMode::Normal,
+            &mut summary,
+        ));
+        assert!(
+            matches!(first_attempt, Err(CoreError::Model(ref m)) if m.contains("503")),
+            "expected transient error on iteration 2, got {first_attempt:?}"
+        );
+        // Iteration 1 progress + partial iteration 2 usage must survive the error!
+        assert_eq!(summary.model_turns, 1);
+        assert_eq!(summary.tool_calls_executed, 1);
+        assert_eq!(summary.total_usage, u1.saturating_add(u_partial));
+        assert_eq!(summary.final_state, SessionState::Idle);
+        assert_eq!(run_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Retry on the existing head accumulates cleanly into the same TurnRunSummary without
+        // re-executing iteration 1's bash tool call.
+        futures::executor::block_on(agent.run_pending_into(&mut summary)).expect("retry succeeds");
+        assert_eq!(summary.model_turns, 2);
+        assert_eq!(summary.tool_calls_executed, 1);
+        assert_eq!(
+            summary.total_usage,
+            u1.saturating_add(u_partial).saturating_add(u2)
+        );
+        assert_eq!(summary.final_state, SessionState::Idle);
+        assert_eq!(
+            run_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "iteration 1 tool call must NOT re-execute on retry"
+        );
     }
 }

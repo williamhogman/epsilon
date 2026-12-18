@@ -930,6 +930,30 @@ fn parse_wave2_project_swarm_and_user_agent_cli_commands() {
             command: SwarmCommands::Kill {
                 recursive: true,
                 force: true,
+                salvage: false,
+                ..
+            },
+            ..
+        }))
+    ));
+
+    let cli_kill_salvage = parse_cli_from([
+        "epsilon",
+        "swarm",
+        "kill",
+        "worker-a",
+        "--swarm",
+        "sw-1",
+        "--salvage",
+    ])
+    .expect("swarm kill --salvage parses");
+    assert!(matches!(
+        cli_kill_salvage.command,
+        Some(Commands::Swarm(SwarmArgs {
+            command: SwarmCommands::Kill {
+                salvage: true,
+                force: false,
+                recursive: false,
                 ..
             },
             ..

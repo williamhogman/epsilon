@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use epsilon_bus::Ed25519Verifier;
@@ -30,6 +31,11 @@ use super::params::{
 use super::rpc_session::build_summary_from_agent;
 use super::{DaemonState, PendingSessionWork, SessionRecord};
 use crate::mesh_dispatch::{RemoteKillDispatchParams, RemoteSpawnDispatchParams};
+
+/// Bounded wait for `record.agent.lock()` after requesting turn cancellation and killing the
+/// foreground process during `swarm.kill` so a wedged turn can never hang teardown indefinitely
+/// (initial provisional bound; `"TBD, measure first"`).
+pub(super) const SWARM_KILL_AGENT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// RAII guard tracking an in-flight swarm member wake-up between `SwarmManager` transition and
 /// `enqueue_session_work` so a draining driver cannot clobber `Working` back to `Waiting`.
@@ -628,9 +634,13 @@ impl DaemonState {
                 if let Some(rec) = self.sessions.lock().await.get(sid).cloned() {
                     Some(rec)
                 } else {
-                    // Hold `session_load_lock` so no concurrent RPC can load this session while
-                    // `SwarmManager::set_member_model` updates its JSONL on disk.
-                    let _load_guard = self.session_load_lock.write().await;
+                    // Hold only the target session's per-session load mutex (under a shared read
+                    // barrier) so no concurrent RPC can cold-load this session while
+                    // `SwarmManager::set_member_model` updates its JSONL on disk, without blocking
+                    // unrelated session loads across the daemon.
+                    let _barrier_guard = self.session_load_lock.read().await;
+                    let per_session_lock = self.per_session_load_lock(sid);
+                    let _load_guard = per_session_lock.lock().await;
                     if let Some(rec) = self.sessions.lock().await.get(sid).cloned() {
                         Some(rec)
                     } else {
@@ -674,9 +684,10 @@ impl DaemonState {
         };
 
         let record = existing_record.expect("resolved existing session record");
-        // Acquire `record.agent` BEFORE `swarm_arc` (consistent lock hierarchy) to guarantee no
-        // active turn or concurrent JSONL write can race with `SwarmManager::set_member_model`.
-        let mut agent = record.agent.lock().await;
+        // Fail closed when the target worker is currently executing a turn (preventing
+        // self-referential deadlocks when a worker's own `bash` child runs `epsilon swarm model`
+        // on itself), and acquire `record.agent` BEFORE `swarm_arc` (consistent lock hierarchy).
+        let mut agent = self.try_acquire_idle_agent(&record, "update swarm member model")?;
         let updated = {
             let mut swarm = swarm_arc.lock().await;
             let current = swarm
@@ -753,6 +764,7 @@ impl DaemonState {
             .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned());
         let force = params.force.unwrap_or(false);
         let recursive = params.recursive.unwrap_or(false);
+        let salvage = params.salvage.unwrap_or(false);
 
         // Route remote proxy member kills over `ALPN_DISPATCH` before touching local workspaces.
         let remote_host_peer = {
@@ -762,6 +774,11 @@ impl DaemonState {
                 .and_then(|m| m.host_peer.clone())
         };
         if let Some(target_peer) = remote_host_peer {
+            if salvage {
+                return Err(map_core_err(CoreError::InvalidState(
+                    "remote swarm.kill does not yet support salvage=true; salvage directly on the host node before killing".to_owned(),
+                )));
+            }
             {
                 let swarm = swarm_arc.lock().await;
                 if params.member == epsilon_core::COORDINATOR_NAME {
@@ -823,6 +840,7 @@ impl DaemonState {
                     &requester,
                     &params.member,
                     force,
+                    salvage,
                 )
                 .await;
         }
@@ -885,14 +903,17 @@ impl DaemonState {
         };
 
         // 2. Fast-fail on an already-dirty worktree when `!force` so uncommitted changes and any
-        //    live worker session remain completely untouched.
+        //    live worker session remain completely untouched (`PR-09`). When `salvage == true`
+        //    with `!force`, uncommitted working-tree files will be salvaged after stopping the
+        //    worker, but unmerged commits still fail closed (`[D35]`) because `salvage()` captures
+        //    working-tree diffs/files rather than unmerged branch commits.
         if !force && let Some(ref handle) = isolated_handle {
             let dirty = self
                 .workspace
                 .is_dirty_with_merged_refs(handle, &extra_merged_refs)
                 .await
                 .map_err(map_core_err)?;
-            if dirty.has_uncommitted_work() {
+            if !salvage && dirty.has_uncommitted_work() {
                 return Err(map_core_err(CoreError::DirtyWorkspace {
                     path: handle.path.clone(),
                     reason: format!(
@@ -902,11 +923,22 @@ impl DaemonState {
                     ),
                 }));
             }
+            if salvage && dirty.unmerged_commits > 0 {
+                return Err(map_core_err(CoreError::DirtyWorkspace {
+                    path: handle.path.clone(),
+                    reason: format!(
+                        "{} uncommitted file(s), {} unmerged commit(s); salvage preserves uncommitted files/patches only (merge commits first or pass force=true with salvage=true)",
+                        dirty.uncommitted_files.len(),
+                        dirty.unmerged_commits
+                    ),
+                }));
+            }
         }
 
-        // 3. Stop the worker cleanly BEFORE removing its worktree: pause new dispatch, cancel any
-        //    running foreground turn/bash, wait for `record.agent` lock to prove the turn stopped,
-        //    and kill all running background bash tasks owned by this session.
+        // 3. Stop the worker cleanly BEFORE salvaging or removing its worktree: pause new
+        //    dispatch, cancel any running foreground turn/bash, wait with a bounded timeout for
+        //    `record.agent` lock to prove the turn stopped, and kill all running background bash
+        //    tasks owned by this session.
         let existing_record = self.sessions.lock().await.get(&target_session_id).cloned();
         let cancel_reason = format!("worker '{}' killed", params.member);
         if let Some(ref record) = existing_record {
@@ -916,7 +948,7 @@ impl DaemonState {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 dispatch.terminating = true;
-                if dispatch.in_turn {
+                if dispatch.in_turn || dispatch.in_compact {
                     record.control().request_cancel(Some(cancel_reason.clone()));
                     dispatch.pending_cancel_reason = Some(cancel_reason.clone());
                 }
@@ -926,7 +958,34 @@ impl DaemonState {
         let _ = self.process.cancel_foreground(&target_session_id).await;
 
         let agent_guard = if let Some(ref record) = existing_record {
-            Some(record.agent.lock().await)
+            match tokio::time::timeout(SWARM_KILL_AGENT_LOCK_TIMEOUT, record.agent.lock()).await {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    let member_tasks = self.list_all_tasks(Some(&target_session_id)).await;
+                    for task in member_tasks {
+                        if task.state == TaskState::Running {
+                            let _ = self.process.kill_task(&task.id).await;
+                            if let Ok(updated) = self.process.task_status(&task.id).await {
+                                self.record_task(updated);
+                            }
+                        }
+                    }
+                    let resume = Self::prepare_rollback_single_record(record, self.is_draining());
+                    if let Some(rec) = resume {
+                        self.spawn_session_driver(rec);
+                    }
+                    self.drain_notify.notify_waiters();
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "timed out after {}ms waiting for worker '{}' (session '{}') to stop after cancellation; worktree was preserved untouched",
+                            SWARM_KILL_AGENT_LOCK_TIMEOUT.as_millis(),
+                            params.member,
+                            target_session_id
+                        ),
+                    ));
+                }
+            }
         } else {
             None
         };
@@ -942,11 +1001,74 @@ impl DaemonState {
         }
         self.drain_notify.notify_waiters();
 
-        // 4. Execute `SwarmManager::kill_worker` (re-checking `is_dirty` unless `force` and
-        //    removing the worktree safely now that no process in this worker is running).
+        // 3.5. When `salvage == true`, capture dirty working-tree files/patches via
+        //      `WorkspaceBackend::salvage()` BEFORE removing the worktree (`[D35]`/`PR-09`).
+        //      Fail closed if salvage fails so uncommitted work is NEVER destroyed.
+        let mut salvage_report: Option<SalvageReport> = None;
+        let mut effective_force = force;
+        if salvage && let Some(ref handle) = isolated_handle {
+            let dirty_res = self
+                .workspace
+                .is_dirty_with_merged_refs(handle, &extra_merged_refs)
+                .await;
+            let dirty = match dirty_res {
+                Ok(d) => d,
+                Err(err) => {
+                    let resume = existing_record
+                        .as_ref()
+                        .and_then(|r| Self::prepare_rollback_single_record(r, self.is_draining()));
+                    drop(agent_guard);
+                    if let Some(rec) = resume {
+                        self.spawn_session_driver(rec);
+                    }
+                    return Err(map_core_err(err));
+                }
+            };
+            if !force && dirty.unmerged_commits > 0 {
+                let resume = existing_record
+                    .as_ref()
+                    .and_then(|r| Self::prepare_rollback_single_record(r, self.is_draining()));
+                drop(agent_guard);
+                if let Some(rec) = resume {
+                    self.spawn_session_driver(rec);
+                }
+                return Err(map_core_err(CoreError::DirtyWorkspace {
+                    path: handle.path.clone(),
+                    reason: format!(
+                        "{} uncommitted file(s), {} unmerged commit(s); salvage preserves uncommitted files/patches only (merge commits first or pass force=true with salvage=true)",
+                        dirty.uncommitted_files.len(),
+                        dirty.unmerged_commits
+                    ),
+                }));
+            }
+            if dirty.has_uncommitted_work() {
+                match self.workspace.salvage(handle).await {
+                    Ok(report) => {
+                        salvage_report = Some(report);
+                        effective_force = true;
+                    }
+                    Err(err) => {
+                        let resume = existing_record.as_ref().and_then(|r| {
+                            Self::prepare_rollback_single_record(r, self.is_draining())
+                        });
+                        drop(agent_guard);
+                        if let Some(rec) = resume {
+                            self.spawn_session_driver(rec);
+                        }
+                        return Err(map_core_err(err));
+                    }
+                }
+            }
+        }
+
+        // 4. Execute `SwarmManager::kill_worker` (re-checking `is_dirty` unless `effective_force`
+        //    and removing the worktree safely now that no process in this worker is running and
+        //    any requested salvage has completed).
         let kill_result = {
             let mut swarm = swarm_arc.lock().await;
-            swarm.kill_worker(&requester, &params.member, force).await
+            swarm
+                .kill_worker(&requester, &params.member, effective_force)
+                .await
         };
 
         let killed = match kill_result {
@@ -954,30 +1076,12 @@ impl DaemonState {
             Err(err) => {
                 // Kill was refused (e.g. worker dirtied the worktree right before stopping):
                 // restore session dispatch cleanly so the worker is NOT marked permanently dead.
-                if let Some(ref record) = existing_record {
-                    let should_resume = {
-                        let mut dispatch = record
-                            .dispatch
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        dispatch.terminating = false;
-                        if !dispatch.running
-                            && !dispatch.inbox.is_empty()
-                            && !dispatch.killed
-                            && !self.is_draining()
-                        {
-                            dispatch.begin_driver();
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    drop(agent_guard);
-                    if should_resume {
-                        self.spawn_session_driver(Arc::clone(record));
-                    }
-                } else {
-                    drop(agent_guard);
+                let resume = existing_record
+                    .as_ref()
+                    .and_then(|r| Self::prepare_rollback_single_record(r, self.is_draining()));
+                drop(agent_guard);
+                if let Some(rec) = resume {
+                    self.spawn_session_driver(rec);
                 }
                 return Err(map_core_err(err));
             }
@@ -1030,7 +1134,30 @@ impl DaemonState {
         self.flush_swarm_events(&params.swarm_id).await;
         self.notify_swarm_activity(&params.swarm_id).await;
         self.sync_swarm_stall_status(&params.swarm_id).await;
-        Ok(json!({ "member": killed }))
+        let mut out = json!({ "member": killed });
+        if let Some(report) = salvage_report
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("salvage_report".to_owned(), json!(report));
+        }
+        Ok(out)
+    }
+
+    fn prepare_rollback_single_record(
+        record: &Arc<SessionRecord>,
+        is_draining: bool,
+    ) -> Option<Arc<SessionRecord>> {
+        let mut dispatch = record
+            .dispatch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        dispatch.terminating = false;
+        if !dispatch.running && !dispatch.inbox.is_empty() && !dispatch.killed && !is_draining {
+            dispatch.begin_driver();
+            Some(Arc::clone(record))
+        } else {
+            None
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -1098,6 +1225,7 @@ impl DaemonState {
         requester: &str,
         root_member: &str,
         force: bool,
+        salvage: bool,
     ) -> Result<Value, RpcError> {
         const MAX_CONVERGENCE_ITERS: usize = 16;
 
@@ -1146,6 +1274,7 @@ impl DaemonState {
         // live subtree, and re-run dirty checks, cancellation, sorted `agent` locking, and
         // background task teardown until the entire subtree is frozen and converged.
         let mut converged: Option<Vec<epsilon_proto::SwarmMember>> = None;
+        let mut salvage_reports: BTreeMap<String, SalvageReport> = BTreeMap::new();
 
         for _iter in 0..MAX_CONVERGENCE_ITERS {
             // 2. Fast-fail atomic PR-09 dirty check across EVERY target before cancelling new turns.
@@ -1169,7 +1298,7 @@ impl DaemonState {
                                 return Err(map_core_err(err));
                             }
                         };
-                        if dirty.has_uncommitted_work() {
+                        if !salvage && dirty.has_uncommitted_work() {
                             let to_resume = Self::prepare_rollback_paused_records(
                                 &paused_records,
                                 self.is_draining(),
@@ -1181,6 +1310,23 @@ impl DaemonState {
                                 path: handle.path.clone(),
                                 reason: format!(
                                     "subtree member '{name}' has {} uncommitted file(s), {} unmerged commit(s)",
+                                    dirty.uncommitted_files.len(),
+                                    dirty.unmerged_commits
+                                ),
+                            }));
+                        }
+                        if salvage && dirty.unmerged_commits > 0 {
+                            let to_resume = Self::prepare_rollback_paused_records(
+                                &paused_records,
+                                self.is_draining(),
+                            );
+                            for record in to_resume {
+                                self.spawn_session_driver(record);
+                            }
+                            return Err(map_core_err(CoreError::DirtyWorkspace {
+                                path: handle.path.clone(),
+                                reason: format!(
+                                    "subtree member '{name}' has {} uncommitted file(s), {} unmerged commit(s); salvage preserves uncommitted files/patches only (merge commits first or pass force=true with salvage=true)",
                                     dirty.uncommitted_files.len(),
                                     dirty.unmerged_commits
                                 ),
@@ -1216,7 +1362,7 @@ impl DaemonState {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     dispatch.terminating = true;
-                    if dispatch.in_turn {
+                    if dispatch.in_turn || dispatch.in_compact {
                         record.control().request_cancel(Some(cancel_reason.clone()));
                         dispatch.pending_cancel_reason = Some(cancel_reason);
                     }
@@ -1231,10 +1377,43 @@ impl DaemonState {
                 }
             }
 
-            // Acquire `agent` guards in deterministic sorted `SessionId` order (`BTreeMap` order).
+            // Acquire `agent` guards in deterministic sorted `SessionId` order (`BTreeMap` order)
+            // with a bounded timeout so a wedged worker can never hang recursive teardown forever.
             let mut agent_guards = Vec::with_capacity(loaded_records.len());
-            for (_name, record) in loaded_records.values() {
-                agent_guards.push(record.agent.lock().await);
+            for (sid, (name, record)) in &loaded_records {
+                match tokio::time::timeout(SWARM_KILL_AGENT_LOCK_TIMEOUT, record.agent.lock()).await
+                {
+                    Ok(guard) => agent_guards.push(guard),
+                    Err(_) => {
+                        for (_tname, tsid, _) in &targets {
+                            let member_tasks = self.list_all_tasks(Some(tsid)).await;
+                            for task in member_tasks {
+                                if task.state == TaskState::Running {
+                                    let _ = self.process.kill_task(&task.id).await;
+                                    if let Ok(updated) = self.process.task_status(&task.id).await {
+                                        self.record_task(updated);
+                                    }
+                                }
+                            }
+                        }
+                        let to_resume = Self::prepare_rollback_paused_records(
+                            &paused_records,
+                            self.is_draining(),
+                        );
+                        drop(agent_guards);
+                        for rec in to_resume {
+                            self.spawn_session_driver(rec);
+                        }
+                        self.drain_notify.notify_waiters();
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "timed out after {}ms waiting for subtree worker '{name}' (session '{sid}') to stop after cancellation; worktrees were preserved untouched",
+                                SWARM_KILL_AGENT_LOCK_TIMEOUT.as_millis()
+                            ),
+                        ));
+                    }
+                }
             }
 
             for (_name, sid, _) in &targets {
@@ -1289,8 +1468,76 @@ impl DaemonState {
                 continue;
             }
 
+            // Salvage all dirty isolated workspaces in the converged subtree BEFORE removing any
+            // worktree (`[D35]`/`PR-09`), failing closed on any salvage error.
+            let mut effective_force = force;
+            if salvage {
+                for (name, _sid, handle_opt) in &targets {
+                    if let Some((handle, extra_refs)) = handle_opt {
+                        let dirty = match self
+                            .workspace
+                            .is_dirty_with_merged_refs(handle, extra_refs)
+                            .await
+                        {
+                            Ok(d) => d,
+                            Err(err) => {
+                                drop(swarm);
+                                let to_resume = Self::prepare_rollback_paused_records(
+                                    &paused_records,
+                                    self.is_draining(),
+                                );
+                                drop(agent_guards);
+                                for rec in to_resume {
+                                    self.spawn_session_driver(rec);
+                                }
+                                return Err(map_core_err(err));
+                            }
+                        };
+                        if !force && dirty.unmerged_commits > 0 {
+                            drop(swarm);
+                            let to_resume = Self::prepare_rollback_paused_records(
+                                &paused_records,
+                                self.is_draining(),
+                            );
+                            drop(agent_guards);
+                            for rec in to_resume {
+                                self.spawn_session_driver(rec);
+                            }
+                            return Err(map_core_err(CoreError::DirtyWorkspace {
+                                path: handle.path.clone(),
+                                reason: format!(
+                                    "subtree member '{name}' has {} uncommitted file(s), {} unmerged commit(s); salvage preserves uncommitted files/patches only (merge commits first or pass force=true with salvage=true)",
+                                    dirty.uncommitted_files.len(),
+                                    dirty.unmerged_commits
+                                ),
+                            }));
+                        }
+                        if dirty.has_uncommitted_work() {
+                            match self.workspace.salvage(handle).await {
+                                Ok(report) => {
+                                    salvage_reports.insert(name.clone(), report);
+                                    effective_force = true;
+                                }
+                                Err(err) => {
+                                    drop(swarm);
+                                    let to_resume = Self::prepare_rollback_paused_records(
+                                        &paused_records,
+                                        self.is_draining(),
+                                    );
+                                    drop(agent_guards);
+                                    for rec in to_resume {
+                                        self.spawn_session_driver(rec);
+                                    }
+                                    return Err(map_core_err(err));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let kill_result = swarm
-                .kill_worker_subtree(requester, root_member, force)
+                .kill_worker_subtree(requester, root_member, effective_force)
                 .await;
             drop(swarm);
 
@@ -1414,10 +1661,19 @@ impl DaemonState {
             .iter()
             .find(|m| m.name == root_member)
             .cloned();
-        Ok(json!({
+        let mut out = json!({
             "member": root_killed,
             "killed_members": killed_members,
-        }))
+        });
+        if !salvage_reports.is_empty()
+            && let Some(obj) = out.as_object_mut()
+        {
+            if let Some(root_report) = salvage_reports.get(root_member) {
+                obj.insert("salvage_report".to_owned(), json!(root_report));
+            }
+            obj.insert("salvage_reports".to_owned(), json!(salvage_reports));
+        }
+        Ok(out)
     }
 
     pub(crate) async fn rpc_board_post(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {

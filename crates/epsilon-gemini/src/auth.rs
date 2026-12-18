@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -65,6 +66,10 @@ const OAUTH2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Total request timeout for OAuth2 token exchange HTTP requests (proposed operational default).
 const OAUTH2_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default execution timeout for `gcloud auth application-default print-access-token`
+/// (proposed operational default matching `OAUTH2_REQUEST_TIMEOUT`).
+const DEFAULT_GCLOUD_ADC_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Async provider of OAuth2 bearer access tokens for Vertex AI authentication (ADR 0009).
 #[async_trait]
 pub trait TokenProvider: Send + Sync + fmt::Debug {
@@ -121,6 +126,7 @@ impl TokenProvider for StaticTokenProvider {
 pub struct GcloudAdcTokenProvider {
     program: String,
     args: Vec<String>,
+    timeout: Duration,
 }
 
 impl Default for GcloudAdcTokenProvider {
@@ -139,6 +145,7 @@ impl GcloudAdcTokenProvider {
                 "application-default".to_owned(),
                 "print-access-token".to_owned(),
             ],
+            timeout: DEFAULT_GCLOUD_ADC_TIMEOUT,
         }
     }
 
@@ -150,20 +157,46 @@ impl GcloudAdcTokenProvider {
         Self {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
+            timeout: DEFAULT_GCLOUD_ADC_TIMEOUT,
         }
+    }
+
+    /// Override the bounded execution timeout for the token helper command.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
 #[async_trait]
 impl TokenProvider for GcloudAdcTokenProvider {
     async fn access_token(&self) -> CoreResult<String> {
-        let output = Command::new(&self.program)
-            .args(&self.args)
-            .output()
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let child = cmd.spawn().map_err(|err| {
+            CoreError::Model(format!(
+                "failed to invoke '{}' for Vertex AI ADC token: {err}",
+                self.program
+            ))
+        })?;
+
+        let output = tokio::time::timeout(self.timeout, child.wait_with_output())
             .await
+            .map_err(|_| {
+                CoreError::Model(format!(
+                    "Vertex AI ADC token command '{}' timed out after {}ms",
+                    self.program,
+                    self.timeout.as_millis()
+                ))
+            })?
             .map_err(|err| {
                 CoreError::Model(format!(
-                    "failed to invoke '{}' for Vertex AI ADC token: {err}",
+                    "failed waiting on '{}' for Vertex AI ADC token: {err}",
                     self.program
                 ))
             })?;
