@@ -1144,6 +1144,7 @@ impl DaemonState {
             let _ = tx.send(Err(CoreError::InvalidState(retire_reason.clone())));
         }
         drop(agent_guard);
+        self.cleanup_session_tmp(&killed.session_id);
 
         // 7. Cancel any active schedules owned by the retired worker.
         {

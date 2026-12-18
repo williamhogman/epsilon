@@ -277,3 +277,54 @@ fn e2e_read_fail_closed_on_images_binaries_dirs_missing_and_bad_ranges() {
     let out = run_epsilon_read(&["--around", "0", txt.to_str().unwrap()]);
     assert!(!out.status.success());
 }
+
+#[test]
+fn cli_read_hashline_output_feeds_directly_into_epsilon_patch_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("demo.rs");
+    fs::write(&file, "fn greet() -> &'static str {\n    \"hello\"\n}\n").expect("write demo.rs");
+
+    // 1. Read with `epsilon read --hashline`
+    let read_out = run_epsilon_read(&["--hashline", file.to_str().unwrap()]);
+    assert!(
+        read_out.status.success(),
+        "read stderr: {}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
+    let stdout = String::from_utf8(read_out.stdout).expect("utf8");
+    let line2 = stdout.lines().nth(1).expect("line 2 present");
+    let anchor2 = line2.split('|').next().expect("line:hash anchor");
+    assert!(anchor2.starts_with("2:"), "unexpected anchor: {anchor2}");
+
+    // 2. Feed emitted anchor straight into `epsilon patch --stdin --json`
+    let patch_spec = format!(
+        "FILE: {}\nREPLACE {anchor2}\n    \"world\"\nEND\n",
+        file.display()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_epsilon"))
+        .args(["patch", "--stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn epsilon patch");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(patch_spec.as_bytes())
+        .expect("write patch stdin");
+    let patch_out = child.wait_with_output().expect("wait epsilon patch");
+    assert!(
+        patch_out.status.success(),
+        "patch failed: {}",
+        String::from_utf8_lossy(&patch_out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&patch_out.stdout).expect("json report");
+    assert_eq!(report["patched"][0]["match_tiers"][0], "hashline_anchor");
+    let updated = fs::read_to_string(&file).expect("read updated demo.rs");
+    assert_eq!(updated, "fn greet() -> &'static str {\n    \"world\"\n}\n");
+}

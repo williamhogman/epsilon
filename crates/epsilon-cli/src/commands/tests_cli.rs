@@ -2785,16 +2785,12 @@ fn read_cli_parses_all_flags_short_forms_and_tail_range() {
     ] {
         assert!(
             help.contains(expected),
-fn cli_parses_swarm_spawn_alias_ephemeral_and_wait_flags() {
-=======
             "epsilon read help missing '{expected}':\n{help}"
         );
     }
 }
 
 #[test]
-fn cli_parses_swarm_spawn_alias_ephemeral_and_wait_flags() {
-=======
 fn cli_parses_swarm_spawn_alias_ephemeral_and_wait_flags() {
     // 1. `epsilon swarm spawn ...` aliases `SwarmCommands::Add`
     let spawned = Cli::try_parse_from([
