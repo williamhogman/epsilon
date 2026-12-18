@@ -1104,15 +1104,19 @@ impl AgentLoop {
             };
         }
 
+        let segment_cap = self
+            .config
+            .bash_tail_max_bytes
+            .min(MAX_STREAMED_SEGMENT_BYTES);
         let (out_tx, mut out_rx) = futures::channel::mpsc::unbounded::<BashOutputEvent>();
         let run_fut = async {
             let tx = out_tx;
             self.deps.process.run_bash(req, Some(tx)).await
         };
         let drain_fut = async {
-            let mut streamed = String::new();
+            let mut streamed = BoundedStreamAccumulator::new(segment_cap, segment_cap);
             while let Some(ev) = out_rx.next().await {
-                streamed.push_str(&ev.chunk);
+                streamed.push_chunk(&ev.chunk);
                 self.emit(DaemonEvent::BashOutputChunk {
                     session_id: self.session_id.clone(),
                     call_id: call.id.clone(),
@@ -1121,9 +1125,10 @@ impl AgentLoop {
                     chunk: ev.chunk,
                 });
             }
+            streamed.finalize();
             streamed
         };
-        let (run_res, streamed_full) = futures::future::join(run_fut, drain_fut).await;
+        let (run_res, streamed) = futures::future::join(run_fut, drain_fut).await;
 
         let res = match run_res {
             Ok(res) => res,
@@ -1192,17 +1197,19 @@ impl AgentLoop {
             ));
         }
 
-        let full_output = if streamed_full.len() > res.tail_output.len() {
-            streamed_full
+        let use_streamed = streamed.total_bytes() > res.tail_output.len();
+        let total_output_len = if use_streamed {
+            streamed.total_bytes()
         } else {
-            res.tail_output.clone()
+            res.tail_output.len()
         };
+        let exceeded_cap = total_output_len > self.config.bash_tail_max_bytes;
+        let was_truncated = res.truncated || exceeded_cap || streamed.dropped_middle();
 
-        let exceeded_cap = full_output.len() > self.config.bash_tail_max_bytes;
-        let was_truncated = res.truncated || exceeded_cap;
-
-        let spilled_log_path = if was_truncated {
-            match res.spilled_log_path {
+        let (spilled_log_path, bounded_output, used_head_tail) = if use_streamed
+            && streamed.dropped_middle()
+        {
+            let spilled_log_path = match res.spilled_log_path {
                 Some(existing) => Some(existing),
                 None => {
                     let safe_session = sanitize_filename_component(self.session_id.as_str());
@@ -1211,22 +1218,53 @@ impl AgentLoop {
                         &self.config.spilled_log_dir,
                         &format!("{safe_session}-{safe_call}.log"),
                     );
+                    let (fallback_body, _) = streamed
+                        .format_head_tail(streamed.buffered_bytes().saturating_add(128), None);
                     self.deps
                         .fs
-                        .write_bytes(&path, full_output.as_bytes())
+                        .write_bytes(&path, fallback_body.as_bytes())
                         .await?;
                     Some(path)
                 }
-            }
+            };
+            let (bounded, used_ht) = streamed
+                .format_head_tail(self.config.bash_tail_max_bytes, spilled_log_path.as_deref());
+            (spilled_log_path, bounded, used_ht)
         } else {
-            res.spilled_log_path
-        };
+            let full_output = if use_streamed {
+                streamed.into_contiguous()
+            } else {
+                res.tail_output.clone()
+            };
 
-        let (bounded_output, _, used_head_tail) = truncate_head_tail_utf8_inner(
-            &full_output,
-            self.config.bash_tail_max_bytes,
-            spilled_log_path.as_deref(),
-        );
+            let spilled_log_path = if was_truncated {
+                match res.spilled_log_path {
+                    Some(existing) => Some(existing),
+                    None => {
+                        let safe_session = sanitize_filename_component(self.session_id.as_str());
+                        let safe_call = sanitize_filename_component(&call.id);
+                        let path = join_posix_path(
+                            &self.config.spilled_log_dir,
+                            &format!("{safe_session}-{safe_call}.log"),
+                        );
+                        self.deps
+                            .fs
+                            .write_bytes(&path, full_output.as_bytes())
+                            .await?;
+                        Some(path)
+                    }
+                }
+            } else {
+                res.spilled_log_path
+            };
+
+            let (bounded, _, used_ht) = truncate_head_tail_utf8_inner(
+                &full_output,
+                self.config.bash_tail_max_bytes,
+                spilled_log_path.as_deref(),
+            );
+            (spilled_log_path, bounded, used_ht)
+        };
 
         let base_output = if used_head_tail {
             bounded_output
@@ -1245,7 +1283,9 @@ impl AgentLoop {
             None => base_output,
         };
 
-        let is_error = res.cancelled || res.exit_code.is_some_and(|code| code != 0);
+        // Fail closed: any foreground command that was cancelled, exited with a non-zero
+        // status, or terminated without an exit code (e.g. killed by a signal) is an error.
+        let is_error = res.cancelled || res.exit_code != Some(0);
 
         Ok((
             ToolResult {
@@ -1631,6 +1671,168 @@ fn truncate_head_tail_utf8_inner(
     out.push_str(&text[tail_start..]);
     debug_assert!(out.len() <= max_bytes);
     (out, true, true)
+}
+
+/// Upper bound on each head/tail segment buffered in memory while draining live foreground
+/// `bash` output chunks (`S0.2`), preventing noisy subprocesses from OOMing the daemon while
+/// `OsProcessRunner` spills the full lossless log to disk.
+const MAX_STREAMED_SEGMENT_BYTES: usize = 256 * 1024;
+
+/// Memory-bounded head+tail accumulator for live foreground `bash` chunks.
+///
+/// Guarantees total in-memory bytes stay strictly `O(head_cap + tail_cap)` regardless of how
+/// many megabytes a subprocess streams, while preserving exact lossless output when small and
+/// exact head + omitted byte count + tail when truncated.
+struct BoundedStreamAccumulator {
+    head_cap: usize,
+    tail_cap: usize,
+    head: String,
+    head_complete: bool,
+    tail: String,
+    total_bytes: usize,
+    dropped_middle: bool,
+}
+
+impl BoundedStreamAccumulator {
+    fn new(head_cap: usize, tail_cap: usize) -> Self {
+        Self {
+            head_cap,
+            tail_cap,
+            head: String::new(),
+            head_complete: head_cap == 0,
+            tail: String::new(),
+            total_bytes: 0,
+            dropped_middle: false,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+
+        if !self.head_complete {
+            let remaining = self.head_cap.saturating_sub(self.head.len());
+            if chunk.len() <= remaining {
+                self.head.push_str(chunk);
+                if self.head.len() == self.head_cap {
+                    self.head_complete = true;
+                }
+                return;
+            }
+            let mut split = remaining;
+            while split > 0 && !chunk.is_char_boundary(split) {
+                split -= 1;
+            }
+            self.head.push_str(&chunk[..split]);
+            self.head_complete = true;
+            self.push_tail(&chunk[split..]);
+            return;
+        }
+
+        self.push_tail(chunk);
+    }
+
+    fn push_tail(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if self.tail_cap == 0 {
+            self.dropped_middle = true;
+            return;
+        }
+        if s.len() >= self.tail_cap {
+            if !self.tail.is_empty() || s.len() > self.tail_cap {
+                self.dropped_middle = true;
+            }
+            let (suffix, _) = truncate_tail_utf8(s, self.tail_cap);
+            self.tail.clear();
+            self.tail.push_str(suffix);
+            return;
+        }
+        self.tail.push_str(s);
+        if self.tail.len() > self.tail_cap {
+            self.dropped_middle = true;
+            if self.tail.len() > self.tail_cap.saturating_mul(2) {
+                self.compact_tail();
+            }
+        }
+    }
+
+    fn compact_tail(&mut self) {
+        if self.tail.len() > self.tail_cap {
+            let mut start = self.tail.len() - self.tail_cap;
+            while start < self.tail.len() && !self.tail.is_char_boundary(start) {
+                start += 1;
+            }
+            self.tail.drain(..start);
+        }
+    }
+
+    fn finalize(&mut self) {
+        self.compact_tail();
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.head.len().saturating_add(self.tail.len())
+    }
+
+    fn dropped_middle(&self) -> bool {
+        self.dropped_middle
+    }
+
+    fn into_contiguous(mut self) -> String {
+        self.head.push_str(&self.tail);
+        self.head
+    }
+
+    fn format_head_tail(&self, max_bytes: usize, spilled_log_path: Option<&str>) -> (String, bool) {
+        let format_marker = |omitted: usize| -> String {
+            match spilled_log_path {
+                Some(path) => format!("\n... [{omitted} bytes omitted; full log: {path}] ...\n"),
+                None => format!("\n... [{omitted} bytes omitted] ...\n"),
+            }
+        };
+
+        let max_marker_len = format_marker(self.total_bytes).len();
+        if max_bytes <= max_marker_len {
+            let (tail, _) = truncate_tail_utf8(&self.tail, max_bytes);
+            return (tail.to_owned(), false);
+        }
+
+        let content_budget = max_bytes - max_marker_len;
+        let head_budget = content_budget / 4;
+        let tail_budget = content_budget - head_budget;
+
+        let mut head_end = head_budget.min(self.head.len());
+        while head_end > 0 && !self.head.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+
+        let (tail_slice, _) = truncate_tail_utf8(&self.tail, tail_budget);
+
+        if head_end == 0 || tail_slice.is_empty() {
+            let (tail, _) = truncate_tail_utf8(&self.tail, max_bytes);
+            return (tail.to_owned(), false);
+        }
+
+        let omitted = self
+            .total_bytes
+            .saturating_sub(head_end)
+            .saturating_sub(tail_slice.len());
+        let marker = format_marker(omitted);
+        let mut out = String::with_capacity(head_end + marker.len() + tail_slice.len());
+        out.push_str(&self.head[..head_end]);
+        out.push_str(&marker);
+        out.push_str(tail_slice);
+        debug_assert!(out.len() <= max_bytes);
+        (out, true)
+    }
 }
 
 /// Result of loading an append-only session JSONL log with trailing-line quarantine
@@ -2815,5 +3017,287 @@ mod tests {
         let reparsed = SessionTree::from_jsonl(&persisted)
             .expect("reloaded + repaired JSONL must parse cleanly");
         assert_eq!(reparsed.len(), 4);
+    }
+
+    #[test]
+    fn bounded_stream_accumulator_caps_ram_and_preserves_head_tail_and_utf8() {
+        let cap = 1024;
+        let mut acc = BoundedStreamAccumulator::new(cap, cap);
+
+        // Head with multi-byte UTF-8 characters.
+        acc.push_chunk("HEAD_🦀_START\n");
+        // Stream 4 MiB of noisy middle chunks (1024 chunks of 4 KiB each).
+        let mid_chunk = "M".repeat(4096);
+        for _ in 0..1024 {
+            acc.push_chunk(&mid_chunk);
+            assert!(
+                acc.buffered_bytes() <= cap * 3,
+                "in-memory buffer must stay strictly bounded during streaming, got {}",
+                acc.buffered_bytes()
+            );
+        }
+        // Tail with multi-byte UTF-8 characters.
+        acc.push_chunk("\nTAIL_中_END");
+        acc.finalize();
+
+        let expected_total = "HEAD_🦀_START\n".len() + 1024 * 4096 + "\nTAIL_中_END".len();
+        assert_eq!(acc.total_bytes(), expected_total);
+        assert!(acc.dropped_middle());
+        assert!(
+            acc.buffered_bytes() <= cap * 2,
+            "finalized buffer must stay <= 2*cap, got {}",
+            acc.buffered_bytes()
+        );
+
+        let (formatted, used_head_tail) = acc.format_head_tail(512, Some("/logs/huge.log"));
+        assert!(used_head_tail);
+        assert!(formatted.len() <= 512);
+        assert!(formatted.starts_with("HEAD_🦀_START\n"));
+        assert!(formatted.ends_with("\nTAIL_中_END"));
+        assert!(formatted.contains("bytes omitted; full log: /logs/huge.log] ..."));
+    }
+
+    #[test]
+    fn execute_bash_bounds_streamed_output_and_marks_signal_or_missing_exit_as_error() {
+        use std::collections::VecDeque;
+
+        struct ScriptedModel(std::sync::Mutex<VecDeque<Vec<CoreResult<ModelStreamEvent>>>>);
+        #[async_trait::async_trait]
+        impl ModelClient for ScriptedModel {
+            async fn stream_turn(
+                &self,
+                _req: crate::seams::ModelRequest,
+            ) -> CoreResult<crate::seams::ModelEventStream> {
+                let events = self.0.lock().unwrap().pop_front().unwrap_or_else(|| {
+                    vec![Ok(ModelStreamEvent::Done {
+                        usage: None,
+                        finish_reason: Some("STOP".to_owned()),
+                    })]
+                });
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        struct ScriptedProcess(
+            std::sync::Mutex<VecDeque<(Vec<String>, crate::seams::BashRunResult)>>,
+        );
+        #[async_trait::async_trait]
+        impl ProcessRunner for ScriptedProcess {
+            async fn run_bash(
+                &self,
+                _req: crate::seams::BashRunRequest,
+                output_tx: Option<futures::channel::mpsc::UnboundedSender<BashOutputEvent>>,
+            ) -> CoreResult<crate::seams::BashRunResult> {
+                let (chunks, res) = self.0.lock().unwrap().pop_front().expect("scripted run");
+                if let Some(tx) = output_tx {
+                    for chunk in chunks {
+                        let _ = tx.unbounded_send(BashOutputEvent {
+                            channel: epsilon_proto::StreamChannel::Stdout,
+                            chunk,
+                        });
+                    }
+                }
+                Ok(res)
+            }
+            async fn spawn_background(
+                &self,
+                _req: crate::seams::BashRunRequest,
+            ) -> CoreResult<epsilon_proto::TaskInfo> {
+                Err(CoreError::Io("unused".to_owned()))
+            }
+            async fn task_status(
+                &self,
+                _task_id: &epsilon_proto::TaskId,
+            ) -> CoreResult<epsilon_proto::TaskInfo> {
+                Err(CoreError::Io("unused".to_owned()))
+            }
+            async fn send_input(
+                &self,
+                _task_id: &epsilon_proto::TaskId,
+                _input: &str,
+            ) -> CoreResult<()> {
+                Err(CoreError::Io("unused".to_owned()))
+            }
+            async fn kill_task(&self, _task_id: &epsilon_proto::TaskId) -> CoreResult<()> {
+                Err(CoreError::Io("unused".to_owned()))
+            }
+            async fn cancel_foreground(
+                &self,
+                _session_id: &epsilon_proto::SessionId,
+            ) -> CoreResult<bool> {
+                Ok(false)
+            }
+        }
+
+        // 4 bash calls: huge streamed output (exit 0), SIGKILL (137), missing exit_code (None), exit 2.
+        let mut huge_chunks = Vec::with_capacity(514);
+        huge_chunks.push("HUGE_HEAD_MARKER\n".to_owned());
+        let filler = "x".repeat(4096);
+        for _ in 0..512 {
+            huge_chunks.push(filler.clone());
+        }
+        huge_chunks.push("\nHUGE_TAIL_MARKER".to_owned());
+
+        let process = Arc::new(ScriptedProcess(std::sync::Mutex::new(VecDeque::from([
+            (
+                huge_chunks,
+                crate::seams::BashRunResult {
+                    exit_code: Some(0),
+                    tail_output: "\nHUGE_TAIL_MARKER".to_owned(),
+                    truncated: true,
+                    spilled_log_path: Some("/logs/os-spilled-huge.log".to_owned()),
+                    backgrounded_task: None,
+                    cancelled: false,
+                    direnv_notice: None,
+                },
+            ),
+            (
+                vec!["[process terminated by signal 9 (SIGKILL); exit code 137]\n".to_owned()],
+                crate::seams::BashRunResult {
+                    exit_code: Some(137),
+                    tail_output: "[process terminated by signal 9 (SIGKILL); exit code 137]\n"
+                        .to_owned(),
+                    truncated: false,
+                    spilled_log_path: None,
+                    backgrounded_task: None,
+                    cancelled: false,
+                    direnv_notice: None,
+                },
+            ),
+            (
+                vec![],
+                crate::seams::BashRunResult {
+                    exit_code: None,
+                    tail_output: "terminated by signal".to_owned(),
+                    truncated: false,
+                    spilled_log_path: None,
+                    backgrounded_task: None,
+                    cancelled: false,
+                    direnv_notice: None,
+                },
+            ),
+            (
+                vec![],
+                crate::seams::BashRunResult {
+                    exit_code: Some(2),
+                    tail_output: "bad arg".to_owned(),
+                    truncated: false,
+                    spilled_log_path: None,
+                    backgrounded_task: None,
+                    cancelled: false,
+                    direnv_notice: None,
+                },
+            ),
+        ]))));
+
+        let model = Arc::new(ScriptedModel(std::sync::Mutex::new(VecDeque::from([
+            vec![
+                Ok(ModelStreamEvent::ToolCall(ToolCall {
+                    id: "call-huge".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: serde_json::json!({ "command": "cat huge" }),
+                    thought_signature: None,
+                })),
+                Ok(ModelStreamEvent::ToolCall(ToolCall {
+                    id: "call-sigkill".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: serde_json::json!({ "command": "kill -9 $$" }),
+                    thought_signature: None,
+                })),
+                Ok(ModelStreamEvent::ToolCall(ToolCall {
+                    id: "call-none-exit".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: serde_json::json!({ "command": "sig-none" }),
+                    thought_signature: None,
+                })),
+                Ok(ModelStreamEvent::ToolCall(ToolCall {
+                    id: "call-exit2".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: serde_json::json!({ "command": "exit 2" }),
+                    thought_signature: None,
+                })),
+                Ok(ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ],
+            vec![
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "done".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ],
+        ]))));
+
+        let fs = Arc::new(StubFs::default());
+        let deps = AgentRuntimeDeps {
+            clock: Arc::new(StubClock),
+            rng: Arc::new(StubRng(std::sync::atomic::AtomicU64::new(1))),
+            fs,
+            process,
+            model,
+        };
+        let mut cfg =
+            AgentLoopConfig::new("/sess.jsonl", "/repo", "/state/logs", "/state/daemon.sock");
+        cfg.bash_tail_max_bytes = 512;
+
+        let mut agent = futures::executor::block_on(AgentLoop::create(
+            deps,
+            cfg,
+            Some(epsilon_proto::SessionId::from("sess-s02")),
+            "proj-s02",
+            epsilon_proto::ModelConfig::new("gemini-3.1-pro-preview"),
+            None,
+        ))
+        .expect("create agent");
+
+        futures::executor::block_on(
+            agent.submit_prompt("run checks", epsilon_proto::PromptMode::Normal),
+        )
+        .expect("submit prompt");
+
+        let results: Vec<ToolResult> = agent
+            .tree()
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match &e.kind {
+                EntryKind::ToolResult(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 4);
+
+        // 0: Huge streamed output (exit 0) preserves head, tail, and OS spilled log path.
+        assert!(!results[0].is_error);
+        assert_eq!(results[0].exit_code, Some(0));
+        assert_eq!(
+            results[0].spilled_log_path.as_deref(),
+            Some("/logs/os-spilled-huge.log")
+        );
+        assert!(results[0].output.len() <= 512);
+        assert!(results[0].output.starts_with("HUGE_HEAD_MARKER\n"));
+        assert!(results[0].output.ends_with("\nHUGE_TAIL_MARKER"));
+        assert!(
+            results[0]
+                .output
+                .contains("bytes omitted; full log: /logs/os-spilled-huge.log] ...")
+        );
+
+        // 1: SIGKILL (137) -> is_error = true.
+        assert!(results[1].is_error);
+        assert_eq!(results[1].exit_code, Some(137));
+
+        // 2: Missing exit code (None, non-backgrounded, non-cancelled) -> fail-closed is_error = true.
+        assert!(results[2].is_error);
+        assert_eq!(results[2].exit_code, None);
+
+        // 3: Non-zero exit code (2) -> is_error = true.
+        assert!(results[3].is_error);
+        assert_eq!(results[3].exit_code, Some(2));
     }
 }

@@ -25,7 +25,7 @@ pub use files::{
     GeminiFile, GeminiFileState, ListFilesResponse, UploadFileMetadata, UploadFileRequest,
 };
 pub use models::{GeminiModelInfo, ListModelsResponse, MAX_MODEL_LIST_PAGES};
-pub use sse::{SseFrame, SseParser};
+pub use sse::{MAX_SSE_EVENT_BYTES, SseFrame, SseParser};
 pub use wire::{
     EmptyObject, GenerateContentRequest, GenerateContentResponse, GenerationConfig,
     SYNTHETIC_CALL_ID_PREFIX, StreamChunkConverter, ThinkingConfig, WireApiError,
