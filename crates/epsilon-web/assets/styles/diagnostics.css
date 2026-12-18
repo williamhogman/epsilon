@@ -3,6 +3,8 @@
    Unified Warm Paper Light Mode & Deep Obsidian Dark Mode semantic tokens.
    ============================================================================ */
 
+/* WUI-P0-01: Render Diagnostics backdrop & drawer immediately at opacity: 1
+   so live WS/DOM updates never reset them to opacity: 0. */
 .eps-diag-backdrop {
   position: fixed;
   inset: 0;
@@ -10,10 +12,11 @@
   background: var(--bg-overlay);
   display: flex;
   justify-content: flex-end;
-  animation: eps-diag-fade-in var(--dur-base) var(--ease-out);
+  opacity: 1;
 }
 
-.eps-diagnostics-drawer {
+.eps-diagnostics-drawer,
+.eps-diag-drawer {
   width: min(620px, 100vw);
   height: 100%;
   background: var(--bg-surface);
@@ -23,7 +26,7 @@
   flex-direction: column;
   color: var(--text-primary);
   font-family: var(--font-sans);
-  animation: eps-diag-slide-in var(--dur-base) var(--ease-out);
+  opacity: 1;
 }
 
 /* Sticky Drawer Header */
@@ -461,7 +464,7 @@
   gap: 6px;
   padding-left: 15px;
   font-size: 11.5px;
-  color: var(--status-error);
+  color: var(--status-error-text, var(--status-error));
 }
 
 .eps-diag-peer-error-msg {
@@ -531,7 +534,7 @@
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--status-error);
+  color: var(--status-error-text, var(--status-error));
 }
 
 .eps-diag-callout-msg {
@@ -560,7 +563,7 @@
 }
 
 .eps-diag-mode-ask {
-  color: var(--status-warn);
+  color: var(--status-warn-text, var(--status-warn));
   background: var(--bg-subtle);
   background: color-mix(in srgb, var(--status-warn) 13%, transparent);
   border-color: color-mix(in srgb, var(--status-warn) 30%, var(--border-subtle));
@@ -766,7 +769,7 @@
   font-weight: 600;
   padding: 1px 7px;
   border-radius: var(--radius-pill);
-  color: var(--status-error);
+  color: var(--status-error-text, var(--status-error));
   background: var(--bg-subtle);
   background: color-mix(in srgb, var(--status-error) 11%, transparent);
   border: 1px solid color-mix(in srgb, var(--status-error) 24%, var(--border-subtle));
@@ -790,26 +793,6 @@
 }
 
 /* Animations */
-@keyframes eps-diag-fade-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
-@keyframes eps-diag-slide-in {
-  from {
-    opacity: 0;
-    transform: translateX(18px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
 @keyframes eps-diag-spin {
   to {
     transform: rotate(360deg);
@@ -818,7 +801,8 @@
 
 /* Responsive Narrow Viewports */
 @media (max-width: 640px) {
-  .eps-diagnostics-drawer {
+  .eps-diagnostics-drawer,
+  .eps-diag-drawer {
     width: 100vw;
     border-left: none;
   }
@@ -828,7 +812,7 @@
   }
 
   .eps-diag-body {
-    padding: 12px 14px 24px;
+    padding: 12px 14px max(24px, env(safe-area-inset-bottom));
   }
 
   .eps-diag-card {
@@ -837,6 +821,11 @@
 
   .eps-diag-peer-details {
     padding-left: 0;
+  }
+
+  .eps-diag-btn,
+  .eps-diag-icon-btn {
+    min-height: 40px;
   }
 }
 
@@ -862,8 +851,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .eps-diag-backdrop,
-  .eps-diagnostics-drawer,
   .eps-diag-spinner {
     animation: none;
   }

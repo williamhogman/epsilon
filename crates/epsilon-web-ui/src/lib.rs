@@ -1226,9 +1226,19 @@ mod tests {
                 | "open_branches_modal"
                 | "open_tasks_modal"
                 | "refresh_agents"
-                | "load_older_entries" => {
+                | "load_older_entries"
+                | "load_more_board"
+                | "toggle_reflections"
+                | "toggle_agents_retired"
+                | "dismiss_completed_tasks" => {
                     json!({ "type": tag })
                 }
+                "set_agents_filter" => json!({ "type": tag, "query": "coord" }),
+                "set_agents_status_filter" => json!({ "type": tag, "status": "active" }),
+                "set_board_urgent" => json!({ "type": tag, "urgent": true }),
+                "set_model_popover_open" => json!({ "type": tag, "open": true }),
+                "set_tasks_filter" => json!({ "type": tag, "filter": "failed" }),
+                "toggle_task_log" => json!({ "type": tag, "task_id": "task-1" }),
                 "prefetch_session" => json!({ "type": tag, "session_id": "sess-1" }),
                 "switch_swarm_tab" => json!({ "type": tag, "tab": "board" }),
                 "fork_branch" => json!({ "type": tag, "target_id": "e1" }),
@@ -1429,18 +1439,18 @@ mod tests {
         assert_eq!(state.board_messages.len(), 50);
         assert_eq!(state.selected_swarm_member.as_deref(), Some("coord-a"));
 
-        // Refreshing the SAME Swarm A should preserve board messages and tail from seq 50.
+        // Refreshing the SAME Swarm A should preserve board messages and list from seq 50.
         state.handle_ui_event(UiEvent::RefreshSwarm, &mut transport);
         let refresh_reqs = transport.drain_outgoing_requests();
         let refresh_tail = refresh_reqs
             .iter()
-            .find(|r| r.method == "board.tail")
-            .expect("board.tail on refresh");
+            .find(|r| r.method == "board.list")
+            .expect("board.list on refresh");
         assert_eq!(refresh_tail.params["since_seq"], json!(50));
         assert_eq!(state.board_messages.len(), 50);
 
         // Switching to Swarm B MUST clear board_messages, swarm_roster, and selected_swarm_member,
-        // and request `board.tail` with `since_seq: 0`.
+        // and request `board.list` with `since_seq: 0`.
         state.handle_ui_event(
             UiEvent::OpenSwarm {
                 swarm_id: "swarm-b".to_owned(),
@@ -1456,8 +1466,8 @@ mod tests {
         let switch_reqs = transport.drain_outgoing_requests();
         let tail_req = switch_reqs
             .iter()
-            .find(|r| r.method == "board.tail")
-            .expect("board.tail on switch");
+            .find(|r| r.method == "board.list")
+            .expect("board.list on switch");
         assert_eq!(tail_req.params["swarm_id"], json!("swarm-b"));
         assert_eq!(tail_req.params["since_seq"], json!(0));
         assert!(!state.render_app_html().contains("Swarm A message #1"));

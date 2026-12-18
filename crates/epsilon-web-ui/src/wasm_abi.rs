@@ -245,6 +245,10 @@ impl WasmHostBridge {
         self.state.set_info_banner(
             "Zero-Knowledge Rendezvous paired (SwarmKey held strictly in WASM memory).",
         );
+        self.state.dirty_mask |= crate::state::DIRTY_MODAL
+            | crate::state::DIRTY_SHELL
+            | crate::state::DIRTY_HEADER
+            | crate::state::DIRTY_SIDEBAR;
         Ok(())
     }
 

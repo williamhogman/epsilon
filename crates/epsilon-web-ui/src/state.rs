@@ -8,14 +8,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use epsilon_proto::{
     AgentKind, AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, AssistantPart, BashArgs,
-    BoardMessage, CoreTool, CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope,
-    EventScope, GatewayNodeSnapshot, InboundPolicyConfig, InboxItemKind, InboxProjectionItem,
-    InboxProjectionSnapshot, InboxTier, InboxTierCounts, MemberState, MeshGatewaySnapshot,
-    ModelConfig, NodeHealthState, NodeTrustTier, PeerId, PeerRecord, ProjectRecord, ProjectSlug,
-    PromptMode, RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame, SessionEntry, SessionId,
-    SessionMeta, SessionState, SignedNodeCert, StreamChannel, SwarmId, SwarmMember, SwarmRoster,
-    SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult,
-    TransportPath, UserAgentRecord, ViewImageArgs, WorkspaceMode,
+    BoardEntry, BoardEntryKind, BoardMessage, CoreTool, CrossNodeBudgetSummary, DaemonEvent,
+    EntryId, EntryKind, EventEnvelope, EventScope, GatewayNodeSnapshot, InboundPolicyConfig,
+    InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts,
+    MemberState, MeshGatewaySnapshot, ModelConfig, NodeHealthState, NodeTrustTier, PeerId,
+    PeerRecord, ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest, RpcResponse,
+    ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, SignedNodeCert, StreamChannel,
+    SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState,
+    ThinkingLevel, TokenUsage, ToolCall, ToolResult, TransportPath, UserAgentRecord, ViewImageArgs,
+    WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,6 +33,151 @@ use crate::transport::{
 
 /// Default model identifier displayed before a session snapshot arrives (`[D37]`, `[D51]`).
 pub const DEFAULT_MODEL_NAME: &str = "gemini-4-neon";
+
+/// Default number of latest Swarm Board messages rendered before "Load earlier" (`WUI-P0-04`).
+pub const DEFAULT_BOARD_VISIBLE_LIMIT: usize = 40;
+
+/// Canonical definition of an active swarm member (`WUI-P1-02`): `Working | Waiting`.
+pub fn is_member_active(state: MemberState) -> bool {
+    matches!(state, MemberState::Working | MemberState::Waiting)
+}
+
+/// Sanitize raw daemon / provider / proxy error messages before surfacing them in the
+/// status banner or diagnostics error log (`WUI-P1-06`, `WUI-P1-20`).
+///
+/// - Replaces raw HTML error pages (`<!DOCTYPE`, `<html`, `<body`) with a concise notice.
+/// - Truncates raw 64-character hex `PeerId`s to an 8-char prefix (`abc12345…`).
+/// - Strips internal `rpcpx-...` proxy correlation IDs.
+pub fn sanitize_error_message(msg: &str) -> String {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("<!doctype") || lower.contains("<html") || lower.contains("<body") {
+        return "Provider HTTP error (HTML response omitted)".to_owned();
+    }
+
+    // 1. Strip internal `rpcpx-<alnum/dash/underscore>` correlation IDs
+    let mut no_rpcpx = String::with_capacity(trimmed.len());
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"rpcpx-") {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'-');
+            if prev_ok {
+                i += 6;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        let ch = trimmed[i..].chars().next().unwrap_or(' ');
+        no_rpcpx.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // 2. Truncate raw 64-char hex PeerIds to 8-char prefix + ellipsis (`abc12345…`)
+    let mut out = String::with_capacity(no_rpcpx.len());
+    let b2 = no_rpcpx.as_bytes();
+    let mut j = 0;
+    while j < b2.len() {
+        if b2[j].is_ascii_hexdigit() {
+            let start = j;
+            while j < b2.len() && b2[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            let run = &no_rpcpx[start..j];
+            let prev_ok = start == 0 || !b2[start - 1].is_ascii_alphanumeric();
+            let next_ok = j == b2.len() || !b2[j].is_ascii_alphanumeric();
+            if run.len() == 64 && prev_ok && next_ok {
+                out.push_str(&run[..8]);
+                out.push('…');
+            } else {
+                out.push_str(run);
+            }
+        } else {
+            let ch = no_rpcpx[j..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            j += ch.len_utf8();
+        }
+    }
+
+    // Collapse empty parens or double whitespace left behind by stripped `rpcpx-...` IDs.
+    let collapsed = out
+        .replace("()", "")
+        .replace("( )", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    const MAX_ERR_CHARS: usize = 512;
+    if collapsed.chars().count() > MAX_ERR_CHARS {
+        let prefix: String = collapsed.chars().take(MAX_ERR_CHARS).collect();
+        format!("{prefix}…")
+    } else {
+        collapsed
+    }
+}
+
+/// Enriched Board v2 message metadata view preserving `kind`, `thread_id`, `delegated_by`,
+/// and `ts_ms` alongside legacy `BoardMessage` fields (`WUI-P0-15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardMessageView {
+    pub seq: u64,
+    pub swarm_id: SwarmId,
+    pub from: String,
+    pub delegated_by: Option<String>,
+    pub mentions: Vec<String>,
+    pub body: String,
+    pub ts_ms: u64,
+    pub kind: BoardEntryKind,
+    pub thread_id: Option<String>,
+    pub reply_to: Option<String>,
+    pub is_resolved: bool,
+}
+
+impl From<&BoardMessage> for BoardMessageView {
+    fn from(msg: &BoardMessage) -> Self {
+        Self {
+            seq: msg.seq,
+            swarm_id: msg.swarm_id.clone(),
+            from: msg.from.clone(),
+            delegated_by: msg.delegated_by.clone(),
+            mentions: msg.mentions.clone(),
+            body: msg.body.clone(),
+            ts_ms: msg.ts_ms,
+            kind: BoardEntryKind::Message,
+            thread_id: None,
+            reply_to: None,
+            is_resolved: false,
+        }
+    }
+}
+
+impl BoardMessageView {
+    pub fn from_entry(entry: &BoardEntry, is_resolved: bool) -> Self {
+        Self {
+            seq: entry.seq,
+            swarm_id: entry.swarm_id.clone(),
+            from: entry.from.clone(),
+            delegated_by: entry.delegated_by.clone(),
+            mentions: entry.mentions.clone(),
+            body: entry.body.clone(),
+            ts_ms: entry.ts_ms,
+            kind: entry.kind,
+            thread_id: entry.thread_id.clone(),
+            reply_to: entry.reply_to.clone(),
+            is_resolved,
+        }
+    }
+}
 
 /// Sensible fallback models shown in the header dropdown when `models.list` is empty or offline.
 pub const FALLBACK_MODELS: &[&str] = &[
@@ -331,6 +477,7 @@ pub struct QueuedPromptChip {
 pub struct ThoughtBlockState {
     pub text: String,
     pub collapsed: bool,
+    pub user_toggled: bool,
 }
 
 /// Dirty-region bitmask flags so the JS host patches ONLY mutated DOM islands (`DOM-1`/`DOM-5`).
@@ -654,11 +801,14 @@ enum PendingRequest {
     SessionCreate,
     SessionOpen {
         session_id: SessionId,
-        nav_gen: u64,
+        req_seq: u64,
         is_prefetch: bool,
         is_prepend: bool,
     },
-    SessionTree(SessionId),
+    SessionTree {
+        session_id: SessionId,
+        req_seq: u64,
+    },
     SwitchBranch {
         session_id: SessionId,
         target_id: EntryId,
@@ -667,6 +817,10 @@ enum PendingRequest {
     SwarmCreate,
     SwarmStatus(SwarmId),
     BoardTail(SwarmId),
+    BoardList {
+        swarm_id: SwarmId,
+        since_seq: u64,
+    },
     ProjectList,
     UserAgentStatus,
     UserAgentInit,
@@ -681,7 +835,7 @@ enum PendingRequest {
         method: String,
         target_session_id: Option<SessionId>,
         target_swarm_id: Option<SwarmId>,
-        nav_gen: u64,
+        req_seq: u64,
     },
     InboxList,
     InboxApprove {
@@ -732,12 +886,13 @@ impl PendingRequest {
             Self::SessionList => "session.list",
             Self::SessionCreate => "session.create",
             Self::SessionOpen { .. } => "session.open",
-            Self::SessionTree(_) => "session.tree",
+            Self::SessionTree { .. } => "session.tree",
             Self::SwitchBranch { .. } => "session.switch_branch",
             Self::SwarmList => "swarm.list",
             Self::SwarmCreate => "swarm.create",
             Self::SwarmStatus(_) => "swarm.status",
             Self::BoardTail(_) => "board.tail",
+            Self::BoardList { .. } => "board.list",
             Self::ProjectList => "project.list",
             Self::UserAgentStatus => "user_agent.status",
             Self::UserAgentInit => "user_agent.init",
@@ -817,10 +972,11 @@ impl PendingRequest {
             ),
             Self::SessionList
             | Self::SessionOpen { .. }
-            | Self::SessionTree(_)
+            | Self::SessionTree { .. }
             | Self::SwarmList
             | Self::SwarmStatus(_)
             | Self::BoardTail(_)
+            | Self::BoardList { .. }
             | Self::ProjectList
             | Self::UserAgentStatus
             | Self::ModelsList
@@ -876,6 +1032,10 @@ pub struct WebUiState {
     pub swarm_roster: Option<SwarmRoster>,
     pub selected_swarm_member: Option<String>,
     pub board_messages: Vec<BoardMessage>,
+    /// Enriched Board v2 message metadata indexed by `seq` (`WUI-P0-15`).
+    pub board_message_views: BTreeMap<u64, BoardMessageView>,
+    /// Number of latest board posts rendered before `"Load earlier"` (`WUI-P0-04`).
+    pub board_visible_limit: usize,
     pub board_cards: Vec<WebCardView>,
     pub inbox_cards: Vec<WebCardView>,
     pub unread_mentions_by_swarm: BTreeMap<SwarmKey, BTreeMap<String, usize>>,
@@ -934,10 +1094,44 @@ pub struct WebUiState {
     pub oldest_entry_id: Option<EntryId>,
     /// True while an initial cold `session.open` is in flight (prevents empty-hero flash).
     pub session_loading: bool,
+    /// True while initial swarm status / board load is in flight (`WUI-P0-07`).
+    pub swarm_loading: bool,
+    /// True while initial Attention Inbox load is in flight (`WUI-P0-07`).
+    pub inbox_loading: bool,
+    /// Optimistic provisional title shown while cold `session.open` is in flight (`WUI-P0-07`).
+    pub pending_session_title: Option<String>,
     /// True while `LoadOlderEntries` is in flight.
     pub loading_older_entries: bool,
-    /// Monotonic navigation generation counter guarding against stale out-of-order responses (`NET-2`).
-    nav_gen: u64,
+    /// Monotonic session-open sequence counter guarding against stale out-of-order responses (`WUI-P0-06`).
+    pub session_open_seq: u64,
+    /// Last-visited member session per swarm key string so `SwitchSwarmTab::Chat` stays in-swarm (`WUI-P0-06`).
+    pub last_swarm_session: BTreeMap<String, SessionId>,
+    /// Whether `EventScope::Global` is already subscribed on the current WS connection (`WUI-P0-15`).
+    global_subscribed: bool,
+    /// True after a disconnect/reconnect drop until `Connected` completes `resubscribe_after_reconnect`.
+    needs_resubscribe: bool,
+    /// Active subscribed scopes on the current WS connection (`WUI-P0-15`).
+    subscribed_scopes: BTreeSet<EventScope>,
+    /// Sidebar toggle showing collapsed `self-reflect` background sessions (`WUI-P0-08`).
+    pub show_reflections: bool,
+    /// Agents-tab retired worker toggle, decoupled from sidebar `show_retired_workers` (`WUI-P1-09`).
+    pub agents_show_retired: bool,
+    /// Instant client-side search filter for the Swarm Agents tab (`WUI-P1-09`).
+    pub agents_filter: String,
+    /// Status filter chip for the Swarm Agents tab (`"all"`, `"active"`, `"working"`, `"waiting"`, `"retired"`).
+    pub agents_status_filter: String,
+    /// Board composer `Urgent` toggle persisted across partial re-renders (`WUI-P0-01`).
+    pub board_urgent: bool,
+    /// Model selector popover open state persisted across re-renders (`WUI-P0-01`, `WUI-P1-13`).
+    pub model_popover_open: bool,
+    /// Pending composer prompt submission mode (`WUI-P1-13`).
+    pub pending_prompt_mode: PromptMode,
+    /// Completed/failed task IDs dismissed by the user in the Tasks modal (`WUI-P1-03`).
+    pub dismissed_task_ids: BTreeSet<String>,
+    /// Active filter tab inside the Background Tasks modal (`"all"`, `"running"`, `"failed"`, `"exited"`).
+    pub tasks_filter: String,
+    /// Task IDs whose inline log preview is expanded inside the Tasks modal (`WUI-P1-03`).
+    pub expanded_task_log_ids: BTreeSet<String>,
     /// Bounded LRU cache of hydrated session transcripts (`NET-2`).
     session_cache: BTreeMap<SessionId, CachedSessionTranscript>,
     session_cache_order: VecDeque<SessionId>,
@@ -996,6 +1190,8 @@ impl WebUiState {
             swarm_roster: None,
             selected_swarm_member: None,
             board_messages: Vec::new(),
+            board_message_views: BTreeMap::new(),
+            board_visible_limit: DEFAULT_BOARD_VISIBLE_LIMIT,
             board_cards: Vec::new(),
             inbox_cards: Vec::new(),
             unread_mentions_by_swarm: BTreeMap::new(),
@@ -1047,8 +1243,25 @@ impl WebUiState {
             has_older_entries: false,
             oldest_entry_id: None,
             session_loading: false,
+            swarm_loading: false,
+            inbox_loading: false,
+            pending_session_title: None,
             loading_older_entries: false,
-            nav_gen: 0,
+            session_open_seq: 0,
+            last_swarm_session: BTreeMap::new(),
+            global_subscribed: false,
+            needs_resubscribe: false,
+            subscribed_scopes: BTreeSet::new(),
+            show_reflections: false,
+            agents_show_retired: false,
+            agents_filter: String::new(),
+            agents_status_filter: "all".to_owned(),
+            board_urgent: false,
+            model_popover_open: false,
+            pending_prompt_mode: PromptMode::Normal,
+            dismissed_task_ids: BTreeSet::new(),
+            tasks_filter: "all".to_owned(),
+            expanded_task_log_ids: BTreeSet::new(),
             session_cache: BTreeMap::new(),
             session_cache_order: VecDeque::new(),
             in_flight_prefetches: BTreeSet::new(),
@@ -1148,7 +1361,8 @@ impl WebUiState {
     }
 
     pub(crate) fn set_error_banner(&mut self, msg: impl Into<String>) {
-        self.status_banner = Some(msg.into());
+        let sanitized = sanitize_error_message(&msg.into());
+        self.status_banner = Some(sanitized);
         self.status_banner_is_error = true;
     }
 
@@ -1377,6 +1591,126 @@ impl WebUiState {
         )
     }
 
+    /// True whenever the UI is currently viewing a remote session or remote swarm (`WUI-P0-13`).
+    pub fn is_viewing_remote(&self) -> bool {
+        self.remote_session_view.is_some() || self.active_swarm_host_peer.is_some()
+    }
+
+    /// True whenever the active swarm belongs to a remote paired peer (`WUI-P0-13`).
+    pub fn is_remote_swarm(&self) -> bool {
+        self.active_swarm_host_peer.is_some()
+    }
+
+    /// Stable string slug for the currently active modal (`WUI-P0-01`).
+    pub fn active_modal_slug(&self) -> &'static str {
+        match self.active_modal {
+            ActiveModal::None => "none",
+            ActiveModal::NewSession => "new_session",
+            ActiveModal::NewSwarm => "new_swarm",
+            ActiveModal::PromoteSession => "promote_session",
+            ActiveModal::PairMobile => "pair_mobile",
+            ActiveModal::CommandPalette => "palette",
+            ActiveModal::Branches => "branches",
+            ActiveModal::Tasks => "tasks",
+            ActiveModal::SpawnAgent => "spawn_agent",
+            ActiveModal::ReconcileBranch => "reconcile_branch",
+        }
+    }
+
+    /// Look up enriched Board v2 metadata (`kind`, `thread_id`, `delegated_by`, `ts_ms`) by `seq`.
+    pub fn board_message_view(&self, seq: u64) -> Option<&BoardMessageView> {
+        self.board_message_views.get(&seq)
+    }
+
+    /// Count active (`Working | Waiting`) members in `key` using the unified [`is_member_active`] rule (`WUI-P1-02`).
+    pub fn swarm_active_member_count(&self, key: &SwarmKey) -> usize {
+        self.swarm_rosters
+            .get(key)
+            .or_else(|| {
+                self.swarm_roster
+                    .as_ref()
+                    .filter(|_| self.active_swarm_key().as_ref() == Some(key))
+            })
+            .map(|r| {
+                r.members
+                    .values()
+                    .filter(|m| is_member_active(m.state))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn swarm_key_storage_id(key: &SwarmKey) -> String {
+        match &key.host_peer {
+            Some(peer) => format!("{}:{}", peer.as_str(), key.swarm_id.as_str()),
+            None => key.swarm_id.as_str().to_owned(),
+        }
+    }
+
+    fn session_belongs_to_swarm(&self, sid: &SessionId, key: &SwarmKey) -> bool {
+        let roster = self.swarm_rosters.get(key).or_else(|| {
+            self.swarm_roster.as_ref().filter(|r| {
+                r.swarm_id == key.swarm_id && self.active_swarm_key().as_ref() == Some(key)
+            })
+        });
+        roster.is_some_and(|r| r.members.values().any(|m| &m.session_id == sid))
+    }
+
+    fn pick_default_swarm_member(&self, key: &SwarmKey) -> Option<String> {
+        let roster = self.swarm_rosters.get(key).or_else(|| {
+            self.swarm_roster.as_ref().filter(|r| {
+                r.swarm_id == key.swarm_id && self.active_swarm_key().as_ref() == Some(key)
+            })
+        })?;
+        let storage_key = Self::swarm_key_storage_id(key);
+        if let Some(last_sid) = self.last_swarm_session.get(&storage_key)
+            && let Some(member) = roster.members.values().find(|m| &m.session_id == last_sid)
+        {
+            return Some(member.name.clone());
+        }
+        if roster.members.contains_key("coordinator") {
+            return Some("coordinator".to_owned());
+        }
+        if let Some(active) = roster.members.values().find(|m| is_member_active(m.state)) {
+            return Some(active.name.clone());
+        }
+        roster.members.keys().next().cloned()
+    }
+
+    fn sync_swarm_member_count(&mut self, key: &SwarmKey, member_count: usize) {
+        if let Some(summary) = self.swarms.iter_mut().find(|s| s.key() == *key) {
+            summary.member_count = member_count;
+        }
+    }
+
+    fn guard_remote_mutation(&mut self) -> bool {
+        if self.is_viewing_remote() {
+            self.set_info_banner("Read-only remote view — mutations are disabled");
+            return true;
+        }
+        false
+    }
+
+    fn provisional_title_for_session(&self, sid: &SessionId) -> Option<String> {
+        if self.is_user_agent_session(sid) {
+            return Some("Chief of Staff".to_owned());
+        }
+        if let Some(s) = self.sessions.iter().find(|s| &s.session_id == sid) {
+            return Some(
+                s.title
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| sid.as_str().to_owned()),
+            );
+        }
+        for (key, roster) in &self.swarm_rosters {
+            if let Some(member) = roster.members.values().find(|m| &m.session_id == sid) {
+                return Some(format!("{} / {}", key.swarm_id, member.name));
+            }
+        }
+        Some(sid.as_str().to_owned())
+    }
+
     /// True ONLY when viewing a remote proxy session whose host peer is not writable.
     pub fn is_remote_session_read_only(&self) -> bool {
         self.remote_session_view
@@ -1424,6 +1758,12 @@ impl WebUiState {
     /// `mesh.gateway.snapshot`, `inbox.list`, `mesh.list`).
     pub fn bootstrap<T: WebTransport>(&mut self, transport: &mut T) {
         self.initial_remote_gateway_refreshed = false;
+        if self.inbox_projection.items.is_empty()
+            && self.inbox_approvals.is_empty()
+            && self.inbox_cards.is_empty()
+        {
+            self.inbox_loading = true;
+        }
         let _ = self.dispatch_action(WebAction::ListSessions, transport);
         let _ = self.dispatch_action(WebAction::ListSwarms, transport);
         let _ = self.dispatch_action(WebAction::ListProjects, transport);
@@ -1475,11 +1815,31 @@ impl WebUiState {
             UiEvent::PrefetchSession { .. } => Some(DIRTY_NONE),
             UiEvent::OpenSession { .. } => {
                 if self.active_view == WebView::Transcript {
-                    Some(DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER)
+                    Some(DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER | DIRTY_SIDEBAR)
                 } else {
-                    Some(DIRTY_WORKSPACE | DIRTY_SIDEBAR)
+                    Some(DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER)
                 }
             }
+            UiEvent::LoadMoreBoard
+            | UiEvent::ToggleAgentsRetired
+            | UiEvent::SetAgentsFilter { .. }
+            | UiEvent::SetAgentsStatusFilter { .. } => Some(DIRTY_WORKSPACE),
+            UiEvent::ToggleReflections => Some(DIRTY_SIDEBAR),
+            UiEvent::SetBoardUrgent { .. } | UiEvent::SetModelPopoverOpen { .. } => {
+                Some(DIRTY_NONE)
+            }
+            UiEvent::SetPromptMode { .. } => Some(DIRTY_COMPOSER),
+            UiEvent::DismissCompletedTasks => Some(DIRTY_HEADER | DIRTY_MODAL),
+            UiEvent::SetTasksFilter { .. } | UiEvent::ToggleTaskLog { .. } => Some(DIRTY_MODAL),
+            UiEvent::ConnectionChanged { .. } => Some(
+                DIRTY_HEADER
+                    | DIRTY_SHELL
+                    | if self.diagnostics_open {
+                        DIRTY_DIAGNOSTICS
+                    } else {
+                        DIRTY_NONE
+                    },
+            ),
             _ => None,
         };
 
@@ -1496,7 +1856,9 @@ impl WebUiState {
             UiEvent::SwitchView { view } => match view {
                 WebView::Tree => {
                     self.active_modal = ActiveModal::Branches;
-                    if let Some(session_id) = self.active_session_id.clone() {
+                    if !self.is_viewing_remote()
+                        && let Some(session_id) = self.active_session_id.clone()
+                    {
                         let _ = self.dispatch_action(WebAction::OpenTree { session_id }, transport);
                     }
                 }
@@ -1510,6 +1872,14 @@ impl WebUiState {
                 }
                 WebView::Inbox => {
                     self.active_view = WebView::Inbox;
+                    self.remote_session_view = None;
+                    self.active_swarm_host_peer = None;
+                    if self.inbox_projection.items.is_empty()
+                        && self.inbox_approvals.is_empty()
+                        && self.inbox_cards.is_empty()
+                    {
+                        self.inbox_loading = true;
+                    }
                     let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
                 }
                 WebView::Sessions => {
@@ -1541,8 +1911,7 @@ impl WebUiState {
                 // or between Attention Inbox and Transcript when no swarm is active.
                 self.inspector_open = false;
                 if self.active_view == WebView::Swarm && self.swarm_tab == SwarmTab::Board {
-                    self.active_view = WebView::Transcript;
-                    self.swarm_tab = SwarmTab::Chat;
+                    self.switch_active_swarm_to_chat(transport);
                 } else if self.active_swarm_key().is_some() {
                     self.active_view = WebView::Swarm;
                     self.swarm_tab = SwarmTab::Board;
@@ -1554,6 +1923,14 @@ impl WebUiState {
                     self.active_view = WebView::Transcript;
                 } else {
                     self.active_view = WebView::Inbox;
+                    self.remote_session_view = None;
+                    self.active_swarm_host_peer = None;
+                    if self.inbox_projection.items.is_empty()
+                        && self.inbox_approvals.is_empty()
+                        && self.inbox_cards.is_empty()
+                    {
+                        self.inbox_loading = true;
+                    }
                     let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
                 }
             }
@@ -1575,7 +1952,9 @@ impl WebUiState {
                     }
                     InspectorTab::Tree => {
                         self.active_modal = ActiveModal::Branches;
-                        if let Some(session_id) = self.active_session_id.clone() {
+                        if !self.is_viewing_remote()
+                            && let Some(session_id) = self.active_session_id.clone()
+                        {
                             let _ =
                                 self.dispatch_action(WebAction::OpenTree { session_id }, transport);
                         }
@@ -1587,6 +1966,14 @@ impl WebUiState {
                     }
                     InspectorTab::Inbox => {
                         self.active_view = WebView::Inbox;
+                        self.remote_session_view = None;
+                        self.active_swarm_host_peer = None;
+                        if self.inbox_projection.items.is_empty()
+                            && self.inbox_approvals.is_empty()
+                            && self.inbox_cards.is_empty()
+                        {
+                            self.inbox_loading = true;
+                        }
                         let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
                     }
                 }
@@ -1594,13 +1981,21 @@ impl WebUiState {
             UiEvent::OpenInbox => {
                 self.active_view = WebView::Inbox;
                 self.active_modal = ActiveModal::None;
+                self.remote_session_view = None;
+                self.active_swarm_host_peer = None;
+                if self.inbox_projection.items.is_empty()
+                    && self.inbox_approvals.is_empty()
+                    && self.inbox_cards.is_empty()
+                {
+                    self.inbox_loading = true;
+                }
                 let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
             }
             UiEvent::SwitchSwarmTab { tab } => {
                 self.swarm_tab = tab;
                 match tab {
                     SwarmTab::Chat => {
-                        self.active_view = WebView::Transcript;
+                        self.switch_active_swarm_to_chat(transport);
                     }
                     SwarmTab::Board => {
                         self.active_view = WebView::Swarm;
@@ -1611,20 +2006,27 @@ impl WebUiState {
                     }
                     SwarmTab::Agents => {
                         self.active_view = WebView::Swarm;
-                        let sw = self.active_swarm_id.clone();
-                        let _ =
-                            self.dispatch_action(WebAction::AgentTree { swarm_id: sw }, transport);
+                        if !self.is_remote_swarm() {
+                            let sw = self.active_swarm_id.clone();
+                            let _ = self
+                                .dispatch_action(WebAction::AgentTree { swarm_id: sw }, transport);
+                        }
                         self.refresh_active_swarm_key(transport);
                     }
                 }
             }
             UiEvent::OpenBranchesModal => {
                 self.active_modal = ActiveModal::Branches;
-                if let Some(session_id) = self.active_session_id.clone() {
+                if !self.is_viewing_remote()
+                    && let Some(session_id) = self.active_session_id.clone()
+                {
                     let _ = self.dispatch_action(WebAction::OpenTree { session_id }, transport);
                 }
             }
             UiEvent::ForkBranch { target_id } => {
+                if self.guard_remote_mutation() {
+                    return;
+                }
                 let target = EntryId::from(target_id);
                 self.selected_tree_entry = Some(target.clone());
                 self.active_modal = ActiveModal::None;
@@ -1656,16 +2058,47 @@ impl WebUiState {
                 }
             }
             UiEvent::OpenUserAgent => {
+                self.save_active_session_to_cache();
+                self.session_open_seq = self.session_open_seq.wrapping_add(1);
                 self.remote_session_view = None;
+                self.active_swarm_host_peer = None;
+                self.queued_prompts.clear();
                 if let Some(ua) = self.user_agent.clone() {
                     self.active_view = WebView::Transcript;
-                    let _ = self.dispatch_action(
-                        WebAction::OpenSession {
-                            session_id: ua.session_id,
-                        },
-                        transport,
-                    );
+                    if let Some(cached_seq) = self.try_hydrate_from_cache(&ua.session_id) {
+                        self.pending_session_title = None;
+                        let scope = EventScope::Session(ua.session_id);
+                        let after_seq = cached_seq.max(self.after_seq(&scope));
+                        let _ = self.dispatch_action(
+                            WebAction::Subscribe {
+                                scope,
+                                after_seq: Some(after_seq),
+                            },
+                            transport,
+                        );
+                    } else {
+                        self.active_session_id = Some(ua.session_id.clone());
+                        self.session_meta = None;
+                        self.session_state = SessionState::Idle;
+                        self.transcript.clear();
+                        self.tree_entries.clear();
+                        self.rendered_entry_ids.clear();
+                        self.session_total_entries = 0;
+                        self.has_older_entries = false;
+                        self.oldest_entry_id = None;
+                        self.pending_session_title = Some("Chief of Staff".to_owned());
+                        self.session_loading = true;
+                        self.bump_transcript_version();
+                        let _ = self.dispatch_action(
+                            WebAction::OpenSession {
+                                session_id: ua.session_id,
+                            },
+                            transport,
+                        );
+                    }
                 } else {
+                    self.pending_session_title = Some("Chief of Staff".to_owned());
+                    self.session_loading = true;
                     let _ = self.dispatch_action(
                         WebAction::UserAgentInit {
                             server_id: "local".to_owned(),
@@ -1682,6 +2115,9 @@ impl WebUiState {
                 let _ = self.dispatch_action(WebAction::ListTasks { session_id: None }, transport);
             }
             UiEvent::KillTask { task_id } => {
+                if self.guard_remote_mutation() {
+                    return;
+                }
                 let _ = self.dispatch_action(
                     WebAction::KillTask {
                         task_id: TaskId::from(task_id),
@@ -1690,10 +2126,14 @@ impl WebUiState {
                 );
             }
             UiEvent::SetModelName { model } => {
+                if self.guard_remote_mutation() {
+                    return;
+                }
                 let trimmed = model.trim();
                 if trimmed.is_empty() {
                     return;
                 }
+                self.model_popover_open = false;
                 let mut next = self.model_config.clone();
                 next.model = trimmed.to_owned();
                 self.model_config = next.clone();
@@ -1708,6 +2148,10 @@ impl WebUiState {
                 }
             }
             UiEvent::SetThinkingLevel { level } => {
+                if self.guard_remote_mutation() {
+                    return;
+                }
+                self.model_popover_open = false;
                 let mut next = self.model_config.clone();
                 next.thinking_level = level;
                 self.model_config = next.clone();
@@ -1722,6 +2166,9 @@ impl WebUiState {
                 }
             }
             UiEvent::ToggleToolFlag { tool } => {
+                if self.guard_remote_mutation() {
+                    return;
+                }
                 let mut google_search = None;
                 let mut url_context = None;
                 let mut code_execution = None;
@@ -1763,6 +2210,9 @@ impl WebUiState {
                 }
             }
             UiEvent::CompactSession { focus } => {
+                if self.guard_remote_mutation() {
+                    return;
+                }
                 if let Some(session_id) = self.active_session_id.clone() {
                     let _ = self.dispatch_action(
                         WebAction::CompactSession { session_id, focus },
@@ -1773,6 +2223,10 @@ impl WebUiState {
                 }
             }
             UiEvent::OpenModal { modal } => {
+                if modal == ActiveModal::SpawnAgent && self.is_viewing_remote() {
+                    self.set_info_banner("Read-only remote view — mutations are disabled");
+                    return;
+                }
                 self.active_modal = modal;
                 match modal {
                     ActiveModal::CommandPalette => {
@@ -1780,7 +2234,9 @@ impl WebUiState {
                         self.palette_selected_index = 0;
                     }
                     ActiveModal::Branches => {
-                        if let Some(session_id) = self.active_session_id.clone() {
+                        if !self.is_viewing_remote()
+                            && let Some(session_id) = self.active_session_id.clone()
+                        {
                             let _ =
                                 self.dispatch_action(WebAction::OpenTree { session_id }, transport);
                         }
@@ -1811,6 +2267,10 @@ impl WebUiState {
                 skills,
                 workspace_mode,
             } => {
+                if self.guard_remote_mutation() {
+                    self.active_modal = ActiveModal::None;
+                    return;
+                }
                 let ws = workspace_path.trim();
                 if ws.is_empty() {
                     self.set_info_banner("Workspace path is required.");
@@ -1855,6 +2315,10 @@ impl WebUiState {
                 swarm_id,
                 project,
             } => {
+                if self.guard_remote_mutation() {
+                    self.active_modal = ActiveModal::None;
+                    return;
+                }
                 let clean_title = title.trim();
                 let clean_repo = base_repo_path.trim();
                 if clean_title.is_empty() || clean_repo.is_empty() {
@@ -1943,6 +2407,7 @@ impl WebUiState {
             }
             UiEvent::SetPromptMode { mode } => {
                 self.composer_mode = mode;
+                self.pending_prompt_mode = mode;
             }
             UiEvent::SubmitPrompt { text, mode } => {
                 let trimmed = text.trim();
@@ -1965,7 +2430,7 @@ impl WebUiState {
                         return;
                     }
                     let effective_mode = if self.is_session_busy() && mode == PromptMode::Normal {
-                        match self.composer_mode {
+                        match self.pending_prompt_mode {
                             PromptMode::Steer => PromptMode::Steer,
                             PromptMode::FollowUp | PromptMode::Normal => PromptMode::FollowUp,
                         }
@@ -1973,6 +2438,7 @@ impl WebUiState {
                         mode
                     };
                     self.composer_text.clear();
+                    self.bump_composer_text_version();
                     self.slash_selected_index = 0;
                     self.clear_banner();
                     let _ = self.dispatch_action(
@@ -1987,6 +2453,10 @@ impl WebUiState {
                         },
                         transport,
                     );
+                    return;
+                }
+                if self.active_swarm_host_peer.is_some() {
+                    self.set_info_banner("Read-only remote view — mutations are disabled");
                     return;
                 }
                 if let Some(session_id) = self.active_session_id.clone() {
@@ -2032,8 +2502,12 @@ impl WebUiState {
                             },
                             transport,
                         );
+                    } else {
+                        self.set_info_banner("Read-only remote view — mutations are disabled");
                     }
-                } else if let Some(session_id) = self.active_session_id.clone() {
+                } else if !self.guard_remote_mutation()
+                    && let Some(session_id) = self.active_session_id.clone()
+                {
                     self.queued_prompts.clear();
                     let _ = self.dispatch_action(WebAction::CancelTurn { session_id }, transport);
                 }
@@ -2054,6 +2528,7 @@ impl WebUiState {
                     self.transcript.get_mut(turn_index)
                     && let Some(thought) = &mut turn.thought
                 {
+                    thought.user_toggled = true;
                     thought.collapsed = !thought.collapsed;
                 }
                 self.bump_transcript_version();
@@ -2062,6 +2537,9 @@ impl WebUiState {
                 self.selected_tree_entry = Some(EntryId::from(entry_id));
             }
             UiEvent::SwitchBranch { target_id } => {
+                if self.guard_remote_mutation() {
+                    return;
+                }
                 let target = EntryId::from(target_id);
                 self.selected_tree_entry = Some(target.clone());
                 if let Some(session_id) = self.active_session_id.clone() {
@@ -2078,18 +2556,34 @@ impl WebUiState {
                 }
             }
             UiEvent::RefreshTree => {
-                if let Some(session_id) = self.active_session_id.clone() {
+                if !self.is_viewing_remote()
+                    && let Some(session_id) = self.active_session_id.clone()
+                {
                     let _ = self.dispatch_action(WebAction::OpenTree { session_id }, transport);
                 }
             }
             UiEvent::OpenSession { session_id } => {
                 let sid = SessionId::from(session_id);
                 self.save_active_session_to_cache();
-                self.nav_gen = self.nav_gen.wrapping_add(1);
+                self.session_open_seq = self.session_open_seq.wrapping_add(1);
                 self.remote_session_view = None;
+                self.active_swarm_host_peer = None;
                 self.active_view = WebView::Transcript;
                 self.queued_prompts.clear();
+                // Record last-visited session if this session belongs to a known local swarm.
+                if let Some(sw_key) = self
+                    .swarm_rosters
+                    .iter()
+                    .find(|(k, r)| {
+                        k.host_peer.is_none() && r.members.values().any(|m| m.session_id == sid)
+                    })
+                    .map(|(k, _)| k.clone())
+                {
+                    self.last_swarm_session
+                        .insert(Self::swarm_key_storage_id(&sw_key), sid.clone());
+                }
                 if let Some(cached_seq) = self.try_hydrate_from_cache(&sid) {
+                    self.pending_session_title = None;
                     // Frame-0 cache hit: subscribe incrementally with explicit `Some(after_seq)`
                     // (including `Some(0)`) so events `1..N` emitted after caching are never dropped.
                     let scope = EventScope::Session(sid);
@@ -2102,6 +2596,7 @@ impl WebUiState {
                         transport,
                     );
                 } else {
+                    let provisional_title = self.provisional_title_for_session(&sid);
                     self.active_session_id = Some(sid.clone());
                     self.session_meta = None;
                     self.session_state = SessionState::Idle;
@@ -2111,6 +2606,7 @@ impl WebUiState {
                     self.session_total_entries = 0;
                     self.has_older_entries = false;
                     self.oldest_entry_id = None;
+                    self.pending_session_title = provisional_title;
                     self.session_loading = true;
                     self.bump_transcript_version();
                     let _ =
@@ -2163,6 +2659,7 @@ impl WebUiState {
             } => {
                 let sw = SwarmId::from(swarm_id);
                 let key = self.resolve_swarm_key(&sw, host_peer);
+                let switching = self.active_swarm_key().as_ref() != Some(&key);
                 self.active_view = WebView::Swarm;
                 self.swarm_tab = SwarmTab::Board;
                 self.inspector_open = false;
@@ -2170,8 +2667,12 @@ impl WebUiState {
                 if let Some(remote_peer) = key.host_peer.clone()
                     && self.is_remote_peer(&remote_peer)
                 {
+                    // Clear any remote session banner from another peer when switching swarm boards (`WUI-P0-13`).
+                    self.remote_session_view = None;
                     self.switch_active_swarm_key(key.clone());
                     self.swarm_roster = self.swarm_rosters.get(&key).cloned();
+                    self.swarm_loading = switching
+                        || (self.board_messages.is_empty() && self.swarm_roster.is_none());
                     let _ = self.dispatch_action(
                         WebAction::ProxyRemoteRpc {
                             peer_id: remote_peer.clone(),
@@ -2183,13 +2684,18 @@ impl WebUiState {
                     let _ = self.dispatch_action(
                         WebAction::ProxyRemoteRpc {
                             peer_id: remote_peer,
-                            method: "board.tail".to_owned(),
+                            method: "board.list".to_owned(),
                             params: json!({ "swarm_id": sw, "since_seq": 0 }),
                         },
                         transport,
                     );
                 } else {
-                    self.switch_active_swarm_key(SwarmKey::local(sw.clone()));
+                    // Opening a local swarm MUST clear any lingering remote session read-only banner (`WUI-P0-13`).
+                    self.remote_session_view = None;
+                    let local_key = SwarmKey::local(sw.clone());
+                    self.switch_active_swarm_key(local_key);
+                    self.swarm_loading = switching
+                        || (self.board_messages.is_empty() && self.swarm_roster.is_none());
                     let _ = self.dispatch_action(WebAction::OpenSwarm { swarm_id: sw }, transport);
                 }
             }
@@ -2207,12 +2713,13 @@ impl WebUiState {
                         let _ = self.dispatch_action(
                             WebAction::ProxyRemoteRpc {
                                 peer_id: remote_peer,
-                                method: "board.tail".to_owned(),
+                                method: "board.list".to_owned(),
                                 params: json!({ "swarm_id": key.swarm_id, "since_seq": 0 }),
                             },
                             transport,
                         );
                     } else {
+                        let _ = self.dispatch_action(WebAction::ListSwarms, transport);
                         let _ = self.dispatch_action(
                             WebAction::OpenSwarm {
                                 swarm_id: key.swarm_id,
@@ -2272,32 +2779,53 @@ impl WebUiState {
                     let remote_peer = member_host_peer
                         .or_else(|| swarm_remote_peer.clone())
                         .filter(|p| self.is_remote_peer(p));
+                    let mut provisional_title = Some(name.clone());
                     if let Some(key) = key_opt {
+                        provisional_title = Some(format!("{} / {}", key.swarm_id, name));
+                        let target_key = if key
+                            .host_peer
+                            .as_ref()
+                            .is_some_and(|p| self.is_remote_peer(p))
+                        {
+                            key.clone()
+                        } else {
+                            SwarmKey::local(key.swarm_id.clone())
+                        };
+                        self.last_swarm_session
+                            .insert(Self::swarm_key_storage_id(&target_key), session_id.clone());
                         if let Some(map) = self.unread_mentions_by_swarm.get_mut(&key) {
                             map.remove(&name);
                         }
-                        if self.active_swarm_key().as_ref() != Some(&key) {
-                            let target_key = if key
-                                .host_peer
-                                .as_ref()
-                                .is_some_and(|p| self.is_remote_peer(p))
-                            {
-                                key.clone()
-                            } else {
-                                SwarmKey::local(key.swarm_id.clone())
-                            };
+                        if self.active_swarm_key().as_ref() != Some(&target_key) {
                             self.switch_active_swarm_key(target_key.clone());
                             self.swarm_roster = self.swarm_rosters.get(&target_key).cloned();
                         }
                     }
                     self.save_active_session_to_cache();
-                    self.nav_gen = self.nav_gen.wrapping_add(1);
+                    self.session_open_seq = self.session_open_seq.wrapping_add(1);
                     self.selected_swarm_member = Some(name);
                     self.active_view = WebView::Transcript;
+                    self.swarm_tab = SwarmTab::Chat;
                     self.queued_prompts.clear();
                     if let Some(peer_id) = remote_peer {
                         let node_label = self.peer_label(&peer_id);
-                        let _ = self.try_hydrate_from_cache(&session_id);
+                        let cache_hit = self.try_hydrate_from_cache(&session_id).is_some();
+                        if !cache_hit {
+                            self.active_session_id = Some(session_id.clone());
+                            self.session_meta = None;
+                            self.session_state = SessionState::Idle;
+                            self.transcript.clear();
+                            self.tree_entries.clear();
+                            self.rendered_entry_ids.clear();
+                            self.session_total_entries = 0;
+                            self.has_older_entries = false;
+                            self.oldest_entry_id = None;
+                            self.pending_session_title = provisional_title;
+                            self.session_loading = true;
+                            self.bump_transcript_version();
+                        } else {
+                            self.pending_session_title = None;
+                        }
                         self.remote_session_view = Some(RemoteSessionContext {
                             peer_id: peer_id.clone(),
                             node_label,
@@ -2318,6 +2846,7 @@ impl WebUiState {
                     } else {
                         self.remote_session_view = None;
                         if let Some(cached_seq) = self.try_hydrate_from_cache(&session_id) {
+                            self.pending_session_title = None;
                             let scope = EventScope::Session(session_id);
                             let after_seq = cached_seq.max(self.after_seq(&scope));
                             let _ = self.dispatch_action(
@@ -2337,6 +2866,7 @@ impl WebUiState {
                             self.session_total_entries = 0;
                             self.has_older_entries = false;
                             self.oldest_entry_id = None;
+                            self.pending_session_title = provisional_title;
                             self.session_loading = true;
                             self.bump_transcript_version();
                             let _ = self
@@ -2369,6 +2899,7 @@ impl WebUiState {
                             return;
                         }
                         self.board_author = sender.clone();
+                        self.board_urgent = false;
                         let _ = self.dispatch_action(
                             WebAction::ProxyRemoteRpc {
                                 peer_id: remote_peer,
@@ -2385,8 +2916,13 @@ impl WebUiState {
                         );
                         return;
                     }
+                    if self.remote_session_view.is_some() {
+                        self.set_info_banner("Read-only remote view — mutations are disabled");
+                        return;
+                    }
                     let swarm_id = key.swarm_id;
                     self.board_author = sender.clone();
+                    self.board_urgent = false;
                     let _ = self.dispatch_action(
                         WebAction::PostBoard {
                             swarm_id,
@@ -2533,6 +3069,10 @@ impl WebUiState {
                 title,
                 project,
             } => {
+                if self.guard_remote_mutation() {
+                    self.active_modal = ActiveModal::None;
+                    return;
+                }
                 let sid = session_id.as_str().trim();
                 let sw = swarm_id.as_str().trim();
                 if sid.is_empty() || sw.is_empty() {
@@ -2849,6 +3389,10 @@ impl WebUiState {
                 }
             }
             UiEvent::RefreshAgents => {
+                if self.is_remote_swarm() {
+                    self.refresh_active_swarm_key(transport);
+                    return;
+                }
                 let _ = self.dispatch_action(
                     WebAction::ListAgents {
                         swarm_id: self.active_swarm_id.clone(),
@@ -2871,6 +3415,10 @@ impl WebUiState {
                 skills,
                 title,
             } => {
+                if self.guard_remote_mutation() {
+                    self.active_modal = ActiveModal::None;
+                    return;
+                }
                 let ws = workspace_path.trim();
                 if ws.is_empty() && kind == AgentKind::Solo {
                     self.set_info_banner("Workspace path is required.");
@@ -2924,6 +3472,10 @@ impl WebUiState {
                 );
             }
             UiEvent::ReconcileBranch { strategy } => {
+                if self.guard_remote_mutation() {
+                    self.active_modal = ActiveModal::None;
+                    return;
+                }
                 let Some(notice) = self.divergent_branch.clone() else {
                     self.active_modal = ActiveModal::None;
                     return;
@@ -2989,11 +3541,17 @@ impl WebUiState {
                     self.set_info_banner(format!("Inbox item '{card_id}' not found."));
                     return;
                 };
+                self.save_active_session_to_cache();
+                self.session_open_seq = self.session_open_seq.wrapping_add(1);
                 self.composer_text = brief;
                 self.bump_composer_text_version();
                 self.remote_session_view = None;
+                self.active_swarm_host_peer = None;
                 self.active_view = WebView::Transcript;
                 if let Some(ua) = self.user_agent.clone() {
+                    self.active_session_id = Some(ua.session_id.clone());
+                    self.pending_session_title = Some("Chief of Staff".to_owned());
+                    self.session_loading = true;
                     let _ = self.dispatch_action(
                         WebAction::OpenSession {
                             session_id: ua.session_id,
@@ -3001,6 +3559,8 @@ impl WebUiState {
                         transport,
                     );
                 } else {
+                    self.pending_session_title = Some("Chief of Staff".to_owned());
+                    self.session_loading = true;
                     let _ = self.dispatch_action(
                         WebAction::UserAgentInit {
                             server_id: "local".to_owned(),
@@ -3017,6 +3577,55 @@ impl WebUiState {
                 let key = self.resolve_swarm_key(&SwarmId::from(swarm_id), host_peer);
                 if !self.show_retired_workers.remove(&key) {
                     self.show_retired_workers.insert(key);
+                }
+            }
+            UiEvent::LoadMoreBoard => {
+                self.board_visible_limit = self
+                    .board_visible_limit
+                    .saturating_add(DEFAULT_BOARD_VISIBLE_LIMIT);
+            }
+            UiEvent::ToggleReflections => {
+                self.show_reflections = !self.show_reflections;
+            }
+            UiEvent::ToggleAgentsRetired => {
+                self.agents_show_retired = !self.agents_show_retired;
+            }
+            UiEvent::SetAgentsFilter { query } => {
+                self.agents_filter = query;
+            }
+            UiEvent::SetAgentsStatusFilter { status } => {
+                let normalized = status.trim().to_ascii_lowercase();
+                self.agents_status_filter = if normalized.is_empty() {
+                    "all".to_owned()
+                } else {
+                    normalized
+                };
+            }
+            UiEvent::SetBoardUrgent { urgent } => {
+                self.board_urgent = urgent;
+            }
+            UiEvent::SetModelPopoverOpen { open } => {
+                self.model_popover_open = open;
+            }
+            UiEvent::DismissCompletedTasks => {
+                for task in &self.tasks {
+                    if task.state != TaskState::Running {
+                        self.dismissed_task_ids.insert(task.id.as_str().to_owned());
+                    }
+                }
+            }
+            UiEvent::SetTasksFilter { filter } => {
+                let normalized = filter.trim().to_ascii_lowercase();
+                self.tasks_filter = if normalized.is_empty() {
+                    "all".to_owned()
+                } else {
+                    normalized
+                };
+            }
+            UiEvent::ToggleTaskLog { task_id } => {
+                let trimmed = task_id.trim();
+                if !trimmed.is_empty() && !self.expanded_task_log_ids.remove(trimmed) {
+                    self.expanded_task_log_ids.insert(trimmed.to_owned());
                 }
             }
             UiEvent::DisconnectRendezvous => {
@@ -3052,9 +3661,15 @@ impl WebUiState {
                     ConnectionStatus::Disconnected { .. } | ConnectionStatus::Reconnecting { .. }
                 ) {
                     self.initial_remote_gateway_refreshed = false;
+                    self.global_subscribed = false;
+                    self.needs_resubscribe = true;
+                    self.subscribed_scopes.clear();
                 }
-                if matches!(status, ConnectionStatus::Connected) && was_reconnecting {
+                if matches!(status, ConnectionStatus::Connected)
+                    && (was_reconnecting || self.needs_resubscribe)
+                {
                     self.initial_remote_gateway_refreshed = false;
+                    self.needs_resubscribe = false;
                     self.resubscribe_after_reconnect(transport);
                 }
             }
@@ -3113,7 +3728,7 @@ impl WebUiState {
                 transport.enqueue_request(req)?;
             }
             WebAction::OpenSession { session_id } => {
-                let nav_gen = self.nav_gen;
+                let req_seq = self.session_open_seq;
                 let open_req = self.alloc_request(
                     "session.open",
                     json!({
@@ -3123,7 +3738,7 @@ impl WebUiState {
                     }),
                     PendingRequest::SessionOpen {
                         session_id: session_id.clone(),
-                        nav_gen,
+                        req_seq,
                         is_prefetch: false,
                         is_prepend: false,
                     },
@@ -3136,6 +3751,9 @@ impl WebUiState {
                 } else {
                     json!({ "scope": scope, "replace_session": true })
                 };
+                self.subscribed_scopes
+                    .retain(|s| !matches!(s, EventScope::Session(_)));
+                self.subscribed_scopes.insert(scope.clone());
                 let sub_req = self.alloc_request(
                     "events.subscribe",
                     sub_params,
@@ -3144,7 +3762,7 @@ impl WebUiState {
                 transport.enqueue_request(sub_req)?;
             }
             WebAction::PrefetchSession { session_id } => {
-                let nav_gen = self.nav_gen;
+                let req_seq = self.session_open_seq;
                 let open_req = self.alloc_request(
                     "session.open",
                     json!({
@@ -3154,7 +3772,7 @@ impl WebUiState {
                     }),
                     PendingRequest::SessionOpen {
                         session_id,
-                        nav_gen,
+                        req_seq,
                         is_prefetch: true,
                         is_prepend: false,
                     },
@@ -3165,7 +3783,7 @@ impl WebUiState {
                 session_id,
                 before_entry_id,
             } => {
-                let nav_gen = self.nav_gen;
+                let req_seq = self.session_open_seq;
                 let open_req = self.alloc_request(
                     "session.open",
                     json!({
@@ -3176,7 +3794,7 @@ impl WebUiState {
                     }),
                     PendingRequest::SessionOpen {
                         session_id,
-                        nav_gen,
+                        req_seq,
                         is_prefetch: false,
                         is_prepend: true,
                     },
@@ -3184,10 +3802,14 @@ impl WebUiState {
                 transport.enqueue_request(open_req)?;
             }
             WebAction::OpenTree { session_id } => {
+                let req_seq = self.session_open_seq;
                 let req = self.alloc_request(
                     "session.tree",
                     json!({ "session_id": session_id }),
-                    PendingRequest::SessionTree(session_id),
+                    PendingRequest::SessionTree {
+                        session_id,
+                        req_seq,
+                    },
                 );
                 transport.enqueue_request(req)?;
             }
@@ -3320,20 +3942,50 @@ impl WebUiState {
                 );
                 transport.enqueue_request(status_req)?;
                 let since_seq = self.board_messages.last().map(|m| m.seq).unwrap_or(0);
+                let list_req = self.alloc_request(
+                    "board.list",
+                    json!({ "swarm_id": swarm_id, "since_seq": since_seq }),
+                    PendingRequest::BoardList {
+                        swarm_id: swarm_id.clone(),
+                        since_seq,
+                    },
+                );
+                transport.enqueue_request(list_req)?;
+                let scope = EventScope::Swarm(swarm_id);
+                if self.subscribed_scopes.insert(scope.clone()) {
+                    let after_seq = self.after_seq(&scope);
+                    let sub_req = self.alloc_request(
+                        "events.subscribe",
+                        json!({ "scope": scope, "after_seq": after_seq }),
+                        PendingRequest::Subscribe(scope),
+                    );
+                    transport.enqueue_request(sub_req)?;
+                }
+            }
+            WebAction::ListBoard {
+                swarm_id,
+                since_seq,
+            } => {
+                let list_req = self.alloc_request(
+                    "board.list",
+                    json!({ "swarm_id": swarm_id, "since_seq": since_seq }),
+                    PendingRequest::BoardList {
+                        swarm_id,
+                        since_seq,
+                    },
+                );
+                transport.enqueue_request(list_req)?;
+            }
+            WebAction::TailBoard {
+                swarm_id,
+                since_seq,
+            } => {
                 let tail_req = self.alloc_request(
                     "board.tail",
                     json!({ "swarm_id": swarm_id, "since_seq": since_seq }),
-                    PendingRequest::BoardTail(swarm_id.clone()),
+                    PendingRequest::BoardTail(swarm_id),
                 );
                 transport.enqueue_request(tail_req)?;
-                let scope = EventScope::Swarm(swarm_id);
-                let after_seq = self.after_seq(&scope);
-                let sub_req = self.alloc_request(
-                    "events.subscribe",
-                    json!({ "scope": scope, "after_seq": after_seq }),
-                    PendingRequest::Subscribe(scope),
-                );
-                transport.enqueue_request(sub_req)?;
             }
             WebAction::PostBoard {
                 swarm_id,
@@ -3373,6 +4025,20 @@ impl WebUiState {
                 transport.enqueue_request(req)?;
             }
             WebAction::Subscribe { scope, after_seq } => {
+                // Never double-subscribe `EventScope::Global` on the same WS connection (`WUI-P0-15`).
+                if scope == EventScope::Global {
+                    if self.global_subscribed {
+                        return Ok(());
+                    }
+                    self.global_subscribed = true;
+                    self.subscribed_scopes.insert(EventScope::Global);
+                } else if matches!(scope, EventScope::Session(_)) {
+                    self.subscribed_scopes
+                        .retain(|s| !matches!(s, EventScope::Session(_)));
+                    self.subscribed_scopes.insert(scope.clone());
+                } else {
+                    self.subscribed_scopes.insert(scope.clone());
+                }
                 let is_session = matches!(scope, EventScope::Session(_));
                 let params = match (is_session, after_seq) {
                     (true, Some(seq)) => {
@@ -3426,7 +4092,7 @@ impl WebUiState {
                         method,
                         target_session_id,
                         target_swarm_id,
-                        nav_gen: self.nav_gen,
+                        req_seq: self.session_open_seq,
                     },
                 );
                 transport.enqueue_request(req)?;
@@ -3694,30 +4360,32 @@ impl WebUiState {
     /// When reconnecting while a session was busy, also refresh `session.open` so a turn that
     /// completed during the disconnect never leaves a stuck spinner (#242).
     pub fn resubscribe_after_reconnect<T: WebTransport>(&mut self, transport: &mut T) {
-        if let Some(session_id) = self.active_session_id.clone() {
-            let scope = EventScope::Session(session_id.clone());
-            let after_seq = Some(self.after_seq(&scope));
-            let _ = self.dispatch_action(WebAction::Subscribe { scope, after_seq }, transport);
-            if self.is_session_busy() {
-                let nav_gen = self.nav_gen;
-                let open_req = self.alloc_request(
-                    "session.open",
-                    json!({
-                        "session_id": session_id,
-                        "tail_limit": SESSION_OPEN_TAIL_LIMIT,
-                        "include_active_branch": false,
-                    }),
-                    PendingRequest::SessionOpen {
-                        session_id,
-                        nav_gen,
-                        is_prefetch: false,
-                        is_prepend: false,
-                    },
-                );
-                let _ = transport.enqueue_request(open_req);
+        if self.remote_session_view.is_none() {
+            if let Some(session_id) = self.active_session_id.clone() {
+                let scope = EventScope::Session(session_id.clone());
+                let after_seq = Some(self.after_seq(&scope));
+                let _ = self.dispatch_action(WebAction::Subscribe { scope, after_seq }, transport);
+                if self.is_session_busy() {
+                    let req_seq = self.session_open_seq;
+                    let open_req = self.alloc_request(
+                        "session.open",
+                        json!({
+                            "session_id": session_id,
+                            "tail_limit": SESSION_OPEN_TAIL_LIMIT,
+                            "include_active_branch": false,
+                        }),
+                        PendingRequest::SessionOpen {
+                            session_id,
+                            req_seq,
+                            is_prefetch: false,
+                            is_prepend: false,
+                        },
+                    );
+                    let _ = transport.enqueue_request(open_req);
+                }
+            } else {
+                let _ = self.dispatch_action(WebAction::ListSessions, transport);
             }
-        } else {
-            let _ = self.dispatch_action(WebAction::ListSessions, transport);
         }
         if let Some(key) = self.active_swarm_key().filter(|k| k.host_peer.is_none()) {
             let scope = EventScope::Swarm(key.swarm_id);
@@ -3766,7 +4434,6 @@ impl WebUiState {
                     self.bump_transcript_version();
                     self.dirty_mask |= DIRTY_STREAM_TAIL | DIRTY_COMPOSER;
                 }
-                return true;
             }
             DaemonEvent::ThoughtDelta { session_id, delta } => {
                 if self.is_active_session(&session_id) {
@@ -3778,6 +4445,7 @@ impl WebUiState {
                         turn.thought = Some(ThoughtBlockState {
                             text: delta,
                             collapsed: false,
+                            user_toggled: false,
                         });
                     }
                     if self.show_trace {
@@ -3785,7 +4453,6 @@ impl WebUiState {
                         self.dirty_mask |= DIRTY_STREAM_TAIL;
                     }
                 }
-                return true;
             }
             DaemonEvent::TurnTextDelta { session_id, delta } => {
                 if self.is_active_session(&session_id) {
@@ -3796,7 +4463,6 @@ impl WebUiState {
                     self.bump_transcript_version();
                     self.dirty_mask |= DIRTY_STREAM_TAIL;
                 }
-                return true;
             }
             DaemonEvent::TurnCompleted {
                 session_id,
@@ -3821,7 +4487,9 @@ impl WebUiState {
                                 turn.rendered_prose_html =
                                     Some(crate::markdown::render_markdown(&turn.text));
                             }
-                            if let Some(thought) = &mut turn.thought {
+                            if let Some(thought) = &mut turn.thought
+                                && !thought.user_toggled
+                            {
                                 thought.collapsed = true;
                             }
                         }
@@ -3831,7 +4499,6 @@ impl WebUiState {
                     self.dirty_mask |=
                         DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_SIDEBAR | DIRTY_COMPOSER;
                 }
-                return true;
             }
             DaemonEvent::TurnError {
                 session_id,
@@ -3843,12 +4510,17 @@ impl WebUiState {
                     self.set_error_banner(message.clone());
                     self.transcript
                         .push(WebTranscriptItem::TurnError { message });
+                    self.bump_transcript_version();
+                    self.dirty_mask |=
+                        DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER | DIRTY_SHELL;
                 }
             }
             DaemonEvent::ToolStarted { session_id, call } => {
                 if self.is_active_session(&session_id) {
                     self.session_state = SessionState::RunningTool;
                     self.push_tool_started(call);
+                    self.bump_transcript_version();
+                    self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
                 }
             }
             DaemonEvent::BashOutputChunk {
@@ -3891,6 +4563,8 @@ impl WebUiState {
                         }
                         self.transcript.push(WebTranscriptItem::BashBlock(block));
                     }
+                    self.bump_transcript_version();
+                    self.dirty_mask |= DIRTY_TRANSCRIPT;
                 }
             }
             DaemonEvent::ToolCompleted { session_id, result } => {
@@ -3902,14 +4576,20 @@ impl WebUiState {
                     if self.session_state == SessionState::RunningTool && !still_running_tool {
                         self.session_state = SessionState::Streaming;
                     }
+                    self.bump_transcript_version();
+                    self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
                 }
             }
             DaemonEvent::SessionStateChanged { session_id, state } => {
-                if self.is_active_session(&session_id) {
+                let is_active = self.is_active_session(&session_id);
+                if is_active {
                     if state == SessionState::Idle {
                         self.clear_active_turn_indicators();
+                        self.bump_transcript_version();
+                        self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
                     } else {
                         self.session_state = state;
+                        self.dirty_mask |= DIRTY_HEADER | DIRTY_COMPOSER;
                     }
                 }
                 for summary in &mut self.sessions {
@@ -3917,10 +4597,13 @@ impl WebUiState {
                         summary.state = state;
                     }
                 }
+                self.dirty_mask |= DIRTY_SIDEBAR;
             }
             DaemonEvent::SessionEntryAppended { session_id, entry } => {
                 if self.is_active_session(&session_id) {
                     self.ingest_session_entry(entry);
+                    self.bump_transcript_version();
+                    self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
                 }
             }
             DaemonEvent::BranchSwitched {
@@ -3928,7 +4611,15 @@ impl WebUiState {
                 new_head_id,
                 ..
             } => {
+                let is_active = self.is_active_session(&session_id);
                 self.handle_branch_switch_update(session_id, new_head_id);
+                if is_active {
+                    self.bump_transcript_version();
+                    self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                    if self.active_modal == ActiveModal::Branches {
+                        self.dirty_mask |= DIRTY_MODAL;
+                    }
+                }
             }
             DaemonEvent::BoardPosted { message } => {
                 let local_key = SwarmKey::local(message.swarm_id.clone());
@@ -3941,10 +4632,7 @@ impl WebUiState {
                 {
                     self.pending_followups.push(WebAction::ListSwarms);
                 }
-                if self.active_swarm_id.is_none() {
-                    self.active_swarm_id = Some(message.swarm_id.clone());
-                    self.active_swarm_host_peer = None;
-                }
+                // WUI-P1-06: NEVER mutate `self.active_swarm_id` from a background `BoardPosted` event!
                 let is_viewing_board = self.active_view == WebView::Swarm
                     && self.swarm_tab == SwarmTab::Board
                     && self.active_swarm_key().as_ref() == Some(&local_key);
@@ -3966,7 +4654,11 @@ impl WebUiState {
                 }
                 if self.active_swarm_key().as_ref() == Some(&local_key) {
                     self.insert_board_message(message);
+                    if self.active_view == WebView::Swarm {
+                        self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                    }
                 }
+                self.dirty_mask |= DIRTY_SIDEBAR;
             }
             DaemonEvent::MemberStateChanged {
                 swarm_id,
@@ -3991,10 +4683,19 @@ impl WebUiState {
                 {
                     m.state = state;
                 }
-                if let Some(roster) = self.swarm_rosters.get_mut(&local_key)
-                    && let Some(m) = roster.members.get_mut(&member)
-                {
-                    m.state = state;
+                let mut synced_len = None;
+                if let Some(roster) = self.swarm_rosters.get_mut(&local_key) {
+                    if let Some(m) = roster.members.get_mut(&member) {
+                        m.state = state;
+                    }
+                    synced_len = Some(roster.members.len());
+                }
+                if let Some(len) = synced_len {
+                    self.sync_swarm_member_count(&local_key, len);
+                }
+                self.dirty_mask |= DIRTY_SIDEBAR;
+                if is_active_local && self.active_view == WebView::Swarm {
+                    self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
                 }
             }
             DaemonEvent::SnapshotCatchUp {
@@ -4010,13 +4711,22 @@ impl WebUiState {
                     EventScope::Session(sid) => {
                         if self.active_session_id.is_none() || self.is_active_session(&sid) {
                             self.apply_session_open_payload(sid, &snapshot);
+                            self.bump_transcript_version();
+                            self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
                         } else {
                             self.cache_session_open_payload(sid, &snapshot, None);
                         }
                     }
                     EventScope::Swarm(sw) => {
+                        let local_key = SwarmKey::local(sw.clone());
                         self.apply_swarm_status_payload(sw.clone(), &snapshot);
                         self.apply_board_tail_payload(sw, &snapshot);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
+                        if self.active_swarm_key().as_ref() == Some(&local_key)
+                            && self.active_view == WebView::Swarm
+                        {
+                            self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                        }
                     }
                     EventScope::Global => {}
                 }
@@ -4027,12 +4737,14 @@ impl WebUiState {
                 } else {
                     self.tasks.push(task);
                 }
+                self.dirty_mask |= DIRTY_HEADER;
+                if self.active_modal == ActiveModal::Tasks {
+                    self.dirty_mask |= DIRTY_MODAL;
+                }
             }
             DaemonEvent::ScheduleFired { .. } => {}
             DaemonEvent::Unknown { .. } => {}
         }
-        self.bump_transcript_version();
-        self.dirty_mask |= DIRTY_ALL;
         true
     }
 
@@ -4112,7 +4824,9 @@ impl WebUiState {
                     if turn.streaming {
                         turn.streaming = false;
                     }
-                    if let Some(thought) = &mut turn.thought {
+                    if let Some(thought) = &mut turn.thought
+                        && !thought.user_toggled
+                    {
                         thought.collapsed = true;
                     }
                 }
@@ -4199,7 +4913,7 @@ impl WebUiState {
         let mut active: BTreeSet<&SessionId> = BTreeSet::new();
         for roster in self.swarm_rosters.values().chain(self.swarm_roster.iter()) {
             for member in roster.members.values() {
-                if matches!(member.state, MemberState::Working | MemberState::Waiting) {
+                if is_member_active(member.state) {
                     active.insert(&member.session_id);
                 }
             }
@@ -4225,7 +4939,7 @@ impl WebUiState {
         }
         let mut keep = vec![false; rows.len()];
         for (i, row) in rows.iter().enumerate() {
-            if matches!(row.state, MemberState::Working | MemberState::Waiting)
+            if is_member_active(row.state)
                 || self.active_session_id.as_ref() == Some(&row.session_id)
             {
                 keep[i] = true;
@@ -4503,6 +5217,8 @@ impl WebUiState {
         self.session_meta = Some(meta);
         self.session_state = state;
         self.tree_entries = entries;
+        self.session_loading = false;
+        self.pending_session_title = None;
         if latest_seq > self.after_seq(&EventScope::Session(sid.clone())) {
             self.last_seq_by_scope
                 .insert(EventScope::Session(sid), latest_seq);
@@ -4524,21 +5240,28 @@ impl WebUiState {
         }
         self.active_swarm_id = Some(sw.clone());
         self.active_swarm_host_peer = None;
+        self.swarm_loading = false;
+        let member_count = roster.members.len();
         self.swarm_rosters.insert(local_key.clone(), roster.clone());
-        if !self.swarms.iter().any(|s| s.key() == local_key) {
+        if let Some(existing) = self.swarms.iter_mut().find(|s| s.key() == local_key) {
+            existing.member_count = member_count;
+            if !roster.title.is_empty() {
+                existing.title = roster.title.clone();
+            }
+        } else {
             self.swarms.push(WebSwarmSummary {
                 swarm_id: sw.clone(),
                 title: roster.title.clone(),
-                member_count: roster.members.len(),
+                member_count,
                 project: roster.project.clone(),
                 host_peer: None,
             });
         }
         self.swarm_roster = Some(roster);
         self.board_messages.clear();
-        for msg in board {
-            self.insert_board_message(msg);
-        }
+        self.board_message_views.clear();
+        self.board_visible_limit = DEFAULT_BOARD_VISIBLE_LIMIT;
+        self.insert_board_messages_batch(board);
         if latest_seq > self.after_seq(&EventScope::Swarm(sw.clone())) {
             self.last_seq_by_scope
                 .insert(EventScope::Swarm(sw), latest_seq);
@@ -4546,6 +5269,41 @@ impl WebUiState {
     }
 
     // ---- Internal helpers ----
+
+    fn switch_active_swarm_to_chat<T: WebTransport>(&mut self, transport: &mut T) {
+        self.swarm_tab = SwarmTab::Chat;
+        self.active_view = WebView::Transcript;
+        if let Some(key) = self.active_swarm_key() {
+            let belongs = self
+                .active_session_id
+                .as_ref()
+                .is_some_and(|sid| self.session_belongs_to_swarm(sid, &key));
+            if !belongs {
+                if let Some(member_name) = self.pick_default_swarm_member(&key) {
+                    self.handle_ui_event_inner(
+                        UiEvent::JumpToWorker {
+                            name: member_name,
+                            swarm_id: Some(key.swarm_id.as_str().to_owned()),
+                            host_peer: key.host_peer,
+                        },
+                        transport,
+                    );
+                } else {
+                    // Never show another swarm's transcript under this swarm's Chat tab (`WUI-P0-06`).
+                    self.save_active_session_to_cache();
+                    self.session_open_seq = self.session_open_seq.wrapping_add(1);
+                    self.active_session_id = None;
+                    self.session_meta = None;
+                    self.transcript.clear();
+                    self.tree_entries.clear();
+                    self.rendered_entry_ids.clear();
+                    self.pending_session_title = None;
+                    self.session_loading = false;
+                    self.bump_transcript_version();
+                }
+            }
+        }
+    }
 
     fn refresh_active_swarm_key<T: WebTransport>(&mut self, transport: &mut T) {
         if let Some(key) = self.active_swarm_key() {
@@ -4563,7 +5321,7 @@ impl WebUiState {
                 let _ = self.dispatch_action(
                     WebAction::ProxyRemoteRpc {
                         peer_id: remote_peer,
-                        method: "board.tail".to_owned(),
+                        method: "board.list".to_owned(),
                         params: json!({ "swarm_id": key.swarm_id, "since_seq": 0 }),
                     },
                     transport,
@@ -4888,27 +5646,33 @@ impl WebUiState {
                 ) {
                     self.update_diagnostics_loading_flag();
                 }
-                if let Some(PendingRequest::SessionOpen {
-                    ref session_id,
-                    is_prefetch,
-                    is_prepend,
-                    ..
-                }) = pending
-                {
-                    if is_prefetch {
-                        self.in_flight_prefetches.remove(session_id);
-                        return;
-                    }
-                    if is_prepend {
-                        self.loading_older_entries = false;
-                    } else if self.active_session_id.as_ref() == Some(session_id) {
-                        self.session_loading = false;
-                    }
-                }
-                if matches!(pending, Some(PendingRequest::Prompt)) {
-                    self.queued_prompts.clear();
-                    if self.session_state == SessionState::Waiting {
-                        self.session_state = SessionState::Idle;
+                // PR-02 graceful fallback: if an older daemon lacks `board.list`, fall back directly to `board.tail`.
+                if err.code == -32601 {
+                    match &pending {
+                        Some(PendingRequest::BoardList {
+                            swarm_id,
+                            since_seq,
+                        }) => {
+                            self.pending_followups.push(WebAction::TailBoard {
+                                swarm_id: swarm_id.clone(),
+                                since_seq: *since_seq,
+                            });
+                            return;
+                        }
+                        Some(PendingRequest::ProxyRemoteRpc {
+                            peer_id,
+                            method,
+                            target_swarm_id: Some(sw),
+                            ..
+                        }) if method == "board.list" => {
+                            self.pending_followups.push(WebAction::ProxyRemoteRpc {
+                                peer_id: peer_id.clone(),
+                                method: "board.tail".to_owned(),
+                                params: json!({ "swarm_id": sw, "since_seq": 0 }),
+                            });
+                            return;
+                        }
+                        _ => {}
                     }
                 }
                 // PR-02 graceful fallback: if an older daemon lacks `agent.spawn` (Solo), fall back to `session.create`.
@@ -4925,8 +5689,79 @@ impl WebUiState {
                     });
                     return;
                 }
+                let mut err_dirty = DIRTY_NONE;
+                match &pending {
+                    Some(PendingRequest::SessionOpen {
+                        session_id,
+                        req_seq,
+                        is_prefetch,
+                        is_prepend,
+                    }) => {
+                        if *is_prefetch {
+                            self.in_flight_prefetches.remove(session_id);
+                            return;
+                        }
+                        if *is_prepend {
+                            self.loading_older_entries = false;
+                            err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                        } else if *req_seq == self.session_open_seq
+                            && self.active_session_id.as_ref() == Some(session_id)
+                        {
+                            self.session_loading = false;
+                            self.pending_session_title = None;
+                            err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                        }
+                    }
+                    Some(PendingRequest::UserAgentInit) => {
+                        self.session_loading = false;
+                        self.pending_session_title = None;
+                        err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                    }
+                    Some(
+                        PendingRequest::SwarmStatus(_)
+                        | PendingRequest::BoardTail(_)
+                        | PendingRequest::BoardList { .. },
+                    ) => {
+                        self.swarm_loading = false;
+                        err_dirty |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                    }
+                    Some(PendingRequest::InboxList) => {
+                        self.inbox_loading = false;
+                        err_dirty |= DIRTY_WORKSPACE;
+                    }
+                    Some(PendingRequest::ProxyRemoteRpc {
+                        method,
+                        target_session_id,
+                        req_seq,
+                        ..
+                    }) => {
+                        if method == "session.open"
+                            && *req_seq == self.session_open_seq
+                            && target_session_id.as_ref() == self.active_session_id.as_ref()
+                        {
+                            self.session_loading = false;
+                            self.pending_session_title = None;
+                            err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                        } else if matches!(
+                            method.as_str(),
+                            "swarm.status" | "board.list" | "board.tail"
+                        ) {
+                            self.swarm_loading = false;
+                            err_dirty |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                        }
+                    }
+                    _ => {}
+                }
+                if matches!(pending, Some(PendingRequest::Prompt)) {
+                    self.queued_prompts.clear();
+                    if self.session_state == SessionState::Waiting {
+                        self.session_state = SessionState::Idle;
+                    }
+                    err_dirty |= DIRTY_COMPOSER | DIRTY_HEADER;
+                }
                 // Surface failed inbox mutations inline on the affected card/approval so they
                 // can never fail silently.
+                let safe_err = sanitize_error_message(&err.message);
                 match &pending {
                     Some(
                         PendingRequest::RespondCard { card_id, .. }
@@ -4934,8 +5769,9 @@ impl WebUiState {
                     ) => {
                         self.inbox_card_errors.insert(
                             card_id.clone(),
-                            format!("Failed ({}): {}", err.code, err.message),
+                            format!("Failed ({}): {safe_err}", err.code),
                         );
+                        err_dirty |= DIRTY_WORKSPACE;
                     }
                     Some(
                         PendingRequest::InboxApprove { approval_id }
@@ -4943,8 +5779,9 @@ impl WebUiState {
                     ) => {
                         self.inbox_card_errors.insert(
                             approval_id.clone(),
-                            format!("Failed ({}): {}", err.code, err.message),
+                            format!("Failed ({}): {safe_err}", err.code),
                         );
+                        err_dirty |= DIRTY_WORKSPACE;
                     }
                     _ => {}
                 }
@@ -4970,8 +5807,11 @@ impl WebUiState {
                     )
                 ) {
                     self.set_error_banner(format!("RPC error ({}): {}", err.code, err.message));
-                    self.dirty_mask |= DIRTY_ALL;
+                    err_dirty |= DIRTY_HEADER | DIRTY_SHELL;
+                } else if self.diagnostics_open {
+                    err_dirty |= DIRTY_DIAGNOSTICS;
                 }
+                self.dirty_mask |= err_dirty;
             }
             RpcOutcome::Ok(val) => {
                 // Only user-initiated mutating RPCs clear the status banner; background refreshes
@@ -4982,39 +5822,64 @@ impl WebUiState {
                     .is_some_and(PendingRequest::is_user_mutating)
                 {
                     self.clear_banner();
+                    self.dirty_mask |= DIRTY_SHELL;
                 }
-                let mut touched_dirty = true;
                 match pending {
-                    Some(PendingRequest::SessionList) => self.apply_session_list_payload(&val),
-                    Some(PendingRequest::SessionCreate) => self.apply_session_create_payload(&val),
+                    Some(PendingRequest::SessionList) => {
+                        self.apply_session_list_payload(&val);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
+                        if self.active_modal == ActiveModal::CommandPalette {
+                            self.dirty_mask |= DIRTY_PALETTE_LIST;
+                        }
+                    }
+                    Some(PendingRequest::SessionCreate) => {
+                        self.apply_session_create_payload(&val);
+                        self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER;
+                    }
                     Some(PendingRequest::SessionOpen {
                         session_id,
-                        nav_gen,
+                        req_seq,
                         is_prefetch,
                         is_prepend,
                     }) => {
                         if is_prefetch {
                             self.in_flight_prefetches.remove(&session_id);
                             self.cache_session_open_payload(session_id, &val, None);
-                            touched_dirty = false;
                         } else if is_prepend {
-                            self.apply_older_entries_payload(session_id, &val);
-                            self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
-                            touched_dirty = false;
-                        } else if nav_gen != self.nav_gen {
-                            // Stale out-of-order switch response: cache it, never clobber active view (`NET-2`/`UX-8`).
+                            if req_seq == self.session_open_seq
+                                && self.is_active_session(&session_id)
+                            {
+                                self.apply_older_entries_payload(session_id, &val);
+                                self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                            } else {
+                                self.loading_older_entries = false;
+                            }
+                        } else if req_seq != self.session_open_seq
+                            || (self.active_session_id.is_some()
+                                && self.active_session_id.as_ref() != Some(&session_id))
+                        {
+                            // Stale out-of-order switch response: cache it, never clobber active view (`WUI-P0-06`).
                             self.cache_session_open_payload(session_id, &val, None);
-                            touched_dirty = false;
                         } else {
                             self.apply_session_open_payload(session_id, &val);
                             if self.active_view == WebView::Transcript {
                                 self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
-                                touched_dirty = false;
+                            } else {
+                                self.dirty_mask |= DIRTY_HEADER | DIRTY_SIDEBAR;
                             }
                         }
                     }
-                    Some(PendingRequest::SessionTree(sid)) => {
-                        self.apply_session_tree_payload(sid, &val);
+                    Some(PendingRequest::SessionTree {
+                        session_id,
+                        req_seq,
+                    }) => {
+                        if req_seq == self.session_open_seq && self.is_active_session(&session_id) {
+                            self.apply_session_tree_payload(session_id, &val);
+                            self.dirty_mask |= DIRTY_HEADER;
+                            if self.active_modal == ActiveModal::Branches {
+                                self.dirty_mask |= DIRTY_MODAL;
+                            }
+                        }
                     }
                     Some(PendingRequest::SwitchBranch {
                         session_id,
@@ -5025,27 +5890,70 @@ impl WebUiState {
                             .and_then(|v| serde_json::from_value::<EntryId>(v.clone()).ok())
                             .unwrap_or(target_id);
                         self.handle_branch_switch_update(session_id, new_head);
+                        self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                        if self.active_modal == ActiveModal::Branches {
+                            self.dirty_mask |= DIRTY_MODAL;
+                        }
                     }
-                    Some(PendingRequest::SwarmList) => self.apply_swarm_list_payload(&val),
-                    Some(PendingRequest::SwarmCreate) => self.apply_swarm_create_payload(&val),
+                    Some(PendingRequest::SwarmList) => {
+                        self.apply_swarm_list_payload(&val);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
+                        if self.active_view == WebView::Swarm {
+                            self.dirty_mask |= DIRTY_HEADER;
+                        }
+                    }
+                    Some(PendingRequest::SwarmCreate) => {
+                        self.apply_swarm_create_payload(&val);
+                        self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER;
+                    }
                     Some(PendingRequest::SwarmStatus(sw)) => {
                         self.apply_swarm_status_payload(sw, &val);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
+                        if self.active_view == WebView::Swarm {
+                            self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                        }
                     }
-                    Some(PendingRequest::BoardTail(sw)) => self.apply_board_tail_payload(sw, &val),
-                    Some(PendingRequest::ProjectList) => self.apply_project_list_payload(&val),
+                    Some(
+                        PendingRequest::BoardTail(sw)
+                        | PendingRequest::BoardList { swarm_id: sw, .. },
+                    ) => {
+                        self.apply_board_tail_payload(sw, &val);
+                        if self.active_view == WebView::Swarm {
+                            self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                        }
+                    }
+                    Some(PendingRequest::ProjectList) => {
+                        self.apply_project_list_payload(&val);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
+                    }
                     Some(PendingRequest::UserAgentStatus) => {
                         self.apply_user_agent_payload(&val, false);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
                     }
                     Some(PendingRequest::UserAgentInit) => {
                         self.apply_user_agent_payload(&val, true);
+                        self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER;
                     }
-                    Some(PendingRequest::ModelsList) => self.apply_models_list_payload(&val),
-                    Some(PendingRequest::TaskList) => self.apply_task_list_payload(&val),
+                    Some(PendingRequest::ModelsList) => {
+                        self.apply_models_list_payload(&val);
+                        self.dirty_mask |= DIRTY_COMPOSER;
+                    }
+                    Some(PendingRequest::TaskList) => {
+                        self.apply_task_list_payload(&val);
+                        self.dirty_mask |= DIRTY_HEADER;
+                        if self.active_modal == ActiveModal::Tasks {
+                            self.dirty_mask |= DIRTY_MODAL;
+                        }
+                    }
                     Some(PendingRequest::TaskKill(tid)) => {
                         for t in &mut self.tasks {
                             if t.id == tid {
                                 t.state = TaskState::Killed;
                             }
+                        }
+                        self.dirty_mask |= DIRTY_HEADER;
+                        if self.active_modal == ActiveModal::Tasks {
+                            self.dirty_mask |= DIRTY_MODAL;
                         }
                     }
                     Some(PendingRequest::Subscribe(scope)) => {
@@ -5058,23 +5966,42 @@ impl WebUiState {
                                 self.last_seq_by_scope.insert(scope, latest);
                             }
                         }
-                        touched_dirty = false;
                     }
                     Some(PendingRequest::GatewaySnapshot) => {
                         self.apply_gateway_snapshot_payload(&val);
+                        self.dirty_mask |= DIRTY_SIDEBAR | DIRTY_HEADER;
+                        if self.active_view == WebView::Inbox {
+                            self.dirty_mask |= DIRTY_WORKSPACE;
+                        }
+                        if self.diagnostics_open {
+                            self.dirty_mask |= DIRTY_DIAGNOSTICS;
+                        }
                     }
                     Some(PendingRequest::MeshList) => {
                         self.apply_mesh_list_payload(&val);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
+                        if self.diagnostics_open {
+                            self.dirty_mask |= DIRTY_DIAGNOSTICS;
+                        }
                     }
                     Some(PendingRequest::ProxyRemoteRpc {
                         peer_id,
                         method,
                         target_session_id,
                         target_swarm_id,
-                        nav_gen,
+                        req_seq,
                     }) => {
-                        if method == "session.open" && nav_gen != self.nav_gen {
-                            if let Some(sid) = target_session_id {
+                        let is_stale_session_open =
+                            matches!(method.as_str(), "session.open" | "session.tree")
+                                && (req_seq != self.session_open_seq
+                                    || target_session_id.as_ref().is_some_and(|sid| {
+                                        self.active_session_id.is_some()
+                                            && self.active_session_id.as_ref() != Some(sid)
+                                    }));
+                        if is_stale_session_open {
+                            if method == "session.open"
+                                && let Some(sid) = target_session_id
+                            {
                                 let inner = val.get("result").unwrap_or(&val);
                                 let node_label = self.peer_label(&peer_id);
                                 self.cache_session_open_payload(
@@ -5087,7 +6014,6 @@ impl WebUiState {
                                     }),
                                 );
                             }
-                            touched_dirty = false;
                         } else {
                             self.apply_proxy_remote_rpc_payload(
                                 peer_id,
@@ -5096,22 +6022,50 @@ impl WebUiState {
                                 target_swarm_id,
                                 &val,
                             );
+                            match method.as_str() {
+                                "session.open" => {
+                                    self.dirty_mask |=
+                                        DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
+                                }
+                                "swarm.status" | "board.list" | "board.tail" => {
+                                    self.dirty_mask |= DIRTY_SIDEBAR;
+                                    if self.active_view == WebView::Swarm {
+                                        self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                                    }
+                                }
+                                _ => {
+                                    self.dirty_mask |= DIRTY_HEADER;
+                                }
+                            }
                         }
                     }
                     Some(PendingRequest::InboxList) => {
                         self.apply_inbox_list_payload(&val);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
+                        if self.active_view == WebView::Inbox {
+                            self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                        }
                     }
                     Some(PendingRequest::InboxApprove { approval_id }) => {
                         self.apply_inbox_decision_payload(&approval_id, &val, true);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
+                        if self.active_view == WebView::Inbox {
+                            self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                        }
                     }
                     Some(PendingRequest::InboxDeny { approval_id }) => {
                         self.apply_inbox_decision_payload(&approval_id, &val, false);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
+                        if self.active_view == WebView::Inbox {
+                            self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                        }
                     }
                     Some(PendingRequest::PromoteSession {
                         session_id,
                         swarm_id,
                     }) => {
                         self.apply_promote_session_payload(session_id, swarm_id, &val);
+                        self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER;
                     }
                     Some(PendingRequest::SetModel | PendingRequest::SetTools) => {
                         if let Some(m) = val
@@ -5120,6 +6074,7 @@ impl WebUiState {
                         {
                             self.model_config = m;
                         }
+                        self.dirty_mask |= DIRTY_COMPOSER | DIRTY_HEADER;
                     }
                     Some(PendingRequest::DaemonInfo) => {
                         if let Ok(info) = serde_json::from_value::<DaemonInfoSnapshot>(val) {
@@ -5128,6 +6083,9 @@ impl WebUiState {
                                 self.diagnostics_refresh_count.saturating_add(1);
                         }
                         self.update_diagnostics_loading_flag();
+                        if self.diagnostics_open {
+                            self.dirty_mask |= DIRTY_DIAGNOSTICS;
+                        }
                     }
                     Some(PendingRequest::MeshStatus) => {
                         if let Ok(status) = serde_json::from_value::<MeshStatusSnapshot>(val) {
@@ -5137,6 +6095,9 @@ impl WebUiState {
                                 self.diagnostics_refresh_count.saturating_add(1);
                         }
                         self.update_diagnostics_loading_flag();
+                        if self.diagnostics_open {
+                            self.dirty_mask |= DIRTY_DIAGNOSTICS;
+                        }
                     }
                     Some(PendingRequest::PolicyGet) => {
                         if let Ok(policy) = serde_json::from_value::<InboundPolicySnapshot>(val) {
@@ -5145,6 +6106,9 @@ impl WebUiState {
                                 self.diagnostics_refresh_count.saturating_add(1);
                         }
                         self.update_diagnostics_loading_flag();
+                        if self.diagnostics_open {
+                            self.dirty_mask |= DIRTY_DIAGNOSTICS;
+                        }
                     }
                     Some(PendingRequest::MeshBudgetSummary) => {
                         if let Ok(summary) = serde_json::from_value::<BudgetSummarySnapshot>(val) {
@@ -5154,9 +6118,17 @@ impl WebUiState {
                                 self.diagnostics_refresh_count.saturating_add(1);
                         }
                         self.update_diagnostics_loading_flag();
+                        self.dirty_mask |= DIRTY_SIDEBAR;
+                        if self.diagnostics_open {
+                            self.dirty_mask |= DIRTY_DIAGNOSTICS;
+                        }
                     }
                     Some(PendingRequest::RespondCard { card_id, .. }) => {
                         self.apply_card_response_payload(&card_id, &val);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
+                        if matches!(self.active_view, WebView::Inbox | WebView::Swarm) {
+                            self.dirty_mask |= DIRTY_WORKSPACE;
+                        }
                     }
                     Some(PendingRequest::TriageInbox {
                         card_id,
@@ -5169,30 +6141,44 @@ impl WebUiState {
                             wake_on_activity,
                             &val,
                         );
+                        self.dirty_mask |= DIRTY_SIDEBAR;
+                        if self.active_view == WebView::Inbox {
+                            self.dirty_mask |= DIRTY_WORKSPACE;
+                        }
                     }
                     Some(PendingRequest::AgentList) => {
                         self.apply_agent_list_payload(&val);
+                        if self.active_view == WebView::Swarm && self.swarm_tab == SwarmTab::Agents
+                        {
+                            self.dirty_mask |= DIRTY_WORKSPACE;
+                        }
+                        if self.active_modal == ActiveModal::SpawnAgent {
+                            self.dirty_mask |= DIRTY_MODAL;
+                        }
                     }
                     Some(PendingRequest::AgentTree) => {
                         self.apply_agent_tree_payload(&val);
+                        if self.active_view == WebView::Swarm && self.swarm_tab == SwarmTab::Agents
+                        {
+                            self.dirty_mask |= DIRTY_WORKSPACE;
+                        }
                     }
                     Some(PendingRequest::AgentSpawn { .. }) => {
                         self.apply_agent_spawn_payload(&val);
+                        self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER;
                     }
                     Some(PendingRequest::Cancel) => {
                         self.queued_prompts.clear();
+                        self.dirty_mask |= DIRTY_COMPOSER | DIRTY_HEADER;
                     }
-                    Some(
-                        PendingRequest::Prompt
-                        | PendingRequest::Compact
-                        | PendingRequest::BoardPost,
-                    ) => {}
-                    None => {
-                        touched_dirty = false;
+                    Some(PendingRequest::Prompt | PendingRequest::Compact) => {
+                        self.dirty_mask |= DIRTY_COMPOSER | DIRTY_HEADER;
                     }
-                }
-                if touched_dirty {
-                    self.dirty_mask |= DIRTY_ALL;
+                    Some(PendingRequest::BoardPost) if self.active_view == WebView::Swarm => {
+                        self.dirty_mask |= DIRTY_WORKSPACE;
+                    }
+                    Some(PendingRequest::BoardPost) => {}
+                    None => {}
                 }
             }
         }
@@ -5279,6 +6265,7 @@ impl WebUiState {
 
     fn apply_session_open_payload(&mut self, sid: SessionId, val: &Value) {
         self.session_loading = false;
+        self.pending_session_title = None;
         self.loading_older_entries = false;
         if val.get("found").and_then(Value::as_bool) == Some(false) {
             self.set_info_banner(format!("Session '{sid}' not found."));
@@ -5927,7 +6914,7 @@ impl WebUiState {
                     });
                 }
             }
-            "board.tail" => {
+            "board.list" | "board.tail" => {
                 if let Some(sw) = target_swarm_id {
                     self.apply_board_tail_payload_for_key(SwarmKey::remote(peer_id, sw), inner);
                 }
@@ -5942,6 +6929,7 @@ impl WebUiState {
     }
 
     fn apply_inbox_list_payload(&mut self, val: &Value) {
+        self.inbox_loading = false;
         if let Some(peer) = val
             .get("local_peer_id")
             .and_then(Value::as_str)
@@ -6349,6 +7337,8 @@ impl WebUiState {
             self.swarm_roster = None;
             self.selected_swarm_member = None;
             self.board_messages.clear();
+            self.board_message_views.clear();
+            self.board_visible_limit = DEFAULT_BOARD_VISIBLE_LIMIT;
             self.board_cards.clear();
         }
     }
@@ -6365,6 +7355,7 @@ impl WebUiState {
         if self.active_swarm_key().as_ref() != Some(&key) && self.active_swarm_id.is_some() {
             return;
         }
+        self.swarm_loading = false;
         let roster = val
             .get("roster")
             .and_then(|v| serde_json::from_value::<SwarmRoster>(v.clone()).ok())
@@ -6379,9 +7370,12 @@ impl WebUiState {
                 host_peer: key.host_peer.clone(),
                 swarm_id: roster.swarm_id.clone(),
             };
+            let member_count = roster.members.len();
             self.active_swarm_id = Some(roster.swarm_id.clone());
             self.active_swarm_host_peer = key.host_peer;
-            self.swarm_rosters.insert(effective_key, roster.clone());
+            self.swarm_rosters
+                .insert(effective_key.clone(), roster.clone());
+            self.sync_swarm_member_count(&effective_key, member_count);
             self.swarm_roster = Some(roster);
         } else {
             self.active_swarm_id = Some(key.swarm_id);
@@ -6391,9 +7385,7 @@ impl WebUiState {
             .get("board")
             .and_then(|v| serde_json::from_value::<Vec<BoardMessage>>(v.clone()).ok())
         {
-            for msg in board {
-                self.insert_board_message(msg);
-            }
+            self.insert_board_messages_batch(board);
         }
         self.extract_cards_from_board_value(val);
     }
@@ -6406,14 +7398,59 @@ impl WebUiState {
         if self.active_swarm_key().as_ref() != Some(&key) && self.active_swarm_id.is_some() {
             return;
         }
-        if let Some(messages) = val
-            .get("messages")
-            .and_then(|v| serde_json::from_value::<Vec<BoardMessage>>(v.clone()).ok())
-            .or_else(|| serde_json::from_value::<Vec<BoardMessage>>(val.clone()).ok())
-        {
-            for msg in messages {
-                self.insert_board_message(msg);
+        self.swarm_loading = false;
+        let mut batch: Vec<BoardMessage> = Vec::new();
+        let mut parsed_entries = false;
+
+        let mut seen_in_batch: BTreeSet<u64> = BTreeSet::new();
+
+        // Parse Board v2 `entries` (`Vec<ResolvedBoardEntry>` or `Vec<BoardEntry>`) when present (`WUI-P0-15`).
+        // Always overwrite (`insert`) so enriched v2 metadata supersedes legacy `BoardPosted` stubs and updates `is_resolved`.
+        if let Some(entries_arr) = val.get("entries").and_then(Value::as_array) {
+            for item in entries_arr {
+                let is_resolved = item
+                    .get("is_resolved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let entry_val = item.get("entry").unwrap_or(item);
+                if let Ok(entry) = serde_json::from_value::<BoardEntry>(entry_val.clone()) {
+                    if seen_in_batch.insert(entry.seq) {
+                        let view = BoardMessageView::from_entry(&entry, is_resolved);
+                        self.board_message_views.insert(entry.seq, view);
+                        batch.push(entry.to_board_message());
+                    }
+                    parsed_entries = true;
+                }
             }
+        }
+
+        // Fall back or merge `messages` (`Vec<BoardEntry>` or legacy `Vec<BoardMessage>`) or top-level array.
+        if !parsed_entries
+            && let Some(msgs_arr) = val
+                .get("messages")
+                .and_then(Value::as_array)
+                .or_else(|| val.as_array())
+        {
+            for item in msgs_arr {
+                if let Ok(entry) = serde_json::from_value::<BoardEntry>(item.clone()) {
+                    if seen_in_batch.insert(entry.seq) {
+                        let view = BoardMessageView::from_entry(&entry, false);
+                        self.board_message_views.insert(entry.seq, view);
+                        batch.push(entry.to_board_message());
+                    }
+                } else if let Ok(msg) = serde_json::from_value::<BoardMessage>(item.clone())
+                    && seen_in_batch.insert(msg.seq)
+                {
+                    self.board_message_views
+                        .entry(msg.seq)
+                        .or_insert_with(|| BoardMessageView::from(&msg));
+                    batch.push(msg);
+                }
+            }
+        }
+
+        if !batch.is_empty() {
+            self.insert_board_messages_batch(batch);
         }
         self.extract_cards_from_board_value(val);
     }
@@ -6794,6 +7831,7 @@ impl WebUiState {
                             Some(ThoughtBlockState {
                                 text: thought_text,
                                 collapsed: true,
+                                user_toggled: false,
                             })
                         },
                         text: body_text,
@@ -6871,12 +7909,49 @@ impl WebUiState {
         }
     }
 
-    fn insert_board_message(&mut self, message: BoardMessage) {
-        if self.board_messages.iter().any(|m| m.seq == message.seq) {
-            return;
+    /// Batch-insert board messages with deduplication by `seq` and a single `O(N log N)` sort (`WUI-P0-04`).
+    fn insert_board_messages_batch(&mut self, messages: impl IntoIterator<Item = BoardMessage>) {
+        let mut seen: BTreeSet<u64> = self.board_messages.iter().map(|m| m.seq).collect();
+        let mut added = false;
+        for msg in messages {
+            if seen.insert(msg.seq) {
+                self.board_message_views
+                    .entry(msg.seq)
+                    .or_insert_with(|| BoardMessageView::from(&msg));
+                self.board_messages.push(msg);
+                added = true;
+            }
         }
-        self.board_messages.push(message);
-        self.board_messages.sort_by_key(|m| m.seq);
+        if added {
+            self.board_messages.sort_by_key(|m| m.seq);
+        }
+    }
+
+    fn insert_board_message(&mut self, message: BoardMessage) {
+        if let Some(last) = self.board_messages.last() {
+            if message.seq > last.seq {
+                self.board_message_views
+                    .entry(message.seq)
+                    .or_insert_with(|| BoardMessageView::from(&message));
+                self.board_messages.push(message);
+                return;
+            }
+            if message.seq == last.seq {
+                return;
+            }
+        }
+        match self
+            .board_messages
+            .binary_search_by_key(&message.seq, |m| m.seq)
+        {
+            Ok(_) => {}
+            Err(idx) => {
+                self.board_message_views
+                    .entry(message.seq)
+                    .or_insert_with(|| BoardMessageView::from(&message));
+                self.board_messages.insert(idx, message);
+            }
+        }
     }
 
     fn active_branch_id_set(&self, by_id: &BTreeMap<&EntryId, &SessionEntry>) -> BTreeSet<EntryId> {
@@ -7027,7 +8102,7 @@ impl WebUiState {
             seq,
             source: source.into(),
             code,
-            message: message.into(),
+            message: sanitize_error_message(&message.into()),
         });
     }
 
@@ -7740,5 +8815,1076 @@ pub(crate) fn truncate_single_line(s: &str, max_chars: usize) -> String {
         format!("{single}...")
     } else {
         single
+    }
+}
+
+#[cfg(test)]
+mod state_engine_tests {
+    use epsilon_proto::RpcError;
+
+    use super::*;
+    use crate::transport::QueueTransport;
+
+    fn test_meta(id: &str, head: Option<&str>) -> SessionMeta {
+        SessionMeta {
+            session_id: SessionId::from(id),
+            project_key: "test-proj".to_owned(),
+            workspace_path: "/tmp/test".to_owned(),
+            title: Some(format!("Title {id}")),
+            model: ModelConfig::new(DEFAULT_MODEL_NAME),
+            created_at_ms: 100,
+            head_id: head.map(EntryId::from),
+            swarm_id: None,
+            agent_name: None,
+            is_reflector: false,
+            direnv_mode: None,
+        }
+    }
+
+    fn test_roster(swarm_id: &str, members: &[(&str, &str, MemberState)]) -> SwarmRoster {
+        let mut map = BTreeMap::new();
+        for &(name, sid, state) in members {
+            map.insert(
+                name.to_owned(),
+                SwarmMember {
+                    name: name.to_owned(),
+                    session_id: SessionId::from(sid),
+                    model: ModelConfig::new(DEFAULT_MODEL_NAME),
+                    state,
+                    workspace_mode: WorkspaceMode::Inherit,
+                    workspace_path: "/tmp/repo".to_owned(),
+                    branch: None,
+                    parent: None,
+                    spawned_by: None,
+                    depth: 0,
+                    last_board_seq: 0,
+                    host_peer: None,
+                    ephemeral: false,
+                },
+            );
+        }
+        SwarmRoster {
+            swarm_id: SwarmId::from(swarm_id),
+            title: format!("Swarm {swarm_id}"),
+            base_repo_path: "/tmp/repo".to_owned(),
+            project: None,
+            created_at_ms: 10,
+            stall_timeout_ms: None,
+            archived: false,
+            archived_at_ms: None,
+            members: map,
+        }
+    }
+
+    #[test]
+    fn p0_15_global_subscribe_sent_exactly_once_across_boot_and_connect() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        state.bootstrap(&mut transport);
+        // Initial Connecting -> Connected MUST NOT re-subscribe Global!
+        state.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Connected,
+            },
+            &mut transport,
+        );
+        // Even an explicit duplicate Subscribe(Global) on the same connection is deduplicated.
+        let _ = state.dispatch_action(
+            WebAction::Subscribe {
+                scope: EventScope::Global,
+                after_seq: None,
+            },
+            &mut transport,
+        );
+
+        let reqs = transport.drain_outgoing_requests();
+        let global_subs: Vec<_> = reqs
+            .iter()
+            .filter(|r| {
+                r.method == "events.subscribe"
+                    && r.params.get("scope").and_then(|s| s.get("kind"))
+                        == Some(&Value::String("global".to_owned()))
+            })
+            .collect();
+        assert_eq!(
+            global_subs.len(),
+            1,
+            "boot + connect must emit exactly 1 Global events.subscribe"
+        );
+
+        // After a real disconnect + reconnect, exactly 1 fresh Global subscribe is emitted.
+        state.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Disconnected {
+                    reason: "ws closed".to_owned(),
+                },
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Connected,
+            },
+            &mut transport,
+        );
+        let reconn_reqs = transport.drain_outgoing_requests();
+        let reconn_global_subs: Vec<_> = reconn_reqs
+            .iter()
+            .filter(|r| {
+                r.method == "events.subscribe"
+                    && r.params.get("scope").and_then(|s| s.get("kind"))
+                        == Some(&Value::String("global".to_owned()))
+            })
+            .collect();
+        assert_eq!(reconn_global_subs.len(), 1);
+    }
+
+    #[test]
+    fn p0_15_board_list_entries_parse_kind_thread_delegated_by_and_batch_sort() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        let sw = SwarmId::from("sw-v2");
+        state.switch_active_swarm(sw.clone());
+        let _ = state.dispatch_action(
+            WebAction::ListBoard {
+                swarm_id: sw.clone(),
+                since_seq: 0,
+            },
+            &mut transport,
+        );
+        let reqs = transport.drain_outgoing_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "board.list");
+
+        // Respond with out-of-order + duplicate Board v2 `entries`
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            reqs[0].id.clone(),
+            json!({
+                "swarm_id": "sw-v2",
+                "last_seq": 3,
+                "entries": [
+                    {
+                        "entry": {
+                            "seq": 3,
+                            "swarm_id": "sw-v2",
+                            "from": "reviewer",
+                            "delegated_by": "coordinator",
+                            "mentions": ["maker"],
+                            "body": "LGTM",
+                            "ts_ms": 3000,
+                            "kind": "review_verdict",
+                            "thread_id": "th-42"
+                        },
+                        "is_resolved": true
+                    },
+                    {
+                        "entry": {
+                            "seq": 1,
+                            "swarm_id": "sw-v2",
+                            "from": "maker",
+                            "body": "Opening slice",
+                            "ts_ms": 1000,
+                            "kind": "handoff",
+                            "thread_id": "th-42"
+                        },
+                        "is_resolved": false
+                    },
+                    {
+                        "entry": {
+                            "seq": 3,
+                            "swarm_id": "sw-v2",
+                            "from": "reviewer",
+                            "body": "duplicate seq 3",
+                            "ts_ms": 3000,
+                            "kind": "review_verdict"
+                        },
+                        "is_resolved": true
+                    }
+                ]
+            }),
+        )));
+
+        assert_eq!(state.board_messages.len(), 2);
+        assert_eq!(state.board_messages[0].seq, 1);
+        assert_eq!(state.board_messages[1].seq, 3);
+        let v3 = state.board_message_view(3).expect("view for seq 3");
+        assert_eq!(v3.kind, BoardEntryKind::ReviewVerdict);
+        assert_eq!(v3.thread_id.as_deref(), Some("th-42"));
+        assert_eq!(v3.delegated_by.as_deref(), Some("coordinator"));
+        assert_eq!(v3.ts_ms, 3000);
+        assert!(v3.is_resolved);
+    }
+
+    #[test]
+    fn p0_04_board_visible_limit_windowing_and_reset_on_swarm_switch() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        assert_eq!(state.board_visible_limit, DEFAULT_BOARD_VISIBLE_LIMIT);
+
+        let _ = state.take_dirty_mask();
+        state.handle_ui_event(UiEvent::LoadMoreBoard, &mut transport);
+        assert_eq!(state.board_visible_limit, 80);
+        assert_eq!(state.take_dirty_mask(), DIRTY_WORKSPACE);
+
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "sw-other".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.board_visible_limit, DEFAULT_BOARD_VISIBLE_LIMIT);
+    }
+
+    #[test]
+    fn p0_06_stale_session_open_and_tree_dropped_and_cross_swarm_chat_tab_isolated() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // (a) Rapid click sess-old -> sess-new: late session.open & session.tree for sess-old MUST NOT clobber sess-new!
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-old".to_owned(),
+            },
+            &mut transport,
+        );
+        let _ = state.dispatch_action(
+            WebAction::OpenTree {
+                session_id: SessionId::from("sess-old"),
+            },
+            &mut transport,
+        );
+        let old_reqs = transport.drain_outgoing_requests();
+        let old_open_id = old_reqs
+            .iter()
+            .find(|r| r.method == "session.open")
+            .expect("old open")
+            .id
+            .clone();
+        let old_tree_id = old_reqs
+            .iter()
+            .find(|r| r.method == "session.tree")
+            .expect("old tree")
+            .id
+            .clone();
+
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-new".to_owned(),
+            },
+            &mut transport,
+        );
+        assert!(state.session_loading);
+        let new_reqs = transport.drain_outgoing_requests();
+        let new_open_id = new_reqs
+            .iter()
+            .find(|r| r.method == "session.open")
+            .expect("new open")
+            .id
+            .clone();
+
+        // Newer session arrives first
+        let new_entry = SessionEntry {
+            id: EntryId::from("e-new-1"),
+            parent_id: None,
+            ts_ms: 20,
+            kind: EntryKind::UserMessage {
+                text: "Hello from NEW session".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        };
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            new_open_id,
+            json!({
+                "meta": test_meta("sess-new", Some("e-new-1")),
+                "entries": [new_entry],
+                "state": "idle",
+                "latest_seq": 2
+            }),
+        )));
+        assert!(!state.session_loading);
+        assert_eq!(state.active_session_id, Some(SessionId::from("sess-new")));
+
+        // Late response for sess-old arrives -> MUST NOT clobber active_session_id or transcript!
+        let old_entry = SessionEntry {
+            id: EntryId::from("e-old-1"),
+            parent_id: None,
+            ts_ms: 10,
+            kind: EntryKind::UserMessage {
+                text: "Stale OLD session".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        };
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            old_open_id,
+            json!({
+                "meta": test_meta("sess-old", Some("e-old-1")),
+                "entries": [old_entry.clone()],
+                "state": "idle",
+                "latest_seq": 1
+            }),
+        )));
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            old_tree_id,
+            json!({
+                "entries": [old_entry],
+                "head_id": "e-old-1"
+            }),
+        )));
+        assert_eq!(state.active_session_id, Some(SessionId::from("sess-new")));
+        assert_eq!(state.head_id(), Some(&EntryId::from("e-new-1")));
+        assert!(state.transcript.iter().all(|item| !matches!(
+            item,
+            WebTranscriptItem::UserMessage { text, .. } if text == "Stale OLD session"
+        )));
+
+        // (b) Cross-swarm Chat tab: Swarm A agent -> open Swarm B -> SwitchSwarmTab::Chat opens Swarm B coordinator!
+        let roster_a = test_roster(
+            "swarm-a",
+            &[("coordinator", "sess-a-coord", MemberState::Working)],
+        );
+        let roster_b = test_roster(
+            "swarm-b",
+            &[
+                ("coordinator", "sess-b-coord", MemberState::Waiting),
+                ("maker", "sess-b-maker", MemberState::Working),
+            ],
+        );
+        state
+            .swarm_rosters
+            .insert(SwarmKey::local(SwarmId::from("swarm-a")), roster_a);
+        state
+            .swarm_rosters
+            .insert(SwarmKey::local(SwarmId::from("swarm-b")), roster_b);
+
+        // Focus Swarm A coordinator
+        state.handle_ui_event(
+            UiEvent::JumpToWorker {
+                name: "coordinator".to_owned(),
+                swarm_id: Some("swarm-a".to_owned()),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        assert_eq!(
+            state.active_session_id,
+            Some(SessionId::from("sess-a-coord"))
+        );
+        let _ = transport.drain_outgoing_requests();
+
+        // Click Swarm B (Board) then click Chat tab -> MUST switch to Swarm B's coordinator (NOT Swarm A!)
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "swarm-b".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        let _ = transport.drain_outgoing_requests();
+
+        state.handle_ui_event(
+            UiEvent::SwitchSwarmTab {
+                tab: SwarmTab::Chat,
+            },
+            &mut transport,
+        );
+        assert_eq!(
+            state.active_session_id,
+            Some(SessionId::from("sess-b-coord"))
+        );
+        let chat_reqs = transport.drain_outgoing_requests();
+        assert!(
+            chat_reqs
+                .iter()
+                .any(|r| r.method == "session.open" && r.params["session_id"] == "sess-b-coord")
+        );
+    }
+
+    #[test]
+    fn p0_13_remote_read_only_guards_block_all_local_mutations_and_local_switch_clears_banner() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        let remote_peer = PeerId::from("peer-mac-ro");
+
+        // Enter remote swarm + remote session view (peer not in writable mesh_nodes -> read-only)
+        state.active_swarm_id = Some(SwarmId::from("self-host"));
+        state.active_swarm_host_peer = Some(remote_peer.clone());
+        state.active_session_id = Some(SessionId::from("sess-remote-1"));
+        state.remote_session_view = Some(RemoteSessionContext {
+            peer_id: remote_peer,
+            node_label: "mac".to_owned(),
+            session_id: SessionId::from("sess-remote-1"),
+        });
+        assert!(state.is_viewing_remote());
+        assert!(state.is_remote_swarm());
+
+        // Every local mutation MUST emit ZERO RPCs
+        state.handle_ui_event(
+            UiEvent::SpawnAgent {
+                kind: AgentKind::SwarmMember,
+                name: Some("intruder".to_owned()),
+                swarm_id: Some("self-host".to_owned()),
+                workspace_path: "/tmp".to_owned(),
+                workspace_mode: None,
+                skills: Vec::new(),
+                title: None,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "mutate remote".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::SetModelName {
+                model: "gemini-2.5-pro".to_owned(),
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::SetThinkingLevel {
+                level: ThinkingLevel::Low,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::ToggleToolFlag {
+                tool: "search".to_owned(),
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(UiEvent::CompactSession { focus: None }, &mut transport);
+        state.handle_ui_event(
+            UiEvent::PostBoard {
+                from: "user".to_owned(),
+                body: "blocked board post".to_owned(),
+                urgent: false,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::CreateSwarm {
+                title: "Blocked".to_owned(),
+                base_repo_path: "/tmp".to_owned(),
+                swarm_id: None,
+                project: None,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::PromoteSession {
+                session_id: SessionId::from("sess-remote-1"),
+                swarm_id: SwarmId::from("sw-x"),
+                title: None,
+                project: None,
+            },
+            &mut transport,
+        );
+        assert!(
+            transport.drain_outgoing_requests().is_empty(),
+            "remote read-only view must emit ZERO mutating RPCs"
+        );
+
+        // Agents tab on remote swarm MUST NOT emit local agent.tree
+        state.handle_ui_event(
+            UiEvent::SwitchSwarmTab {
+                tab: SwarmTab::Agents,
+            },
+            &mut transport,
+        );
+        let agent_tab_reqs = transport.drain_outgoing_requests();
+        assert!(
+            !agent_tab_reqs.iter().any(|r| r.method == "agent.tree"),
+            "remote swarm Agents tab must not call local agent.tree"
+        );
+
+        // Switching to a local swarm clears remote_session_view!
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "local-sw".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        assert!(state.remote_session_view.is_none());
+        assert!(!state.is_viewing_remote());
+    }
+
+    #[test]
+    fn p1_02_p1_06_p1_14_p1_20_background_board_thought_toggle_dirty_hygiene_and_error_sanitization()
+     {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // WUI-P1-06: background BoardPosted must NEVER hijack active_swarm_id when None
+        assert!(state.active_swarm_id.is_none());
+        state.apply_server_frame(ServerFrame::Event(Box::new(EventEnvelope {
+            seq: 1,
+            scope: EventScope::Global,
+            event: DaemonEvent::BoardPosted {
+                message: BoardMessage {
+                    seq: 5,
+                    swarm_id: SwarmId::from("bg-swarm"),
+                    from: "worker".to_owned(),
+                    delegated_by: None,
+                    mentions: Vec::new(),
+                    body: "hello".to_owned(),
+                    ts_ms: 100,
+                    op_id: None,
+                    origin_peer: None,
+                    lamport_ts: None,
+                },
+            },
+        })));
+        assert!(
+            state.active_swarm_id.is_none(),
+            "background BoardPosted must never set active_swarm_id"
+        );
+
+        // WUI-P0-01: background BoardPosted while modal is open must NOT dirty DIRTY_MODAL or DIRTY_DIAGNOSTICS
+        state.active_modal = ActiveModal::CommandPalette;
+        let _ = state.take_dirty_mask();
+        state.apply_server_frame(ServerFrame::Event(Box::new(EventEnvelope {
+            seq: 2,
+            scope: EventScope::Global,
+            event: DaemonEvent::BoardPosted {
+                message: BoardMessage {
+                    seq: 6,
+                    swarm_id: SwarmId::from("bg-swarm"),
+                    from: "worker".to_owned(),
+                    delegated_by: None,
+                    mentions: Vec::new(),
+                    body: "ping".to_owned(),
+                    ts_ms: 200,
+                    op_id: None,
+                    origin_peer: None,
+                    lamport_ts: None,
+                },
+            },
+        })));
+        let mask = state.take_dirty_mask();
+        assert_eq!(mask & DIRTY_MODAL, 0);
+        assert_eq!(mask & DIRTY_DIAGNOSTICS, 0);
+        assert_eq!(state.active_modal_slug(), "palette");
+
+        // WUI-P1-14: user-toggled ThoughtBlockState is NOT force-collapsed by clear_active_turn_indicators()
+        state
+            .transcript
+            .push(WebTranscriptItem::AssistantTurn(AssistantTurnView {
+                id: None,
+                thought: Some(ThoughtBlockState {
+                    text: "deep reasoning".to_owned(),
+                    collapsed: true,
+                    user_toggled: false,
+                }),
+                text: "answer".to_owned(),
+                rendered_prose_html: None,
+                streaming: true,
+                usage: None,
+                finish_reason: None,
+            }));
+        state.handle_ui_event(UiEvent::ToggleThought { turn_index: 0 }, &mut transport);
+        state.clear_active_turn_indicators();
+        match &state.transcript[0] {
+            WebTranscriptItem::AssistantTurn(t) => {
+                let thought = t.thought.as_ref().expect("thought");
+                assert!(thought.user_toggled);
+                assert!(!thought.collapsed, "user-expanded thought must stay open");
+            }
+            _ => panic!("expected AssistantTurn"),
+        }
+
+        // WUI-P1-06 & WUI-P1-20: error sanitization strips HTML, truncates 64-hex PeerId, removes rpcpx-*
+        assert_eq!(
+            sanitize_error_message("HTTP 404 <!DOCTYPE html><html><body>Not Found</body></html>"),
+            "Provider HTTP error (HTML response omitted)"
+        );
+        let peer_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let sanitized = sanitize_error_message(&format!(
+            "proxy rpcpx-9f8e7d6c failed contacting peer {peer_hex} (timeout)"
+        ));
+        assert!(!sanitized.contains("rpcpx-"));
+        assert!(!sanitized.contains(peer_hex));
+        assert!(sanitized.contains("a1b2c3d4…"));
+        assert!(sanitized.contains("timeout"));
+
+        // Verify record_diagnostic_error sanitizes automatically
+        state.record_diagnostic_error(
+            "models.list",
+            Some(-32000),
+            "<html><body>404 Not Found</body></html>",
+        );
+        assert_eq!(
+            state.recent_rpc_errors.back().unwrap().message,
+            "Provider HTTP error (HTML response omitted)"
+        );
+
+        // Verify loading flags clear on error
+        state.inbox_loading = true;
+        let _ = state.dispatch_action(WebAction::RefreshInbox, &mut transport);
+        let req = transport.drain_outgoing_requests().pop().unwrap();
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            req.id,
+            RpcError::new(-32000, "offline"),
+        )));
+        assert!(!state.inbox_loading);
+
+        // Verify Wave B UI state toggles & filters
+        state.handle_ui_event(UiEvent::ToggleReflections, &mut transport);
+        assert!(state.show_reflections);
+        state.handle_ui_event(UiEvent::ToggleAgentsRetired, &mut transport);
+        assert!(state.agents_show_retired);
+        state.handle_ui_event(
+            UiEvent::SetAgentsFilter {
+                query: "maker".to_owned(),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.agents_filter, "maker");
+        state.handle_ui_event(
+            UiEvent::SetAgentsStatusFilter {
+                status: "working".to_owned(),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.agents_status_filter, "working");
+        state.handle_ui_event(UiEvent::SetBoardUrgent { urgent: true }, &mut transport);
+        assert!(state.board_urgent);
+        state.handle_ui_event(UiEvent::SetModelPopoverOpen { open: true }, &mut transport);
+        assert!(state.model_popover_open);
+        state.handle_ui_event(
+            UiEvent::SetPromptMode {
+                mode: PromptMode::Steer,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.pending_prompt_mode, PromptMode::Steer);
+        assert!(
+            transport.drain_outgoing_requests().is_empty(),
+            "SetPromptMode must NOT auto-submit"
+        );
+        state.tasks.push(TaskInfo {
+            id: TaskId::from("task-done-1"),
+            session_id: SessionId::from("s1"),
+            command: "echo hi".to_owned(),
+            cwd: "/tmp".to_owned(),
+            state: TaskState::Exited { exit_code: 0 },
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            log_path: Some("/tmp/t.log".to_owned()),
+        });
+        state.tasks.push(TaskInfo {
+            id: TaskId::from("task-run-1"),
+            session_id: SessionId::from("s1"),
+            command: "sleep 10".to_owned(),
+            cwd: "/tmp".to_owned(),
+            state: TaskState::Running,
+            started_at_ms: 1,
+            finished_at_ms: None,
+            log_path: Some("/tmp/r.log".to_owned()),
+        });
+        state.handle_ui_event(UiEvent::DismissCompletedTasks, &mut transport);
+        assert!(state.dismissed_task_ids.contains("task-done-1"));
+        assert!(!state.dismissed_task_ids.contains("task-run-1"));
+        state.handle_ui_event(
+            UiEvent::SetTasksFilter {
+                filter: "failed".to_owned(),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.tasks_filter, "failed");
+        state.handle_ui_event(
+            UiEvent::ToggleTaskLog {
+                task_id: "task-done-1".to_owned(),
+            },
+            &mut transport,
+        );
+        assert!(state.expanded_task_log_ids.contains("task-done-1"));
+    }
+
+    #[test]
+    fn fix_round_1_inbox_clears_remote_view_and_tree_cancel_create_session_guarded() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        let peer_a = PeerId::from("peer-a");
+        let peer_b = PeerId::from("peer-b");
+
+        // Enter remote swarm view with active_session_id set (simulating stale local session)
+        state.active_swarm_id = Some(SwarmId::from("sw-remote-a"));
+        state.active_swarm_host_peer = Some(peer_a.clone());
+        state.active_session_id = Some(SessionId::from("sess-stale-local"));
+
+        // SwitchView(Tree), SwitchInspectorTab(Tree), CancelTurn, and CreateSession MUST emit ZERO local RPCs!
+        state.handle_ui_event(
+            UiEvent::SwitchView {
+                view: WebView::Tree,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::SwitchInspectorTab {
+                tab: InspectorTab::Tree,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(UiEvent::CancelTurn, &mut transport);
+        state.handle_ui_event(
+            UiEvent::CreateSession {
+                workspace_path: "/tmp".to_owned(),
+                title: Some("blocked".to_owned()),
+                skills: Vec::new(),
+                workspace_mode: None,
+            },
+            &mut transport,
+        );
+        assert!(
+            transport.drain_outgoing_requests().is_empty(),
+            "remote view must block Tree, CancelTurn, and CreateSession local RPCs"
+        );
+
+        // Switching to another remote swarm board clears Peer A's remote_session_view banner
+        state.remote_session_view = Some(RemoteSessionContext {
+            peer_id: peer_a.clone(),
+            node_label: "mac-a".to_owned(),
+            session_id: SessionId::from("sess-peer-a"),
+        });
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "sw-remote-b".to_owned(),
+                host_peer: Some(peer_b),
+            },
+            &mut transport,
+        );
+        assert!(
+            state.remote_session_view.is_none(),
+            "opening remote swarm B must clear Peer A remote_session_view banner"
+        );
+        let _ = transport.drain_outgoing_requests();
+
+        // Navigating to Inbox via OpenInbox, SwitchView(Inbox), or SwitchInspectorTab(Inbox)
+        // clears both remote_session_view and active_swarm_host_peer so global actions work.
+        state.remote_session_view = Some(RemoteSessionContext {
+            peer_id: peer_a.clone(),
+            node_label: "mac-a".to_owned(),
+            session_id: SessionId::from("sess-peer-a"),
+        });
+        state.active_swarm_host_peer = Some(peer_a.clone());
+        state.handle_ui_event(UiEvent::OpenInbox, &mut transport);
+        assert!(state.remote_session_view.is_none());
+        assert!(state.active_swarm_host_peer.is_none());
+        assert!(!state.is_viewing_remote());
+        let _ = transport.drain_outgoing_requests();
+
+        state.remote_session_view = Some(RemoteSessionContext {
+            peer_id: peer_a.clone(),
+            node_label: "mac-a".to_owned(),
+            session_id: SessionId::from("sess-peer-a"),
+        });
+        state.active_swarm_host_peer = Some(peer_a.clone());
+        state.handle_ui_event(
+            UiEvent::SwitchView {
+                view: WebView::Inbox,
+            },
+            &mut transport,
+        );
+        assert!(state.remote_session_view.is_none());
+        assert!(state.active_swarm_host_peer.is_none());
+        let _ = transport.drain_outgoing_requests();
+
+        state.remote_session_view = Some(RemoteSessionContext {
+            peer_id: peer_a.clone(),
+            node_label: "mac-a".to_owned(),
+            session_id: SessionId::from("sess-peer-a"),
+        });
+        state.active_swarm_host_peer = Some(peer_a);
+        state.handle_ui_event(
+            UiEvent::SwitchInspectorTab {
+                tab: InspectorTab::Inbox,
+            },
+            &mut transport,
+        );
+        assert!(state.remote_session_view.is_none());
+        assert!(state.active_swarm_host_peer.is_none());
+    }
+
+    #[test]
+    fn fix_round_1_board_entry_overwrites_legacy_stub_and_32601_falls_back_to_board_tail() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // Open local swarm -> emits board.list
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "sw-meta".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        let reqs = transport.drain_outgoing_requests();
+        let list_req = reqs
+            .iter()
+            .find(|r| r.method == "board.list")
+            .expect("local OpenSwarm emits board.list");
+
+        // Legacy live BoardPosted arrives first with seq 7 -> inserts default stub (Message, thread_id: None, is_resolved: false)
+        state.apply_server_frame(ServerFrame::Event(Box::new(EventEnvelope {
+            seq: 1,
+            scope: EventScope::Swarm(SwarmId::from("sw-meta")),
+            event: DaemonEvent::BoardPosted {
+                message: BoardMessage {
+                    seq: 7,
+                    swarm_id: SwarmId::from("sw-meta"),
+                    from: "coord".to_owned(),
+                    delegated_by: None,
+                    mentions: Vec::new(),
+                    body: "Approve rollout?".to_owned(),
+                    ts_ms: 500,
+                    op_id: None,
+                    origin_peer: None,
+                    lamport_ts: None,
+                },
+            },
+        })));
+        let stub = state.board_message_view(7).expect("stub created");
+        assert_eq!(stub.kind, BoardEntryKind::Message);
+        assert_eq!(stub.thread_id, None);
+        assert!(!stub.is_resolved);
+
+        // Enriched board.list response arrives -> MUST overwrite legacy stub with kind/thread_id/is_resolved!
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            list_req.id.clone(),
+            json!({
+                "swarm_id": "sw-meta",
+                "last_seq": 7,
+                "entries": [{
+                    "entry": {
+                        "seq": 7,
+                        "swarm_id": "sw-meta",
+                        "from": "coord",
+                        "body": "Approve rollout?",
+                        "ts_ms": 500,
+                        "kind": "decision_request",
+                        "thread_id": "th-rollout"
+                    },
+                    "is_resolved": false
+                }]
+            }),
+        )));
+        let enriched = state.board_message_view(7).expect("enriched view");
+        assert_eq!(enriched.kind, BoardEntryKind::DecisionRequest);
+        assert_eq!(enriched.thread_id.as_deref(), Some("th-rollout"));
+        assert!(!enriched.is_resolved);
+
+        // Subsequent board.list refresh transitions is_resolved -> true
+        let _ = state.dispatch_action(
+            WebAction::ListBoard {
+                swarm_id: SwarmId::from("sw-meta"),
+                since_seq: 0,
+            },
+            &mut transport,
+        );
+        let list_req2 = transport.drain_outgoing_requests().pop().unwrap();
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            list_req2.id,
+            json!({
+                "swarm_id": "sw-meta",
+                "last_seq": 7,
+                "entries": [{
+                    "entry": {
+                        "seq": 7,
+                        "swarm_id": "sw-meta",
+                        "from": "coord",
+                        "body": "Approve rollout?",
+                        "ts_ms": 500,
+                        "kind": "decision_request",
+                        "thread_id": "th-rollout"
+                    },
+                    "is_resolved": true
+                }]
+            }),
+        )));
+        assert!(state.board_message_view(7).unwrap().is_resolved);
+
+        // Drain any earlier background followups (e.g., ListSwarms from BoardPosted) before testing -32601 fallback.
+        state.flush_followups(&mut transport);
+        let _ = transport.drain_outgoing_requests();
+
+        // PR-02 fallback: -32601 on board.list MUST enqueue direct `board.tail` (NOT OpenSwarm loop!)
+        let _ = state.dispatch_action(
+            WebAction::ListBoard {
+                swarm_id: SwarmId::from("sw-meta"),
+                since_seq: 7,
+            },
+            &mut transport,
+        );
+        let list_req3 = transport.drain_outgoing_requests().pop().unwrap();
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            list_req3.id,
+            RpcError::new(-32601, "method not found"),
+        )));
+        state.flush_followups(&mut transport);
+        let fallback_reqs = transport.drain_outgoing_requests();
+        assert_eq!(fallback_reqs.len(), 1);
+        assert_eq!(fallback_reqs[0].method, "board.tail");
+        assert_eq!(fallback_reqs[0].params["since_seq"], json!(7));
+    }
+
+    #[test]
+    fn fix_round_1_rpc_errors_set_dirty_masks_and_guard_stale_loading_and_reconnect_via_connecting()
+    {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // 1. RespondCard error marks DIRTY_WORKSPACE so inline card error renders immediately
+        let _ = state.dispatch_action(
+            WebAction::RespondCard {
+                card_id: "card-err-1".to_owned(),
+                swarm_id: None,
+                peer_id: None,
+                choice: Some("yes".to_owned()),
+                card_action: None,
+                text: None,
+                delegated_by: None,
+            },
+            &mut transport,
+        );
+        let card_req = transport.drain_outgoing_requests().pop().unwrap();
+        let _ = state.take_dirty_mask();
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            card_req.id,
+            RpcError::new(-32000, "card expired"),
+        )));
+        assert!(state.inbox_card_errors.contains_key("card-err-1"));
+        assert_ne!(
+            state.take_dirty_mask() & DIRTY_WORKSPACE,
+            0,
+            "RespondCard error must dirty DIRTY_WORKSPACE"
+        );
+
+        // 2. SessionOpen error clears session_loading and marks DIRTY_TRANSCRIPT | DIRTY_HEADER,
+        //    while a stale req_seq error does NOT clear a newer session's loading indicator!
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-retry".to_owned(),
+            },
+            &mut transport,
+        );
+        let stale_open_id = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.open")
+            .unwrap()
+            .id;
+        // User clicks again (bumps session_open_seq)
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-retry".to_owned(),
+            },
+            &mut transport,
+        );
+        let fresh_open_id = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.open")
+            .unwrap()
+            .id;
+        assert!(state.session_loading);
+        // Stale error arrives -> MUST NOT clear session_loading
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            stale_open_id,
+            RpcError::new(-32000, "stale timeout"),
+        )));
+        assert!(
+            state.session_loading,
+            "stale req_seq error must not clear newer session_loading"
+        );
+        // Current error arrives -> clears session_loading and dirties DIRTY_TRANSCRIPT | DIRTY_HEADER
+        let _ = state.take_dirty_mask();
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            fresh_open_id,
+            RpcError::new(-32000, "session error"),
+        )));
+        assert!(!state.session_loading);
+        let sess_err_mask = state.take_dirty_mask();
+        assert_ne!(sess_err_mask & DIRTY_TRANSCRIPT, 0);
+        assert_ne!(sess_err_mask & DIRTY_HEADER, 0);
+
+        // 3. SwarmStatus error clears swarm_loading and marks DIRTY_WORKSPACE
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "sw-err".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        assert!(state.swarm_loading);
+        let sw_status_id = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "swarm.status")
+            .unwrap()
+            .id;
+        let _ = state.take_dirty_mask();
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            sw_status_id,
+            RpcError::new(-32000, "swarm gone"),
+        )));
+        assert!(!state.swarm_loading);
+        assert_ne!(
+            state.take_dirty_mask() & DIRTY_WORKSPACE,
+            0,
+            "SwarmStatus error must dirty DIRTY_WORKSPACE"
+        );
+
+        // 4. Disconnected -> Connecting -> Connected MUST still trigger resubscribe (needs_resubscribe),
+        //    and when viewing a remote session it must NOT subscribe locally to that remote session_id!
+        state.remote_session_view = Some(RemoteSessionContext {
+            peer_id: PeerId::from("peer-r"),
+            node_label: "remote".to_owned(),
+            session_id: SessionId::from("sess-remote-only"),
+        });
+        state.active_session_id = Some(SessionId::from("sess-remote-only"));
+        state.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Disconnected {
+                    reason: "drop".to_owned(),
+                },
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Connecting,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Connected,
+            },
+            &mut transport,
+        );
+        let reconn_reqs = transport.drain_outgoing_requests();
+        assert!(
+            reconn_reqs.iter().any(|r| {
+                r.method == "events.subscribe"
+                    && r.params.get("scope").and_then(|s| s.get("kind"))
+                        == Some(&Value::String("global".to_owned()))
+            }),
+            "Disconnected -> Connecting -> Connected must still resubscribe Global"
+        );
+        assert!(
+            !reconn_reqs.iter().any(|r| {
+                r.method == "events.subscribe"
+                    && r.params.get("scope").and_then(|s| s.get("kind"))
+                        == Some(&Value::String("session".to_owned()))
+            }),
+            "resubscribe_after_reconnect must not locally subscribe a remote session_id"
+        );
     }
 }

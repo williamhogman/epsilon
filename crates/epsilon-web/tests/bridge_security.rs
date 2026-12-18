@@ -16,7 +16,7 @@ use epsilon_web::{
 };
 use futures::{SinkExt, StreamExt};
 use http::StatusCode;
-use http::header::{AUTHORIZATION, ORIGIN};
+use http::header::{AUTHORIZATION, COOKIE, ORIGIN};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -237,6 +237,24 @@ async fn websocket_rejects_missing_wrong_token_and_cswsh_origins_before_touching
 
     // 7. Missing Origin header on WS upgrade -> 403
     assert_ws_rejected_status(ws_request(&ws_with_tok, None, None), StatusCode::FORBIDDEN).await;
+
+    // 8. Valid session cookie + cross-origin or missing Origin -> 403 before touching daemon!
+    let cookie_pair = format!("{}={tok}", epsilon_web::auth::SESSION_COOKIE_NAME);
+    assert_ws_rejected_status(
+        ws_request_with_cookie(
+            &ws_base,
+            Some("https://evil.example"),
+            Some(&cookie_pair),
+            None,
+        ),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_ws_rejected_status(
+        ws_request_with_cookie(&ws_base, None, Some(&cookie_pair), None),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
 
     // Mock daemon socket was NEVER contacted by any rejected request!
     assert_eq!(daemon_hits.load(Ordering::SeqCst), 0);
@@ -1107,5 +1125,365 @@ async fn failing_stream_connector_returns_bad_gateway_fail_closed() {
         Some(server.token().expose_secret()),
     );
     assert_ws_rejected_status(req, StatusCode::BAD_GATEWAY).await;
+    server.shutdown().await;
+}
+
+/// Raw HTTP/1.1 GET helper preserving exact header value casing (for `Set-Cookie` / `ETag` checks).
+async fn http_get_exact(
+    addr: SocketAddr,
+    path_and_query: &str,
+    extra_headers: &[(&str, &str)],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect tcp");
+    let mut req = format!("GET {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write req");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read resp");
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let body = raw[split + 4..].to_vec();
+    let mut lines = head.lines();
+    let status: u16 = lines
+        .next()
+        .expect("status line")
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("numeric status");
+    let headers = lines
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        })
+        .collect();
+    (status, headers, body)
+}
+
+fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn ws_request_with_cookie(
+    url: &str,
+    origin: Option<&str>,
+    cookie: Option<&str>,
+    bearer: Option<&str>,
+) -> http::Request<()> {
+    let mut req = ws_request(url, origin, bearer);
+    if let Some(c) = cookie {
+        req.headers_mut()
+            .insert(COOKIE, HeaderValue::from_str(c).expect("cookie header"));
+    }
+    req
+}
+
+#[tokio::test]
+async fn session_cookie_enables_f5_reload_with_strict_precedence_and_cswsh_protection() {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("daemon.sock");
+    let (daemon_task, _eof_rx) = spawn_mock_rpc_daemon(&sock).await;
+
+    let server = WebServer::bind(WebServerConfig::loopback(0, &sock).without_wasm())
+        .await
+        .expect("bind");
+    let addr = server.addr();
+    let port = server.port();
+    let tok = server.token().expose_secret().to_owned();
+    let cookie_pair = format!("{}={tok}", epsilon_web::auth::SESSION_COOKIE_NAME);
+
+    // 1. Authenticated GET /?token=<valid> returns 200 OK with HttpOnly; SameSite=Strict; Path=/
+    let (status, headers, body) = http_get_exact(addr, &format!("/?token={tok}"), &[]).await;
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&body).contains("/app.js"));
+    let set_cookie = find_header(&headers, "set-cookie").expect("Set-Cookie header on GET /");
+    assert!(
+        set_cookie.contains(&cookie_pair),
+        "Set-Cookie must carry epsilon_session token: {set_cookie}"
+    );
+    assert!(
+        set_cookie.contains("HttpOnly"),
+        "missing HttpOnly: {set_cookie}"
+    );
+    assert!(
+        set_cookie.contains("SameSite=Strict"),
+        "missing SameSite=Strict: {set_cookie}"
+    );
+    assert!(
+        set_cookie.contains("Path=/"),
+        "missing Path=/: {set_cookie}"
+    );
+    assert!(
+        !set_cookie.contains("Secure"),
+        "plain loopback HTTP must omit Secure attribute: {set_cookie}"
+    );
+    assert_eq!(find_header(&headers, "cache-control"), Some("no-store"));
+
+    // 1b. Proxied HTTPS request adds `; Secure`.
+    let (https_status, https_headers, _) = http_get_exact(
+        addr,
+        &format!("/?token={tok}"),
+        &[("X-Forwarded-Proto", "https")],
+    )
+    .await;
+    assert_eq!(https_status, 200);
+    let https_cookie =
+        find_header(&https_headers, "set-cookie").expect("Set-Cookie on HTTPS GET /");
+    assert!(
+        https_cookie.contains("; Secure"),
+        "HTTPS request should include Secure cookie flag: {https_cookie}"
+    );
+
+    // 2. Subsequent F5 reload: GET / with Cookie only (no ?token=) returns 200 OK.
+    let (reload_status, _, reload_body) =
+        http_get_exact(addr, "/", &[("Cookie", &cookie_pair)]).await;
+    assert_eq!(reload_status, 200);
+    assert!(String::from_utf8_lossy(&reload_body).contains("/app.js"));
+
+    // 3. Fail-closed precedence: wrong/empty ?token= or wrong Authorization with valid Cookie -> 401!
+    let (wrong_q_status, _, _) =
+        http_get_exact(addr, "/?token=wrong", &[("Cookie", &cookie_pair)]).await;
+    assert_eq!(wrong_q_status, 401);
+
+    let (empty_q_status, _, _) =
+        http_get_exact(addr, "/?token=", &[("Cookie", &cookie_pair)]).await;
+    assert_eq!(empty_q_status, 401);
+
+    let (wrong_auth_status, _, _) = http_get_exact(
+        addr,
+        "/",
+        &[("Authorization", "Bearer wrong"), ("Cookie", &cookie_pair)],
+    )
+    .await;
+    assert_eq!(wrong_auth_status, 401);
+
+    // Valid ?token= overrides a stale cookie from an earlier launch and refreshes Set-Cookie.
+    let (refresh_status, refresh_headers, _) = http_get_exact(
+        addr,
+        &format!("/?token={tok}"),
+        &[("Cookie", "epsilon_session=stale_old_token")],
+    )
+    .await;
+    assert_eq!(refresh_status, 200);
+    assert!(
+        find_header(&refresh_headers, "set-cookie")
+            .expect("refreshed Set-Cookie")
+            .contains(&cookie_pair)
+    );
+
+    // 4. Malformed or duplicate epsilon_session cookies -> 401 Unauthorized.
+    let dup_cookie = format!("{cookie_pair}; {cookie_pair}");
+    for bad_cookie in [
+        dup_cookie.as_str(),
+        "epsilon_session=",
+        "epsilon_session",
+        "epsilon_session=bad value",
+        "epsilon_session=wrong_token",
+        "other=1; foo=2",
+    ] {
+        let (bad_status, _, _) = http_get_exact(addr, "/", &[("Cookie", bad_cookie)]).await;
+        assert_eq!(
+            bad_status, 401,
+            "GET / with bad/missing Cookie {bad_cookie:?} must fail closed with 401"
+        );
+    }
+
+    // 5. WebSocket upgrade with valid Cookie + valid same-origin Origin -> 101 Switching Protocols!
+    let valid_origin = format!("http://127.0.0.1:{port}");
+    let ws_ok_req = ws_request_with_cookie(
+        &server.ws_url(),
+        Some(&valid_origin),
+        Some(&cookie_pair),
+        None,
+    );
+    let (mut ws, resp) = connect_async(ws_ok_req)
+        .await
+        .expect("cookie-authenticated same-origin WS upgrade must succeed");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    // Confirm bridged JSON-RPC actually flows over cookie-authenticated WS.
+    let rpc = RpcRequest::new(11u64, "daemon.ping", json!({}));
+    ws.send(Message::Text(serde_json::to_string(&rpc).unwrap().into()))
+        .await
+        .expect("send rpc over cookie ws");
+    let reply = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("rpc reply timeout")
+        .expect("ws frame")
+        .expect("ws ok");
+    let decoded: ServerFrame =
+        serde_json::from_str(&reply.into_text().expect("text")).expect("valid frame");
+    assert!(matches!(decoded, ServerFrame::Response(r) if r.id == rpc.id));
+    let _ = ws.close(None).await;
+
+    // 6. CRITICAL CSWSH PROTECTION: valid Cookie + cross-origin Origin -> 403 Forbidden!
+    assert_ws_rejected_status(
+        ws_request_with_cookie(
+            &server.ws_url(),
+            Some("https://evil.example"),
+            Some(&cookie_pair),
+            None,
+        ),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+
+    // 7. CRITICAL CSWSH PROTECTION: valid Cookie + missing Origin -> 403 Forbidden!
+    assert_ws_rejected_status(
+        ws_request_with_cookie(&server.ws_url(), None, Some(&cookie_pair), None),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+
+    // 8. WS with duplicate cookie or wrong ?token= + valid Cookie -> 401 Unauthorized!
+    assert_ws_rejected_status(
+        ws_request_with_cookie(
+            &server.ws_url(),
+            Some(&valid_origin),
+            Some(&dup_cookie),
+            None,
+        ),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    assert_ws_rejected_status(
+        ws_request_with_cookie(
+            &format!("{}?token=wrong", server.ws_url()),
+            Some(&valid_origin),
+            Some(&cookie_pair),
+            None,
+        ),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+
+    server.shutdown().await;
+    daemon_task.abort();
+}
+
+#[tokio::test]
+async fn favicon_routes_and_wasm_etag_caching_return_expected_status_and_headers() {
+    let dir = TempDir::new().unwrap();
+    let wasm_path = dir.path().join("epsilon_web_ui.wasm");
+    let wasm_v1 = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00, 0xaa];
+    std::fs::write(&wasm_path, &wasm_v1).expect("write wasm v1");
+
+    let cfg =
+        WebServerConfig::loopback(0, dir.path().join("daemon.sock")).with_wasm_path(&wasm_path);
+    let server = WebServer::bind(cfg).await.expect("bind");
+    let addr = server.addr();
+
+    // 1. GET /favicon.ico -> 200 OK with ICO header, Cache-Control, ETag, and security headers.
+    let (ico_status, ico_headers, ico_body) = http_get_exact(addr, "/favicon.ico", &[]).await;
+    assert_eq!(ico_status, 200);
+    assert_eq!(
+        find_header(&ico_headers, "content-type"),
+        Some("image/x-icon")
+    );
+    assert_eq!(
+        find_header(&ico_headers, "cache-control"),
+        Some("public, max-age=86400")
+    );
+    assert_eq!(
+        find_header(&ico_headers, "x-content-type-options"),
+        Some("nosniff")
+    );
+    assert_eq!(find_header(&ico_headers, "x-frame-options"), Some("DENY"));
+    assert!(
+        ico_body.starts_with(&[0x00, 0x00, 0x01, 0x00]),
+        "favicon.ico must start with ICO magic"
+    );
+    let ico_etag = find_header(&ico_headers, "etag")
+        .expect("favicon.ico ETag")
+        .to_owned();
+    let (ico_304, _, ico_304_body) =
+        http_get_exact(addr, "/favicon.ico", &[("If-None-Match", &ico_etag)]).await;
+    assert_eq!(ico_304, 304);
+    assert!(ico_304_body.is_empty());
+
+    // 2. GET /favicon.svg -> 200 OK with SVG icon and cache header.
+    let (svg_status, svg_headers, svg_body) = http_get_exact(addr, "/favicon.svg", &[]).await;
+    assert_eq!(svg_status, 200);
+    assert_eq!(
+        find_header(&svg_headers, "content-type"),
+        Some("image/svg+xml")
+    );
+    assert_eq!(
+        find_header(&svg_headers, "cache-control"),
+        Some("public, max-age=86400")
+    );
+    assert!(String::from_utf8_lossy(&svg_body).contains("<svg"));
+
+    // 3. GET /epsilon_web_ui.wasm -> 200 OK with strong ETag and Cache-Control: no-cache (not no-store).
+    let (wasm_status, wasm_headers, wasm_body) =
+        http_get_exact(addr, "/epsilon_web_ui.wasm", &[]).await;
+    assert_eq!(wasm_status, 200);
+    assert_eq!(
+        find_header(&wasm_headers, "content-type"),
+        Some("application/wasm")
+    );
+    assert_eq!(
+        find_header(&wasm_headers, "cache-control"),
+        Some("no-cache")
+    );
+    assert_eq!(wasm_body, wasm_v1);
+    let etag_v1 = find_header(&wasm_headers, "etag")
+        .expect("WASM ETag header")
+        .to_owned();
+    assert!(
+        etag_v1.starts_with('"') && etag_v1.ends_with('"'),
+        "ETag must be a quoted strong ETag: {etag_v1}"
+    );
+
+    // 4. Repeat request with matching If-None-Match -> 304 Not Modified with empty body.
+    let (status_304, headers_304, body_304) =
+        http_get_exact(addr, "/epsilon_web_ui.wasm", &[("If-None-Match", &etag_v1)]).await;
+    assert_eq!(status_304, 304);
+    assert!(body_304.is_empty());
+    assert_eq!(find_header(&headers_304, "etag"), Some(etag_v1.as_str()));
+    assert_eq!(find_header(&headers_304, "cache-control"), Some("no-cache"));
+
+    // 4b. Multi-value / weak If-None-Match list also matches per RFC 9110.
+    let weak_list = format!("\"stale-etag\", W/{etag_v1}");
+    let (status_weak_304, _, body_weak_304) = http_get_exact(
+        addr,
+        "/epsilon_web_ui.wasm",
+        &[("If-None-Match", &weak_list)],
+    )
+    .await;
+    assert_eq!(status_weak_304, 304);
+    assert!(body_weak_304.is_empty());
+
+    // 5. Mismatched If-None-Match -> 200 OK with full WASM payload.
+    let (status_miss, _, body_miss) = http_get_exact(
+        addr,
+        "/epsilon_web_ui.wasm",
+        &[("If-None-Match", "\"different-etag\"")],
+    )
+    .await;
+    assert_eq!(status_miss, 200);
+    assert_eq!(body_miss, wasm_v1);
+
+    // 6. Updating WASM bytes on disk produces a new ETag so old If-None-Match returns 200 OK.
+    let wasm_v2 = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00, 0xbb, 0xcc];
+    std::fs::write(&wasm_path, &wasm_v2).expect("write wasm v2");
+    let (status_v2, headers_v2, body_v2) =
+        http_get_exact(addr, "/epsilon_web_ui.wasm", &[("If-None-Match", &etag_v1)]).await;
+    assert_eq!(status_v2, 200);
+    assert_eq!(body_v2, wasm_v2);
+    let etag_v2 = find_header(&headers_v2, "etag").expect("WASM v2 ETag");
+    assert_ne!(etag_v2, etag_v1);
+
     server.shutdown().await;
 }

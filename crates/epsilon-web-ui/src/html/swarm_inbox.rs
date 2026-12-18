@@ -10,8 +10,8 @@
 use std::fmt::Write as _;
 
 use epsilon_proto::{
-    ApprovalRecord, ApprovalStatus, InboxItemKind, InboxProjectionItem, InboxTier, MemberState,
-    PeerId, TaskState,
+    ApprovalRecord, ApprovalStatus, BoardEntryKind, InboxItemKind, InboxProjectionItem, InboxTier,
+    MemberState, PeerId, TaskInfo, TaskState,
 };
 
 use crate::html::{
@@ -19,8 +19,11 @@ use crate::html::{
     trust_tier_class, trust_tier_label,
 };
 use crate::icons;
-use crate::markdown::{push_escaped, render_markdown};
-use crate::state::{WebCardKind, WebCardStatus, WebCardView, WebUiState, truncate_single_line};
+use crate::markdown::{escape_html_attr, push_escaped, render_markdown, strip_ansi};
+use crate::state::{
+    SwarmTreeRow, WebCardKind, WebCardStatus, WebCardView, WebUiState, is_member_active,
+    truncate_single_line,
+};
 use crate::transport::InboxFilter;
 
 const SNOOZE_1H_MS: u64 = 3_600_000;
@@ -94,6 +97,151 @@ fn format_duration_ms(ms: u64) -> String {
     }
 }
 
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+const fn month_abbr(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "???",
+    }
+}
+
+/// Deterministically render a `<time class="eps-ts">` element from a millisecond timestamp
+/// without wall-clock dependencies (`WUI-P1-15`).
+fn render_time_el(ts_ms: u64, out: &mut String) {
+    if ts_ms == 0 {
+        return;
+    }
+    const Y2K_MS: u64 = 946_684_800_000;
+    if ts_ms < Y2K_MS {
+        let _ = write!(
+            out,
+            r#"<time class="eps-ts eps-tabular" title="{ts_ms} ms">{ts_ms} ms</time>"#
+        );
+        return;
+    }
+    let total_secs = ts_ms / 1_000;
+    let days = (total_secs / 86_400) as i64;
+    let sec_of_day = total_secs % 86_400;
+    let hour = sec_of_day / 3_600;
+    let min = (sec_of_day % 3_600) / 60;
+    let sec = sec_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    let mon = month_abbr(month);
+    let _ = write!(
+        out,
+        r#"<time class="eps-ts eps-tabular" datetime="{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z" title="{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC">{mon} {day:02} {hour:02}:{min:02}</time>"#
+    );
+}
+
+/// Calm shimmer loading placeholder preventing fake empty-state flashes (`WUI-P0-07`).
+fn render_loading_skeleton(label: &str, card_count: usize, out: &mut String) {
+    let _ = write!(
+        out,
+        r#"<div class="eps-loading-state" role="status" aria-live="polite" aria-label="{}">"#,
+        escape_html(label)
+    );
+    out.push_str(r#"<span class="eps-skeleton eps-skeleton-title" aria-hidden="true"></span>"#);
+    for _ in 0..card_count {
+        out.push_str(r#"<span class="eps-skeleton eps-skeleton-card" aria-hidden="true"></span>"#);
+    }
+    out.push_str(
+        r#"<span class="eps-skeleton eps-skeleton-line is-short" aria-hidden="true"></span></div>"#,
+    );
+}
+
+const fn board_kind_badge(kind: BoardEntryKind) -> Option<(&'static str, &'static str)> {
+    match kind {
+        BoardEntryKind::Message => None,
+        BoardEntryKind::DecisionRequest => Some(("Decision", "eps-chip-warn")),
+        BoardEntryKind::Handoff => Some(("Handoff", "eps-chip-accent")),
+        BoardEntryKind::TaskCard => Some(("Task", "eps-chip-subtle")),
+        BoardEntryKind::ReviewVerdict => Some(("Review", "eps-chip-ok")),
+        BoardEntryKind::SystemAlert => Some(("Alert", "eps-chip-err")),
+        BoardEntryKind::Card => Some(("Card", "eps-chip-accent")),
+        BoardEntryKind::CardResponse => Some(("Resolution", "eps-chip-ok")),
+    }
+}
+
+const fn member_sort_rank(state: MemberState) -> u8 {
+    match state {
+        MemberState::Working => 0,
+        MemberState::Waiting => 1,
+        MemberState::Stopped => 2,
+        MemberState::Killed => 3,
+    }
+}
+
+const fn is_task_running(state: &TaskState) -> bool {
+    matches!(state, TaskState::Running)
+}
+
+const fn is_task_failed(state: &TaskState) -> bool {
+    matches!(state, TaskState::Failed { .. })
+        || matches!(state, TaskState::Exited { exit_code } if *exit_code != 0)
+}
+
+const fn task_sort_rank(state: &TaskState) -> u8 {
+    if is_task_running(state) {
+        0
+    } else if is_task_failed(state) {
+        1
+    } else {
+        2
+    }
+}
+
+fn active_swarm_board_key(state: &WebUiState) -> String {
+    if let Some(key) = state.active_swarm_key() {
+        let host = key
+            .host_peer
+            .as_ref()
+            .map(|p| p.as_str())
+            .unwrap_or("local");
+        return format!("{host}:{}", key.swarm_id.as_str());
+    }
+    if let Some(roster) = &state.swarm_roster {
+        return format!("local:{}", roster.swarm_id.as_str());
+    }
+    "local:default".to_owned()
+}
+
+fn active_remote_peer_label(state: &WebUiState) -> Option<&str> {
+    state
+        .active_swarm_host_peer
+        .as_ref()
+        .and_then(|p| human_remote_node_label(state, p))
+        .or_else(|| {
+            state
+                .remote_session_view
+                .as_ref()
+                .and_then(|r| human_remote_node_label(state, &r.peer_id))
+        })
+}
+
 fn role_badge_display(kind_badge: &str) -> (&'static str, &'static str) {
     match kind_badge {
         "user" => ("User", "eps-role-user"),
@@ -114,7 +262,7 @@ fn role_badge_display(kind_badge: &str) -> (&'static str, &'static str) {
 
 pub(crate) fn render_inbox_canvas(state: &WebUiState, out: &mut String) {
     out.push_str(
-        r#"<div class="eps-scroll-area eps-center-scroll" data-scroll-key="inbox"><main class="eps-center-main eps-inbox-canvas">"#,
+        r#"<div class="eps-scroll-area eps-center-scroll" data-scroll-key="inbox" tabindex="0"><main class="eps-center-main eps-inbox-canvas">"#,
     );
     out.push_str(r#"<section class="eps-panel eps-inbox" aria-label="Attention Inbox">"#);
 
@@ -224,86 +372,95 @@ pub(crate) fn render_inbox_canvas(state: &WebUiState, out: &mut String) {
         .get(state.inbox_selected_index)
         .map(|it| it.id.as_str());
 
-    match state.inbox_filter {
-        InboxFilter::AllOpen => {
-            if visible_items.is_empty() {
-                render_calm_inbox_empty_state(state, out);
-            } else {
-                for (tier, tier_title) in [
-                    (InboxTier::NeedsApproval, "Needs Approval"),
-                    (InboxTier::Questions, "Questions"),
-                    (InboxTier::AlertsAndUpdates, "Alerts & Updates"),
-                ] {
-                    let tier_items: Vec<&InboxProjectionItem> = visible_items
-                        .iter()
-                        .copied()
-                        .filter(|it| it.tier == tier)
-                        .collect();
-                    if !tier_items.is_empty() {
-                        let _ = write!(
-                            out,
-                            r#"<div class="eps-inbox-tier" data-tier="{}"><div class="eps-group-head eps-inbox-tier-head"><span>{tier_title}</span><span class="eps-group-count eps-tabular">{}</span></div><ul class="eps-card-list eps-inbox-tier-list">"#,
-                            tier.rank(),
-                            tier_items.len()
-                        );
-                        for item in tier_items {
-                            render_projection_item(
-                                state,
-                                item,
-                                focused_id == Some(item.id.as_str()),
+    if state.inbox_loading && state.inbox_projection.items.is_empty() {
+        render_loading_skeleton("Loading attention inbox", 3, out);
+    } else {
+        match state.inbox_filter {
+            InboxFilter::AllOpen => {
+                if visible_items.is_empty() {
+                    render_calm_inbox_empty_state(state, out);
+                } else {
+                    for (tier, tier_title) in [
+                        (InboxTier::NeedsApproval, "Needs Approval"),
+                        (InboxTier::Questions, "Questions"),
+                        (InboxTier::AlertsAndUpdates, "Alerts & Updates"),
+                    ] {
+                        let tier_items: Vec<&InboxProjectionItem> = visible_items
+                            .iter()
+                            .copied()
+                            .filter(|it| it.tier == tier)
+                            .collect();
+                        if !tier_items.is_empty() {
+                            let _ = write!(
                                 out,
+                                r#"<div class="eps-inbox-tier" data-tier="{}"><div class="eps-group-head eps-inbox-tier-head"><span>{tier_title}</span><span class="eps-group-count eps-tabular">{}</span></div><ul class="eps-card-list eps-inbox-tier-list">"#,
+                                tier.rank(),
+                                tier_items.len()
                             );
+                            for item in tier_items {
+                                render_projection_item(
+                                    state,
+                                    item,
+                                    focused_id == Some(item.id.as_str()),
+                                    out,
+                                );
+                            }
+                            out.push_str("</ul></div>");
                         }
-                        out.push_str("</ul></div>");
                     }
                 }
-            }
 
-            let snoozed_items = state.snoozed_inbox_items();
-            if !snoozed_items.is_empty() {
-                let _ = write!(
-                    out,
-                    r#"<details class="eps-inbox-snoozed"><summary class="eps-inbox-snoozed-summary"><span>Snoozed</span><span class="eps-group-count eps-tabular">{}</span></summary><ul class="eps-card-list eps-inbox-tier-list">"#,
-                    snoozed_items.len()
-                );
-                for item in snoozed_items {
-                    render_projection_item(state, item, false, out);
+                let snoozed_items = state.snoozed_inbox_items();
+                if !snoozed_items.is_empty() {
+                    let _ = write!(
+                        out,
+                        r#"<details class="eps-inbox-snoozed"><summary class="eps-inbox-snoozed-summary"><span>Snoozed</span><span class="eps-group-count eps-tabular">{}</span></summary><ul class="eps-card-list eps-inbox-tier-list">"#,
+                        snoozed_items.len()
+                    );
+                    for item in snoozed_items {
+                        render_projection_item(state, item, false, out);
+                    }
+                    out.push_str("</ul></details>");
                 }
-                out.push_str("</ul></details>");
             }
-        }
-        other_filter => {
-            if visible_items.is_empty() {
-                let (title, desc) = match other_filter {
-                    InboxFilter::Approvals => (
-                        "No pending approvals",
-                        "Dispatch and governance approval requests across your Personal Mesh appear here.",
-                    ),
-                    InboxFilter::Questions => (
-                        "No open questions",
-                        "Blocking agent questions directed to @user appear here.",
-                    ),
-                    InboxFilter::Snoozed => (
-                        "No snoozed items",
-                        "Press s or click Snooze on any open card or approval to defer it with wake-on-activity.",
-                    ),
-                    InboxFilter::Resolved => (
-                        "No resolved items yet",
-                        "Answered cards and decided approvals are archived here.",
-                    ),
-                    InboxFilter::AllOpen => unreachable!(),
-                };
-                let _ = write!(
-                    out,
-                    r#"<div class="eps-empty eps-inbox-empty"><span class="eps-empty-ico">{}</span><p class="eps-empty-title">{title}</p><p class="eps-empty-desc">{desc}</p></div>"#,
-                    icons::INBOX
-                );
-            } else {
-                out.push_str(r#"<ul class="eps-card-list eps-inbox-tier-list">"#);
-                for item in visible_items {
-                    render_projection_item(state, item, focused_id == Some(item.id.as_str()), out);
+            other_filter => {
+                if visible_items.is_empty() {
+                    let (title, desc) = match other_filter {
+                        InboxFilter::Approvals => (
+                            "No pending approvals",
+                            "Dispatch and governance approval requests across your Personal Mesh appear here.",
+                        ),
+                        InboxFilter::Questions => (
+                            "No open questions",
+                            "Blocking agent questions directed to @user appear here.",
+                        ),
+                        InboxFilter::Snoozed => (
+                            "No snoozed items",
+                            "Press s or click Snooze on any open card or approval to defer it with wake-on-activity.",
+                        ),
+                        InboxFilter::Resolved => (
+                            "No resolved items yet",
+                            "Answered cards and decided approvals are archived here.",
+                        ),
+                        InboxFilter::AllOpen => unreachable!(),
+                    };
+                    let _ = write!(
+                        out,
+                        r#"<div class="eps-empty eps-inbox-empty"><span class="eps-empty-ico">{}</span><p class="eps-empty-title">{title}</p><p class="eps-empty-desc">{desc}</p></div>"#,
+                        icons::INBOX
+                    );
+                } else {
+                    out.push_str(r#"<ul class="eps-card-list eps-inbox-tier-list">"#);
+                    for item in visible_items {
+                        render_projection_item(
+                            state,
+                            item,
+                            focused_id == Some(item.id.as_str()),
+                            out,
+                        );
+                    }
+                    out.push_str("</ul>");
                 }
-                out.push_str("</ul>");
             }
         }
     }
@@ -539,11 +696,18 @@ fn render_projection_item(
         r#"<span class="eps-chip {status_cls}">{}</span>"#,
         escape_html(status_lbl)
     );
+    let item_ts_ms = if item.updated_at_ms > 0 {
+        item.updated_at_ms
+    } else {
+        item.created_at_ms
+    };
+    render_time_el(item_ts_ms, out);
     let expand_lbl = if is_expanded {
         "Collapse item"
     } else {
         "Expand item"
     };
+    let aria_expanded = if is_expanded { "true" } else { "false" };
     let expand_ico = if is_expanded {
         icons::CHEVRON_DOWN
     } else {
@@ -551,7 +715,7 @@ fn render_projection_item(
     };
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-card-expand-btn" data-action="inbox-toggle-expand" data-item-id="{id_esc}" title="{expand_lbl}" aria-label="{expand_lbl}">{expand_ico}</button>"#
+        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-card-expand-btn" data-action="inbox-toggle-expand" data-item-id="{id_esc}" aria-expanded="{aria_expanded}" title="{expand_lbl}" aria-label="{expand_lbl}">{expand_ico}</button>"#
     );
     out.push_str("</div>");
 
@@ -563,10 +727,11 @@ fn render_projection_item(
         );
     }
     if !item.summary.trim().is_empty() {
+        let collapsed_cls = if is_expanded { "" } else { " is-collapsed" };
         let _ = write!(
             out,
-            r#"<p class="eps-card-body">{}</p>"#,
-            escape_html(&item.summary)
+            r#"<div class="eps-card-body eps-prose{collapsed_cls}">{}</div>"#,
+            render_markdown(&item.summary)
         );
     }
 
@@ -576,7 +741,7 @@ fn render_projection_item(
             let aid = escape_html(item.approval_id.as_deref().unwrap_or(item.id.as_str()));
             let _ = write!(
                 out,
-                r#"<div class="eps-approval-actions"><button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-card-id="{card_id_esc}" data-for-swarm="false"{peer_attr}>Approve Once</button><button type="button" class="eps-btn eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-card-id="{card_id_esc}" data-for-swarm="true"{peer_attr}>Approve for Swarm</button><button type="button" class="eps-btn eps-btn-danger eps-btn-xs" data-action="deny-inbox" data-approval-id="{aid}" data-card-id="{card_id_esc}"{peer_attr}>Deny</button></div>"#
+                r#"<div class="eps-approval-actions"><button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-card-id="{card_id_esc}" data-for-swarm="false"{peer_attr}>Approve Once</button><button type="button" class="eps-btn eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-card-id="{card_id_esc}" data-for-swarm="true"{peer_attr} title="Warning: grants ongoing approval for matching dispatches in this swarm without prompting again">Approve for Swarm</button><input type="text" class="eps-input" name="deny_reason" aria-label="Optional reason for denial" placeholder="Deny reason (optional)…" autocomplete="off" /><button type="button" class="eps-btn eps-btn-danger eps-btn-xs" data-action="deny-inbox" data-approval-id="{aid}" data-card-id="{card_id_esc}"{peer_attr}>Deny</button></div>"#
             );
         } else if is_question {
             let choices = extract_projection_choices(&item.metadata);
@@ -594,7 +759,7 @@ fn render_projection_item(
             }
             let _ = write!(
                 out,
-                r#"<form class="eps-card-reply-form" data-action="respond-card-form" data-card-id="{card_id_esc}"{swarm_attr}{peer_attr}><input type="text" class="eps-input eps-input-sm" name="card_reply" placeholder="Write a reply…" autocomplete="off" /><button type="submit" class="eps-btn eps-btn-primary eps-btn-xs">Send</button></form>"#
+                r#"<form class="eps-card-reply-form" data-action="respond-card-form" data-card-id="{card_id_esc}"{swarm_attr}{peer_attr}><input type="text" class="eps-input eps-inbox-reply-input" name="card_reply" aria-label="Reply to inbox item" placeholder="Write a reply…" autocomplete="off" /><button type="submit" class="eps-btn eps-btn-primary eps-btn-xs">Send</button></form>"#
             );
         } else {
             let actions = extract_projection_actions(&item.metadata);
@@ -641,8 +806,11 @@ fn render_projection_item(
 // -----------------------------------------------------------------------------
 
 pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
-    out.push_str(
-        r#"<div class="eps-scroll-area eps-center-scroll" data-scroll-key="board"><main class="eps-center-main eps-board-canvas">"#,
+    let board_swarm_key = active_swarm_board_key(state);
+    let board_swarm_key_esc = escape_html(&board_swarm_key);
+    let _ = write!(
+        out,
+        r#"<div class="eps-scroll-area eps-center-scroll" data-scroll-key="board" data-board-swarm-key="{board_swarm_key_esc}" tabindex="0"><main class="eps-center-main eps-board-canvas">"#
     );
     out.push_str(r#"<section class="eps-panel eps-swarm" aria-label="Swarm Board">"#);
 
@@ -660,6 +828,22 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
                 out,
                 r#"<span class="eps-chip eps-chip-accent eps-project-badge">[proj:{}]</span>"#,
                 escape_html(project.as_str())
+            );
+        }
+    }
+    if state.is_remote_swarm() {
+        let peer_lbl = active_remote_peer_label(state).unwrap_or("remote");
+        if state.is_active_swarm_read_only() {
+            let _ = write!(
+                out,
+                r#"<span class="eps-peer-badge" title="Remote peer swarm is read-only">[{}] read-only</span>"#,
+                escape_html(peer_lbl)
+            );
+        } else {
+            let _ = write!(
+                out,
+                r#"<span class="eps-peer-badge" title="Remote peer swarm">[{}]</span>"#,
+                escape_html(peer_lbl)
             );
         }
     }
@@ -692,10 +876,17 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
                 .and_then(|p| human_remote_node_label(state, p))
                 .map(|lbl| format!(r#"<span class="eps-node-pill">{}</span>"#, escape_html(lbl)))
                 .unwrap_or_default();
+            let has_roster = state.swarm_rosters.contains_key(&sw_key)
+                || (state.swarm_roster.is_some()
+                    && state.active_swarm_key().as_ref() == Some(&sw_key));
+            let display_count = if has_roster {
+                state.swarm_active_member_count(&sw_key)
+            } else {
+                sw.member_count
+            };
             let _ = write!(
                 out,
-                r#"<button type="button" class="eps-chip-btn{active}" data-action="open-swarm" data-swarm-id="{sid}"{host_attr}><span>{sid}</span>{node_badge}<span class="eps-swarm-picker-count eps-tabular">{}</span></button>"#,
-                sw.member_count
+                r#"<button type="button" class="eps-chip-btn{active}" data-action="open-swarm" data-swarm-id="{sid}"{host_attr}><span>{sid}</span>{node_badge}<span class="eps-swarm-picker-count eps-tabular">{display_count}</span></button>"#
             );
         }
         out.push_str("</div>");
@@ -719,35 +910,112 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
     }
 
     out.push_str(r#"<div class="eps-center-group">"#);
+    let total_msgs = state.board_messages.len();
     let _ = write!(
         out,
-        r#"<div class="eps-group-head"><span>Discussion &amp; Reports</span><span class="eps-group-count eps-tabular">{}</span></div>"#,
-        state.board_messages.len()
+        r#"<div class="eps-group-head"><span>Discussion &amp; Reports</span><span class="eps-group-count eps-tabular">{total_msgs}</span></div>"#
     );
 
-    if state.board_messages.is_empty() {
+    if state.swarm_loading && state.board_messages.is_empty() {
+        render_loading_skeleton("Loading swarm board", 4, out);
+    } else if state.board_messages.is_empty() {
         out.push_str(
             r#"<div class="eps-empty">No board messages yet. Mention an agent with <code>@name</code> below.</div>"#,
         );
     } else {
-        out.push_str(r#"<ol class="eps-board-list eps-board-list-wide">"#);
-        for msg in &state.board_messages {
-            let is_urgent = is_urgent_board_body(&msg.body);
-            let urgent_cls = if is_urgent { " is-urgent" } else { "" };
-            let _ = write!(out, r#"<li class="eps-board-msg{urgent_cls}">"#);
+        // Windowed latest-N rendering (default 40, WUI-P0-04) so giant boards stay <2,500 DOM nodes.
+        let visible_limit = state.board_visible_limit.max(1);
+        let start_idx = total_msgs.saturating_sub(visible_limit);
+        let visible_msgs = &state.board_messages[start_idx..];
+        let remaining = start_idx;
+
+        if remaining > 0 {
             let _ = write!(
                 out,
-                r#"<div class="eps-board-head"><strong class="eps-board-author">{}</strong>"#,
-                escape_html(&msg.from)
+                r#"<div class="eps-board-load-more-wrap"><button type="button" class="eps-board-load-more" data-action="load-more-board">Load earlier ({remaining} remaining)</button></div>"#
             );
+        }
+
+        out.push_str(
+            r#"<ol class="eps-board-list eps-board-list-wide" role="log" aria-live="polite" aria-label="Swarm board messages">"#,
+        );
+        for msg in visible_msgs {
+            let view = state.board_message_view(msg.seq);
+            let is_urgent = is_urgent_board_body(&msg.body);
+            let urgent_cls = if is_urgent { " is-urgent" } else { "" };
+            let _ = write!(
+                out,
+                r#"<li class="eps-board-msg{urgent_cls}" data-seq="{}">"#,
+                msg.seq
+            );
+            out.push_str(r#"<div class="eps-board-head">"#);
+
+            // Author + Board v2 delegated_by provenance (`WUI-P0-15`)
+            let delegated_by = view
+                .and_then(|v| v.delegated_by.as_deref())
+                .or(msg.delegated_by.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if delegated_by.is_some() {
+                render_provenance_badge(Some(&msg.from), delegated_by, out);
+            } else {
+                let _ = write!(
+                    out,
+                    r#"<strong class="eps-board-author">{}</strong>"#,
+                    escape_html(&msg.from)
+                );
+            }
+
+            // Board v2 kind, resolved, and thread_id badges (`WUI-P0-15`)
+            if let Some(v) = view {
+                if let Some((kind_lbl, kind_cls)) = board_kind_badge(v.kind) {
+                    let _ = write!(
+                        out,
+                        r#"<span class="eps-chip {kind_cls}">{kind_lbl}</span>"#
+                    );
+                }
+                if v.is_resolved {
+                    out.push_str(r#"<span class="eps-chip eps-chip-ok">Resolved</span>"#);
+                }
+                if let Some(tid) = v
+                    .thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let esc_tid = escape_html(tid);
+                    let _ = write!(
+                        out,
+                        r#"<span class="eps-chip eps-chip-mono eps-chip-subtle" title="Thread {esc_tid}">thread:{esc_tid}</span>"#
+                    );
+                }
+            }
+
             if is_urgent {
                 out.push_str(r#"<span class="eps-chip eps-chip-err">urgent</span>"#);
             }
+
             let _ = write!(
                 out,
-                r#"<span class="eps-board-seq eps-tabular">#{}</span></div>"#,
+                r#"<span class="eps-board-seq eps-tabular">#{}</span>"#,
                 msg.seq
             );
+
+            // Timestamp (`WUI-P1-15`)
+            let ts_ms = view
+                .map(|v| v.ts_ms)
+                .filter(|&t| t > 0)
+                .unwrap_or(msg.ts_ms);
+            render_time_el(ts_ms, out);
+
+            // Copy button (`WUI-P0-12`, `WUI-P1-15`)
+            let copy_attr = escape_html_attr(&msg.body);
+            let _ = write!(
+                out,
+                r#"<button type="button" class="eps-msg-copy-btn eps-msg-copy" data-action="copy-text" data-copy-target="board" data-copy-text="{copy_attr}" title="Copy message" aria-label="Copy message">{}<span>Copy</span></button></div>"#,
+                icons::COPY
+            );
+
             if !msg.mentions.is_empty() {
                 out.push_str(r#"<div class="eps-board-mentions">"#);
                 for target in &msg.mentions {
@@ -774,26 +1042,53 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
     }
     out.push_str("</div></section></main></div>");
 
-    // Docked Board composer (read-only bar ONLY when viewing a non-writable remote peer)
+    // Docked Board composer with Jump-to-latest anchored inside `.eps-board-dock` (`WUI-P0-11`).
+    let _ = write!(
+        out,
+        r#"<div class="eps-board-dock" data-board-swarm-key="{board_swarm_key_esc}"><button type="button" class="eps-jump-latest" data-action="jump-latest" hidden>↓ Jump to latest</button>"#
+    );
     if state.is_active_swarm_read_only()
         && let Some(remote_peer) = state.active_swarm_key().and_then(|k| k.host_peer)
     {
         let label = human_remote_node_label(state, &remote_peer).unwrap_or("remote node");
+        let label_esc = escape_html(label);
         let _ = write!(
             out,
-            r#"<div class="eps-board-dock"><div class="eps-board-readonly-note" role="status">{}<span>Viewing remote board on <strong>{}</strong> — read-only</span></div></div>"#,
-            icons::NODE,
-            escape_html(label)
+            r#"<div class="eps-board-readonly-note" role="status">{}<span>Viewing remote board on <strong>{label_esc}</strong> — read-only</span></div>"#,
+            icons::NODE
+        );
+        let _ = write!(
+            out,
+            r#"<div class="eps-board-composer is-readonly" aria-disabled="true"><div class="eps-board-composer-row eps-board-composer-meta"><span class="eps-board-composer-author">Remote peer <strong>{label_esc}</strong> is read-only</span><label class="eps-check-inline"><input type="checkbox" name="urgent" disabled /><span>Urgent</span></label></div><div class="eps-board-composer-row"><textarea name="board_text" class="eps-board-input" rows="1" aria-label="Post to swarm board" placeholder="Remote swarm board on {label_esc} is read-only" disabled></textarea><button type="button" class="eps-btn eps-btn-primary eps-btn-sm" disabled>Post</button></div></div>"#
         );
     } else {
-        out.push_str(r#"<div class="eps-board-dock">"#);
-        render_board_composer(state, out);
-        out.push_str("</div>");
+        render_board_composer(state, &board_swarm_key, out);
     }
+    out.push_str("</div>");
 }
 
-fn render_board_composer(state: &WebUiState, out: &mut String) {
-    out.push_str(r#"<form class="eps-board-composer" data-action="post-board">"#);
+fn render_board_composer(state: &WebUiState, board_swarm_key: &str, out: &mut String) {
+    let active_mentions: Vec<&str> = state
+        .swarm_roster
+        .as_ref()
+        .map(|r| {
+            let mut names: Vec<&str> = r
+                .members
+                .values()
+                .filter(|m| is_member_active(m.state))
+                .map(|m| m.name.as_str())
+                .collect();
+            names.sort_unstable();
+            names
+        })
+        .unwrap_or_default();
+    let mentions_csv = active_mentions.join(",");
+    let _ = write!(
+        out,
+        r#"<form class="eps-board-composer" data-action="post-board" data-board-swarm-key="{}" data-board-mentions="{}">"#,
+        escape_html(board_swarm_key),
+        escape_html(&mentions_csv)
+    );
     out.push_str(r#"<div class="eps-board-composer-row eps-board-composer-meta">"#);
     if let Some(remote_peer) = state.active_swarm_key().and_then(|k| k.host_peer) {
         let label = human_remote_node_label(state, &remote_peer).unwrap_or("remote node");
@@ -810,11 +1105,24 @@ fn render_board_composer(state: &WebUiState, out: &mut String) {
             escape_html(&state.board_author)
         );
     }
-    out.push_str(
-        r#"<label class="eps-check-inline"><input type="checkbox" name="urgent" /><span>Urgent</span></label></div>"#,
+    if !active_mentions.is_empty() {
+        out.push_str(r#"<div class="eps-board-mentions" aria-label="Quick mentions">"#);
+        for name in active_mentions.iter().take(6) {
+            let esc = escape_html(name);
+            let _ = write!(
+                out,
+                r#"<button type="button" class="eps-chip eps-chip-subtle eps-mention-chip" data-action="insert-mention" data-mention-name="{esc}" title="Mention @{esc}">@{esc}</button>"#
+            );
+        }
+        out.push_str("</div>");
+    }
+    let urgent_checked = if state.board_urgent { " checked" } else { "" };
+    let _ = write!(
+        out,
+        r#"<label class="eps-check-inline"><input type="checkbox" name="urgent" data-action="toggle-board-urgent"{urgent_checked} /><span>Urgent</span></label></div>"#
     );
     out.push_str(
-        r#"<div class="eps-board-composer-row"><input type="text" name="body" class="eps-input" placeholder="Post to board (@worker to mention)..." aria-label="Board message" /><button type="submit" class="eps-btn eps-btn-primary eps-btn-sm">Post</button></div></form>"#,
+        r#"<div class="eps-board-composer-row"><textarea name="board_text" class="eps-board-input" rows="1" aria-label="Post to swarm board" placeholder="Post to swarm board… (Enter to post, Shift+Enter for newline, @ to mention)"></textarea><button type="submit" class="eps-btn eps-btn-primary eps-btn-sm">Post</button></div></form>"#,
     );
 }
 
@@ -861,9 +1169,115 @@ fn render_board_body_with_mentions(body: &str, out: &mut String) {
 // 3. First-Class Center Tab: Swarm Agents
 // -----------------------------------------------------------------------------
 
+fn agent_matches_query(row: &SwarmTreeRow, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    row.name.to_ascii_lowercase().contains(query_lower)
+        || row.model.model.to_ascii_lowercase().contains(query_lower)
+        || member_state_label(row.state).contains(query_lower)
+        || row
+            .branch
+            .as_deref()
+            .is_some_and(|b| b.to_ascii_lowercase().contains(query_lower))
+}
+
+fn render_agent_row(
+    state: &WebUiState,
+    row: &SwarmTreeRow,
+    roster_swarm_id: &epsilon_proto::SwarmId,
+    roster_sid_esc: &str,
+    active_host_attr: &str,
+    out: &mut String,
+) {
+    let name = escape_html(&row.name);
+    let depth_cls = depth_class(row.depth);
+    let sel_cls = if row.is_selected { " is-selected" } else { "" };
+    let current_cls = if state.active_session_id.as_ref() == Some(&row.session_id) {
+        " is-current"
+    } else {
+        ""
+    };
+    let retired_cls = if !is_member_active(row.state) {
+        " is-retired"
+    } else {
+        ""
+    };
+    let dot_cls = member_dot_class(row.state);
+    let state_lbl = member_state_label(row.state);
+    let unread = if let Some(key) = state.active_swarm_key() {
+        state.worker_unread_mentions_for_key(&key, &row.name)
+    } else {
+        state.worker_unread_mentions(roster_swarm_id, &row.name)
+    };
+
+    let _ = write!(
+        out,
+        r#"<li class="eps-worker-row {depth_cls}{sel_cls}{current_cls}{retired_cls}" data-depth="{}" data-member="{name}">"#,
+        row.depth
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-worker-main"><span class="eps-dot {dot_cls}" title="{state_lbl}"></span><button type="button" class="eps-worker-name" data-action="jump-worker" data-swarm-id="{roster_sid_esc}"{active_host_attr} data-member="{name}" title="Open chat with {name}">{name}</button>"#
+    );
+    if unread > 0 {
+        let _ = write!(
+            out,
+            r#"<span class="eps-unread-badge eps-tabular" title="{unread} unread mention(s)">@{unread}</span>"#
+        );
+    }
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-worker-jump" data-action="jump-worker" data-swarm-id="{roster_sid_esc}"{active_host_attr} data-member="{name}">Jump</button></div>"#
+    );
+
+    out.push_str(r#"<div class="eps-worker-meta">"#);
+    let _ = write!(
+        out,
+        r#"<span class="eps-worker-state eps-member-{state_lbl}">{state_lbl}</span>"#
+    );
+    if !row.model.model.trim().is_empty() {
+        let _ = write!(
+            out,
+            r#"<span class="eps-worker-tag eps-tabular" title="Model">{}</span>"#,
+            escape_html(&row.model.model)
+        );
+    }
+    if let Some(agent_rec) = state.agents.iter().find(|a| a.session_id == row.session_id)
+        && let Some(wm) = agent_rec.workspace_mode
+    {
+        let _ = write!(
+            out,
+            r#"<span class="eps-worker-tag eps-tabular" title="Workspace mode">ws:{}</span>"#,
+            escape_html(wm.as_str())
+        );
+    }
+    if let Some(branch) = &row.branch
+        && !branch.trim().is_empty()
+    {
+        let _ = write!(
+            out,
+            r#"<span class="eps-worker-tag eps-worker-branch eps-tabular" title="Branch">{}</span>"#,
+            escape_html(branch)
+        );
+    }
+    if let Some(peer) = &row.host_peer
+        && state.is_remote_peer(peer)
+        && let Some(label) = human_remote_node_label(state, peer)
+    {
+        let esc_label = escape_html(label);
+        let _ = write!(
+            out,
+            r#"<span class="eps-node-pill" title="Remote node {esc_label}">{esc_label}</span>"#
+        );
+    }
+    out.push_str("</div></li>");
+}
+
 pub(crate) fn render_swarm_agents_canvas(state: &WebUiState, out: &mut String) {
+    let is_remote = state.is_remote_swarm() || state.is_viewing_remote();
     out.push_str(
-        r#"<div class="eps-scroll-area eps-center-scroll" data-scroll-key="agents"><main class="eps-center-main eps-agents-canvas">"#,
+        r#"<div class="eps-scroll-area eps-center-scroll" data-scroll-key="agents" tabindex="0"><main class="eps-center-main eps-agents-canvas">"#,
     );
     out.push_str(r#"<section class="eps-panel eps-swarm-agents" aria-label="Swarm Agents">"#);
     out.push_str(
@@ -879,23 +1293,37 @@ pub(crate) fn render_swarm_agents_canvas(state: &WebUiState, out: &mut String) {
         );
     }
     out.push_str(r#"</div><div class="eps-panel-actions">"#);
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="open-modal" data-modal="spawn_agent">{}<span>Spawn Agent</span></button>"#,
-        icons::PLUS
-    );
+    if is_remote {
+        let peer_lbl = active_remote_peer_label(state).unwrap_or("remote");
+        let _ = write!(
+            out,
+            r#"<span class="eps-peer-badge" title="Spawning on remote peer swarms is disabled">[{}] read-only</span>"#,
+            escape_html(peer_lbl)
+        );
+    } else {
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="open-modal" data-modal="spawn_agent">{}<span>Spawn Agent</span></button>"#,
+            icons::PLUS
+        );
+    }
     let _ = write!(
         out,
         r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-swarm" title="Refresh agents" aria-label="Refresh agents">{}</button></div></div>"#,
         icons::REFRESH
     );
 
-    if let Some(roster) = &state.swarm_roster {
+    if state.swarm_loading
+        && state
+            .swarm_roster
+            .as_ref()
+            .is_none_or(|r| r.members.is_empty())
+    {
+        render_loading_skeleton("Loading swarm agents", 4, out);
+    } else if let Some(roster) = &state.swarm_roster {
         let rows = state.build_swarm_tree_rows();
-        let working_count = rows
-            .iter()
-            .filter(|r| matches!(r.state, MemberState::Working))
-            .count();
+        let active_count = rows.iter().filter(|r| is_member_active(r.state)).count();
+        let retired_count = rows.len().saturating_sub(active_count);
 
         out.push_str(r#"<div class="eps-swarm-meta"><div class="eps-swarm-meta-top">"#);
         let _ = write!(
@@ -905,23 +1333,66 @@ pub(crate) fn render_swarm_agents_canvas(state: &WebUiState, out: &mut String) {
             escape_html(roster.swarm_id.as_str())
         );
         out.push_str("</div>");
-        let agent_word = if rows.len() == 1 { "agent" } else { "agents" };
         let _ = write!(
             out,
-            r#"<div class="eps-swarm-meta-sub"><span class="eps-tabular">{} {agent_word}</span><span class="eps-meta-sep" aria-hidden="true">·</span><span class="eps-tabular">{working_count} active</span></div></div>"#,
+            r#"<div class="eps-swarm-meta-sub" title="{active_count} active · {retired_count} retired"><span class="eps-tabular">{active_count} active</span><span class="eps-meta-sep" aria-hidden="true">·</span><span class="eps-tabular">{retired_count} retired</span><span class="eps-meta-sep" aria-hidden="true">·</span><span class="eps-tabular">{} total</span></div></div>"#,
             rows.len()
         );
 
+        // Search + status filter toolbar (`WUI-P1-09`)
+        let status_filter = match state
+            .agents_status_filter
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "active" => "active",
+            "retired" => "retired",
+            _ => "all",
+        };
+        let _ = write!(
+            out,
+            r#"<div class="eps-agents-toolbar"><input type="search" class="eps-input eps-agents-search" data-action="agents-filter" value="{}" aria-label="Filter agents" placeholder="Filter agents…" autocomplete="off" /><div class="eps-agents-filters" role="group" aria-label="Filter agents by status">"#,
+            escape_html(&state.agents_filter)
+        );
+        for (status_key, label, count) in [
+            ("all", "All", rows.len()),
+            ("active", "Active", active_count),
+            ("retired", "Retired", retired_count),
+        ] {
+            let is_selected = status_filter == status_key;
+            let active_cls = if is_selected { " is-active" } else { "" };
+            let pressed = if is_selected { "true" } else { "false" };
+            let _ = write!(
+                out,
+                r#"<button type="button" class="eps-agent-filter-chip{active_cls}" data-action="agents-status-filter" data-status="{status_key}" aria-pressed="{pressed}"><span>{label}</span><span class="eps-filter-count eps-tabular">{count}</span></button>"#
+            );
+        }
+        out.push_str("</div></div>");
+
         if !rows.is_empty() {
-            let (active_rows, retired_rows) = state.partition_swarm_tree_rows(&rows);
-            let show_retired = state
-                .active_swarm_key()
-                .is_some_and(|k| state.show_retired_workers.contains(&k));
-            let visible_rows: Vec<&_> = if show_retired {
-                rows.iter().collect()
-            } else {
-                active_rows
-            };
+            let query_lower = state.agents_filter.trim().to_ascii_lowercase();
+            let mut active_rows: Vec<&SwarmTreeRow> = rows
+                .iter()
+                .filter(|r| is_member_active(r.state) && agent_matches_query(r, &query_lower))
+                .collect();
+            let mut retired_rows: Vec<&SwarmTreeRow> = rows
+                .iter()
+                .filter(|r| !is_member_active(r.state) && agent_matches_query(r, &query_lower))
+                .collect();
+
+            // Sort active-first (`Working` -> `Waiting` -> `Stopped` -> `Killed`, then name) (`WUI-P1-09`)
+            active_rows.sort_by(|a, b| {
+                member_sort_rank(a.state)
+                    .cmp(&member_sort_rank(b.state))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            retired_rows.sort_by(|a, b| {
+                member_sort_rank(a.state)
+                    .cmp(&member_sort_rank(b.state))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+
             let roster_sid = escape_html(roster.swarm_id.as_str());
             let active_host_attr = state
                 .active_swarm_host_peer
@@ -930,103 +1401,92 @@ pub(crate) fn render_swarm_agents_canvas(state: &WebUiState, out: &mut String) {
                 .map(|p| format!(r#" data-host-peer="{}""#, escape_html(p.as_str())))
                 .unwrap_or_default();
 
-            if !visible_rows.is_empty() {
-                out.push_str(r#"<ul class="eps-worker-tree">"#);
-                for row in visible_rows {
-                    let name = escape_html(&row.name);
-                    let depth_cls = depth_class(row.depth);
-                    let sel_cls = if row.is_selected { " is-selected" } else { "" };
-                    let current_cls = if state.active_session_id.as_ref() == Some(&row.session_id) {
-                        " is-current"
+            match status_filter {
+                "active" => {
+                    if active_rows.is_empty() {
+                        out.push_str(r#"<div class="eps-empty">No matching active agents.</div>"#);
                     } else {
-                        ""
-                    };
-                    let retired_cls =
-                        if matches!(row.state, MemberState::Stopped | MemberState::Killed) {
-                            " is-retired"
-                        } else {
-                            ""
-                        };
-                    let dot_cls = member_dot_class(row.state);
-                    let state_lbl = member_state_label(row.state);
-                    let unread = if let Some(key) = state.active_swarm_key() {
-                        state.worker_unread_mentions_for_key(&key, &row.name)
-                    } else {
-                        state.worker_unread_mentions(&roster.swarm_id, &row.name)
-                    };
-
-                    let _ = write!(
-                        out,
-                        r#"<li class="eps-worker-row {depth_cls}{sel_cls}{current_cls}{retired_cls}" data-depth="{}" data-member="{name}">"#,
-                        row.depth
-                    );
-                    let _ = write!(
-                        out,
-                        r#"<div class="eps-worker-main"><span class="eps-dot {dot_cls}" title="{state_lbl}"></span><button type="button" class="eps-worker-name" data-action="select-swarm-member" data-member="{name}">{name}</button>"#
-                    );
-                    if unread > 0 {
-                        let _ = write!(
-                            out,
-                            r#"<span class="eps-unread-badge eps-tabular" title="{unread} unread mention(s)">@{unread}</span>"#
-                        );
+                        out.push_str(r#"<ul class="eps-worker-tree">"#);
+                        for row in active_rows {
+                            render_agent_row(
+                                state,
+                                row,
+                                &roster.swarm_id,
+                                &roster_sid,
+                                &active_host_attr,
+                                out,
+                            );
+                        }
+                        out.push_str("</ul>");
                     }
-                    let _ = write!(
-                        out,
-                        r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-worker-jump" data-action="jump-worker" data-swarm-id="{roster_sid}"{active_host_attr} data-member="{name}">Jump</button></div>"#
-                    );
-
-                    out.push_str(r#"<div class="eps-worker-meta">"#);
-                    let _ = write!(
-                        out,
-                        r#"<span class="eps-worker-state eps-member-{state_lbl}">{state_lbl}</span>"#
-                    );
-                    if !row.model.model.trim().is_empty() {
-                        let _ = write!(
-                            out,
-                            r#"<span class="eps-worker-tag eps-tabular" title="Model">{}</span>"#,
-                            escape_html(&row.model.model)
-                        );
-                    }
-                    if let Some(agent_rec) =
-                        state.agents.iter().find(|a| a.session_id == row.session_id)
-                        && let Some(wm) = agent_rec.workspace_mode
-                    {
-                        let _ = write!(
-                            out,
-                            r#"<span class="eps-worker-tag eps-tabular" title="Workspace mode">ws:{}</span>"#,
-                            escape_html(wm.as_str())
-                        );
-                    }
-                    if let Some(branch) = &row.branch
-                        && !branch.trim().is_empty()
-                    {
-                        let _ = write!(
-                            out,
-                            r#"<span class="eps-worker-tag eps-worker-branch eps-tabular" title="Branch">{}</span>"#,
-                            escape_html(branch)
-                        );
-                    }
-                    if let Some(peer) = &row.host_peer
-                        && state.is_remote_peer(peer)
-                        && let Some(label) = human_remote_node_label(state, peer)
-                    {
-                        let esc_label = escape_html(label);
-                        let _ = write!(
-                            out,
-                            r#"<span class="eps-node-pill" title="Remote node {esc_label}">{esc_label}</span>"#
-                        );
-                    }
-                    out.push_str("</div></li>");
                 }
-                out.push_str("</ul>");
-            }
-            if !retired_rows.is_empty() {
-                let retired_count = retired_rows.len();
-                let verb = if show_retired { "Hide" } else { "Show" };
-                let _ = write!(
-                    out,
-                    r#"<div class="eps-retired-toggle-wrap"><button type="button" class="eps-retired-toggle eps-tabular" data-action="toggle-retired-workers" data-swarm-id="{roster_sid}"{active_host_attr}>{verb} {retired_count} retired</button></div>"#
-                );
+                "retired" => {
+                    if retired_rows.is_empty() {
+                        out.push_str(r#"<div class="eps-empty">No matching retired agents.</div>"#);
+                    } else {
+                        out.push_str(r#"<ul class="eps-worker-tree">"#);
+                        for row in retired_rows {
+                            render_agent_row(
+                                state,
+                                row,
+                                &roster.swarm_id,
+                                &roster_sid,
+                                &active_host_attr,
+                                out,
+                            );
+                        }
+                        out.push_str("</ul>");
+                    }
+                }
+                _ => {
+                    if active_rows.is_empty() && retired_rows.is_empty() {
+                        out.push_str(
+                            r#"<div class="eps-empty">No agents match your current filter.</div>"#,
+                        );
+                    } else {
+                        if !active_rows.is_empty() {
+                            out.push_str(r#"<ul class="eps-worker-tree">"#);
+                            for row in active_rows {
+                                render_agent_row(
+                                    state,
+                                    row,
+                                    &roster.swarm_id,
+                                    &roster_sid,
+                                    &active_host_attr,
+                                    out,
+                                );
+                            }
+                            out.push_str("</ul>");
+                        }
+                        if !retired_rows.is_empty() {
+                            // Decoupled toggle placed ABOVE retired sublist (`Δy = 0` on collapse, `WUI-P1-09`)
+                            let show_retired = state.agents_show_retired;
+                            let verb = if show_retired { "Hide" } else { "Show" };
+                            let aria_exp = if show_retired { "true" } else { "false" };
+                            let _ = write!(
+                                out,
+                                r#"<div class="eps-retired-toggle-wrap"><button type="button" class="eps-retired-toggle eps-tabular" data-action="toggle-agents-retired" aria-expanded="{aria_exp}">{verb} {} retired</button></div>"#,
+                                retired_rows.len()
+                            );
+                            if show_retired {
+                                out.push_str(
+                                    r#"<ul class="eps-worker-tree eps-worker-tree-retired">"#,
+                                );
+                                for row in retired_rows {
+                                    render_agent_row(
+                                        state,
+                                        row,
+                                        &roster.swarm_id,
+                                        &roster_sid,
+                                        &active_host_attr,
+                                        out,
+                                    );
+                                }
+                                out.push_str("</ul>");
+                            }
+                        }
+                    }
+                }
             }
         }
     } else {
@@ -1043,11 +1503,9 @@ pub(crate) fn render_swarm_agents_canvas(state: &WebUiState, out: &mut String) {
 // -----------------------------------------------------------------------------
 
 pub(crate) fn render_branches_modal(state: &WebUiState, out: &mut String) {
+    out.push_str(r#"<div class="eps-modal-backdrop" data-action="close-modal">"#);
     out.push_str(
-        r#"<div class="eps-modal-backdrop" data-action="close-modal" role="dialog" aria-modal="true" aria-label="Session Branches">"#,
-    );
-    out.push_str(
-        r#"<div class="eps-modal eps-modal-wide eps-branches-modal" data-stop-propagation="true">"#,
+        r#"<div class="eps-modal eps-modal-wide eps-branches-modal" data-modal-kind="branches" role="dialog" aria-modal="true" aria-label="Session Branches" data-stop-propagation="true">"#,
     );
     let _ = write!(
         out,
@@ -1057,7 +1515,9 @@ pub(crate) fn render_branches_modal(state: &WebUiState, out: &mut String) {
         icons::CLOSE
     );
 
-    out.push_str(r#"<div class="eps-modal-scroll eps-branches-body" data-scroll-key="branches">"#);
+    out.push_str(
+        r#"<div class="eps-modal-scroll eps-branches-body" data-scroll-key="branches" tabindex="0">"#,
+    );
     let rows = state.build_tree_rows();
     if rows.is_empty() {
         out.push_str(
@@ -1119,17 +1579,40 @@ pub(crate) fn render_branches_modal(state: &WebUiState, out: &mut String) {
 // -----------------------------------------------------------------------------
 
 pub(crate) fn render_tasks_modal(state: &WebUiState, out: &mut String) {
-    let running_count = state
+    let mut visible_tasks: Vec<&TaskInfo> = state
         .tasks
         .iter()
-        .filter(|t| matches!(t.state, TaskState::Running))
-        .count();
+        .filter(|t| !state.dismissed_task_ids.contains(t.id.as_str()))
+        .collect();
 
+    // Sort: Running -> Failed -> Exited/Completed, newest first within each group (`WUI-P1-03`)
+    visible_tasks.sort_by(|a, b| {
+        task_sort_rank(&a.state)
+            .cmp(&task_sort_rank(&b.state))
+            .then_with(|| {
+                let a_ts = a.finished_at_ms.unwrap_or(a.started_at_ms);
+                let b_ts = b.finished_at_ms.unwrap_or(b.started_at_ms);
+                b_ts.cmp(&a_ts)
+            })
+            .then_with(|| b.started_at_ms.cmp(&a.started_at_ms))
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+    });
+
+    let all_count = visible_tasks.len();
+    let running_count = visible_tasks
+        .iter()
+        .filter(|t| is_task_running(&t.state))
+        .count();
+    let failed_count = visible_tasks
+        .iter()
+        .filter(|t| is_task_failed(&t.state))
+        .count();
+    let exited_count = all_count.saturating_sub(running_count + failed_count);
+    let clearable_count = all_count.saturating_sub(running_count);
+
+    out.push_str(r#"<div class="eps-modal-backdrop" data-action="close-modal">"#);
     out.push_str(
-        r#"<div class="eps-modal-backdrop" data-action="close-modal" role="dialog" aria-modal="true" aria-label="Background Tasks">"#,
-    );
-    out.push_str(
-        r#"<div class="eps-modal eps-modal-wide eps-tasks-modal" data-stop-propagation="true">"#,
+        r#"<div class="eps-modal eps-modal-wide eps-tasks-modal" data-modal-kind="tasks" role="dialog" aria-modal="true" aria-label="Background Tasks" data-stop-propagation="true">"#,
     );
     out.push_str(
         r#"<div class="eps-modal-head"><div class="eps-panel-title-group"><h3>Background Tasks</h3>"#,
@@ -1140,6 +1623,12 @@ pub(crate) fn render_tasks_modal(state: &WebUiState, out: &mut String) {
             r#"<span class="eps-chip eps-chip-accent eps-tabular">{running_count} running</span>"#
         );
     }
+    if failed_count > 0 {
+        let _ = write!(
+            out,
+            r#"<span class="eps-chip eps-chip-err eps-tabular">{failed_count} failed</span>"#
+        );
+    }
     let _ = write!(
         out,
         r#"</div><div class="eps-panel-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-tasks" title="Refresh background tasks" aria-label="Refresh background tasks">{}</button><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div></div>"#,
@@ -1147,12 +1636,63 @@ pub(crate) fn render_tasks_modal(state: &WebUiState, out: &mut String) {
         icons::CLOSE
     );
 
-    out.push_str(r#"<div class="eps-modal-scroll eps-tasks-body" data-scroll-key="tasks">"#);
-    if state.tasks.is_empty() {
-        out.push_str(r#"<div class="eps-empty">No background tasks running or recent.</div>"#);
+    out.push_str(
+        r#"<div class="eps-modal-scroll eps-tasks-body" data-scroll-key="tasks" tabindex="0">"#,
+    );
+
+    // Filter tabs + Clear completed / failed toolbar (`WUI-P1-03`)
+    let active_filter = match state.tasks_filter.trim().to_ascii_lowercase().as_str() {
+        "running" => "running",
+        "failed" => "failed",
+        "exited" => "exited",
+        _ => "all",
+    };
+    out.push_str(
+        r#"<div class="eps-tasks-toolbar"><div class="eps-tasks-filters" role="tablist" aria-label="Filter background tasks">"#,
+    );
+    for (filter_key, label, count) in [
+        ("all", "All", all_count),
+        ("running", "Running", running_count),
+        ("failed", "Failed", failed_count),
+        ("exited", "Exited", exited_count),
+    ] {
+        let is_selected = active_filter == filter_key;
+        let active_cls = if is_selected { " is-active" } else { "" };
+        let aria_sel = if is_selected { "true" } else { "false" };
+        let _ = write!(
+            out,
+            r#"<button type="button" role="tab" aria-selected="{aria_sel}" class="eps-task-filter-pill{active_cls}" data-action="tasks-filter" data-filter="{filter_key}"><span>{label}</span><span class="eps-filter-count eps-tabular">{count}</span></button>"#
+        );
+    }
+    out.push_str("</div>");
+    if clearable_count > 0 {
+        out.push_str(
+            r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="dismiss-completed-tasks">Clear completed / failed</button>"#,
+        );
+    }
+    out.push_str("</div>");
+
+    let filtered_tasks: Vec<&TaskInfo> = visible_tasks
+        .into_iter()
+        .filter(|t| match active_filter {
+            "running" => is_task_running(&t.state),
+            "failed" => is_task_failed(&t.state),
+            "exited" => !is_task_running(&t.state) && !is_task_failed(&t.state),
+            _ => true,
+        })
+        .collect();
+
+    if filtered_tasks.is_empty() {
+        let empty_msg = match active_filter {
+            "running" => "No running background tasks.",
+            "failed" => "No failed background tasks.",
+            "exited" => "No completed background tasks.",
+            _ => "No background tasks running or recent.",
+        };
+        let _ = write!(out, r#"<div class="eps-empty">{empty_msg}</div>"#);
     } else {
         out.push_str(r#"<ul class="eps-task-list">"#);
-        for task in &state.tasks {
+        for task in filtered_tasks {
             let tid = escape_html(task.id.as_str());
             let (pill_cls, pill_text, is_running) = match &task.state {
                 TaskState::Running => ("eps-chip-accent", "running".to_owned(), true),
@@ -1169,11 +1709,17 @@ pub(crate) fn render_tasks_modal(state: &WebUiState, out: &mut String) {
                 TaskState::Failed { .. } => ("eps-chip-err", "failed".to_owned(), false),
             };
             let running_cls = if is_running { " is-running" } else { "" };
+            let failed_cls = if is_task_failed(&task.state) {
+                " is-failed"
+            } else {
+                ""
+            };
             let _ = write!(
                 out,
-                r#"<li class="eps-task-card{running_cls}"><div class="eps-task-head"><span class="eps-chip {pill_cls} eps-tabular">{}</span><span class="eps-task-id eps-tabular">{tid}</span>"#,
+                r#"<li class="eps-task-card{running_cls}{failed_cls}" data-task-id="{tid}"><div class="eps-task-head"><span class="eps-chip {pill_cls} eps-tabular">{}</span><span class="eps-task-id eps-tabular">{tid}</span>"#,
                 escape_html(&pill_text)
             );
+            render_time_el(task.finished_at_ms.unwrap_or(task.started_at_ms), out);
             if let Some(finished) = task.finished_at_ms
                 && finished >= task.started_at_ms
             {
@@ -1183,6 +1729,17 @@ pub(crate) fn render_tasks_modal(state: &WebUiState, out: &mut String) {
                     escape_html(&format_duration_ms(finished - task.started_at_ms))
                 );
             }
+            let is_log_expanded = state.expanded_task_log_ids.contains(task.id.as_str());
+            let log_lbl = if is_log_expanded {
+                "Hide log"
+            } else {
+                "View log"
+            };
+            let log_aria_exp = if is_log_expanded { "true" } else { "false" };
+            let _ = write!(
+                out,
+                r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="toggle-task-log" data-task-id="{tid}" aria-expanded="{log_aria_exp}">{log_lbl}</button>"#
+            );
             if is_running {
                 let _ = write!(
                     out,
@@ -1202,10 +1759,40 @@ pub(crate) fn render_tasks_modal(state: &WebUiState, out: &mut String) {
                 );
             }
             if let TaskState::Failed { message } = &task.state {
+                let clean_err = strip_ansi(message);
                 let _ = write!(
                     out,
                     r#"<div class="eps-task-err">{}</div>"#,
-                    escape_html(message)
+                    escape_html(&clean_err)
+                );
+            }
+            if is_log_expanded {
+                let mut preview = String::new();
+                let _ = writeln!(preview, "$ {}", strip_ansi(&task.command));
+                if !task.cwd.trim().is_empty() {
+                    let _ = writeln!(preview, "cwd: {}", task.cwd);
+                }
+                if let Some(log) = &task.log_path {
+                    let _ = writeln!(preview, "log: {log}");
+                }
+                match &task.state {
+                    TaskState::Running => {
+                        let _ = writeln!(preview, "status: running");
+                    }
+                    TaskState::Exited { exit_code } => {
+                        let _ = writeln!(preview, "status: exited (code {exit_code})");
+                    }
+                    TaskState::Killed => {
+                        let _ = writeln!(preview, "status: stopped");
+                    }
+                    TaskState::Failed { message } => {
+                        let _ = writeln!(preview, "error: {}", strip_ansi(message));
+                    }
+                }
+                let _ = write!(
+                    out,
+                    r#"<pre class="eps-task-log-pre">{}</pre>"#,
+                    escape_html(preview.trim_end())
                 );
             }
             out.push_str("</li>");
@@ -1483,12 +2070,19 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
         out,
         r#"<span class="eps-chip {status_cls}">{status_lbl}</span>"#
     );
+    let card_ts_ms = if card.updated_at_ms > 0 {
+        card.updated_at_ms
+    } else {
+        card.created_at_ms
+    };
+    render_time_el(card_ts_ms, out);
     if opts.in_inbox {
         let expand_lbl = if opts.is_expanded {
             "Collapse card"
         } else {
             "Expand card"
         };
+        let aria_expanded = if opts.is_expanded { "true" } else { "false" };
         let expand_ico = if opts.is_expanded {
             icons::CHEVRON_DOWN
         } else {
@@ -1497,7 +2091,7 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
         let expand_id = escape_html(opts.expand_item_id.unwrap_or(card.card_id.as_str()));
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-card-expand-btn" data-action="inbox-toggle-expand" data-item-id="{expand_id}" title="{expand_lbl}" aria-label="{expand_lbl}">{expand_ico}</button>"#
+            r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-card-expand-btn" data-action="inbox-toggle-expand" data-item-id="{expand_id}" aria-expanded="{aria_expanded}" title="{expand_lbl}" aria-label="{expand_lbl}">{expand_ico}</button>"#
         );
     }
     out.push_str("</div>");
@@ -1509,6 +2103,12 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
         );
     }
 
+    let collapsed_cls = if opts.in_inbox && !opts.is_expanded {
+        " is-collapsed"
+    } else {
+        ""
+    };
+
     match &card.kind {
         WebCardKind::Question {
             prompt,
@@ -1519,8 +2119,8 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
             if !prompt.trim().is_empty() {
                 let _ = write!(
                     out,
-                    r#"<p class="eps-card-prompt">{}</p>"#,
-                    escape_html(prompt)
+                    r#"<div class="eps-card-body eps-card-prompt eps-prose{collapsed_cls}">{}</div>"#,
+                    render_markdown(prompt)
                 );
             }
             if card.status == WebCardStatus::Open && !opts.read_only {
@@ -1544,7 +2144,7 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
                 if *allow_freeform {
                     let _ = write!(
                         out,
-                        r#"<form class="eps-card-reply-form" data-action="respond-card-form" data-card-id="{cid}"{swarm_attr}{peer_attr}><input type="text" class="eps-input eps-input-sm" name="card_reply" placeholder="Write a reply…" autocomplete="off" /><button type="submit" class="eps-btn eps-btn-primary eps-btn-xs">Send</button></form>"#
+                        r#"<form class="eps-card-reply-form" data-action="respond-card-form" data-card-id="{cid}"{swarm_attr}{peer_attr}><input type="text" class="eps-input eps-inbox-reply-input" name="card_reply" aria-label="Reply to inbox item" placeholder="Write a reply…" autocomplete="off" /><button type="submit" class="eps-btn eps-btn-primary eps-btn-xs">Send</button></form>"#
                     );
                 }
             }
@@ -1559,7 +2159,7 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
             let aid = escape_html(approval_id);
             let _ = write!(
                 out,
-                r#"<div class="eps-card-body"><strong>{}</strong> requests dispatch in <code>{}</code> / <code>{}</code></div><div class="eps-approval-op"><code>{}</code></div>"#,
+                r#"<div class="eps-card-body{collapsed_cls}"><strong>{}</strong> requests dispatch in <code>{}</code> / <code>{}</code></div><div class="eps-approval-op"><code>{}</code></div>"#,
                 escape_html(requester_label),
                 escape_html(project),
                 escape_html(swarm_id),
@@ -1568,7 +2168,7 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
             if card.status == WebCardStatus::Open && !opts.read_only {
                 let _ = write!(
                     out,
-                    r#"<div class="eps-approval-actions"><button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-card-id="{cid}" data-for-swarm="false"{peer_attr}>Approve Once</button><button type="button" class="eps-btn eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-card-id="{cid}" data-for-swarm="true"{peer_attr}>Approve for Swarm</button><button type="button" class="eps-btn eps-btn-danger eps-btn-xs" data-action="deny-inbox" data-approval-id="{aid}" data-card-id="{cid}"{peer_attr}>Deny</button></div>"#
+                    r#"<div class="eps-approval-actions"><button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-card-id="{cid}" data-for-swarm="false"{peer_attr}>Approve Once</button><button type="button" class="eps-btn eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-card-id="{cid}" data-for-swarm="true"{peer_attr} title="Warning: grants ongoing approval for matching dispatches in this swarm without prompting again">Approve for Swarm</button><input type="text" class="eps-input" name="deny_reason" aria-label="Optional reason for denial" placeholder="Deny reason (optional)…" autocomplete="off" /><button type="button" class="eps-btn eps-btn-danger eps-btn-xs" data-action="deny-inbox" data-approval-id="{aid}" data-card-id="{cid}"{peer_attr}>Deny</button></div>"#
                 );
             }
         }
@@ -1582,8 +2182,8 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
             if !summary.trim().is_empty() {
                 let _ = write!(
                     out,
-                    r#"<p class="eps-card-body">{}</p>"#,
-                    escape_html(summary)
+                    r#"<div class="eps-card-body eps-prose{collapsed_cls}">{}</div>"#,
+                    render_markdown(summary)
                 );
             }
             out.push_str(r#"<div class="eps-card-tags">"#);
@@ -1647,9 +2247,9 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
         WebCardKind::Alert { severity, message } => {
             let _ = write!(
                 out,
-                r#"<p class="eps-card-body"><strong>{}</strong>: {}</p><div class="eps-card-actions"><button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="open-diagnostics">Inspect Diagnostics</button></div>"#,
+                r#"<div class="eps-card-tags"><span class="eps-chip eps-chip-warn">{}</span></div><div class="eps-card-body eps-prose{collapsed_cls}">{}</div><div class="eps-card-actions"><button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="open-diagnostics">Inspect Diagnostics</button></div>"#,
                 escape_html(severity),
-                escape_html(message)
+                render_markdown(message)
             );
         }
         WebCardKind::Custom {
@@ -1658,8 +2258,8 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
             if !body_md.trim().is_empty() {
                 let _ = write!(
                     out,
-                    r#"<p class="eps-card-body">{}</p>"#,
-                    escape_html(body_md)
+                    r#"<div class="eps-card-body eps-prose{collapsed_cls}">{}</div>"#,
+                    render_markdown(body_md)
                 );
             }
             if card.status == WebCardStatus::Open && !opts.read_only && !actions.is_empty() {
@@ -1731,9 +2331,11 @@ fn render_approval_card(rec: &ApprovalRecord, opts: CardRenderOpts<'_>, out: &mu
     let expanded_cls = if opts.is_expanded { " is-expanded" } else { "" };
     let snoozed_cls = if opts.is_snoozed { " is-snoozed" } else { "" };
 
+    let expand_item_id = opts.expand_item_id.unwrap_or(rec.approval_id.as_str());
+    let expand_id_esc = escape_html(expand_item_id);
     let _ = write!(
         out,
-        r#"<li class="eps-approval-card{pending_cls}{focused_cls}{expanded_cls}{snoozed_cls}" data-approval-id="{aid}"><div class="eps-approval-head"><span class="eps-approval-requester">{}<strong>{req_label}</strong><span class="eps-chip {tier_cls}">{tier_lbl}</span>"#,
+        r#"<li class="eps-approval-card{pending_cls}{focused_cls}{expanded_cls}{snoozed_cls}" data-approval-id="{aid}" data-item-id="{expand_id_esc}"><div class="eps-approval-head"><span class="eps-approval-requester">{}<strong>{req_label}</strong><span class="eps-chip {tier_cls}">{tier_lbl}</span>"#,
         icons::NODE
     );
     if let Some(node) = opts
@@ -1756,8 +2358,27 @@ fn render_approval_card(rec: &ApprovalRecord, opts: CardRenderOpts<'_>, out: &mu
     }
     let _ = write!(
         out,
-        r#"</span><span class="eps-chip {status_cls}">{status_lbl}</span></div>"#
+        r#"</span><span class="eps-chip {status_cls}">{status_lbl}</span>"#
     );
+    render_time_el(rec.decided_at_ms.unwrap_or(rec.created_at_ms), out);
+    if opts.in_inbox {
+        let expand_lbl = if opts.is_expanded {
+            "Collapse approval"
+        } else {
+            "Expand approval"
+        };
+        let aria_expanded = if opts.is_expanded { "true" } else { "false" };
+        let expand_ico = if opts.is_expanded {
+            icons::CHEVRON_DOWN
+        } else {
+            icons::CHEVRON_RIGHT
+        };
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-card-expand-btn" data-action="inbox-toggle-expand" data-item-id="{expand_id_esc}" aria-expanded="{aria_expanded}" title="{expand_lbl}" aria-label="{expand_lbl}">{expand_ico}</button>"#
+        );
+    }
+    out.push_str("</div>");
     let _ = write!(
         out,
         r#"<div class="eps-approval-targets"><span class="eps-chip eps-chip-mono">proj:{proj}</span><span class="eps-chip eps-chip-subtle">swarm:{sw}</span></div>"#
@@ -1778,7 +2399,7 @@ fn render_approval_card(rec: &ApprovalRecord, opts: CardRenderOpts<'_>, out: &mu
     if rec.status == ApprovalStatus::Pending {
         let _ = write!(
             out,
-            r#"<div class="eps-approval-actions"><button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-for-swarm="false"{peer_attr}>Approve Once</button><button type="button" class="eps-btn eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-for-swarm="true"{peer_attr}>Approve for Swarm</button><button type="button" class="eps-btn eps-btn-danger eps-btn-xs" data-action="deny-inbox" data-approval-id="{aid}"{peer_attr}>Deny</button></div>"#
+            r#"<div class="eps-approval-actions"><button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-for-swarm="false"{peer_attr}>Approve Once</button><button type="button" class="eps-btn eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-for-swarm="true"{peer_attr} title="Warning: grants ongoing approval for matching dispatches in this swarm without prompting again">Approve for Swarm</button><input type="text" class="eps-input" name="deny_reason" aria-label="Optional reason for denial" placeholder="Deny reason (optional)…" autocomplete="off" /><button type="button" class="eps-btn eps-btn-danger eps-btn-xs" data-action="deny-inbox" data-approval-id="{aid}"{peer_attr}>Deny</button></div>"#
         );
     }
 
@@ -1936,16 +2557,388 @@ mod tests {
         assert!(!agents_html.contains(raw_hex_peer.as_str()));
         assert!(agents_html.contains("@3"));
 
+        // Sidebar toggle must NOT leak into Agents tab (decoupled, WUI-P1-09)
         state
             .show_retired_workers
             .insert(crate::state::SwarmKey::local(SwarmId::from("sw-ui")));
+        let mut still_collapsed_html = String::new();
+        render_swarm_agents_canvas(&state, &mut still_collapsed_html);
+        assert!(still_collapsed_html.contains("Show 2 retired"));
+        assert!(!still_collapsed_html.contains("depth-3-worker"));
+
+        // Expanding Agents tab retired toggle renders toggle ABOVE retired sublist (Δy = 0)
+        state.agents_show_retired = true;
         let mut expanded_html = String::new();
         render_swarm_agents_canvas(&state, &mut expanded_html);
         assert!(expanded_html.contains("Hide 2 retired"));
+        assert!(expanded_html.contains(r#"data-action="toggle-agents-retired""#));
         assert!(expanded_html.contains("eps-depth-3"));
         assert!(expanded_html.contains("eps-depth-deep"));
         assert!(expanded_html.contains("depth-3-worker"));
         assert!(expanded_html.contains("depth-4-worker"));
+        let pos_toggle = expanded_html
+            .find("Hide 2 retired")
+            .expect("retired toggle");
+        let pos_retired = expanded_html
+            .find("depth-3-worker")
+            .expect("retired worker");
+        assert!(
+            pos_toggle < pos_retired,
+            "retired toggle must appear ABOVE the retired sublist"
+        );
+    }
+
+    #[test]
+    fn p0_04_p0_12_p0_15_p1_10_board_windowing_v2_metadata_copy_jump_latest_and_composer() {
+        use epsilon_proto::{BoardEntry, BoardEntryKind};
+
+        let mut state = WebUiState::new();
+        let mut members = BTreeMap::new();
+        members.insert(
+            "coordinator".to_owned(),
+            make_member("coordinator", None, MemberState::Working, None),
+        );
+        members.insert(
+            "maker-a".to_owned(),
+            make_member("maker-a", Some("coordinator"), MemberState::Waiting, None),
+        );
+        members.insert(
+            "retired-b".to_owned(),
+            make_member("retired-b", Some("coordinator"), MemberState::Stopped, None),
+        );
+        let roster = SwarmRoster {
+            swarm_id: SwarmId::from("self-host"),
+            title: "Self Host".to_owned(),
+            base_repo_path: "/tmp/repo".to_owned(),
+            project: None,
+            members,
+            stall_timeout_ms: None,
+            created_at_ms: 1,
+            archived: false,
+            archived_at_ms: None,
+        };
+        let mut board = Vec::new();
+        for seq in 1..=55u64 {
+            board.push(BoardMessage {
+                seq,
+                ts_ms: 1_750_000_000_000 + seq * 1_000,
+                swarm_id: SwarmId::from("self-host"),
+                from: "maker-a".to_owned(),
+                delegated_by: if seq == 55 {
+                    Some("user".to_owned())
+                } else {
+                    None
+                },
+                mentions: vec![],
+                body: format!("Line 1 of post #{seq}\nLine 2 with `code`"),
+                op_id: None,
+                origin_peer: None,
+                lamport_ts: Some(seq),
+            });
+        }
+        state.hydrate_swarm(roster, board, 55);
+        state.board_message_views.insert(
+            55,
+            crate::state::BoardMessageView::from_entry(
+                &BoardEntry {
+                    seq: 55,
+                    ts_ms: 1_750_000_055_000,
+                    swarm_id: SwarmId::from("self-host"),
+                    from: "maker-a".to_owned(),
+                    delegated_by: Some("user".to_owned()),
+                    mentions: vec![],
+                    body: "Line 1 of post #55\nLine 2 with `code`".to_owned(),
+                    kind: BoardEntryKind::DecisionRequest,
+                    thread_id: Some("thr-42".to_owned()),
+                    reply_to: None,
+                    payload: None,
+                    resolution: None,
+                    resolves_op_id: None,
+                    op_id: None,
+                    origin_peer: None,
+                    lamport_ts: Some(55),
+                },
+                true,
+            ),
+        );
+        state.board_urgent = true;
+
+        let mut html = String::new();
+        render_swarm_board_canvas(&state, &mut html);
+
+        assert!(!html.contains("style=\""));
+        // Windowed to latest 40 messages: #1..#15 omitted, #16..#55 rendered
+        assert!(html.contains("Load earlier (15 remaining)"));
+        assert!(html.contains(r#"data-action="load-more-board""#));
+        assert!(!html.contains(r#"data-seq="1""#));
+        assert!(!html.contains(r#"data-seq="15""#));
+        assert!(html.contains(r#"data-seq="16""#));
+        assert!(html.contains(r#"data-seq="55""#));
+
+        // ARIA & keyboard scrolling + jump-to-latest inside .eps-board-dock
+        assert!(html.contains(r#"data-scroll-key="board""#));
+        assert!(html.contains(r#"tabindex="0""#));
+        assert!(html.contains(r#"role="log" aria-live="polite""#));
+        let dock_pos = html
+            .find(r#"<div class="eps-board-dock""#)
+            .expect("board dock");
+        let jump_pos = html
+            .find(r#"class="eps-jump-latest" data-action="jump-latest" hidden>↓ Jump to latest</button>"#)
+            .expect("jump-latest inside board dock");
+        assert!(jump_pos > dock_pos);
+
+        // Board v2 metadata, provenance, timestamp & copy button with newline-safe attribute
+        assert!(html.contains("Decision"));
+        assert!(html.contains("Resolved"));
+        assert!(html.contains("thread:thr-42"));
+        assert!(html.contains("delegated by user"));
+        assert!(html.contains(r#"<time class="eps-ts eps-tabular""#));
+        assert!(html.contains(r#"data-action="copy-text""#));
+        assert!(html.contains(r#"data-copy-text="Line 1 of post #55&#10;Line 2 with `code`""#));
+
+        // Board composer textarea, board_urgent binding, and @mentions
+        assert!(html.contains(r#"<textarea name="board_text" class="eps-board-input""#));
+        assert!(html.contains(r#"data-action="toggle-board-urgent" checked"#));
+        assert!(html.contains(r#"data-board-mentions="coordinator,maker-a""#));
+        assert!(html.contains(r#"data-action="insert-mention" data-mention-name="coordinator""#));
+    }
+
+    #[test]
+    fn p0_07_calm_loading_skeletons_prevent_fake_empty_flashes() {
+        let mut state = WebUiState::new();
+        state.swarm_loading = true;
+        state.inbox_loading = true;
+
+        let mut board_html = String::new();
+        render_swarm_board_canvas(&state, &mut board_html);
+        assert!(board_html.contains("eps-loading-state"));
+        assert!(board_html.contains("eps-skeleton"));
+        assert!(!board_html.contains("No board messages yet"));
+
+        let mut agents_html = String::new();
+        render_swarm_agents_canvas(&state, &mut agents_html);
+        assert!(agents_html.contains("eps-loading-state"));
+        assert!(!agents_html.contains("0 agents"));
+
+        let mut inbox_html = String::new();
+        render_inbox_canvas(&state, &mut inbox_html);
+        assert!(inbox_html.contains("eps-loading-state"));
+        assert!(!inbox_html.contains("All clear"));
+    }
+
+    #[test]
+    fn p0_13_p1_09_remote_agents_readonly_search_sort_and_name_jump() {
+        let mut state = WebUiState::new();
+        let remote_peer = PeerId::from("peer-mac");
+        state.local_peer_id = Some(PeerId::from("peer-local"));
+        state
+            .peer_labels
+            .insert(remote_peer.clone(), "mac".to_owned());
+
+        let mut members = BTreeMap::new();
+        members.insert(
+            "zeta-waiting".to_owned(),
+            make_member("zeta-waiting", None, MemberState::Waiting, None),
+        );
+        members.insert(
+            "alpha-retired".to_owned(),
+            make_member("alpha-retired", None, MemberState::Stopped, None),
+        );
+        members.insert(
+            "mid-working".to_owned(),
+            make_member("mid-working", None, MemberState::Working, None),
+        );
+        let roster = SwarmRoster {
+            swarm_id: SwarmId::from("sw-remote"),
+            title: "Remote Swarm".to_owned(),
+            base_repo_path: "/tmp/repo".to_owned(),
+            project: None,
+            members,
+            stall_timeout_ms: None,
+            created_at_ms: 1,
+            archived: false,
+            archived_at_ms: None,
+        };
+        state.hydrate_swarm(roster, vec![], 0);
+        state.active_swarm_host_peer = Some(remote_peer);
+
+        // Remote agents tab hides + Spawn Agent and shows [mac] read-only badge
+        let mut agents_html = String::new();
+        render_swarm_agents_canvas(&state, &mut agents_html);
+        assert!(!agents_html.contains("style=\""));
+        assert!(!agents_html.contains(r#"data-modal="spawn_agent""#));
+        assert!(agents_html.contains("[mac] read-only"));
+        // Active-first sorting: Working appears before Waiting
+        let pos_working = agents_html.find("mid-working").expect("mid-working");
+        let pos_waiting = agents_html.find("zeta-waiting").expect("zeta-waiting");
+        assert!(pos_working < pos_waiting);
+        // Clicking agent name triggers jump-worker
+        assert!(agents_html.contains(
+            r#"class="eps-worker-name" data-action="jump-worker" data-swarm-id="sw-remote" data-host-peer="peer-mac" data-member="mid-working""#
+        ));
+        // Toolbar search + filter chips + unified active count (Working + Waiting = 2)
+        assert!(agents_html.contains(r#"data-action="agents-filter""#));
+        assert!(agents_html.contains(r#"data-action="agents-status-filter" data-status="active""#));
+        assert!(agents_html.contains("2 active"));
+
+        // Filter query narrows visible agents
+        state.agents_filter = "zeta".to_owned();
+        let mut filtered_html = String::new();
+        render_swarm_agents_canvas(&state, &mut filtered_html);
+        assert!(filtered_html.contains("zeta-waiting"));
+        assert!(!filtered_html.contains("mid-working"));
+
+        // Read-only remote board disables textarea, urgent checkbox, and post button
+        let mut board_html = String::new();
+        render_swarm_board_canvas(&state, &mut board_html);
+        assert!(!board_html.contains(r#"data-action="post-board""#));
+        assert!(board_html.contains("Remote swarm board on mac is read-only"));
+        assert!(board_html.contains("<textarea name=\"board_text\""));
+        assert!(board_html.contains("disabled></textarea>"));
+        assert!(board_html.contains(r#"<input type="checkbox" name="urgent" disabled />"#));
+    }
+
+    #[test]
+    fn p1_03_tasks_modal_sorts_filters_dismisses_and_expands_logs() {
+        use epsilon_proto::{TaskId, TaskInfo, TaskState};
+
+        let mut state = WebUiState::new();
+        state.tasks = vec![
+            TaskInfo {
+                id: TaskId::from("t-exited"),
+                session_id: SessionId::from("s1"),
+                command: "echo ok".to_owned(),
+                cwd: "/tmp".to_owned(),
+                state: TaskState::Exited { exit_code: 0 },
+                started_at_ms: 1_750_000_001_000,
+                finished_at_ms: Some(1_750_000_002_000),
+                log_path: Some("/tmp/t-exited.log".to_owned()),
+            },
+            TaskInfo {
+                id: TaskId::from("t-failed"),
+                session_id: SessionId::from("s1"),
+                command: "cargo test".to_owned(),
+                cwd: "/tmp".to_owned(),
+                state: TaskState::Failed {
+                    message: "\x1b[31mboom\x1b[0m".to_owned(),
+                },
+                started_at_ms: 1_750_000_003_000,
+                finished_at_ms: Some(1_750_000_004_000),
+                log_path: Some("/tmp/t-failed.log".to_owned()),
+            },
+            TaskInfo {
+                id: TaskId::from("t-running"),
+                session_id: SessionId::from("s1"),
+                command: "sleep 60".to_owned(),
+                cwd: "/tmp".to_owned(),
+                state: TaskState::Running,
+                started_at_ms: 1_750_000_005_000,
+                finished_at_ms: None,
+                log_path: None,
+            },
+            TaskInfo {
+                id: TaskId::from("t-dismissed"),
+                session_id: SessionId::from("s1"),
+                command: "old cmd".to_owned(),
+                cwd: "/tmp".to_owned(),
+                state: TaskState::Exited { exit_code: 0 },
+                started_at_ms: 1_750_000_000_000,
+                finished_at_ms: Some(1_750_000_000_500),
+                log_path: None,
+            },
+        ];
+        state.dismissed_task_ids.insert("t-dismissed".to_owned());
+        state.expanded_task_log_ids.insert("t-failed".to_owned());
+
+        let mut html = String::new();
+        render_tasks_modal(&state, &mut html);
+        assert!(!html.contains("style=\""));
+        assert!(!html.contains("t-dismissed"));
+        assert!(html.contains(r#"data-action="dismiss-completed-tasks""#));
+        assert!(html.contains(r#"data-action="tasks-filter" data-filter="failed""#));
+        assert!(html.contains(
+            r#"data-action="toggle-task-log" data-task-id="t-failed" aria-expanded="true""#
+        ));
+        assert!(html.contains(r#"<pre class="eps-task-log-pre">"#));
+        assert!(html.contains("error: boom"));
+        assert!(!html.contains("\x1b[31m"));
+
+        // Order: Running -> Failed -> Exited
+        let pos_run = html.find("t-running").expect("t-running");
+        let pos_fail = html.find("t-failed").expect("t-failed");
+        let pos_exit = html.find("t-exited").expect("t-exited");
+        assert!(pos_run < pos_fail && pos_fail < pos_exit);
+
+        // Filter to failed only
+        state.tasks_filter = "failed".to_owned();
+        let mut failed_html = String::new();
+        render_tasks_modal(&state, &mut failed_html);
+        assert!(failed_html.contains("t-failed"));
+        assert!(!failed_html.contains("t-running"));
+        assert!(!failed_html.contains("t-exited"));
+    }
+
+    #[test]
+    fn p1_11_p1_15_p1_16_inbox_markdown_collapse_reply_and_approval_guards() {
+        let mut state = WebUiState::new();
+        state.inbox_projection = InboxProjectionSnapshot::from_items(
+            vec![
+                InboxProjectionItem {
+                    id: "q-md".to_owned(),
+                    card_id: Some("q-md".to_owned()),
+                    tier: InboxTier::Questions,
+                    item_kind: Some(InboxItemKind::Card),
+                    card_kind: Some("question".to_owned()),
+                    title: "Need decision".to_owned(),
+                    summary: "Run `cargo test` before **merge**?".to_owned(),
+                    status: "open".to_owned(),
+                    created_at_ms: 1_750_000_010_000,
+                    updated_at_ms: 1_750_000_020_000,
+                    ..InboxProjectionItem::default()
+                },
+                InboxProjectionItem {
+                    id: "appr-guard".to_owned(),
+                    approval_id: Some("appr-guard".to_owned()),
+                    tier: InboxTier::NeedsApproval,
+                    item_kind: Some(InboxItemKind::Approval),
+                    card_kind: Some("approval".to_owned()),
+                    title: "Approve dispatch".to_owned(),
+                    summary: "Dispatch worker".to_owned(),
+                    status: "pending".to_owned(),
+                    created_at_ms: 1_750_000_030_000,
+                    ..InboxProjectionItem::default()
+                },
+            ],
+            1_750_000_040_000,
+            2,
+            None,
+        );
+        state.recompute_inbox_pending_count();
+
+        let mut collapsed_html = String::new();
+        render_inbox_canvas(&state, &mut collapsed_html);
+        assert!(!collapsed_html.contains("style=\""));
+        assert!(!collapsed_html.contains("eps-input-sm"));
+        assert!(collapsed_html.contains("eps-inbox-reply-input"));
+        assert!(collapsed_html.contains(r#"aria-label="Reply to inbox item""#));
+        assert!(collapsed_html.contains(r#"class="eps-card-body eps-prose is-collapsed""#));
+        assert!(collapsed_html.contains(r#"aria-expanded="false""#));
+        assert!(collapsed_html.contains(r#"<code class="eps-inline-code">cargo test</code>"#));
+        assert!(collapsed_html.contains("<strong>merge</strong>"));
+        assert!(collapsed_html.contains(r#"<time class="eps-ts eps-tabular""#));
+        assert!(
+            collapsed_html
+                .contains(r#"name="deny_reason" aria-label="Optional reason for denial""#)
+        );
+        assert!(collapsed_html.contains("title=\"Warning: grants ongoing approval"));
+
+        state.inbox_expanded_ids.insert("q-md".to_owned());
+        let mut expanded_html = String::new();
+        render_inbox_canvas(&state, &mut expanded_html);
+        assert!(expanded_html.contains(r#"data-item-id="q-md" aria-expanded="true""#));
+        assert!(expanded_html.contains(
+            r#"class="eps-card-body eps-prose"><p class="eps-md-p">Run <code class="eps-inline-code">cargo test</code>"#
+        ));
     }
 
     #[test]
