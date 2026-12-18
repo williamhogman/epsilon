@@ -49,14 +49,14 @@ pub(crate) fn render_diagnostics_drawer(state: &WebUiState, out: &mut String) {
     let (conn_cls, conn_label) = connection_pill(&state.connection);
     let snapshot_json = state.format_diagnostic_snapshot();
 
+    out.push_str(r#"<div class="eps-diag-backdrop" data-action="close-diagnostics">"#);
     out.push_str(
-        r#"<div class="eps-diag-backdrop" data-action="close-diagnostics" role="dialog" aria-modal="true" aria-label="System Diagnostics">"#,
+        r#"<aside class="eps-diagnostics-drawer" role="dialog" aria-modal="true" aria-label="Diagnostics" data-stop-propagation="1">"#,
     );
-    out.push_str(r#"<aside class="eps-diagnostics-drawer" data-stop-propagation="1">"#);
 
     render_header(state, conn_cls, &conn_label, out);
 
-    out.push_str(r#"<div class="eps-diag-body" data-scroll-key="diagnostics">"#);
+    out.push_str(r#"<div class="eps-diag-body" data-scroll-key="diagnostics" tabindex="0">"#);
     render_mesh_card(state, out);
     render_daemon_card(state, out);
     render_policy_card(state, out);
@@ -81,7 +81,7 @@ fn render_header(state: &WebUiState, conn_cls: &str, conn_label: &str, out: &mut
     out.push_str(r#"<h2 class="eps-diag-title">Diagnostics</h2>"#);
     let _ = write!(
         out,
-        r#"<span class="eps-diag-pill {conn_cls}"><span class="eps-dot"></span>"#
+        r#"<span class="eps-diag-pill {conn_cls}"><span class="eps-dot" aria-hidden="true"></span>"#
     );
     push_escaped(out, conn_label);
     out.push_str("</span>");
@@ -1577,5 +1577,26 @@ mod tests {
         assert!(app_html.contains("revoked"));
         assert!(app_html.contains("version_skew"));
         assert!(!app_html.contains("style="));
+    }
+
+    #[test]
+    fn diagnostics_drawer_places_dialog_aria_on_aside_and_makes_body_scrollable() {
+        let mut state = WebUiState::new();
+        state.diagnostics_open = true;
+
+        let mut html = String::new();
+        render_diagnostics_drawer(&state, &mut html);
+
+        assert!(
+            html.contains(r#"<div class="eps-diag-backdrop" data-action="close-diagnostics">"#)
+        );
+        assert!(html.contains(
+            r#"<aside class="eps-diagnostics-drawer" role="dialog" aria-modal="true" aria-label="Diagnostics" data-stop-propagation="1">"#
+        ));
+        assert!(
+            html.contains(
+                r#"<div class="eps-diag-body" data-scroll-key="diagnostics" tabindex="0">"#
+            )
+        );
     }
 }

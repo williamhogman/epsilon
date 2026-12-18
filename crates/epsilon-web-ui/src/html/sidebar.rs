@@ -6,22 +6,31 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use epsilon_proto::{
-    CrossNodeBudgetSummary, MemberState, NodeHealthState, ProjectRecord, UserAgentPlacement,
+    CrossNodeBudgetSummary, MemberState, NodeHealthState, ProjectRecord, SessionState,
+    UserAgentPlacement,
 };
 
 use crate::html::{
-    escape_html, format_compact_tokens, format_transport_chip, member_dot_class,
-    member_state_label, session_dot_class, short_path,
+    escape_html, format_compact_tokens, format_concise_time, format_transport_chip,
+    member_dot_class, member_state_label, session_dot_class, short_path,
 };
 use crate::icons;
-use crate::state::{SwarmKey, WebSwarmSummary, WebUiState};
-use crate::transport::{ConnectionStatus, ThemeMode, WebView};
+use crate::state::{SwarmKey, WebSessionSummary, WebSwarmSummary, WebUiState};
+use crate::transport::{ConnectionStatus, SwarmTab, ThemeMode, WebView};
 
 /// Minimal geometric mobile-device icon matching `icons.rs` stroke language.
 const MOBILE_ICON: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="1.8" width="7" height="12.4" rx="1.6"/><line x1="7.2" y1="11.6" x2="8.8" y2="11.6"/></svg>"#;
 
 pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
-    out.push_str(r#"<aside class="eps-sidebar" aria-label="Workspace navigation">"#);
+    let collapsed_attrs = if state.sidebar_open {
+        ""
+    } else {
+        r#" inert aria-hidden="true""#
+    };
+    let _ = write!(
+        out,
+        r#"<aside class="eps-sidebar" aria-label="Workspace navigation"{collapsed_attrs}>"#
+    );
 
     // Top bar: calm brand lockup + Command Palette trigger + collapse
     out.push_str(r#"<div class="eps-sidebar-top">"#);
@@ -43,14 +52,14 @@ pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
     );
     out.push_str("</div></div>");
 
-    // Scrollable navigation body
-    out.push_str(r#"<div class="eps-sidebar-scroll" data-scroll-key="sidebar">"#);
-
-    // 1. Primary cluster: User Agent card + quiet Attention Inbox shortcut
+    // 1. Primary cluster pinned above scroll: Chief of Staff + Attention Inbox (WUI-P1-05)
     out.push_str(r#"<div class="eps-sidebar-primary">"#);
     render_user_agent_card(state, out);
     render_inbox_shortcut(state, out);
     out.push_str("</div>");
+
+    // Scrollable navigation body (keyboard-scrollable via tabindex="0", WUI-P1-19)
+    out.push_str(r#"<div class="eps-sidebar-scroll" data-scroll-key="sidebar" tabindex="0">"#);
 
     // 2. Projects with human names, subtle presence, clean budgets, and nested swarms (SwarmKey, #83)
     let mut rendered_swarm_keys: BTreeSet<SwarmKey> = BTreeSet::new();
@@ -58,7 +67,7 @@ pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
         out.push_str(r#"<section class="eps-sidebar-section eps-projects">"#);
         let _ = write!(
             out,
-            r#"<div class="eps-section-head"><span>Projects</span><div class="eps-section-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-projects" title="Refresh projects" aria-label="Refresh projects">{}</button><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="open-modal" data-modal="new_swarm" title="New swarm" aria-label="New swarm">{}</button></div></div>"#,
+            r#"<div class="eps-section-head"><span>Projects</span><div class="eps-section-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-projects" title="Refresh projects" aria-label="Refresh projects">{}</button><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="open-modal" data-modal="new_swarm" title="New swarm in project" aria-label="New swarm in project">{}</button></div></div>"#,
             icons::REFRESH,
             icons::PLUS
         );
@@ -108,7 +117,8 @@ pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
 
 fn render_user_agent_card(state: &WebUiState, out: &mut String) {
     let (active_cls, presence_cls, subtitle) = if let Some(ua) = &state.user_agent {
-        let is_active = state.active_session_id.as_ref() == Some(&ua.session_id);
+        let is_active = state.active_view == WebView::Transcript
+            && state.active_session_id.as_ref() == Some(&ua.session_id);
         let placement_raw = match &ua.placement {
             UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
         };
@@ -125,11 +135,11 @@ fn render_user_agent_card(state: &WebUiState, out: &mut String) {
             "User Agent · Personal assistant".to_owned(),
         )
     };
+    let esc_sub = escape_html(&subtitle);
     let _ = write!(
         out,
-        r#"<div class="eps-ua-wrap"><button type="button" class="eps-ua-card{active_cls}" data-action="open-user-agent"><span class="eps-ua-icon">{}</span><span class="eps-nav-item-text"><span class="eps-nav-title">Chief of Staff</span><span class="eps-nav-sub">{}</span></span><span class="eps-presence-dot {presence_cls}" aria-hidden="true"></span></button></div>"#,
+        r#"<div class="eps-ua-wrap"><button type="button" class="eps-ua-card{active_cls}" data-action="open-user-agent" title="Chief of Staff — {esc_sub}"><span class="eps-ua-icon">{}</span><span class="eps-nav-item-text"><span class="eps-nav-title" title="Chief of Staff">Chief of Staff</span><span class="eps-nav-sub" title="{esc_sub}">{esc_sub}</span></span><span class="eps-presence-dot {presence_cls}" aria-hidden="true"></span></button></div>"#,
         icons::SPARKLE,
-        escape_html(&subtitle),
     );
 }
 
@@ -145,7 +155,7 @@ fn render_inbox_shortcut(state: &WebUiState, out: &mut String) {
     };
     let _ = write!(
         out,
-        r#"<div class="eps-inbox-shortcut-wrap"><button type="button" class="eps-inbox-shortcut{active_cls}{pending_cls}" data-action="open-inbox"><span class="eps-inbox-ico">{}</span><span class="eps-nav-title">Attention Inbox</span><span class="{badge_cls}">{pending}</span></button></div>"#,
+        r#"<div class="eps-inbox-shortcut-wrap"><button type="button" class="eps-inbox-shortcut{active_cls}{pending_cls}" data-action="open-inbox" title="Attention Inbox ({pending} pending)"><span class="eps-inbox-ico">{}</span><span class="eps-nav-title" title="Attention Inbox">Attention Inbox</span><span class="{badge_cls}">{pending}</span></button></div>"#,
         icons::INBOX
     );
 }
@@ -174,11 +184,11 @@ fn render_project_block(
     let presence_cls = project_presence_class(state, &project_swarms);
     out.push_str(r#"<div class="eps-project-card">"#);
     out.push_str(r#"<div class="eps-project-head">"#);
+    let esc_proj_title = escape_html(&proj.title);
     let _ = write!(
         out,
-        r#"<span class="eps-project-name">{}<span class="eps-project-title">{}</span></span>"#,
+        r#"<span class="eps-project-name">{}<span class="eps-project-title" title="{esc_proj_title}">{esc_proj_title}</span></span>"#,
         icons::FOLDER,
-        escape_html(&proj.title)
     );
     if let Some(dot_tone) = presence_cls {
         let _ = write!(
@@ -312,26 +322,75 @@ fn render_sidebar_swarm_group(state: &WebUiState, sw: &WebSwarmSummary, out: &mu
         .map(|p| format!(r#" data-host-peer="{}""#, escape_html(p.as_str())))
         .unwrap_or_default();
     let collapsed = state.collapsed_swarms.contains(&sw_key);
-    let is_active = state.active_swarm_key().as_ref() == Some(&sw_key);
-    let active_cls = if is_active { " is-active" } else { "" };
+    let expanded_attr = if collapsed { "false" } else { "true" };
     let unread = state.swarm_unread_mentions_for_key(&sw_key);
     let display_title = if sw.title.is_empty() {
         sw.swarm_id.as_str()
     } else {
         sw.title.as_str()
     };
+    let esc_title = escape_html(display_title);
     let swarm_dot = swarm_presence_class(state, &sw_key);
+
+    let roster_opt = state.swarm_rosters.get(&sw_key).or_else(|| {
+        state
+            .swarm_roster
+            .as_ref()
+            .filter(|_| state.active_swarm_key().as_ref() == Some(&sw_key))
+    });
+
+    // Compute visible worker rows up front so we guarantee strictly one `.is-active` highlight (WUI-P1-01).
+    let worker_view_allows_active = state.active_view == WebView::Transcript
+        || (state.active_view == WebView::Swarm && state.swarm_tab == SwarmTab::Chat);
+    let active_peer_matches =
+        state.remote_session_view.as_ref().map(|r| &r.peer_id) == sw_key.host_peer.as_ref();
+    let show_retired = state.show_retired_workers.contains(&sw_key);
+
+    let rows = if !collapsed {
+        roster_opt
+            .map(|r| state.build_swarm_tree_rows_for(r))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let (active_rows, retired_rows) = state.partition_swarm_tree_rows(&rows);
+    let visible_rows: Vec<&_> = if show_retired {
+        rows.iter().collect()
+    } else {
+        active_rows
+    };
+    let has_visible_active_worker = worker_view_allows_active
+        && active_peer_matches
+        && visible_rows
+            .iter()
+            .any(|row| state.active_session_id.as_ref() == Some(&row.session_id));
+
+    let is_head_active = state.active_view == WebView::Swarm
+        && state.active_swarm_key().as_ref() == Some(&sw_key)
+        && !(state.swarm_tab == SwarmTab::Chat && has_visible_active_worker);
+    let active_cls = if is_head_active { " is-active" } else { "" };
+
+    // Unified active count (Working | Waiting) with active/retired tooltip (WUI-P1-02).
+    let (count_display, count_title) = if let Some(roster) = roster_opt {
+        let active_count = state.swarm_active_member_count(&sw_key);
+        let retired_count = roster.members.len().saturating_sub(active_count);
+        (
+            active_count,
+            format!("{active_count} active · {retired_count} retired"),
+        )
+    } else {
+        (sw.member_count, format!("{} members", sw.member_count))
+    };
 
     out.push_str(r#"<div class="eps-swarm-group">"#);
     let _ = write!(
         out,
-        r#"<div class="eps-swarm-group-head{active_cls}"><button type="button" class="eps-icon-btn eps-icon-btn-xs eps-swarm-chevron" data-action="toggle-swarm-group" data-swarm-id="{sid}"{host_peer_attr} aria-label="Toggle swarm">{}</button><button type="button" class="eps-swarm-group-btn" data-action="open-swarm" data-swarm-id="{sid}"{host_peer_attr}><span class="eps-presence-dot {swarm_dot}" aria-hidden="true"></span><span class="eps-nav-title">{}</span></button>"#,
+        r#"<div class="eps-swarm-group-head{active_cls}"><button type="button" class="eps-icon-btn eps-icon-btn-xs eps-swarm-chevron" data-action="toggle-swarm-group" data-swarm-id="{sid}"{host_peer_attr} aria-expanded="{expanded_attr}" aria-label="Toggle swarm {esc_title}">{}</button><button type="button" class="eps-swarm-group-btn" data-action="open-swarm" data-swarm-id="{sid}"{host_peer_attr} title="{esc_title}"><span class="eps-presence-dot {swarm_dot}" aria-hidden="true"></span><span class="eps-nav-title" title="{esc_title}">{esc_title}</span></button>"#,
         if collapsed {
             icons::CHEVRON_RIGHT
         } else {
             icons::CHEVRON_DOWN
         },
-        escape_html(display_title)
     );
     if let Some(peer) = sw.host_peer.as_ref().filter(|p| state.is_remote_peer(p)) {
         let label = sanitize_human_label(&state.peer_label(peer), "remote");
@@ -343,8 +402,8 @@ fn render_sidebar_swarm_group(state: &WebUiState, sw: &WebSwarmSummary, out: &mu
     }
     let _ = write!(
         out,
-        r#"<span class="eps-count-subtle eps-tabular">{}</span>"#,
-        sw.member_count
+        r#"<span class="eps-count-subtle eps-tabular" title="{}">{count_display}</span>"#,
+        escape_html(&count_title)
     );
     if unread > 0 {
         let _ = write!(
@@ -354,67 +413,126 @@ fn render_sidebar_swarm_group(state: &WebUiState, sw: &WebSwarmSummary, out: &mu
     }
     out.push_str("</div>");
 
-    if !collapsed && let Some(roster) = state.swarm_rosters.get(&sw_key) {
-        let rows = state.build_swarm_tree_rows_for(roster);
-        if !rows.is_empty() {
-            let (active_rows, retired_rows) = state.partition_swarm_tree_rows(&rows);
-            let show_retired = state.show_retired_workers.contains(&sw_key);
-            let visible_rows: Vec<&_> = if show_retired {
-                rows.iter().collect()
-            } else {
-                active_rows
-            };
-            if !visible_rows.is_empty() {
-                out.push_str(r#"<ul class="eps-agent-tree">"#);
-                for row in visible_rows {
-                    let mname = escape_html(&row.name);
-                    let is_live = state.active_session_id.as_ref() == Some(&row.session_id);
-                    let row_active = if is_live { " is-active" } else { "" };
-                    let retired_cls =
-                        if matches!(row.state, MemberState::Stopped | MemberState::Killed) {
-                            " is-retired"
-                        } else {
-                            ""
-                        };
-                    let dot_cls = member_dot_class(row.state);
-                    let m_unread = state.worker_unread_mentions_for_key(&sw_key, &row.name);
-                    let clamped_depth = row.depth.min(4);
-                    let _ = write!(
-                        out,
-                        r#"<li><button type="button" class="eps-agent-node{row_active}{retired_cls}" data-depth="{clamped_depth}" data-action="jump-worker" data-swarm-id="{sid}"{host_peer_attr} data-member="{mname}" title="{mname} ({})"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-agent-name">{mname}</span>"#,
-                        member_state_label(row.state)
-                    );
-                    if let Some(peer) = &row.host_peer
-                        && state.is_remote_peer(peer)
-                    {
-                        let label = sanitize_human_label(&state.peer_label(peer), "remote");
-                        let esc_label = escape_html(&label);
-                        let _ = write!(
-                            out,
-                            r#"<span class="eps-node-pill" title="Running on {esc_label}">{esc_label}</span>"#
-                        );
-                    }
-                    if m_unread > 0 {
-                        let _ = write!(
-                            out,
-                            r#"<span class="eps-unread-badge eps-tabular">@{m_unread}</span>"#
-                        );
-                    }
-                    out.push_str("</button></li>");
-                }
-                out.push_str("</ul>");
-            }
-            if !retired_rows.is_empty() {
-                let retired_count = retired_rows.len();
-                let verb = if show_retired { "Hide" } else { "Show" };
+    if !collapsed && !rows.is_empty() {
+        if !visible_rows.is_empty() {
+            out.push_str(r#"<ul class="eps-agent-tree">"#);
+            for row in visible_rows {
+                let mname = escape_html(&row.name);
+                let is_live = worker_view_allows_active
+                    && active_peer_matches
+                    && state.active_session_id.as_ref() == Some(&row.session_id);
+                let row_active = if is_live { " is-active" } else { "" };
+                let retired_cls = if matches!(row.state, MemberState::Stopped | MemberState::Killed)
+                {
+                    " is-retired"
+                } else {
+                    ""
+                };
+                let dot_cls = member_dot_class(row.state);
+                let m_unread = state.worker_unread_mentions_for_key(&sw_key, &row.name);
+                let clamped_depth = row.depth.min(4);
                 let _ = write!(
                     out,
-                    r#"<div class="eps-retired-toggle-wrap"><button type="button" class="eps-retired-toggle eps-tabular" data-action="toggle-retired-workers" data-swarm-id="{sid}"{host_peer_attr}>{verb} {retired_count} retired</button></div>"#
+                    r#"<li><button type="button" class="eps-agent-node{row_active}{retired_cls}" data-depth="{clamped_depth}" data-action="jump-worker" data-swarm-id="{sid}"{host_peer_attr} data-member="{mname}" title="{mname} ({})"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-agent-name" title="{mname}">{mname}</span>"#,
+                    member_state_label(row.state)
                 );
+                if let Some(peer) = &row.host_peer
+                    && state.is_remote_peer(peer)
+                {
+                    let label = sanitize_human_label(&state.peer_label(peer), "remote");
+                    let esc_label = escape_html(&label);
+                    let _ = write!(
+                        out,
+                        r#"<span class="eps-node-pill" title="Running on {esc_label}">{esc_label}</span>"#
+                    );
+                }
+                if m_unread > 0 {
+                    let _ = write!(
+                        out,
+                        r#"<span class="eps-unread-badge eps-tabular">@{m_unread}</span>"#
+                    );
+                }
+                out.push_str("</button></li>");
             }
+            out.push_str("</ul>");
+        }
+        if !retired_rows.is_empty() {
+            let retired_count = retired_rows.len();
+            let verb = if show_retired { "Hide" } else { "Show" };
+            let retired_expanded = if show_retired { "true" } else { "false" };
+            let _ = write!(
+                out,
+                r#"<div class="eps-retired-toggle-wrap"><button type="button" class="eps-retired-toggle eps-tabular" data-action="toggle-retired-workers" data-swarm-id="{sid}"{host_peer_attr} aria-expanded="{retired_expanded}">{verb} {retired_count} retired</button></div>"#
+            );
         }
     }
     out.push_str("</div>");
+}
+
+fn is_reflection_session(s: &WebSessionSummary) -> bool {
+    s.session_id.as_str().starts_with("refl_")
+        || s.title
+            .as_deref()
+            .is_some_and(|t| t.starts_with("self-reflect:"))
+        || s.agent_name
+            .as_deref()
+            .is_some_and(|a| a.starts_with("self-reflect"))
+}
+
+fn session_activity_rank(state: SessionState) -> u8 {
+    match state {
+        SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting => 0,
+        SessionState::Waiting => 1,
+        SessionState::Idle => 2,
+    }
+}
+
+fn render_solo_session_row(
+    state: &WebUiState,
+    s: &WebSessionSummary,
+    allow_promote: bool,
+    out: &mut String,
+) {
+    let sid = escape_html(s.session_id.as_str());
+    let is_active = state.active_view == WebView::Transcript
+        && state.remote_session_view.is_none()
+        && state.active_session_id.as_ref() == Some(&s.session_id);
+    let active = if is_active { " is-active" } else { "" };
+    let title = s.title.as_deref().unwrap_or(s.session_id.as_str());
+    let esc_title = escape_html(title);
+    let sub_path = short_path(&s.workspace_path, s.session_id.as_str());
+    let esc_sub = escape_html(&sub_path);
+    let dot_cls = session_dot_class(s.state);
+
+    // Format concise timestamp when session metadata exposes `created_at_ms` (WUI-P1-15).
+    let ts_html = state
+        .session_meta
+        .as_ref()
+        .filter(|m| m.session_id == s.session_id)
+        .and_then(|m| format_concise_time(m.created_at_ms))
+        .map(|(iso, short)| {
+            format!(
+                r#"<time class="eps-ts" datetime="{}" title="{}">{}</time>"#,
+                escape_html(&iso),
+                escape_html(&iso),
+                escape_html(&short)
+            )
+        })
+        .unwrap_or_default();
+
+    out.push_str(r#"<li class="eps-session-li">"#);
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-nav-item eps-session-row{active}" data-action="open-session" data-session-id="{sid}" title="{esc_title}"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-item-text"><span class="eps-nav-title" title="{esc_title}">{esc_title}</span><span class="eps-nav-sub" title="{esc_sub}">{esc_sub}</span></span>{ts_html}</button>"#,
+    );
+    if allow_promote {
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-promote-btn" data-action="open-promote-modal" data-session-id="{sid}" title="Promote solo session to a Swarm">{} Promote</button>"#,
+            icons::PROMOTE
+        );
+    }
+    out.push_str("</li>");
 }
 
 fn render_solo_sessions_section(state: &WebUiState, out: &mut String) {
@@ -425,58 +543,71 @@ fn render_solo_sessions_section(state: &WebUiState, out: &mut String) {
         icons::REFRESH,
         icons::PLUS
     );
-    let solo_sessions: Vec<_> = state
-        .sessions
-        .iter()
-        .filter(|s| {
-            s.swarm_id.is_none()
-                && state
-                    .user_agent
-                    .as_ref()
-                    .is_none_or(|ua| ua.session_id != s.session_id)
-        })
-        .collect();
-    if solo_sessions.is_empty() && state.sessions.is_empty() {
-        out.push_str(r#"<div class="eps-sidebar-empty">No solo sessions yet.</div>"#);
-    } else {
-        let display_list: Vec<_> = if solo_sessions.is_empty() {
-            state.sessions.iter().collect()
+
+    let mut human_solo: Vec<&WebSessionSummary> = Vec::new();
+    let mut reflection_sessions: Vec<&WebSessionSummary> = Vec::new();
+    for s in &state.sessions {
+        if s.swarm_id.is_some()
+            || state
+                .user_agent
+                .as_ref()
+                .is_some_and(|ua| ua.session_id == s.session_id)
+        {
+            continue;
+        }
+        if is_reflection_session(s) {
+            reflection_sessions.push(s);
         } else {
-            solo_sessions
-        };
+            human_solo.push(s);
+        }
+    }
+
+    // Sort human solo sessions with active sessions first and newest session IDs first (WUI-P0-08).
+    human_solo.sort_by(|a, b| {
+        session_activity_rank(a.state)
+            .cmp(&session_activity_rank(b.state))
+            .then_with(|| b.session_id.as_str().cmp(a.session_id.as_str()))
+    });
+    reflection_sessions.sort_by(|a, b| b.session_id.as_str().cmp(a.session_id.as_str()));
+
+    // Never fall back to dumping all swarm workers when 0 human solo sessions exist (WUI-P0-08).
+    if human_solo.is_empty() {
+        out.push_str(r#"<div class="eps-sidebar-empty">No solo sessions</div>"#);
+    } else {
         out.push_str(r#"<ul class="eps-nav-list eps-session-list">"#);
-        for s in display_list {
-            let sid = escape_html(s.session_id.as_str());
-            let active = if state.active_session_id.as_ref() == Some(&s.session_id) {
-                " is-active"
-            } else {
-                ""
-            };
-            let title = s.title.as_deref().unwrap_or(s.session_id.as_str());
-            let dot_cls = session_dot_class(s.state);
-            let is_promotable_solo = s.swarm_id.is_none()
-                && state
-                    .user_agent
-                    .as_ref()
-                    .is_none_or(|ua| ua.session_id != s.session_id);
-            out.push_str(r#"<li class="eps-session-li">"#);
-            let _ = write!(
-                out,
-                r#"<button type="button" class="eps-nav-item eps-session-row{active}" data-action="open-session" data-session-id="{sid}"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-item-text"><span class="eps-nav-title">{}</span><span class="eps-nav-sub">{}</span></span></button>"#,
-                escape_html(title),
-                escape_html(&short_path(&s.workspace_path, s.session_id.as_str()))
-            );
-            if is_promotable_solo {
-                let _ = write!(
-                    out,
-                    r#"<button type="button" class="eps-promote-btn" data-action="open-promote-modal" data-session-id="{sid}" title="Promote solo session to a Swarm">{} Promote</button>"#,
-                    icons::PROMOTE
-                );
-            }
-            out.push_str("</li>");
+        for s in human_solo {
+            render_solo_session_row(state, s, true, out);
         }
         out.push_str("</ul>");
     }
+
+    if !reflection_sessions.is_empty() {
+        let expanded = if state.show_reflections {
+            "true"
+        } else {
+            "false"
+        };
+        let chevron = if state.show_reflections {
+            icons::CHEVRON_DOWN
+        } else {
+            icons::CHEVRON_RIGHT
+        };
+        let _ = write!(
+            out,
+            r#"<div class="eps-reflections-wrap"><button type="button" class="eps-reflections-toggle" data-action="toggle-reflections" aria-expanded="{expanded}"><span>Background reflections ({})</span>{chevron}</button>"#,
+            reflection_sessions.len()
+        );
+        if state.show_reflections {
+            out.push_str(r#"<ul class="eps-nav-list eps-session-list eps-reflections-list">"#);
+            for s in reflection_sessions {
+                // Never expose Promote action on background self-reflect sessions (WUI-P1-04).
+                render_solo_session_row(state, s, false, out);
+            }
+            out.push_str("</ul>");
+        }
+        out.push_str("</div>");
+    }
+
     out.push_str("</section>");
 }
 
@@ -577,10 +708,21 @@ fn render_sidebar_footer(state: &WebUiState, out: &mut String) {
         "Pair mobile device"
     };
 
+    let diag_expanded = if state.diagnostics_open {
+        "true"
+    } else {
+        "false"
+    };
+    let status_aria = if online_nodes > 1 {
+        format!("{status_label} · {online_nodes} nodes — Open Diagnostics")
+    } else {
+        format!("{status_label} — Open Diagnostics")
+    };
     out.push_str(r#"<footer class="eps-sidebar-footer">"#);
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-status-pill {status_tone}{diag_active}" data-action="toggle-diagnostics" title="Open Diagnostics (/diagnostics)" aria-label="Open Diagnostics"><span class="eps-status-dot" aria-hidden="true"></span><span class="eps-status-label">{status_label}</span>"#
+        r#"<button type="button" class="eps-status-pill {status_tone}{diag_active}" data-action="toggle-diagnostics" title="Open Diagnostics (/diagnostics)" aria-label="{}" aria-expanded="{diag_expanded}"><span class="eps-status-dot" aria-hidden="true"></span><span class="eps-status-label">{status_label}</span>"#,
+        escape_html(&status_aria)
     );
     if online_nodes > 1 {
         let _ = write!(
@@ -650,4 +792,257 @@ fn sanitize_human_label(raw: &str, fallback: &str) -> String {
         return fallback.to_owned();
     }
     trimmed.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use epsilon_proto::{
+        GatewayNodeSnapshot, ModelConfig, NodeCapabilities, PeerId, SessionId, SessionMeta,
+        SwarmId, SwarmMember, SwarmRoster, TransportPath, UserAgentRecord, WorkspaceMode,
+    };
+
+    use super::*;
+    use crate::state::SwarmKey;
+
+    fn sample_member(name: &str, sid: &str, state: MemberState) -> SwarmMember {
+        SwarmMember {
+            name: name.to_owned(),
+            session_id: SessionId::from(sid),
+            model: ModelConfig::new("gemini-2.5-pro"),
+            workspace_path: "/tmp/repo".to_owned(),
+            branch: None,
+            state,
+            parent: None,
+            spawned_by: None,
+            depth: 0,
+            last_board_seq: 0,
+            workspace_mode: WorkspaceMode::Worktree,
+            host_peer: None,
+        }
+    }
+
+    #[test]
+    fn solo_sessions_fold_reflections_and_never_dump_swarm_workers() {
+        let mut state = WebUiState::new();
+        // Only swarm workers + background reflection sessions — zero human solo sessions.
+        state.sessions = vec![
+            WebSessionSummary {
+                session_id: SessionId::from("sess-worker-1"),
+                title: Some("Swarm Worker 1".to_owned()),
+                workspace_path: "/tmp/repo".to_owned(),
+                state: SessionState::Idle,
+                model: None,
+                swarm_id: Some(SwarmId::from("sw-1")),
+                agent_name: Some("worker-1".to_owned()),
+            },
+            WebSessionSummary {
+                session_id: SessionId::from("refl_sess-abc"),
+                title: Some("self-reflect: sess-abc".to_owned()),
+                workspace_path: "/tmp/repo".to_owned(),
+                state: SessionState::Idle,
+                model: None,
+                swarm_id: None,
+                agent_name: Some("self-reflect".to_owned()),
+            },
+            WebSessionSummary {
+                session_id: SessionId::from("sess-refl-2"),
+                title: Some("self-reflect: sess-def".to_owned()),
+                workspace_path: "/tmp/repo".to_owned(),
+                state: SessionState::Idle,
+                model: None,
+                swarm_id: None,
+                agent_name: None,
+            },
+        ];
+
+        let mut html = String::new();
+        render_sidebar(&state, &mut html);
+
+        // Booby-trap fallback deleted: zero swarm workers dumped into Solo Sessions!
+        assert!(html.contains("No solo sessions"));
+        assert!(!html.contains("Swarm Worker 1"));
+        // Reflections folded behind collapsed toggle.
+        assert!(html.contains(r#"data-action="toggle-reflections" aria-expanded="false""#));
+        assert!(html.contains("Background reflections (2)"));
+        assert!(!html.contains("refl_sess-abc"));
+
+        // Expanding reflections reveals rows WITHOUT Promote button.
+        state.show_reflections = true;
+        let mut expanded_html = String::new();
+        render_sidebar(&state, &mut expanded_html);
+        assert!(expanded_html.contains(r#"data-action="toggle-reflections" aria-expanded="true""#));
+        assert!(expanded_html.contains("refl_sess-abc"));
+        assert!(
+            !expanded_html.contains(r#"data-action="open-promote-modal""#),
+            "reflection sessions must never show Promote button"
+        );
+    }
+
+    #[test]
+    fn single_active_highlight_gated_by_active_view_and_unified_active_counts() {
+        let mut state = WebUiState::new();
+        state.user_agent = Some(UserAgentRecord {
+            session_id: SessionId::from("sess-cos"),
+            epoch: 1,
+            home_dir: "/tmp/ua".to_owned(),
+            model: ModelConfig::new("gemini-2.5-pro"),
+            placement: UserAgentPlacement::Pinned {
+                server_id: "macbook".to_owned(),
+            },
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        });
+        let sw_id = SwarmId::from("sw-alpha");
+        let sw_key = SwarmKey::local(sw_id.clone());
+        state.swarms.push(WebSwarmSummary {
+            swarm_id: sw_id.clone(),
+            title: "Alpha Swarm".to_owned(),
+            member_count: 5,
+            project: None,
+            host_peer: None,
+        });
+        let mut members = BTreeMap::new();
+        members.insert(
+            "coord".to_owned(),
+            sample_member("coord", "sess-coord", MemberState::Working),
+        );
+        members.insert(
+            "maker".to_owned(),
+            sample_member("maker", "sess-maker", MemberState::Waiting),
+        );
+        members.insert(
+            "old1".to_owned(),
+            sample_member("old1", "sess-old1", MemberState::Stopped),
+        );
+        members.insert(
+            "old2".to_owned(),
+            sample_member("old2", "sess-old2", MemberState::Killed),
+        );
+        members.insert(
+            "old3".to_owned(),
+            sample_member("old3", "sess-old3", MemberState::Stopped),
+        );
+        state.swarm_rosters.insert(
+            sw_key,
+            SwarmRoster {
+                swarm_id: sw_id.clone(),
+                title: "Alpha Swarm".to_owned(),
+                base_repo_path: "/tmp/repo".to_owned(),
+                members,
+                created_at_ms: 1_700_000_000_000,
+                project: None,
+                stall_timeout_ms: None,
+                archived: false,
+                archived_at_ms: None,
+            },
+        );
+        state.sessions.push(WebSessionSummary {
+            session_id: SessionId::from("sess-solo-1"),
+            title: Some("Human Solo".to_owned()),
+            workspace_path: "/tmp/repo".to_owned(),
+            state: SessionState::Idle,
+            model: None,
+            swarm_id: None,
+            agent_name: None,
+        });
+        state.session_meta = Some(SessionMeta {
+            session_id: SessionId::from("sess-solo-1"),
+            project_key: "proj".to_owned(),
+            workspace_path: "/tmp/repo".to_owned(),
+            title: Some("Human Solo".to_owned()),
+            model: ModelConfig::new("gemini-2.5-pro"),
+            created_at_ms: 1_700_000_000_000,
+            head_id: None,
+            swarm_id: None,
+            agent_name: None,
+            is_reflector: false,
+            direnv_mode: None,
+        });
+        state.active_swarm_id = Some(sw_id);
+        state.active_session_id = Some(SessionId::from("sess-cos"));
+
+        // 1. Inbox view: ONLY Attention Inbox is .is-active
+        state.active_view = WebView::Inbox;
+        let mut html = String::new();
+        render_sidebar(&state, &mut html);
+        assert_eq!(html.matches(" is-active").count(), 1);
+        assert!(html.contains(r#"class="eps-inbox-shortcut is-active""#));
+        // Primary cluster pinned ABOVE .eps-sidebar-scroll
+        let primary_pos = html.find(r#"class="eps-sidebar-primary""#).unwrap();
+        let scroll_pos = html.find(r#"class="eps-sidebar-scroll""#).unwrap();
+        assert!(primary_pos < scroll_pos);
+        assert!(
+            html.contains(r#"class="eps-sidebar-scroll" data-scroll-key="sidebar" tabindex="0""#)
+        );
+        // Unified active count (2 active, 3 retired)
+        assert!(html.contains(r#"title="2 active · 3 retired">2</span>"#));
+        // ARIA expanded attributes on disclosure + retired toggle
+        assert!(html.contains(r#"data-action="toggle-swarm-group""#));
+        assert!(html.contains(r#"aria-expanded="true""#));
+        assert!(html.contains(r#"data-action="toggle-retired-workers""#));
+        assert!(html.contains(r#"aria-expanded="false">Show 3 retired"#));
+
+        // 2. Swarm Board view: ONLY Swarm group head is .is-active
+        state.active_view = WebView::Swarm;
+        state.swarm_tab = SwarmTab::Board;
+        html.clear();
+        render_sidebar(&state, &mut html);
+        assert_eq!(html.matches(" is-active").count(), 1);
+        assert!(html.contains(r#"class="eps-swarm-group-head is-active""#));
+
+        // 3. Worker chat view: ONLY worker row is .is-active
+        state.active_view = WebView::Transcript;
+        state.active_session_id = Some(SessionId::from("sess-coord"));
+        html.clear();
+        render_sidebar(&state, &mut html);
+        assert_eq!(html.matches(" is-active").count(), 1);
+        assert!(html.contains(r#"class="eps-agent-node is-active""#));
+
+        // 4. Solo session view: ONLY solo session row is .is-active + renders <time class="eps-ts">
+        state.active_session_id = Some(SessionId::from("sess-solo-1"));
+        html.clear();
+        render_sidebar(&state, &mut html);
+        assert_eq!(html.matches(" is-active").count(), 1);
+        assert!(html.contains(r#"class="eps-nav-item eps-session-row is-active""#));
+        assert!(html.contains(r#"<time class="eps-ts""#));
+        assert!(html.contains(r#"title="Human Solo""#));
+    }
+
+    #[test]
+    fn footer_status_pill_preserves_connected_node_count_in_aria_label() {
+        let mut state = WebUiState::new();
+        state.connection = ConnectionStatus::Connected;
+        for (i, label) in ["orcrist", "mac"].iter().enumerate() {
+            state.mesh_nodes.push(GatewayNodeSnapshot {
+                peer_id: PeerId::from(format!("peer-{i}")),
+                label: (*label).to_owned(),
+                trust_tier: epsilon_proto::NodeTrustTier::OwnerDevice,
+                is_local: i == 0,
+                online: true,
+                capabilities: NodeCapabilities::default(),
+                projects: Vec::new(),
+                swarms: Vec::new(),
+                sessions: Vec::new(),
+                last_refreshed_ms: None,
+                health_state: Some(NodeHealthState::Online),
+                transport_path: TransportPath::Local,
+                rtt_ms: None,
+                active_addr: None,
+                daemon_version: None,
+                protocol_version: None,
+                cert_expires_at_ms: None,
+                last_error_code: None,
+                last_error: None,
+            });
+        }
+
+        let mut html = String::new();
+        render_sidebar(&state, &mut html);
+        assert!(
+            html.contains(r#"aria-label="Connected · 2 nodes — Open Diagnostics""#),
+            "status pill aria-label must preserve visible connected node count: {html}"
+        );
+    }
 }
