@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import SwiftUI
 
 private enum InboxFilter: String, CaseIterable, Identifiable {
@@ -651,3 +653,4 @@ private struct InboxItemRow: View {
     let _ = store
     InboxView(store: emptyStore)
 }
+#endif

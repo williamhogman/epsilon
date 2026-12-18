@@ -1,0 +1,55 @@
+{
+  "bound_addrs": [
+    "198.51.100.10:51527"
+  ],
+  "has_root_ca": true,
+  "initialized": true,
+  "iroh_listening": true,
+  "iroh_relay_mode": "public",
+  "mesh_ca_public_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "node_cert": {
+    "claims": {
+      "allowed_projects": [],
+      "can_enroll_ephemeral": false,
+      "cert_id": "mcert-0fb39aaa2498afd819ead4922c856b11",
+      "delegation_depth": 0,
+      "expires_at_ms": 1828784082550,
+      "issued_at_ms": 1797248082550,
+      "label": "mac",
+      "peer_id": "94c6631af8c2349062d09911ae8c646656c1a5a17ac228c76d1ce70517661485",
+      "trust_tier": "owner_device"
+    },
+    "issuer_public_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "signature_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "peer_count": 2,
+  "peer_id": "94c6631af8c2349062d09911ae8c646656c1a5a17ac228c76d1ce70517661485",
+  "peer_telemetry": [
+    {
+      "active_addr": "198.51.100.10:42547",
+      "cert_expires_at_ms": 1799844628212,
+      "daemon_version": null,
+      "health_state": "online",
+      "label": "lovable-dev",
+      "peer_id": "9706508eef0eb74efcd75a4a718ee7b24c0ce6e0b99e3323ee592addbd453ce9",
+      "protocol_version": 1,
+      "rtt_ms": 13,
+      "transport_path": "direct_quic",
+      "trust_tier": "dev_server"
+    },
+    {
+      "active_addr": "198.51.100.10:42547",
+      "cert_expires_at_ms": 1799962624765,
+      "daemon_version": "0.1.0",
+      "health_state": "online",
+      "label": "orcrist",
+      "peer_id": "c15b240ece88ed3d206f3d794cf389e134718c26594b59f07f2a417a3fa390de",
+      "protocol_version": 2,
+      "rtt_ms": 13,
+      "transport_path": "direct_quic",
+      "trust_tier": "dev_server"
+    }
+  ],
+  "relay_url": "https://euc1-1.relay.n0.iroh.link./",
+  "revoked_count": 0
+}

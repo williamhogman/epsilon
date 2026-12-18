@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import SwiftUI
 
 /// Tab 3: Interactive Swarm Pulse showing mesh nodes (tappable to switch/filter active node),
@@ -407,3 +409,4 @@ struct SwarmPulseView: View {
 #Preview("Swarm Pulse") {
     SwarmPulseView(store: .previewDemo(paired: true))
 }
+#endif

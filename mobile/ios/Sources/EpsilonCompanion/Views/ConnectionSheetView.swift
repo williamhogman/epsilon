@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import SwiftUI
 
 /// Personal Mesh connection & telemetry sheet opened from the top-right `ConnectionToolbarButton`
@@ -308,3 +310,4 @@ struct ConnectionSheetView: View {
 #Preview("Connection Sheet") {
     ConnectionSheetView(store: .previewDemo(paired: true))
 }
+#endif

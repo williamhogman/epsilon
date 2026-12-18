@@ -1,0 +1,916 @@
+{
+  "swarms": [
+    {
+      "base_repo_path": "/Users/owner/code/williamhogman/epsilon",
+      "created_at_ms": 1797369562471,
+      "members": {
+        "coordinator": {
+          "depth": 0,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "stopped",
+            "reason": "persisted stopped"
+          },
+          "last_board_seq": 10,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "coordinator",
+          "session_id": "sess-a304fb65ca42777b",
+          "state": "stopped",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        },
+        "ios-companion-agent": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 8,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "ios-companion-agent",
+          "parent": "coordinator",
+          "session_id": "sess-127bd422b3cd03e1",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        },
+        "orcrist-bootstrapper": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 6,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "orcrist-bootstrapper",
+          "parent": "coordinator",
+          "session_id": "sess-060a14ddad1e56c4",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        },
+        "orcrist-cutover": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 9,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "orcrist-cutover",
+          "parent": "coordinator",
+          "session_id": "sess-166282e45e4ece03",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        },
+        "smoke-tester": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 0,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "smoke-tester",
+          "parent": "coordinator",
+          "session_id": "sess-ed13779d90b778b9",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        }
+      },
+      "project": "epsilon",
+      "swarm_id": "mac-ops",
+      "title": "Mac local ops & iOS/orcrist delegation"
+    },
+    {
+      "base_repo_path": "/Users/owner/code/williamhogman/epsilon",
+      "created_at_ms": 1797636284993,
+      "members": {
+        "coordinator": {
+          "depth": 0,
+          "dispatch_epoch": 0,
+          "last_board_seq": 1,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "coordinator",
+          "session_id": "sess-65aec962962a89ec",
+          "state": "working",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        }
+      },
+      "project": "epsilon",
+      "swarm_id": "macos-app-build",
+      "title": "Native macOS SwiftUI App (Epsilon.app) \u2014 3-Layer Build Swarm"
+    },
+    {
+      "base_repo_path": "/Users/owner/code/williamhogman/epsilon",
+      "created_at_ms": 1797626368319,
+      "members": {
+        "coordinator": {
+          "depth": 0,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "idle",
+            "implicit": true
+          },
+          "last_board_seq": 1,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "coordinator",
+          "session_id": "sess-c55cbf5d70b2e09f",
+          "state": "stopped",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        }
+      },
+      "project": "epsilon",
+      "swarm_id": "macos-build-fix",
+      "title": "Fix macOS build.rs libproc ABI probe and full darwin build/verify"
+    },
+    {
+      "base_repo_path": "/Users/owner/code/williamhogman/org",
+      "created_at_ms": 1797624354117,
+      "members": {
+        "coordinator": {
+          "depth": 0,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "idle",
+            "implicit": true
+          },
+          "last_board_seq": 45,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "coordinator",
+          "session_id": "sess-a5a341d51d7e04ed",
+          "state": "stopped",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "dir-evidence-audit-synthesis": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 44,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "dir-evidence-audit-synthesis",
+          "parent": "coordinator",
+          "session_id": "sess-4f8fcb8d59cd5ca3",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "dir-kupa-gonsharova-klebanovich": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 20,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "dir-kupa-gonsharova-klebanovich",
+          "parent": "coordinator",
+          "session_id": "sess-7ef386284c5ec543",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "dir-ludanik-sevostyanov-sutoki": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 38,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "dir-ludanik-sevostyanov-sutoki",
+          "parent": "coordinator",
+          "session_id": "sess-cd873550dd3dcaa7",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "dir-maria-dna-clusters-triangulation": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 19,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "dir-maria-dna-clusters-triangulation",
+          "parent": "coordinator",
+          "session_id": "sess-382fd65bece9ae82",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "dir-sokolov-anishkevich-grodno": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 31,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "dir-sokolov-anishkevich-grodno",
+          "parent": "coordinator",
+          "session_id": "sess-209310c0eb3d1ec6",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "dir-vederko-chernitsky-khramtsevich": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 27,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "dir-vederko-chernitsky-khramtsevich",
+          "parent": "coordinator",
+          "session_id": "sess-1e609e8a2b73690d",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-anishkevich-polish-archives": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-anishkevich-polish-archives",
+          "parent": "dir-sokolov-anishkevich-grodno",
+          "session_id": "sess-372f7b736b7ac98e",
+          "spawned_by": "dir-sokolov-anishkevich-grodno",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-baltic-polish-dna-mystery": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-baltic-polish-dna-mystery",
+          "parent": "dir-maria-dna-clusters-triangulation",
+          "session_id": "sess-2a39a5c20a90711d",
+          "spawned_by": "dir-maria-dna-clusters-triangulation",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-belarus-regional-atlas": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-belarus-regional-atlas",
+          "parent": "dir-sokolov-anishkevich-grodno",
+          "session_id": "sess-873bdef4e64a1cde",
+          "spawned_by": "dir-sokolov-anishkevich-grodno",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-bilingual-chronicle": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 41,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "scout-bilingual-chronicle",
+          "parent": "dir-evidence-audit-synthesis",
+          "session_id": "sess-13cc2e03adab0b21",
+          "spawned_by": "dir-evidence-audit-synthesis",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-chernitsky-line": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-chernitsky-line",
+          "parent": "dir-vederko-chernitsky-khramtsevich",
+          "session_id": "sess-e0e350381127816e",
+          "spawned_by": "dir-vederko-chernitsky-khramtsevich",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-east-slavic-dna-map": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-east-slavic-dna-map",
+          "parent": "dir-maria-dna-clusters-triangulation",
+          "session_id": "sess-14955ef453cb3019",
+          "spawned_by": "dir-maria-dna-clusters-triangulation",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-girovichi-slonim-parishes": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-girovichi-slonim-parishes",
+          "parent": "dir-sokolov-anishkevich-grodno",
+          "session_id": "sess-adeb354c31a85d57",
+          "spawned_by": "dir-sokolov-anishkevich-grodno",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-gonsharova-dibrivne": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-gonsharova-dibrivne",
+          "parent": "dir-kupa-gonsharova-klebanovich",
+          "session_id": "sess-d2a54986a422c847",
+          "spawned_by": "dir-kupa-gonsharova-klebanovich",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-interview-and-archive-plan": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 41,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "scout-interview-and-archive-plan",
+          "parent": "dir-evidence-audit-synthesis",
+          "session_id": "sess-dda1e7f1dcd61171",
+          "spawned_by": "dir-evidence-audit-synthesis",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-khramtsevich-sluck-network": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-khramtsevich-sluck-network",
+          "parent": "dir-vederko-chernitsky-khramtsevich",
+          "session_id": "sess-3cbcbf38c1ebd545",
+          "spawned_by": "dir-vederko-chernitsky-khramtsevich",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-kupa-pre1875-bridge": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-kupa-pre1875-bridge",
+          "parent": "dir-kupa-gonsharova-klebanovich",
+          "session_id": "sess-7979d87d30912715",
+          "spawned_by": "dir-kupa-gonsharova-klebanovich",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-ludanik-brikov-pre1878": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-ludanik-brikov-pre1878",
+          "parent": "dir-ludanik-sevostyanov-sutoki",
+          "session_id": "sess-10c3b109574a38f6",
+          "spawned_by": "dir-ludanik-sevostyanov-sutoki",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-ludanik-wwii-siblings": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 32,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-ludanik-wwii-siblings",
+          "parent": "dir-ludanik-sevostyanov-sutoki",
+          "session_id": "sess-9981b4bea625b4d2",
+          "spawned_by": "dir-ludanik-sevostyanov-sutoki",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-maiden-surname-leads": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-maiden-surname-leads",
+          "parent": "dir-maria-dna-clusters-triangulation",
+          "session_id": "sess-5caec99069f54949",
+          "spawned_by": "dir-maria-dna-clusters-triangulation",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-nikolay-ostarbeiter-context": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-nikolay-ostarbeiter-context",
+          "parent": "dir-ludanik-sevostyanov-sutoki",
+          "session_id": "sess-5096c30f55ca7650",
+          "spawned_by": "dir-ludanik-sevostyanov-sutoki",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-panteley-wwii-bolbitten": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-panteley-wwii-bolbitten",
+          "parent": "dir-kupa-gonsharova-klebanovich",
+          "session_id": "sess-6fb59081e6129b22",
+          "spawned_by": "dir-kupa-gonsharova-klebanovich",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-parse-autoclusters": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-parse-autoclusters",
+          "parent": "dir-maria-dna-clusters-triangulation",
+          "session_id": "sess-82a6c73b228b6751",
+          "spawned_by": "dir-maria-dna-clusters-triangulation",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-proof-standard-auditor": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 41,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "scout-proof-standard-auditor",
+          "parent": "dir-evidence-audit-synthesis",
+          "session_id": "sess-7bb415a8b0f86130",
+          "spawned_by": "dir-evidence-audit-synthesis",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-pyotr-nikifor-klebanovich": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-pyotr-nikifor-klebanovich",
+          "parent": "dir-kupa-gonsharova-klebanovich",
+          "session_id": "sess-6428b960f926ee34",
+          "spawned_by": "dir-kupa-gonsharova-klebanovich",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-sevostyanov-novobelitsa": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 4,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-sevostyanov-novobelitsa",
+          "parent": "dir-ludanik-sevostyanov-sutoki",
+          "session_id": "sess-294c04bfa4df1688",
+          "spawned_by": "dir-ludanik-sevostyanov-sutoki",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-sokolov-arseny-maria": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-sokolov-arseny-maria",
+          "parent": "dir-sokolov-anishkevich-grodno",
+          "session_id": "sess-4d038bafbaa235ea",
+          "spawned_by": "dir-sokolov-anishkevich-grodno",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-vederko-geo-parishes": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-vederko-geo-parishes",
+          "parent": "dir-vederko-chernitsky-khramtsevich",
+          "session_id": "sess-34b74fe3eb1a9df1",
+          "spawned_by": "dir-vederko-chernitsky-khramtsevich",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        },
+        "scout-vederko-military-repressions": {
+          "depth": 2,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 2,
+          "model": {
+            "code_execution": false,
+            "google_search": true,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": true
+          },
+          "name": "scout-vederko-military-repressions",
+          "parent": "dir-vederko-chernitsky-khramtsevich",
+          "session_id": "sess-ef6e2d48f463cd04",
+          "spawned_by": "dir-vederko-chernitsky-khramtsevich",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/org"
+        }
+      },
+      "project": "org",
+      "swarm_id": "maria-family-research",
+      "title": "Maria Kupa Belarusian, Baltic & Slavic Family History Research Swarm"
+    }
+  ]
+}

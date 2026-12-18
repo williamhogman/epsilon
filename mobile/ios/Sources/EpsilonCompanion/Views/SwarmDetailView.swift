@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import SwiftUI
 
 /// Interactive Swarm Detail view pushed from `SwarmPulseView` displaying the live `SwarmTree`
@@ -214,3 +216,4 @@ struct SwarmDetailView: View {
         SwarmDetailView(store: store, swarm: store.pulse.swarms[0])
     }
 }
+#endif

@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import SwiftUI
 
 /// Tab 2: Native 60fps Multi-Target Streaming Chat (defaulting to Chief of Staff on the active
@@ -768,3 +770,4 @@ struct ExecutionTraceSheet: View {
 #Preview("Streaming Chat") {
     ChiefOfStaffView(store: .previewDemo(paired: true))
 }
+#endif

@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import SwiftUI
 
 /// Push detail view for `[D78]` Attention Inbox cards, `[D70]` Ed25519 approvals,
@@ -684,3 +686,4 @@ struct CardDetailView: View {
         CardDetailView(store: store, initialItem: store.inbox.items[1])
     }
 }
+#endif

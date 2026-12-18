@@ -1,0 +1,372 @@
+{
+  "daemon_info": {
+    "active_turns": 1,
+    "capabilities": [
+      "rpc_stream_v1",
+      "addr_gossip_v1",
+      "node_summary_v1",
+      "mutating_rpc_v1",
+      "compat_params_v1"
+    ],
+    "daemon_version": "0.1.0",
+    "default_model": {
+      "code_execution": false,
+      "google_search": false,
+      "model": "gemini-4-neon",
+      "persistent_mode": false,
+      "thinking_level": "high",
+      "url_context": false
+    },
+    "direnv_available": true,
+    "direnv_mode": "auto",
+    "drain_id": 0,
+    "drain_phase": "idle",
+    "drain_policy": null,
+    "draining": false,
+    "home_dir": "/Users/owner/.epsilon",
+    "iroh_bind_port": null,
+    "iroh_relay_mode": "public",
+    "latest_seq": 509,
+    "legacy_shim_usage": {
+      "counts": {
+        "bus.cert.issue": 0,
+        "bus.cert.verify": 0,
+        "bus.id": 0,
+        "bus.rendezvous.announce": 0,
+        "bus.rendezvous.discover": 0,
+        "bus.rendezvous.post": 0,
+        "gemini.cache.create": 0,
+        "gemini.cache.delete": 0,
+        "gemini.cache.get": 0,
+        "gemini.cache.list": 0,
+        "gemini.cache.update_ttl": 0,
+        "gemini.file.delete": 0,
+        "gemini.file.get": 0,
+        "gemini.file.list": 0,
+        "gemini.file.upload": 0,
+        "mesh.rendezvous.poll": 0,
+        "session.set_tools": 0
+      },
+      "removal_threshold": "TBD, measure first",
+      "total": 0
+    },
+    "model_auth_error": null,
+    "model_configured": true,
+    "pid": 49252,
+    "rpc_protocol_min": 1,
+    "rpc_protocol_version": 2,
+    "running_tasks": 0,
+    "schedules_count": 89,
+    "sessions_count": 3,
+    "socket_path": "/Users/owner/.epsilon/daemon.sock",
+    "swarms_count": 5,
+    "tasks_count": 0
+  },
+  "projects": [
+    {
+      "created_at_ms": 1797369562447,
+      "default_model": {
+        "code_execution": false,
+        "google_search": false,
+        "model": "gemini-4-neon",
+        "persistent_mode": false,
+        "thinking_level": "high",
+        "url_context": false
+      },
+      "reflection_policy": "always",
+      "repo_path": "/Users/owner/code/williamhogman/epsilon",
+      "skills_paths": [],
+      "slug": "epsilon",
+      "title": "epsilon coding harness",
+      "updated_at_ms": 1797369640901
+    },
+    {
+      "canonical_git_remote": "github.com/lovablelabs/lovable",
+      "created_at_ms": 1797634773723,
+      "default_model": {
+        "code_execution": false,
+        "google_search": false,
+        "model": "gemini-4-neon",
+        "persistent_mode": false,
+        "thinking_level": "high",
+        "url_context": false
+      },
+      "reflection_policy": "on_anomaly",
+      "repo_path": "/Users/owner/code/lovablelabs/lovable2",
+      "skills_paths": [],
+      "slug": "lovable",
+      "title": "Lovable Monorepo (lovablelabs/lovable)",
+      "updated_at_ms": 1797634773723
+    },
+    {
+      "canonical_git_remote": "github.com/williamhogman/org",
+      "created_at_ms": 1797371535080,
+      "default_model": {
+        "code_execution": false,
+        "google_search": false,
+        "model": "gemini-4-neon",
+        "persistent_mode": false,
+        "thinking_level": "high",
+        "url_context": false
+      },
+      "mcp_config_path": "/Users/owner/code/williamhogman/org/.mcp.json",
+      "reflection_policy": "always",
+      "repo_path": "/Users/owner/code/williamhogman/org",
+      "skills_paths": [
+        "/Users/owner/code/williamhogman/org/skills"
+      ],
+      "slug": "org",
+      "title": "org",
+      "updated_at_ms": 1797371535080
+    }
+  ],
+  "sessions": [
+    {
+      "agent_name": "solo",
+      "created_at_ms": 1797067602303,
+      "entries_count": 64,
+      "head_id": "ent-89fafc13d378ef07",
+      "model": {
+        "code_execution": false,
+        "google_search": false,
+        "model": "gemini-4-neon",
+        "persistent_mode": false,
+        "thinking_level": "medium",
+        "url_context": false
+      },
+      "project_key": "f7429182e073f877",
+      "session_id": "sess-1371cffba92c954f",
+      "session_path": "/Users/owner/.epsilon/sessions/f7429182e073f877/sess-1371cffba92c954f.jsonl",
+      "state": "idle",
+      "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+    },
+    {
+      "agent_name": "coordinator",
+      "created_at_ms": 1797636284993,
+      "entries_count": 55,
+      "head_id": "ent-b6172aa951f2f277",
+      "model": {
+        "code_execution": false,
+        "google_search": false,
+        "model": "gemini-4-neon",
+        "persistent_mode": false,
+        "thinking_level": "high",
+        "url_context": false
+      },
+      "project_key": "macos-app-build",
+      "session_id": "sess-65aec962962a89ec",
+      "session_path": "/Users/owner/.epsilon/swarms/macos-app-build/sessions/coordinator.jsonl",
+      "state": "running_tool",
+      "swarm_id": "macos-app-build",
+      "title": "swarm:Native macOS SwiftUI App (Epsilon.app) \u2014 3-Layer Build Swarm (coordinator)",
+      "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+    },
+    {
+      "agent_name": "user-agent",
+      "created_at_ms": 1797268475632,
+      "entries_count": 1507,
+      "head_id": "ent-45671127795c0c87",
+      "model": {
+        "code_execution": false,
+        "google_search": false,
+        "model": "gemini-4-neon",
+        "persistent_mode": false,
+        "thinking_level": "high",
+        "url_context": false
+      },
+      "project_key": "user-agent",
+      "session_id": "ua-sess-6ff2d3a5f3078811",
+      "session_path": "/Users/owner/.epsilon/user-agent/session.jsonl",
+      "state": "idle",
+      "title": "Persistent User Agent",
+      "workspace_path": "/Users/owner/.epsilon/user-agent"
+    }
+  ],
+  "swarms": [
+    {
+      "base_repo_path": "/Users/owner/code/williamhogman/epsilon",
+      "created_at_ms": 1797369562471,
+      "members": {
+        "coordinator": {
+          "depth": 0,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "stopped",
+            "reason": "persisted stopped"
+          },
+          "last_board_seq": 10,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "coordinator",
+          "session_id": "sess-a304fb65ca42777b",
+          "state": "stopped",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        },
+        "ios-companion-agent": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 8,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "ios-companion-agent",
+          "parent": "coordinator",
+          "session_id": "sess-127bd422b3cd03e1",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        },
+        "orcrist-bootstrapper": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 6,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "orcrist-bootstrapper",
+          "parent": "coordinator",
+          "session_id": "sess-060a14ddad1e56c4",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        },
+        "orcrist-cutover": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 9,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "orcrist-cutover",
+          "parent": "coordinator",
+          "session_id": "sess-166282e45e4ece03",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        },
+        "smoke-tester": {
+          "depth": 1,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "killed",
+            "reason": "persisted killed"
+          },
+          "last_board_seq": 0,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "smoke-tester",
+          "parent": "coordinator",
+          "session_id": "sess-ed13779d90b778b9",
+          "spawned_by": "coordinator",
+          "state": "killed",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        }
+      },
+      "project": "epsilon",
+      "swarm_id": "mac-ops",
+      "title": "Mac local ops & iOS/orcrist delegation"
+    },
+    {
+      "base_repo_path": "/Users/owner/code/williamhogman/epsilon",
+      "created_at_ms": 1797636284993,
+      "members": {
+        "coordinator": {
+          "depth": 0,
+          "dispatch_epoch": 0,
+          "last_board_seq": 1,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "coordinator",
+          "session_id": "sess-65aec962962a89ec",
+          "state": "working",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        }
+      },
+      "project": "epsilon",
+      "swarm_id": "macos-app-build",
+      "title": "Native macOS SwiftUI App (Epsilon.app) \u2014 3-Layer Build Swarm"
+    },
+    {
+      "base_repo_path": "/Users/owner/code/williamhogman/epsilon",
+      "created_at_ms": 1797626368319,
+      "members": {
+        "coordinator": {
+          "depth": 0,
+          "dispatch_epoch": 0,
+          "disposition": {
+            "disposition": "idle",
+            "implicit": true
+          },
+          "last_board_seq": 1,
+          "model": {
+            "code_execution": false,
+            "google_search": false,
+            "model": "gemini-4-neon",
+            "persistent_mode": false,
+            "thinking_level": "high",
+            "url_context": false
+          },
+          "name": "coordinator",
+          "session_id": "sess-c55cbf5d70b2e09f",
+          "state": "stopped",
+          "workspace_mode": "inherit",
+          "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+        }
+      },
+      "project": "epsilon",
+      "swarm_id": "macos-build-fix",
+      "title": "Fix macOS build.rs libproc ABI probe and full darwin build/verify"
+    }
+  ]
+}

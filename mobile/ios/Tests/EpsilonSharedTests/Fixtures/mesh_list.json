@@ -1,0 +1,94 @@
+{
+  "peer_count": 2,
+  "peers": [
+    {
+      "active_addr": "198.51.100.10:42547",
+      "can_enroll_ephemeral": true,
+      "capabilities": {
+        "arch": "",
+        "can_enroll_ephemeral": true,
+        "has_gpu": false,
+        "has_gui": false,
+        "os": "",
+        "tags": []
+      },
+      "cert": {
+        "claims": {
+          "allowed_projects": [],
+          "can_enroll_ephemeral": true,
+          "cert_id": "mcert-2940193a17570a46eb84024f5fc8594b",
+          "delegation_depth": 0,
+          "expires_at_ms": 1799844628212,
+          "issued_at_ms": 1797252628212,
+          "label": "lovable-dev",
+          "peer_id": "9706508eef0eb74efcd75a4a718ee7b24c0ce6e0b99e3323ee592addbd453ce9",
+          "trust_tier": "dev_server"
+        },
+        "issuer_public_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "signature_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "cert_expires_at_ms": 1799844628212,
+      "daemon_version": null,
+      "direct_addrs": [
+        "198.51.100.10:42547"
+      ],
+      "health_state": "online",
+      "label": "lovable-dev",
+      "last_seen_ms": 1797252631390,
+      "paired_at_ms": 1797252628212,
+      "peer_id": "9706508eef0eb74efcd75a4a718ee7b24c0ce6e0b99e3323ee592addbd453ce9",
+      "protocol_version": 1,
+      "relay_url": "https://euc1-1.relay.n0.iroh.link./",
+      "revoked": false,
+      "rtt_ms": 13,
+      "transport_path": "direct_quic",
+      "trust_tier": "dev_server"
+    },
+    {
+      "active_addr": "198.51.100.10:42547",
+      "can_enroll_ephemeral": true,
+      "capabilities": {
+        "arch": "",
+        "can_enroll_ephemeral": true,
+        "has_gpu": false,
+        "has_gui": false,
+        "os": "",
+        "tags": []
+      },
+      "cert": {
+        "claims": {
+          "allowed_projects": [],
+          "can_enroll_ephemeral": true,
+          "cert_id": "mcert-98037e2b891268c86e25618379f74e3c",
+          "delegation_depth": 0,
+          "expires_at_ms": 1799962624765,
+          "issued_at_ms": 1797370624765,
+          "label": "orcrist",
+          "peer_id": "c15b240ece88ed3d206f3d794cf389e134718c26594b59f07f2a417a3fa390de",
+          "trust_tier": "dev_server"
+        },
+        "issuer_public_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "signature_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "cert_expires_at_ms": 1799962624765,
+      "daemon_version": "0.1.0",
+      "direct_addrs": [
+        "198.51.100.10:42547"
+      ],
+      "health_state": "online",
+      "label": "orcrist",
+      "last_seen_ms": 1797634781170,
+      "paired_at_ms": 1797370624765,
+      "peer_id": "c15b240ece88ed3d206f3d794cf389e134718c26594b59f07f2a417a3fa390de",
+      "protocol_version": 2,
+      "relay_url": "https://euc1-1.relay.n0.iroh.link./",
+      "revoked": false,
+      "rtt_ms": 13,
+      "transport_path": "direct_quic",
+      "trust_tier": "dev_server"
+    }
+  ],
+  "revoked_cert_ids": [],
+  "revoked_count": 0,
+  "revoked_peers": []
+}

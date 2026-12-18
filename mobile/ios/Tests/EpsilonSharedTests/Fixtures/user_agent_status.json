@@ -1,0 +1,22 @@
+{
+  "initialized": true,
+  "user_agent": {
+    "created_at_ms": 1797268475632,
+    "epoch": 1,
+    "home_dir": "/Users/owner/.epsilon/user-agent",
+    "model": {
+      "code_execution": false,
+      "google_search": false,
+      "model": "gemini-4-neon",
+      "persistent_mode": false,
+      "thinking_level": "high",
+      "url_context": false
+    },
+    "placement": {
+      "kind": "pinned",
+      "server_id": "local"
+    },
+    "session_id": "ua-sess-6ff2d3a5f3078811",
+    "updated_at_ms": 1797268475632
+  }
+}

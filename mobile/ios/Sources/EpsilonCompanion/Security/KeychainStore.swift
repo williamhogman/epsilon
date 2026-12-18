@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import Foundation
 import Security
 
@@ -168,3 +170,4 @@ final class KeychainStore: Sendable {
         throw KeychainError.unhandledStatus(status)
     }
 }
+#endif

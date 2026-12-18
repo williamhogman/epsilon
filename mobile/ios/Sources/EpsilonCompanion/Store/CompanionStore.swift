@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import Foundation
 import Observation
 import SwiftUI
@@ -1465,3 +1467,4 @@ final class CompanionStore {
         return store
     }
 }
+#endif

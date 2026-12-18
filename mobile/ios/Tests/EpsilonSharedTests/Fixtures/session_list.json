@@ -1,0 +1,64 @@
+{
+  "sessions": [
+    {
+      "agent_name": "solo",
+      "created_at_ms": 1797067602303,
+      "entries_count": 64,
+      "head_id": "ent-89fafc13d378ef07",
+      "model": {
+        "code_execution": false,
+        "google_search": false,
+        "model": "gemini-4-neon",
+        "persistent_mode": false,
+        "thinking_level": "medium",
+        "url_context": false
+      },
+      "project_key": "f7429182e073f877",
+      "session_id": "sess-1371cffba92c954f",
+      "session_path": "/Users/owner/.epsilon/sessions/f7429182e073f877/sess-1371cffba92c954f.jsonl",
+      "state": "idle",
+      "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+    },
+    {
+      "agent_name": "coordinator",
+      "created_at_ms": 1797636284993,
+      "entries_count": 55,
+      "head_id": "ent-b6172aa951f2f277",
+      "model": {
+        "code_execution": false,
+        "google_search": false,
+        "model": "gemini-4-neon",
+        "persistent_mode": false,
+        "thinking_level": "high",
+        "url_context": false
+      },
+      "project_key": "macos-app-build",
+      "session_id": "sess-65aec962962a89ec",
+      "session_path": "/Users/owner/.epsilon/swarms/macos-app-build/sessions/coordinator.jsonl",
+      "state": "running_tool",
+      "swarm_id": "macos-app-build",
+      "title": "swarm:Native macOS SwiftUI App (Epsilon.app) \u2014 3-Layer Build Swarm (coordinator)",
+      "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+    },
+    {
+      "agent_name": "user-agent",
+      "created_at_ms": 1797268475632,
+      "entries_count": 1507,
+      "head_id": "ent-45671127795c0c87",
+      "model": {
+        "code_execution": false,
+        "google_search": false,
+        "model": "gemini-4-neon",
+        "persistent_mode": false,
+        "thinking_level": "high",
+        "url_context": false
+      },
+      "project_key": "user-agent",
+      "session_id": "ua-sess-6ff2d3a5f3078811",
+      "session_path": "/Users/owner/.epsilon/user-agent/session.jsonl",
+      "state": "idle",
+      "title": "Persistent User Agent",
+      "workspace_path": "/Users/owner/.epsilon/user-agent"
+    }
+  ]
+}

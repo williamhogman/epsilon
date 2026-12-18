@@ -1,118 +1,164 @@
+import Foundation
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
-/// `[D72]` Minimalist Light & Dark Design Token System synced with
-/// `crates/epsilon-web/assets/styles/tokens.css`.
+/// `[D72]` Unified Minimalist Light & Dark Design Token System shared by BOTH
+/// macOS (`EpsilonMac`) and iOS (`EpsilonCompanion`), synced with `tokens.css`.
 ///
-/// Automatically tracks the iOS system appearance (Warm Paper Light / Deep Obsidian Dark).
-enum Theme {
+/// Automatically tracks Apple system appearance (Warm Paper Light / Deep Obsidian Dark).
+/// Platform color bridging (`UIKit` / `AppKit`) is isolated exclusively to this file.
+public enum Theme {
     // MARK: - Surfaces
 
-    static let bgCanvas = dynamicColor(lightHex: 0xFAF9F7, darkHex: 0x0E0F12)
-    static let bgSurface = dynamicColor(lightHex: 0xFFFFFF, darkHex: 0x15171C)
-    static let bgElevated = dynamicColor(lightHex: 0xFFFFFF, darkHex: 0x1C1F26)
-    static let bgSubtle = dynamicColor(lightHex: 0xF3F1EC, darkHex: 0x181B22)
+    public static let bgCanvas = dynamicColor(lightHex: 0xFAF9F7, darkHex: 0x0E0F12)
+    public static let bgSurface = dynamicColor(lightHex: 0xFFFFFF, darkHex: 0x15171C)
+    public static let bgElevated = dynamicColor(lightHex: 0xFFFFFF, darkHex: 0x1C1F26)
+    public static let bgSubtle = dynamicColor(lightHex: 0xF3F1EC, darkHex: 0x181B22)
 
     // MARK: - Hairlines & Borders
 
-    static let borderSubtle = dynamicColor(
+    public static let borderSubtle = dynamicColor(
         lightHex: 0x1C1917, lightAlpha: 0.08,
         darkHex: 0xFFFFFF, darkAlpha: 0.075
     )
-    static let borderDefault = dynamicColor(
+    public static let borderDefault = dynamicColor(
         lightHex: 0x1C1917, lightAlpha: 0.13,
         darkHex: 0xFFFFFF, darkAlpha: 0.12
     )
 
     // MARK: - Typography
 
-    static let textPrimary = dynamicColor(lightHex: 0x1C1917, darkHex: 0xECEEF2)
-    static let textSecondary = dynamicColor(lightHex: 0x57534E, darkHex: 0xA1A7B3)
-    static let textMuted = dynamicColor(lightHex: 0x8A847D, darkHex: 0x6E7482)
+    public static let textPrimary = dynamicColor(lightHex: 0x1C1917, darkHex: 0xECEEF2)
+    public static let textSecondary = dynamicColor(lightHex: 0x57534E, darkHex: 0xA1A7B3)
+    public static let textMuted = dynamicColor(lightHex: 0x8A847D, darkHex: 0x6E7482)
 
     // MARK: - Accent
 
-    static let accent = dynamicColor(lightHex: 0x3B5BDB, darkHex: 0x6C9CFF)
-    static let accentSolid = dynamicColor(lightHex: 0x3B5BDB, darkHex: 0x4E7DF2)
-    static let accentText = dynamicColor(lightHex: 0xFFFFFF, darkHex: 0x0B1220)
-    static let accentSoft = dynamicColor(
+    public static let accent = dynamicColor(lightHex: 0x3B5BDB, darkHex: 0x6C9CFF)
+    public static let accentSolid = dynamicColor(lightHex: 0x3B5BDB, darkHex: 0x4E7DF2)
+    public static let accentText = dynamicColor(lightHex: 0xFFFFFF, darkHex: 0x0B1220)
+    public static let accentSoft = dynamicColor(
         lightHex: 0x3B5BDB, lightAlpha: 0.10,
         darkHex: 0x6C9CFF, darkAlpha: 0.13
     )
 
     // MARK: - Semantic Status
 
-    static let statusOnline = dynamicColor(lightHex: 0x16A34A, darkHex: 0x34D399)
-    static let statusOnlineSoft = dynamicColor(
+    public static let statusOnline = dynamicColor(lightHex: 0x16A34A, darkHex: 0x34D399)
+    public static let statusOnlineSoft = dynamicColor(
         lightHex: 0x16A34A, lightAlpha: 0.10,
         darkHex: 0x34D399, darkAlpha: 0.14
     )
-    static let statusWarn = dynamicColor(lightHex: 0xD97706, darkHex: 0xFBBF24)
-    static let statusWarnSoft = dynamicColor(
+    public static let statusWarn = dynamicColor(lightHex: 0xD97706, darkHex: 0xFBBF24)
+    public static let statusWarnSoft = dynamicColor(
         lightHex: 0xD97706, lightAlpha: 0.11,
         darkHex: 0xFBBF24, darkAlpha: 0.14
     )
-    static let statusError = dynamicColor(lightHex: 0xDC2626, darkHex: 0xF87171)
-    static let statusErrorSoft = dynamicColor(
+    public static let statusError = dynamicColor(lightHex: 0xDC2626, darkHex: 0xF87171)
+    public static let statusErrorSoft = dynamicColor(
         lightHex: 0xDC2626, lightAlpha: 0.10,
         darkHex: 0xF87171, darkAlpha: 0.14
     )
-    static let statusOffline = dynamicColor(lightHex: 0xA8A29E, darkHex: 0x525866)
+    public static let statusOffline = dynamicColor(lightHex: 0xA8A29E, darkHex: 0x525866)
 
     // MARK: - Spacing Grid (4 / 8 / 12 / 16 / 20pt)
 
-    enum Spacing {
-        static let xs: CGFloat = 4
-        static let sm: CGFloat = 8
-        static let md: CGFloat = 12
-        static let lg: CGFloat = 16
-        static let xl: CGFloat = 20
+    public enum Spacing {
+        public static let xs: CGFloat = 4
+        public static let sm: CGFloat = 8
+        public static let md: CGFloat = 12
+        public static let lg: CGFloat = 16
+        public static let xl: CGFloat = 20
     }
 
     // MARK: - Continuous Corner Radii
 
-    enum Radius {
-        static let row: CGFloat = 12
-        static let card: CGFloat = 16
+    public enum Radius {
+        public static let badge: CGFloat = 6
+        public static let row: CGFloat = 12
+        public static let card: CGFloat = 16
     }
 
     // MARK: - Minimum Accessible Hit Target
 
-    static let minTapTarget: CGFloat = 44
+    public static let minTapTarget: CGFloat = 44
 
-    // MARK: - Dynamic Color Helper
+    // MARK: - Dynamic Platform Color Bridge
 
-    private static func dynamicColor(
+    public static func dynamicColor(
         lightHex: UInt32,
         lightAlpha: CGFloat = 1.0,
         darkHex: UInt32,
         darkAlpha: CGFloat = 1.0
     ) -> Color {
-        Color(UIColor { traits in
+        #if canImport(UIKit)
+        return Color(UIColor { traits in
             if traits.userInterfaceStyle == .dark {
                 return uiColor(hex: darkHex, alpha: darkAlpha)
             } else {
                 return uiColor(hex: lightHex, alpha: lightAlpha)
             }
         })
+        #elseif canImport(AppKit)
+        return Color(NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark ? nsColor(hex: darkHex, alpha: darkAlpha) : nsColor(hex: lightHex, alpha: lightAlpha)
+        })
+        #else
+        return Color(red: Double((lightHex >> 16) & 0xFF) / 255.0,
+                     green: Double((lightHex >> 8) & 0xFF) / 255.0,
+                     blue: Double(lightHex & 0xFF) / 255.0,
+                     opacity: lightAlpha)
+        #endif
     }
 
+    #if canImport(UIKit)
     private static func uiColor(hex: UInt32, alpha: CGFloat) -> UIColor {
         let r = CGFloat((hex >> 16) & 0xFF) / 255.0
         let g = CGFloat((hex >> 8) & 0xFF) / 255.0
         let b = CGFloat(hex & 0xFF) / 255.0
         return UIColor(red: r, green: g, blue: b, alpha: alpha)
     }
+    #elseif canImport(AppKit)
+    private static func nsColor(hex: UInt32, alpha: CGFloat) -> NSColor {
+        let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+        let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+        let b = CGFloat(hex & 0xFF) / 255.0
+        return NSColor(srgbRed: r, green: g, blue: b, alpha: alpha)
+    }
+    #endif
 }
 
-// MARK: - 1px Hairline Border Modifier
+// MARK: - Platform Clipboard Bridge
 
-struct HairlineRoundedBorder: ViewModifier {
+public enum PlatformClipboard {
+    public static func copy(_ text: String) {
+        #if canImport(AppKit)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #elseif canImport(UIKit)
+        UIPasteboard.general.string = text
+        #endif
+    }
+}
+
+// MARK: - 1px Hairline Border Modifiers
+
+public struct HairlineRoundedBorder: ViewModifier {
     @Environment(\.displayScale) private var displayScale
-    let cornerRadius: CGFloat
-    let color: Color
+    public let cornerRadius: CGFloat
+    public let color: Color
 
-    func body(content: Content) -> some View {
+    public init(cornerRadius: CGFloat, color: Color) {
+        self.cornerRadius = cornerRadius
+        self.color = color
+    }
+
+    public func body(content: Content) -> some View {
         let strokeWidth = 1.0 / max(displayScale, 1.0)
         content
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
@@ -123,11 +169,15 @@ struct HairlineRoundedBorder: ViewModifier {
     }
 }
 
-struct HairlineCapsuleBorder: ViewModifier {
+public struct HairlineCapsuleBorder: ViewModifier {
     @Environment(\.displayScale) private var displayScale
-    let color: Color
+    public let color: Color
 
-    func body(content: Content) -> some View {
+    public init(color: Color) {
+        self.color = color
+    }
+
+    public func body(content: Content) -> some View {
         let strokeWidth = 1.0 / max(displayScale, 1.0)
         content
             .clipShape(Capsule())
@@ -138,18 +188,22 @@ struct HairlineCapsuleBorder: ViewModifier {
     }
 }
 
-struct HairlineDivider: View {
+public struct HairlineDivider: View {
     @Environment(\.displayScale) private var displayScale
-    var color: Color = Theme.borderSubtle
+    public var color: Color
 
-    var body: some View {
+    public init(color: Color = Theme.borderSubtle) {
+        self.color = color
+    }
+
+    public var body: some View {
         Rectangle()
             .fill(color)
             .frame(height: 1.0 / max(displayScale, 1.0))
     }
 }
 
-extension View {
+public extension View {
     func companionSurface(
         fill: Color = Theme.bgSurface,
         cornerRadius: CGFloat = Theme.Radius.row,
@@ -175,14 +229,34 @@ extension View {
             .background(fill)
             .modifier(HairlineCapsuleBorder(color: borderColor))
     }
+
+    func epsilonSurface(
+        fill: Color = Theme.bgSurface,
+        cornerRadius: CGFloat = Theme.Radius.row,
+        borderColor: Color = Theme.borderSubtle
+    ) -> some View {
+        companionSurface(fill: fill, cornerRadius: cornerRadius, borderColor: borderColor)
+    }
+
+    func epsilonCard(
+        fill: Color = Theme.bgSurface,
+        borderColor: Color = Theme.borderSubtle
+    ) -> some View {
+        companionCard(fill: fill, borderColor: borderColor)
+    }
+
+    func epsilonCapsule(
+        fill: Color = Theme.bgSubtle,
+        borderColor: Color = Theme.borderSubtle
+    ) -> some View {
+        companionCapsule(fill: fill, borderColor: borderColor)
+    }
 }
 
 // MARK: - Calm Formatting Helpers
 
-enum CalmFormat {
-    /// Formats a digest or long hex identifier as a calm short fingerprint (`8…4`) so
-    /// raw 64-character hex walls never appear in UI surfaces.
-    static func shortDigest(_ value: String, fallbackShort: String = "") -> String {
+public enum CalmFormat {
+    public static func shortDigest(_ value: String, fallbackShort: String = "") -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.count >= 16 {
             let head = trimmed.prefix(8)
@@ -195,8 +269,7 @@ enum CalmFormat {
         return trimmed
     }
 
-    /// Formats a Unix millisecond timestamp as a compact relative duration (`"just now"`, `"2m ago"`).
-    static func relativeTime(fromMs timestampMs: UInt64, now: Date = Date()) -> String {
+    public static func relativeTime(fromMs timestampMs: UInt64, now: Date = Date()) -> String {
         guard timestampMs > 0 else { return "just now" }
         let then = Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1000.0)
         let delta = max(0, Int(now.timeIntervalSince(then)))
@@ -211,8 +284,7 @@ enum CalmFormat {
         }
     }
 
-    /// Formats a future expiration timestamp as a short calm countdown (`"45s left"`, `"4m left"`).
-    static func expiryCountdown(expiresAtMs: UInt64?, now: Date = Date()) -> String? {
+    public static func expiryCountdown(expiresAtMs: UInt64?, now: Date = Date()) -> String? {
         guard let expiresAtMs else { return nil }
         let exp = Date(timeIntervalSince1970: TimeInterval(expiresAtMs) / 1000.0)
         let remaining = Int(exp.timeIntervalSince(now))
@@ -227,8 +299,7 @@ enum CalmFormat {
         }
     }
 
-    /// Renders Markdown prose cleanly while gracefully falling back to plain text on parse error.
-    static func markdownText(_ source: String) -> Text {
+    public static func markdownText(_ source: String) -> Text {
         if let attributed = try? AttributedString(
             markdown: source,
             options: AttributedString.MarkdownParsingOptions(
@@ -240,8 +311,7 @@ enum CalmFormat {
         return Text(source)
     }
 
-    /// Maps a `CardKind` identifier string to its SF Symbol and calm semantic tint.
-    static func cardVisuals(for kind: String) -> (symbol: String, foreground: Color, background: Color) {
+    public static func cardVisuals(for kind: String) -> (symbol: String, foreground: Color, background: Color) {
         switch kind.lowercased() {
         case "approval":
             return ("checkmark.shield", Theme.statusWarn, Theme.statusWarnSoft)
@@ -260,7 +330,7 @@ enum CalmFormat {
         }
     }
 
-    static func displayKindLabel(_ kind: String) -> String {
+    public static func displayKindLabel(_ kind: String) -> String {
         switch kind.lowercased() {
         case "approval": return "Approval"
         case "question": return "Question"
@@ -272,7 +342,7 @@ enum CalmFormat {
         }
     }
 
-    static func displayStateLabel(_ state: String) -> String {
+    public static func displayStateLabel(_ state: String) -> String {
         switch state.lowercased() {
         case "pending", "open": return "Open"
         case "responded": return "Responded"
@@ -286,7 +356,7 @@ enum CalmFormat {
         }
     }
 
-    static func displayTierLabel(_ tier: UInt8) -> String {
+    public static func displayTierLabel(_ tier: UInt8) -> String {
         switch tier {
         case 0: return "Needs Approval"
         case 1: return "Questions"
@@ -297,8 +367,7 @@ enum CalmFormat {
         }
     }
 
-    /// Formats a future snooze wakeup timestamp (`"wakes in 45m"`, `"wakes in 2h"`).
-    static func snoozeCountdown(untilMs: UInt64?, now: Date = Date()) -> String? {
+    public static func snoozeCountdown(untilMs: UInt64?, now: Date = Date()) -> String? {
         guard let untilMs else { return nil }
         let wake = Date(timeIntervalSince1970: TimeInterval(untilMs) / 1000.0)
         let remaining = Int(wake.timeIntervalSince(now))
@@ -315,8 +384,7 @@ enum CalmFormat {
         }
     }
 
-    /// Formats a certificate expiration timestamp cleanly (`"in 28 days"`, `"in 4 hours"`, `"expired"`).
-    static func expiryLabel(expiresAtMs: UInt64, now: Date = Date()) -> String {
+    public static func expiryLabel(expiresAtMs: UInt64, now: Date = Date()) -> String {
         guard expiresAtMs > 0 else { return "unknown" }
         let exp = Date(timeIntervalSince1970: TimeInterval(expiresAtMs) / 1000.0)
         let remaining = Int(exp.timeIntervalSince(now))
@@ -332,8 +400,7 @@ enum CalmFormat {
         }
     }
 
-    /// Maps a `SwarmTreeNode` `MemberState` string to its semantic status color.
-    static func memberStateColor(_ state: String) -> Color {
+    public static func memberStateColor(_ state: String) -> Color {
         switch state.lowercased() {
         case "working", "running", "active":
             return Theme.statusOnline
@@ -344,5 +411,14 @@ enum CalmFormat {
         default:
             return Theme.statusOffline
         }
+    }
+
+    /// Strips ANSI CSI/OSC escape sequences cleanly for bash/tool output display.
+    public static func stripANSI(_ input: String) -> String {
+        guard input.contains("\u{001B}") else { return input }
+        let pattern = "\u{001B}\\[[0-9;?]*[ -/]*[@-~]|\u{001B}\\][^\\u{0007}]*(?:\\u{0007}|\u{001B}\\\\)"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return input }
+        let range = NSRange(input.startIndex..., in: input)
+        return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: "")
     }
 }

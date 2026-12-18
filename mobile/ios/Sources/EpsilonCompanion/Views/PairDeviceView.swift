@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -383,3 +385,4 @@ struct PairDeviceContentView: View {
 #Preview("Pair Device") {
     PairDeviceView(store: .previewDemo(paired: false))
 }
+#endif

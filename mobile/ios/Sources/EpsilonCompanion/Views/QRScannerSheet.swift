@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import AVFoundation
 import CoreImage
 import PhotosUI
@@ -361,3 +363,4 @@ private final class ScannerViewController: UIViewController {
         coordinator.stop()
     }
 }
+#endif

@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import Foundation
 
 /// Thin `/v2` Rendezvous configuration constants (`ADR 0024`).
@@ -18,3 +20,4 @@ enum RendezvousV2Defaults: Sendable {
     /// Threshold below which the UI surfaces a calm `owner_device` cert expiry warning (7 days).
     static let certExpiryWarningWindowMs: UInt64 = 7 * 24 * 60 * 60 * 1000
 }
+#endif

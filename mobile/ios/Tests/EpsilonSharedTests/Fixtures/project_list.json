@@ -1,0 +1,60 @@
+{
+  "projects": [
+    {
+      "created_at_ms": 1797369562447,
+      "default_model": {
+        "code_execution": false,
+        "google_search": false,
+        "model": "gemini-4-neon",
+        "persistent_mode": false,
+        "thinking_level": "high",
+        "url_context": false
+      },
+      "reflection_policy": "always",
+      "repo_path": "/Users/owner/code/williamhogman/epsilon",
+      "skills_paths": [],
+      "slug": "epsilon",
+      "title": "epsilon coding harness",
+      "updated_at_ms": 1797369640901
+    },
+    {
+      "canonical_git_remote": "github.com/lovablelabs/lovable",
+      "created_at_ms": 1797634773723,
+      "default_model": {
+        "code_execution": false,
+        "google_search": false,
+        "model": "gemini-4-neon",
+        "persistent_mode": false,
+        "thinking_level": "high",
+        "url_context": false
+      },
+      "reflection_policy": "on_anomaly",
+      "repo_path": "/Users/owner/code/lovablelabs/lovable2",
+      "skills_paths": [],
+      "slug": "lovable",
+      "title": "Lovable Monorepo (lovablelabs/lovable)",
+      "updated_at_ms": 1797634773723
+    },
+    {
+      "canonical_git_remote": "github.com/williamhogman/org",
+      "created_at_ms": 1797371535080,
+      "default_model": {
+        "code_execution": false,
+        "google_search": false,
+        "model": "gemini-4-neon",
+        "persistent_mode": false,
+        "thinking_level": "high",
+        "url_context": false
+      },
+      "mcp_config_path": "/Users/owner/code/williamhogman/org/.mcp.json",
+      "reflection_policy": "always",
+      "repo_path": "/Users/owner/code/williamhogman/org",
+      "skills_paths": [
+        "/Users/owner/code/williamhogman/org/skills"
+      ],
+      "slug": "org",
+      "title": "org",
+      "updated_at_ms": 1797371535080
+    }
+  ]
+}

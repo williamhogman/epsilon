@@ -1,0 +1,63 @@
+{
+  "active_turns": 1,
+  "capabilities": [
+    "rpc_stream_v1",
+    "addr_gossip_v1",
+    "node_summary_v1",
+    "mutating_rpc_v1",
+    "compat_params_v1"
+  ],
+  "daemon_version": "0.1.0",
+  "default_model": {
+    "code_execution": false,
+    "google_search": false,
+    "model": "gemini-4-neon",
+    "persistent_mode": false,
+    "thinking_level": "high",
+    "url_context": false
+  },
+  "direnv_available": true,
+  "direnv_mode": "auto",
+  "drain_id": 0,
+  "drain_phase": "idle",
+  "drain_policy": null,
+  "draining": false,
+  "home_dir": "/Users/owner/.epsilon",
+  "iroh_bind_port": null,
+  "iroh_relay_mode": "public",
+  "latest_seq": 509,
+  "legacy_shim_usage": {
+    "counts": {
+      "bus.cert.issue": 0,
+      "bus.cert.verify": 0,
+      "bus.id": 0,
+      "bus.rendezvous.announce": 0,
+      "bus.rendezvous.discover": 0,
+      "bus.rendezvous.post": 0,
+      "gemini.cache.create": 0,
+      "gemini.cache.delete": 0,
+      "gemini.cache.get": 0,
+      "gemini.cache.list": 0,
+      "gemini.cache.update_ttl": 0,
+      "gemini.file.delete": 0,
+      "gemini.file.get": 0,
+      "gemini.file.list": 0,
+      "gemini.file.upload": 0,
+      "mesh.rendezvous.poll": 0,
+      "session.set_tools": 0
+    },
+    "removal_threshold": "TBD, measure first",
+    "total": 0
+  },
+  "model_auth_error": null,
+  "model_configured": true,
+  "pid": 49252,
+  "rpc_protocol_min": 1,
+  "rpc_protocol_version": 2,
+  "running_tasks": 0,
+  "schedules_count": 89,
+  "sessions_count": 3,
+  "socket_path": "/Users/owner/.epsilon/daemon.sock",
+  "swarms_count": 5,
+  "tasks_count": 0
+}
