@@ -2282,8 +2282,8 @@
 
   .eps-tasks-pill,
   .eps-pill-tasks {
-    max-width: 92px;
-    padding: 0 6px;
+    max-width: 136px;
+    padding: 0 8px;
     font-size: 11px;
   }
 }
