@@ -2692,3 +2692,100 @@ fn cli_parses_inbox_mobile_bridge_subcommands_and_pair_mobile_start_bridge() {
         other => panic!("expected Commands::Inbox, got {other:?}"),
     }
 }
+
+#[test]
+fn read_cli_parses_all_flags_short_forms_and_tail_range() {
+    // 1. Multi-path + inline ranges + short flags `-r`, `-H`, `--json`
+    let cli = parse_cli_from([
+        "epsilon",
+        "read",
+        "-r",
+        "1:10",
+        "-r",
+        "-20:",
+        "-H",
+        "--max-lines",
+        "150",
+        "--max-bytes",
+        "8192",
+        "--json",
+        "src/lib.rs:1-40,210-260",
+        "src/main.rs",
+    ])
+    .expect("parse epsilon read with short flags and tail range");
+    match cli.command {
+        Some(Commands::Read(args)) => {
+            assert_eq!(args.lines, vec!["1:10", "-20:"]);
+            assert!(args.hashline);
+            assert!(!args.outline);
+            assert_eq!(args.around, None);
+            assert_eq!(args.max_lines, Some(150));
+            assert_eq!(args.max_bytes, Some(8192));
+            assert!(!args.raw);
+            assert!(args.json);
+            assert_eq!(args.paths, vec!["src/lib.rs:1-40,210-260", "src/main.rs"]);
+        }
+        other => panic!("expected Commands::Read, got {other:?}"),
+    }
+
+    // 2. `-O` / `--outline`
+    let cli = parse_cli_from(["epsilon", "read", "-O", "src/lib.rs"]).expect("parse -O");
+    match cli.command {
+        Some(Commands::Read(args)) => {
+            assert!(args.outline);
+            assert_eq!(args.paths, vec!["src/lib.rs"]);
+        }
+        other => panic!("expected Commands::Read, got {other:?}"),
+    }
+
+    // 3. `--around <LINE>` + `--hashline`
+    let cli = parse_cli_from([
+        "epsilon",
+        "read",
+        "--around",
+        "42",
+        "--hashline",
+        "src/lib.rs",
+    ])
+    .expect("parse --around");
+    match cli.command {
+        Some(Commands::Read(args)) => {
+            assert_eq!(args.around, Some(42));
+            assert!(args.hashline);
+        }
+        other => panic!("expected Commands::Read, got {other:?}"),
+    }
+
+    // 4. `--raw`
+    let cli = parse_cli_from(["epsilon", "read", "--raw", "data.json"]).expect("parse --raw");
+    match cli.command {
+        Some(Commands::Read(args)) => {
+            assert!(args.raw);
+            assert_eq!(args.paths, vec!["data.json"]);
+        }
+        other => panic!("expected Commands::Read, got {other:?}"),
+    }
+
+    // 5. Missing paths fails clap validation.
+    assert!(parse_cli_from(["epsilon", "read"]).is_err());
+
+    // 6. Help text advertises key modes.
+    let mut root = Cli::command();
+    let read_cmd = root
+        .find_subcommand_mut("read")
+        .expect("read subcommand must exist");
+    let help = read_cmd.render_long_help().to_string();
+    for expected in [
+        "--lines",
+        "--hashline",
+        "--outline",
+        "--around",
+        "--raw",
+        "--json",
+    ] {
+        assert!(
+            help.contains(expected),
+            "epsilon read help missing '{expected}':\n{help}"
+        );
+    }
+}
