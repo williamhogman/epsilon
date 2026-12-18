@@ -168,6 +168,16 @@ impl DaemonState {
         req: RpcRequest,
     ) -> RpcResponse {
         let id = req.id;
+        if matches!(caller, RpcCallerContext::LocalUnix)
+            && let Some(res) = self
+                .try_dispatch_local_s2b_rpc(&req.method, req.params.clone())
+                .await
+        {
+            return match res {
+                Ok(val) => RpcResponse::ok(id, val),
+                Err(err) => RpcResponse::err(id, err),
+            };
+        }
         match self
             .authorize_and_dispatch_rpc(caller, &req.method, req.params)
             .await

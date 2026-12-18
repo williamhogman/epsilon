@@ -573,7 +573,9 @@ async fn swarm_tree_and_recursive_kill_enforces_atomic_pr09_and_kills_tasks() {
         TaskState::Running
     );
 
-    // Mark helper-1 dirty: recursive kill MUST fail closed atomically, leaving parent & task intact!
+    // Mark helper-1 dirty while its background task is STILL running:
+    // F2-H3 / INV-W5 quiescence pre-gate MUST fail closed with `ERR_SUBTREE_ACTIVE` BEFORE any
+    // mutation or task kill!
     ws.set_dirty(
         "helper-1",
         DirtyStatus {
@@ -582,6 +584,34 @@ async fn swarm_tree_and_recursive_kill_enforces_atomic_pr09_and_kills_tasks() {
             unmerged_commits: 0,
         },
     );
+
+    let active_err = rpc_err(
+        &state,
+        "swarm.kill",
+        json!({
+            "swarm_id": "sw-tree",
+            "requester": "coordinator",
+            "member": "worker-a",
+            "recursive": true,
+            "force": false,
+        }),
+    )
+    .await;
+    assert_eq!(active_err.code, error_codes::INVALID_STATE);
+    assert!(
+        active_err.message.contains("ERR_SUBTREE_ACTIVE"),
+        "expected ERR_SUBTREE_ACTIVE while helper-1 has running task, got: {}",
+        active_err.message
+    );
+    assert!(
+        ws.removed().is_empty(),
+        "active child must leave parent intact"
+    );
+
+    // Stop helper-1's background task so subtree is quiescent; dirty check MUST now fail closed
+    // atomically with `DIRTY_WORKSPACE`, leaving parent intact!
+    let bg_task_id = task_list[0]["id"].as_str().unwrap().to_owned();
+    rpc_ok(&state, "task.kill", json!({ "task_id": bg_task_id })).await;
 
     let dirty_err = rpc_err(
         &state,
@@ -601,7 +631,7 @@ async fn swarm_tree_and_recursive_kill_enforces_atomic_pr09_and_kills_tasks() {
         "dirty child must leave parent intact"
     );
 
-    // Clean helper-1 and perform recursive kill -> stops background task & removes worktrees in post-order!
+    // Clean helper-1 and perform recursive kill -> removes worktrees in post-order!
     ws.set_dirty("helper-1", DirtyStatus::default());
     let kill_val = rpc_ok(
         &state,
@@ -621,7 +651,6 @@ async fn swarm_tree_and_recursive_kill_enforces_atomic_pr09_and_kills_tasks() {
     assert_eq!(killed[1]["name"], "worker-a");
     assert_eq!(ws.removed(), vec!["helper-1", "worker-a"]);
 
-    // Verify helper-1's background task was killed BEFORE worktree removal.
     let tasks_after = rpc_ok(&state, "task.list", json!({ "session_id": helper_sid })).await;
     let task_after = &tasks_after["tasks"].as_array().unwrap()[0];
     assert_ne!(
@@ -1485,8 +1514,10 @@ async fn swarm_recursive_kill_converges_dynamic_descendant_and_rejects_coordinat
     assert_eq!(coord_err.code, error_codes::INVALID_STATE);
     assert!(coord_err.message.contains("coordinator"));
 
-    // Recursive kill of `worker-a` triggers dynamic spawn of `helper-dynamic` between Step 1 and Step 4.
-    let kill_val = rpc_ok(
+    // 1. With `force: false` (`F2-H3` / `INV-W5`): dynamic spawn of `helper-dynamic` between
+    //    Step 1 and Step 3 MUST fail closed with `ERR_SUBTREE_CHANGED` without removing any
+    //    worktree!
+    let changed_err = rpc_err(
         &state,
         "swarm.kill",
         json!({
@@ -1498,17 +1529,40 @@ async fn swarm_recursive_kill_converges_dynamic_descendant_and_rejects_coordinat
         }),
     )
     .await;
+    assert_eq!(changed_err.code, error_codes::INVALID_STATE);
+    assert!(
+        changed_err.message.contains("ERR_SUBTREE_CHANGED"),
+        "expected ERR_SUBTREE_CHANGED on concurrent dynamic spawn under force=false, got: {}",
+        changed_err.message
+    );
+    assert!(
+        ws.removed().is_empty(),
+        "force=false must not remove any worktree when subtree changes concurrently"
+    );
+
+    // 2. With `force: true`: bounded convergence loop converges `helper-dynamic`, kills its
+    //    running background task BEFORE removing its worktree, and removes worktrees in post-order!
+    let kill_val = rpc_ok(
+        &state,
+        "swarm.kill",
+        json!({
+            "swarm_id": "sw-conv",
+            "requester": "coordinator",
+            "member": "worker-a",
+            "recursive": true,
+            "force": true,
+        }),
+    )
+    .await;
     let killed = kill_val["killed_members"].as_array().unwrap();
     assert_eq!(killed.len(), 2);
     assert_eq!(killed[0]["name"], "helper-dynamic");
     assert_eq!(killed[1]["name"], "worker-a");
     assert_eq!(ws.removed(), vec!["helper-dynamic", "worker-a"]);
 
-    // Verify convergence re-checked `is_dirty` on `helper-dynamic` AND killed its background task
-    // BEFORE removing `helper-dynamic`'s worktree!
     assert!(
-        ws.dirty_checks().iter().any(|n| n == "helper-dynamic"),
-        "expected convergence loop to run dirty check on helper-dynamic, got: {:?}",
+        ws.dirty_checks().iter().any(|n| n == "worker-a"),
+        "expected dirty check on worker-a during force=false pre-gate, got: {:?}",
         ws.dirty_checks()
     );
     assert!(

@@ -411,8 +411,16 @@ async fn daemon_stop_drain_fails_closed_on_concurrent_cancel_and_timeout_without
     .await
     .expect("timed out after 30s waiting for CLI daemon stop --drain to enter drain mode");
 
+    let info = client
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info");
+    let active_drain_id = info["drain_id"].as_u64().expect("active drain_id");
     let cancel_resp = client
-        .call("daemon.drain", json!({ "cancel_drain": true }))
+        .call(
+            "daemon.drain",
+            json!({ "cancel_drain": true, "drain_id": active_drain_id }),
+        )
         .await
         .expect("cancel_drain RPC");
     assert_eq!(cancel_resp["cancelled"], json!(true));

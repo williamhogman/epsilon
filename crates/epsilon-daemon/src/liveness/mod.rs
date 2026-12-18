@@ -910,6 +910,15 @@ impl Drop for ProcessWatchdogRegistry {
 impl ProcessWatchdogRegistry {
     /// Initialize a real OS watchdog registry rooted at `home_dir` (strictly `Observe` mode).
     pub fn new(home_dir: PathBuf) -> Self {
+        let cfg = SubprocessWatchdogConfig::default();
+        assert_eq!(cfg.watchdog_mode, WatchdogMode::Observe);
+        assert_eq!(cfg.enforcement_mode, EnforcementMode::Observe);
+        Self::new_with_config(home_dir, cfg, DEFAULT_SAMPLER_TICK_MS)
+    }
+
+    /// Initialize a real OS watchdog registry with an explicit [`SubprocessWatchdogConfig`] and
+    /// sampler tick interval (ms).
+    pub fn new_with_config(home_dir: PathBuf, cfg: SubprocessWatchdogConfig, tick_ms: u64) -> Self {
         let forensics_dir = home_dir.join("forensics");
         let daemon_pid_file = Some(home_dir.join("daemon.pid"));
         let guard = KillSafetyGuard::for_current_process(daemon_pid_file);
@@ -917,12 +926,9 @@ impl ProcessWatchdogRegistry {
         let active_tasks = Arc::new(ActiveTasksStore::new(&home_dir));
         let shm_slot = Arc::new(SamplerShmSlot::new());
         let shared = Arc::new(Mutex::new(WatchdogSharedState::default()));
-        let cfg = SubprocessWatchdogConfig::default();
-        assert_eq!(cfg.watchdog_mode, WatchdogMode::Observe);
-        assert_eq!(cfg.enforcement_mode, EnforcementMode::Observe);
 
         let sampler = DedicatedSamplerThread::spawn(
-            DEFAULT_SAMPLER_TICK_MS,
+            tick_ms.max(10),
             forensics_dir.clone(),
             Arc::clone(&shared),
             Arc::clone(&shm_slot),
@@ -940,8 +946,8 @@ impl ProcessWatchdogRegistry {
             shm_slot,
             shared,
             sampler,
-            watchdog_mode: WatchdogMode::Observe,
-            enforcement_mode: EnforcementMode::Observe,
+            watchdog_mode: cfg.watchdog_mode,
+            enforcement_mode: cfg.enforcement_mode,
             max_snooze_extensions: cfg.max_snooze_extensions,
         }
     }

@@ -21,7 +21,7 @@ pub struct SessionTree {
     entries: BTreeMap<EntryId, SessionEntry>,
     order: Vec<EntryId>,
     head_id: Option<EntryId>,
-    idempotency_keys: BTreeSet<String>,
+    idempotency_keys: BTreeMap<String, EntryId>,
 }
 
 impl SessionTree {
@@ -97,7 +97,13 @@ impl SessionTree {
     /// Returns `true` iff any committed entry in this session tree carries `idempotency_key == Some(key)`
     /// (`#7 §1.3`, `F2-C3`, `F2-C8`).
     pub fn contains_idempotency_key(&self, key: &str) -> bool {
-        self.idempotency_keys.contains(key)
+        self.idempotency_keys.contains_key(key)
+    }
+
+    /// Return the committed [`EntryId`] carrying `idempotency_key == Some(key)` if present
+    /// (`#7 §4.2`, `F2-C8`).
+    pub fn entry_id_by_idempotency_key(&self, key: &str) -> Option<&EntryId> {
+        self.idempotency_keys.get(key)
     }
 
     /// Validate that `entry` can be appended to this tree without mutating state.
@@ -164,7 +170,7 @@ impl SessionTree {
         if let Some(ref key) = entry.idempotency_key
             && !key.is_empty()
         {
-            self.idempotency_keys.insert(key.clone());
+            self.idempotency_keys.insert(key.clone(), id.clone());
         }
         self.entries.insert(id.clone(), entry);
         self.order.push(id.clone());
@@ -177,7 +183,7 @@ impl SessionTree {
     pub fn append_idempotent(&mut self, entry: SessionEntry) -> CoreResult<Option<&SessionEntry>> {
         if let Some(ref key) = entry.idempotency_key
             && !key.is_empty()
-            && self.idempotency_keys.contains(key)
+            && self.idempotency_keys.contains_key(key)
         {
             return Ok(None);
         }

@@ -68,9 +68,10 @@ pub use server::{
 pub use state::{
     DEFAULT_AUTO_COMPACT_KEEP_RECENT, DEFAULT_AUTO_COMPACT_PROMPT_TOKENS,
     DEFAULT_COMPACT_KEEP_RECENT, DEFAULT_DRAIN_TIMEOUT_MS, DEFAULT_MODEL_NAME,
-    DEFAULT_SCHEDULER_TICK_MS, DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonState, DrainReviveEntry,
-    DrainReviveManifest, DrainReviveWork, MAX_GEMINI_FILE_UPLOAD_BYTES, SessionSummary,
-    error_codes, map_core_err, mesh_rpc_error, project_key_for_workspace,
+    DEFAULT_SCHEDULER_TICK_MS, DEFAULT_SHUTDOWN_DRAIN_BUDGET_MS, DRAIN_REVIVE_FILENAME,
+    DaemonConfig, DaemonState, DrainController, DrainEvictionSummary, DrainReviveEntry,
+    DrainReviveManifest, DrainReviveWork, MAX_GEMINI_FILE_UPLOAD_BYTES, ScopeSyncReviveOutcome,
+    SessionSummary, error_codes, map_core_err, mesh_rpc_error, project_key_for_workspace,
 };
 pub use transfer::{
     DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_CHUNK_BYTES, DEFAULT_TRANSFER_IDLE_TIMEOUT_MS,

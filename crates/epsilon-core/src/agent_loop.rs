@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use epsilon_proto::{
-    AssistantPart, BashArgs, CoreTool, DaemonEvent, DirenvMode, EntryId, EntryKind,
-    ImageAttachment, ModelConfig, PromptMode, SessionEntry, SessionId, SessionMeta, SessionState,
-    SwarmId, SystemNoticeKind, TaskInfo, TokenUsage, ToolCall, ToolResult, ViewImageArgs,
+    AssistantPart, BashArgs, CoreTool, DaemonEvent, DirenvMode, DrainInterruptPhase, EntryId,
+    EntryKind, ImageAttachment, ModelConfig, PromptMode, SessionEntry, SessionId, SessionMeta,
+    SessionState, SwarmId, SystemNoticeKind, TaskInfo, TokenUsage, ToolCall, ToolResult,
+    ViewImageArgs,
 };
 use futures::channel::mpsc::UnboundedSender;
 use futures::future::FusedFuture;
@@ -143,6 +144,9 @@ struct ControlState {
     follow_up_queue: VecDeque<QueuedInput>,
     cancel_requested: bool,
     cancel_reason: Option<String>,
+    /// True when cancellation is a Phase-2 drain interrupt (`F2-C8` Trace D): MUST NOT append
+    /// `EntryKind::Cancelled` to `session.jsonl` on pre-tool / committed-prev-tool / drain interrupts.
+    drain_interrupt: bool,
     next_waiter_id: u64,
     cancel_wakers: BTreeMap<u64, Waker>,
 }
@@ -258,6 +262,7 @@ impl AgentControlHandle {
             let mut guard = self.lock();
             guard.cancel_requested = true;
             guard.cancel_reason = reason;
+            guard.drain_interrupt = false;
             std::mem::take(&mut guard.cancel_wakers)
                 .into_values()
                 .collect()
@@ -265,6 +270,30 @@ impl AgentControlHandle {
         for waker in wakers {
             waker.wake();
         }
+    }
+
+    /// Request a Phase-2 graceful drain interrupt (`#7 §4.2`, `F2-C8` Trace D): interrupts active
+    /// streaming or tool execution WITHOUT appending `EntryKind::Cancelled` to `session.jsonl`,
+    /// recording [`DrainInterruptPhase`] on [`TurnRunSummary`].
+    pub fn request_drain_interrupt(&self) {
+        let wakers: Vec<Waker> = {
+            let mut guard = self.lock();
+            guard.cancel_requested = true;
+            guard.cancel_reason = Some("daemon_drain".to_owned());
+            guard.drain_interrupt = true;
+            std::mem::take(&mut guard.cancel_wakers)
+                .into_values()
+                .collect()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Returns `true` iff the pending cancellation is a Phase-2 drain interrupt.
+    pub fn is_drain_interrupt_requested(&self) -> bool {
+        let guard = self.lock();
+        guard.cancel_requested && guard.drain_interrupt
     }
 
     /// Return a `futures`-only future that resolves when cancellation is requested.
@@ -301,10 +330,16 @@ impl AgentControlHandle {
     }
 
     fn take_cancel(&self) -> Option<Option<String>> {
+        self.take_cancel_with_kind().map(|(reason, _)| reason)
+    }
+
+    fn take_cancel_with_kind(&self) -> Option<(Option<String>, bool)> {
         let mut guard = self.lock();
         if guard.cancel_requested {
             guard.cancel_requested = false;
-            Some(guard.cancel_reason.take())
+            let drain_interrupt = guard.drain_interrupt;
+            guard.drain_interrupt = false;
+            Some((guard.cancel_reason.take(), drain_interrupt))
         } else {
             None
         }
@@ -326,6 +361,9 @@ pub struct TurnRunSummary {
     pub cancelled: bool,
     pub total_usage: TokenUsage,
     pub final_state: SessionState,
+    /// Set when the turn was interrupted by `DrainController` Phase-1 early eviction or Phase-2
+    /// interrupt (`#7 §4.2`, `F2-C8` Trace D) without appending `EntryKind::Cancelled`.
+    pub drain_interrupt_phase: Option<DrainInterruptPhase>,
 }
 
 /// Pure deterministic agent loop state machine over `Clock`, `RngSource`, `WorkspaceFs`,
@@ -719,6 +757,43 @@ impl AgentLoop {
         .await
     }
 
+    /// Idempotent variant of [`Self::deliver_task_completed`] carrying a deterministic
+    /// `idempotency_key` (`#7 §4.2`, `F2-C8`). Returns `Ok(None)` without writing if already committed.
+    pub async fn deliver_idempotent_task_completed(
+        &mut self,
+        task: &TaskInfo,
+        idempotency_key: impl Into<String>,
+    ) -> CoreResult<Option<SessionEntry>> {
+        let key = idempotency_key.into();
+        if self.tree.contains_idempotency_key(&key) {
+            return Ok(None);
+        }
+        let command_summary =
+            truncate_command_summary(&task.command, DEFAULT_COMMAND_SUMMARY_MAX_CHARS);
+        let mut metadata = BTreeMap::new();
+        metadata.insert("task_id".to_owned(), task.id.as_str().to_owned());
+        metadata.insert("command".to_owned(), command_summary.clone());
+        if let Some(log_path) = &task.log_path {
+            metadata.insert("log_path".to_owned(), log_path.clone());
+        }
+        let body = format!(
+            "Background task {} (`{}`) finished with state {:?}. Log: {}",
+            task.id,
+            command_summary,
+            task.state,
+            task.log_path.as_deref().unwrap_or("none")
+        );
+        self.emit(DaemonEvent::TaskExited { task: task.clone() });
+        self.append_idempotent_system_notice(
+            SystemNoticeKind::TaskCompleted,
+            format!("task:{}", task.id),
+            body,
+            metadata,
+            key,
+        )
+        .await
+    }
+
     /// Explicitly cancel any active foreground process and append a durable `Cancelled` entry.
     pub async fn cancel(&mut self, reason: Option<String>) -> CoreResult<SessionEntry> {
         let _ = self.deps.process.cancel_foreground(&self.session_id).await;
@@ -726,6 +801,27 @@ impl AgentLoop {
         let entry = self.append_entry(EntryKind::Cancelled { reason }).await?;
         self.transition_state(SessionState::Idle);
         Ok(entry)
+    }
+
+    /// Interrupt active foreground execution for `daemon.drain` Phase 2 WITHOUT writing
+    /// `EntryKind::Cancelled` to `session.jsonl` (`#7 §4.2`, `F2-C8` Trace D).
+    pub async fn cancel_for_drain_without_entry(&mut self) {
+        let _ = self.deps.process.cancel_foreground(&self.session_id).await;
+        let _ = self.control.take_cancel();
+        self.transition_state(SessionState::Idle);
+    }
+
+    fn classify_pre_tool_drain_phase(&self) -> DrainInterruptPhase {
+        if self
+            .tree
+            .head_id()
+            .and_then(|id| self.tree.get(id))
+            .is_some_and(|e| matches!(e.kind, EntryKind::ToolResult(_)))
+        {
+            DrainInterruptPhase::CommittedPrevToolOnly
+        } else {
+            DrainInterruptPhase::PurePreTool
+        }
     }
 
     /// Run lossless compaction (`PR-02`, ADR 0004): invoke `ModelClient` with an optional focus
@@ -903,8 +999,14 @@ impl AgentLoop {
             });
 
         loop {
-            if let Some(reason) = self.control.take_cancel() {
-                let _ = self.cancel(reason).await?;
+            if let Some((reason, is_drain)) = self.control.take_cancel_with_kind() {
+                if is_drain {
+                    let phase = self.classify_pre_tool_drain_phase();
+                    self.cancel_for_drain_without_entry().await;
+                    summary.drain_interrupt_phase = Some(phase);
+                } else {
+                    let _ = self.cancel(reason).await?;
+                }
                 summary.cancelled = true;
                 summary.final_state = self.state;
                 return Ok(());
@@ -959,8 +1061,17 @@ impl AgentLoop {
             let mut stream = match stream_res {
                 Some(res) => res?,
                 None => {
-                    let reason = self.control.take_cancel().flatten();
-                    let _ = self.cancel(reason).await?;
+                    let (reason, is_drain) = self
+                        .control
+                        .take_cancel_with_kind()
+                        .unwrap_or((None, false));
+                    if is_drain {
+                        let phase = self.classify_pre_tool_drain_phase();
+                        self.cancel_for_drain_without_entry().await;
+                        summary.drain_interrupt_phase = Some(phase);
+                    } else {
+                        let _ = self.cancel(reason).await?;
+                    }
                     summary.cancelled = true;
                     summary.final_state = self.state;
                     return Ok(());
@@ -985,8 +1096,17 @@ impl AgentLoop {
                     // Cancelled mid-stream: drop stream immediately without committing any
                     // partial AssistantTurn or executing buffered tool calls (`PR-02`, `PR-07`).
                     drop(stream);
-                    let reason = self.control.take_cancel().flatten();
-                    let _ = self.cancel(reason).await?;
+                    let (reason, is_drain) = self
+                        .control
+                        .take_cancel_with_kind()
+                        .unwrap_or((None, false));
+                    if is_drain {
+                        let phase = self.classify_pre_tool_drain_phase();
+                        self.cancel_for_drain_without_entry().await;
+                        summary.drain_interrupt_phase = Some(phase);
+                    } else {
+                        let _ = self.cancel(reason).await?;
+                    }
                     summary.cancelled = true;
                     summary.final_state = self.state;
                     return Ok(());
@@ -995,9 +1115,15 @@ impl AgentLoop {
                     break;
                 };
 
-                if let Some(reason) = self.control.take_cancel() {
+                if let Some((reason, is_drain)) = self.control.take_cancel_with_kind() {
                     drop(stream);
-                    let _ = self.cancel(reason).await?;
+                    if is_drain {
+                        let phase = self.classify_pre_tool_drain_phase();
+                        self.cancel_for_drain_without_entry().await;
+                        summary.drain_interrupt_phase = Some(phase);
+                    } else {
+                        let _ = self.cancel(reason).await?;
+                    }
                     summary.cancelled = true;
                     summary.final_state = self.state;
                     return Ok(());
@@ -1102,10 +1228,16 @@ impl AgentLoop {
                 let mut steered = steered_mid_stream || self.control.has_pending_steer();
 
                 for (idx, call) in tool_calls.iter().enumerate() {
-                    if let Some(reason) = self.control.take_cancel() {
+                    if let Some((reason, is_drain)) = self.control.take_cancel_with_kind() {
                         self.append_cancelled_skipped_results(&tool_calls[idx..], summary)
                             .await?;
-                        let _ = self.cancel(reason).await?;
+                        if is_drain {
+                            self.cancel_for_drain_without_entry().await;
+                            summary.drain_interrupt_phase =
+                                Some(DrainInterruptPhase::MidToolInterrupted);
+                        } else {
+                            let _ = self.cancel(reason).await?;
+                        }
                         summary.cancelled = true;
                         summary.final_state = self.state;
                         return Ok(());
@@ -1149,10 +1281,19 @@ impl AgentLoop {
                     });
 
                     if bash_cancelled || self.control.is_cancel_requested() {
-                        let reason = self.control.take_cancel().flatten();
+                        let (reason, is_drain) = self
+                            .control
+                            .take_cancel_with_kind()
+                            .unwrap_or((None, false));
                         self.append_cancelled_skipped_results(&tool_calls[idx + 1..], summary)
                             .await?;
-                        let _ = self.cancel(reason).await?;
+                        if is_drain {
+                            self.cancel_for_drain_without_entry().await;
+                            summary.drain_interrupt_phase =
+                                Some(DrainInterruptPhase::MidToolInterrupted);
+                        } else {
+                            let _ = self.cancel(reason).await?;
+                        }
                         summary.cancelled = true;
                         summary.final_state = self.state;
                         return Ok(());
@@ -1701,6 +1842,54 @@ impl AgentLoop {
         let parent_id = self.tree.head_id().cloned();
         let ts_ms = self.deps.clock.now_ms();
         self.append_entry_with_id(id, parent_id, ts_ms, kind).await
+    }
+
+    /// Append a `UserMessage` entry carrying a deterministic `idempotency_key` (`#7 §4.2`, `F2-C8`).
+    ///
+    /// Returns `Ok(None)` without writing to disk if `idempotency_key` is already committed in
+    /// `self.tree`. Otherwise appends & fsyncs to `session.jsonl` BEFORE returning `Ok(Some(entry))`.
+    pub async fn append_idempotent_user_message(
+        &mut self,
+        text: impl Into<String>,
+        mode: PromptMode,
+        idempotency_key: impl Into<String>,
+    ) -> CoreResult<Option<SessionEntry>> {
+        let key = idempotency_key.into();
+        if key.trim().is_empty() {
+            return Err(CoreError::InvalidEntry(
+                "idempotency_key must not be empty".to_owned(),
+            ));
+        }
+        if self.tree.contains_idempotency_key(&key) {
+            return Ok(None);
+        }
+        self.check_attached_lease_state().await?;
+        let id = EntryId::from(self.deps.rng.next_id("ent"));
+        let parent_id = self.tree.head_id().cloned();
+        let ts_ms = self.deps.clock.now_ms();
+        let entry = SessionEntry {
+            id,
+            parent_id,
+            ts_ms,
+            kind: EntryKind::UserMessage {
+                text: text.into(),
+                mode,
+            },
+            idempotency_key: Some(key),
+        };
+        self.tree.validate_append(&entry)?;
+        let line = serde_json::to_string(&entry)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        self.deps
+            .fs
+            .append_line(&self.config.session_path, &line)
+            .await?;
+        self.tree.append(entry.clone())?;
+        self.emit(DaemonEvent::SessionEntryAppended {
+            session_id: self.session_id.clone(),
+            entry: entry.clone(),
+        });
+        Ok(Some(entry))
     }
 
     /// Append a `SystemNotice` entry carrying a deterministic `idempotency_key` (`F2-C3`, `F2-C8`).
