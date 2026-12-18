@@ -1230,6 +1230,26 @@ impl DaemonState {
                         )
                     })?;
                 let (proj, _) = self.resolve_project_for_canonical_path(ws, allowed).await?;
+                if let Some(proj_val) = params.get("project")
+                    && !proj_val.is_null()
+                {
+                    let explicit = proj_val.as_str().ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "session.create 'project' must be a string",
+                        )
+                    })?;
+                    let explicit_slug = ProjectSlug::parse(explicit)
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    if explicit_slug != proj {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "session.create project '{explicit_slug}' does not match canonical workspace_path project '{proj}'"
+                            ),
+                        ));
+                    }
+                }
                 proj
             }
             DaemonRpcMethod::SessionPrompt
@@ -1862,6 +1882,7 @@ impl DaemonState {
                 }
             }
             DaemonRpcMethod::CardList => {
+                check_optional_project_param(params, "card.list", tier, allowed)?;
                 if let Some(swarm_val) = params.get("swarm_id")
                     && !swarm_val.is_null()
                 {

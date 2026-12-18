@@ -345,49 +345,55 @@ impl EpsilonMobileClient {
 
     /// Validate, sign, and self-verify an owner mobile Attention Inbox approval decision (`[D70]`).
     pub fn sign_approval(&self, request_json: &str) -> Result<SignApprovalResponse, FfiError> {
-        let req: SignApprovalRequest = serde_json::from_str(request_json).map_err(|err| {
-            FfiError::InvalidJson(format!("invalid approval signing request JSON: {err}"))
-        })?;
-        validate_sign_approval_request(&req)?;
+        sign_approval_with_key(&self.owner_key, request_json)
+    }
+}
 
-        let target_peer = PeerId::parse(&req.target_peer_id)
-            .map_err(|err| FfiError::InvalidInput(format!("invalid target_peer_id: {err}")))?;
+/// Shared audited approval-signing routine used by both [`EpsilonMobileClient`] and
+/// [`crate::mesh_client::MobileMeshClient`].
+pub(crate) fn sign_approval_with_key(
+    owner_key: &Ed25519KeyPair,
+    request_json: &str,
+) -> Result<SignApprovalResponse, FfiError> {
+    let req: SignApprovalRequest = serde_json::from_str(request_json).map_err(|err| {
+        FfiError::InvalidJson(format!("invalid approval signing request JSON: {err}"))
+    })?;
+    validate_sign_approval_request(&req)?;
 
-        let unsigned = SignedMobileApprovalDecision {
-            approval_id: req.approval_id,
-            dispatch_id: req.dispatch_id,
-            payload_sha256_hex: req.payload_sha256_hex,
-            target_peer_id: target_peer,
-            decision: req.decision,
-            reason: req.reason,
-            issued_at_ms: req.issued_at_ms,
-            expires_at_ms: req.expires_at_ms,
-            owner_public_key_hex: self.owner_key.public_key_hex(),
-            signature_hex: String::new(),
-        };
+    let target_peer = PeerId::parse(&req.target_peer_id)
+        .map_err(|err| FfiError::InvalidInput(format!("invalid target_peer_id: {err}")))?;
 
-        let signed = sign_mobile_approval_decision(unsigned, &self.owner_key).map_err(|err| {
-            FfiError::InvalidInput(format!("failed to sign mobile approval decision: {err}"))
-        })?;
+    let unsigned = SignedMobileApprovalDecision {
+        approval_id: req.approval_id,
+        dispatch_id: req.dispatch_id,
+        payload_sha256_hex: req.payload_sha256_hex,
+        target_peer_id: target_peer,
+        decision: req.decision,
+        reason: req.reason,
+        issued_at_ms: req.issued_at_ms,
+        expires_at_ms: req.expires_at_ms,
+        owner_public_key_hex: owner_key.public_key_hex(),
+        signature_hex: String::new(),
+    };
 
-        // Fail-closed self-verification immediately after signing using `epsilon-core`.
-        verify_decision_with_core(
-            &signed,
-            &self.owner_key.public_key_hex(),
-            signed.issued_at_ms,
-        )
-        .map_err(|err| {
+    let signed = sign_mobile_approval_decision(unsigned, owner_key).map_err(|err| {
+        FfiError::InvalidInput(format!("failed to sign mobile approval decision: {err}"))
+    })?;
+
+    // Fail-closed self-verification immediately after signing using `epsilon-crypto`.
+    verify_decision_with_core(&signed, &owner_key.public_key_hex(), signed.issued_at_ms).map_err(
+        |err| {
             FfiError::CryptoError(format!(
                 "post-sign approval self-verification failed: {err}"
             ))
-        })?;
+        },
+    )?;
 
-        let message = MobileRendezvousMessage::ApprovalDecision(signed.clone());
-        Ok(SignApprovalResponse {
-            decision: signed,
-            message,
-        })
-    }
+    let message = MobileRendezvousMessage::ApprovalDecision(signed.clone());
+    Ok(SignApprovalResponse {
+        decision: signed,
+        message,
+    })
 }
 
 /// Parse a `#fragment`-only pairing URI and return SAFE preview metadata without storing or

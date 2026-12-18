@@ -11,8 +11,14 @@ use thiserror::Error;
 /// Maximum UTF-8 byte length accepted for hex key / public-key inputs (`PR-08`).
 pub const MAX_HEX_INPUT_BYTES: usize = 128;
 
-/// Maximum UTF-8 byte length accepted for `#fragment` pairing URIs (`PR-08`).
+/// Maximum UTF-8 byte length accepted for `#fragment` v1 pairing URIs (`PR-08`).
 pub const MAX_PAIRING_URI_BYTES: usize = 4096;
+
+/// Maximum UTF-8 byte length accepted for `#fragment` v2 mesh pairing URIs (`PR-08`).
+pub const MAX_PAIRING_URI_V2_BYTES: usize = 64 * 1024;
+
+/// Maximum UTF-8 byte length accepted for peer IDs and RPC method names (`PR-08`).
+pub const MAX_SHORT_TOKEN_BYTES: usize = 128;
 
 /// Maximum UTF-8 byte length accepted for JSON payloads, snapshots, and envelopes (`PR-08`).
 pub const MAX_JSON_INPUT_BYTES: usize = 512 * 1024;
@@ -53,6 +59,22 @@ pub enum FfiError {
     VerificationFailed(String),
     #[error("{0}")]
     InternalState(String),
+    #[error("{0}")]
+    NotConfigured(String),
+    #[error("{0}")]
+    NotConnected(String),
+    #[error("{0}")]
+    Revoked(String),
+    #[error("{0}")]
+    Timeout(String),
+    #[error("{0}")]
+    TransportError(String),
+    #[error("{message}")]
+    RpcError {
+        rpc_code: i32,
+        message: String,
+        data: Option<serde_json::Value>,
+    },
 }
 
 impl FfiError {
@@ -69,6 +91,12 @@ impl FfiError {
             Self::CryptoError(_) => "crypto_error",
             Self::VerificationFailed(_) => "verification_failed",
             Self::InternalState(_) => "internal_state",
+            Self::NotConfigured(_) => "not_configured",
+            Self::NotConnected(_) => "not_connected",
+            Self::Revoked(_) => "revoked",
+            Self::Timeout(_) => "timeout",
+            Self::TransportError(_) => "transport_error",
+            Self::RpcError { .. } => "rpc_error",
         }
     }
 }
@@ -83,6 +111,10 @@ struct OkEnvelope<T: Serialize> {
 struct ErrorBody<'a> {
     code: &'a str,
     message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rpc_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<&'a serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -152,11 +184,17 @@ pub(crate) fn encode_result_json<T: Serialize>(result: Result<T, FfiError>) -> *
 /// Serialize an [`FfiError`] into an owned JSON error envelope C string.
 pub(crate) fn encode_error_json(err: &FfiError) -> *mut c_char {
     let msg = err.to_string();
+    let (rpc_code, data) = match err {
+        FfiError::RpcError { rpc_code, data, .. } => (Some(*rpc_code), data.as_ref()),
+        _ => (None, None),
+    };
     let env = ErrEnvelope {
         ok: false,
         error: ErrorBody {
             code: err.code(),
             message: &msg,
+            rpc_code,
+            data,
         },
     };
     match serde_json::to_string(&env) {

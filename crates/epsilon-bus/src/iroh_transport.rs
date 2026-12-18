@@ -266,8 +266,362 @@ pub enum RpcStreamWelcome {
         endpoint_epoch_ms: Option<u64>,
     },
     Rejected {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
         reason: String,
     },
+}
+
+/// Live QUIC path telemetry observed on an `iroh` [`Connection`] (ADR 0024).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerConnectionTelemetry {
+    pub transport_path: TransportPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_addr: Option<String>,
+}
+
+/// Inspect `iroh 1.7.0`'s live [`Connection::paths()`] to report direct vs. relay path,
+/// round-trip latency in milliseconds, and selected remote address (ADR 0024).
+pub fn inspect_connection_telemetry(conn: &Connection) -> PeerConnectionTelemetry {
+    if conn.close_reason().is_some() {
+        return PeerConnectionTelemetry {
+            transport_path: TransportPath::Unreachable,
+            rtt_ms: None,
+            active_addr: None,
+        };
+    }
+
+    let paths = conn.paths();
+    let chosen = paths
+        .iter()
+        .find(|p| p.is_selected())
+        .or_else(|| paths.iter().find(|p| p.is_ip()))
+        .or_else(|| paths.iter().next());
+
+    let Some(path) = chosen else {
+        return PeerConnectionTelemetry {
+            transport_path: TransportPath::Unknown,
+            rtt_ms: None,
+            active_addr: None,
+        };
+    };
+
+    let transport_path = if path.is_ip() {
+        TransportPath::DirectQuic
+    } else if path.is_relay() {
+        TransportPath::Relay
+    } else {
+        TransportPath::Unknown
+    };
+
+    let rtt_ms = Some(path.rtt().as_millis().min(u128::from(u64::MAX)) as u64);
+    let active_addr = Some(match path.remote_addr() {
+        TransportAddr::Ip(sock) => sock.to_string(),
+        TransportAddr::Relay(url) => url.to_string(),
+        other => other.to_string(),
+    });
+
+    PeerConnectionTelemetry {
+        transport_path,
+        rtt_ms,
+        active_addr,
+    }
+}
+
+/// Mutually authenticated metadata produced by a completed `/epsilon/rpc/1` stream handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiatedRpcStreamMeta {
+    pub remote_peer_id: PeerId,
+    pub authorized: AuthorizedNode,
+    pub protocol_version: u32,
+    pub daemon_version: String,
+    pub capabilities: Vec<String>,
+    pub advertised_addrs: Vec<String>,
+    pub advertised_relay_url: Option<String>,
+    pub telemetry: PeerConnectionTelemetry,
+}
+
+/// Canonical alias for an accepted inbound full-duplex `/epsilon/rpc/1` stream.
+pub type InboundRpcStream = AuthenticatedRpcStream;
+
+/// Canonical alias for a dialed outbound full-duplex `/epsilon/rpc/1` stream.
+pub type OutboundRpcStream = AuthenticatedRpcStream;
+
+fn classify_rpc_auth_rejection_code(
+    authorizer: &MeshNodeAuthorizer,
+    remote_peer_id: &PeerId,
+    err: &BusError,
+) -> &'static str {
+    if authorizer.is_peer_revoked(remote_peer_id)
+        || matches!(err, BusError::Unauthorized(msg) if msg.contains("revoked"))
+    {
+        "revoked"
+    } else {
+        "unauthorized"
+    }
+}
+
+async fn send_rpc_welcome_rejection(send: &mut SendStream, code: Option<&str>, reason: String) {
+    let rejection = RpcStreamWelcome::Rejected {
+        code: code.map(ToOwned::to_owned),
+        reason,
+    };
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        write_handshake_msg(send, &rejection),
+    )
+    .await;
+    let _ = send.finish();
+    // Briefly wait for the peer's QUIC stack to ACK the rejection FIN before closing so
+    // clients reliably receive the structured `RpcStreamWelcome::Rejected` payload.
+    let _ = tokio::time::timeout(Duration::from_millis(100), send.stopped()).await;
+}
+
+/// Perform the client side of the canonical mutual zero-trust `/epsilon/rpc/1` QUIC stream
+/// handshake (reusable by both `epsilon-daemon` and `epsilon-mobile-ffi`, ADR 0024).
+#[allow(clippy::too_many_arguments)]
+pub async fn perform_rpc_stream_client_handshake(
+    conn: &Connection,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    local_cert: &SignedNodeCert,
+    authorizer: &MeshNodeAuthorizer,
+    advertised_addrs: Vec<String>,
+    advertised_relay_url: Option<String>,
+    now_ms: u64,
+    timeout: Duration,
+) -> BusResult<NegotiatedRpcStreamMeta> {
+    let remote_peer_id = PeerId::parse(conn.remote_id().to_string()).map_err(|err| {
+        conn.close(ERR_UNAUTHORIZED, b"invalid remote peer id");
+        BusError::Unauthorized(format!("invalid TLS remote peer id: {err}"))
+    })?;
+
+    let hello = RpcStreamHello {
+        wire_version: WIRE_VERSION,
+        protocol_min: RPC_PROTOCOL_VERSION_MIN,
+        protocol_max: RPC_PROTOCOL_VERSION_CURRENT,
+        daemon_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        capabilities: DEFAULT_NODE_CAPABILITIES
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect(),
+        node_cert: local_cert.clone(),
+        advertised_addrs,
+        advertised_relay_url,
+        endpoint_epoch_ms: Some(now_ms),
+    };
+
+    match tokio::time::timeout(timeout, write_handshake_msg(send, &hello)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err.into_bus_error()),
+        Err(_) => {
+            let _ = send.reset(ERR_STREAM_TIMEOUT);
+            let _ = recv.stop(ERR_STREAM_TIMEOUT);
+            return Err(BusError::Io(format!(
+                "rpc stream hello write timed out to '{remote_peer_id}'"
+            )));
+        }
+    }
+
+    let welcome: RpcStreamWelcome =
+        match tokio::time::timeout(timeout, read_handshake_msg(recv)).await {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(err)) => return Err(err.into_bus_error()),
+            Err(_) => {
+                let _ = send.reset(ERR_STREAM_TIMEOUT);
+                let _ = recv.stop(ERR_STREAM_TIMEOUT);
+                return Err(BusError::Io(format!(
+                    "rpc stream welcome read timed out from '{remote_peer_id}'"
+                )));
+            }
+        };
+
+    match welcome {
+        RpcStreamWelcome::Rejected { code, reason } => {
+            let code_str = code.as_deref().unwrap_or("unauthorized");
+            if code_str == "revoked" || code_str == "unauthorized" {
+                Err(BusError::Unauthorized(format!(
+                    "server '{remote_peer_id}' rejected /epsilon/rpc/1 handshake ({code_str}): {reason}"
+                )))
+            } else {
+                Err(BusError::InvalidState(format!(
+                    "server '{remote_peer_id}' rejected /epsilon/rpc/1 handshake ({code_str}): {reason}"
+                )))
+            }
+        }
+        RpcStreamWelcome::Accepted {
+            wire_version,
+            protocol_min,
+            protocol_max,
+            negotiated_protocol,
+            daemon_version,
+            capabilities,
+            node_cert,
+            advertised_addrs,
+            advertised_relay_url,
+            ..
+        } => {
+            if wire_version != WIRE_VERSION {
+                conn.close(ERR_PROTOCOL, b"rpc wire_version mismatch");
+                return Err(BusError::InvalidState(format!(
+                    "server '{remote_peer_id}' returned unsupported RPC wire version {wire_version}"
+                )));
+            }
+            validate_handshake_metadata(daemon_version.as_deref(), &capabilities)?;
+            let expected_negotiated = negotiate_protocol_version(
+                RPC_PROTOCOL_VERSION_MIN,
+                RPC_PROTOCOL_VERSION_CURRENT,
+                protocol_min,
+                protocol_max,
+            )?;
+            if negotiated_protocol != expected_negotiated {
+                conn.close(ERR_PROTOCOL, b"rpc version_skew");
+                return Err(BusError::InvalidState(format!(
+                    "server '{remote_peer_id}' negotiated protocol {negotiated_protocol} disagrees with expected {expected_negotiated}"
+                )));
+            }
+            let authorized = authorizer
+                .authorize(&node_cert, &remote_peer_id, now_ms, &Ed25519Verifier)
+                .inspect_err(|_| {
+                    conn.close(ERR_UNAUTHORIZED, b"server cert unauthorized");
+                })?;
+
+            Ok(NegotiatedRpcStreamMeta {
+                remote_peer_id,
+                authorized,
+                protocol_version: negotiated_protocol,
+                daemon_version: daemon_version.unwrap_or_default(),
+                capabilities,
+                advertised_addrs,
+                advertised_relay_url,
+                telemetry: inspect_connection_telemetry(conn),
+            })
+        }
+    }
+}
+
+/// Perform the server side of the canonical mutual zero-trust `/epsilon/rpc/1` QUIC stream
+/// handshake (ADR 0024).
+#[allow(clippy::too_many_arguments)]
+pub async fn perform_rpc_stream_server_handshake(
+    conn: &Connection,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    local_cert: &SignedNodeCert,
+    authorizer: &MeshNodeAuthorizer,
+    advertised_addrs: Vec<String>,
+    advertised_relay_url: Option<String>,
+    now_ms: u64,
+    timeout: Duration,
+) -> BusResult<NegotiatedRpcStreamMeta> {
+    let remote_peer_id = PeerId::parse(conn.remote_id().to_string()).map_err(|err| {
+        conn.close(ERR_UNAUTHORIZED, b"invalid remote peer id");
+        BusError::Unauthorized(format!("invalid TLS remote peer id: {err}"))
+    })?;
+
+    let hello: RpcStreamHello = match tokio::time::timeout(timeout, read_handshake_msg(recv)).await
+    {
+        Ok(Ok(msg)) => msg,
+        Ok(Err(err)) => return Err(err.into_bus_error()),
+        Err(_) => {
+            let _ = send.reset(ERR_STREAM_TIMEOUT);
+            let _ = recv.stop(ERR_STREAM_TIMEOUT);
+            return Err(BusError::Io(format!(
+                "rpc stream hello read timed out from '{remote_peer_id}'"
+            )));
+        }
+    };
+
+    if hello.wire_version != WIRE_VERSION {
+        let reason = format!("unsupported RPC hello wire version {}", hello.wire_version);
+        send_rpc_welcome_rejection(send, Some("version_skew"), reason.clone()).await;
+        let _ = recv.stop(ERR_PROTOCOL);
+        return Err(BusError::InvalidState(format!(
+            "rpc client '{remote_peer_id}' rejected (version_skew): {reason}"
+        )));
+    }
+
+    if let Err(err) =
+        validate_handshake_metadata(hello.daemon_version.as_deref(), &hello.capabilities)
+    {
+        let reason = err.to_string();
+        send_rpc_welcome_rejection(send, Some("version_skew"), reason.clone()).await;
+        let _ = recv.stop(ERR_PROTOCOL);
+        return Err(err);
+    }
+
+    let authorized =
+        match authorizer.authorize(&hello.node_cert, &remote_peer_id, now_ms, &Ed25519Verifier) {
+            Ok(auth) => auth,
+            Err(err) => {
+                let code = classify_rpc_auth_rejection_code(authorizer, &remote_peer_id, &err);
+                let reason = err.to_string();
+                send_rpc_welcome_rejection(send, Some(code), reason.clone()).await;
+                let _ = recv.stop(ERR_UNAUTHORIZED);
+                conn.close(ERR_UNAUTHORIZED, code.as_bytes());
+                return Err(BusError::Unauthorized(format!(
+                    "rpc client '{remote_peer_id}' rejected ({code}): {reason}"
+                )));
+            }
+        };
+
+    let negotiated_protocol = match negotiate_protocol_version(
+        RPC_PROTOCOL_VERSION_MIN,
+        RPC_PROTOCOL_VERSION_CURRENT,
+        hello.protocol_min,
+        hello.protocol_max,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            let reason = err.to_string();
+            send_rpc_welcome_rejection(send, Some("version_skew"), reason.clone()).await;
+            let _ = recv.stop(ERR_PROTOCOL);
+            return Err(BusError::InvalidState(format!(
+                "rpc client '{remote_peer_id}' rejected (version_skew): {reason}"
+            )));
+        }
+    };
+
+    let welcome = RpcStreamWelcome::Accepted {
+        wire_version: WIRE_VERSION,
+        protocol_min: RPC_PROTOCOL_VERSION_MIN,
+        protocol_max: RPC_PROTOCOL_VERSION_CURRENT,
+        negotiated_protocol,
+        daemon_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        capabilities: DEFAULT_NODE_CAPABILITIES
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect(),
+        node_cert: Box::new(local_cert.clone()),
+        advertised_addrs,
+        advertised_relay_url,
+        endpoint_epoch_ms: Some(now_ms),
+    };
+
+    match tokio::time::timeout(timeout, write_handshake_msg(send, &welcome)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err.into_bus_error()),
+        Err(_) => {
+            let _ = send.reset(ERR_STREAM_TIMEOUT);
+            let _ = recv.stop(ERR_STREAM_TIMEOUT);
+            return Err(BusError::Io(format!(
+                "rpc stream welcome write timed out to '{remote_peer_id}'"
+            )));
+        }
+    }
+
+    Ok(NegotiatedRpcStreamMeta {
+        remote_peer_id,
+        authorized,
+        protocol_version: negotiated_protocol,
+        daemon_version: hello.daemon_version.unwrap_or_default(),
+        capabilities: hello.capabilities,
+        advertised_addrs: hello.advertised_addrs,
+        advertised_relay_url: hello.advertised_relay_url,
+        telemetry: inspect_connection_telemetry(conn),
+    })
 }
 
 /// Key provisioning strategy for an [`IrohBusTransport`] endpoint.
@@ -2061,15 +2415,7 @@ impl RpcProtocolHandler {
         })() {
             Ok(proto) => proto,
             Err(err) => {
-                let rejection = RpcStreamWelcome::Rejected {
-                    reason: err.to_string(),
-                };
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    write_handshake_msg(&mut send, &rejection),
-                )
-                .await;
-                let _ = send.finish();
+                send_rpc_welcome_rejection(&mut send, Some("version_skew"), err.to_string()).await;
                 return Err(StreamFailure::Unauthorized);
             }
         };
@@ -2083,27 +2429,22 @@ impl RpcProtocolHandler {
             guard.node_cert.clone()
         };
         let Some(local_node_cert) = maybe_local_cert else {
-            let rejection = RpcStreamWelcome::Rejected {
-                reason: "server local node certificate is not configured (fail-closed)".to_owned(),
-            };
-            let _ = tokio::time::timeout(
-                Duration::from_secs(1),
-                write_handshake_msg(&mut send, &rejection),
+            send_rpc_welcome_rejection(
+                &mut send,
+                Some("unauthorized"),
+                "server local node certificate is not configured (fail-closed)".to_owned(),
             )
             .await;
-            let _ = send.finish();
             return Err(StreamFailure::Unauthorized);
         };
 
-        let auth_result: Result<AuthorizedNode, String> = {
+        let auth_result: Result<AuthorizedNode, (&'static str, String)> = {
             let guard = self
                 .shared
                 .authorizer
                 .read()
                 .map_err(|_| StreamFailure::Unauthorized)?;
-            if guard.mesh_authorizer().is_none() {
-                Err("mesh authorizer is not configured (fail-closed)".to_owned())
-            } else {
+            if let Some(mesh_authz) = guard.mesh_authorizer() {
                 let now_ms = current_time_ms(self.shared.clock.as_deref());
                 guard
                     .authorize_mesh_control(
@@ -2112,25 +2453,29 @@ impl RpcProtocolHandler {
                         now_ms,
                         &Ed25519Verifier,
                     )
-                    .map_err(|err| err.to_string())
+                    .map_err(|err| {
+                        let code =
+                            classify_rpc_auth_rejection_code(mesh_authz, remote_peer_id, &err);
+                        (code, err.to_string())
+                    })
+            } else {
+                Err((
+                    "unauthorized",
+                    "mesh authorizer is not configured (fail-closed)".to_owned(),
+                ))
             }
         };
 
         let auth_node = match auth_result {
             Ok(node) => node,
-            Err(reason) => {
+            Err((code, reason)) => {
                 tracing::warn!(
                     peer = %remote_peer_id,
+                    %code,
                     %reason,
                     "rejecting unauthorized /epsilon/rpc/1 stream"
                 );
-                let rejection = RpcStreamWelcome::Rejected { reason };
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    write_handshake_msg(&mut send, &rejection),
-                )
-                .await;
-                let _ = send.finish();
+                send_rpc_welcome_rejection(&mut send, Some(code), reason).await;
                 return Err(StreamFailure::Unauthorized);
             }
         };
@@ -2139,15 +2484,12 @@ impl RpcProtocolHandler {
             .active_conns
             .update_mesh_auth(conn_id, &auth_node);
         if !self.shared.is_mesh_node_still_authorized(&auth_node) {
-            let rejection = RpcStreamWelcome::Rejected {
-                reason: "mesh certificate or peer revoked".to_owned(),
-            };
-            let _ = tokio::time::timeout(
-                Duration::from_secs(1),
-                write_handshake_msg(&mut send, &rejection),
+            send_rpc_welcome_rejection(
+                &mut send,
+                Some("revoked"),
+                "mesh certificate or peer revoked".to_owned(),
             )
             .await;
-            let _ = send.finish();
             return Err(StreamFailure::Unauthorized);
         }
 
@@ -2706,6 +3048,16 @@ impl IrohBusTransport {
     /// Return a snapshot of this endpoint's local direct addresses and relay URL (Layer C).
     pub fn local_endpoint_snapshot(&self) -> LocalEndpointSnapshot {
         self.shared.local_endpoint_snapshot()
+    }
+
+    /// Return the current direct IP:port socket addresses advertised by this endpoint.
+    pub fn current_direct_addrs(&self) -> Vec<String> {
+        self.local_endpoint_snapshot().direct_addrs
+    }
+
+    /// Return the current home relay URL advertised by this endpoint, if relays are enabled.
+    pub fn current_relay_url(&self) -> Option<String> {
+        self.local_relay_url()
     }
 
     /// Subscribe to live local endpoint address / relay changes backed by `endpoint.watch_addr()`.
@@ -3355,13 +3707,21 @@ impl IrohBusTransport {
             endpoint_epoch_ms,
         } = welcome
         else {
-            let RpcStreamWelcome::Rejected { reason } = welcome else {
+            let RpcStreamWelcome::Rejected { code, reason } = welcome else {
                 unreachable!()
             };
             stream.disarm();
-            return Err(RpcHandshakeError::AuthOrProtocol(BusError::InvalidState(
-                format!("peer '{peer}' rejected /epsilon/rpc/1 stream: {reason}"),
-            )));
+            let err = if matches!(code.as_deref(), Some("revoked" | "unauthorized")) {
+                BusError::Unauthorized(format!(
+                    "peer '{peer}' rejected /epsilon/rpc/1 stream ({}): {reason}",
+                    code.as_deref().unwrap_or("unauthorized")
+                ))
+            } else {
+                BusError::InvalidState(format!(
+                    "peer '{peer}' rejected /epsilon/rpc/1 stream: {reason}"
+                ))
+            };
+            return Err(RpcHandshakeError::AuthOrProtocol(err));
         };
 
         if wire_version != WIRE_VERSION {
@@ -4780,5 +5140,174 @@ mod tests {
             }
             ServerHello::Rejected { .. } => panic!("expected Accepted"),
         }
+    }
+
+    #[tokio::test]
+    async fn standalone_client_and_server_rpc_handshake_helpers_interoperate_with_iroh_bus_transport()
+     {
+        use crate::{MeshNodeAuthorizer, MultiScopeAuthorizer, issue_root_node_cert};
+        use epsilon_proto::{NodeCertClaims, NodeTrustTier};
+        use iroh::endpoint::presets;
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        let ca_key = Ed25519KeyPair::generate();
+        let server_key = Ed25519KeyPair::generate();
+        let client_key = Ed25519KeyPair::generate();
+        let now_ms = current_time_ms(None);
+
+        let make_cert = |id: &str, key: &Ed25519KeyPair, label: &str| {
+            issue_root_node_cert(
+                NodeCertClaims {
+                    cert_id: id.to_owned(),
+                    peer_id: key.peer_id(),
+                    label: label.to_owned(),
+                    trust_tier: NodeTrustTier::OwnerDevice,
+                    can_enroll_ephemeral: false,
+                    allowed_projects: vec![],
+                    delegation_depth: 0,
+                    issuer_cert_id: None,
+                    issued_at_ms: now_ms.saturating_sub(1_000),
+                    expires_at_ms: now_ms + 300_000,
+                },
+                &ca_key,
+            )
+            .expect("issue cert")
+        };
+
+        let server_cert = make_cert("nc-srv", &server_key, "orcrist");
+        let client_cert = make_cert("nc-cli", &client_key, "iphone");
+        let mesh_authz = MeshNodeAuthorizer::new(ca_key.public_key_hex());
+        let multi = MultiScopeAuthorizer::new().with_mesh_authorizer(mesh_authz.clone());
+
+        let server = IrohBusTransport::bind(
+            IrohBusConfig::local_only(KeySource::InMemory(server_key.clone()))
+                .with_multi_scope_authorizer(multi)
+                .with_node_cert(server_cert.clone()),
+        )
+        .await
+        .expect("bind server");
+
+        let raw_client = Endpoint::builder(presets::Minimal)
+            .secret_key(client_key.to_iroh_secret_key())
+            .clear_ip_transports()
+            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .expect("bind addr")
+            .relay_mode(RelayMode::Disabled)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .bind()
+            .await
+            .expect("bind raw client");
+
+        let conn = raw_client
+            .connect(server.local_endpoint_addr(), EPSILON_RPC_ALPN)
+            .await
+            .expect("connect");
+        let (mut c_send, mut c_recv) = conn.open_bi().await.expect("open_bi");
+
+        let (c_meta_res, s_stream_opt) = tokio::join!(
+            perform_rpc_stream_client_handshake(
+                &conn,
+                &mut c_send,
+                &mut c_recv,
+                &client_cert,
+                &mesh_authz,
+                vec![],
+                None,
+                now_ms,
+                Duration::from_secs(5),
+            ),
+            tokio::time::timeout(Duration::from_secs(5), server.accept_rpc_stream()),
+        );
+        let c_meta = c_meta_res.expect("client handshake against IrohBusTransport");
+        let mut s_stream = s_stream_opt
+            .expect("accept timeout")
+            .expect("accepted stream");
+        assert_eq!(c_meta.remote_peer_id, *server.local_peer_id());
+        assert_eq!(c_meta.protocol_version, RPC_PROTOCOL_VERSION_CURRENT);
+        assert_eq!(c_meta.telemetry.transport_path, TransportPath::DirectQuic);
+        assert_eq!(s_stream.peer_id, client_key.peer_id());
+
+        // Full-duplex payload round-trip after unified handshake.
+        c_send.write_all(b"ping\n").await.expect("write ping");
+        let mut buf = [0u8; 5];
+        s_stream.recv.read_exact(&mut buf).await.expect("read ping");
+        assert_eq!(&buf, b"ping\n");
+        s_stream
+            .send
+            .write_all(b"pong\n")
+            .await
+            .expect("write pong");
+        c_recv.read_exact(&mut buf).await.expect("read pong");
+        assert_eq!(&buf, b"pong\n");
+
+        // Standalone server helper <-> standalone client helper.
+        let raw_srv_key = Ed25519KeyPair::generate();
+        let raw_srv_cert = make_cert("nc-raw-srv", &raw_srv_key, "raw-orcrist");
+        let raw_srv = Endpoint::builder(presets::Minimal)
+            .secret_key(raw_srv_key.to_iroh_secret_key())
+            .alpns(vec![EPSILON_RPC_ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .expect("bind addr")
+            .relay_mode(RelayMode::Disabled)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .bind()
+            .await
+            .expect("bind raw srv");
+
+        let raw_srv_addr = raw_srv.addr();
+        let srv_authz = mesh_authz.clone();
+        let srv_cert_clone = raw_srv_cert.clone();
+        let srv_task = tokio::spawn(async move {
+            let incoming = raw_srv.accept().await.expect("accept");
+            let s_conn = incoming.await.expect("tls");
+            let (mut s_send, mut s_recv) = s_conn.accept_bi().await.expect("accept_bi");
+            let meta = perform_rpc_stream_server_handshake(
+                &s_conn,
+                &mut s_send,
+                &mut s_recv,
+                &srv_cert_clone,
+                &srv_authz,
+                vec![],
+                None,
+                now_ms,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("server handshake");
+            (meta, s_conn, raw_srv)
+        });
+
+        let c2 = raw_client
+            .connect(raw_srv_addr, EPSILON_RPC_ALPN)
+            .await
+            .expect("connect raw_srv");
+        let (mut c2_send, mut c2_recv) = c2.open_bi().await.expect("open_bi");
+        let c2_meta = perform_rpc_stream_client_handshake(
+            &c2,
+            &mut c2_send,
+            &mut c2_recv,
+            &client_cert,
+            &mesh_authz,
+            vec![],
+            None,
+            now_ms,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("client handshake against standalone server");
+        let (s2_meta, s_conn, raw_srv) = srv_task.await.expect("join srv");
+        assert_eq!(c2_meta.remote_peer_id, raw_srv_key.peer_id());
+        assert_eq!(s2_meta.remote_peer_id, client_key.peer_id());
+
+        c2.close(ERR_SHUTDOWN, b"done");
+        s_conn.close(ERR_SHUTDOWN, b"done");
+        conn.close(ERR_SHUTDOWN, b"done");
+        drop(s_stream);
+        raw_client.close().await;
+        raw_srv.close().await;
+        server.shutdown().await.expect("shutdown server");
     }
 }

@@ -14,10 +14,10 @@ pub mod mesh_dispatch;
 pub mod mesh_gateway;
 pub mod mesh_rpc;
 pub mod mesh_sync;
-pub mod mobile_bridge;
 pub mod os_seams;
 pub mod provider;
 pub mod reflection;
+pub mod rendezvous_service;
 pub mod server;
 pub mod state;
 pub mod transfer;
@@ -38,12 +38,6 @@ pub use mesh_sync::{
     DEFAULT_SYNC_POLL_INTERVAL_MS, MAX_SYNC_POLL_INTERVAL_MS, MIN_SYNC_POLL_INTERVAL_MS,
     MeshControlFrame, RendezvousSyncSupervisor,
 };
-pub use mobile_bridge::{
-    ACTIVE_POLL_INTERVAL_MS, DEFAULT_MOBILE_RELAY_KEY_FILENAME, DEFAULT_MOBILE_RELAY_URL_FILENAME,
-    ERROR_BACKOFF_INITIAL_MS, ERROR_BACKOFF_MAX_MS, IDLE_POLL_INTERVAL_MS, MAX_RECENT_REQUEST_IDS,
-    MOBILE_BRIDGE_CONFIG_FILENAME, MOBILE_BRIDGE_CURSOR_FILENAME, MobileBridgeConfig,
-    MobileBridgeMethod, MobileBridgeStatus, redact_rendezvous_url_origin,
-};
 pub use os_seams::{
     DEFAULT_BASH_WAIT_MS, DEFAULT_KILL_GRACE_MS, OsProcessRunner, OsWorkspaceFs, SystemClock,
     SystemRng,
@@ -51,6 +45,12 @@ pub use os_seams::{
 pub use provider::{
     ModelProvider, MultiProviderEnvInit, MultiProviderModelClient, normalize_openai_model_id,
     provider_for_model,
+};
+pub use rendezvous_service::{
+    DEFAULT_CONTACT_CARD_TTL_MS, DEFAULT_CONTACT_KEEPALIVE_INTERVAL_MS,
+    DEFAULT_OFFLINE_NOTE_POLL_INTERVAL_MS, DrainNotesReport, MAX_PROCESSED_NOTE_IDS,
+    RENDEZVOUS_CONFIG_FILENAME, RENDEZVOUS_CURSOR_FILENAME, RENDEZVOUS_KEY_FILENAME,
+    RendezvousServiceConfig, RendezvousServiceStatus, redact_rendezvous_url_origin,
 };
 pub use server::{
     DaemonError, DaemonResult, DaemonServer, RunningDaemon, ShutdownHandle, serve_stream,
