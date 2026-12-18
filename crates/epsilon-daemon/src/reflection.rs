@@ -962,6 +962,7 @@ impl DaemonState {
             self.mark_subscription_delivered_and_persist(
                 BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID,
                 board_event.op_id.clone(),
+                board_event.origin_peer.clone(),
                 board_event.lamport_ts,
             )
             .await;
@@ -1391,6 +1392,7 @@ impl DaemonState {
             self.mark_subscription_delivered_and_persist(
                 BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID,
                 board_event.op_id.clone(),
+                board_event.origin_peer.clone(),
                 board_event.lamport_ts,
             )
             .await;
@@ -1635,6 +1637,7 @@ impl DaemonState {
         &self,
         subscription_id: &str,
         op_id: String,
+        origin_peer: String,
         lamport_ts: u64,
     ) {
         let guard = self.telemetry_lock().lock().await;
@@ -1644,7 +1647,7 @@ impl DaemonState {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let cursor = tracker.subscription_cursor_mut(subscription_id);
-            cursor.mark_delivered(op_id, lamport_ts);
+            cursor.mark_delivered_with_origin(op_id, origin_peer, lamport_ts);
             tracker.subscription_cursors_snapshot()
         };
         if let Err(err) = self
