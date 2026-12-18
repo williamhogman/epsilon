@@ -784,7 +784,48 @@ async fn loopback_streaming_sse_reasoning_text_web_search_multi_tool_and_usage()
     assert!(sent_body.get("background").is_none());
     assert_eq!(sent_body["tools"][2], json!({ "type": "web_search" }));
 
-    // Verify exact event sequence: reasoning deltas + signature, text deltas, 2 tool calls, usage, done.
+    // Verify StreamProgress liveness events were emitted for reasoning, server-side web_search_call,
+    // and buffered function_call_arguments.delta frames.
+    use epsilon_proto::StreamWatchdogPhase;
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: StreamWatchdogPhase::StreamingThinking,
+                is_comment_only: false,
+                ..
+            }
+        )),
+        "expected StreamingThinking StreamProgress, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: StreamWatchdogPhase::ServerToolInProgress,
+                is_comment_only: false,
+                ..
+            }
+        )),
+        "expected ServerToolInProgress StreamProgress, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: StreamWatchdogPhase::StreamingToolCallArgs,
+                is_comment_only: false,
+                ..
+            }
+        )),
+        "expected StreamingToolCallArgs StreamProgress, got: {events:?}"
+    );
+
+    // Verify exact semantic event sequence: reasoning deltas + signature, text deltas, 2 tool calls, usage, done.
+    let semantic_events: Vec<ModelStreamEvent> = events
+        .into_iter()
+        .filter(|ev| !matches!(ev, ModelStreamEvent::StreamProgress { .. }))
+        .collect();
     let expected_usage = TokenUsage {
         prompt_tokens: 1200,
         cached_tokens: 400,
@@ -793,7 +834,7 @@ async fn loopback_streaming_sse_reasoning_text_web_search_multi_tool_and_usage()
         total_tokens: 1550,
     };
     assert_eq!(
-        events,
+        semantic_events,
         vec![
             ModelStreamEvent::ThoughtDelta {
                 text: "Inspecting ".to_owned(),
@@ -1426,6 +1467,7 @@ async fn loopback_transport_error_redacts_api_key_and_sse_parser_handles_edge_ca
     assert_eq!(
         frames,
         vec![
+            SseFrame::Comment("keepalive".to_owned()),
             SseFrame::Event {
                 event: Some("response.output_text.delta".to_owned()),
                 data: "{\"a\":1}".to_owned(),
@@ -2121,4 +2163,192 @@ async fn loopback_persistent_mode_persists_response_id_before_polling_on_failure
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn openai_buffered_50kib_tool_args_and_sse_comments_emit_stream_progress() {
+    use epsilon_openai::client::HttpTransportConfig;
+    use epsilon_proto::StreamWatchdogPhase;
+
+    let mut frames = Vec::new();
+    frames.push(": proxy-heartbeat\n".to_owned());
+    frames.push(sse_frame(
+        "response.output_item.added",
+        &json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "id": "rs_silent",
+                "type": "reasoning",
+                "summary": []
+            }
+        }),
+    ));
+    frames.push(sse_frame(
+        "response.web_search_call.searching",
+        &json!({
+            "type": "response.web_search_call.searching",
+            "item_id": "ws_live",
+            "output_index": 1
+        }),
+    ));
+    frames.push(sse_frame(
+        "response.output_item.added",
+        &json!({
+            "type": "response.output_item.added",
+            "output_index": 2,
+            "item": {
+                "id": "fc_big",
+                "type": "function_call",
+                "call_id": "call_big_patch",
+                "name": "bash",
+                "arguments": ""
+            }
+        }),
+    ));
+
+    // Stream ~50 KiB of buffered function_call_arguments.delta chunks.
+    let payload_chunk = "x".repeat(1024);
+    let mut full_cmd = String::with_capacity(52 * 1024);
+    frames.push(sse_frame(
+        "response.function_call_arguments.delta",
+        &json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_big",
+            "output_index": 2,
+            "delta": "{\"command\":\"echo "
+        }),
+    ));
+    full_cmd.push_str("echo ");
+    for _ in 0..50 {
+        frames.push(sse_frame(
+            "response.function_call_arguments.delta",
+            &json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_big",
+                "output_index": 2,
+                "delta": payload_chunk
+            }),
+        ));
+        full_cmd.push_str(&payload_chunk);
+    }
+    frames.push(sse_frame(
+        "response.function_call_arguments.delta",
+        &json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_big",
+            "output_index": 2,
+            "delta": "\"}"
+        }),
+    ));
+    let full_args = json!({ "command": full_cmd }).to_string();
+    frames.push(sse_frame(
+        "response.function_call_arguments.done",
+        &json!({
+            "type": "response.function_call_arguments.done",
+            "item_id": "fc_big",
+            "output_index": 2,
+            "arguments": full_args
+        }),
+    ));
+    frames.push(sse_frame(
+        "response.completed",
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_big_args",
+                "status": "completed",
+                "model": "gpt-6.3-astra",
+                "output": [{
+                    "id": "fc_big",
+                    "type": "function_call",
+                    "call_id": "call_big_patch",
+                    "name": "bash",
+                    "arguments": full_args
+                }],
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 500,
+                    "total_tokens": 600
+                }
+            }
+        }),
+    ));
+
+    let sse_body = frames.concat();
+    let (base_url, _hits, _handle) = spawn_mock_server(vec![MockHttpResponse::sse(sse_body)]).await;
+    let auth = OpenAiAuth::with_base_url("sk-big-args", &base_url).expect("auth");
+    let cfg = HttpTransportConfig {
+        progress_emit_interval: Duration::ZERO,
+        ..HttpTransportConfig::default()
+    };
+    let client = OpenAiClient::with_transport_config(auth, cfg)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let events: Vec<ModelStreamEvent> = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open stream")
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|ev| ev.expect("ok event"))
+        .collect();
+
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        ModelStreamEvent::StreamProgress {
+            is_comment_only: true,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        ModelStreamEvent::StreamProgress {
+            phase: StreamWatchdogPhase::StreamingThinking,
+            is_comment_only: false,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        ModelStreamEvent::StreamProgress {
+            phase: StreamWatchdogPhase::ServerToolInProgress,
+            is_comment_only: false,
+            ..
+        }
+    )));
+    let tool_arg_progress_count = events
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                ModelStreamEvent::StreamProgress {
+                    phase: StreamWatchdogPhase::StreamingToolCallArgs,
+                    is_comment_only: false,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(
+        tool_arg_progress_count >= 50,
+        "expected continuous StreamingToolCallArgs progress over 50 KiB payload, got {tool_arg_progress_count}"
+    );
+    let max_wire_bytes = events
+        .iter()
+        .filter_map(|ev| match ev {
+            ModelStreamEvent::StreamProgress {
+                wire_bytes_received,
+                ..
+            } => Some(*wire_bytes_received),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_wire_bytes >= 50 * 1024,
+        "expected >= 50 KiB wire bytes tracked, got {max_wire_bytes}"
+    );
 }

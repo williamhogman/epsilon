@@ -105,6 +105,63 @@ impl TokenUsage {
     }
 }
 
+/// Explicit 9-phase model stream lifecycle tracked by the adaptive stream watchdog
+/// (Proposed ADR 0026, `PR-02` additive).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamWatchdogPhase {
+    #[default]
+    Idle,
+    Connecting,
+    AwaitingFirstByte,
+    ServerToolInProgress,
+    StreamingThinking,
+    StreamingContent,
+    StreamingToolCallArgs,
+    AwaitingDone,
+    PersistentPolling,
+}
+
+impl StreamWatchdogPhase {
+    /// Canonical lowercase phase label for telemetry and diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Connecting => "connecting",
+            Self::AwaitingFirstByte => "awaiting_first_byte",
+            Self::ServerToolInProgress => "server_tool_in_progress",
+            Self::StreamingThinking => "streaming_thinking",
+            Self::StreamingContent => "streaming_content",
+            Self::StreamingToolCallArgs => "streaming_tool_call_args",
+            Self::AwaitingDone => "awaiting_done",
+            Self::PersistentPolling => "persistent_polling",
+        }
+    }
+}
+
+/// Structured provider fault metadata attached to model errors for deterministic retry
+/// classification, telemetry, and forensic diagnostics (Proposed ADR 0025 / ADR 0026, `PR-02`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderErrorMeta {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_phase: Option<StreamWatchdogPhase>,
+    #[serde(default)]
+    pub wire_bytes_received: u64,
+    #[serde(default)]
+    pub partial_output_emitted: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +235,68 @@ mod tests {
         let roundtrip: ModelConfig =
             serde_json::from_str(&disabled_json).expect("roundtrip disabled cache");
         assert!(roundtrip.disable_implicit_cache);
+    }
+
+    #[test]
+    fn stream_watchdog_phase_roundtrips_all_nine_phases() {
+        assert_eq!(StreamWatchdogPhase::default(), StreamWatchdogPhase::Idle);
+        let cases = [
+            (StreamWatchdogPhase::Idle, "idle"),
+            (StreamWatchdogPhase::Connecting, "connecting"),
+            (
+                StreamWatchdogPhase::AwaitingFirstByte,
+                "awaiting_first_byte",
+            ),
+            (
+                StreamWatchdogPhase::ServerToolInProgress,
+                "server_tool_in_progress",
+            ),
+            (StreamWatchdogPhase::StreamingThinking, "streaming_thinking"),
+            (StreamWatchdogPhase::StreamingContent, "streaming_content"),
+            (
+                StreamWatchdogPhase::StreamingToolCallArgs,
+                "streaming_tool_call_args",
+            ),
+            (StreamWatchdogPhase::AwaitingDone, "awaiting_done"),
+            (StreamWatchdogPhase::PersistentPolling, "persistent_polling"),
+        ];
+        assert_eq!(cases.len(), 9);
+        for (phase, expected) in cases {
+            assert_eq!(phase.as_str(), expected);
+            let json = serde_json::to_string(&phase).expect("serialize phase");
+            assert_eq!(json, format!("\"{expected}\""));
+            let parsed: StreamWatchdogPhase =
+                serde_json::from_str(&json).expect("deserialize phase");
+            assert_eq!(parsed, phase);
+        }
+    }
+
+    #[test]
+    fn provider_error_meta_is_additive_and_roundtrips() {
+        let minimal: ProviderErrorMeta =
+            serde_json::from_str(r#"{"provider":"gemini"}"#).expect("minimal deserialize");
+        assert_eq!(minimal.provider, "gemini");
+        assert_eq!(minimal.http_status, None);
+        assert_eq!(minimal.retry_after_ms, None);
+        assert_eq!(minimal.provider_code, None);
+        assert_eq!(minimal.request_id, None);
+        assert_eq!(minimal.stream_phase, None);
+        assert_eq!(minimal.wire_bytes_received, 0);
+        assert!(!minimal.partial_output_emitted);
+
+        let full = ProviderErrorMeta {
+            provider: "openai".to_owned(),
+            http_status: Some(429),
+            retry_after_ms: Some(15_000),
+            provider_code: Some("rate_limit_exceeded".to_owned()),
+            request_id: Some("req_abc123".to_owned()),
+            stream_phase: Some(StreamWatchdogPhase::StreamingToolCallArgs),
+            wire_bytes_received: 52_428,
+            partial_output_emitted: true,
+        };
+        let encoded = serde_json::to_string(&full).expect("serialize ProviderErrorMeta");
+        let decoded: ProviderErrorMeta =
+            serde_json::from_str(&encoded).expect("deserialize ProviderErrorMeta");
+        assert_eq!(decoded, full);
     }
 }

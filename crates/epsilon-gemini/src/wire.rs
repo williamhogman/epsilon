@@ -6,7 +6,7 @@ use epsilon_core::{
     CoreError, CoreResult, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
     ToolRegistry,
 };
-use epsilon_proto::{ThinkingLevel, TokenUsage, ToolCall, ToolResult};
+use epsilon_proto::{StreamWatchdogPhase, ThinkingLevel, TokenUsage, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -913,13 +913,27 @@ pub fn collect_request_call_ids(req: &ModelRequest) -> BTreeSet<String> {
 }
 
 /// Stateful converter mapping ordered `GenerateContentResponse` SSE chunks to `ModelStreamEvent`s (`PR-07`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StreamChunkConverter {
     used_call_ids: BTreeSet<String>,
     next_call_index: u64,
     latest_usage: Option<TokenUsage>,
     latest_finish_reason: Option<String>,
     seen_any_chunk: bool,
+    current_phase: StreamWatchdogPhase,
+}
+
+impl Default for StreamChunkConverter {
+    fn default() -> Self {
+        Self {
+            used_call_ids: BTreeSet::new(),
+            next_call_index: 0,
+            latest_usage: None,
+            latest_finish_reason: None,
+            seen_any_chunk: false,
+            current_phase: StreamWatchdogPhase::AwaitingFirstByte,
+        }
+    }
 }
 
 impl StreamChunkConverter {
@@ -935,6 +949,11 @@ impl StreamChunkConverter {
             used_call_ids,
             ..Self::default()
         }
+    }
+
+    /// Most recent stream watchdog phase observed by this converter.
+    pub const fn current_phase(&self) -> StreamWatchdogPhase {
+        self.current_phase
     }
 
     fn next_synthetic_call_id(&mut self) -> String {
@@ -997,6 +1016,7 @@ impl StreamChunkConverter {
                         } else {
                             fc.args.clone()
                         };
+                        self.current_phase = StreamWatchdogPhase::StreamingToolCallArgs;
                         events.push(ModelStreamEvent::ToolCall(ToolCall {
                             id,
                             tool,
@@ -1004,6 +1024,7 @@ impl StreamChunkConverter {
                             thought_signature: part.thought_signature.clone(),
                         }));
                     } else if part.thought == Some(true) {
+                        self.current_phase = StreamWatchdogPhase::StreamingThinking;
                         let text = part.text.clone().unwrap_or_default();
                         if !text.is_empty() || part.thought_signature.is_some() {
                             events.push(ModelStreamEvent::ThoughtDelta {
@@ -1012,6 +1033,7 @@ impl StreamChunkConverter {
                             });
                         }
                     } else if let Some(ref exec) = part.executable_code {
+                        self.current_phase = StreamWatchdogPhase::ServerToolInProgress;
                         let lang = exec.language.trim().to_ascii_lowercase();
                         let code = exec.code.trim_end_matches('\n');
                         let text = if lang.is_empty() || lang == "language_unspecified" {
@@ -1024,6 +1046,7 @@ impl StreamChunkConverter {
                             thought_signature: part.thought_signature.clone(),
                         });
                     } else if let Some(ref result) = part.code_execution_result {
+                        self.current_phase = StreamWatchdogPhase::ServerToolInProgress;
                         let outcome = result.outcome.trim();
                         let output = result.output.as_deref().unwrap_or("").trim_end();
                         let text = match (outcome.is_empty(), output.is_empty()) {
@@ -1037,6 +1060,7 @@ impl StreamChunkConverter {
                             thought_signature: part.thought_signature.clone(),
                         });
                     } else if part.text.is_some() || part.thought_signature.is_some() {
+                        self.current_phase = StreamWatchdogPhase::StreamingContent;
                         let text = part.text.clone().unwrap_or_default();
                         if !text.is_empty() || part.thought_signature.is_some() {
                             events.push(ModelStreamEvent::TextDelta {
@@ -1048,16 +1072,27 @@ impl StreamChunkConverter {
                 }
             }
 
+            if events.is_empty()
+                && (candidate.grounding_metadata.is_some()
+                    || candidate.url_context_metadata.is_some())
+            {
+                self.current_phase = StreamWatchdogPhase::ServerToolInProgress;
+            }
+
             if let Some(ref finish_reason) = candidate.finish_reason
                 && !finish_reason.trim().is_empty()
             {
                 self.latest_finish_reason = Some(finish_reason.clone());
+                self.current_phase = StreamWatchdogPhase::AwaitingDone;
             }
         }
 
         if let Some(usage_meta) = chunk.usage_metadata {
             let usage = TokenUsage::from(usage_meta);
             self.latest_usage = Some(usage);
+            if self.latest_finish_reason.is_some() {
+                self.current_phase = StreamWatchdogPhase::AwaitingDone;
+            }
             events.push(ModelStreamEvent::Usage(usage));
         }
 

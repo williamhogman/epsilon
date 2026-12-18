@@ -11,6 +11,8 @@ pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 pub enum SseFrame {
     /// A dispatched SSE event whose `data:` lines have been joined with `\n`.
     Event { event: Option<String>, data: String },
+    /// An SSE `:` keepalive/diagnostic comment frame (payload after leading `:`).
+    Comment(String),
     /// Explicit `[DONE]` sentinel frame.
     Done,
 }
@@ -272,7 +274,9 @@ impl SseParser {
             return Ok(());
         }
 
-        if line.starts_with(':') {
+        if let Some(comment) = line.strip_prefix(':') {
+            let text = comment.strip_prefix(' ').unwrap_or(comment);
+            frames.push(SseFrame::Comment(text.to_owned()));
             return Ok(());
         }
 
@@ -407,6 +411,25 @@ mod tests {
                 SseFrame::Event {
                     event: None,
                     data: "evt-4".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn comment_lines_emit_sse_comment_frames_for_liveness_tracking() {
+        let mut parser = SseParser::new();
+        let frames = parser
+            .push_bytes(b": keepalive\r\n:ping\ndata: {\"ok\":true}\n\n")
+            .expect("parse comments and event");
+        assert_eq!(
+            frames,
+            vec![
+                SseFrame::Comment("keepalive".to_owned()),
+                SseFrame::Comment("ping".to_owned()),
+                SseFrame::Event {
+                    event: None,
+                    data: "{\"ok\":true}".to_owned(),
                 },
             ]
         );

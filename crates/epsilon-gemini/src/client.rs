@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use epsilon_core::{
     CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
 };
+use epsilon_proto::StreamWatchdogPhase;
 use futures::{Stream, StreamExt, stream};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
@@ -105,27 +106,88 @@ pub fn parse_retry_after(header_value: &str) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
+/// Typed HTTP/TLS transport keepalive and connection-establishment settings for [`GeminiClient`]
+/// (Proposed ADR 0026 §2.3).
+///
+/// All durations are `"TBD, measure first"` proposed operational defaults pending Observe-mode
+/// calibration. Intentionally omits any global total-request `.timeout()` (`AP-2`) so deep
+/// reasoning turns are never aborted by a fixed wall-clock ceiling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpTransportConfig {
+    /// DNS + TCP + TLS handshake timeout (`"TBD, measure first"`).
+    pub connect_timeout: Duration,
+    /// HTTP/2 PING keepalive cadence (`"TBD, measure first"`).
+    pub http2_keep_alive_interval: Duration,
+    /// HTTP/2 PING ACK deadline (`"TBD, measure first"`).
+    pub http2_keep_alive_timeout: Duration,
+    /// Continue sending HTTP/2 PINGs while connection has no outbound frames.
+    pub http2_keep_alive_while_idle: bool,
+    /// TCP `SO_KEEPALIVE` idle time before first probe (`"TBD, measure first"`).
+    pub tcp_keepalive: Duration,
+    /// Idle HTTP connection pool eviction ceiling (`"TBD, measure first"`).
+    pub pool_idle_timeout: Duration,
+    /// Throttle interval for repeated same-phase `StreamProgress` emissions (`"TBD, measure first"`).
+    pub progress_emit_interval: Duration,
+}
+
+impl Default for HttpTransportConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(15),
+            http2_keep_alive_interval: Duration::from_secs(20),
+            http2_keep_alive_timeout: Duration::from_secs(10),
+            http2_keep_alive_while_idle: true,
+            tcp_keepalive: Duration::from_secs(30),
+            pool_idle_timeout: Duration::from_secs(45),
+            progress_emit_interval: Duration::from_millis(250),
+        }
+    }
+}
+
+/// Construct a `reqwest::Client` configured with transport dead-peer keepalives (HTTP/2 PING +
+/// TCP `SO_KEEPALIVE` + connect/pool bounds) and **NEVER** a global `.timeout()` (`AP-2`).
+pub fn build_http_client(config: &HttpTransportConfig) -> CoreResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(config.connect_timeout)
+        .http2_keep_alive_interval(Some(config.http2_keep_alive_interval))
+        .http2_keep_alive_timeout(config.http2_keep_alive_timeout)
+        .http2_keep_alive_while_idle(config.http2_keep_alive_while_idle)
+        .tcp_keepalive(Some(config.tcp_keepalive))
+        .pool_idle_timeout(Some(config.pool_idle_timeout))
+        .build()
+        .map_err(|err| CoreError::Model(format!("failed to initialize HTTP client: {err}")))
+}
+
 /// Native direct Gemini REST/SSE client implementing `epsilon_core::ModelClient` (ADR 0009).
 #[derive(Debug, Clone)]
 pub struct GeminiClient {
     auth: GeminiAuth,
     http: reqwest::Client,
     retry_policy: RetryPolicy,
+    transport_config: HttpTransportConfig,
     base_url_override: Option<String>,
 }
 
 impl GeminiClient {
-    /// Construct a new `GeminiClient` using `reqwest` with `rustls` TLS and redirects disabled.
+    /// Construct a new `GeminiClient` using `reqwest` with `rustls` TLS, redirects disabled,
+    /// HTTP/2 PING keepalives, TCP keepalive, and NO global total-request timeout (`AP-2`).
     pub fn new(auth: GeminiAuth) -> CoreResult<Self> {
-        let http = reqwest::Client::builder()
-            .use_rustls_tls()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| CoreError::Model(format!("failed to initialize HTTP client: {err}")))?;
+        Self::with_transport_config(auth, HttpTransportConfig::default())
+    }
+
+    /// Construct a new `GeminiClient` with explicit [`HttpTransportConfig`] settings.
+    pub fn with_transport_config(
+        auth: GeminiAuth,
+        transport_config: HttpTransportConfig,
+    ) -> CoreResult<Self> {
+        let http = build_http_client(&transport_config)?;
         Ok(Self {
             auth,
             http,
             retry_policy: RetryPolicy::default(),
+            transport_config,
             base_url_override: None,
         })
     }
@@ -141,6 +203,7 @@ impl GeminiClient {
             auth,
             http,
             retry_policy: RetryPolicy::default(),
+            transport_config: HttpTransportConfig::default(),
             base_url_override: None,
         }
     }
@@ -148,6 +211,12 @@ impl GeminiClient {
     /// Override the retry/backoff policy.
     pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
         self.retry_policy = retry_policy;
+        self
+    }
+
+    /// Override the `StreamProgress` throttle interval for SSE progress updates.
+    pub fn with_progress_emit_interval(mut self, interval: Duration) -> Self {
+        self.transport_config.progress_emit_interval = interval;
         self
     }
 
@@ -165,6 +234,11 @@ impl GeminiClient {
     /// Access the configured retry policy.
     pub fn retry_policy(&self) -> &RetryPolicy {
         &self.retry_policy
+    }
+
+    /// Access the configured HTTP/TLS transport settings.
+    pub fn transport_config(&self) -> &HttpTransportConfig {
+        &self.transport_config
     }
 
     pub(crate) fn base_url_override(&self) -> Option<&str> {
@@ -474,6 +548,7 @@ impl ModelClient for GeminiClient {
                     response,
                     auth_header.secret_to_redact,
                     used_call_ids,
+                    self.transport_config.progress_emit_interval,
                 ));
             }
 
@@ -579,9 +654,36 @@ struct SseStreamState {
     pending: VecDeque<CoreResult<ModelStreamEvent>>,
     finished: bool,
     secret_to_redact: String,
+    wire_bytes_received: u64,
+    progress_emit_interval: Duration,
+    last_progress_emit: Option<Instant>,
+    last_progress_phase: Option<StreamWatchdogPhase>,
+    last_progress_was_comment: bool,
 }
 
 impl SseStreamState {
+    fn maybe_emit_progress(&mut self, phase: StreamWatchdogPhase, is_comment_only: bool) {
+        let now = Instant::now();
+        let should_emit = match self.last_progress_emit {
+            None => true,
+            Some(last) => {
+                self.last_progress_phase != Some(phase)
+                    || self.last_progress_was_comment != is_comment_only
+                    || now.saturating_duration_since(last) >= self.progress_emit_interval
+            }
+        };
+        if should_emit {
+            self.last_progress_emit = Some(now);
+            self.last_progress_phase = Some(phase);
+            self.last_progress_was_comment = is_comment_only;
+            self.pending.push_back(Ok(ModelStreamEvent::StreamProgress {
+                phase,
+                wire_bytes_received: self.wire_bytes_received,
+                is_comment_only,
+            }));
+        }
+    }
+
     fn ingest_frames(&mut self, frames: Vec<SseFrame>) {
         for frame in frames {
             match frame {
@@ -590,12 +692,23 @@ impl SseStreamState {
                     self.finished = true;
                     break;
                 }
+                SseFrame::Comment(_) => {
+                    let phase = self.converter.current_phase();
+                    self.maybe_emit_progress(phase, true);
+                }
                 SseFrame::Event { data, .. } => {
                     match parse_sse_json_chunk(&data, &self.secret_to_redact)
                         .and_then(|chunk| self.converter.push_chunk(chunk))
                     {
                         Ok(events) => {
-                            self.pending.extend(events.into_iter().map(Ok));
+                            if events.is_empty() {
+                                let phase = self.converter.current_phase();
+                                self.maybe_emit_progress(phase, false);
+                            } else {
+                                self.last_progress_was_comment = false;
+                                self.last_progress_phase = Some(self.converter.current_phase());
+                                self.pending.extend(events.into_iter().map(Ok));
+                            }
                         }
                         Err(err) => {
                             self.pending.push_back(Err(err));
@@ -613,6 +726,7 @@ fn build_event_stream(
     response: reqwest::Response,
     secret_to_redact: String,
     used_call_ids: BTreeSet<String>,
+    progress_emit_interval: Duration,
 ) -> ModelEventStream {
     let state = SseStreamState {
         bytes_stream: Box::pin(response.bytes_stream()),
@@ -621,6 +735,11 @@ fn build_event_stream(
         pending: VecDeque::new(),
         finished: false,
         secret_to_redact,
+        wire_bytes_received: 0,
+        progress_emit_interval,
+        last_progress_emit: None,
+        last_progress_phase: None,
+        last_progress_was_comment: false,
     };
 
     Box::pin(stream::unfold(state, |mut state| async move {
@@ -636,13 +755,17 @@ fn build_event_stream(
             }
 
             match state.bytes_stream.next().await {
-                Some(Ok(chunk)) => match state.parser.push_bytes(&chunk) {
-                    Ok(frames) => state.ingest_frames(frames),
-                    Err(err) => {
-                        state.finished = true;
-                        return Some((Err(err), state));
+                Some(Ok(chunk)) => {
+                    state.wire_bytes_received =
+                        state.wire_bytes_received.saturating_add(chunk.len() as u64);
+                    match state.parser.push_bytes(&chunk) {
+                        Ok(frames) => state.ingest_frames(frames),
+                        Err(err) => {
+                            state.finished = true;
+                            return Some((Err(err), state));
+                        }
                     }
-                },
+                }
                 Some(Err(err)) => {
                     state.finished = true;
                     let safe =

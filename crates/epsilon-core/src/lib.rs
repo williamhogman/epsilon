@@ -14,11 +14,13 @@ pub mod inbox;
 pub mod mesh;
 pub mod project;
 pub mod reflection;
+pub mod retry;
 pub mod safety;
 pub mod scheduler;
 pub mod scope;
 pub mod seams;
 pub mod session_tree;
+pub mod stream_watchdog;
 pub mod swarm;
 pub mod tools;
 pub mod user_agent;
@@ -97,6 +99,10 @@ pub use reflection::{
     is_synthesis_trigger_id, legacy_no_recurse_provenance, match_and_advance_subscription,
     should_reflect, synthesis_schedule_trigger_id,
 };
+pub use retry::{
+    RetryConfig, RetryDecision, RetryEngine, RetryFaultClass, SideEffectCommitPhase,
+    classify_provider_error, compute_equal_jitter_delay_ms,
+};
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
 pub use scope::{
@@ -110,6 +116,10 @@ pub use seams::{
     ProcessRunner, RngSource, SalvageReport, WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
 };
 pub use session_tree::{ActiveBranchTail, SessionTree};
+pub use stream_watchdog::{
+    ModelStreamTelemetryRecord, StreamWatchdog, StreamWatchdogConfig, StreamWatchdogDecision,
+    WatchdogEnforcement, estimate_prompt_tokens,
+};
 pub use swarm::{
     AddWorkerRequest, AppliedSyncOutcome, BOARD_EVENT_TYPE_TAG, BROADCAST_TARGET_NAME,
     BUILTIN_SCOPE_SKILL_ACTORS, BoardEventPayload, CARD_TRIAGE_TYPE_TAG, COORDINATOR_NAME,

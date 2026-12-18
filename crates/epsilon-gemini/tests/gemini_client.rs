@@ -548,6 +548,7 @@ fn run_sse_fixture_with_splits(raw: &[u8], chunk_sizes: &[usize]) -> Vec<ModelSt
                     let chunk = parse_sse_json_chunk(&data, "").expect("parse chunk");
                     out.extend(converter.push_chunk(chunk).expect("convert chunk"));
                 }
+                SseFrame::Comment(_) => {}
                 SseFrame::Done => {
                     out.push(converter.finish().expect("finish converter"));
                     done_seen = true;
@@ -563,6 +564,7 @@ fn run_sse_fixture_with_splits(raw: &[u8], chunk_sizes: &[usize]) -> Vec<ModelSt
                 let chunk = parse_sse_json_chunk(&data, "").expect("parse tail chunk");
                 out.extend(converter.push_chunk(chunk).expect("convert tail chunk"));
             }
+            SseFrame::Comment(_) => {}
             SseFrame::Done => {
                 out.push(converter.finish().expect("finish converter tail"));
                 done_seen = true;
@@ -3121,5 +3123,92 @@ fn unpaired_inline_image_in_tool_message_moves_to_separate_trailing_user_content
                 }
             }
         ])
+    );
+}
+
+#[tokio::test]
+async fn gemini_sse_comments_and_server_tool_grounding_emit_stream_progress() {
+    use epsilon_gemini::client::HttpTransportConfig;
+    use epsilon_proto::StreamWatchdogPhase;
+
+    let sse_body = concat!(
+        ": proxy-keepalive\n",
+        "data: {\"candidates\":[{\"groundingMetadata\":{\"webSearchQueries\":[\"rust h2 ping\"]}}]}\n\n",
+        ": post-search-keepalive\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Done.\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    )
+    .to_owned();
+
+    let (base_url, _hits, _server) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "text/event-stream")],
+        body: sse_body,
+    }])
+    .await;
+
+    let cfg = HttpTransportConfig {
+        progress_emit_interval: Duration::ZERO,
+        ..HttpTransportConfig::default()
+    };
+    let auth = GeminiAuth::api_key_with_base_url("test-key-progress", base_url);
+    let client = GeminiClient::with_transport_config(auth, cfg)
+        .expect("build client with transport config")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let events: Vec<ModelStreamEvent> = client
+        .stream_turn(sample_model_request())
+        .await
+        .expect("open stream")
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|item| item.expect("ok event"))
+        .collect();
+
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: StreamWatchdogPhase::AwaitingFirstByte,
+                is_comment_only: true,
+                wire_bytes_received,
+            } if *wire_bytes_received > 0
+        )),
+        "expected initial comment-only StreamProgress, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: StreamWatchdogPhase::ServerToolInProgress,
+                is_comment_only: false,
+                wire_bytes_received,
+            } if *wire_bytes_received > 0
+        )),
+        "expected ServerToolInProgress StreamProgress, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: StreamWatchdogPhase::ServerToolInProgress,
+                is_comment_only: true,
+                ..
+            }
+        )),
+        "expected post-search comment StreamProgress, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::TextDelta { text, .. } if text == "Done."
+        )),
+        "expected semantic TextDelta, got: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, ModelStreamEvent::Done { .. })),
+        "expected terminal Done, got: {events:?}"
     );
 }
