@@ -112,6 +112,7 @@ async fn fake_process_runner_registers_backgrounded_task() {
             spilled_log_path: Some("/tmp/bg-auto-1.log".to_owned()),
             backgrounded_task: Some(bg_info),
             cancelled: false,
+            direnv_notice: None,
         },
     });
 
@@ -125,6 +126,7 @@ async fn fake_process_runner_registers_backgrounded_task() {
                 env: BTreeMap::new(),
                 wait_ms: Some(1_000),
                 background: false,
+                direnv_mode: None,
             },
             None,
         )
@@ -390,6 +392,7 @@ async fn run_solo_scenario(seed: u64) -> (String, Vec<DaemonEvent>, usize) {
             spilled_log_path: None,
             backgrounded_task: None,
             cancelled: false,
+            direnv_notice: None,
         },
     });
 
@@ -794,6 +797,7 @@ async fn pr03_bash_env_tail_spilling_and_background_wakeup() {
             spilled_log_path: None,
             backgrounded_task: None,
             cancelled: false,
+            direnv_notice: None,
         },
     });
 
@@ -829,6 +833,7 @@ async fn pr03_bash_env_tail_spilling_and_background_wakeup() {
                 log_path: Some("/state/spilled/task-auto-42.log".to_owned()),
             }),
             cancelled: false,
+            direnv_notice: None,
         },
     });
 
@@ -1590,6 +1595,7 @@ async fn pr10_mid_turn_steer_skips_unstarted_batch_tools_and_followup_waits_for_
                 spilled_log_path: None,
                 backgrounded_task: None,
                 cancelled: false,
+                direnv_notice: None,
             },
         },
         move |_req| {
@@ -1774,6 +1780,7 @@ async fn explicit_cancel_records_cancelled_entry_and_stops_loop() {
                 spilled_log_path: None,
                 backgrounded_task: None,
                 cancelled: true,
+                direnv_notice: None,
             },
         },
         move |_| {
@@ -1908,6 +1915,7 @@ impl ProcessRunner for LiveStreamBarrierProcessRunner {
             spilled_log_path: None,
             backgrounded_task: None,
             cancelled: false,
+            direnv_notice: None,
         })
     }
 
@@ -2252,6 +2260,7 @@ async fn must4b_mid_batch_cancel_records_skipped_tool_results_before_cancelled_a
                 spilled_log_path: None,
                 backgrounded_task: None,
                 cancelled: true,
+                direnv_notice: None,
             },
         },
         move |_| {
@@ -2638,6 +2647,7 @@ async fn should2_and_should4_sanitized_spilled_log_and_force_kill_skips_is_dirty
             spilled_log_path: None,
             backgrounded_task: None,
             cancelled: false,
+            direnv_notice: None,
         },
     });
     model.push_turn(vec![
@@ -2777,6 +2787,7 @@ async fn p01_auto_backgrounded_bash_includes_no_sleep_polling_guidance() {
                 log_path: Some("/state/spilled/task-auto-99.log".to_owned()),
             }),
             cancelled: false,
+            direnv_notice: None,
         },
     });
 
@@ -3136,6 +3147,7 @@ async fn p22_spilled_bash_output_uses_head_and_tail_truncation_within_budget() {
             spilled_log_path: None,
             backgrounded_task: None,
             cancelled: false,
+            direnv_notice: None,
         },
     });
     model.push_turn(vec![
@@ -3672,6 +3684,7 @@ async fn run_turn_budget_warning_scenario(
                 spilled_log_path: None,
                 backgrounded_task: None,
                 cancelled: false,
+                direnv_notice: None,
             },
         });
     }

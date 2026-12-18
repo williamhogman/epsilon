@@ -3,7 +3,7 @@
 use epsilon_core::CoreError;
 use epsilon_gemini::{WireContent, WirePart, WireTool};
 use epsilon_proto::{
-    CausalProvenance, EntryId, EpochFenceNotice, FileTransferChunk, FileTransferHeader,
+    CausalProvenance, DirenvMode, EntryId, EpochFenceNotice, FileTransferChunk, FileTransferHeader,
     MeshErrorKind, ModelConfig, PeerId, ProjectSlug, PromptMode, ReflectionPolicy,
     RemoteProjectSummary, RpcError, ScheduleId, ScopeId, SessionId, SwarmId, TaskId, ThinkingLevel,
     TokenBudget, UserAgentBackupSnapshot, WorkspaceMode,
@@ -217,6 +217,8 @@ pub(super) struct SessionCreateParams {
     #[serde(default)]
     pub(super) is_reflector: Option<bool>,
     #[serde(default)]
+    pub(super) direnv_mode: Option<DirenvMode>,
+    #[serde(default)]
     pub(super) skills: Vec<String>,
     #[serde(default)]
     pub(super) workspace_mode: Option<WorkspaceMode>,
@@ -426,6 +428,8 @@ pub(super) struct ProjectCreateParams {
     pub(super) skills_paths: Option<Vec<String>>,
     #[serde(default)]
     pub(super) reflection_policy: Option<ReflectionPolicy>,
+    #[serde(default)]
+    pub(super) direnv_mode: Option<DirenvMode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -459,6 +463,8 @@ pub(super) struct ProjectUpdateParams {
     pub(super) skills_paths: Option<Vec<String>>,
     #[serde(default)]
     pub(super) reflection_policy: Option<ReflectionPolicy>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(super) direnv_mode: Option<Option<DirenvMode>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -560,6 +566,8 @@ pub(super) struct SwarmCreateParams {
     pub(super) persistent_mode: Option<bool>,
     #[serde(default)]
     pub(super) stall_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub(super) direnv_mode: Option<DirenvMode>,
 }
 
 #[derive(Debug, Deserialize)]

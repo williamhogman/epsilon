@@ -208,27 +208,37 @@ epsilon daemon stop --drain --drain-timeout 30s
 epsilon daemon stop --drain --drain-timeout 30s --force
 ```
 
-### NixOS deployment (`services.epsilon`)
+### Managed systemd service (`epsilon daemon install` and `uninstall`)
 
-On Linux servers managed with NixOS, import `nixosModules.default` from the `epsilon` flake to run a hardened `systemd` service:
+On any systemd-based Linux host (Debian, Ubuntu, Fedora, Arch, or NixOS), install and start a hardened `epsilon.service` directly from the CLI:
 
-```nix
-{
-  services.epsilon = {
-    enable = true;
-    user = "epsilon";
-    group = "epsilon";
-    homeDir = "/var/lib/epsilon";
-    model = "gemini-4-neon";
-    environmentFile = "/run/secrets/epsilon.env";
-    # Optional mode-0600 join cert path outside /nix/store:
-    # joinCertFile = "/run/secrets/epsilon-join-cert.json";
-    extraArgs = [ "--iroh-relay" "public" ];
-  };
-}
+```bash
+# Preview rendered unit and planned paths without modifying disk or calling systemctl
+epsilon daemon install --service user --model gemini-4-neon --iroh-port 11204 --direnv auto --dry-run
+
+# Install per-user systemd service (~/.config/systemd/user/epsilon.service),
+# enable loginctl linger so the daemon survives SSH logout, and copy a 0600 env file
+epsilon daemon install \
+  --service user \
+  --model gemini-4-neon \
+  --iroh-relay public \
+  --iroh-port 11204 \
+  --direnv auto \
+  --env-file ~/.config/epsilon/secrets.env
+
+# Or install a system-wide unit (/etc/systemd/system/epsilon.service, requires root):
+sudo epsilon daemon install --service system --user epsilon --group epsilon --env-file /etc/epsilon/secrets.env
+
+# Stop, disable, and remove the unit (preserves ~/.epsilon state and daemon.env by default;
+# pass --purge-env to remove the managed env file as well):
+epsilon daemon uninstall --service user
 ```
 
-Every runtime path (`homeDir`, `socketPath`, `environmentFile`, `joinCertFile`) is validated to sit strictly outside `/nix/store` so API keys and certificates are never baked into the Nix store.
+Key guarantees of `epsilon daemon install`:
+
+- **Private state and secrets**: creates `0700` state directories and a non-clobbering mode-`0600` `daemon.env` (use `--force-env` to rotate an existing file or `--env-stdin` to stream secrets over stdin). Rejects symlinks and any runtime path under `/nix/store`.
+- **Survives logout**: enables `loginctl enable-linger` automatically in `--service user` mode (override with `--no-linger` or fail closed on error with `--strict-linger`).
+- **Declarative Nix alternatives**: on NixOS, `nix-darwin`, or Home Manager, prefer the flake modules (`nixosModules.default`, `darwinModules.default`, `homeManagerModules.default`) documented in the [Quickstart guide](quickstart.md). On NixOS, `services.epsilon.web.enable = true` also runs the loopback Rust/WASM WebUI as a companion service alongside `services.epsilon` with all runtime paths (`homeDir`, `socketPath`, `environmentFile`, `joinCertFile`) validated strictly outside `/nix/store`.
 
 ### Upgrading a live daemon without drain deadlock
 

@@ -4,6 +4,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{ModelConfig, PromptMode, TokenUsage};
+use crate::project::DirenvMode;
 use crate::swarm::SwarmId;
 use crate::tool::{ToolCall, ToolResult};
 
@@ -110,6 +111,8 @@ pub struct SessionMeta {
     /// post-session reflector and MUST NEVER emit telemetry recursion or spawn another reflector.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_reflector: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direnv_mode: Option<DirenvMode>,
 }
 
 /// Source category for a daemon-injected `SystemNotice` entry.
@@ -210,13 +213,30 @@ mod tests {
         let parsed: SessionMeta =
             serde_json::from_str(legacy).expect("deserialize legacy SessionMeta");
         assert!(!parsed.is_reflector);
+        assert_eq!(parsed.direnv_mode, None);
 
         let mut refl = parsed.clone();
         refl.is_reflector = true;
+        refl.direnv_mode = Some(DirenvMode::Off);
         let encoded = serde_json::to_string(&refl).expect("serialize reflector SessionMeta");
         assert!(encoded.contains("\"is_reflector\":true"));
+        assert!(encoded.contains("\"direnv_mode\":\"off\""));
         let decoded: SessionMeta =
             serde_json::from_str(&encoded).expect("roundtrip reflector SessionMeta");
         assert!(decoded.is_reflector);
+        assert_eq!(decoded.direnv_mode, Some(DirenvMode::Off));
+
+        let invalid = r#"{
+            "session_id": "sess-1",
+            "project_key": "0123456789abcdef",
+            "workspace_path": "/work/repo",
+            "model": { "model": "gemini-4-neon" },
+            "created_at_ms": 42,
+            "direnv_mode": "invalid_mode"
+        }"#;
+        assert!(
+            serde_json::from_str::<SessionMeta>(invalid).is_err(),
+            "invalid direnv_mode must fail closed on SessionMeta deserialization"
+        );
     }
 }

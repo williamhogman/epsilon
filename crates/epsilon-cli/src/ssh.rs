@@ -22,7 +22,7 @@ use epsilon_tui::{
 };
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -43,6 +43,17 @@ pub const DEFAULT_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Maximum captured SSH stderr bytes retained for diagnostic reconnect messages.
 const MAX_STDERR_CAPTURE_BYTES: usize = 4096;
+
+/// Fixed constant remote attach fallback command used strictly once when non-interactive SSH
+/// exits with status `127` (`epsilon` not on the minimal login `$PATH`, e.g. Nix profile installs).
+pub const SSH_ATTACH_NIX_PATH_FALLBACK_CMD: &str = r#"PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:$HOME/.local/bin:$PATH" exec epsilon attach --stdio --autostart"#;
+
+/// Return `true` iff a failed initial `ssh ... epsilon attach --stdio --autostart` attempt exited
+/// with status `127` (`command not found`) and should retry once with
+/// [`SSH_ATTACH_NIX_PATH_FALLBACK_CMD`].
+pub fn should_retry_ssh_attach_with_nix_path(exit_code: Option<i32>) -> bool {
+    exit_code == Some(127)
+}
 
 /// Boxed `Send` future returned by [`TransportConnector::connect`].
 pub type ConnectFuture<'a> = Pin<Box<dyn Future<Output = SshResult<ConnectedClient>> + Send + 'a>>;
@@ -307,8 +318,9 @@ fn is_real_ssh_binary(binary: &str) -> bool {
         .is_some_and(|name| name == "ssh" || name == "ssh.exe")
 }
 
-/// Validate host & optional identity key/port/user and build fail-closed `ssh` argv (`PR-08`, ADR 0018).
-pub fn build_ssh_args(host: &str, opts: &SshConnectOptions) -> SshResult<Vec<OsString>> {
+/// Validate host & optional identity key/port/user and build fail-closed `ssh` option prefix
+/// terminating in `-- <host>` (`PR-08`, ADR 0018).
+pub fn build_ssh_prefix_args(host: &str, opts: &SshConnectOptions) -> SshResult<Vec<OsString>> {
     validate_ssh_host(host)?;
     if let Some(ref key) = opts.identity_key {
         validate_ssh_key_path(key)?;
@@ -349,10 +361,45 @@ pub fn build_ssh_args(host: &str, opts: &SshConnectOptions) -> SshResult<Vec<OsS
     }
     args.push(OsString::from("--"));
     args.push(OsString::from(host));
+    Ok(args)
+}
+
+/// Validate host & optional identity key/port/user and build fail-closed shell-free `ssh` argv
+/// (`PR-08`, ADR 0018).
+pub fn build_ssh_args(host: &str, opts: &SshConnectOptions) -> SshResult<Vec<OsString>> {
+    let mut args = build_ssh_prefix_args(host, opts)?;
     args.push(OsString::from("epsilon"));
     args.push(OsString::from("attach"));
     args.push(OsString::from("--stdio"));
     args.push(OsString::from("--autostart"));
+    Ok(args)
+}
+
+/// Build fail-closed `ssh` argv for a one-shot non-interactive remote command (always enforces
+/// `BatchMode=yes`, plus `IdentitiesOnly=yes` when a key is supplied).
+pub fn build_ssh_command_args(
+    host: &str,
+    opts: &SshConnectOptions,
+    remote_args: &[OsString],
+) -> SshResult<Vec<OsString>> {
+    if remote_args.is_empty() {
+        return Err(SshError::ConnectionFailed {
+            host: host.to_owned(),
+            reason: "remote SSH command must not be empty".to_owned(),
+        });
+    }
+    for arg in remote_args {
+        if arg.as_encoded_bytes().contains(&0) {
+            return Err(SshError::ConnectionFailed {
+                host: host.to_owned(),
+                reason: "remote SSH command argument must not contain NUL bytes".to_owned(),
+            });
+        }
+    }
+    let mut hardened = opts.clone();
+    hardened.batch_mode = true;
+    let mut args = build_ssh_prefix_args(host, &hardened)?;
+    args.extend(remote_args.iter().cloned());
     Ok(args)
 }
 
@@ -473,40 +520,24 @@ pub async fn connect_ssh_client_with_key(
     connect_ssh_client_with_options(host, explicit_key, None, None).await
 }
 
-/// Spawn fail-closed `ssh` attached to remote `epsilon attach --stdio --autostart` and return raw
-/// `(stdout, stdin, SshProcessHandle)` pipes for transport-agnostic bridging (ADR 0005, ADR 0024).
-pub async fn open_ssh_stdio_stream(
+async fn spawn_ssh_stdio_stream_args(
+    binary: &str,
     host: &str,
-    explicit_key: Option<&Path>,
-    port: Option<u16>,
-    user: Option<&str>,
+    args: &[OsString],
 ) -> SshResult<(
     tokio::process::ChildStdout,
     tokio::process::ChildStdin,
     SshProcessHandle,
 )> {
-    let binary = ssh_binary();
-    let identity_key = resolve_ssh_key(explicit_key);
-    let batch_mode = identity_key.is_some() || is_real_ssh_binary(&binary);
-    let args = build_ssh_args(
-        host,
-        &SshConnectOptions {
-            identity_key,
-            batch_mode,
-            port,
-            user: user.map(str::to_owned),
-        },
-    )?;
-
-    let mut cmd = Command::new(&binary);
-    cmd.args(&args)
+    let mut cmd = Command::new(binary);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|source| SshError::Spawn {
-        binary: binary.clone(),
+        binary: binary.to_owned(),
         source,
     })?;
 
@@ -566,15 +597,42 @@ pub async fn open_ssh_stdio_stream(
     ))
 }
 
-/// Spawn fail-closed `ssh` with optional explicit identity key, TCP port (`-p`), and remote user
-/// (`-l`), emitting all options strictly before `-- <host>` (ADR 0005, ADR 0018, ADR 0019, PR-08).
-pub async fn connect_ssh_client_with_options(
+/// Spawn fail-closed `ssh` attached to remote `epsilon attach --stdio --autostart` and return raw
+/// `(stdout, stdin, SshProcessHandle)` pipes for transport-agnostic bridging (ADR 0005, ADR 0024).
+pub async fn open_ssh_stdio_stream(
     host: &str,
     explicit_key: Option<&Path>,
     port: Option<u16>,
     user: Option<&str>,
-) -> SshResult<ConnectedClient> {
-    let (stdout, stdin, ssh_handle) = open_ssh_stdio_stream(host, explicit_key, port, user).await?;
+) -> SshResult<(
+    tokio::process::ChildStdout,
+    tokio::process::ChildStdin,
+    SshProcessHandle,
+)> {
+    let binary = ssh_binary();
+    let identity_key = resolve_ssh_key(explicit_key);
+    let batch_mode = identity_key.is_some() || is_real_ssh_binary(&binary);
+    let args = build_ssh_args(
+        host,
+        &SshConnectOptions {
+            identity_key,
+            batch_mode,
+            port,
+            user: user.map(str::to_owned),
+        },
+    )?;
+
+    spawn_ssh_stdio_stream_args(&binary, host, &args).await
+}
+
+async fn spawn_and_ping_ssh_attach(
+    binary: &str,
+    host: &str,
+    args: &[OsString],
+) -> Result<ConnectedClient, (SshError, Option<i32>)> {
+    let (stdout, stdin, ssh_handle) = spawn_ssh_stdio_stream_args(binary, host, args)
+        .await
+        .map_err(|err| (err, None))?;
     let client = RpcClient::connect_io(stdout, stdin);
     let mut connected = ConnectedClient {
         client,
@@ -586,16 +644,187 @@ pub async fn connect_ssh_client_with_options(
     // Confirm remote daemon attachment is live before returning so invalid hosts or missing
     // remote binaries fail closed immediately with captured stderr.
     if let Err(err) = connected.client.call("daemon.ping", json!({})).await {
-        // Give the stderr reader a brief tick to capture any exit message from ssh.
+        let exit_code = if let Some(ref mut handle) = connected.ssh_handle {
+            match tokio::time::timeout(Duration::from_millis(100), handle.child.wait()).await {
+                Ok(Ok(status)) => status.code(),
+                _ => handle
+                    .child
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .and_then(|status| status.code()),
+            }
+        } else {
+            None
+        };
+        // Give the stderr reader a brief tick to capture any final exit message from ssh.
         tokio::time::sleep(Duration::from_millis(20)).await;
         let detail = connected.diagnose_disconnect();
-        return Err(SshError::ConnectionFailed {
-            host: host.to_owned(),
-            reason: format!("{err} ({detail})"),
-        });
+        return Err((
+            SshError::ConnectionFailed {
+                host: host.to_owned(),
+                reason: format!("{err} ({detail})"),
+            },
+            exit_code,
+        ));
     }
 
     Ok(connected)
+}
+
+/// Spawn fail-closed `ssh` with optional explicit identity key, TCP port (`-p`), and remote user
+/// (`-l`), emitting all options strictly before `-- <host>` (ADR 0005, ADR 0018, ADR 0019, PR-08).
+///
+/// If the initial shell-free `epsilon attach --stdio --autostart` exits with status `127`
+/// (`command not found` on minimal non-interactive SSH `$PATH`), retries once using the fixed
+/// constant Nix-profile PATH fallback command ([`SSH_ATTACH_NIX_PATH_FALLBACK_CMD`]).
+pub async fn connect_ssh_client_with_options(
+    host: &str,
+    explicit_key: Option<&Path>,
+    port: Option<u16>,
+    user: Option<&str>,
+) -> SshResult<ConnectedClient> {
+    let binary = ssh_binary();
+    let identity_key = resolve_ssh_key(explicit_key);
+    let batch_mode = identity_key.is_some() || is_real_ssh_binary(&binary);
+    let opts = SshConnectOptions {
+        identity_key,
+        batch_mode,
+        port,
+        user: user.map(str::to_owned),
+    };
+    let args = build_ssh_args(host, &opts)?;
+
+    match spawn_and_ping_ssh_attach(&binary, host, &args).await {
+        Ok(connected) => Ok(connected),
+        Err((first_err, exit_code)) => {
+            if !should_retry_ssh_attach_with_nix_path(exit_code) {
+                return Err(first_err);
+            }
+            debug!(
+                host = %host,
+                "remote `epsilon attach` exited 127; retrying once with Nix-profile PATH fallback"
+            );
+            let mut fallback_args = build_ssh_prefix_args(host, &opts)?;
+            fallback_args.push(OsString::from(SSH_ATTACH_NIX_PATH_FALLBACK_CMD));
+            spawn_and_ping_ssh_attach(&binary, host, &fallback_args)
+                .await
+                .map_err(|(err, _)| err)
+        }
+    }
+}
+
+/// Captured output of a fail-closed one-shot SSH subprocess execution.
+#[derive(Debug, Clone)]
+pub struct SshCommandOutput {
+    pub status_code: Option<i32>,
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Execute a one-shot non-interactive SSH command with optional stdin bytes streamed directly to
+/// the remote process pipe without ever logging stdin contents (`PR-08`, ADR 0018).
+pub async fn run_ssh_command_with_stdin(
+    host: &str,
+    explicit_key: Option<&Path>,
+    port: Option<u16>,
+    user: Option<&str>,
+    remote_args: &[OsString],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> SshResult<SshCommandOutput> {
+    let binary = ssh_binary();
+    let identity_key = resolve_ssh_key(explicit_key);
+    let opts = SshConnectOptions {
+        identity_key,
+        batch_mode: true,
+        port,
+        user: user.map(str::to_owned),
+    };
+    let args = build_ssh_command_args(host, &opts, remote_args)?;
+
+    let mut cmd = Command::new(&binary);
+    cmd.args(&args)
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|source| SshError::Spawn {
+        binary: binary.clone(),
+        source,
+    })?;
+
+    let mut child_stdin = child.stdin.take();
+    let mut child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| SshError::ConnectionFailed {
+            host: host.to_owned(),
+            reason: "failed to capture ssh stdout pipe".to_owned(),
+        })?;
+    let mut child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| SshError::ConnectionFailed {
+            host: host.to_owned(),
+            reason: "failed to capture ssh stderr pipe".to_owned(),
+        })?;
+
+    let stdin_payload = stdin_bytes.map(|b| b.to_vec());
+    let io_future = async move {
+        let write_fut = async move {
+            if let (Some(mut pipe), Some(bytes)) = (child_stdin.take(), stdin_payload) {
+                pipe.write_all(&bytes).await?;
+                pipe.shutdown().await?;
+            }
+            io::Result::Ok(())
+        };
+        let stdout_fut = async move {
+            let mut buf = Vec::new();
+            child_stdout.read_to_end(&mut buf).await?;
+            io::Result::Ok(buf)
+        };
+        let stderr_fut = async move {
+            let mut buf = Vec::new();
+            child_stderr.read_to_end(&mut buf).await?;
+            io::Result::Ok(buf)
+        };
+
+        let (write_res, stdout_res, stderr_res) = tokio::join!(write_fut, stdout_fut, stderr_fut);
+        let status = child.wait().await?;
+        // Ignore BrokenPipe on stdin when remote exited early so callers see the real remote stderr.
+        if let Err(err) = write_res
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(err);
+        }
+        let stdout = String::from_utf8_lossy(&stdout_res?).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_res?).into_owned();
+        Ok(SshCommandOutput {
+            status_code: status.code(),
+            success: status.success(),
+            stdout,
+            stderr,
+        })
+    };
+
+    match tokio::time::timeout(timeout, io_future).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(err)) => Err(SshError::ConnectionFailed {
+            host: host.to_owned(),
+            reason: format!("SSH command I/O failed: {err}"),
+        }),
+        Err(_) => Err(SshError::ConnectionFailed {
+            host: host.to_owned(),
+            reason: format!("SSH command timed out after {}s", timeout.as_secs()),
+        }),
+    }
 }
 
 /// Pluggable async connector seam used by [`ReconnectingTransport`].
@@ -1197,6 +1426,7 @@ fn daemon_summary_to_meta(summary: &epsilon_daemon::SessionSummary) -> SessionMe
         swarm_id: summary.swarm_id.clone(),
         agent_name: summary.agent_name.clone(),
         is_reflector: false,
+        direnv_mode: summary.direnv_mode,
     }
 }
 
@@ -1456,6 +1686,85 @@ mod tests {
                     user: Some("ops".to_owned()),
                     ..SshConnectOptions::default()
                 }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn exit_127_retry_predicate_only_triggers_on_status_127() {
+        assert!(should_retry_ssh_attach_with_nix_path(Some(127)));
+        assert!(!should_retry_ssh_attach_with_nix_path(Some(0)));
+        assert!(!should_retry_ssh_attach_with_nix_path(Some(1)));
+        assert!(!should_retry_ssh_attach_with_nix_path(Some(255)));
+        assert!(!should_retry_ssh_attach_with_nix_path(None));
+        assert!(SSH_ATTACH_NIX_PATH_FALLBACK_CMD.contains("$HOME/.nix-profile/bin"));
+        assert!(SSH_ATTACH_NIX_PATH_FALLBACK_CMD.contains("/nix/var/nix/profiles/default/bin"));
+        assert!(SSH_ATTACH_NIX_PATH_FALLBACK_CMD.contains("/run/current-system/sw/bin"));
+        assert!(
+            SSH_ATTACH_NIX_PATH_FALLBACK_CMD.contains("exec epsilon attach --stdio --autostart")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_ssh_command_args_enforces_batch_mode_and_identities_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("id_test");
+        fs::write(&key_path, "dummy-key").expect("write key");
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        let args = build_ssh_command_args(
+            "vm.example.com",
+            &SshConnectOptions {
+                identity_key: Some(key_path.clone()),
+                batch_mode: false,
+                port: Some(2222),
+                user: Some("ops".to_owned()),
+            },
+            &[
+                OsString::from("sh"),
+                OsString::from("-s"),
+                OsString::from("--"),
+                OsString::from("github:example/epsilon"),
+            ],
+        )
+        .expect("build one-shot ssh args");
+
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("-T"),
+                OsString::from("-o"),
+                OsString::from("BatchMode=yes"),
+                OsString::from("-o"),
+                OsString::from("IdentitiesOnly=yes"),
+                OsString::from("-i"),
+                key_path.as_os_str().to_os_string(),
+                OsString::from("-p"),
+                OsString::from("2222"),
+                OsString::from("-l"),
+                OsString::from("ops"),
+                OsString::from("--"),
+                OsString::from("vm.example.com"),
+                OsString::from("sh"),
+                OsString::from("-s"),
+                OsString::from("--"),
+                OsString::from("github:example/epsilon"),
+            ]
+        );
+
+        // Empty remote args and NUL bytes fail closed.
+        assert!(
+            build_ssh_command_args("vm.example.com", &SshConnectOptions::default(), &[]).is_err()
+        );
+        assert!(
+            build_ssh_command_args(
+                "vm.example.com",
+                &SshConnectOptions::default(),
+                &[OsString::from("bad\0arg")]
             )
             .is_err()
         );

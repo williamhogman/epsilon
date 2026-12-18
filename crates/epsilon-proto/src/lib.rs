@@ -62,8 +62,8 @@ pub use mesh::{
 };
 pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
 pub use project::{
-    MAX_PROJECT_SLUG_LEN, ProjectRecord, ProjectSlug, ProjectSlugResolution, RemoteProjectSummary,
-    TokenBudget,
+    DirenvMode, MAX_PROJECT_SLUG_LEN, ProjectRecord, ProjectSlug, ProjectSlugResolution,
+    RemoteProjectSummary, TokenBudget,
 };
 pub use reflection::{
     DEFAULT_TELEMETRY_QUERY_LIMIT, MAX_FINDING_CATEGORY_LEN, MAX_FINDING_EVIDENCE_BYTES,

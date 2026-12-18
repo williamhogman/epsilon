@@ -82,6 +82,7 @@ mod tests {
             swarm_id: None,
             agent_name: None,
             is_reflector: false,
+            direnv_mode: None,
         }
     }
 
@@ -2066,6 +2067,7 @@ mod tests {
                     mcp_config_path: None,
                     skills_paths: vec![],
                     reflection_policy: epsilon_proto::ReflectionPolicy::default(),
+                    direnv_mode: None,
                     created_at_ms: 1,
                     updated_at_ms: 2,
                 }]
@@ -2665,6 +2667,7 @@ mod tests {
                         mcp_config_path: None,
                         skills_paths: vec![],
                         reflection_policy: epsilon_proto::ReflectionPolicy::default(),
+                        direnv_mode: None,
                         created_at_ms: 1,
                         updated_at_ms: 2,
                     }],
@@ -2698,6 +2701,7 @@ mod tests {
                         mcp_config_path: None,
                         skills_paths: vec![],
                         reflection_policy: epsilon_proto::ReflectionPolicy::default(),
+                        direnv_mode: None,
                         created_at_ms: 1,
                         updated_at_ms: 2,
                     }],
@@ -3771,6 +3775,7 @@ mod tests {
                         mcp_config_path: None,
                         skills_paths: vec![],
                         reflection_policy: epsilon_proto::ReflectionPolicy::default(),
+                        direnv_mode: None,
                         created_at_ms: 10,
                         updated_at_ms: 20,
                     }],
@@ -5357,6 +5362,7 @@ mod tests {
                         mcp_config_path: None,
                         skills_paths: vec![],
                         reflection_policy: epsilon_proto::ReflectionPolicy::default(),
+                        direnv_mode: None,
                         created_at_ms: 1,
                         updated_at_ms: 1,
                     }],
@@ -5390,6 +5396,7 @@ mod tests {
                         mcp_config_path: None,
                         skills_paths: vec![],
                         reflection_policy: epsilon_proto::ReflectionPolicy::default(),
+                        direnv_mode: None,
                         created_at_ms: 2,
                         updated_at_ms: 2,
                     }],

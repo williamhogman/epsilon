@@ -4,6 +4,7 @@ mod args;
 mod board_v2;
 mod daemon;
 mod gemini;
+pub mod service;
 mod session;
 mod swarm;
 mod transfer;
@@ -18,7 +19,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
-use epsilon_proto::{SessionId, SwarmId};
+use epsilon_proto::{DirenvMode, SessionId, SwarmId};
 use epsilon_web::WebServerError;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -26,8 +27,8 @@ use thiserror::Error;
 pub use self::args::*;
 pub use self::swarm::format_swarm_tree;
 pub use crate::connect::{
-    ENV_EPSILON_AGENT, ENV_EPSILON_IROH_PORT, ENV_EPSILON_IROH_RELAY, ENV_EPSILON_NODE,
-    ENV_EPSILON_SESSION, ENV_EPSILON_SWARM,
+    ENV_EPSILON_AGENT, ENV_EPSILON_DIRENV, ENV_EPSILON_IROH_PORT, ENV_EPSILON_IROH_RELAY,
+    ENV_EPSILON_NODE, ENV_EPSILON_SESSION, ENV_EPSILON_SWARM,
 };
 
 use self::board_v2::run_board_v2_command;
@@ -137,6 +138,11 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
                         "`--iroh-port` cannot be combined with `epsilon daemon status`".to_owned(),
                     ));
                 }
+                if args.direnv.is_some() {
+                    return Err(CliError::Usage(
+                        "`--direnv` cannot be combined with `epsilon daemon status`".to_owned(),
+                    ));
+                }
                 let conn = transport.connect().await?;
                 let info = conn.client().call("daemon.info", json!({})).await?;
                 if status_args.json {
@@ -163,7 +169,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             if !matches!(args.action, Some(DaemonAction::Status(_))) {
                 transport.require_local("daemon")?;
             }
-            run_daemon_command(&endpoints, args).await
+            run_daemon_command(&endpoints, cli.sock.as_deref(), args).await
         }
         Some(Commands::Attach(args)) => {
             transport.require_local("attach")?;
@@ -457,6 +463,103 @@ pub(crate) fn resolve_upgrade_iroh_relay_from(
         return parse_iroh_relay_arg(raw);
     }
     Ok(epsilon_bus::RelayConfig::PublicDefault)
+}
+
+/// Pure deterministic resolution for live `epsilon daemon` `direnv` mode:
+/// explicit `--direnv` > non-empty `$EPSILON_DIRENV` > `DirenvMode::Auto`.
+pub(crate) fn resolve_daemon_direnv_mode_from(
+    cli_mode: Option<DirenvMode>,
+    env_mode: Option<&str>,
+) -> CliResult<DirenvMode> {
+    if let Some(mode) = cli_mode {
+        return Ok(mode);
+    }
+    if let Some(raw) = env_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        return DirenvMode::parse(raw).map_err(CliError::Usage);
+    }
+    Ok(DirenvMode::Auto)
+}
+
+fn resolve_daemon_direnv_mode(cli_mode: Option<DirenvMode>) -> CliResult<DirenvMode> {
+    let env_mode = non_empty_env_string(ENV_EPSILON_DIRENV);
+    resolve_daemon_direnv_mode_from(cli_mode, env_mode.as_deref())
+}
+
+/// Pure deterministic resolution for `epsilon daemon upgrade` `direnv` mode:
+/// explicit `--direnv` > non-empty `$EPSILON_DIRENV` > running daemon `direnv_mode` > `DirenvMode::Auto`.
+pub(crate) fn resolve_upgrade_direnv_mode_from(
+    cli_mode: Option<DirenvMode>,
+    env_mode: Option<&str>,
+    running_daemon_mode: Option<&str>,
+) -> CliResult<DirenvMode> {
+    if let Some(mode) = cli_mode {
+        return Ok(mode);
+    }
+    if let Some(raw) = env_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        return DirenvMode::parse(raw).map_err(CliError::Usage);
+    }
+    if let Some(raw) = running_daemon_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        return DirenvMode::parse(raw).map_err(CliError::Usage);
+    }
+    Ok(DirenvMode::Auto)
+}
+
+/// Pure deterministic resolution for live `epsilon daemon` `iroh` UDP bind port:
+/// explicit `--iroh-port` > non-empty `$EPSILON_IROH_PORT` > `None`.
+pub(crate) fn resolve_daemon_iroh_port_from(
+    cli_port: Option<u16>,
+    env_port: Option<&str>,
+) -> CliResult<Option<u16>> {
+    if let Some(port) = cli_port {
+        if port == 0 {
+            return Err(CliError::Usage(
+                "iroh port must be in 1..=65535 (0 is not allowed)".to_owned(),
+            ));
+        }
+        return Ok(Some(port));
+    }
+    if let Some(raw) = env_port.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_nonzero_port_arg(raw)
+            .map(Some)
+            .map_err(CliError::Usage);
+    }
+    Ok(None)
+}
+
+fn resolve_daemon_iroh_port(cli_port: Option<u16>) -> CliResult<Option<u16>> {
+    let env_port = non_empty_env_string(ENV_EPSILON_IROH_PORT);
+    resolve_daemon_iroh_port_from(cli_port, env_port.as_deref())
+}
+
+/// Pure deterministic resolution for `epsilon daemon upgrade` `iroh` UDP bind port:
+/// explicit `--iroh-port` > non-empty `$EPSILON_IROH_PORT` > running daemon `iroh_bind_port` > `None`.
+pub(crate) fn resolve_upgrade_iroh_port_from(
+    cli_port: Option<u16>,
+    env_port: Option<&str>,
+    running_daemon_port: Option<u16>,
+) -> CliResult<Option<u16>> {
+    if let Some(port) = cli_port {
+        if port == 0 {
+            return Err(CliError::Usage(
+                "iroh port must be in 1..=65535 (0 is not allowed)".to_owned(),
+            ));
+        }
+        return Ok(Some(port));
+    }
+    if let Some(raw) = env_port.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_nonzero_port_arg(raw)
+            .map(Some)
+            .map_err(CliError::Usage);
+    }
+    if let Some(port) = running_daemon_port {
+        if port == 0 {
+            return Err(CliError::Usage(
+                "running daemon reported invalid iroh_bind_port 0 (expected 1..=65535)".to_owned(),
+            ));
+        }
+        return Ok(Some(port));
+    }
+    Ok(None)
 }
 
 pub(crate) fn non_empty_env_string(var: &str) -> Option<String> {

@@ -2277,6 +2277,7 @@ async fn cli_ergonomics_board_tail_aliases_hyphen_post_task_list_and_status_tail
             env: BTreeMap::new(),
             wait_ms: None,
             background: true,
+            direnv_mode: None,
         })
         .await
         .expect("spawn done task");
@@ -2296,6 +2297,7 @@ async fn cli_ergonomics_board_tail_aliases_hyphen_post_task_list_and_status_tail
             env: BTreeMap::new(),
             wait_ms: None,
             background: true,
+            direnv_mode: None,
         })
         .await
         .expect("spawn running task");

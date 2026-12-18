@@ -1965,6 +1965,7 @@ async fn regression_must3_autobg_reuses_foreground_spill_log_and_honest_spill_fa
                 env: BTreeMap::new(),
                 wait_ms: Some(120),
                 background: false,
+                direnv_mode: None,
             },
             None,
         )
@@ -2017,6 +2018,7 @@ async fn regression_must3_autobg_reuses_foreground_spill_log_and_honest_spill_fa
                 env: BTreeMap::new(),
                 wait_ms: Some(30_000),
                 background: false,
+                direnv_mode: None,
             },
             None,
         )
@@ -3161,6 +3163,7 @@ async fn os_process_runner_prepends_exe_dir_to_path_and_preserves_req_env_path()
                 env: BTreeMap::new(),
                 wait_ms: Some(30_000),
                 background: false,
+                direnv_mode: None,
             },
             None,
         )
@@ -3202,6 +3205,7 @@ async fn os_process_runner_prepends_exe_dir_to_path_and_preserves_req_env_path()
                 env: BTreeMap::from([("PATH".to_owned(), explicit_path.clone())]),
                 wait_ms: Some(30_000),
                 background: false,
+                direnv_mode: None,
             },
             None,
         )
@@ -3247,6 +3251,7 @@ async fn os_process_runner_prepends_exe_dir_to_path_and_preserves_req_env_path()
                 env: BTreeMap::from([("PATH".to_owned(), leading_path)]),
                 wait_ms: Some(30_000),
                 background: false,
+                direnv_mode: None,
             },
             None,
         )
@@ -3277,6 +3282,7 @@ async fn os_process_runner_prepends_exe_dir_to_path_and_preserves_req_env_path()
                 env: BTreeMap::from([("PATH".to_owned(), explicit_path)]),
                 wait_ms: Some(30_000),
                 background: false,
+                direnv_mode: None,
             },
             None,
         )
@@ -3356,6 +3362,7 @@ async fn os_process_runner_resolves_bash_and_prepends_exe_dir_when_daemon_path_i
                 env: BTreeMap::new(),
                 wait_ms: Some(30_000),
                 background: false,
+                direnv_mode: None,
             },
             None,
         )
@@ -3413,6 +3420,7 @@ async fn default_bash_wait_is_120s_and_kill_task_suppresses_exit_wakeup() {
             env: BTreeMap::new(),
             wait_ms: None,
             background: true,
+            direnv_mode: None,
         })
         .await
         .expect("spawn sleep task");
@@ -3455,6 +3463,7 @@ async fn default_bash_wait_is_120s_and_kill_task_suppresses_exit_wakeup() {
             env: BTreeMap::new(),
             wait_ms: None,
             background: true,
+            direnv_mode: None,
         })
         .await
         .expect("spawn natural task");
@@ -3589,6 +3598,7 @@ async fn os_process_runner_rapid_kill_vs_exit_race_is_strictly_monotonic() {
                 env: BTreeMap::new(),
                 wait_ms: None,
                 background: true,
+                direnv_mode: None,
             })
             .await
             .expect("spawn race task");

@@ -451,6 +451,7 @@ mod tests {
                 swarm_id: None,
                 agent_name: None,
                 is_reflector: false,
+                direnv_mode: None,
             }),
         ));
         entries.push(make_entry(
@@ -561,6 +562,7 @@ mod tests {
                     swarm_id: None,
                     agent_name: None,
                     is_reflector: false,
+                    direnv_mode: None,
                 }),
             ),
             make_entry(

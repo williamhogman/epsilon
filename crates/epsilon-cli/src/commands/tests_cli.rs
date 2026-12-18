@@ -187,6 +187,8 @@ fn daemon_upgrade_detached_flags_worker_roundtrip_and_self_guard() {
         false,
         None,
         None,
+        None,
+        None,
         Some("sess-abc"),
         Some("- check ~/.epsilon/logs/upgrade.log"),
         Path::new("/tmp/upgrade.log"),
@@ -234,6 +236,8 @@ fn daemon_upgrade_detached_flags_worker_roundtrip_and_self_guard() {
         true,
         Some("gpt-5.4"),
         Some("https://relay.example.com/"),
+        Some(11204),
+        Some(epsilon_proto::DirenvMode::On),
         None,
         None,
         Path::new("/tmp/isolated-home/logs/upgrade.log"),
@@ -255,6 +259,8 @@ fn daemon_upgrade_detached_flags_worker_roundtrip_and_self_guard() {
                 assert!(w.force);
                 assert_eq!(w.model.as_deref(), Some("gpt-5.4"));
                 assert_eq!(w.iroh_relay.as_deref(), Some("https://relay.example.com/"));
+                assert_eq!(w.iroh_port, Some(11204));
+                assert_eq!(w.direnv, Some(epsilon_proto::DirenvMode::On));
                 assert!(w.revive_session.is_none());
             }
             other => panic!("expected DaemonAction::UpgradeWorker, got {other:?}"),
@@ -2253,6 +2259,7 @@ fn status_report_formats_canonical_inbox_projection_and_local_remote_flywheel() 
                     mcp_config_path: None,
                     skills_paths: vec![],
                     reflection_policy: ReflectionPolicy::OnAnomaly,
+                    direnv_mode: None,
                     created_at_ms: 1,
                     updated_at_ms: 1,
                 }],
@@ -2662,4 +2669,552 @@ fn cli_parses_swarm_archive_list_include_archived_and_session_list_include_syste
         },
         other => panic!("expected Commands::Session, got {other:?}"),
     }
+}
+
+#[test]
+fn cli_parses_daemon_install_and_uninstall_flags() {
+    let cli = parse_cli_from([
+        "epsilon",
+        "daemon",
+        "install",
+        "--service",
+        "system",
+        "--binary",
+        "/usr/local/bin/epsilon",
+        "--home",
+        "/var/lib/epsilon",
+        "--sock",
+        "/var/lib/epsilon/daemon.sock",
+        "--model",
+        "gemini-4-neon",
+        "--iroh-relay",
+        "local",
+        "--env-stdin",
+        "--force-env",
+        "--user",
+        "epsilon",
+        "--group",
+        "epsilon",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse daemon install");
+    assert_eq!(cli.home.as_deref(), Some(Path::new("/var/lib/epsilon")));
+    assert_eq!(
+        cli.sock.as_deref(),
+        Some(Path::new("/var/lib/epsilon/daemon.sock"))
+    );
+    match cli.command {
+        Some(Commands::Daemon(d)) => match d.action {
+            Some(DaemonAction::Install(inst)) => {
+                assert_eq!(inst.service, DaemonServiceScope::System);
+                assert_eq!(
+                    inst.binary.as_deref(),
+                    Some(Path::new("/usr/local/bin/epsilon"))
+                );
+                assert_eq!(inst.model.as_deref(), Some("gemini-4-neon"));
+                assert_eq!(inst.iroh_relay.as_deref(), Some("local"));
+                assert!(inst.env_stdin);
+                assert!(inst.env_file.is_none());
+                assert!(inst.force_env);
+                assert_eq!(inst.user.as_deref(), Some("epsilon"));
+                assert_eq!(inst.group.as_deref(), Some("epsilon"));
+                assert!(inst.dry_run);
+                assert!(inst.json);
+            }
+            other => panic!("expected DaemonAction::Install, got {other:?}"),
+        },
+        other => panic!("expected Commands::Daemon, got {other:?}"),
+    }
+
+    // `--env-file` and `--env-stdin` are mutually exclusive.
+    assert!(
+        parse_cli_from([
+            "epsilon",
+            "daemon",
+            "install",
+            "--env-file",
+            "/tmp/a.env",
+            "--env-stdin",
+        ])
+        .is_err()
+    );
+
+    let cli = parse_cli_from([
+        "epsilon",
+        "daemon",
+        "uninstall",
+        "--service",
+        "user",
+        "--purge-env",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse daemon uninstall");
+    match cli.command {
+        Some(Commands::Daemon(d)) => match d.action {
+            Some(DaemonAction::Uninstall(un)) => {
+                assert_eq!(un.service, DaemonServiceScope::User);
+                assert!(un.purge_env);
+                assert!(un.dry_run);
+                assert!(un.json);
+            }
+            other => panic!("expected DaemonAction::Uninstall, got {other:?}"),
+        },
+        other => panic!("expected Commands::Daemon, got {other:?}"),
+    }
+}
+
+#[test]
+fn cli_parses_mesh_bootstrap_local_and_remote_ssh_and_rejects_global_node() {
+    let local = parse_cli_from([
+        "epsilon",
+        "mesh",
+        "bootstrap",
+        "--local",
+        "--service",
+        "user",
+        "--iroh-relay",
+        "local",
+        "--strict-linger",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse mesh bootstrap --local");
+    match local.command {
+        Some(Commands::Mesh(m)) => match m.command {
+            crate::mesh::MeshCommands::Bootstrap(b) => {
+                assert!(b.local);
+                assert_eq!(b.service, DaemonServiceScope::User);
+                assert_eq!(b.iroh_relay.as_deref(), Some("local"));
+                assert!(b.strict_linger);
+                assert!(b.dry_run);
+                assert!(b.json);
+            }
+            other => panic!("expected MeshCommands::Bootstrap, got {other:?}"),
+        },
+        other => panic!("expected Commands::Mesh, got {other:?}"),
+    }
+
+    let remote = parse_cli_from([
+        "epsilon",
+        "--ssh",
+        "ops@vm.example.com",
+        "mesh",
+        "bootstrap",
+        "--flake",
+        "github:example/epsilon",
+        "--label",
+        "vm-01",
+        "--tier",
+        "dev-server",
+        "--can-enroll-ephemeral",
+        "--env-file",
+        "/tmp/secrets.env",
+        "--force-env",
+        "--ssh-port",
+        "2222",
+        "--json",
+    ])
+    .expect("parse mesh bootstrap --ssh");
+    assert_eq!(remote.ssh.as_deref(), Some("ops@vm.example.com"));
+    match remote.command {
+        Some(Commands::Mesh(m)) => match m.command {
+            crate::mesh::MeshCommands::Bootstrap(b) => {
+                assert!(!b.local);
+                assert_eq!(b.flake.as_deref(), Some("github:example/epsilon"));
+                assert_eq!(b.label.as_deref(), Some("vm-01"));
+                assert_eq!(b.tier, Some(crate::mesh::BootstrapTrustTierArg::DevServer));
+                assert!(b.can_enroll_ephemeral);
+                assert_eq!(b.env_file.as_deref(), Some(Path::new("/tmp/secrets.env")));
+                assert!(b.force_env);
+                assert_eq!(b.ssh_port, Some(2222));
+                assert!(b.json);
+            }
+            other => panic!("expected MeshCommands::Bootstrap, got {other:?}"),
+        },
+        other => panic!("expected Commands::Mesh, got {other:?}"),
+    }
+
+    // Fail-closed global `--node` rejection on strictly-local lifecycle commands.
+    let ep =
+        DaemonEndpoints::resolve_from(Some(Path::new("/tmp/epsilon-test-home")), None, None, None);
+    for (argv, subcmd) in [
+        (
+            vec!["epsilon", "--node", "dev", "daemon", "install"],
+            "daemon",
+        ),
+        (
+            vec!["epsilon", "--node", "dev", "daemon", "uninstall"],
+            "daemon",
+        ),
+        (
+            vec!["epsilon", "--node", "dev", "mesh", "bootstrap"],
+            "mesh bootstrap",
+        ),
+        (
+            vec!["epsilon", "--node", "dev", "mesh", "bootstrap", "--local"],
+            "mesh bootstrap",
+        ),
+    ] {
+        let cli = parse_cli_from(argv.clone()).expect("parse with --node");
+        let failed_closed = DaemonTransport::resolve_from(&cli, None, ep.clone(), true)
+            .and_then(|transport| transport.require_local(subcmd))
+            .is_err();
+        assert!(
+            failed_closed,
+            "expected global `--node` to fail closed for {argv:?}"
+        );
+    }
+
+    // Fail-closed `--ssh` rejection on `daemon install|uninstall`.
+    let ssh_cli = parse_cli_from(["epsilon", "--ssh", "vm.example.com", "daemon", "install"])
+        .expect("parse with --ssh");
+    let ssh_transport =
+        DaemonTransport::resolve_from(&ssh_cli, None, ep, true).expect("resolve --ssh");
+    assert!(ssh_transport.require_local("daemon").is_err());
+}
+
+#[test]
+fn cli_parses_direnv_and_iroh_port_flags_and_fails_closed_on_invalid_values() {
+    use epsilon_proto::DirenvMode;
+
+    // 1. `epsilon daemon` accepts `--direnv auto|on|off` and `--iroh-port 1..=65535`.
+    for (raw, expected) in [
+        ("auto", DirenvMode::Auto),
+        ("on", DirenvMode::On),
+        ("off", DirenvMode::Off),
+    ] {
+        let cli = parse_cli_from(["epsilon", "daemon", "--direnv", raw, "--iroh-port", "11204"])
+            .expect("parse daemon direnv + iroh-port");
+        match cli.command {
+            Some(Commands::Daemon(d)) => {
+                assert_eq!(d.direnv, Some(expected));
+                assert_eq!(d.iroh_port, Some(11204));
+            }
+            other => panic!("expected Daemon, got {other:?}"),
+        }
+    }
+    assert!(parse_cli_from(["epsilon", "daemon", "--direnv", "strict"]).is_err());
+    assert!(parse_cli_from(["epsilon", "daemon", "--iroh-port", "0"]).is_err());
+    assert!(parse_cli_from(["epsilon", "daemon", "--iroh-port", "65536"]).is_err());
+
+    // 2. `epsilon daemon install` & `epsilon daemon upgrade`.
+    let install = parse_cli_from([
+        "epsilon",
+        "daemon",
+        "install",
+        "--direnv",
+        "on",
+        "--iroh-port",
+        "11204",
+    ])
+    .expect("parse daemon install");
+    match install.command {
+        Some(Commands::Daemon(d)) => match d.action {
+            Some(DaemonAction::Install(inst)) => {
+                assert_eq!(inst.direnv, Some(DirenvMode::On));
+                assert_eq!(inst.iroh_port, Some(11204));
+            }
+            other => panic!("expected DaemonAction::Install, got {other:?}"),
+        },
+        other => panic!("expected Daemon, got {other:?}"),
+    }
+    assert!(parse_cli_from(["epsilon", "daemon", "install", "--direnv", "bad"]).is_err());
+    assert!(parse_cli_from(["epsilon", "daemon", "install", "--iroh-port", "0"]).is_err());
+
+    let upgrade = parse_cli_from([
+        "epsilon",
+        "daemon",
+        "upgrade",
+        "--direnv",
+        "off",
+        "--iroh-port",
+        "11205",
+    ])
+    .expect("parse daemon upgrade");
+    match upgrade.command {
+        Some(Commands::Daemon(d)) => match d.action {
+            Some(DaemonAction::Upgrade(up)) => {
+                assert_eq!(up.direnv, Some(DirenvMode::Off));
+                assert_eq!(up.iroh_port, Some(11205));
+            }
+            other => panic!("expected DaemonAction::Upgrade, got {other:?}"),
+        },
+        other => panic!("expected Daemon, got {other:?}"),
+    }
+    assert!(parse_cli_from(["epsilon", "daemon", "upgrade", "--iroh-port", "0"]).is_err());
+
+    // 3. `epsilon mesh bootstrap`.
+    let boot = parse_cli_from([
+        "epsilon",
+        "mesh",
+        "bootstrap",
+        "--local",
+        "--direnv",
+        "on",
+        "--iroh-port",
+        "11204",
+    ])
+    .expect("parse mesh bootstrap");
+    match boot.command {
+        Some(Commands::Mesh(m)) => match m.command {
+            crate::mesh::MeshCommands::Bootstrap(b) => {
+                assert_eq!(b.direnv, Some(DirenvMode::On));
+                assert_eq!(b.iroh_port, Some(11204));
+            }
+            other => panic!("expected MeshCommands::Bootstrap, got {other:?}"),
+        },
+        other => panic!("expected Mesh, got {other:?}"),
+    }
+    assert!(
+        parse_cli_from([
+            "epsilon",
+            "mesh",
+            "bootstrap",
+            "--local",
+            "--direnv",
+            "nope"
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_cli_from([
+            "epsilon",
+            "mesh",
+            "bootstrap",
+            "--local",
+            "--iroh-port",
+            "0"
+        ])
+        .is_err()
+    );
+
+    // 4. `epsilon run`, `epsilon tui`, `epsilon ssh`.
+    let run = parse_cli_from(["epsilon", "run", "--direnv", "on", "hello"]).expect("parse run");
+    match run.command {
+        Some(Commands::Run(r)) => assert_eq!(r.direnv, Some(DirenvMode::On)),
+        other => panic!("expected Run, got {other:?}"),
+    }
+    assert!(parse_cli_from(["epsilon", "run", "--direnv", "bogus", "hello"]).is_err());
+
+    let tui = parse_cli_from(["epsilon", "tui", "--direnv", "off"]).expect("parse tui");
+    match tui.command {
+        Some(Commands::Tui(t)) => assert_eq!(t.direnv, Some(DirenvMode::Off)),
+        other => panic!("expected Tui, got {other:?}"),
+    }
+    assert!(parse_cli_from(["epsilon", "tui", "--direnv", "bogus"]).is_err());
+
+    let ssh = parse_cli_from(["epsilon", "ssh", "devbox", "--direnv", "auto"]).expect("parse ssh");
+    match ssh.command {
+        Some(Commands::Ssh(s)) => assert_eq!(s.direnv, Some(DirenvMode::Auto)),
+        other => panic!("expected Ssh, got {other:?}"),
+    }
+    assert!(parse_cli_from(["epsilon", "ssh", "devbox", "--direnv", "bogus"]).is_err());
+
+    // 5. `epsilon project create` and `epsilon project update` (`--direnv` & `--clear-direnv`).
+    let proj_create = parse_cli_from([
+        "epsilon",
+        "project",
+        "create",
+        "demo",
+        "--repo",
+        "/tmp/demo",
+        "--direnv",
+        "on",
+    ])
+    .expect("parse project create");
+    match proj_create.command {
+        Some(Commands::Project(p)) => match p.command {
+            ProjectCommands::Create { direnv, .. } => assert_eq!(direnv, Some(DirenvMode::On)),
+            other => panic!("expected ProjectCommands::Create, got {other:?}"),
+        },
+        other => panic!("expected Project, got {other:?}"),
+    }
+    assert!(
+        parse_cli_from([
+            "epsilon",
+            "project",
+            "create",
+            "demo",
+            "--repo",
+            "/tmp/demo",
+            "--direnv",
+            "bad",
+        ])
+        .is_err()
+    );
+
+    let proj_update = parse_cli_from(["epsilon", "project", "update", "demo", "--direnv", "off"])
+        .expect("parse project update --direnv");
+    match proj_update.command {
+        Some(Commands::Project(p)) => match p.command {
+            ProjectCommands::Update {
+                direnv,
+                clear_direnv,
+                ..
+            } => {
+                assert_eq!(direnv, Some(DirenvMode::Off));
+                assert!(!clear_direnv);
+            }
+            other => panic!("expected ProjectCommands::Update, got {other:?}"),
+        },
+        other => panic!("expected Project, got {other:?}"),
+    }
+
+    let proj_clear = parse_cli_from(["epsilon", "project", "update", "demo", "--clear-direnv"])
+        .expect("parse project update --clear-direnv");
+    match proj_clear.command {
+        Some(Commands::Project(p)) => match p.command {
+            ProjectCommands::Update {
+                direnv,
+                clear_direnv,
+                ..
+            } => {
+                assert_eq!(direnv, None);
+                assert!(clear_direnv);
+            }
+            other => panic!("expected ProjectCommands::Update, got {other:?}"),
+        },
+        other => panic!("expected Project, got {other:?}"),
+    }
+    assert!(
+        parse_cli_from([
+            "epsilon",
+            "project",
+            "update",
+            "demo",
+            "--direnv",
+            "on",
+            "--clear-direnv",
+        ])
+        .is_err(),
+        "--direnv and --clear-direnv must conflict"
+    );
+
+    // 6. `epsilon swarm create`.
+    let swarm_create = parse_cli_from(["epsilon", "swarm", "create", "My Swarm", "--direnv", "on"])
+        .expect("parse swarm create");
+    match swarm_create.command {
+        Some(Commands::Swarm(s)) => match s.command {
+            SwarmCommands::Create { direnv, .. } => assert_eq!(direnv, Some(DirenvMode::On)),
+            other => panic!("expected SwarmCommands::Create, got {other:?}"),
+        },
+        other => panic!("expected Swarm, got {other:?}"),
+    }
+    assert!(
+        parse_cli_from([
+            "epsilon", "swarm", "create", "My Swarm", "--direnv", "invalid"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn daemon_direnv_and_iroh_port_resolution_and_status_formatting() {
+    use epsilon_proto::DirenvMode;
+
+    // Live daemon direnv precedence: CLI > env > auto; invalid env fails closed.
+    assert_eq!(
+        resolve_daemon_direnv_mode_from(None, None).unwrap(),
+        DirenvMode::Auto
+    );
+    assert_eq!(
+        resolve_daemon_direnv_mode_from(None, Some("on")).unwrap(),
+        DirenvMode::On
+    );
+    assert_eq!(
+        resolve_daemon_direnv_mode_from(Some(DirenvMode::Off), Some("invalid")).unwrap(),
+        DirenvMode::Off
+    );
+    assert!(resolve_daemon_direnv_mode_from(None, Some("invalid")).is_err());
+
+    // Upgrade direnv precedence: CLI > env > running daemon > auto.
+    assert_eq!(
+        resolve_upgrade_direnv_mode_from(None, None, Some("off")).unwrap(),
+        DirenvMode::Off
+    );
+    assert_eq!(
+        resolve_upgrade_direnv_mode_from(None, Some("on"), Some("off")).unwrap(),
+        DirenvMode::On
+    );
+    assert_eq!(
+        resolve_upgrade_direnv_mode_from(Some(DirenvMode::Auto), Some("on"), Some("off")).unwrap(),
+        DirenvMode::Auto
+    );
+    assert!(resolve_upgrade_direnv_mode_from(None, Some("bogus"), Some("off")).is_err());
+
+    // Live daemon iroh_port precedence: CLI > env > None; 0 / invalid fails closed.
+    assert_eq!(resolve_daemon_iroh_port_from(None, None).unwrap(), None);
+    assert_eq!(
+        resolve_daemon_iroh_port_from(None, Some("11204")).unwrap(),
+        Some(11204)
+    );
+    assert_eq!(
+        resolve_daemon_iroh_port_from(Some(11205), Some("11204")).unwrap(),
+        Some(11205)
+    );
+    assert!(resolve_daemon_iroh_port_from(Some(0), None).is_err());
+    assert!(resolve_daemon_iroh_port_from(None, Some("0")).is_err());
+    assert!(resolve_daemon_iroh_port_from(None, Some("not-a-port")).is_err());
+
+    // Upgrade iroh_port precedence: CLI > env > running daemon > None.
+    assert_eq!(
+        resolve_upgrade_iroh_port_from(None, None, Some(11204)).unwrap(),
+        Some(11204)
+    );
+    assert_eq!(
+        resolve_upgrade_iroh_port_from(None, Some("11206"), Some(11204)).unwrap(),
+        Some(11206)
+    );
+    assert_eq!(
+        resolve_upgrade_iroh_port_from(Some(11207), Some("11206"), Some(11204)).unwrap(),
+        Some(11207)
+    );
+    assert!(resolve_upgrade_iroh_port_from(None, None, Some(0)).is_err());
+
+    // `format_daemon_status_human` displays `direnv_mode`, `direnv_available`, and optional `iroh_bind_port`.
+    let with_port = super::daemon::format_daemon_status_human(&serde_json::json!({
+        "pid": 1001,
+        "socket_path": "/tmp/eps/daemon.sock",
+        "home_dir": "/tmp/eps",
+        "default_model": "gemini-4-neon",
+        "iroh_relay_mode": "public",
+        "iroh_bind_port": 11204,
+        "direnv_mode": "on",
+        "direnv_available": true,
+        "draining": false,
+        "sessions_count": 0,
+        "swarms_count": 0,
+        "active_turns": 0,
+        "running_tasks": 0
+    }));
+    assert!(with_port.contains("iroh_bind_port:  11204"), "{with_port}");
+    assert!(with_port.contains("direnv_mode:     on"), "{with_port}");
+    assert!(with_port.contains("direnv_available: true"), "{with_port}");
+
+    let without_port = super::daemon::format_daemon_status_human(&serde_json::json!({
+        "pid": 1002,
+        "socket_path": "/tmp/eps/daemon.sock",
+        "home_dir": "/tmp/eps",
+        "default_model": "gemini-4-neon",
+        "iroh_relay_mode": "public",
+        "iroh_bind_port": null,
+        "direnv_mode": "auto",
+        "direnv_available": false,
+        "draining": false,
+        "sessions_count": 0,
+        "swarms_count": 0,
+        "active_turns": 0,
+        "running_tasks": 0
+    }));
+    assert!(!without_port.contains("iroh_bind_port"), "{without_port}");
+    assert!(
+        without_port.contains("direnv_mode:     auto"),
+        "{without_port}"
+    );
+    assert!(
+        without_port.contains("direnv_available: false"),
+        "{without_port}"
+    );
 }

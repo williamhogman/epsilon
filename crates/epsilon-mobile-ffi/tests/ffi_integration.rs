@@ -1447,6 +1447,7 @@ fn make_test_project(slug: &str, title: &str) -> ProjectRecord {
         mcp_config_path: None,
         skills_paths: Vec::new(),
         reflection_policy: ReflectionPolicy::Off,
+        direnv_mode: None,
         created_at_ms: 1_000,
         updated_at_ms: 2_000,
     }
