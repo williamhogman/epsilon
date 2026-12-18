@@ -125,6 +125,10 @@ impl DaemonState {
             "active_turns": active_turns,
             "running_tasks": running_tasks,
             "iroh_relay_mode": self.config.iroh_relay_config.mode_str(),
+            "daemon_version": env!("CARGO_PKG_VERSION"),
+            "rpc_protocol_version": epsilon_proto::RPC_PROTOCOL_VERSION_CURRENT,
+            "rpc_protocol_min": epsilon_proto::RPC_PROTOCOL_VERSION_MIN,
+            "capabilities": epsilon_bus::DEFAULT_NODE_CAPABILITIES,
         }))
     }
 
@@ -146,7 +150,9 @@ impl DaemonState {
             }
             self.resume_paused_sessions().await;
             if let Some(transport) = self.iroh_transport().await {
-                self.spawn_iroh_inbound_supervisor(transport);
+                self.spawn_iroh_inbound_supervisor(Arc::clone(&transport));
+                self.spawn_iroh_rpc_stream_acceptor(Arc::clone(&transport));
+                self.spawn_iroh_endpoint_refresh_tasks(transport);
             }
             self.drain_notify.notify_waiters();
             let active_turns = self.active_drivers_count().await;

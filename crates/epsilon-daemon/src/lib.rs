@@ -9,6 +9,7 @@ pub mod card_rpc;
 pub mod client;
 pub mod events;
 pub mod layers_rpc;
+pub mod mesh_authz;
 pub mod mesh_dispatch;
 pub mod mesh_gateway;
 pub mod mesh_rpc;
@@ -23,6 +24,10 @@ pub mod transfer;
 pub use bus_rpc::{DEFAULT_RENDEZVOUS_ANNOUNCE_TTL_MS, MAX_JOIN_CERT_TTL_MS};
 pub use client::{RpcClient, RpcClientError, RpcClientResult};
 pub use events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription, scope_matches};
+pub use mesh_authz::{
+    EventFilterPolicy, MAX_REMOTE_SUBS_GLOBAL, MAX_REMOTE_SUBS_PER_PEER, RemoteSubscriptionGuard,
+    RemoteSubscriptionTracker, RpcCallerContext, VerifiedMeshPeer,
+};
 pub use mesh_dispatch::DEFAULT_REMOTE_KILL_ACK_TIMEOUT_MS;
 pub use mesh_gateway::{
     DEFAULT_GATEWAY_SNAPSHOT_TIMEOUT_MS, DEFAULT_RPC_PROXY_TIMEOUT_MS, MAX_RPC_PROXY_TIMEOUT_MS,
@@ -42,13 +47,14 @@ pub use provider::{
 };
 pub use server::{
     DaemonError, DaemonResult, DaemonServer, RunningDaemon, ShutdownHandle, serve_stream,
+    serve_stream_with_caller,
 };
 pub use state::{
     DEFAULT_AUTO_COMPACT_KEEP_RECENT, DEFAULT_AUTO_COMPACT_PROMPT_TOKENS,
     DEFAULT_COMPACT_KEEP_RECENT, DEFAULT_DRAIN_TIMEOUT_MS, DEFAULT_MODEL_NAME,
     DEFAULT_SCHEDULER_TICK_MS, DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonState, DrainReviveEntry,
     DrainReviveManifest, DrainReviveWork, MAX_GEMINI_FILE_UPLOAD_BYTES, SessionSummary,
-    error_codes, map_core_err, project_key_for_workspace,
+    error_codes, map_core_err, mesh_rpc_error, project_key_for_workspace,
 };
 pub use transfer::{
     DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_CHUNK_BYTES, DEFAULT_TRANSFER_IDLE_TIMEOUT_MS,

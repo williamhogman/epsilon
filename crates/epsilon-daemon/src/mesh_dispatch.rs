@@ -1082,14 +1082,42 @@ impl DaemonState {
         if let Ok(InboxTargetNode::Remote(peer)) = self
             .resolve_inbox_target_node(params.peer_id.as_deref(), params.node.as_deref())
             .await
-            && let Some(ssh_host) = resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
         {
-            match build_remote_card_triage_ssh_cmd(&recorded) {
-                Ok(remote_cmd) => match run_remote_ssh_json_command(&ssh_host, &remote_cmd).await {
-                    Ok(_) => remote_forwarded = true,
-                    Err(err) => remote_forward_error = Some(err.message),
-                },
-                Err(err) => remote_forward_error = Some(err.message),
+            // Native mesh-first iroh `/epsilon/rpc/1` forwarding (ADR 0024): omit `peer_id`/`node`
+            // so the remote daemon executes strictly locally (`SEC-10` anti-hop).
+            let mut remote_triage_params = json!({
+                "card_id": recorded.card_id,
+                "actor": recorded.actor,
+                "wake_on_activity": recorded.wake_on_activity,
+            });
+            if let Some(until) = recorded.snoozed_until_ms
+                && let Some(obj) = remote_triage_params.as_object_mut()
+            {
+                obj.insert("snoozed_until_ms".to_owned(), json!(until));
+            }
+            match self
+                .call_remote_mesh_rpc(&peer.peer_id, "inbox.triage", remote_triage_params)
+                .await
+            {
+                Ok(_) => remote_forwarded = true,
+                Err(iroh_err) => {
+                    if crate::mesh_gateway::is_mesh_transport_fallback_error(&iroh_err)
+                        && let Some(ssh_host) =
+                            resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
+                    {
+                        match build_remote_card_triage_ssh_cmd(&recorded) {
+                            Ok(remote_cmd) => {
+                                match run_remote_ssh_json_command(&ssh_host, &remote_cmd).await {
+                                    Ok(_) => remote_forwarded = true,
+                                    Err(err) => remote_forward_error = Some(err.message),
+                                }
+                            }
+                            Err(err) => remote_forward_error = Some(err.message),
+                        }
+                    } else {
+                        remote_forward_error = Some(iroh_err.message);
+                    }
+                }
             }
         }
 
@@ -1200,33 +1228,89 @@ impl DaemonState {
                 self.rpc_card_respond(card_params).await
             }
             InboxTargetNode::Remote(peer) => {
-                let Some(ssh_host) = resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
-                else {
-                    return Err(RpcError::new(
-                        error_codes::INVALID_STATE,
-                        format!(
-                            "cannot route inbox.respond to remote peer '{}' ({}): no ssh_host configured on peer (tag peer with 'ssh_host=<host>', pass 'ssh_host', or run `epsilon --ssh <host> card respond ...` directly)",
-                            peer.label, peer.peer_id
-                        ),
-                    ));
+                // Native mesh-first iroh `/epsilon/rpc/1` routing (ADR 0024): call `card.respond`
+                // directly when `swarm_id` is known, or local `inbox.respond` (with `peer_id`/`node`
+                // omitted — `SEC-10` anti-hop) when the remote node must resolve `swarm_id`.
+                let (remote_method, mut remote_params) = if let Some(ref sw) = swarm_id {
+                    (
+                        "card.respond",
+                        json!({
+                            "swarm_id": sw,
+                            "card_id": card_id,
+                            "from": from,
+                            "selected_choices": selected_choices,
+                        }),
+                    )
+                } else {
+                    (
+                        "inbox.respond",
+                        json!({
+                            "card_id": card_id,
+                            "from": from,
+                            "selected_choices": selected_choices,
+                        }),
+                    )
                 };
-                let remote_cmd = build_remote_card_respond_ssh_cmd(
-                    &card_id,
-                    swarm_id.as_ref().map(SwarmId::as_str),
-                    &from,
-                    delegated_by.as_deref(),
-                    &selected_choices,
-                    action.as_deref(),
-                    text.as_deref(),
-                    params.next_state,
-                    params.data_json.as_ref(),
-                )?;
-                let remote_val = run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
-                Ok(json!({
-                    "routed_peer_id": peer.peer_id,
-                    "routed_node_label": peer.label,
-                    "remote_result": remote_val,
-                }))
+                if let Some(obj) = remote_params.as_object_mut() {
+                    if let Some(ref act) = action {
+                        obj.insert("action".to_owned(), Value::String(act.clone()));
+                    }
+                    if let Some(ref txt) = text {
+                        obj.insert("text".to_owned(), Value::String(txt.clone()));
+                    }
+                    if let Some(ref dj) = params.data_json {
+                        obj.insert("data_json".to_owned(), dj.clone());
+                    }
+                    if let Some(ns) = params.next_state {
+                        obj.insert("next_state".to_owned(), json!(ns));
+                    }
+                    if let Some(u) = params.urgent {
+                        obj.insert("urgent".to_owned(), Value::Bool(u));
+                    }
+                    if let Some(ref db) = delegated_by {
+                        obj.insert("delegated_by".to_owned(), Value::String(db.clone()));
+                    }
+                }
+
+                match self
+                    .call_remote_mesh_rpc(&peer.peer_id, remote_method, remote_params)
+                    .await
+                {
+                    Ok(remote_val) => Ok(json!({
+                        "routed_peer_id": peer.peer_id,
+                        "routed_node_label": peer.label,
+                        "transport": "iroh",
+                        "remote_result": remote_val,
+                    })),
+                    Err(iroh_err) => {
+                        if crate::mesh_gateway::is_mesh_transport_fallback_error(&iroh_err)
+                            && let Some(ssh_host) =
+                                resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
+                        {
+                            let remote_cmd = build_remote_card_respond_ssh_cmd(
+                                &card_id,
+                                swarm_id.as_ref().map(SwarmId::as_str),
+                                &from,
+                                delegated_by.as_deref(),
+                                &selected_choices,
+                                action.as_deref(),
+                                text.as_deref(),
+                                params.next_state,
+                                params.data_json.as_ref(),
+                            )?;
+                            let remote_val =
+                                run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
+                            Ok(json!({
+                                "routed_peer_id": peer.peer_id,
+                                "routed_node_label": peer.label,
+                                "transport": "ssh",
+                                "remote_result": remote_val,
+                            }))
+                        } else {
+                            Err(iroh_err)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1253,23 +1337,44 @@ impl DaemonState {
             .resolve_inbox_target_node(params.peer_id.as_deref(), params.node.as_deref())
             .await?
         {
-            let Some(ssh_host) = resolve_peer_ssh_host(&peer, params.ssh_host.as_deref()) else {
-                return Err(RpcError::new(
-                    error_codes::INVALID_STATE,
-                    format!(
-                        "cannot route inbox.approve to remote peer '{}' ({}): no ssh_host configured on peer (tag peer with 'ssh_host=<host>', pass 'ssh_host', or run `epsilon --ssh <host> inbox approve {}` directly)",
-                        peer.label, peer.peer_id, params.approval_id
-                    ),
-                ));
+            // Native mesh-first iroh `/epsilon/rpc/1` routing (ADR 0024): omit `peer_id`/`node`
+            // so the remote daemon executes strictly locally (`SEC-10` anti-hop).
+            let remote_params = json!({
+                "approval_id": params.approval_id,
+                "mode": mode_str,
+            });
+            return match self
+                .call_remote_mesh_rpc(&peer.peer_id, "inbox.approve", remote_params)
+                .await
+            {
+                Ok(remote_val) => Ok(json!({
+                    "routed_peer_id": peer.peer_id,
+                    "routed_node_label": peer.label,
+                    "transport": "iroh",
+                    "remote_result": remote_val,
+                })),
+                Err(iroh_err) => {
+                    if crate::mesh_gateway::is_mesh_transport_fallback_error(&iroh_err)
+                        && let Some(ssh_host) =
+                            resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
+                    {
+                        let remote_cmd = build_remote_inbox_approve_ssh_cmd(
+                            &params.approval_id,
+                            mode_str == "swarm",
+                        )?;
+                        let remote_val =
+                            run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
+                        Ok(json!({
+                            "routed_peer_id": peer.peer_id,
+                            "routed_node_label": peer.label,
+                            "transport": "ssh",
+                            "remote_result": remote_val,
+                        }))
+                    } else {
+                        Err(iroh_err)
+                    }
+                }
             };
-            let remote_cmd =
-                build_remote_inbox_approve_ssh_cmd(&params.approval_id, mode_str == "swarm")?;
-            let remote_val = run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
-            return Ok(json!({
-                "routed_peer_id": peer.peer_id,
-                "routed_node_label": peer.label,
-                "remote_result": remote_val,
-            }));
         }
         let decision = match mode_str {
             "once" => ApprovalDecisionKind::ApproveOnce,
@@ -1516,22 +1621,42 @@ impl DaemonState {
             .resolve_inbox_target_node(params.peer_id.as_deref(), params.node.as_deref())
             .await?
         {
-            let Some(ssh_host) = resolve_peer_ssh_host(&peer, params.ssh_host.as_deref()) else {
-                return Err(RpcError::new(
-                    error_codes::INVALID_STATE,
-                    format!(
-                        "cannot route inbox.deny to remote peer '{}' ({}): no ssh_host configured on peer (tag peer with 'ssh_host=<host>', pass 'ssh_host', or run `epsilon --ssh <host> inbox deny {}` directly)",
-                        peer.label, peer.peer_id, params.approval_id
-                    ),
-                ));
+            // Native mesh-first iroh `/epsilon/rpc/1` routing (ADR 0024): omit `peer_id`/`node`
+            // so the remote daemon executes strictly locally (`SEC-10` anti-hop).
+            let remote_params = json!({
+                "approval_id": params.approval_id,
+                "reason": reason,
+            });
+            return match self
+                .call_remote_mesh_rpc(&peer.peer_id, "inbox.deny", remote_params)
+                .await
+            {
+                Ok(remote_val) => Ok(json!({
+                    "routed_peer_id": peer.peer_id,
+                    "routed_node_label": peer.label,
+                    "transport": "iroh",
+                    "remote_result": remote_val,
+                })),
+                Err(iroh_err) => {
+                    if crate::mesh_gateway::is_mesh_transport_fallback_error(&iroh_err)
+                        && let Some(ssh_host) =
+                            resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
+                    {
+                        let remote_cmd =
+                            build_remote_inbox_deny_ssh_cmd(&params.approval_id, Some(&reason))?;
+                        let remote_val =
+                            run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
+                        Ok(json!({
+                            "routed_peer_id": peer.peer_id,
+                            "routed_node_label": peer.label,
+                            "transport": "ssh",
+                            "remote_result": remote_val,
+                        }))
+                    } else {
+                        Err(iroh_err)
+                    }
+                }
             };
-            let remote_cmd = build_remote_inbox_deny_ssh_cmd(&params.approval_id, Some(&reason))?;
-            let remote_val = run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
-            return Ok(json!({
-                "routed_peer_id": peer.peer_id,
-                "routed_node_label": peer.label,
-                "remote_result": remote_val,
-            }));
         }
 
         let (decided, ack) = {
@@ -5420,8 +5545,9 @@ mod tests {
         );
         assert_eq!(proj.items[1].node_label.as_deref(), Some("laptop"));
 
-        // `inbox.respond` targeting remote peer without ssh_host fails closed cleanly.
-        let remote_err = call_daemon_rpc_result(
+        // `inbox.respond` targeting online remote peer without ssh_host succeeds natively over
+        // iroh `/epsilon/rpc/1` (ADR 0024)!
+        let remote_ok = call_daemon_rpc_result(
             &state_a,
             "inbox.respond",
             json!({
@@ -5432,11 +5558,33 @@ mod tests {
             }),
         )
         .await
-        .expect_err("remote respond without ssh_host must fail closed");
+        .expect("remote respond over live iroh peer without ssh_host must succeed");
+        assert_eq!(remote_ok["routed_peer_id"], json!(peer_b));
+        assert_eq!(remote_ok["transport"], json!("iroh"));
+
+        // `inbox.respond` targeting offline remote peer without ssh_host surfaces the real iroh
+        // error (never masking it as a missing ssh_host error).
+        let offline_err = call_daemon_rpc_result(
+            &state_a,
+            "inbox.respond",
+            json!({
+                "card_id": card_b_id,
+                "swarm_id": "sw-b",
+                "peer_id": peer_c,
+                "selected_choice": "go",
+            }),
+        )
+        .await
+        .expect_err("offline remote respond without ssh_host must fail with iroh error");
+        assert_eq!(
+            offline_err.code,
+            epsilon_proto::MeshErrorKind::PeerOffline.rpc_error_code(),
+            "expected PeerOffline, got: {offline_err:?}"
+        );
         assert!(
-            remote_err.message.contains("ssh_host"),
-            "expected actionable ssh_host guidance, got: {}",
-            remote_err.message
+            !offline_err.message.contains("no ssh_host configured"),
+            "must not mask iroh error as missing ssh_host: {}",
+            offline_err.message
         );
     }
 
