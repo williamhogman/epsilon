@@ -647,7 +647,7 @@ private struct InboxItemRow: View {
 
 #Preview("Inbox (Calm Empty)") {
     let store = CompanionStore.previewDemo(paired: true)
-    let emptyStore = CompanionStore(previewMode: true)
+    let emptyStore = CompanionStore(isPreviewMode: true)
     let _ = store
     InboxView(store: emptyStore)
 }

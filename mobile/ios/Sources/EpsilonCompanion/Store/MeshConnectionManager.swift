@@ -194,7 +194,7 @@ final class MeshConnectionManager {
     private let isPreviewMode: Bool
     private var mesh: EpsilonMeshFFI?
     private let taskBox = MeshTaskBox()
-    private var pathMonitor: NWPathMonitor?
+    private nonisolated(unsafe) var pathMonitor: NWPathMonitor?
     private let pathQueue = DispatchQueue(label: "dev.epsilon.companion.nwpath", qos: .utility)
     private var lastPathSignature: String?
     private var activeScopesByPeer: [String: EventScopePayload] = [:]

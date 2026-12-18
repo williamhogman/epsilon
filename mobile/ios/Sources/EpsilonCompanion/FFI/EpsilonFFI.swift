@@ -1704,7 +1704,7 @@ enum DaemonEventPayload: Sendable, Equatable {
               let raw = try? JSONDecoder().decode(JSONValue.self, from: data),
               // Rust `mesh_client.rs` serializes full `EventEnvelope { seq, scope, event }`;
               // unwrap `"event"` while remaining compatible with bare `DaemonEvent` JSON.
-              let obj = raw["event"]?.objectValue ?? raw.objectValue
+              let obj = raw.objectValue?["event"]?.objectValue ?? raw.objectValue
         else {
             return .unknown(eventType: eventType, payload: .null)
         }
@@ -1757,7 +1757,7 @@ enum DaemonEventPayload: Sendable, Equatable {
             let toolName = result["tool"]?.stringValue ?? result["name"]?.stringValue ?? "tool"
             let isError = result["is_error"]?.boolValue ?? false
             let output = result["output"]?.stringValue ?? result["content"]?.stringValue ?? ""
-            let summary = String(output.trimmingCharacters(in: .whitespacesAndNewlines).prefix(220))
+            let summary = String(output.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).prefix(220))
             return .toolCompleted(
                 sessionId: sid,
                 callId: callId,
@@ -1782,7 +1782,7 @@ enum DaemonEventPayload: Sendable, Equatable {
             let seq = msg["seq"]?.uint64Value ?? 0
             let from = msg["from"]?.stringValue ?? "agent"
             let body = msg["body"]?.stringValue ?? ""
-            let mentions = msg["mentions"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let mentions = msg["mentions"]?.arrayValue?.compactMap { $0.stringValue } ?? []
             let tsMs = msg["ts_ms"]?.uint64Value ?? UInt64(Date().timeIntervalSince1970 * 1000)
             return .boardPosted(
                 swarmId: swarmId,
@@ -1832,7 +1832,7 @@ enum DaemonEventPayload: Sendable, Equatable {
             )
 
         default:
-            return .unknown(eventType: resolvedType, payload: raw["event"] ?? raw)
+            return .unknown(eventType: resolvedType, payload: raw.objectValue?["event"] ?? raw)
         }
     }
 
