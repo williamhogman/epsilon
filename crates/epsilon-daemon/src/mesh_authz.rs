@@ -2568,7 +2568,12 @@ fn event_session_id(event: &DaemonEvent) -> Option<&SessionId> {
         | DaemonEvent::ScheduleFired { session_id, .. }
         | DaemonEvent::BranchSwitched { session_id, .. }
         | DaemonEvent::SessionStateChanged { session_id, .. }
-        | DaemonEvent::SessionEntryAppended { session_id, .. } => Some(session_id),
+        | DaemonEvent::SessionEntryAppended { session_id, .. }
+        | DaemonEvent::AgentHealthUpdated { session_id, .. }
+        | DaemonEvent::ForensicCaptured { session_id, .. }
+        | DaemonEvent::SubprocessStuckDetected { session_id, .. }
+        | DaemonEvent::StuckRecoveryStageChanged { session_id, .. }
+        | DaemonEvent::TurnRetryScheduled { session_id, .. } => Some(session_id),
         DaemonEvent::TaskExited { task } => Some(&task.session_id),
         DaemonEvent::BoardPosted { .. }
         | DaemonEvent::MemberStateChanged { .. }
