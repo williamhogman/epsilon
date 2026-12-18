@@ -125,6 +125,9 @@ impl DaemonState {
             "active_turns": active_turns,
             "running_tasks": running_tasks,
             "iroh_relay_mode": self.config.iroh_relay_config.mode_str(),
+            "iroh_bind_port": self.config.iroh_bind_port,
+            "direnv_mode": self.config.direnv_mode,
+            "direnv_available": self.direnv_available(),
         }))
     }
 

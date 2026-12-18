@@ -5002,6 +5002,7 @@ impl WebUiState {
                 swarm_id: summary.swarm_id.clone(),
                 agent_name: summary.agent_name.clone(),
                 is_reflector: false,
+                direnv_mode: None,
             };
             if !self.sessions.iter().any(|s| s.session_id == sid) {
                 self.sessions.insert(0, summary);
@@ -5246,6 +5247,7 @@ impl WebUiState {
                                 swarm_id: None,
                                 agent_name: None,
                                 is_reflector: false,
+                                direnv_mode: None,
                             })
                         })
                 } else {
@@ -5473,6 +5475,7 @@ impl WebUiState {
                 swarm_id: None,
                 agent_name: Some("user-agent".to_owned()),
                 is_reflector: false,
+                direnv_mode: None,
             };
             self.hydrate_session(meta, SessionState::Idle, Vec::new(), 0);
             self.active_view = WebView::Transcript;

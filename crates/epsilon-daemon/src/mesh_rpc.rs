@@ -1357,6 +1357,7 @@ impl DaemonState {
                     KeySource::InMemory(keypair),
                     self.config().iroh_relay_config.clone(),
                 )
+                .with_bind_port(self.config().iroh_bind_port)
                 .with_clock(Arc::clone(self.clock()));
 
                 if let Some(authz) = mesh_authz {

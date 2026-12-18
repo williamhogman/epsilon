@@ -671,6 +671,7 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
                 swarm_id: None,
                 agent_name: Some("user-agent".to_owned()),
                 is_reflector: false,
+                direnv_mode: None,
             }),
         })?;
 

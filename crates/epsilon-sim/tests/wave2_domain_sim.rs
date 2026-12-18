@@ -8,17 +8,22 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use epsilon_core::{
-    AddWorkerRequest, COORDINATOR_NAME, Clock, CoreError, CoreResult, CreateProjectRequest,
-    CreateSwarmConfig, DirtyStatus, ProjectStore, RngSource, SalvageReport, Scheduler,
+    AddWorkerRequest, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, BashRunResult,
+    COORDINATOR_NAME, Clock, CoreError, CoreResult, CreateProjectRequest, CreateSwarmConfig,
+    DirtyStatus, ModelStreamEvent, ProjectStore, RngSource, SalvageReport, Scheduler,
     SchedulerTrigger, SwarmDeps, SwarmManager, UpdateProjectRequest, UserAgentStore,
     WorkspaceBackend, WorkspaceFs, WorkspaceHandle, build_user_agent_system_prompt,
     validate_project_slug,
 };
 use epsilon_proto::{
-    EntryId, EntryKind, MemberState, ModelConfig, ProjectSlug, PromptMode, SessionEntry, SessionId,
-    SwarmId, TokenBudget, TokenUsage, UserAgentPlacement, WorkspaceMode,
+    CoreTool, DirenvMode, EntryId, EntryKind, MemberState, ModelConfig, ProjectRecord, ProjectSlug,
+    PromptMode, SessionEntry, SessionId, SessionMeta, SwarmId, TokenBudget, TokenUsage, ToolCall,
+    UserAgentPlacement, WorkspaceMode,
 };
-use epsilon_sim::{FakeFs, FakeWorkspaceBackend, SeededRng, VirtualClock};
+use epsilon_sim::{
+    FakeFs, FakeModelClient, FakeProcessRunner, FakeWorkspaceBackend, ScriptedBashOutcome,
+    SeededRng, VirtualClock,
+};
 
 /// Wrapper around `FakeWorkspaceBackend` that records exact removal order to verify post-order teardown.
 struct RecordingWorkspaceBackend {
@@ -131,6 +136,7 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
             mcp_config_path: Some("/repos/zeta/mcp.json".to_owned()),
             skills_paths: vec!["/repos/zeta/skills".to_owned()],
             reflection_policy: None,
+            direnv_mode: None,
         })
         .await
         .expect("create zeta");
@@ -148,6 +154,7 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
             mcp_config_path: None,
             skills_paths: Vec::new(),
             reflection_policy: None,
+            direnv_mode: None,
         })
         .await;
     assert!(matches!(dup, Err(CoreError::InvalidState(_))));
@@ -164,6 +171,7 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
             mcp_config_path: None,
             skills_paths: Vec::new(),
             reflection_policy: None,
+            direnv_mode: None,
         })
         .await
         .expect("create alpha");
@@ -767,4 +775,203 @@ async fn stall_check_silent_without_active_workers_and_never_spams_overnight() {
         after_activity[0],
         SchedulerTrigger::SwarmStallCheck { .. }
     ));
+}
+
+#[tokio::test]
+async fn pr01_and_pr02_direnv_mode_determinism_notice_dedup_and_legacy_json_reload() {
+    // PR-02: legacy ProjectRecord and SessionMeta without `direnv_mode` deserialize cleanly to None.
+    let fs_legacy = Arc::new(FakeFs::new());
+    let clock_legacy = Arc::new(VirtualClock::new(1_000));
+    fs_legacy
+        .write_bytes(
+            "/home/projects/legacy-proj/project.json",
+            br#"{
+                "slug": "legacy-proj",
+                "title": "Legacy Project",
+                "repo_path": "/work/legacy",
+                "created_at_ms": 100,
+                "updated_at_ms": 200
+            }"#,
+        )
+        .await
+        .expect("write legacy project");
+    let store = ProjectStore::new("/home", fs_legacy.clone(), clock_legacy);
+    let loaded_proj: ProjectRecord = store.get("legacy-proj").await.expect("load legacy project");
+    assert_eq!(loaded_proj.direnv_mode, None);
+
+    let updated_proj = store
+        .update(
+            "legacy-proj",
+            UpdateProjectRequest {
+                direnv_mode: Some(Some(DirenvMode::On)),
+                ..UpdateProjectRequest::default()
+            },
+        )
+        .await
+        .expect("set direnv_mode");
+    assert_eq!(updated_proj.direnv_mode, Some(DirenvMode::On));
+
+    let cleared_proj = store
+        .update(
+            "legacy-proj",
+            UpdateProjectRequest {
+                direnv_mode: Some(None),
+                ..UpdateProjectRequest::default()
+            },
+        )
+        .await
+        .expect("clear direnv_mode");
+    assert_eq!(cleared_proj.direnv_mode, None);
+
+    let legacy_meta_json = r#"{"id":"ent-0","ts_ms":1,"kind":{"type":"session_meta","session_id":"sess-legacy","project_key":"pk","workspace_path":"/work/legacy","model":{"model":"gemini-4-neon"},"created_at_ms":1}}"#;
+    let legacy_entry: SessionEntry =
+        serde_json::from_str(legacy_meta_json).expect("legacy SessionMeta entry");
+    let EntryKind::SessionMeta(legacy_meta) = legacy_entry.kind else {
+        panic!("expected SessionMeta");
+    };
+    assert_eq!(legacy_meta.direnv_mode, None);
+    assert!(
+        serde_json::from_str::<SessionMeta>(
+            r#"{"session_id":"s","project_key":"p","workspace_path":"/w","model":{"model":"m"},"created_at_ms":1,"direnv_mode":"bogus"}"#
+        )
+        .is_err(),
+        "invalid direnv_mode must fail closed"
+    );
+
+    // PR-01: double-run deterministic replay with `direnv_mode` forwarding & `direnv_notice` dedup.
+    async fn run_once() -> (String, Vec<Option<DirenvMode>>, Vec<String>) {
+        let clock = Arc::new(VirtualClock::new(50_000));
+        let rng = Arc::new(SeededRng::new(0xD1AE_4E56));
+        let fs = Arc::new(FakeFs::new());
+        let process = Arc::new(FakeProcessRunner::new());
+        let model = Arc::new(FakeModelClient::new());
+
+        let notice = "[epsilon direnv] skipped unallowed /repo/.envrc (run `direnv allow /repo` to trust it)";
+        process.push_outcome(ScriptedBashOutcome {
+            chunks: Vec::new(),
+            result: BashRunResult {
+                exit_code: Some(0),
+                tail_output: "first_out".to_owned(),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: false,
+                direnv_notice: Some(notice.to_owned()),
+            },
+        });
+        process.push_outcome(ScriptedBashOutcome {
+            chunks: Vec::new(),
+            result: BashRunResult {
+                exit_code: Some(0),
+                tail_output: "second_out".to_owned(),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: false,
+                direnv_notice: Some(notice.to_owned()),
+            },
+        });
+
+        model.push_turn(vec![
+            Ok(ModelStreamEvent::ToolCall(ToolCall {
+                id: "call-1".to_owned(),
+                tool: CoreTool::Bash,
+                arguments: serde_json::json!({ "command": "echo 1" }),
+                thought_signature: None,
+            })),
+            Ok(ModelStreamEvent::ToolCall(ToolCall {
+                id: "call-2".to_owned(),
+                tool: CoreTool::Bash,
+                arguments: serde_json::json!({ "command": "echo 2" }),
+                thought_signature: None,
+            })),
+            Ok(ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            }),
+        ]);
+        model.push_turn(vec![
+            Ok(ModelStreamEvent::TextDelta {
+                text: "done".to_owned(),
+                thought_signature: None,
+            }),
+            Ok(ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            }),
+        ]);
+
+        let deps = AgentRuntimeDeps {
+            clock,
+            rng,
+            fs: fs.clone(),
+            process: process.clone(),
+            model,
+        };
+        let mut cfg = AgentLoopConfig::new(
+            "/state/sessions/s1.jsonl",
+            "/repo",
+            "/state/logs",
+            "/state/daemon.sock",
+        );
+        cfg.direnv_mode = Some(DirenvMode::Auto);
+
+        let mut agent = AgentLoop::create(
+            deps,
+            cfg,
+            Some(SessionId::from("sess-direnv-sim")),
+            "proj",
+            ModelConfig::new("gemini-4-neon"),
+            None,
+        )
+        .await
+        .expect("create agent");
+        agent
+            .submit_prompt("run two commands", PromptMode::Normal)
+            .await
+            .expect("run turn");
+
+        let jsonl = fs
+            .read_to_string("/state/sessions/s1.jsonl")
+            .await
+            .expect("read jsonl");
+        let recorded_modes: Vec<Option<DirenvMode>> = process
+            .invocations()
+            .into_iter()
+            .map(|r| r.direnv_mode)
+            .collect();
+        let tool_outputs: Vec<String> = agent
+            .tree()
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match &e.kind {
+                EntryKind::ToolResult(tr) => Some(tr.output.clone()),
+                _ => None,
+            })
+            .collect();
+        (jsonl, recorded_modes, tool_outputs)
+    }
+
+    let (jsonl_a, modes_a, outputs_a) = run_once().await;
+    let (jsonl_b, modes_b, outputs_b) = run_once().await;
+
+    assert_eq!(jsonl_a, jsonl_b, "PR-01 byte-identical replay failed");
+    assert_eq!(
+        modes_a,
+        vec![Some(DirenvMode::Auto), Some(DirenvMode::Auto)]
+    );
+    assert_eq!(modes_a, modes_b);
+    assert_eq!(outputs_a.len(), 2);
+    assert_eq!(outputs_a, outputs_b);
+    assert!(
+        outputs_a[0].starts_with("[epsilon direnv] skipped unallowed")
+            && outputs_a[0].ends_with("first_out"),
+        "first tool output must surface notice prefix cleanly: {}",
+        outputs_a[0]
+    );
+    assert_eq!(
+        outputs_a[1], "second_out",
+        "identical direnv_notice must be deduplicated within the session"
+    );
 }

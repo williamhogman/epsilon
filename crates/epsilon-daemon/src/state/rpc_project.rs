@@ -87,6 +87,7 @@ impl DaemonState {
                 mcp_config_path: params.mcp_config_path,
                 skills_paths: params.skills_paths.unwrap_or_default(),
                 reflection_policy: params.reflection_policy,
+                direnv_mode: params.direnv_mode,
             })
             .await
             .map_err(map_core_err)?;
@@ -148,6 +149,7 @@ impl DaemonState {
                     mcp_config_path: params.mcp_config_path,
                     skills_paths: params.skills_paths,
                     reflection_policy: params.reflection_policy,
+                    direnv_mode: params.direnv_mode,
                 },
             )
             .await

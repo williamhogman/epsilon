@@ -3,9 +3,9 @@ use std::pin::Pin;
 
 use async_trait::async_trait;
 use epsilon_proto::{
-    AssistantPart, ImageAttachment, McpCallResult, McpServerInfo, McpToolInfo, ModelConfig,
-    SessionId, StreamChannel, TaskId, TaskInfo, TokenUsage, ToolCall, ToolDefinition, ToolResult,
-    WorkspaceMode,
+    AssistantPart, DirenvMode, ImageAttachment, McpCallResult, McpServerInfo, McpToolInfo,
+    ModelConfig, SessionId, StreamChannel, TaskId, TaskInfo, TokenUsage, ToolCall, ToolDefinition,
+    ToolResult, WorkspaceMode,
 };
 use futures::Stream;
 use futures::channel::mpsc::UnboundedSender;
@@ -54,6 +54,8 @@ pub struct BashRunRequest {
     pub wait_ms: Option<u64>,
     #[serde(default)]
     pub background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direnv_mode: Option<DirenvMode>,
 }
 
 /// One live output chunk emitted while a `bash` invocation is running.
@@ -77,6 +79,8 @@ pub struct BashRunResult {
     pub backgrounded_task: Option<TaskInfo>,
     #[serde(default)]
     pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direnv_notice: Option<String>,
 }
 
 /// Process execution seam for fresh `bash` commands and daemon-supervised background tasks (ADR 0003).
