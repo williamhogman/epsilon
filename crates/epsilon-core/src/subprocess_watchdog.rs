@@ -821,14 +821,22 @@ impl SubprocessWatchdogFsm {
                     } => {
                         // Never auto-kill in Observe mode, under GraceSnooze, or under Partial
                         // completeness (except deterministic Track-A physical faults:
-                        // max_wall_ms, StoppedProcess, verified foreground StdinBlocked).
+                        // max_wall_ms, StoppedProcess, or wchan-verified StdinBlocked).
+                        let has_wchan_verified_stdin = cause == SubprocessStuckCause::StdinBlocked
+                            && sample.nodes.values().any(|n| {
+                                n.threads.as_available().is_some_and(|ts| {
+                                    ts.iter().any(|t| {
+                                        t.blocked_on_stdin_pipe.is_some()
+                                            && t.wchan.as_available().is_some()
+                                    })
+                                })
+                            });
                         let partial_blocked = sample.completeness == SignalCompleteness::Partial
-                            && !matches!(
+                            && !(matches!(
                                 cause,
                                 SubprocessStuckCause::WallClockCeiling
                                     | SubprocessStuckCause::StoppedProcess
-                                    | SubprocessStuckCause::StdinBlocked
-                            )
+                            ) || has_wchan_verified_stdin)
                             && !self.config.liveness.allow_partial_auto_confirm;
                         if !self.effective_enforcing() || snooze_active || partial_blocked {
                             return actions;

@@ -278,10 +278,29 @@ pub struct SupervisedTaskRegistration {
     pub max_wall_ms: Option<u64>,
 }
 
+enum ForensicReply {
+    Sync(mpsc::SyncSender<ForensicBundle>),
+    Async(tokio::sync::oneshot::Sender<ForensicBundle>),
+}
+
+impl ForensicReply {
+    fn send(self, bundle: ForensicBundle) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(bundle);
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(bundle);
+            }
+        }
+    }
+}
+
 enum SamplerCommand {
     RegisterTask(Box<SupervisedTaskRegistration>),
     UnregisterTask {
         task_key: String,
+        cgroup_path: Option<PathBuf>,
     },
     PromoteToBackground {
         task_key: String,
@@ -305,7 +324,7 @@ enum SamplerCommand {
         session_id: SessionId,
         fault_class: FaultClass,
         summary: String,
-        reply_tx: mpsc::SyncSender<ForensicBundle>,
+        reply_tx: ForensicReply,
     },
     CheckWorktreeInUse {
         worktree_root: String,
@@ -337,7 +356,9 @@ struct WatchdogSharedState {
     explicit_hints: BTreeMap<SessionId, ExplicitWaitHint>,
     grace_snoozes: BTreeMap<SessionId, GraceSnooze>,
     snooze_extensions: BTreeMap<SessionId, u32>,
-    active_by_session: BTreeMap<SessionId, SupervisedTaskRegistration>,
+    /// Keyed by `task_key` so multiple concurrent tasks per session (e.g. background task +
+    /// foreground command) are all tracked independently for shutdown, drain, and teardown (`MF-4`).
+    active_by_task: BTreeMap<String, SupervisedTaskRegistration>,
     escaped_by_task: BTreeMap<String, Vec<ProcessIdentity>>,
     incident_epoch: u64,
 }
@@ -433,6 +454,7 @@ fn run_sampler_loop(
                     &forensics_dir,
                     &shared,
                     &cgroup_mgr,
+                    &active_tasks,
                     &base_config,
                     #[cfg(target_os = "linux")]
                     &worktree_inspector,
@@ -451,6 +473,7 @@ fn run_sampler_loop(
                         &forensics_dir,
                         &shared,
                         &cgroup_mgr,
+                        &active_tasks,
                         &base_config,
                         #[cfg(target_os = "linux")]
                         &worktree_inspector,
@@ -656,6 +679,7 @@ fn handle_sampler_cmd(
     forensics_dir: &Path,
     shared: &Arc<Mutex<WatchdogSharedState>>,
     cgroup_mgr: &Arc<CgroupV2Manager>,
+    active_tasks: &Arc<ActiveTasksStore>,
     base_config: &SubprocessWatchdogConfig,
     #[cfg(target_os = "linux")] worktree_inspector: &linux_proc::LinuxWorktreeLivenessInspector,
     #[cfg(target_os = "macos")] worktree_inspector: &macos_libproc::MacosWorktreeLivenessInspector,
@@ -664,6 +688,21 @@ fn handle_sampler_cmd(
     match cmd {
         SamplerCommand::Shutdown => return true,
         SamplerCommand::RegisterTask(reg) => {
+            let record = ActiveTaskRecord {
+                task_key: reg.task_key.clone(),
+                session_id: reg.session_id.clone(),
+                task_id: reg.task_id.clone(),
+                root: reg.root,
+                root_pgid: reg.root_pgid,
+                proc_tag: reg.proc_tag.clone(),
+                cgroup_path: reg
+                    .cgroup_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                escaped_descendants: Vec::new(),
+                started_at_ms: reg.started_at_ms,
+            };
+            let _ = active_tasks.upsert(record);
             let mut cfg = base_config.clone();
             if reg.max_wall_ms.is_some() {
                 cfg.liveness.max_wall_ms = reg.max_wall_ms;
@@ -687,8 +726,15 @@ fn handle_sampler_cmd(
                 },
             );
         }
-        SamplerCommand::UnregisterTask { task_key } => {
+        SamplerCommand::UnregisterTask {
+            task_key,
+            cgroup_path,
+        } => {
             tasks.remove(&task_key);
+            let _ = active_tasks.remove(&task_key);
+            if let Some(cg) = cgroup_path {
+                let _ = cgroup_mgr.poll_populated_zero_and_rmdir(&cg, 100);
+            }
         }
         SamplerCommand::PromoteToBackground { task_key, task_id } => {
             if let Some(t) = tasks.get_mut(&task_key) {
@@ -775,7 +821,7 @@ fn handle_sampler_cmd(
                     list.remove(0);
                 }
             }
-            let _ = reply_tx.send(persisted);
+            reply_tx.send(persisted);
         }
         SamplerCommand::CheckWorktreeInUse {
             worktree_root,
@@ -938,41 +984,77 @@ impl ProcessWatchdogRegistry {
     }
 
     /// Register a newly spawned `bash` child for containment, sampling, and `active_tasks.json`.
+    /// Persists `active_tasks.json` off Tokio worker threads (`DedicatedSamplerThread`, `MF-5`).
     pub fn register_task(&self, reg: SupervisedTaskRegistration) {
-        let record = ActiveTaskRecord {
-            task_key: reg.task_key.clone(),
-            session_id: reg.session_id.clone(),
-            task_id: reg.task_id.clone(),
-            root: reg.root,
-            root_pgid: reg.root_pgid,
-            proc_tag: reg.proc_tag.clone(),
-            cgroup_path: reg
-                .cgroup_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-            escaped_descendants: Vec::new(),
-            started_at_ms: reg.started_at_ms,
-        };
-        let _ = self.active_tasks.upsert(record);
         {
             let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             guard
-                .active_by_session
-                .insert(reg.session_id.clone(), reg.clone());
+                .active_by_task
+                .insert(reg.task_key.clone(), reg.clone());
         }
-        self.sampler
-            .try_send(SamplerCommand::RegisterTask(Box::new(reg)));
+        if let Err(mpsc::TrySendError::Full(SamplerCommand::RegisterTask(reg))) = self
+            .sampler
+            .cmd_tx
+            .try_send(SamplerCommand::RegisterTask(Box::new(reg)))
+        {
+            let active_tasks = Arc::clone(&self.active_tasks);
+            let record = ActiveTaskRecord {
+                task_key: reg.task_key.clone(),
+                session_id: reg.session_id.clone(),
+                task_id: reg.task_id.clone(),
+                root: reg.root,
+                root_pgid: reg.root_pgid,
+                proc_tag: reg.proc_tag.clone(),
+                cgroup_path: reg
+                    .cgroup_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                escaped_descendants: Vec::new(),
+                started_at_ms: reg.started_at_ms,
+            };
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || {
+                    let _ = active_tasks.upsert(record);
+                });
+            } else {
+                let _ = active_tasks.upsert(record);
+            }
+        }
+    }
+
+    /// Return tracked escaped descendants (`setsid()`/`setpgid()`) for `task_key` (`MF-3`).
+    pub fn escaped_descendants_for_task(&self, task_key: &str) -> Vec<ProcessIdentity> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .escaped_by_task
+            .get(task_key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Return all active supervised task registrations for `session_id` (`MF-4`).
+    pub fn active_tasks_for_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Vec<SupervisedTaskRegistration> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_by_task
+            .values()
+            .filter(|r| &r.session_id == session_id)
+            .cloned()
+            .collect()
     }
 
     /// Promote an existing foreground supervised task to a background `TaskId`.
     pub fn promote_task_to_background(&self, task_key: &str, task_id: TaskId) {
         {
             let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-            for reg in guard.active_by_session.values_mut() {
-                if reg.task_key == task_key {
-                    reg.task_id = Some(task_id.clone());
-                    reg.foreground_non_interactive = false;
-                }
+            if let Some(reg) = guard.active_by_task.get_mut(task_key) {
+                reg.task_id = Some(task_id.clone());
+                reg.foreground_non_interactive = false;
             }
         }
         self.sampler.try_send(SamplerCommand::PromoteToBackground {
@@ -997,29 +1079,61 @@ impl ProcessWatchdogRegistry {
         });
     }
 
-    /// Unregister a reaped subprocess and clean up its `active_tasks.json` record and cgroup dir.
+    /// Unregister a reaped subprocess and dispatch `active_tasks.json` removal + cgroup cleanup
+    /// onto `DedicatedSamplerThread` so Tokio worker threads NEVER block (`MF-5`). Also clears
+    /// `until_tool_exit` grace snoozes and resets `snooze_extensions` on tool exit (`MF-4`).
     pub fn unregister_task(
         &self,
         task_key: &str,
         session_id: &SessionId,
         cgroup_path: Option<&Path>,
     ) {
-        self.sampler.try_send(SamplerCommand::UnregisterTask {
-            task_key: task_key.to_owned(),
-        });
-        let _ = self.active_tasks.remove(task_key);
-        if let Some(cg) = cgroup_path {
-            let _ = self.cgroup_mgr.poll_populated_zero_and_rmdir(cg, 100);
+        let cleared_until_exit = {
+            let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            guard.active_by_task.remove(task_key);
+            guard.escaped_by_task.remove(task_key);
+            guard.snooze_extensions.remove(session_id);
+            let had_until_exit = guard
+                .grace_snoozes
+                .get(session_id)
+                .is_some_and(|s| s.until_tool_exit);
+            if had_until_exit {
+                guard.grace_snoozes.remove(session_id);
+            }
+            had_until_exit
+        };
+        if cleared_until_exit {
+            self.sampler.try_send(SamplerCommand::SetGraceSnooze {
+                session_id: session_id.clone(),
+                snooze: None,
+            });
         }
-        let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-        if guard
-            .active_by_session
-            .get(session_id)
-            .is_some_and(|r| r.task_key == task_key)
+        let cg_owned = cgroup_path.map(Path::to_path_buf);
+        if let Err(mpsc::TrySendError::Full(_)) =
+            self.sampler
+                .cmd_tx
+                .try_send(SamplerCommand::UnregisterTask {
+                    task_key: task_key.to_owned(),
+                    cgroup_path: cg_owned.clone(),
+                })
         {
-            guard.active_by_session.remove(session_id);
+            let active_tasks = Arc::clone(&self.active_tasks);
+            let cgroup_mgr = Arc::clone(&self.cgroup_mgr);
+            let tk = task_key.to_owned();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || {
+                    let _ = active_tasks.remove(&tk);
+                    if let Some(cg) = cg_owned {
+                        let _ = cgroup_mgr.poll_populated_zero_and_rmdir(&cg, 100);
+                    }
+                });
+            } else {
+                let _ = active_tasks.remove(&tk);
+                if let Some(cg) = cg_owned {
+                    let _ = cgroup_mgr.poll_populated_zero_and_rmdir(&cg, 100);
+                }
+            }
         }
-        guard.escaped_by_task.remove(task_key);
     }
 
     /// Lock-free / non-blocking health snapshot read for `DrainController` & `agent.health`.
@@ -1125,31 +1239,12 @@ impl ProcessWatchdogRegistry {
         Ok(snooze)
     }
 
-    /// Trigger an immediate forensic capture on `DedicatedSamplerThread` with bounded timeout (`F1-C5`).
-    pub fn capture_forensics_bounded(
+    fn degraded_timeout_bundle(
         &self,
         session_id: &SessionId,
         fault_class: FaultClass,
         summary: String,
     ) -> ForensicBundle {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let sent = self
-            .sampler
-            .cmd_tx
-            .try_send(SamplerCommand::CaptureForensics {
-                session_id: session_id.clone(),
-                fault_class,
-                summary: summary.clone(),
-                reply_tx,
-            })
-            .is_ok();
-        if sent
-            && let Ok(bundle) =
-                reply_rx.recv_timeout(Duration::from_millis(DEFAULT_FORENSIC_CAPTURE_TIMEOUT_MS))
-        {
-            return bundle;
-        }
-        // F1-C5: Capture timeout -> degrade cleanly in memory so Stage-5 kill NEVER blocks!
         let now_ms = unix_now_ms();
         let mut degraded = build_forensic_bundle_in_memory(
             format!("for-timeout-{}-{now_ms}", session_id.as_str()),
@@ -1175,40 +1270,105 @@ impl ProcessWatchdogRegistry {
         degraded
     }
 
+    /// Trigger an immediate forensic capture on `DedicatedSamplerThread` with bounded timeout (`F1-C5`).
+    pub fn capture_forensics_bounded(
+        &self,
+        session_id: &SessionId,
+        fault_class: FaultClass,
+        summary: String,
+    ) -> ForensicBundle {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let sent = self
+            .sampler
+            .cmd_tx
+            .try_send(SamplerCommand::CaptureForensics {
+                session_id: session_id.clone(),
+                fault_class,
+                summary: summary.clone(),
+                reply_tx: ForensicReply::Sync(reply_tx),
+            })
+            .is_ok();
+        if sent
+            && let Ok(bundle) =
+                reply_rx.recv_timeout(Duration::from_millis(DEFAULT_FORENSIC_CAPTURE_TIMEOUT_MS))
+        {
+            return bundle;
+        }
+        self.degraded_timeout_bundle(session_id, fault_class, summary)
+    }
+
+    /// Async non-blocking variant of [`Self::capture_forensics_bounded`] using `tokio::sync::oneshot`
+    /// + `tokio::time::timeout` so Tokio worker threads NEVER block (`MF-5`).
+    pub async fn capture_forensics_bounded_async(
+        &self,
+        session_id: &SessionId,
+        fault_class: FaultClass,
+        summary: String,
+    ) -> ForensicBundle {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let sent = self
+            .sampler
+            .cmd_tx
+            .try_send(SamplerCommand::CaptureForensics {
+                session_id: session_id.clone(),
+                fault_class,
+                summary: summary.clone(),
+                reply_tx: ForensicReply::Async(reply_tx),
+            })
+            .is_ok();
+        if sent
+            && let Ok(Ok(bundle)) = tokio::time::timeout(
+                Duration::from_millis(DEFAULT_FORENSIC_CAPTURE_TIMEOUT_MS),
+                reply_rx,
+            )
+            .await
+        {
+            return bundle;
+        }
+        self.degraded_timeout_bundle(session_id, fault_class, summary)
+    }
+
     /// Non-destructive Stage-4 nudge: sends `SIGCONT` if target is untraced `STAT T`, triggers a
     /// fresh sampler tick, and returns a status summary (`agent.nudge`).
     pub fn nudge_session_subprocess(&self, session_id: &SessionId) -> CoreResult<String> {
-        let active = self
+        let active: Vec<SupervisedTaskRegistration> = self
             .shared
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .active_by_session
-            .get(session_id)
-            .cloned();
-        let Some(reg) = active else {
+            .active_by_task
+            .values()
+            .filter(|r| &r.session_id == session_id)
+            .cloned()
+            .collect();
+        if active.is_empty() {
             return Ok("no_active_subprocess".to_owned());
-        };
-        let mut woke_stopped = false;
+        }
         #[cfg(target_os = "linux")]
-        {
-            if let Ok(st) = linux_proc::read_proc_stat(reg.root.pid)
-                && st.state_char == 'T'
-            {
-                let (tracer, _) = linux_proc::read_proc_status_fields(reg.root.pid);
-                if tracer == epsilon_proto::Sampled::Available(0)
-                    && self.guard.verify_pgid_safe(reg.root_pgid).is_ok()
+        let woke_stopped = {
+            let mut woke = false;
+            for reg in &active {
+                if let Ok(st) = linux_proc::read_proc_stat(reg.root.pid)
+                    && st.state_char == 'T'
                 {
-                    let own_uid = unsafe { libc::geteuid() };
-                    let _ = linux_proc::pidfd_send_verified_signal(
-                        reg.root.pid,
-                        reg.root.start_token,
-                        own_uid,
-                        libc::SIGCONT,
-                    );
-                    woke_stopped = true;
+                    let (tracer, _) = linux_proc::read_proc_status_fields(reg.root.pid);
+                    if tracer == epsilon_proto::Sampled::Available(0)
+                        && self.guard.verify_pgid_safe(reg.root_pgid).is_ok()
+                    {
+                        let own_uid = unsafe { libc::geteuid() };
+                        let _ = linux_proc::pidfd_send_verified_signal(
+                            reg.root.pid,
+                            reg.root.start_token,
+                            own_uid,
+                            libc::SIGCONT,
+                        );
+                        woke = true;
+                    }
                 }
             }
-        }
+            woke
+        };
+        #[cfg(not(target_os = "linux"))]
+        let woke_stopped = false;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let _ = self
             .sampler
@@ -1223,23 +1383,30 @@ impl ProcessWatchdogRegistry {
     }
 
     /// Stage-3 Forensics (with `Degraded` fallback) -> Stage-5 `GraduatedTeardownEngine` eviction
-    /// used by `daemon.drain` (`#6 §6.1`) and `agent.unstick`.
+    /// for ALL active supervised tasks belonging to `session_id` (`MF-4`, `MF-5`).
     pub async fn evict_task_for_drain(
         &self,
         session_id: &SessionId,
         grace_ms: u64,
     ) -> CoreResult<DrainEvictOutcome> {
-        let (reg_opt, escaped) = {
+        let active_list: Vec<(SupervisedTaskRegistration, Vec<ProcessIdentity>)> = {
             let guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-            let reg = guard.active_by_session.get(session_id).cloned();
-            let esc = reg
-                .as_ref()
-                .and_then(|r| guard.escaped_by_task.get(&r.task_key).cloned())
-                .unwrap_or_default();
-            (reg, esc)
+            guard
+                .active_by_task
+                .values()
+                .filter(|r| &r.session_id == session_id)
+                .map(|r| {
+                    let esc = guard
+                        .escaped_by_task
+                        .get(&r.task_key)
+                        .cloned()
+                        .unwrap_or_default();
+                    (r.clone(), esc)
+                })
+                .collect()
         };
 
-        let Some(reg) = reg_opt else {
+        if active_list.is_empty() {
             return Ok(DrainEvictOutcome {
                 session_id: session_id.clone(),
                 task_id: None,
@@ -1248,46 +1415,64 @@ impl ProcessWatchdogRegistry {
                 forensic: None,
                 d_state_survivor_pids: Vec::new(),
             });
-        };
+        }
 
-        // Stage 3: Pre-kill forensic capture (bounded, degrades cleanly on ENOSPC/timeout).
-        let forensic = self.capture_forensics_bounded(
-            session_id,
-            FaultClass::ToolSubprocessWedged,
-            format!("evicting subprocess task '{}'", reg.task_key),
-        );
+        let summary_keys: Vec<String> = active_list
+            .iter()
+            .map(|(r, _)| r.task_key.clone())
+            .collect();
 
-        // Stage 5: Graduated teardown off Tokio reactor thread via spawn_blocking.
-        let guard_clone = self.guard.clone();
-        let cgroup_mgr = Arc::clone(&self.cgroup_mgr);
-        let root = reg.root;
-        let root_pgid = reg.root_pgid;
-        let cg_path = reg.cgroup_path.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            GraduatedTeardownEngine::terminate_tree_blocking(
-                root,
-                root_pgid,
-                cg_path.as_deref(),
-                &escaped,
-                grace_ms,
-                &guard_clone,
-                &cgroup_mgr,
+        // Stage 3: Pre-kill forensic capture off Tokio worker thread (`oneshot` + timeout, `MF-5`).
+        let forensic = self
+            .capture_forensics_bounded_async(
+                session_id,
+                FaultClass::ToolSubprocessWedged,
+                format!("evicting subprocess task(s) [{}]", summary_keys.join(", ")),
             )
-        })
-        .await
-        .map_err(|err| CoreError::Process(format!("teardown join failed: {err}")))?;
+            .await;
 
-        let d_state_survivor_pids = outcome.d_state_survivors();
-        let evicted = !matches!(outcome, TeardownOutcome::GuardRefused(_));
-        if evicted {
-            self.unregister_task(&reg.task_key, session_id, reg.cgroup_path.as_deref());
+        let mut any_evicted = false;
+        let mut last_task_id = None;
+        let mut summaries = Vec::new();
+        let mut d_state_survivor_pids = Vec::new();
+
+        for (reg, escaped) in active_list {
+            let guard_clone = self.guard.clone();
+            let cgroup_mgr = Arc::clone(&self.cgroup_mgr);
+            let root = reg.root;
+            let root_pgid = reg.root_pgid;
+            let cg_path = reg.cgroup_path.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                GraduatedTeardownEngine::terminate_tree_blocking(
+                    root,
+                    root_pgid,
+                    cg_path.as_deref(),
+                    &escaped,
+                    grace_ms,
+                    &guard_clone,
+                    &cgroup_mgr,
+                )
+            })
+            .await
+            .map_err(|err| CoreError::Process(format!("teardown join failed: {err}")))?;
+
+            d_state_survivor_pids.extend(outcome.d_state_survivors());
+            let evicted = !matches!(outcome, TeardownOutcome::GuardRefused(_));
+            if evicted {
+                any_evicted = true;
+                self.unregister_task(&reg.task_key, session_id, reg.cgroup_path.as_deref());
+            }
+            if reg.task_id.is_some() {
+                last_task_id = reg.task_id;
+            }
+            summaries.push(outcome.as_summary());
         }
 
         Ok(DrainEvictOutcome {
             session_id: session_id.clone(),
-            task_id: reg.task_id,
-            evicted,
-            teardown_outcome: outcome.as_summary(),
+            task_id: last_task_id,
+            evicted: any_evicted,
+            teardown_outcome: summaries.join("; "),
             forensic: Some(forensic),
             d_state_survivor_pids,
         })
@@ -1299,7 +1484,7 @@ impl ProcessWatchdogRegistry {
         let active_list: Vec<(SupervisedTaskRegistration, Vec<ProcessIdentity>)> = {
             let guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             guard
-                .active_by_session
+                .active_by_task
                 .values()
                 .map(|r| {
                     let esc = guard

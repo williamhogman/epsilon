@@ -1662,7 +1662,9 @@ impl LinuxWorktreeLivenessInspector {
             }
         }
 
-        // 2. Scan own-UID /proc/<pid>/{cwd,fd} (lock-free stat FIRST, zero cmdline/environ!).
+        // 2. Scan own-UID /proc/<pid>/{cwd,fd} (lock-free `/proc/<pid>/stat` FIRST; strictly ZERO
+        //    `/proc/*/environ` or `/proc/*/cmdline` reads per `#11 §0 #1` & `F1-C5`!).
+        let mut own_stats = BTreeMap::new();
         if let Ok(entries) = std::fs::read_dir("/proc") {
             for entry in entries.flatten() {
                 let Some(pid) = entry
@@ -1687,82 +1689,115 @@ impl LinuxWorktreeLivenessInspector {
                 if stat.state_char == 'Z' {
                     continue;
                 }
-                let comm = read_proc_comm(pid).unwrap_or_else(|| stat.comm.clone());
+                own_stats.insert(pid, stat);
+            }
+        }
 
-                // Always inspect every own-UID process for readable CWD and open FDs inside
-                // `worktree_root` so external shells/editors holding the worktree are caught as
-                // `InUse`. For fail-closed `Indeterminate` on `EACCES` (`PR_SET_DUMPABLE=0`) or
-                // `>MAX_FDS_PER_PID` truncation, scope to processes associated with epsilon
-                // (tracked tasks/cgroups or referencing `worktree_root`) so unrelated host
-                // desktop processes (`systemd --user`, `ssh-agent`, browsers/IDEs with >512 FDs)
-                // never permanently poison unrelated worktree salvage.
-                let is_epsilon_associated = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-                    .map(|cg| cg.contains("epsilon-task-"))
-                    .unwrap_or(false)
-                    || std::fs::read(format!("/proc/{pid}/environ"))
-                        .map(|env| {
-                            let env_lossy = String::from_utf8_lossy(&env);
-                            env_lossy.contains("EPSILON_DAEMON_INSTANCE=")
-                                || env_lossy
-                                    .contains(&canonical_root.to_string_lossy().into_owned())
-                        })
-                        .unwrap_or(false);
+        // Compute lock-free tracked-task ancestry + PGID closure from `read_proc_stat` (`ppid`/`pgrp`)
+        // so `PR_SET_DUMPABLE=0` or >512-FD descendants of tracked daemon tasks still fail closed
+        // to `Indeterminate` on non-cgroup hosts without ever touching `/proc/*/environ`.
+        let mut epsilon_associated: BTreeSet<u32> = BTreeSet::new();
+        let mut tracked_pgids: BTreeSet<i32> = BTreeSet::new();
+        let mut children_by_ppid: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (&pid, stat) in &own_stats {
+            children_by_ppid.entry(stat.ppid).or_default().push(pid);
+        }
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        for task in &tracked {
+            if let Some(st) = own_stats.get(&task.pid)
+                && st.pgrp > 0
+            {
+                tracked_pgids.insert(st.pgrp);
+            }
+            if task.pid > 0 {
+                tracked_pgids.insert(task.pid as i32);
+                if epsilon_associated.insert(task.pid) {
+                    queue.push_back(task.pid);
+                }
+            }
+        }
+        for (&pid, stat) in &own_stats {
+            if tracked_pgids.contains(&stat.pgrp) && epsilon_associated.insert(pid) {
+                queue.push_back(pid);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(kids) = children_by_ppid.get(&cur) {
+                for &kid in kids {
+                    if epsilon_associated.insert(kid) {
+                        queue.push_back(kid);
+                    }
+                }
+            }
+        }
 
-                let mut cwd_inside = false;
-                match std::fs::read_link(format!("/proc/{pid}/cwd")) {
-                    Ok(cwd) => {
-                        if path_is_inside(&cwd, &canonical_root) {
-                            cwd_inside = true;
+        for (&pid, stat) in &own_stats {
+            let comm = read_proc_comm(pid).unwrap_or_else(|| stat.comm.clone());
+
+            // Always inspect every own-UID process for readable CWD and open FDs inside
+            // `worktree_root` so external shells/editors holding the worktree are caught as
+            // `InUse`. For fail-closed `Indeterminate` on `EACCES` (`PR_SET_DUMPABLE=0`) or
+            // `>MAX_FDS_PER_PID` truncation, scope strictly via lock-free tracked-task
+            // ancestry/PGID closure and `"epsilon-cmd-"` cgroup membership (ZERO `environ` reads).
+            let is_epsilon_associated = epsilon_associated.contains(&pid)
+                || std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                    .map(|cg| cg.contains("epsilon-cmd-"))
+                    .unwrap_or(false);
+
+            let mut cwd_inside = false;
+            match std::fs::read_link(format!("/proc/{pid}/cwd")) {
+                Ok(cwd) => {
+                    if path_is_inside(&cwd, &canonical_root) {
+                        cwd_inside = true;
+                        holders.push(ProcessWorktreeHold {
+                            pid,
+                            start_token: stat.starttime,
+                            comm: comm.clone(),
+                            hold_kind: WorktreeHoldKind::Cwd,
+                            matched_path: cwd.to_string_lossy().into_owned(),
+                        });
+                    }
+                }
+                Err(err)
+                    if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+                        && is_epsilon_associated =>
+                {
+                    opaque_pids.push(pid);
+                }
+                Err(_) => {}
+            }
+
+            match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+                Ok(fd_dir) => {
+                    for (idx, fd_entry) in fd_dir.take(MAX_FDS_PER_PID + 1).enumerate() {
+                        if idx >= MAX_FDS_PER_PID {
+                            if is_epsilon_associated || cwd_inside {
+                                opaque_pids.push(pid);
+                            }
+                            break;
+                        }
+                        let Ok(fd_entry) = fd_entry else { continue };
+                        if let Ok(target) = std::fs::read_link(fd_entry.path())
+                            && path_is_inside(&target, &canonical_root)
+                        {
                             holders.push(ProcessWorktreeHold {
                                 pid,
                                 start_token: stat.starttime,
                                 comm: comm.clone(),
-                                hold_kind: WorktreeHoldKind::Cwd,
-                                matched_path: cwd.to_string_lossy().into_owned(),
+                                hold_kind: WorktreeHoldKind::OpenFd,
+                                matched_path: target.to_string_lossy().into_owned(),
                             });
+                            break;
                         }
                     }
-                    Err(err)
-                        if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
-                            && is_epsilon_associated =>
-                    {
-                        opaque_pids.push(pid);
-                    }
-                    Err(_) => {}
                 }
-
-                match std::fs::read_dir(format!("/proc/{pid}/fd")) {
-                    Ok(fd_dir) => {
-                        for (idx, fd_entry) in fd_dir.take(MAX_FDS_PER_PID + 1).enumerate() {
-                            if idx >= MAX_FDS_PER_PID {
-                                if is_epsilon_associated || cwd_inside {
-                                    opaque_pids.push(pid);
-                                }
-                                break;
-                            }
-                            let Ok(fd_entry) = fd_entry else { continue };
-                            if let Ok(target) = std::fs::read_link(fd_entry.path())
-                                && path_is_inside(&target, &canonical_root)
-                            {
-                                holders.push(ProcessWorktreeHold {
-                                    pid,
-                                    start_token: stat.starttime,
-                                    comm: comm.clone(),
-                                    hold_kind: WorktreeHoldKind::OpenFd,
-                                    matched_path: target.to_string_lossy().into_owned(),
-                                });
-                                break;
-                            }
-                        }
-                    }
-                    Err(err)
-                        if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
-                            && (is_epsilon_associated || cwd_inside) =>
-                    {
-                        opaque_pids.push(pid);
-                    }
-                    Err(_) => {}
+                Err(err)
+                    if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+                        && (is_epsilon_associated || cwd_inside) =>
+                {
+                    opaque_pids.push(pid);
                 }
+                Err(_) => {}
             }
         }
 

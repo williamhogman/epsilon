@@ -290,14 +290,40 @@ async fn rpc_agent_unstick(state: &Arc<DaemonState>, params: Value) -> Result<Va
 async fn rpc_agent_salvage(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let req: AgentSalvageParams = parse_params(params, "agent.salvage")?;
     let sid = SessionId::from(req.session_id);
+    let session_ws = state.session_workspace_path(&sid).await.ok_or_else(|| {
+        RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("session '{sid}' not found or has no bound workspace"),
+        )
+    })?;
     let worktree_path = match req.worktree_path {
-        Some(p) => p,
-        None => state.session_workspace_path(&sid).await.ok_or_else(|| {
-            RpcError::new(
-                RpcError::INVALID_PARAMS,
-                format!("session '{sid}' not found and no 'worktree_path' provided"),
-            )
-        })?,
+        Some(raw_wt) => {
+            // MF-7: Caller-supplied `worktree_path` MUST canonicalize to (or inside)
+            // `session_workspace_path(&sid)` — fail closed otherwise.
+            let canon_ws = std::fs::canonicalize(&session_ws).map_err(|err| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!("failed to resolve workspace root for session '{sid}': {err}"),
+                )
+            })?;
+            let canon_req = std::fs::canonicalize(&raw_wt).map_err(|err| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!("failed to resolve worktree_path '{raw_wt}': {err}"),
+                )
+            })?;
+            if !canon_req.starts_with(&canon_ws) {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "worktree_path '{raw_wt}' is outside session '{sid}' workspace '{}'",
+                        canon_ws.display()
+                    ),
+                ));
+            }
+            canon_req.to_string_lossy().into_owned()
+        }
+        None => session_ws,
     };
 
     let liveness = if let Some(reg) = state.os_process().and_then(|p| p.watchdog_registry()) {

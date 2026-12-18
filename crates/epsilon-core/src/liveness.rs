@@ -1117,7 +1117,7 @@ impl LivenessClassifier {
         // Rule 3: WaitingExternal (F1-H5 socket-wait & loopback filter + F1-H3 opaque locks)
         // ------------------------------------------------------------------
         if let Some((wait_reason, lock_summary, waiting_leaf)) =
-            detect_waiting_external(&leaves, &in_tree_endpoints)
+            detect_waiting_external(&leaves, &in_tree_endpoints, sample.completeness)
         {
             self.reset_quiescence();
             let ext_since = *self.external_wait_since_ms.get_or_insert(now);
@@ -1648,6 +1648,7 @@ fn detect_resource_starvation(
 fn detect_waiting_external<'a>(
     leaves: &[&'a ProcessNodeSample],
     in_tree_endpoints: &BTreeSet<(String, u16)>,
+    completeness: SignalCompleteness,
 ) -> Option<(ExternalWaitReason, Option<String>, &'a ProcessNodeSample)> {
     // 1. External file locks (F1-H3: ANY external holder including EACCES / PID 0 -> OpaqueExternalLock!)
     for &leaf in leaves {
@@ -1705,12 +1706,15 @@ fn detect_waiting_external<'a>(
         }
     }
 
-    // 2. External Unix daemon IPC (e.g. nix-daemon, docker.sock, podman.sock)
+    // 2. External Unix daemon IPC (e.g. nix-daemon, docker.sock, podman.sock).
+    //    On `SignalCompleteness::Partial` (e.g. macOS without `wchan`), allow `ExternalDaemonIpc`
+    //    when `peer_outside_tree == true` and at least one thread is sleeping.
     for &leaf in leaves {
-        let leaf_waiting_on_socket = leaf
-            .threads
-            .as_available()
-            .is_some_and(|threads| threads.iter().any(ThreadSample::is_socket_wait_wchan));
+        let leaf_waiting_on_socket = leaf.threads.as_available().is_some_and(|threads| {
+            threads.iter().any(ThreadSample::is_socket_wait_wchan)
+                || (completeness == SignalCompleteness::Partial
+                    && threads.iter().any(|t| t.state == ThreadRunState::Sleeping))
+        });
         if !leaf_waiting_on_socket {
             continue;
         }

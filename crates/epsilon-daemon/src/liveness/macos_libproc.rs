@@ -50,9 +50,7 @@ const _: () = {
 
 const PROC_PIDLISTFDS: libc::c_int = 1;
 const PROC_PIDTBSDINFO: libc::c_int = 3;
-const PROC_PIDTASKINFO: libc::c_int = 4;
 const PROC_PIDLISTTHREADS: libc::c_int = 6;
-const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
 const PROC_PIDVNODEPATHINFO: libc::c_int = 9;
 const PROC_PIDTHREADINFO: libc::c_int = 5;
 
@@ -62,7 +60,6 @@ const PROC_PIDFDPIPEINFO: libc::c_int = 6;
 
 const PROX_FDTYPE_VNODE: u32 = 1;
 const PROX_FDTYPE_SOCKET: u32 = 2;
-const PROX_FDTYPE_PIPE: u32 = 6;
 
 const RUSAGE_INFO_V4: libc::c_int = 4;
 const P_TRACED: u32 = 0x0000_0800;
@@ -540,7 +537,9 @@ impl MacosLibprocSampler {
                     swap_bytes: Sampled::Unavailable(UnavailableReason::UnsupportedOs),
                     rss_bytes: Sampled::Unavailable(UnavailableReason::UnsupportedOs),
                     threads,
-                    sockets: Sampled::Available(Vec::new()),
+                    // Unprobed AF_INET/AF_INET6 sockets MUST fail closed as `Unavailable` so
+                    // Rule 4 never falsely concludes "0 external sockets" on macOS (`F1-H4`).
+                    sockets: Sampled::Unavailable(UnavailableReason::UnsupportedOs),
                     external_unix_ipc,
                     file_locks: Sampled::Available(Vec::new()),
                     holds_stdio_pipe: fd0_pipe.is_some(),
@@ -686,15 +685,15 @@ fn read_threads_bounded(
         } else {
             ThreadRunState::Sleeping
         };
+        // macOS `PROC_PIDTHREADINFO` does not expose Linux `wchan`, so never tag arbitrary
+        // sleeping threads as `blocked_on_stdin_pipe` (prevents false `StdinBlocked` kills of
+        // `sleep`/`curl`/`cargo test` under `F1-C6` / `F1-H4`).
+        let _ = fd0_pipe;
         out.push(ThreadSample {
             tid: tid as u32,
             state,
             wchan: Sampled::Unavailable(UnavailableReason::UnsupportedOs),
-            blocked_on_stdin_pipe: if state == ThreadRunState::Sleeping {
-                fd0_pipe
-            } else {
-                None
-            },
+            blocked_on_stdin_pipe: None,
             blocked_on_socket_wait: false,
         });
     }

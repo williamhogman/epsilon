@@ -3273,3 +3273,121 @@ fn sim_18_worktree_liveness_inspector_seam_clear_in_use_indeterminate() {
     ));
     assert_eq!(inspector.recorded_calls().len(), 3);
 }
+
+#[test]
+fn mf6_macos_partial_sleeping_never_false_kills_and_allows_external_unix_ipc() {
+    let root = id(8100, 1);
+    let stdin_pipe = PipeEndpoint::macos_handles(0x1111, 0x2222);
+
+    // 1. Sleeping macOS process with `sockets: Unavailable(UnsupportedOs)` and `blocked_on_stdin_pipe: None`
+    //    must NEVER classify as `StdinBlocked` or auto-kill even under `Enforce` mode.
+    let cfg = SubprocessWatchdogConfig {
+        watchdog_mode: WatchdogMode::Enforce,
+        enforcement_mode: epsilon_proto::EnforcementMode::Enforce,
+        liveness: fast_liveness_config(),
+        ..SubprocessWatchdogConfig::default()
+    };
+    let mut fsm = SubprocessWatchdogFsm::new(SessionId::from("sess-mf6-sleep"), 0, cfg.clone());
+    for tick in 0..12u64 {
+        let mut leaf = node(
+            root,
+            1,
+            8100,
+            "sleep",
+            "sleep 30",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 8100,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Unavailable(UnavailableReason::UnsupportedOs),
+                blocked_on_stdin_pipe: None,
+                blocked_on_socket_wait: false,
+            }],
+        );
+        leaf.sockets = Sampled::Unavailable(UnavailableReason::UnsupportedOs);
+        leaf.holds_stdio_pipe = true;
+        let mut s = sample(tick * 5_000, root, vec![leaf]);
+        s.completeness = SignalCompleteness::Partial;
+        s.foreground_non_interactive = true;
+        s.daemon_stdin_pipe = Some(stdin_pipe);
+        let actions = fsm.on_sample(&s);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, WatchdogAction::SendSigTerm { .. })),
+            "MF-6: sleeping macOS command must NEVER trigger false SIGTERM!"
+        );
+    }
+
+    // 2. Even if `blocked_on_stdin_pipe` were set without `wchan` (`Unavailable`), `Partial`
+    //    completeness still caps `StdinBlocked` below auto-kill.
+    let mut fsm_unverified = SubprocessWatchdogFsm::new(SessionId::from("sess-mf6-stdin"), 0, cfg);
+    for tick in 0..12u64 {
+        let mut leaf = node(
+            root,
+            1,
+            8100,
+            "cat",
+            "cat",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 8100,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Unavailable(UnavailableReason::UnsupportedOs),
+                blocked_on_stdin_pipe: Some(stdin_pipe),
+                blocked_on_socket_wait: false,
+            }],
+        );
+        leaf.holds_stdio_pipe = true;
+        let mut s = sample(tick * 5_000, root, vec![leaf]);
+        s.completeness = SignalCompleteness::Partial;
+        s.foreground_non_interactive = true;
+        s.daemon_stdin_pipe = Some(stdin_pipe);
+        let actions = fsm_unverified.on_sample(&s);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, WatchdogAction::SendSigTerm { .. })),
+            "MF-6: Partial StdinBlocked without wchan must NOT auto-kill!"
+        );
+    }
+
+    // 3. macOS `Partial` + external `AF_UNIX` IPC (`peer_outside_tree == true`) + sleeping thread
+    //    classifies cleanly as Rule 3 `WaitingExternal(ExternalDaemonIpc)`!
+    let mut clf = LivenessClassifier::new(fast_liveness_config());
+    let mut leaf = node(
+        root,
+        1,
+        8100,
+        "nix",
+        "nix build",
+        true,
+        100,
+        0,
+        vec![ThreadSample {
+            tid: 8100,
+            state: ThreadRunState::Sleeping,
+            wchan: Sampled::Unavailable(UnavailableReason::UnsupportedOs),
+            blocked_on_stdin_pipe: None,
+            blocked_on_socket_wait: false,
+        }],
+    );
+    leaf.sockets = Sampled::Unavailable(UnavailableReason::UnsupportedOs);
+    leaf.external_unix_ipc = Sampled::Available(vec![ExternalUnixIpc {
+        socket_path: "/nix/var/nix/daemon-socket/socket".to_owned(),
+        peer_pid: Some(1),
+        peer_outside_tree: true,
+    }]);
+    let mut s = sample(5_000, root, vec![leaf]);
+    s.completeness = SignalCompleteness::Partial;
+    let c = expect_classified(clf.classify(&s));
+    assert_eq!(c.tier, LivenessTier::WaitingExternal);
+    assert!(matches!(
+        c.wait_reason,
+        Some(ExternalWaitReason::ExternalDaemonIpc { .. })
+    ));
+}

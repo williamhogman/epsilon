@@ -1125,18 +1125,34 @@ async fn os_rpc_agent_health_forensics_snooze_nudge_unstick_salvage_and_observe_
     .await;
     assert_eq!(unstick["outcome"]["evicted"], json!(false));
 
-    // 6. agent.salvage with explicit empty worktree path passes liveness Clear!
+    // 6. agent.salvage bound to session workspace passes liveness Clear, and rejects escaped path (`MF-7`)!
     let wt_dir = tmp.path().join("empty_wt");
+    let other_dir = tmp.path().join("other_wt");
     std::fs::create_dir(&wt_dir).expect("mkdir wt");
+    std::fs::create_dir(&other_dir).expect("mkdir other_wt");
     let _ = std::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(&wt_dir)
         .status();
+    let created = call_rpc(
+        &state,
+        "session.create",
+        json!({
+            "workspace_path": wt_dir.to_str().unwrap(),
+            "title": "salvage-session"
+        }),
+    )
+    .await;
+    let salvage_sid = created["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+
     let salvage = call_rpc(
         &state,
         "agent.salvage",
         json!({
-            "session_id": "sess-rpc-1",
+            "session_id": salvage_sid,
             "worktree_path": wt_dir.to_str().unwrap()
         }),
     )
@@ -1144,8 +1160,354 @@ async fn os_rpc_agent_health_forensics_snooze_nudge_unstick_salvage_and_observe_
     assert_eq!(salvage["salvaged"], json!(true));
     assert_eq!(salvage["liveness"]["status"], json!("clear"));
 
+    // MF-7: supplying a `worktree_path` outside the session's workspace MUST fail closed!
+    let escaped_resp = state
+        .handle_request(epsilon_proto::RpcRequest {
+            id: epsilon_proto::RpcId::Number(99),
+            method: "agent.salvage".to_owned(),
+            params: json!({
+                "session_id": salvage_sid,
+                "worktree_path": other_dir.to_str().unwrap()
+            }),
+        })
+        .await;
+    assert!(
+        matches!(escaped_resp.outcome, epsilon_proto::RpcOutcome::Err(_)),
+        "MF-7: agent.salvage MUST reject worktree_path outside session workspace"
+    );
+
     state.shutdown().await;
     assert_eq!(WatchdogMode::default(), WatchdogMode::Observe);
     assert_eq!(EnforcementMode::default(), EnforcementMode::Observe);
     let _ = PathBuf::from(".");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mf1_worktree_inspector_tracked_ancestry_catches_dumpable_zero_without_environ() {
+    use epsilon_daemon::liveness::linux_proc::{
+        LinuxWorktreeLivenessInspector, TrackedWorktreeTask, read_proc_stat,
+    };
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let wt = tempfile::tempdir().expect("wt tempdir");
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let ready_file = outside.path().join("ready");
+
+    // Spawn a tracked parent outside `wt` whose child sets `PR_SET_DUMPABLE=0` (so `/proc/<pid>/cwd`
+    // and `/proc/<pid>/fd` return EACCES). Because the child is in the parent's lock-free
+    // `ppid`/`pgrp` ancestry closure, `LinuxWorktreeLivenessInspector` MUST fail closed to
+    // `Indeterminate` without ever reading `/proc/*/environ`!
+    let py = format!(
+        concat!(
+            "import ctypes, os, time\n",
+            "p = os.fork()\n",
+            "if p == 0:\n",
+            "    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n",
+            "    open({:?}, 'w').write(str(os.getpid()))\n",
+            "    time.sleep(30)\n",
+            "else:\n",
+            "    time.sleep(30)\n",
+        ),
+        ready_file.to_str().unwrap()
+    );
+    let mut parent = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .current_dir(outside.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("spawn python3 parent");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !ready_file.exists() {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        ready_file.exists(),
+        "MF-1: PR_SET_DUMPABLE=0 child must become ready"
+    );
+
+    let parent_stat = read_proc_stat(parent.id()).expect("parent stat");
+    let inspector = LinuxWorktreeLivenessInspector::new();
+    inspector.set_tracked_tasks(vec![TrackedWorktreeTask {
+        task_id: "task-mf1".to_owned(),
+        pid: parent.id(),
+        start_token: parent_stat.starttime,
+        comm: "python3".to_owned(),
+        cwd: outside.path().to_str().unwrap().to_owned(),
+        cgroup_path: None,
+    }]);
+
+    let verdict = inspector
+        .check_path(wt.path().to_str().unwrap())
+        .expect("check_path");
+
+    // Clean up whole process group before asserting.
+    unsafe {
+        libc::kill(-(parent.id() as i32), libc::SIGKILL);
+    }
+    let _ = parent.wait();
+
+    assert!(
+        matches!(verdict, WorktreeLivenessCheck::Indeterminate { .. }),
+        "MF-1: tracked-task PR_SET_DUMPABLE=0 descendant must fail closed as Indeterminate via lock-free ancestry closure, got {verdict:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn mf2_mf3_mf4_mf5_drain_pin_escaped_kill_multi_task_and_nonblocking_tokio() {
+    use epsilon_core::{BashRunRequest, ProcessRunner};
+    use epsilon_daemon::liveness::SupervisedTaskRegistration;
+    use epsilon_proto::TaskState;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use epsilon_daemon::os_seams::{OsProcessRunner, SystemClock, SystemRng};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sid = SessionId::from("sess-mf2345");
+    let runner = OsProcessRunner::new(
+        tmp.path().join("logs"),
+        Arc::new(SystemClock),
+        Arc::new(SystemRng),
+    )
+    .with_home_dir(tmp.path());
+    let reg = runner.watchdog_registry().expect("watchdog registry");
+
+    // --- MF-2 + MF-5: evict_task_for_drain on single-threaded Tokio reactor pins root_pid,
+    //     kills SIGTERM-ignoring grandchild, marks TaskState::Killed (NOT Exited), and never
+    //     starves a concurrent Tokio timer tick! ---
+    let gc_pid_file = tmp.path().join("mf2_gc.pid");
+    let cmd_mf2 = format!(
+        "python3 -c 'import signal, os, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open({:?}, \"w\").write(str(os.getpid())); time.sleep(30)' & \
+         trap 'exit 0' TERM; while true; do sleep 0.05; done",
+        gc_pid_file.to_str().unwrap()
+    );
+    let task_mf2 = runner
+        .spawn_background(BashRunRequest {
+            session_id: sid.clone(),
+            call_id: "call-mf2".to_owned(),
+            command: cmd_mf2,
+            cwd: tmp.path().to_str().unwrap().to_owned(),
+            env: BTreeMap::new(),
+            background: true,
+            wait_ms: None,
+            direnv_mode: None,
+        })
+        .await
+        .expect("spawn bg mf2");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !gc_pid_file.exists() {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let gc_pid: i32 = std::fs::read_to_string(&gc_pid_file)
+        .expect("read gc pid")
+        .trim()
+        .parse()
+        .expect("parse gc pid");
+
+    // Concurrent Tokio timer proves MF-5 non-blocking execution on current_thread runtime!
+    let timer_ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let ticks_bg = Arc::clone(&timer_ticks);
+    let ticker = tokio::spawn(async move {
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            ticks_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+
+    let outcome = runner
+        .evict_task_for_drain(&sid, 120)
+        .await
+        .expect("evict_task_for_drain");
+    ticker.await.expect("ticker join");
+    assert!(outcome.evicted, "MF-2: drain eviction must succeed");
+    assert!(
+        timer_ticks.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "MF-5: Tokio current_thread reactor must stay responsive during evict_task_for_drain"
+    );
+
+    // Grandchild that ignored SIGTERM must be DEAD (SIGKILL delivered while root_pid was pinned)!
+    let gc_alive = unsafe { libc::kill(gc_pid, 0) } == 0;
+    if gc_alive {
+        unsafe { libc::kill(gc_pid, libc::SIGKILL) };
+    }
+    assert!(
+        !gc_alive,
+        "MF-2: SIGTERM-ignoring grandchild (PID {gc_pid}) must be terminated under INV-PGID-PIN"
+    );
+
+    let info = runner.task_status(&task_mf2.id).await.expect("task_status");
+    assert_eq!(
+        info.state,
+        TaskState::Killed,
+        "MF-2: evicted background task must record TaskState::Killed, not Exited"
+    );
+
+    // --- MF-3: kill_task forwards tracked escaped `setsid()` descendants to teardown ---
+    // Phase 1: intermediate child `p1` spawns `setsid()` grandchild `p2` and waits for `go_file`
+    // so the sampler records `p2` in `escaped_by_task`.
+    // Phase 2: `go_file` is written -> `p1` exits (reparenting `p2` to PID 1, unreachable via
+    // BFS/`pgrp`).
+    // Phase 3: `runner.kill_task` MUST still terminate `p2` via forwarded `escaped_descendants`!
+    let esc_pid_file = tmp.path().join("mf3_esc.pid");
+    let go_file = tmp.path().join("mf3_go");
+    let p1_exited_file = tmp.path().join("mf3_p1_done");
+    let cmd_mf3 = format!(
+        concat!(
+            "python3 -c 'import os, time\n",
+            "p1 = os.fork()\n",
+            "if p1 == 0:\n",
+            "    os.setsid()\n",
+            "    p2 = os.fork()\n",
+            "    if p2 == 0:\n",
+            "        open({:?}, \"w\").write(str(os.getpid()))\n",
+            "        time.sleep(30)\n",
+            "    while not os.path.exists({:?}):\n",
+            "        time.sleep(0.01)\n",
+            "    os._exit(0)\n",
+            "os.waitpid(p1, 0)\n",
+            "open({:?}, \"w\").write(\"1\")\n",
+            "time.sleep(30)'",
+        ),
+        esc_pid_file.to_str().unwrap(),
+        go_file.to_str().unwrap(),
+        p1_exited_file.to_str().unwrap(),
+    );
+    let task_mf3 = runner
+        .spawn_background(BashRunRequest {
+            session_id: sid.clone(),
+            call_id: "call-mf3".to_owned(),
+            command: cmd_mf3,
+            cwd: tmp.path().to_str().unwrap().to_owned(),
+            env: BTreeMap::new(),
+            background: true,
+            wait_ms: None,
+            direnv_mode: None,
+        })
+        .await
+        .expect("spawn bg mf3");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !esc_pid_file.exists() {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let esc_pid: i32 = std::fs::read_to_string(&esc_pid_file)
+        .expect("read esc pid")
+        .trim()
+        .parse()
+        .expect("parse esc pid");
+
+    // Let DedicatedSamplerThread record the escaped setsid() descendant while p1 is alive.
+    let task_key_mf3 = reg
+        .active_tasks_for_session(&sid)
+        .into_iter()
+        .find(|r| r.task_id.as_ref() == Some(&task_mf3.id))
+        .expect("registered mf3 task")
+        .task_key;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        reg.sample_now_sync();
+        if reg
+            .escaped_descendants_for_task(&task_key_mf3)
+            .iter()
+            .any(|p| p.pid == esc_pid as u32)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        reg.escaped_descendants_for_task(&task_key_mf3)
+            .iter()
+            .any(|p| p.pid == esc_pid as u32),
+        "MF-3: sampler must record escaped setsid() grandchild {esc_pid}"
+    );
+
+    // Let intermediate parent `p1` exit so `esc_pid` is reparented to PID 1 (pgid != root_pgid).
+    std::fs::write(&go_file, "go").expect("write go_file");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !p1_exited_file.exists() {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        p1_exited_file.exists(),
+        "MF-3: intermediate parent p1 must exit"
+    );
+
+    runner.kill_task(&task_mf3.id).await.expect("kill_task mf3");
+    let esc_alive = unsafe { libc::kill(esc_pid, 0) } == 0;
+    if esc_alive {
+        unsafe { libc::kill(esc_pid, libc::SIGKILL) };
+    }
+    assert!(
+        !esc_alive,
+        "MF-3: kill_task MUST terminate tracked escaped setsid() grandchild (PID {esc_pid})"
+    );
+
+    // --- MF-4: multi-task per session + snooze_extensions / until_tool_exit reset on unregister ---
+    let sid4 = SessionId::from("sess-mf4");
+    for idx in 1..=2u32 {
+        reg.register_task(SupervisedTaskRegistration {
+            task_key: format!("tk-mf4-{idx}"),
+            session_id: sid4.clone(),
+            task_id: None,
+            root: ProcessIdentity {
+                pid: 900_000 + idx,
+                start_token: 1,
+            },
+            root_pgid: (900_000 + idx) as i32,
+            cwd: tmp.path().to_str().unwrap().to_owned(),
+            proc_tag: format!("tag-{idx}"),
+            cgroup_path: None,
+            foreground_non_interactive: idx == 2,
+            foreground_wait_ms: Some(10_000),
+            daemon_stdin_pipe: None,
+            started_at_ms: 1_000,
+            max_wall_ms: None,
+        });
+    }
+    assert_eq!(
+        reg.active_tasks_for_session(&sid4).len(),
+        2,
+        "MF-4: concurrent tasks in the same session must NOT overwrite each other"
+    );
+
+    // Exhaust snooze extensions (3) including `until_tool_exit: true`, then verify 4th is capped.
+    assert!(
+        reg.snooze_grace(&sid4, Some(10_000), false, None, 1_000)
+            .is_ok()
+    );
+    assert!(
+        reg.snooze_grace(&sid4, Some(10_000), false, None, 2_000)
+            .is_ok()
+    );
+    assert!(
+        reg.snooze_grace(&sid4, None, true, Some("long tool".to_owned()), 3_000)
+            .is_ok()
+    );
+    assert!(
+        reg.snooze_grace(&sid4, Some(10_000), false, None, 4_000)
+            .is_err(),
+        "MF-4: cap of 3 extensions must enforce within one tool run"
+    );
+
+    // Unregistering task 2 keeps task 1 intact AND resets snooze_extensions + until_tool_exit!
+    reg.unregister_task("tk-mf4-2", &sid4, None);
+    let remaining = reg.active_tasks_for_session(&sid4);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].task_key, "tk-mf4-1");
+    assert!(
+        reg.snooze_grace(&sid4, Some(10_000), false, None, 5_000)
+            .is_ok(),
+        "MF-4: unregister_task must clear until_tool_exit snooze and reset snooze_extensions"
+    );
+    reg.unregister_task("tk-mf4-1", &sid4, None);
 }
