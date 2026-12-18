@@ -1,46 +1,91 @@
 import SwiftUI
 
-/// Tab 2: Outcome-first Chief-of-Staff chat (`[D77]` trace hidden by default behind a collapsed
-/// activity pill, plus dismissible card-context handoff chip).
+/// Tab 2: Native 60fps Multi-Target Streaming Chat (defaulting to Chief of Staff on the active
+/// Personal Mesh node, switchable to any Swarm Board or Agent Session via the Target Picker Pill).
+///
+/// Performance & UX Invariants (`[D77]`, `[D81]`, ADR 0024):
+/// - Committed messages render pre-parsed `AttributedString` (`message.renderedMarkdown`),
+///   performing zero inline Markdown parsing inside `View.body`.
+/// - Live streaming tokens are observed exclusively by isolated child views
+///   (`StreamingBubbleView` & `LiveActivityPillView`) bound to `thread.streaming`,
+///   so 30Hz token flushes never re-render committed bubbles, Inbox, or Pulse.
+/// - Asleep nodes seamlessly switch the composer to sealed `/v2` OfflineNote delivery.
 struct ChiefOfStaffView: View {
     @Bindable var store: CompanionStore
 
-    @State private var draftText: String = ""
-    @State private var isTraceSheetPresented: Bool = false
+    @State private var isTargetSwitcherPresented = false
+    @State private var isTraceSheetPresented = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var canSend: Bool {
-        let hasText = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasContent = hasText || store.activeHandoffCard != nil
-        let isReachable = store.isPaired || store.connectionState == .connected
-        return hasContent && isReachable && !store.isSubmittingAction
+    private var target: ChatTarget {
+        store.effectiveChatTarget
+    }
+
+    private var thread: ChatThreadState {
+        store.chatThreads.thread(for: target)
+    }
+
+    private var nodeStatus: NodeTransportStatus {
+        store.connectionManager.status(for: target.nodePeerId)
+    }
+
+    private var nodeLabel: String {
+        store.nodeLabel(for: target.nodePeerId)
+    }
+
+    private var swarmMembersForBoard: [SwarmTreeNode] {
+        guard case .swarmBoard(let nodeId, let swarmId, _) = target else { return [] }
+        return store.swarmTree(nodePeerId: nodeId, swarmId: swarmId).flatMap { $0.flattened() }
     }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                conversationFeed
+                if nodeStatus.isOfflineNote {
+                    asleepNodeBanner
+                } else if let threadError = thread.threadError {
+                    threadErrorBanner(threadError)
+                }
 
-                if let handoff = store.activeHandoffCard {
+                conversationArea
+
+                if let handoff = thread.activeHandoffCard {
                     cardHandoffChip(handoff)
                 }
 
-                composerBar
+                ChatComposerView(
+                    store: store,
+                    target: target,
+                    thread: thread,
+                    streaming: thread.streaming,
+                    nodeStatus: nodeStatus,
+                    nodeLabel: nodeLabel,
+                    swarmMembers: swarmMembersForBoard
+                )
             }
             .background(Theme.bgCanvas.ignoresSafeArea())
-            .navigationTitle("Chief of Staff")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .principal) {
+                    targetPickerPill
+                }
                 ToolbarItem(placement: .topBarTrailing) {
-                    ConnectionToolbarButton(state: store.connectionState) {
+                    ConnectionToolbarButton(status: store.activeNodeStatus) {
                         store.triggerSelectionHaptic()
-                        store.isPairingSheetPresented = true
+                        store.isConnectionSheetPresented = true
                     }
                 }
             }
+            .sheet(isPresented: $isTargetSwitcherPresented) {
+                TargetSwitcherSheet(store: store)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
             .sheet(isPresented: $isTraceSheetPresented) {
-                CoSTraceSheet(
-                    messages: store.optInTraceMessages,
-                    trailingTrace: store.optInTrailingTrace
+                ExecutionTraceSheet(
+                    targetTitle: target.displayTitle,
+                    liveTrace: thread.streaming.liveTrace,
+                    committedMessages: thread.committedMessages
                 )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
@@ -48,307 +93,659 @@ struct ChiefOfStaffView: View {
         }
     }
 
-    // MARK: - Conversation Feed
+    // MARK: - Navigation Target Picker Pill
 
-    private var conversationFeed: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: Theme.Spacing.md) {
-                    if store.cos.messages.isEmpty && store.cos.activityPill == nil {
-                        emptyConversationState
-                    } else {
-                        ForEach(store.cos.messages) { message in
-                            messageBubble(message)
-                                .id(message.id)
-                        }
-
-                        if let pillLabel = activityPillText {
-                            activityPillButton(label: pillLabel)
-                                .id("cos-activity-pill")
-                        }
-                    }
-                }
-                .padding(.horizontal, Theme.Spacing.lg)
-                .padding(.vertical, Theme.Spacing.md)
-            }
-            .refreshable {
-                await store.requestRefresh()
-            }
-            .onChange(of: store.cos.messages.count) { _, _ in
-                if let lastId = store.cos.messages.last?.id {
-                    if reduceMotion {
-                        proxy.scrollTo(lastId, anchor: .bottom)
-                    } else {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo(lastId, anchor: .bottom)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var emptyConversationState: some View {
-        VStack(spacing: Theme.Spacing.sm) {
-            Image(systemName: "bubble.left.and.bubble.right")
-                .font(.largeTitle)
-                .foregroundStyle(Theme.accent)
-                .accessibilityHidden(true)
-
-            Text("Chief of Staff")
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(Theme.textPrimary)
-
-            Text("Ask for a calm summary across projects, or discuss an Attention Inbox card.")
-                .font(.subheadline)
-                .foregroundStyle(Theme.textSecondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, Theme.Spacing.xl)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 72)
-    }
-
-    private func messageBubble(_ message: CosChatMessage) -> some View {
-        let isUser = message.role.lowercased() == "user"
-
-        return HStack(alignment: .bottom) {
-            if isUser {
-                Spacer(minLength: 36)
-            }
-
-            VStack(alignment: isUser ? .trailing : .leading, spacing: Theme.Spacing.xs) {
-                CalmFormat.markdownText(message.text)
-                    .font(.body)
-                    .foregroundStyle(Theme.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(Theme.Spacing.md)
-                    .companionSurface(
-                        fill: isUser ? Theme.accentSoft : Theme.bgSurface,
-                        cornerRadius: Theme.Radius.card,
-                        borderColor: isUser ? Theme.borderSubtle : Theme.borderSubtle
-                    )
-
-                HStack(spacing: Theme.Spacing.sm) {
-                    if !isUser && message.stepCount > 0 {
-                        Button {
-                            store.triggerSelectionHaptic()
-                            store.loadOptInTrace()
-                            isTraceSheetPresented = true
-                        } label: {
-                            Text("Completed in \(message.stepCount) \(message.stepCount == 1 ? "step" : "steps") · Show trace")
-                                .font(.caption)
-                                .foregroundStyle(Theme.textSecondary)
-                                .padding(.horizontal, Theme.Spacing.sm)
-                                .padding(.vertical, Theme.Spacing.xs)
-                                .companionCapsule(
-                                    fill: Theme.bgSubtle,
-                                    borderColor: Theme.borderSubtle
-                                )
-                                .frame(minHeight: Theme.minTapTarget)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityHint("Opens opt-in execution trace details.")
-                    }
-
-                    if message.tsMs > 0 {
-                        Text(CalmFormat.relativeTime(fromMs: message.tsMs))
-                            .font(.caption)
-                            .foregroundStyle(Theme.textMuted)
-                    }
-                }
-            }
-
-            if !isUser {
-                Spacer(minLength: 24)
-            }
-        }
-    }
-
-    private var activityPillText: String? {
-        if let pill = store.cos.activityPill, !pill.isEmpty {
-            if pill.lowercased().contains("working") {
-                return pill
-            }
-            if store.cos.hiddenStepCount > 0 {
-                return "\(pill) · Show trace"
-            }
-            return pill
-        }
-        if store.cos.hiddenStepCount > 0 {
-            let count = store.cos.hiddenStepCount
-            return "Completed in \(count) \(count == 1 ? "step" : "steps") · Show trace"
-        }
-        return nil
-    }
-
-    private func activityPillButton(label: String) -> some View {
+    private var targetPickerPill: some View {
         Button {
             store.triggerSelectionHaptic()
-            store.loadOptInTrace()
-            isTraceSheetPresented = true
+            isTargetSwitcherPresented = true
         } label: {
-            HStack(spacing: Theme.Spacing.sm) {
-                if label.lowercased().contains("working") {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Image(systemName: "list.bullet.rectangle")
-                        .font(.caption)
-                        .foregroundStyle(Theme.textSecondary)
-                        .accessibilityHidden(true)
-                }
-                Text(label)
+            HStack(spacing: 6) {
+                Text(target.displayTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                Text("·")
+                    .foregroundStyle(Theme.textMuted)
+                Text(nodeLabel)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.textMuted)
             }
             .padding(.horizontal, Theme.Spacing.md)
-            .padding(.vertical, Theme.Spacing.sm)
+            .padding(.vertical, 6)
+            .frame(minHeight: 34)
             .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
-            .frame(minHeight: Theme.minTapTarget)
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityHint("Shows opt-in tool calls and step summaries for Chief of Staff.")
+        .accessibilityLabel("Chat target: \(target.displayTitle) on \(nodeLabel)")
+        .accessibilityHint("Opens target switcher for Chief of Staff, Swarm Boards, and Agents.")
     }
 
-    // MARK: - Active Card-Context Handoff Chip
+    // MARK: - Banners
+
+    private var asleepNodeBanner: some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            Image(systemName: "moon.zzz.fill")
+                .font(.caption)
+                .foregroundStyle(Theme.statusWarn)
+            Text("\(nodeLabel) is asleep · Messages will be sealed and delivered as offline notes when it wakes.")
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.vertical, Theme.Spacing.sm)
+        .background(Theme.statusWarnSoft)
+    }
+
+    private func threadErrorBanner(_ message: String) -> some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            Image(systemName: "exclamationmark.circle")
+                .font(.caption)
+                .foregroundStyle(Theme.statusError)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(Theme.statusError)
+                .lineLimit(2)
+            Spacer()
+            Button("Dismiss") {
+                thread.threadError = nil
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Theme.statusError)
+        }
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.vertical, Theme.Spacing.sm)
+        .background(Theme.statusErrorSoft)
+    }
+
+    // MARK: - Conversation Feed + Sticky-Bottom Auto-Scroll
+
+    private var conversationArea: some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                        if thread.committedMessages.isEmpty
+                            && thread.offlineNotes.isEmpty
+                            && !thread.streaming.hasVisibleContent
+                        {
+                            emptyConversationState
+                        } else {
+                            ForEach(thread.committedMessages) { message in
+                                CommittedMessageBubble(message: message)
+                                    .id(message.id)
+                            }
+
+                            ForEach(thread.offlineNotes) { note in
+                                OfflineNoteBubbleView(note: note)
+                                    .id(note.id)
+                            }
+
+                            StreamingBubbleView(
+                                streaming: thread.streaming,
+                                senderLabel: target.displayTitle
+                            )
+                            .id("streaming-active-bubble")
+
+                            LiveActivityPillView(streaming: thread.streaming) {
+                                isTraceSheetPresented = true
+                            }
+                            .id("live-activity-pill")
+                        }
+
+                        // Sticky-bottom sentinel tracked to detect scroll-away cleanly.
+                        Color.clear
+                            .frame(height: 1)
+                            .id("chat-bottom-anchor")
+                            .onAppear {
+                                thread.isPinnedToBottom = true
+                            }
+                            .onDisappear {
+                                thread.isPinnedToBottom = false
+                            }
+                    }
+                    .padding(.horizontal, Theme.Spacing.lg)
+                    .padding(.vertical, Theme.Spacing.md)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .refreshable {
+                    await store.requestRefresh()
+                }
+                .onChange(of: thread.committedMessages.count) { _, _ in
+                    if thread.isPinnedToBottom {
+                        scrollToBottom(proxy: proxy, animated: false)
+                    }
+                }
+                .onChange(of: thread.offlineNotes.count) { _, _ in
+                    if thread.isPinnedToBottom {
+                        scrollToBottom(proxy: proxy, animated: false)
+                    }
+                }
+                .onChange(of: thread.streaming.displayedText.count) { _, _ in
+                    if thread.isPinnedToBottom {
+                        // Direct non-animated scroll prevents overlapping layout animations at 30Hz.
+                        proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+                    }
+                }
+
+                if !thread.isPinnedToBottom && (!thread.committedMessages.isEmpty || thread.streaming.hasVisibleContent) {
+                    Button {
+                        thread.isPinnedToBottom = true
+                        scrollToBottom(proxy: proxy, animated: !reduceMotion)
+                    } label: {
+                        Label("Jump to latest", systemImage: "arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .padding(.horizontal, Theme.Spacing.md)
+                            .padding(.vertical, Theme.Spacing.sm)
+                            .companionCapsule(fill: Theme.bgElevated, borderColor: Theme.borderDefault)
+                            .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, Theme.Spacing.lg)
+                    .padding(.bottom, Theme.Spacing.md)
+                    .accessibilityLabel("Jump to latest message")
+                }
+            }
+        }
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        if animated {
+            withAnimation(.easeOut(duration: 0.18)) {
+                proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+        }
+    }
+
+    // MARK: - Empty State
+
+    private var emptyConversationState: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text(emptyTitle)
+                .font(.headline)
+                .foregroundStyle(Theme.textPrimary)
+            Text(emptySubtitle)
+                .font(.subheadline)
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(Theme.Spacing.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .companionCard()
+        .padding(.top, Theme.Spacing.xl)
+    }
+
+    private var emptyTitle: String {
+        switch target {
+        case .chiefOfStaff:
+            return "Chief of Staff on \(nodeLabel)"
+        case .swarmBoard(_, let swarmId, let label):
+            return "Swarm Board · \(label.isEmpty ? swarmId : label)"
+        case .agentSession(_, _, let agentName, _):
+            return "Direct Stream · @\(agentName)"
+        }
+    }
+
+    private var emptySubtitle: String {
+        if !store.isPaired {
+            return "Pair this device with an owner_device bundle to stream directly over your Personal Mesh."
+        }
+        switch target {
+        case .chiefOfStaff:
+            return "Outcome-first conversation over /epsilon/rpc/1. Execution trace stays collapsed behind the live activity pill."
+        case .swarmBoard:
+            return "Post updates or @mention swarm members. Messages stream live over QUIC or queue as sealed offline notes."
+        case .agentSession:
+            return "Stream live output, steer mid-turn, or interrupt cleanly without blocking your Inbox."
+        }
+    }
+
+    // MARK: - Card Handoff Chip
 
     private func cardHandoffChip(_ card: MobileInboxItem) -> some View {
         HStack(spacing: Theme.Spacing.sm) {
-            Image(systemName: "doc.text")
-                .font(.subheadline)
+            Image(systemName: "arrow.turn.up.right")
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.accent)
-                .accessibilityHidden(true)
-
-            Text("Discussing: \(card.title)")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Discussing card")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.textMuted)
+                Text(card.title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+            }
+            Spacer()
             Button {
-                store.dismissCardHandoff()
+                thread.activeHandoffCard = nil
             } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.textSecondary)
-                    .frame(minWidth: Theme.minTapTarget, minHeight: Theme.minTapTarget)
-                    .contentShape(Rectangle())
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(Theme.textMuted)
+                    .frame(width: 28, height: 28)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss card context")
         }
-        .padding(.leading, Theme.Spacing.md)
-        .padding(.trailing, Theme.Spacing.xs)
-        .companionSurface(
-            fill: Theme.accentSoft,
-            cornerRadius: Theme.Radius.row,
-            borderColor: Theme.borderSubtle
-        )
-        .padding(.horizontal, Theme.Spacing.lg)
-        .padding(.bottom, Theme.Spacing.sm)
+        .padding(.horizontal, Theme.Spacing.md)
+        .padding(.vertical, Theme.Spacing.sm)
+        .background(Theme.accentSoft)
+        .overlay(alignment: .top) { HairlineDivider() }
+    }
+}
+
+// MARK: - Committed Message Bubble (Zero Inline Markdown Parsing in `body`)
+
+private struct CommittedMessageBubble: View {
+    let message: ChatMessage
+
+    private var isUser: Bool {
+        message.role == .user
     }
 
-    // MARK: - Composer Bar
-
-    private var composerBar: some View {
-        VStack(spacing: 0) {
-            HairlineDivider(color: Theme.borderSubtle)
-
-            HStack(alignment: .bottom, spacing: Theme.Spacing.sm) {
-                TextField("Ask Chief of Staff…", text: $draftText, axis: .vertical)
-                    .font(.body)
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1...5)
-                    .padding(.horizontal, Theme.Spacing.md)
-                    .padding(.vertical, 10)
-                    .companionSurface(
-                        fill: Theme.bgCanvas,
-                        cornerRadius: Theme.Radius.row,
-                        borderColor: Theme.borderDefault
-                    )
-
-                Button {
-                    let messageToSend = draftText
-                    draftText = ""
-                    Task {
-                        let sent = await store.sendCoSMessage(messageToSend)
-                        if !sent {
-                            draftText = messageToSend
-                        }
+    var body: some View {
+        VStack(alignment: isUser ? .trailing : .leading, spacing: Theme.Spacing.xs) {
+            if !isUser, let sender = message.senderLabel, !sender.isEmpty {
+                HStack(spacing: 6) {
+                    Text(sender)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                    if !message.mentions.isEmpty {
+                        Text(message.mentions.map { "@\($0)" }.joined(separator: " "))
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Theme.accent)
                     }
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.accentText)
-                        .frame(width: Theme.minTapTarget, height: Theme.minTapTarget)
-                        .background(canSend ? Theme.accentSolid : Theme.statusOffline)
-                        .clipShape(Circle())
+                    Text(CalmFormat.relativeTime(fromMs: message.tsMs))
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textMuted)
                 }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
-                .accessibilityLabel("Send message")
-                .accessibilityHint("Sends your prompt to Chief of Staff.")
             }
-            .padding(.horizontal, Theme.Spacing.lg)
-            .padding(.vertical, Theme.Spacing.sm)
-            .background(Theme.bgSurface)
+
+            Text(message.renderedMarkdown)
+                .font(.body)
+                .foregroundStyle(isUser ? Theme.accentText : Theme.textPrimary)
+                .textSelection(.enabled)
+                .padding(.horizontal, Theme.Spacing.md)
+                .padding(.vertical, 10)
+                .background(isUser ? Theme.accentSolid : Theme.bgSurface)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+                        .strokeBorder(isUser ? Color.clear : Theme.borderSubtle, lineWidth: 0.5)
+                )
+        }
+        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+    }
+}
+
+// MARK: - Offline Note Bubble
+
+private struct OfflineNoteBubbleView: View {
+    let note: OfflineNoteBubble
+
+    private var statusText: String {
+        switch note.state {
+        case .sending: return "Sealing offline note…"
+        case .waitingForNode: return "Offline note · Waiting for \(note.nodeLabel)"
+        case .delivered: return "Delivered to \(note.nodeLabel)"
+        case .failed: return note.errorMessage ?? "Offline note failed"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            Text(note.renderedMarkdown)
+                .font(.body)
+                .foregroundStyle(Theme.textPrimary)
+                .padding(.horizontal, Theme.Spacing.md)
+                .padding(.vertical, 10)
+                .companionCard(fill: Theme.statusWarnSoft, borderColor: Theme.statusWarn.opacity(0.35))
+
+            HStack(spacing: 4) {
+                Image(systemName: note.state == .failed ? "exclamationmark.triangle" : "paperplane")
+                    .font(.caption2)
+                Text(statusText)
+                    .font(.caption2.weight(.medium))
+            }
+            .foregroundStyle(note.state == .failed ? Theme.statusError : Theme.statusWarn)
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+}
+
+// MARK: - Isolated 30Hz Streaming Bubble (Zero Flicker Paragraph Split)
+
+/// Observes ONLY `StreamingTurnBuffer` so rapid token arrivals never re-render committed bubbles
+/// or sibling tabs. Splits completed paragraphs (`leadingMarkdown`) from the active trailing
+/// paragraph (`trailingPlainText`) at the last `\n\n` for zero Markdown flicker.
+private struct StreamingBubbleView: View {
+    var streaming: StreamingTurnBuffer
+    let senderLabel: String
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var cursorVisible = true
+
+    var body: some View {
+        if streaming.hasVisibleContent && !streaming.displayedText.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                Text(senderLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    if let leading = streaming.leadingMarkdown {
+                        Text(leading)
+                            .font(.body)
+                            .foregroundStyle(Theme.textPrimary)
+                    }
+
+                    trailingLine
+                }
+                .padding(.horizontal, Theme.Spacing.md)
+                .padding(.vertical, 10)
+                .companionCard(fill: Theme.bgSurface, borderColor: Theme.accent.opacity(0.28))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onAppear {
+                if !reduceMotion {
+                    withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
+                        cursorVisible = false
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var trailingLine: some View {
+        let cursor = streaming.turnState.isActive ? " ▍" : ""
+        if reduceMotion {
+            Text(streaming.trailingPlainText + cursor)
+                .font(.body)
+                .foregroundStyle(Theme.textPrimary)
+        } else {
+            (Text(streaming.trailingPlainText)
+                + Text(cursor).foregroundStyle(Theme.accent.opacity(cursorVisible ? 0.9 : 0.2)))
+                .font(.body)
+                .foregroundStyle(Theme.textPrimary)
         }
     }
 }
 
-// MARK: - Opt-In Execution Trace Sheet (`[D77]`)
+// MARK: - Isolated Calm `[D77]` Live Activity Pill
 
-private struct CoSTraceSheet: View {
-    let messages: [CosChatMessage]
-    let trailingTrace: [CosTraceEntry]
+private struct LiveActivityPillView: View {
+    var streaming: StreamingTurnBuffer
+    let onTapTrace: () -> Void
+
+    var body: some View {
+        if let label = streaming.activityPillLabel {
+            Button(action: onTapTrace) {
+                HStack(spacing: Theme.Spacing.sm) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(label)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.textSecondary)
+                    Text("Show trace")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+                .padding(.horizontal, Theme.Spacing.md)
+                .padding(.vertical, 8)
+                .frame(minHeight: 36)
+                .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(label). Double tap to inspect execution trace.")
+        }
+    }
+}
+
+// MARK: - Context-Sensitive Composer
+
+private struct ChatComposerView: View {
+    @Bindable var store: CompanionStore
+    let target: ChatTarget
+    @Bindable var thread: ChatThreadState
+    var streaming: StreamingTurnBuffer
+    let nodeStatus: NodeTransportStatus
+    let nodeLabel: String
+    let swarmMembers: [SwarmTreeNode]
+
+    private var hasDraft: Bool {
+        !thread.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || thread.activeHandoffCard != nil
+    }
+
+    private var isTurnActive: Bool {
+        streaming.turnState.isActive && !target.isSwarmBoard
+    }
+
+    private var isOfflineMode: Bool {
+        nodeStatus.isOfflineNote || (!nodeStatus.isLiveQuic && store.isPaired)
+    }
+
+    private var placeholderText: String {
+        if isOfflineMode {
+            return "Leave an offline note for \(nodeLabel)…"
+        }
+        switch target {
+        case .chiefOfStaff:
+            return isTurnActive ? "Steer or queue follow-up…" : "Message Chief of Staff…"
+        case .swarmBoard(_, let swarmId, let label):
+            return "Post to #\(label.isEmpty ? swarmId : label)…"
+        case .agentSession(_, _, let name, _):
+            return isTurnActive ? "Steer @\(name) or queue next…" : "Message @\(name)…"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: Theme.Spacing.xs) {
+            HairlineDivider()
+
+            if isTurnActive && hasDraft {
+                steerQueuePicker
+            }
+
+            if target.isSwarmBoard {
+                boardControlsBar
+            }
+
+            HStack(alignment: .bottom, spacing: Theme.Spacing.sm) {
+                TextField(placeholderText, text: $thread.draftText, axis: .vertical)
+                    .lineLimit(1...5)
+                    .font(.body)
+                    .padding(.horizontal, Theme.Spacing.md)
+                    .padding(.vertical, 10)
+                    .companionSurface(
+                        fill: Theme.bgSurface,
+                        cornerRadius: 20,
+                        borderColor: Theme.borderDefault
+                    )
+                    .disabled(!store.isPaired || nodeStatus.isRevoked)
+
+                if isTurnActive && !hasDraft {
+                    Button {
+                        Task {
+                            await store.cancelActiveTurn(for: target)
+                        }
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(Color.white)
+                            .frame(width: Theme.minTapTarget, height: Theme.minTapTarget)
+                            .background(Theme.statusError, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Stop active turn")
+                } else {
+                    Button {
+                        Task {
+                            await store.sendMessage(for: target)
+                        }
+                    } label: {
+                        Group {
+                            if thread.isSending {
+                                ProgressView()
+                                    .tint(Theme.accentText)
+                            } else {
+                                Image(systemName: isOfflineMode ? "paperplane.fill" : "arrow.up")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(Theme.accentText)
+                            }
+                        }
+                        .frame(width: Theme.minTapTarget, height: Theme.minTapTarget)
+                        .background(
+                            canSend ? (isOfflineMode ? Theme.statusWarn : Theme.accentSolid) : Theme.statusOffline.opacity(0.4),
+                            in: Circle()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .accessibilityLabel(isOfflineMode ? "Send offline note" : "Send message")
+                }
+            }
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.vertical, Theme.Spacing.sm)
+        }
+        .background(Theme.bgCanvas)
+    }
+
+    private var canSend: Bool {
+        hasDraft && store.isPaired && !nodeStatus.isRevoked && !thread.isSending
+    }
+
+    private var steerQueuePicker: some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            Picker("Turn injection mode", selection: $thread.promptModeDuringTurn) {
+                Text("Steer now").tag(PromptModePayload.steer)
+                Text("Queue next").tag(PromptModePayload.followUp)
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 230)
+
+            Spacer()
+
+            Button {
+                Task {
+                    await store.cancelActiveTurn(for: target)
+                }
+            } label: {
+                Label("Stop", systemImage: "stop.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.statusError)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .companionCapsule(fill: Theme.statusErrorSoft, borderColor: Theme.statusError.opacity(0.3))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, Theme.Spacing.md)
+        .padding(.top, Theme.Spacing.xs)
+    }
+
+    private var boardControlsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: Theme.Spacing.xs) {
+                Button {
+                    thread.boardUrgent.toggle()
+                } label: {
+                    Label("Urgent", systemImage: thread.boardUrgent ? "bolt.fill" : "bolt")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(thread.boardUrgent ? Theme.statusWarn : Theme.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .companionCapsule(
+                            fill: thread.boardUrgent ? Theme.statusWarnSoft : Theme.bgSubtle,
+                            borderColor: thread.boardUrgent ? Theme.statusWarn.opacity(0.4) : Theme.borderSubtle
+                        )
+                }
+                .buttonStyle(.plain)
+
+                ForEach(swarmMembers) { member in
+                    let isSelected = thread.boardMentions.contains(member.name)
+                    Button {
+                        if isSelected {
+                            thread.boardMentions.remove(member.name)
+                        } else {
+                            thread.boardMentions.insert(member.name)
+                        }
+                    } label: {
+                        Text("@\(member.name)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(isSelected ? Theme.accent : Theme.textSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .companionCapsule(
+                                fill: isSelected ? Theme.accentSoft : Theme.bgSubtle,
+                                borderColor: isSelected ? Theme.accent.opacity(0.35) : Theme.borderSubtle
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.top, Theme.Spacing.xs)
+        }
+    }
+}
+
+// MARK: - Opt-In `[D77]` Execution Trace Sheet
+
+struct ExecutionTraceSheet: View {
+    let targetTitle: String
+    let liveTrace: [LiveTraceStep]
+    let committedMessages: [ChatMessage]
+
     @Environment(\.dismiss) private var dismiss
 
-    private var allEntries: [CosTraceEntry] {
-        messages.flatMap(\.trace) + trailingTrace
+    private var recentCommittedTrace: [LiveTraceStep] {
+        committedMessages.reversed().first(where: { !$0.trace.isEmpty })?.trace ?? []
+    }
+
+    private var displayedSteps: [LiveTraceStep] {
+        liveTrace.isEmpty ? recentCommittedTrace : liveTrace
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                    if allEntries.isEmpty {
+                    if displayedSteps.isEmpty {
                         Text("No execution trace steps recorded for this turn.")
                             .font(.subheadline)
                             .foregroundStyle(Theme.textSecondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.top, Theme.Spacing.lg)
                     } else {
-                        ForEach(allEntries) { entry in
-                            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                        ForEach(displayedSteps) { step in
+                            VStack(alignment: .leading, spacing: 4) {
                                 HStack {
-                                    Text(entry.label)
+                                    Text(step.label)
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Theme.textPrimary)
+                                        .foregroundStyle(step.isError ? Theme.statusError : Theme.accent)
                                     Spacer()
-                                    if entry.tsMs > 0 {
-                                        Text(CalmFormat.relativeTime(fromMs: entry.tsMs))
-                                            .font(.caption)
-                                            .foregroundStyle(Theme.textMuted)
-                                    }
+                                    Text(CalmFormat.relativeTime(fromMs: step.tsMs))
+                                        .font(.caption2)
+                                        .foregroundStyle(Theme.textMuted)
                                 }
-                                if !entry.summary.isEmpty {
-                                    Text(entry.summary)
-                                        .font(.caption)
-                                        .foregroundStyle(Theme.textSecondary)
-                                        .fixedSize(horizontal: false, vertical: true)
+                                if !step.summary.isEmpty {
+                                    Text(step.summary)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(Theme.textPrimary)
+                                        .textSelection(.enabled)
                                 }
                             }
                             .padding(Theme.Spacing.md)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .companionSurface(
-                                fill: Theme.bgSurface,
-                                cornerRadius: Theme.Radius.row,
-                                borderColor: Theme.borderSubtle
-                            )
-                            .accessibilityElement(children: .combine)
+                            .companionCard()
                         }
                     }
                 }
@@ -356,25 +753,18 @@ private struct CoSTraceSheet: View {
                 .padding(.vertical, Theme.Spacing.md)
             }
             .background(Theme.bgCanvas.ignoresSafeArea())
-            .navigationTitle("Execution Trace")
+            .navigationTitle("Execution Trace · \(targetTitle)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") {
-                        dismiss()
-                    }
-                    .frame(minWidth: Theme.minTapTarget, minHeight: Theme.minTapTarget)
+                    Button("Done") { dismiss() }
+                        .frame(minWidth: Theme.minTapTarget, minHeight: Theme.minTapTarget)
                 }
             }
         }
     }
 }
 
-#Preview("Chief of Staff") {
-    let store: CompanionStore = {
-        let demo = CompanionStore.previewDemo(paired: true)
-        demo.activeHandoffCard = demo.inbox.items.first
-        return demo
-    }()
-    ChiefOfStaffView(store: store)
+#Preview("Streaming Chat") {
+    ChiefOfStaffView(store: .previewDemo(paired: true))
 }

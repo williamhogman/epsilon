@@ -32,6 +32,14 @@ struct CardDetailView: View {
         item.isOpen || item.isSnoozed
     }
 
+    private var isBusy: Bool {
+        store.isItemBusy(item.id)
+    }
+
+    private var targetNodeStatus: NodeTransportStatus {
+        store.connectionManager.status(for: item.peerId ?? store.effectiveActiveNodePeerId)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
@@ -264,7 +272,7 @@ struct CardDetailView: View {
             if item.isSnoozed {
                 Button {
                     Task {
-                        _ = await store.triageInboxItem(
+                        _ = await store.triageCard(
                             item: item,
                             snoozedUntilMs: nil,
                             wakeOnActivity: true
@@ -282,7 +290,7 @@ struct CardDetailView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isSubmittingAction)
+                .disabled(isBusy)
                 .accessibilityHint("Immediately returns this item to your active inbox.")
             } else {
                 Menu {
@@ -290,7 +298,7 @@ struct CardDetailView: View {
                         Button {
                             let nowMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000.0))
                             Task {
-                                _ = await store.triageInboxItem(
+                                _ = await store.triageCard(
                                     item: item,
                                     snoozedUntilMs: nowMs + preset.durationMs,
                                     wakeOnActivity: true
@@ -311,7 +319,7 @@ struct CardDetailView: View {
                             borderColor: Theme.borderDefault
                         )
                 }
-                .disabled(store.isSubmittingAction)
+                .disabled(isBusy)
                 .accessibilityHint("Durably defers this item and wakes it automatically on new activity.")
             }
         }
@@ -351,7 +359,7 @@ struct CardDetailView: View {
                     )
             }
             .buttonStyle(.plain)
-            .disabled(store.isSubmittingAction)
+            .disabled(isBusy)
             .accessibilityHint("Signs a one-time Ed25519 approval decision on this device.")
 
             Button {
@@ -374,7 +382,7 @@ struct CardDetailView: View {
                     )
             }
             .buttonStyle(.plain)
-            .disabled(store.isSubmittingAction)
+            .disabled(isBusy)
             .accessibilityHint("Signs a swarm-scoped Ed25519 approval decision on this device.")
 
             if isDenying {
@@ -418,18 +426,22 @@ struct CardDetailView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isSubmittingAction)
+                .disabled(isBusy)
                 .accessibilityHint("Reveals optional reason field to sign a denial for this dispatch.")
             }
 
             HStack(spacing: Theme.Spacing.xs) {
-                Image(systemName: "lock.shield.fill")
+                Image(systemName: targetNodeStatus.isLiveQuic ? "lock.shield.fill" : "paperplane.fill")
                     .font(.caption)
-                    .foregroundStyle(Theme.statusOnline)
+                    .foregroundStyle(targetNodeStatus.isLiveQuic ? Theme.statusOnline : Theme.statusWarn)
                     .accessibilityHidden(true)
-                Text("Signed on device · Ed25519")
-                    .font(.caption)
-                    .foregroundStyle(Theme.textSecondary)
+                Text(
+                    targetNodeStatus.isLiveQuic
+                        ? "Signed on device · Ed25519 over /epsilon/rpc/1"
+                        : "Signed on device · Ed25519 · Node asleep (queues /v2 offline note)"
+                )
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
             }
             .padding(.top, Theme.Spacing.xs)
             .accessibilityElement(children: .combine)
@@ -481,7 +493,7 @@ struct CardDetailView: View {
                 )
         }
         .buttonStyle(.plain)
-        .disabled(store.isSubmittingAction)
+        .disabled(isBusy)
         .accessibilityHint("Signs and submits a cryptographic denial for this dispatch.")
     }
 
@@ -578,7 +590,7 @@ struct CardDetailView: View {
                     )
             }
             .buttonStyle(.plain)
-            .disabled(!canSubmit || store.isSubmittingAction)
+            .disabled(!canSubmit || isBusy)
             .accessibilityHint("Submits your selected option or written answer for this card.")
         }
     }
@@ -607,29 +619,55 @@ struct CardDetailView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isSubmittingAction)
+                .disabled(isBusy)
             }
         }
     }
 
-    // MARK: - Card-to-CoS Handoff
+    // MARK: - Context Handoff Actions
 
     private var cosHandoffButton: some View {
-        Button {
-            store.discussCardWithCoS(item)
-        } label: {
-            Label("Discuss Card with CoS", systemImage: "bubble.left.and.text.bubble.right")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(Theme.textPrimary)
-                .frame(maxWidth: .infinity, minHeight: Theme.minTapTarget)
-                .companionSurface(
-                    fill: Theme.bgSubtle,
-                    cornerRadius: Theme.Radius.row,
-                    borderColor: Theme.borderSubtle
-                )
+        VStack(spacing: Theme.Spacing.sm) {
+            if !item.swarmId.isEmpty {
+                let contextLabel: String = {
+                    if let from = item.from, !from.isEmpty {
+                        return "Open in \(item.swarmId) / @\(from)"
+                    }
+                    return "Open in #\(item.swarmId)"
+                }()
+                Button {
+                    store.openInSwarmContext(item)
+                } label: {
+                    Label(contextLabel, systemImage: "arrow.up.right.square")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.accent)
+                        .frame(maxWidth: .infinity, minHeight: Theme.minTapTarget)
+                        .companionSurface(
+                            fill: Theme.accentSoft,
+                            cornerRadius: Theme.Radius.row,
+                            borderColor: Theme.borderSubtle
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Jumps directly into live streaming chat for this swarm or agent.")
+            }
+
+            Button {
+                store.handoffToChiefOfStaff(item)
+            } label: {
+                Label("Discuss with Chief of Staff", systemImage: "bubble.left.and.text.bubble.right")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+                    .frame(maxWidth: .infinity, minHeight: Theme.minTapTarget)
+                    .companionSurface(
+                        fill: Theme.bgSubtle,
+                        cornerRadius: Theme.Radius.row,
+                        borderColor: Theme.borderSubtle
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens Chief of Staff chat with this card attached as context.")
         }
-        .buttonStyle(.plain)
-        .accessibilityHint("Opens Chief of Staff chat with this card attached as context.")
     }
 }
 
@@ -644,12 +682,5 @@ struct CardDetailView: View {
     let store = CompanionStore.previewDemo(paired: true)
     NavigationStack {
         CardDetailView(store: store, initialItem: store.inbox.items[1])
-    }
-}
-
-#Preview("Snoozed Detail") {
-    let store = CompanionStore.previewDemo(paired: true)
-    NavigationStack {
-        CardDetailView(store: store, initialItem: store.inbox.items[3])
     }
 }

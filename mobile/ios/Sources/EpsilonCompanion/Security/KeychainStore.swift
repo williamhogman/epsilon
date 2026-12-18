@@ -21,19 +21,22 @@ enum KeychainError: Error, LocalizedError, Equatable {
     }
 }
 
-/// Minimal `Security.framework` Keychain store (`PR-08`).
+/// Minimal `Security.framework` Keychain store (`PR-08`, ADR 0024).
 ///
 /// Stores ONLY:
 /// - `owner_ed25519_seed_hex`: 64-char lowercase hex Ed25519 owner seed
-/// - `active_pairing_uri`: active `#fragment`-only zero-knowledge pairing URI
+/// - `mesh_owner_credentials_v2`: raw JSON of `MeshOwnerCredentialsV2` (`owner_device` cert,
+///   known peer certs/endpoints, and optional thin `/v2` Rendezvous URL + symmetric key)
+/// - `active_pairing_uri`: legacy v1 slot retained solely for clean wipe on unpair
 ///
 /// Uses `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` so credentials never leave
-/// this device via iCloud Keychain backup and never touch preferences storage or logs.
+/// this device via iCloud Keychain backup and never touch `UserDefaults`, `@AppStorage`, or logs.
 final class KeychainStore: Sendable {
     static let serviceName = "dev.epsilon.companion.keychain"
 
     enum Account: String, Sendable {
         case ownerSeedHex = "owner_ed25519_seed_hex"
+        case meshOwnerCredentialsV2 = "mesh_owner_credentials_v2"
         case activePairingURI = "active_pairing_uri"
     }
 
@@ -57,18 +60,34 @@ final class KeychainStore: Sendable {
         try delete(for: .ownerSeedHex)
     }
 
-    // MARK: - Active Pairing URI
+    // MARK: - Personal Mesh v2 Owner Credentials (`MeshOwnerCredentialsV2`)
+
+    func loadMeshCredentialsV2() throws -> String? {
+        try loadString(for: .meshOwnerCredentialsV2)
+    }
+
+    func saveMeshCredentialsV2(_ credentialsJSON: String) throws {
+        try saveString(credentialsJSON, for: .meshOwnerCredentialsV2)
+    }
+
+    func deleteMeshCredentialsV2() throws {
+        try delete(for: .meshOwnerCredentialsV2)
+    }
+
+    // MARK: - Legacy v1 Pairing URI Cleanup
 
     func loadActivePairingURI() throws -> String? {
         try loadString(for: .activePairingURI)
     }
 
-    func saveActivePairingURI(_ uri: String) throws {
-        try saveString(uri, for: .activePairingURI)
-    }
-
     func deleteActivePairingURI() throws {
         try delete(for: .activePairingURI)
+    }
+
+    /// Cleanly wipes paired v2 credentials and any legacy v1 pairing URI from Keychain.
+    func wipePairingCredentials() throws {
+        try deleteMeshCredentialsV2()
+        try deleteActivePairingURI()
     }
 
     // MARK: - Low-Level Keychain Primitives

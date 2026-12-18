@@ -41,6 +41,8 @@ struct InboxView: View {
 
                     if let error = store.errorBanner {
                         errorStrip(error)
+                    } else if let notice = store.statusNotice {
+                        noticeStrip(notice)
                     }
 
                     if !hasItemsInCurrentFilter {
@@ -53,9 +55,9 @@ struct InboxView: View {
             .navigationTitle("Inbox")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    ConnectionToolbarButton(state: store.connectionState) {
+                    ConnectionToolbarButton(status: store.activeNodeStatus) {
                         store.triggerSelectionHaptic()
-                        store.isPairingSheetPresented = true
+                        store.isConnectionSheetPresented = true
                     }
                 }
             }
@@ -144,6 +146,38 @@ struct InboxView: View {
         .padding(.trailing, Theme.Spacing.xs)
         .companionSurface(
             fill: Theme.statusErrorSoft,
+            cornerRadius: Theme.Radius.row,
+            borderColor: Theme.borderSubtle
+        )
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.bottom, Theme.Spacing.sm)
+    }
+
+    private func noticeStrip(_ message: String) -> some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            Image(systemName: "paperplane.fill")
+                .foregroundStyle(Theme.statusWarn)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(Theme.textPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                store.clearStatusNotice()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(minWidth: Theme.minTapTarget, minHeight: Theme.minTapTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss notice")
+        }
+        .padding(.leading, Theme.Spacing.md)
+        .padding(.trailing, Theme.Spacing.xs)
+        .companionSurface(
+            fill: Theme.statusWarnSoft,
             cornerRadius: Theme.Radius.row,
             borderColor: Theme.borderSubtle
         )
@@ -262,7 +296,7 @@ struct InboxView: View {
             } else if item.isSnoozed {
                 Button {
                     Task {
-                        _ = await store.triageInboxItem(
+                        _ = await store.triageCard(
                             item: item,
                             snoozedUntilMs: nil,
                             wakeOnActivity: true
@@ -288,7 +322,7 @@ struct InboxView: View {
                     let untilMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000.0))
                         + Self.quickSnoozeDurationMs
                     Task {
-                        _ = await store.triageInboxItem(
+                        _ = await store.triageCard(
                             item: item,
                             snoozedUntilMs: untilMs,
                             wakeOnActivity: true
@@ -338,7 +372,7 @@ struct InboxView: View {
                 if !store.isPaired {
                     Button {
                         store.triggerSelectionHaptic()
-                        store.isPairingSheetPresented = true
+                        store.isConnectionSheetPresented = true
                     } label: {
                         Text("Pair Device")
                             .font(.subheadline.weight(.semibold))
