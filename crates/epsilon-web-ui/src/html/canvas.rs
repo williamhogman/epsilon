@@ -1782,6 +1782,7 @@ mod tests {
             host_peer: None,
             depth: 0,
             last_board_seq: 0,
+            ephemeral: false,
         }
     }
 

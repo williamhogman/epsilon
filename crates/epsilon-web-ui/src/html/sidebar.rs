@@ -820,6 +820,7 @@ mod tests {
             last_board_seq: 0,
             workspace_mode: WorkspaceMode::Worktree,
             host_peer: None,
+            ephemeral: false,
         }
     }
 
