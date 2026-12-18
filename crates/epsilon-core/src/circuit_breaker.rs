@@ -191,7 +191,10 @@ impl ProviderCircuitBreaker {
     }
 
     /// Record a provider error for `key`. Non-eligible per-request errors (`is_cached_content_error`,
-    /// `is_payload_size_limit`, non-systemic 4xx) are completely ignored and NEVER trip the breaker!
+    /// `is_payload_size_limit`, non-systemic 4xx) NEVER trip or re-open the breaker, and if a
+    /// `HalfOpen` probe hit an ineligible per-request error, its `probe_in_flight` slot is
+    /// released immediately (preserving `last_probed_swarm_key`) so the breaker never deadlocks
+    /// in `HalfOpen` (`F2-H4`, MF-1).
     pub fn record_error(
         &mut self,
         key: ProviderBreakerKey,
@@ -200,6 +203,18 @@ impl ProviderCircuitBreaker {
         now_ms: u64,
     ) -> BreakerState {
         if !is_breaker_trip_eligible(meta, message) {
+            if let Some(entry) = self.entries.get_mut(&key)
+                && matches!(
+                    entry.state,
+                    BreakerState::HalfOpen {
+                        probe_in_flight: Some(_)
+                    }
+                )
+            {
+                entry.state = BreakerState::HalfOpen {
+                    probe_in_flight: None,
+                };
+            }
             return self.effective_state(&key, now_ms);
         }
 
@@ -251,6 +266,30 @@ impl ProviderCircuitBreaker {
                 consecutive_failures: 0,
             };
         }
+    }
+
+    /// Release an in-flight `HalfOpen` probe slot for `session_id` (e.g., when the probing turn
+    /// is cancelled or aborted before receiving a provider response), preserving
+    /// `last_probed_swarm_key` so rotation advances cleanly (`F2-H4`, MF-1).
+    pub fn release_half_open_probe(
+        &mut self,
+        key: &ProviderBreakerKey,
+        session_id: &SessionId,
+    ) -> bool {
+        if let Some(entry) = self.entries.get_mut(key)
+            && matches!(
+                &entry.state,
+                BreakerState::HalfOpen {
+                    probe_in_flight: Some(in_flight)
+                } if in_flight == session_id
+            )
+        {
+            entry.state = BreakerState::HalfOpen {
+                probe_in_flight: None,
+            };
+            return true;
+        }
+        false
     }
 
     /// Select the next `HalfOpen` probe candidate using strict round-robin across sorted
@@ -407,5 +446,74 @@ mod tests {
                 "trial {trial}: every distinct swarm must receive a probe within <= |swarms| HalfOpen transitions"
             );
         }
+    }
+
+    #[test]
+    fn mf1_ineligible_error_and_cancelled_probe_never_deadlock_half_open() {
+        let mut breaker = ProviderCircuitBreaker::new(ProviderBreakerConfig {
+            failure_threshold: 1,
+            cooldown_ms: 100,
+        });
+        let key = ProviderBreakerKey::new("gemini", "cred-1", "gemini-4-neon");
+        let meta_503 = ProviderErrorMeta {
+            http_status: Some(503),
+            ..ProviderErrorMeta::default()
+        };
+        breaker.record_error(key.clone(), &meta_503, "503 unavailable", 1_000);
+
+        let candidates = vec![
+            ParkedProbeCandidate {
+                swarm_key: "swarm-a".to_owned(),
+                session_id: SessionId::from("s-a"),
+                estimated_prompt_tokens: 100,
+                queued_at_ms: 1,
+            },
+            ParkedProbeCandidate {
+                swarm_key: "swarm-b".to_owned(),
+                session_id: SessionId::from("s-b"),
+                estimated_prompt_tokens: 100,
+                queued_at_ms: 2,
+            },
+        ];
+
+        // First HalfOpen probe selects swarm-a.
+        let p1 = breaker
+            .select_half_open_probe(&key, &candidates, 1_200)
+            .expect("must select first HalfOpen probe");
+        assert_eq!(p1.swarm_key, "swarm-a");
+        assert!(
+            breaker
+                .select_half_open_probe(&key, &candidates, 1_205)
+                .is_none(),
+            "second probe must block while first probe is in flight"
+        );
+
+        // Ineligible cached-content error clears probe_in_flight while preserving rotation!
+        let bad_cache = ProviderErrorMeta {
+            http_status: Some(400),
+            is_cached_content_error: true,
+            ..ProviderErrorMeta::default()
+        };
+        let state = breaker.record_error(key.clone(), &bad_cache, "CachedContent not found", 1_210);
+        assert_eq!(
+            state,
+            BreakerState::HalfOpen {
+                probe_in_flight: None
+            }
+        );
+
+        // Next HalfOpen probe MUST immediately succeed and rotate to swarm-b!
+        let p2 = breaker
+            .select_half_open_probe(&key, &candidates, 1_220)
+            .expect("must not deadlock HalfOpen after ineligible error");
+        assert_eq!(p2.swarm_key, "swarm-b");
+
+        // Mismatched session release returns false; matching session clears probe_in_flight!
+        assert!(!breaker.release_half_open_probe(&key, &SessionId::from("s-a")));
+        assert!(breaker.release_half_open_probe(&key, &SessionId::from("s-b")));
+        let p3 = breaker
+            .select_half_open_probe(&key, &candidates, 1_230)
+            .expect("released probe slot must allow next probe");
+        assert_eq!(p3.swarm_key, "swarm-a");
     }
 }

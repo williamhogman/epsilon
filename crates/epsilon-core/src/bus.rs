@@ -1861,6 +1861,35 @@ impl ScopeSyncLog {
         })
     }
 
+    /// Returns the lexicographically canonical committed `entry.idempotency_key` matching
+    /// `prefix` for `session_id`, if any (`#7 §1.3`, `F2-C3`, MF-4).
+    ///
+    /// Used by one-shot (`once: true`) `AnyOf`/`Quorum`/`FailFast` barriers to prevent duplicate
+    /// wakes across failover when additional branches settle after the first wake was committed.
+    pub fn find_session_append_key_with_prefix(
+        &self,
+        session_id: &SessionId,
+        prefix: &str,
+    ) -> Option<String> {
+        if prefix.is_empty() {
+            return None;
+        }
+        self.ops
+            .values()
+            .filter_map(|env| match &env.kind {
+                ScopeSyncOpKind::SessionAppend {
+                    session_id: sid,
+                    entry,
+                } if sid == session_id => entry
+                    .idempotency_key
+                    .as_deref()
+                    .filter(|k| k.starts_with(prefix))
+                    .map(ToOwned::to_owned),
+                _ => None,
+            })
+            .min()
+    }
+
     /// Verify, authorize via `JoinCertAuthorizer`, deduplicate, and commit one signed
     /// [`ScopeSyncEnvelope`].
     pub fn apply(

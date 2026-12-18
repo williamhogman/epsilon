@@ -238,7 +238,11 @@ impl JoinPredicate {
                 Some(BranchLatch::Settled { outcome, .. }) => {
                     if outcome.is_succeeded() {
                         succeeded_count = succeeded_count.saturating_add(1);
-                    } else if outcome.is_failure() {
+                    } else {
+                        // MF-5: Every non-Succeeded settled outcome (including `Blocked`,
+                        // `Faulted`, `TimedOut`, `Terminated`, `Cancelled`) MUST be recorded in
+                        // `failed` so `AllOf` returns `AllSucceeded` strictly iff
+                        // `succeeded_count == branches.len()`.
                         failed.insert(key.clone(), outcome.clone());
                     }
                     settled.insert(key.clone(), outcome.clone());
@@ -652,12 +656,20 @@ pub fn project_barriers_and_wakes(log: &ScopeSyncLog) -> BarrierProjection {
     let mut barriers: BTreeMap<String, ProjectedBarrier> = BTreeMap::new();
     let mut board_events: Vec<(&ScopeSyncEnvelope, &ScopeBoardEventPayload)> = Vec::new();
     let mut rejected_non_lease_deadlock_disarms = 0usize;
+    let mut highest_lease_epoch: u64 = 0;
     let mut current_lease_holder: Option<PeerId> = None;
 
     for env in &folded.projected_ops {
         match &env.kind {
-            ScopeSyncOpKind::LeaseGrant { holder_peer, .. } => {
-                current_lease_holder = Some(holder_peer.clone());
+            ScopeSyncOpKind::LeaseGrant {
+                holder_peer, epoch, ..
+            } => {
+                // MF-2: Lease ownership is strictly monotonic by `epoch` (never inverted by
+                // lower-epoch grants carrying higher Lamport timestamps).
+                if *epoch > highest_lease_epoch {
+                    highest_lease_epoch = *epoch;
+                    current_lease_holder = Some(holder_peer.clone());
+                }
             }
             ScopeSyncOpKind::BoardEvent { event, .. } => {
                 board_events.push((env, event));
@@ -752,11 +764,10 @@ pub fn project_barriers_and_wakes(log: &ScopeSyncLog) -> BarrierProjection {
                     reason,
                 } => {
                     if *reason == DisarmReason::DeadlockBroken
-                        && current_lease_holder
-                            .as_ref()
-                            .is_some_and(|holder| holder != &env.author_peer)
+                        && current_lease_holder.as_ref() != Some(&env.author_peer)
                     {
-                        // F2-C6 fail-closed: reject non-lease-holder DeadlockBroken disarms.
+                        // MF-2 / F2-C6 fail-closed: reject DeadlockBroken whenever there is no
+                        // established lease holder OR the author is not the highest-epoch holder.
                         rejected_non_lease_deadlock_disarms =
                             rejected_non_lease_deadlock_disarms.saturating_add(1);
                         continue;
@@ -803,10 +814,39 @@ pub fn project_barriers_and_wakes(log: &ScopeSyncLog) -> BarrierProjection {
         }
     }
 
+    // MF-3: Synchronize `SuspendedBySteer.latched_snapshot` after causal `BoardEvent` latches
+    // have been monotonically applied so settled branches are NEVER lost across steer suspension.
+    for barrier in barriers.values_mut() {
+        if let BarrierStatus::SuspendedBySteer {
+            latched_snapshot, ..
+        } = &mut barrier.status
+        {
+            *latched_snapshot = barrier
+                .latches
+                .iter()
+                .filter_map(|(k, v)| v.outcome().map(|o| (k.clone(), o.clone())))
+                .collect();
+        }
+    }
+
     let mut pending_wakes = Vec::new();
     for barrier in barriers.values_mut() {
         if !barrier.status.is_armed() {
             continue;
+        }
+        // MF-4: For one-shot (`once: true`) barriers, any already-committed `SessionAppend`
+        // carrying `wake:{subscription_id}:*` immediately marks the barrier `Satisfied` so
+        // subsequent branch settlements across failover never emit a duplicate wake.
+        if barrier.once {
+            let prefix = format!("wake:{}:", barrier.subscription_id);
+            if let Some(existing_wake_op_id) =
+                log.find_session_append_key_with_prefix(&barrier.owner_session_id, &prefix)
+            {
+                barrier.status = BarrierStatus::Satisfied {
+                    wake_op_id: existing_wake_op_id,
+                };
+                continue;
+            }
         }
         if let BarrierEvaluation::Ready { outcome } = barrier
             .predicate
@@ -931,7 +971,17 @@ pub fn commit_replicated_wake(
 ) -> CoreResult<ReplicatedWakeCommitResult> {
     lease.check_commit_allowed(lease.epoch(), &author_peer, req.now_ms)?;
 
-    if local_tree_has_key || log.has_session_append_key(&req.target_session_id, &req.wake_op_id) {
+    let already_committed_once = req.once
+        && log
+            .find_session_append_key_with_prefix(
+                &req.target_session_id,
+                &format!("wake:{}:", req.subscription_id),
+            )
+            .is_some();
+    if local_tree_has_key
+        || already_committed_once
+        || log.has_session_append_key(&req.target_session_id, &req.wake_op_id)
+    {
         return Ok(ReplicatedWakeCommitResult::AlreadyCommitted);
     }
 
@@ -1431,6 +1481,509 @@ mod tests {
                     Some(exp) => assert_eq!(&eval, exp, "trial {trial} quorum eval diverged"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mf2_deadlock_disarm_fails_closed_without_lease_and_respects_highest_epoch() {
+        use crate::bus::{ScopeSyncEnvelope, ScopeSyncLog, ScopeSyncOpKind, SignatureSigner};
+        use epsilon_proto::{CausalClock, PeerId, ScopeId, SessionId, WaitReason};
+
+        struct DummySigner;
+        impl SignatureSigner for DummySigner {
+            fn public_key_hex(&self) -> String {
+                "00".repeat(32)
+            }
+            fn sign(&self, _payload: &[u8]) -> String {
+                "sig".to_owned()
+            }
+        }
+
+        let scope = ScopeId::from("scope-mf2");
+        let peer_a = PeerId::from("peer-a");
+        let peer_b = PeerId::from("peer-b");
+        let mut log = ScopeSyncLog::new(scope.clone());
+
+        let arm_env = log.create_signed_author_envelope(
+            peer_a.clone(),
+            10,
+            ScopeSyncOpKind::SubscriptionOp {
+                dedup_key: Some("sub:sub-1:arm".to_owned()),
+                action: SubscriptionSyncOp::Arm {
+                    subscription_id: "sub-1".to_owned(),
+                    owner_session_id: SessionId::from("sess-coord"),
+                    owner_member: Some("coord".to_owned()),
+                    wait_reason: WaitReason::Children,
+                    predicate: JoinPredicate::AnyOf {
+                        branches: BTreeSet::from([BranchKey::Child {
+                            member: "w1".to_owned(),
+                            dispatch_epoch: 1,
+                        }]),
+                    },
+                    armed_snapshot: CausalSnapshot::default(),
+                    initial_latches: BTreeMap::new(),
+                    human_card_ids: BTreeSet::new(),
+                    expires_at_ms: None,
+                    once: true,
+                },
+            },
+            &DummySigner,
+        );
+        log.apply_verified_local_envelope(arm_env).unwrap();
+
+        // 1. Disarm(DeadlockBroken) with NO LeaseGrant MUST fail closed!
+        let rogue_disarm = log.create_signed_author_envelope(
+            peer_a.clone(),
+            20,
+            ScopeSyncOpKind::SubscriptionOp {
+                dedup_key: Some("deadlock_break:sub-1:no-lease".to_owned()),
+                action: SubscriptionSyncOp::Disarm {
+                    subscription_id: "sub-1".to_owned(),
+                    reason: DisarmReason::DeadlockBroken,
+                },
+            },
+            &DummySigner,
+        );
+        log.apply_verified_local_envelope(rogue_disarm).unwrap();
+        let proj = project_barriers_and_wakes(&log);
+        assert_eq!(proj.rejected_non_lease_deadlock_disarms, 1);
+        assert!(proj.barriers["sub-1"].status.is_armed());
+
+        // 2. Lamport epoch inversion: epoch 2 (holder=peer_b, ts=5) AND epoch 1 (holder=peer_a, ts=50).
+        let mut clock_b = CausalClock::default();
+        clock_b.entries.insert(peer_b.clone(), 1);
+        let grant_e2 = ScopeSyncEnvelope {
+            op_id: "peer-b:1".to_owned(),
+            scope_id: scope.clone(),
+            swarm_id: None,
+            author_peer: peer_b.clone(),
+            lamport_ts: 5,
+            clock: clock_b,
+            created_at_ms: 100,
+            signature_hex: "sig".to_owned(),
+            kind: ScopeSyncOpKind::LeaseGrant {
+                epoch: 2,
+                holder_peer: peer_b.clone(),
+                ttl_ms: 60_000,
+                break_glass_root_ca: false,
+            },
+        };
+        let mut clock_a = CausalClock::default();
+        clock_a.entries.insert(peer_a.clone(), 3);
+        let grant_e1_high_ts = ScopeSyncEnvelope {
+            op_id: "peer-a:3".to_owned(),
+            scope_id: scope.clone(),
+            swarm_id: None,
+            author_peer: peer_a.clone(),
+            lamport_ts: 50,
+            clock: clock_a,
+            created_at_ms: 50,
+            signature_hex: "sig".to_owned(),
+            kind: ScopeSyncOpKind::LeaseGrant {
+                epoch: 1,
+                holder_peer: peer_a.clone(),
+                ttl_ms: 60_000,
+                break_glass_root_ca: false,
+            },
+        };
+        log.apply_verified_local_envelope(grant_e2).unwrap();
+        log.apply_verified_local_envelope(grant_e1_high_ts).unwrap();
+
+        // Stale epoch-1 holder peer_a's DeadlockBroken at ts=60 MUST be rejected!
+        let mut clock_a2 = CausalClock::default();
+        clock_a2.entries.insert(peer_a.clone(), 4);
+        let stale_disarm = ScopeSyncEnvelope {
+            op_id: "peer-a:4".to_owned(),
+            scope_id: scope.clone(),
+            swarm_id: None,
+            author_peer: peer_a,
+            lamport_ts: 60,
+            clock: clock_a2,
+            created_at_ms: 60,
+            signature_hex: "sig".to_owned(),
+            kind: ScopeSyncOpKind::SubscriptionOp {
+                dedup_key: Some("deadlock_break:sub-1:stale-e1".to_owned()),
+                action: SubscriptionSyncOp::Disarm {
+                    subscription_id: "sub-1".to_owned(),
+                    reason: DisarmReason::DeadlockBroken,
+                },
+            },
+        };
+        log.apply_verified_local_envelope(stale_disarm).unwrap();
+        let proj2 = project_barriers_and_wakes(&log);
+        assert_eq!(proj2.rejected_non_lease_deadlock_disarms, 2);
+        assert!(proj2.barriers["sub-1"].status.is_armed());
+
+        // Authorized epoch-2 holder peer_b's DeadlockBroken MUST succeed!
+        let mut clock_b2 = CausalClock::default();
+        clock_b2.entries.insert(peer_b.clone(), 2);
+        let valid_disarm = ScopeSyncEnvelope {
+            op_id: "peer-b:2".to_owned(),
+            scope_id: scope,
+            swarm_id: None,
+            author_peer: peer_b,
+            lamport_ts: 70,
+            clock: clock_b2,
+            created_at_ms: 70,
+            signature_hex: "sig".to_owned(),
+            kind: ScopeSyncOpKind::SubscriptionOp {
+                dedup_key: Some("deadlock_break:sub-1:valid-e2".to_owned()),
+                action: SubscriptionSyncOp::Disarm {
+                    subscription_id: "sub-1".to_owned(),
+                    reason: DisarmReason::DeadlockBroken,
+                },
+            },
+        };
+        log.apply_verified_local_envelope(valid_disarm).unwrap();
+        let proj3 = project_barriers_and_wakes(&log);
+        assert_eq!(
+            proj3.barriers["sub-1"].status,
+            BarrierStatus::Disarmed {
+                reason: DisarmReason::DeadlockBroken
+            }
+        );
+    }
+
+    #[test]
+    fn mf3_suspend_by_steer_retains_causal_board_event_latches() {
+        use crate::bus::{ScopeSyncLog, ScopeSyncOpKind, SignatureSigner};
+        use epsilon_proto::{
+            AgentDisposition, BoardEventKind, PeerId, ScopeId, SessionId, WaitReason,
+        };
+
+        struct DummySigner;
+        impl SignatureSigner for DummySigner {
+            fn public_key_hex(&self) -> String {
+                "00".repeat(32)
+            }
+            fn sign(&self, _payload: &[u8]) -> String {
+                "sig".to_owned()
+            }
+        }
+
+        let peer_a = PeerId::from("peer-a");
+        let mut log = ScopeSyncLog::new(ScopeId::from("scope-mf3"));
+        let b1 = BranchKey::Child {
+            member: "w1".to_owned(),
+            dispatch_epoch: 1,
+        };
+        let b2 = BranchKey::Child {
+            member: "w2".to_owned(),
+            dispatch_epoch: 1,
+        };
+
+        let arm = log.create_signed_author_envelope(
+            peer_a.clone(),
+            10,
+            ScopeSyncOpKind::SubscriptionOp {
+                dedup_key: None,
+                action: SubscriptionSyncOp::Arm {
+                    subscription_id: "sub-steer".to_owned(),
+                    owner_session_id: SessionId::from("sess-coord"),
+                    owner_member: Some("coord".to_owned()),
+                    wait_reason: WaitReason::Children,
+                    predicate: JoinPredicate::AllOf {
+                        branches: BTreeSet::from([b1.clone(), b2]),
+                        policy: PartialFailurePolicy::WaitAllSettled,
+                    },
+                    armed_snapshot: CausalSnapshot::default(),
+                    initial_latches: BTreeMap::new(),
+                    human_card_ids: BTreeSet::new(),
+                    expires_at_ms: None,
+                    once: true,
+                },
+            },
+            &DummySigner,
+        );
+        log.apply_verified_local_envelope(arm).unwrap();
+
+        let ev_w1 = log.create_signed_author_envelope(
+            peer_a.clone(),
+            20,
+            ScopeSyncOpKind::BoardEvent {
+                dedup_key: None,
+                event: ScopeBoardEventPayload {
+                    kind: BoardEventKind::MemberStateChanged,
+                    member: Some("w1".to_owned()),
+                    dispatch_epoch: 1,
+                    disposition: Some(AgentDisposition::Idle {
+                        summary: Some("w1 done".to_owned()),
+                        implicit: false,
+                    }),
+                    fault_epoch: 0,
+                    branch_key: None,
+                    branch_outcome: None,
+                    summary: None,
+                    metadata: BTreeMap::new(),
+                    provenance: Default::default(),
+                },
+            },
+            &DummySigner,
+        );
+        log.apply_verified_local_envelope(ev_w1).unwrap();
+
+        let suspend = log.create_signed_author_envelope(
+            peer_a,
+            30,
+            ScopeSyncOpKind::SubscriptionOp {
+                dedup_key: None,
+                action: SubscriptionSyncOp::SuspendBySteer {
+                    subscription_id: "sub-steer".to_owned(),
+                    suspended_at_ms: 30,
+                },
+            },
+            &DummySigner,
+        );
+        log.apply_verified_local_envelope(suspend).unwrap();
+
+        let proj = project_barriers_and_wakes(&log);
+        match &proj.barriers["sub-steer"].status {
+            BarrierStatus::SuspendedBySteer {
+                latched_snapshot, ..
+            } => {
+                assert!(
+                    latched_snapshot.contains_key(&b1),
+                    "MF-3: settled BoardEvent branch w1 must be preserved in latched_snapshot"
+                );
+                assert!(latched_snapshot[&b1].is_succeeded());
+            }
+            other => panic!("expected SuspendedBySteer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mf4_once_any_of_barrier_never_double_wakes_when_second_branch_settles_after_failover() {
+        use crate::bus::{ActiveWriterLease, ScopeSyncLog, ScopeSyncOpKind, SignatureSigner};
+        use epsilon_proto::{
+            AgentDisposition, BoardEventKind, EntryId, PeerId, ScopeId, SessionId,
+            SystemNoticeKind, WaitReason,
+        };
+
+        struct DummySigner;
+        impl SignatureSigner for DummySigner {
+            fn public_key_hex(&self) -> String {
+                "00".repeat(32)
+            }
+            fn sign(&self, _payload: &[u8]) -> String {
+                "sig".to_owned()
+            }
+        }
+
+        let peer_a = PeerId::from("peer-a");
+        let peer_b = PeerId::from("peer-b");
+        let owner_sid = SessionId::from("sess-coord");
+        let mut log = ScopeSyncLog::new(ScopeId::from("scope-mf4"));
+        let b1 = BranchKey::Child {
+            member: "w1".to_owned(),
+            dispatch_epoch: 1,
+        };
+        let b2 = BranchKey::Child {
+            member: "w2".to_owned(),
+            dispatch_epoch: 1,
+        };
+
+        let arm = log.create_signed_author_envelope(
+            peer_a.clone(),
+            10,
+            ScopeSyncOpKind::SubscriptionOp {
+                dedup_key: None,
+                action: SubscriptionSyncOp::Arm {
+                    subscription_id: "sub-any".to_owned(),
+                    owner_session_id: owner_sid.clone(),
+                    owner_member: Some("coord".to_owned()),
+                    wait_reason: WaitReason::Children,
+                    predicate: JoinPredicate::AnyOf {
+                        branches: BTreeSet::from([b1, b2]),
+                    },
+                    armed_snapshot: CausalSnapshot::default(),
+                    initial_latches: BTreeMap::new(),
+                    human_card_ids: BTreeSet::new(),
+                    expires_at_ms: None,
+                    once: true,
+                },
+            },
+            &DummySigner,
+        );
+        log.apply_verified_local_envelope(arm).unwrap();
+
+        let ev1 = log.create_signed_author_envelope(
+            peer_a.clone(),
+            20,
+            ScopeSyncOpKind::BoardEvent {
+                dedup_key: None,
+                event: ScopeBoardEventPayload {
+                    kind: BoardEventKind::MemberStateChanged,
+                    member: Some("w1".to_owned()),
+                    dispatch_epoch: 1,
+                    disposition: Some(AgentDisposition::Idle {
+                        summary: Some("w1 ok".to_owned()),
+                        implicit: false,
+                    }),
+                    fault_epoch: 0,
+                    branch_key: None,
+                    branch_outcome: None,
+                    summary: None,
+                    metadata: BTreeMap::new(),
+                    provenance: Default::default(),
+                },
+            },
+            &DummySigner,
+        );
+        log.apply_verified_local_envelope(ev1).unwrap();
+        let proj1 = project_barriers_and_wakes(&log);
+        assert_eq!(proj1.pending_wakes.len(), 1);
+        let wake1_id = proj1.pending_wakes[0].wake_op_id.clone();
+
+        let mut lease_a = ActiveWriterLease::new_default(1, peer_a.clone(), 10).unwrap();
+        lease_a.mark_sync_ready();
+        let res = commit_replicated_wake(
+            &mut log,
+            &lease_a,
+            peer_a,
+            &DummySigner,
+            false,
+            ReplicatedWakeCommitRequest {
+                subscription_id: "sub-any".to_owned(),
+                target_session_id: owner_sid.clone(),
+                entry_id: EntryId::from("e-wake-1"),
+                parent_entry_id: None,
+                wake_op_id: wake1_id.clone(),
+                notice_kind: SystemNoticeKind::SwarmMention,
+                source: "barrier:sub-any".to_owned(),
+                body: "w1 done".to_owned(),
+                metadata: BTreeMap::new(),
+                once: false,
+                now_ms: 25,
+            },
+        )
+        .unwrap();
+        assert!(matches!(res, ReplicatedWakeCommitResult::Committed { .. }));
+
+        let ev2 = log.create_signed_author_envelope(
+            peer_b.clone(),
+            30,
+            ScopeSyncOpKind::BoardEvent {
+                dedup_key: None,
+                event: ScopeBoardEventPayload {
+                    kind: BoardEventKind::MemberStateChanged,
+                    member: Some("w2".to_owned()),
+                    dispatch_epoch: 1,
+                    disposition: Some(AgentDisposition::Idle {
+                        summary: Some("w2 ok".to_owned()),
+                        implicit: false,
+                    }),
+                    fault_epoch: 0,
+                    branch_key: None,
+                    branch_outcome: None,
+                    summary: None,
+                    metadata: BTreeMap::new(),
+                    provenance: Default::default(),
+                },
+            },
+            &DummySigner,
+        );
+        log.apply_verified_local_envelope(ev2).unwrap();
+
+        let proj2 = project_barriers_and_wakes(&log);
+        assert!(proj2.pending_wakes.is_empty());
+        assert_eq!(
+            proj2.barriers["sub-any"].status,
+            BarrierStatus::Satisfied {
+                wake_op_id: wake1_id
+            }
+        );
+
+        let mut lease_b = ActiveWriterLease::new_default(2, peer_b.clone(), 30).unwrap();
+        lease_b.mark_sync_ready();
+        let res2 = commit_replicated_wake(
+            &mut log,
+            &lease_b,
+            peer_b,
+            &DummySigner,
+            false,
+            ReplicatedWakeCommitRequest {
+                subscription_id: "sub-any".to_owned(),
+                target_session_id: owner_sid,
+                entry_id: EntryId::from("e-wake-2"),
+                parent_entry_id: None,
+                wake_op_id: "wake:sub-any:different-hash-after-b2".to_owned(),
+                notice_kind: SystemNoticeKind::SwarmMention,
+                source: "barrier:sub-any".to_owned(),
+                body: "w2 done".to_owned(),
+                metadata: BTreeMap::new(),
+                once: true,
+                now_ms: 35,
+            },
+        )
+        .unwrap();
+        assert_eq!(res2, ReplicatedWakeCommitResult::AlreadyCommitted);
+    }
+
+    #[test]
+    fn mf5_all_of_blocked_branch_never_reports_all_succeeded() {
+        use epsilon_proto::BlockReason;
+
+        let b1 = BranchKey::Child {
+            member: "w1".to_owned(),
+            dispatch_epoch: 1,
+        };
+        let b2 = BranchKey::Child {
+            member: "w2".to_owned(),
+            dispatch_epoch: 1,
+        };
+        let mut latches = BTreeMap::new();
+        latches.insert(
+            b1.clone(),
+            BranchLatch::Settled {
+                outcome: BranchOutcome::Succeeded {
+                    summary: Some("ok".to_owned()),
+                },
+                settled_by_op_id: "p:1".to_owned(),
+                settled_lamport_ts: 1,
+                settled_author_peer: None,
+            },
+        );
+        latches.insert(
+            b2.clone(),
+            BranchLatch::Settled {
+                outcome: BranchOutcome::Blocked {
+                    reason: BlockReason::HumanApproval,
+                },
+                settled_by_op_id: "p:2".to_owned(),
+                settled_lamport_ts: 2,
+                settled_author_peer: None,
+            },
+        );
+
+        let pred_wait_all = JoinPredicate::AllOf {
+            branches: BTreeSet::from([b1.clone(), b2.clone()]),
+            policy: PartialFailurePolicy::WaitAllSettled,
+        };
+        match pred_wait_all.evaluate(&latches, &BTreeSet::new()) {
+            BarrierEvaluation::Ready {
+                outcome: BarrierOutcome::PartialFailure { failed, .. },
+            } => {
+                assert!(failed.contains_key(&b2));
+                assert!(!failed.contains_key(&b1));
+            }
+            other => panic!(
+                "MF-5: WaitAllSettled with Blocked branch must return PartialFailure, got {other:?}"
+            ),
+        }
+
+        let pred_fail_fast = JoinPredicate::AllOf {
+            branches: BTreeSet::from([b1, b2.clone()]),
+            policy: PartialFailurePolicy::FailFast,
+        };
+        match pred_fail_fast.evaluate(&latches, &BTreeSet::new()) {
+            BarrierEvaluation::Ready {
+                outcome: BarrierOutcome::FailFastTriggered { trigger_branch, .. },
+            } => {
+                assert_eq!(trigger_branch, b2);
+            }
+            other => panic!(
+                "MF-5: FailFast with Blocked branch must trigger FailFastTriggered, got {other:?}"
+            ),
         }
     }
 }

@@ -449,27 +449,44 @@ impl ScopeRecoveryBudgetState {
         }
     }
 
-    /// Check and record an agent-originated `swarm.spawn` / `agent.spawn` (`F2-C4` Trace A).
-    /// Fails closed with `CoreError::InvalidState("recovery_budget_exhausted: ...")` when cap is
-    /// exceeded without recording the rejected attempt.
-    pub fn check_and_record_spawn(
+    /// Check and record `count` agent-originated `swarm.spawn` / `agent.spawn` slots atomically
+    /// (`F2-C4` Trace A, MF-7c). Fails closed with
+    /// `CoreError::InvalidState("recovery_budget_exhausted: ...")` without mutating state when
+    /// `len + count > max_scope_spawns_per_window`.
+    pub fn check_and_record_spawns(
         &mut self,
+        count: usize,
         now_ms: u64,
         cfg: &ScopeRecoveryBudgetConfig,
         root_trigger_id: &str,
     ) -> CoreResult<()> {
+        let count = count.max(1);
         Self::prune_window(&mut self.scope_spawns_and_recoveries, now_ms, cfg.window_ms);
-        if self.scope_spawns_and_recoveries.len() >= cfg.max_scope_spawns_per_window {
+        if self.scope_spawns_and_recoveries.len().saturating_add(count)
+            > cfg.max_scope_spawns_per_window
+        {
             return Err(CoreError::InvalidState(format!(
-                "recovery_budget_exhausted: scope agent spawns/recoveries ({}) reached cap {} within {}ms (alert={})",
+                "recovery_budget_exhausted: scope agent spawns/recoveries ({} + {count}) exceeds cap {} within {}ms (alert={})",
                 self.scope_spawns_and_recoveries.len(),
                 cfg.max_scope_spawns_per_window,
                 cfg.window_ms,
                 loop_guard_alert_dedup_key(root_trigger_id)
             )));
         }
-        self.scope_spawns_and_recoveries.push_back(now_ms);
+        for _ in 0..count {
+            self.scope_spawns_and_recoveries.push_back(now_ms);
+        }
         Ok(())
+    }
+
+    /// Check and record a single agent-originated `swarm.spawn` / `agent.spawn` (`F2-C4` Trace A).
+    pub fn check_and_record_spawn(
+        &mut self,
+        now_ms: u64,
+        cfg: &ScopeRecoveryBudgetConfig,
+        root_trigger_id: &str,
+    ) -> CoreResult<()> {
+        self.check_and_record_spawns(1, now_ms, cfg, root_trigger_id)
     }
 
     /// Check and record an `agent.recover` action across per-child, scope-wide fault class, AND

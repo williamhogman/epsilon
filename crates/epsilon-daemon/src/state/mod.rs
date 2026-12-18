@@ -1788,8 +1788,36 @@ impl DaemonState {
     /// Dispatch one validated JSON-RPC request fail-closed across the 5 orthogonal layers
     /// (`[D74]`, ADR 0020, `PR-05`, `PR-08`) as a trusted local Unix socket caller.
     pub async fn handle_request(self: &Arc<Self>, req: RpcRequest) -> RpcResponse {
+        // Local Slice 2B RPCs (kept disjoint from mesh.rs/mesh_authz.rs during Slice 2A/2B
+        // parallel landing; MF-8).
+        if let Some(res) = self
+            .try_dispatch_local_s2b_rpc(&req.method, req.params.clone())
+            .await
+        {
+            return match res {
+                Ok(val) => RpcResponse::ok(req.id, val),
+                Err(err) => RpcResponse::err(req.id, err),
+            };
+        }
         self.handle_request_with_caller(&RpcCallerContext::LocalUnix, req)
             .await
+    }
+
+    async fn try_dispatch_local_s2b_rpc(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Option<Result<Value, RpcError>> {
+        match method {
+            "wait.arm" => Some(Box::pin(self.rpc_wait_arm(params)).await),
+            "wait.resume" => Some(Box::pin(self.rpc_wait_resume_rpc(params)).await),
+            "wait.cancel" => Some(Box::pin(self.rpc_wait_cancel_rpc(params)).await),
+            "agent.set_disposition" => {
+                Some(Box::pin(self.rpc_agent_set_disposition_rpc(params)).await)
+            }
+            "swarm.spawn" => Some(Box::pin(self.rpc_swarm_spawn(params)).await),
+            _ => None,
+        }
     }
 
     /// Exhaustive compile-time dispatcher for every [`DaemonRpcMethod`] variant (`SEC-01`,
@@ -2026,6 +2054,10 @@ impl DaemonState {
             "agent.get" => self.rpc_agent_get(params).await,
             "agent.tree" => self.rpc_agent_tree(params).await,
             "agent.spawn" => Box::pin(self.rpc_agent_spawn(params)).await,
+            "agent.set_disposition" => Box::pin(self.rpc_agent_set_disposition_rpc(params)).await,
+            "wait.arm" => Box::pin(self.rpc_wait_arm(params)).await,
+            "wait.resume" => Box::pin(self.rpc_wait_resume_rpc(params)).await,
+            "wait.cancel" => Box::pin(self.rpc_wait_cancel_rpc(params)).await,
             "models.list" => self.rpc_models_list(params).await,
             "models.cache.create" => self.rpc_models_cache_create(params).await,
             "models.cache.get" => self.rpc_models_cache_get(params).await,
@@ -2095,6 +2127,7 @@ impl DaemonState {
             "swarm.status" => self.rpc_swarm_status(params).await,
             "swarm.tree" => self.rpc_swarm_tree(params).await,
             "swarm.add" => Box::pin(self.rpc_swarm_add(params)).await,
+            "swarm.spawn" => Box::pin(self.rpc_swarm_spawn(params)).await,
             "swarm.model" | "swarm.set_model" => self.rpc_swarm_model(params).await,
             "swarm.kill" => Box::pin(self.rpc_swarm_kill(params)).await,
             "swarm.archive" => self.rpc_swarm_archive(params).await,
@@ -2540,6 +2573,15 @@ impl DaemonState {
         scope_id: &ScopeId,
         root_trigger_id: &str,
     ) -> CoreResult<()> {
+        self.check_and_record_scope_spawn_budget_n(scope_id, 1, root_trigger_id)
+    }
+
+    pub fn check_and_record_scope_spawn_budget_n(
+        &self,
+        scope_id: &ScopeId,
+        count: usize,
+        root_trigger_id: &str,
+    ) -> CoreResult<()> {
         let cfg = *self
             .recovery_budget_config
             .lock()
@@ -2552,7 +2594,7 @@ impl DaemonState {
         budgets
             .entry(scope_id.clone())
             .or_default()
-            .check_and_record_spawn(now_ms, &cfg, root_trigger_id)
+            .check_and_record_spawns(count, now_ms, &cfg, root_trigger_id)
     }
 
     pub fn check_and_record_scope_recovery_budget(
@@ -2584,11 +2626,8 @@ impl DaemonState {
             .clone()
     }
 
-    pub(crate) fn insert_armed_barrier(&self, record: ArmedBarrierRecord) {
-        self.active_barriers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(record.subscription_id.clone(), record);
+    pub(crate) fn active_barriers_mutex(&self) -> &StdMutex<BTreeMap<String, ArmedBarrierRecord>> {
+        &self.active_barriers
     }
 
     pub(crate) fn resume_suspended_barrier(&self, subscription_id: &str) -> bool {

@@ -669,3 +669,313 @@ async fn int_f2_04_fail_closed_unbounded_non_human_wait_and_online_wfg() {
     let _ = BTreeSet::<String>::new();
     state.shutdown().await;
 }
+
+/// Regression tests for MF-7 (7a/7b/7c/7d) and MF-8 (local RPC dispatcher wiring + ownership checks).
+#[tokio::test]
+async fn mf7_and_mf8_local_rpc_dispatch_ownership_user_agent_shards_and_provenance_merge() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let (model, _) = CountingModelClient::new();
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_model(Arc::new(model))
+        .with_workspace(Arc::new(FakeWorkspaceBackend));
+    let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+    let swarm_val = call_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "title": "MF7 Swarm",
+            "base_repo_path": repo.to_string_lossy(),
+        }),
+    )
+    .await;
+    let swarm_id = SwarmId::from(swarm_val["roster"]["swarm_id"].as_str().unwrap());
+    let scope_id = ScopeId::new(swarm_id.as_str()).unwrap();
+    let other_scope_id = ScopeId::from("swarm-other-scope");
+
+    let sid_a = SessionId::from("sess-agent-a");
+    let sid_b = SessionId::from("sess-agent-b");
+    let tok_a = state.mint_caller_token(CallerIdentity {
+        session_id: sid_a.clone(),
+        scope_id: scope_id.clone(),
+        swarm_id: Some(swarm_id.clone()),
+        member_name: Some("worker-a".to_owned()),
+        role_or_skill: "worker".to_owned(),
+    });
+    let tok_b = state.mint_caller_token(CallerIdentity {
+        session_id: sid_b.clone(),
+        scope_id: scope_id.clone(),
+        swarm_id: Some(swarm_id.clone()),
+        member_name: Some("worker-b".to_owned()),
+        role_or_skill: "worker".to_owned(),
+    });
+
+    // MF-7a: Agent caller attempting `agent.spawn(kind="user_agent")` MUST fail closed!
+    let resp_ua = state
+        .handle_request(RpcRequest {
+            id: epsilon_proto::RpcId::Number(10),
+            method: "agent.spawn".to_owned(),
+            params: json!({
+                "kind": "user_agent",
+                "caller_token": tok_a,
+            }),
+        })
+        .await;
+    let err_ua = resp_ua
+        .error()
+        .expect("MF-7a: AgentKind::UserAgent from agent caller MUST fail closed");
+    assert!(err_ua.message.contains("operator-only"));
+
+    let child_pred = JoinPredicate::AnyOf {
+        branches: BTreeSet::from([BranchKey::Child {
+            member: "c1".to_owned(),
+            dispatch_epoch: 1,
+        }]),
+    };
+
+    // MF-7b: Agent caller spoofing `scope_id` or `owner_member` on `wait.arm` MUST fail closed!
+    let resp_spoof_scope = state
+        .handle_request(RpcRequest {
+            id: epsilon_proto::RpcId::Number(11),
+            method: "wait.arm".to_owned(),
+            params: json!({
+                "subscription_id": "sub-spoof-scope",
+                "caller_token": tok_a,
+                "scope_id": other_scope_id,
+                "wait_reason": WaitReason::Children,
+                "predicate": child_pred,
+            }),
+        })
+        .await;
+    let err_scope = resp_spoof_scope
+        .error()
+        .expect("spoofed scope_id must fail");
+    assert!(
+        err_scope.message.contains("scope_id"),
+        "unexpected error: {}",
+        err_scope.message
+    );
+
+    let resp_spoof_member = state
+        .handle_request(RpcRequest {
+            id: epsilon_proto::RpcId::Number(12),
+            method: "wait.arm".to_owned(),
+            params: json!({
+                "subscription_id": "sub-spoof-member",
+                "caller_token": tok_a,
+                "owner_member": "worker-b",
+                "wait_reason": WaitReason::Children,
+                "predicate": child_pred,
+            }),
+        })
+        .await;
+    let err_member = resp_spoof_member
+        .error()
+        .expect("spoofed owner_member must fail");
+    assert!(
+        err_member.message.contains("owner_member"),
+        "unexpected error: {}",
+        err_member.message
+    );
+
+    // MF-7b: `WaitReason::Compound` containing a `BranchKey::SiblingHandoff` + `no_timeout: true`
+    // MUST still fail closed on finite timeout enforcement!
+    let compound_pred = JoinPredicate::AnyOf {
+        branches: BTreeSet::from([
+            BranchKey::Child {
+                member: "c1".to_owned(),
+                dispatch_epoch: 1,
+            },
+            BranchKey::SiblingHandoff {
+                sibling: "worker-b".to_owned(),
+                dispatch_epoch: 1,
+            },
+        ]),
+    };
+    let resp_compound_no_timeout = state
+        .handle_request(RpcRequest {
+            id: epsilon_proto::RpcId::Number(13),
+            method: "wait.arm".to_owned(),
+            params: json!({
+                "subscription_id": "sub-compound-sibling",
+                "caller_token": tok_a,
+                "wait_reason": WaitReason::Compound,
+                "no_timeout": true,
+                "predicate": compound_pred,
+            }),
+        })
+        .await;
+    let err_compound = resp_compound_no_timeout
+        .error()
+        .expect("Compound wait with SiblingHandoff branch and no_timeout MUST fail closed");
+    assert!(
+        err_compound.message.contains("expires_at_ms"),
+        "unexpected error: {}",
+        err_compound.message
+    );
+
+    // MF-8: Agent A arms barrier via `handle_request("wait.arm", ...)` cleanly!
+    let armed = call_ok(
+        &state,
+        "wait.arm",
+        json!({
+            "subscription_id": "sub-owned-a",
+            "caller_token": tok_a,
+            "wait_reason": WaitReason::Children,
+            "predicate": child_pred,
+        }),
+    )
+    .await;
+    assert_eq!(armed["armed"], json!(true));
+
+    // MF-8: Agent B attempting `wait.cancel` or `wait.resume` on Agent A's barrier MUST fail closed!
+    let resp_b_cancel = state
+        .handle_request(RpcRequest {
+            id: epsilon_proto::RpcId::Number(14),
+            method: "wait.cancel".to_owned(),
+            params: json!({
+                "subscription_id": "sub-owned-a",
+                "caller_token": tok_b,
+            }),
+        })
+        .await;
+    assert!(
+        resp_b_cancel
+            .error()
+            .expect("Agent B cannot cancel Agent A's barrier")
+            .message
+            .contains("does not own")
+    );
+    let resp_b_resume = state
+        .handle_request(RpcRequest {
+            id: epsilon_proto::RpcId::Number(140),
+            method: "wait.resume".to_owned(),
+            params: json!({
+                "subscription_id": "sub-owned-a",
+                "caller_token": tok_b,
+            }),
+        })
+        .await;
+    assert!(
+        resp_b_resume
+            .error()
+            .expect("Agent B cannot resume Agent A's barrier")
+            .message
+            .contains("does not own")
+    );
+
+    // Agent B attempting `agent.set_disposition` on Agent A's session MUST fail closed!
+    let resp_b_disp = state
+        .handle_request(RpcRequest {
+            id: epsilon_proto::RpcId::Number(15),
+            method: "agent.set_disposition".to_owned(),
+            params: json!({
+                "session_id": sid_a,
+                "caller_token": tok_b,
+                "disposition": AgentDisposition::Working,
+            }),
+        })
+        .await;
+    assert!(
+        resp_b_disp
+            .error()
+            .expect("Agent B cannot mutate Agent A's disposition")
+            .message
+            .contains("cannot mutate disposition")
+    );
+
+    // Agent A CAN mutate its own disposition and cancel its own barrier via `handle_request`!
+    let own_disp = call_ok(
+        &state,
+        "agent.set_disposition",
+        json!({
+            "caller_token": tok_a,
+            "disposition": AgentDisposition::Working,
+        }),
+    )
+    .await;
+    assert_eq!(own_disp["session_id"], json!(sid_a));
+
+    let own_cancel = call_ok(
+        &state,
+        "wait.cancel",
+        json!({
+            "subscription_id": "sub-owned-a",
+            "caller_token": tok_a,
+        }),
+    )
+    .await;
+    assert_eq!(own_cancel["status"], json!("disarmed"));
+
+    // MF-7c + MF-8: `swarm.spawn` with `shards=3` against budget cap 2 fails closed WITHOUT
+    // consuming budget, and a subsequent `shards=2` succeeds while `shards=1` after that fails!
+    state.set_recovery_budget_config(ScopeRecoveryBudgetConfig {
+        max_per_child_recoveries: 2,
+        max_scope_fault_recoveries: 4,
+        max_scope_spawns_per_window: 2,
+        window_ms: 60_000,
+    });
+    let resp_shards3 = state
+        .handle_request(RpcRequest {
+            id: epsilon_proto::RpcId::Number(16),
+            method: "swarm.spawn".to_owned(),
+            params: json!({
+                "swarm_id": swarm_id,
+                "name": "batch-too-big",
+                "shards": 3,
+                "start": false,
+                "caller_token": tok_a,
+            }),
+        })
+        .await;
+    assert!(
+        resp_shards3
+            .error()
+            .expect("MF-7c: shards=3 must exceed cap 2 fail-closed")
+            .message
+            .contains("recovery_budget_exhausted")
+    );
+
+    // Budget was NOT mutated by rejected shards=3, so shards=2 MUST now succeed!
+    let ok_shards2 = call_ok(
+        &state,
+        "swarm.spawn",
+        json!({
+            "swarm_id": swarm_id,
+            "name": "batch-ok",
+            "shards": 2,
+            "start": false,
+            "caller_token": tok_a,
+        }),
+    )
+    .await;
+    assert!(ok_shards2.is_object());
+
+    // Now budget is 2/2, so even shards=1 MUST fail closed!
+    let resp_shards1 = state
+        .handle_request(RpcRequest {
+            id: epsilon_proto::RpcId::Number(17),
+            method: "swarm.spawn".to_owned(),
+            params: json!({
+                "swarm_id": swarm_id,
+                "name": "batch-over",
+                "shards": 1,
+                "start": false,
+                "caller_token": tok_a,
+            }),
+        })
+        .await;
+    assert!(
+        resp_shards1
+            .error()
+            .expect("MF-7c: shards=1 after shards=2 must exceed cap 2")
+            .message
+            .contains("recovery_budget_exhausted")
+    );
+
+    state.shutdown().await;
+}

@@ -941,32 +941,8 @@ impl DaemonState {
             return;
         }
 
-        // Merge session-level and turn-level daemon-enforced `CausalProvenance`.
-        let effective_provenance = match (session_prov, turn_provenance) {
-            (Some(s), Some(t)) => Some(CausalProvenance {
-                root_trigger_id: if !t.root_trigger_id.is_empty() {
-                    t.root_trigger_id
-                } else {
-                    s.root_trigger_id
-                },
-                causation_chain: {
-                    let mut c = s.causation_chain;
-                    for id in t.causation_chain {
-                        if !c.contains(&id) {
-                            c.push(id);
-                        }
-                    }
-                    c
-                },
-                wake_depth: s.wake_depth.max(t.wake_depth),
-                no_recurse_inherited: s.no_recurse_inherited || t.no_recurse_inherited,
-                structural_chain: Vec::new(),
-                bubble_hops: 0,
-            }),
-            (Some(s), None) => Some(s),
-            (None, Some(t)) => Some(t),
-            (None, None) => None,
-        };
+        // Merge session-level and turn-level daemon-enforced `CausalProvenance` (MF-7d).
+        let effective_provenance = merge_session_and_turn_provenance(session_prov, turn_provenance);
 
         // Emit Board-native typed reflection event (`AnomalyDetected` vs `SessionCompleted`).
         let anomaly_check = should_reflect(&metrics, ReflectionPolicy::OnAnomaly, None);
@@ -1070,6 +1046,12 @@ impl DaemonState {
             SubscriptionMatchOutcome::CausalBlocked { op_id, rejection } => {
                 info!(
                     "blocked builtin:self-reflect wake for event '{op_id}' via CausalProvenance: {rejection:?}"
+                );
+                return;
+            }
+            SubscriptionMatchOutcome::GapGuardExceeded { op_id, reason } => {
+                warn!(
+                    "failed closed on builtin:self-reflect event '{op_id}' due to SubscriptionDeliveryCursor gap guard: {reason}"
                 );
                 return;
             }
@@ -1502,6 +1484,12 @@ impl DaemonState {
             SubscriptionMatchOutcome::Deliver {
                 child_provenance, ..
             } => child_provenance,
+            SubscriptionMatchOutcome::GapGuardExceeded { op_id, reason } => {
+                warn!(
+                    "failed closed on scheduled synthesis event '{op_id}' due to SubscriptionDeliveryCursor gap guard: {reason}"
+                );
+                return;
+            }
             SubscriptionMatchOutcome::AlreadyDelivered { .. }
             | SubscriptionMatchOutcome::CausalBlocked { .. }
             | SubscriptionMatchOutcome::FilterMismatch => {
@@ -3418,6 +3406,45 @@ pub(crate) fn write_private_json_compact_atomic<T: Serialize>(
     write_private_bytes_atomic(dir, path, &bytes)
 }
 
+fn merge_session_and_turn_provenance(
+    session_prov: Option<CausalProvenance>,
+    turn_provenance: Option<CausalProvenance>,
+) -> Option<CausalProvenance> {
+    match (session_prov, turn_provenance) {
+        (Some(s), Some(t)) => Some(CausalProvenance {
+            root_trigger_id: if !t.root_trigger_id.is_empty() {
+                t.root_trigger_id
+            } else {
+                s.root_trigger_id
+            },
+            causation_chain: {
+                let mut c = s.causation_chain;
+                for id in t.causation_chain {
+                    if !c.contains(&id) {
+                        c.push(id);
+                    }
+                }
+                c
+            },
+            wake_depth: s.wake_depth.max(t.wake_depth),
+            no_recurse_inherited: s.no_recurse_inherited || t.no_recurse_inherited,
+            structural_chain: {
+                let mut chain = s.structural_chain;
+                for hop in t.structural_chain {
+                    if !chain.contains(&hop) {
+                        chain.push(hop);
+                    }
+                }
+                chain
+            },
+            bubble_hops: s.bubble_hops.max(t.bubble_hops),
+        }),
+        (Some(s), None) => Some(s),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3986,5 +4013,39 @@ mod tests {
             loaded.normalize();
             assert_eq!(loaded, expected);
         }
+    }
+
+    #[test]
+    fn mf7d_merge_session_and_turn_provenance_preserves_structural_chain_and_bubble_hops() {
+        use epsilon_proto::{ScopeId, StructuralHopKey};
+
+        let scope = ScopeId::from("scope-mf7d");
+        let hop_a = StructuralHopKey::new(scope.clone(), "member:a");
+        let hop_b = StructuralHopKey::new(scope.clone(), "member:b");
+        let hop_c = StructuralHopKey::new(scope, "member:c");
+
+        let s = CausalProvenance {
+            root_trigger_id: "root-s".to_owned(),
+            causation_chain: vec!["c1".to_owned(), "c2".to_owned()],
+            wake_depth: 2,
+            no_recurse_inherited: false,
+            structural_chain: vec![hop_a.clone(), hop_b.clone()],
+            bubble_hops: 3,
+        };
+        let t = CausalProvenance {
+            root_trigger_id: "root-t".to_owned(),
+            causation_chain: vec!["c2".to_owned(), "c3".to_owned()],
+            wake_depth: 1,
+            no_recurse_inherited: true,
+            structural_chain: vec![hop_b.clone(), hop_c.clone()],
+            bubble_hops: 5,
+        };
+        let merged = merge_session_and_turn_provenance(Some(s), Some(t)).expect("merged");
+        assert_eq!(merged.root_trigger_id, "root-t");
+        assert_eq!(merged.causation_chain, vec!["c1", "c2", "c3"]);
+        assert_eq!(merged.wake_depth, 2);
+        assert!(merged.no_recurse_inherited);
+        assert_eq!(merged.structural_chain, vec![hop_a, hop_b, hop_c]);
+        assert_eq!(merged.bubble_hops, 5);
     }
 }

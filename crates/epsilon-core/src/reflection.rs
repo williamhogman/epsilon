@@ -2093,24 +2093,22 @@ impl SubscriptionDeliveryCursor {
 
     /// Record `(op_id, origin_peer, lamport_ts)` as delivered idempotently.
     ///
-    /// When `op_id` uses the canonical Rev-2 author-unique format `"{origin_peer}:{seq}"`,
-    /// routes directly into the `O(|peers|)` contiguous `delivered_clock` watermark (`LB-6`)!
-    pub fn mark_delivered_with_origin(
+    /// Fallible variant of [`Self::mark_delivered_with_origin`] that propagates fail-closed
+    /// `delivered_above_watermark` gap-guard errors (`LB-6`, MF-6) instead of swallowing them.
+    pub fn try_mark_delivered_with_origin(
         &mut self,
         op_id: impl Into<String>,
         origin_peer: impl Into<String>,
         lamport_ts: u64,
-    ) -> bool {
+    ) -> CoreResult<bool> {
         let op_id = op_id.into();
         let origin_peer = origin_peer.into();
-        self.max_lamport_ts = self.max_lamport_ts.max(lamport_ts);
         if let Some((peer, seq)) = parse_author_seq_op_id(&origin_peer, &op_id) {
-            return self
-                .mark_delivered_seq(&peer, seq, lamport_ts)
-                .unwrap_or(false);
+            return self.mark_delivered_seq(&peer, seq, lamport_ts);
         }
+        self.max_lamport_ts = self.max_lamport_ts.max(lamport_ts);
         if self.is_delivered(&origin_peer, lamport_ts, &op_id) {
-            return false;
+            return Ok(false);
         }
         self.delivered_op_ids.insert(op_id.clone());
         self.delivered_order.push(op_id.clone());
@@ -2122,16 +2120,34 @@ impl SubscriptionDeliveryCursor {
             },
         );
         self.enforce_cap();
-        true
+        Ok(true)
     }
 
-    /// Record `event` as delivered idempotently using its `(origin_peer, lamport_ts, op_id)`.
-    pub fn mark_delivered_event(&mut self, event: &ReflectionBoardEvent) -> bool {
-        self.mark_delivered_with_origin(
+    /// Fallible variant of [`Self::mark_delivered_event`] propagating gap-guard errors (`LB-6`,
+    /// MF-6).
+    pub fn try_mark_delivered_event(&mut self, event: &ReflectionBoardEvent) -> CoreResult<bool> {
+        self.try_mark_delivered_with_origin(
             event.op_id.clone(),
             event.origin_peer.clone(),
             event.lamport_ts,
         )
+    }
+
+    /// When `op_id` uses the canonical Rev-2 author-unique format `"{origin_peer}:{seq}"`,
+    /// routes directly into the `O(|peers|)` contiguous `delivered_clock` watermark (`LB-6`)!
+    pub fn mark_delivered_with_origin(
+        &mut self,
+        op_id: impl Into<String>,
+        origin_peer: impl Into<String>,
+        lamport_ts: u64,
+    ) -> bool {
+        self.try_mark_delivered_with_origin(op_id, origin_peer, lamport_ts)
+            .unwrap_or(false)
+    }
+
+    /// Record `event` as delivered idempotently using its `(origin_peer, lamport_ts, op_id)`.
+    pub fn mark_delivered_event(&mut self, event: &ReflectionBoardEvent) -> bool {
+        self.try_mark_delivered_event(event).unwrap_or(false)
     }
 
     fn advance_origin_watermark(&mut self, origin_peer: &str, lamport_ts: u64, op_id: &str) {
@@ -2260,6 +2276,12 @@ pub enum SubscriptionMatchOutcome {
         op_id: String,
         rejection: CausalWakeRejection,
     },
+    /// Out-of-order delivery gap exceeded `MAX_ABOVE_WATERMARK_OPS`; failed closed without
+    /// delivering (`LB-6`, MF-6).
+    GapGuardExceeded {
+        op_id: String,
+        reason: String,
+    },
 }
 
 /// Match `event` against `subscription`, enforce `delivered_op_ids` idempotency and
@@ -2297,22 +2319,28 @@ pub fn match_and_advance_subscription(
         subscription.no_recurse,
         subscription.max_wake_depth,
     ) {
-        Ok(child_provenance) => {
-            cursor.mark_delivered_event(event);
-            SubscriptionMatchOutcome::Deliver {
+        Ok(child_provenance) => match cursor.try_mark_delivered_event(event) {
+            Ok(_) => SubscriptionMatchOutcome::Deliver {
                 subscription_id: subscription.subscription_id.clone(),
                 op_id: event.op_id.clone(),
                 event_kind: event.kind,
                 child_provenance,
-            }
-        }
-        Err(rejection) => {
-            cursor.mark_delivered_event(event);
-            SubscriptionMatchOutcome::CausalBlocked {
+            },
+            Err(err) => SubscriptionMatchOutcome::GapGuardExceeded {
+                op_id: event.op_id.clone(),
+                reason: err.to_string(),
+            },
+        },
+        Err(rejection) => match cursor.try_mark_delivered_event(event) {
+            Ok(_) => SubscriptionMatchOutcome::CausalBlocked {
                 op_id: event.op_id.clone(),
                 rejection,
-            }
-        }
+            },
+            Err(err) => SubscriptionMatchOutcome::GapGuardExceeded {
+                op_id: event.op_id.clone(),
+                reason: err.to_string(),
+            },
+        },
     }
 }
 
@@ -4403,5 +4431,48 @@ mod tests {
             reg.archived_terminal_sessions.len(),
             MAX_TRACKED_PROVENANCE_SESSIONS
         );
+    }
+
+    #[test]
+    fn mf6_subscription_delivery_cursor_gap_guard_fails_closed_without_delivering() {
+        let mut cursor = SubscriptionDeliveryCursor::default();
+        // Saturate the out-of-order gap window (skipping seq 1 so watermark stays at 0).
+        for i in 0..MAX_OUT_OF_ORDER_GAP_PER_PEER {
+            let seq = (i as u64) + 2;
+            cursor
+                .try_mark_delivered_with_origin(format!("peer-gap:{seq}"), "peer-gap", seq)
+                .expect("within gap budget");
+        }
+        let overflow_seq = (MAX_OUT_OF_ORDER_GAP_PER_PEER as u64) + 10;
+        let overflow_event = ReflectionBoardEvent {
+            op_id: format!("peer-gap:{overflow_seq}"),
+            origin_peer: "peer-gap".to_owned(),
+            lamport_ts: overflow_seq,
+            emitted_at_ms: overflow_seq,
+            kind: BoardEventKind::SessionCompleted,
+            project: None,
+            swarm_id: None,
+            source_session_id: Some(SessionId::from("sess-gap")),
+            schedule_id: None,
+            reasons: Vec::new(),
+            metrics: None,
+            provenance: CausalProvenance::default(),
+        };
+
+        let err = cursor
+            .try_mark_delivered_event(&overflow_event)
+            .expect_err("MF-6: gap guard MUST propagate Err");
+        assert!(err.to_string().contains("gap"));
+
+        let sub = BoardEventSubscription::builtin_self_reflect();
+        match match_and_advance_subscription(&sub, &mut cursor, &overflow_event) {
+            SubscriptionMatchOutcome::GapGuardExceeded { op_id, reason } => {
+                assert_eq!(op_id, overflow_event.op_id);
+                assert!(reason.contains("gap"));
+            }
+            other => panic!(
+                "MF-6: match_and_advance_subscription MUST fail closed with GapGuardExceeded, got {other:?}"
+            ),
+        }
     }
 }

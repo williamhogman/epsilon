@@ -369,13 +369,15 @@ impl DaemonState {
             })?;
             let trigger_id = format!("swarm-spawn:{}:{}", params.name, self.clock.now_ms());
             let target_actor = format!("member:{}", params.name);
+            let spawn_count = params.shards.unwrap_or(1).max(1) as usize;
             Some(
-                self.enforce_agent_spawn_provenance_and_budget(
+                self.enforce_agent_spawn_provenance_and_budget_n(
                     &caller,
                     &trigger_id,
                     &target_actor,
                     DEFAULT_MAX_WAKE_DEPTH,
                     false,
+                    spawn_count,
                 )
                 .await?,
             )

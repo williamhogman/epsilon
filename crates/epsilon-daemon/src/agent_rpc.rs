@@ -480,6 +480,14 @@ impl DaemonState {
             }
             AgentKind::SwarmMember => self.spawn_swarm_member_with_skills(map, caller).await,
             AgentKind::UserAgent => {
+                // MF-7a / F2-C4: Reject `AgentKind::UserAgent` from `CallerKind::Agent` fail-closed
+                // so agent sessions can never bypass server-side provenance/budget gates via UserAgent!
+                if matches!(caller, CallerKind::Agent(_)) {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "AgentKind::UserAgent spawn is operator-only and forbidden for agent callers (F2-C4)",
+                    ));
+                }
                 // Support optional `skills`/`pinned_node` overrides while keeping PR-02 `user_agent.init` shim.
                 if let Some(pinned) = map.remove("pinned_node")
                     && !map.contains_key("server_id")
@@ -487,7 +495,9 @@ impl DaemonState {
                     map.insert("server_id".to_owned(), pinned);
                 }
                 let raw_skills = extract_optional_skills(&mut map)?;
-                let raw_provenance = extract_optional_provenance(&mut map)?;
+                // Always ignore untrusted client-supplied `raw_provenance` (MF-7a).
+                let _ignored_client_prov = extract_optional_provenance(&mut map)?;
+                let raw_provenance: Option<CausalProvenance> = None;
                 let raw_trigger_op = extract_optional_string(&mut map, "trigger_op_id")?;
                 let raw_no_recurse = extract_optional_bool(&mut map, "no_recurse")?;
                 let _ = map.remove("workspace_mode");
@@ -653,13 +663,19 @@ impl DaemonState {
                     format!("swarm-spawn:{}:{}", member_name, self.clock().now_ms())
                 });
                 let target_actor = format!("member:{member_name}");
+                let spawn_count = map
+                    .get("shards")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .max(1) as usize;
                 Some(
-                    self.enforce_agent_spawn_provenance_and_budget(
+                    self.enforce_agent_spawn_provenance_and_budget_n(
                         id,
                         &trigger_id,
                         &target_actor,
                         max_wake_depth,
                         requested_no_recurse,
+                        spawn_count,
                     )
                     .await?,
                 )
@@ -796,6 +812,26 @@ impl DaemonState {
         max_wake_depth: u32,
         requested_no_recurse: bool,
     ) -> Result<CausalProvenance, RpcError> {
+        self.enforce_agent_spawn_provenance_and_budget_n(
+            caller,
+            trigger_id,
+            target_actor,
+            max_wake_depth,
+            requested_no_recurse,
+            1,
+        )
+        .await
+    }
+
+    pub(crate) async fn enforce_agent_spawn_provenance_and_budget_n(
+        &self,
+        caller: &CallerIdentity,
+        trigger_id: &str,
+        target_actor: &str,
+        max_wake_depth: u32,
+        requested_no_recurse: bool,
+        spawn_count: usize,
+    ) -> Result<CausalProvenance, RpcError> {
         let parent_prov = self
             .resolve_authoritative_provenance(&caller.session_id)
             .await
@@ -828,8 +864,12 @@ impl DaemonState {
         )
         .map_err(map_core_err)?;
 
-        self.check_and_record_scope_spawn_budget(&caller.scope_id, &parent_prov.root_trigger_id)
-            .map_err(map_core_err)?;
+        self.check_and_record_scope_spawn_budget_n(
+            &caller.scope_id,
+            spawn_count,
+            &parent_prov.root_trigger_id,
+        )
+        .map_err(map_core_err)?;
 
         Ok(child_prov)
     }
@@ -888,11 +928,44 @@ impl DaemonState {
         validate_id_slug("subscription_id", &parsed.subscription_id)?;
 
         let (scope_id, owner_session_id, owner_member) = match caller {
-            CallerKind::Agent(id) => (
-                parsed.scope_id.unwrap_or(id.scope_id),
-                id.session_id,
-                parsed.owner_member.or(id.member_name),
-            ),
+            CallerKind::Agent(id) => {
+                // MF-7b: Fail closed on any attempt to spoof scope_id, owner_session_id, or
+                // owner_member against the server-authenticated CallerIdentity.
+                if let Some(ref req_scope) = parsed.scope_id
+                    && req_scope != &id.scope_id
+                {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!(
+                            "wait.arm scope_id '{req_scope}' does not match caller_token scope_id '{}' (F2-C4/MF-7b)",
+                            id.scope_id
+                        ),
+                    ));
+                }
+                if let Some(ref req_sid) = parsed.owner_session_id
+                    && req_sid != &id.session_id
+                {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!(
+                            "wait.arm owner_session_id '{req_sid}' does not match caller_token session_id '{}' (F2-C4/MF-7b)",
+                            id.session_id
+                        ),
+                    ));
+                }
+                if let Some(ref req_member) = parsed.owner_member
+                    && id.member_name.as_deref() != Some(req_member.as_str())
+                {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!(
+                            "wait.arm owner_member '{req_member}' does not match caller_token member_name '{:?}' (F2-C4/MF-7b)",
+                            id.member_name
+                        ),
+                    ));
+                }
+                (id.scope_id, id.session_id, id.member_name)
+            }
             CallerKind::HumanOperator => {
                 let sid = parsed.owner_session_id.ok_or_else(|| {
                     RpcError::new(
@@ -909,8 +982,32 @@ impl DaemonState {
 
         let now_ms = self.clock().now_ms();
         let timeout_policy = self.non_human_wait_timeout_policy();
+        // MF-7b: Enforce finite expires_at_ms whenever wait_reason is SiblingHandoff/ExternalEvent
+        // OR the predicate itself contains any SiblingHandoff/External branch (even under Compound).
+        let effective_timeout_reason = if matches!(
+            parsed.wait_reason,
+            WaitReason::SiblingHandoff | WaitReason::ExternalEvent
+        ) {
+            parsed.wait_reason.clone()
+        } else if parsed
+            .predicate
+            .branches()
+            .iter()
+            .any(|b| matches!(b, BranchKey::SiblingHandoff { .. }))
+        {
+            WaitReason::SiblingHandoff
+        } else if parsed
+            .predicate
+            .branches()
+            .iter()
+            .any(|b| matches!(b, BranchKey::External { .. }))
+        {
+            WaitReason::ExternalEvent
+        } else {
+            parsed.wait_reason.clone()
+        };
         let resolved_expires_at_ms = validate_non_human_wait_timeout(
-            &parsed.wait_reason,
+            &effective_timeout_reason,
             parsed.expires_at_ms,
             now_ms,
             parsed.no_timeout,
@@ -970,10 +1067,33 @@ impl DaemonState {
             &parsed.human_card_ids,
         );
 
-        let mut all_nodes = BTreeSet::new();
-        let mut wait_reqs = BTreeMap::new();
+        let record = ArmedBarrierRecord {
+            subscription_id: parsed.subscription_id.clone(),
+            scope_id: scope_id.clone(),
+            owner_session_id: owner_session_id.clone(),
+            owner_member,
+            wait_reason: parsed.wait_reason.clone(),
+            wait_rank,
+            predicate: parsed.predicate,
+            latches,
+            human_card_ids: parsed.human_card_ids,
+            armed_snapshot: CausalSnapshot::default(),
+            armed_lamport_ts: now_ms,
+            armed_author_peer: PeerId::from("local"),
+            expires_at_ms: resolved_expires_at_ms,
+            once: parsed.once.unwrap_or(true),
+            status: BarrierStatus::Armed,
+        };
+
+        // MF-7b: Hold `active_barriers` StdMutex atomically across WFG admission check + insert
+        // (zero `.await` inside) so concurrent `wait.arm` calls cannot race a mutual cycle past WFG.
         {
-            let guard = self.active_barriers_snapshot();
+            let mut guard = self
+                .active_barriers_mutex()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut all_nodes = BTreeSet::new();
+            let mut wait_reqs = BTreeMap::new();
             for existing in guard.values() {
                 if existing.scope_id != scope_id || !existing.status.is_armed() {
                     continue;
@@ -1000,44 +1120,26 @@ impl DaemonState {
                 }
                 wait_reqs.insert(node, req);
             }
-        }
-        all_nodes.insert(owner_node.clone());
-        for t in &candidate_req.pending_targets {
-            all_nodes.insert(t.clone());
-        }
-        wait_reqs.insert(owner_node, candidate_req);
+            all_nodes.insert(owner_node.clone());
+            for t in &candidate_req.pending_targets {
+                all_nodes.insert(t.clone());
+            }
+            wait_reqs.insert(owner_node, candidate_req);
 
-        let deadlocked = detect_deadlocked_nodes(&all_nodes, &wait_reqs);
-        if !deadlocked.is_empty() {
-            let names: Vec<String> = deadlocked.iter().map(WfgNode::canonical_key).collect();
-            return Err(RpcError::new(
-                RpcError::INVALID_PARAMS,
-                format!(
-                    "deadlock detected on wait.arm across {} node(s): [{}] (F2-C5/F2-C6)",
-                    names.len(),
-                    names.join(", ")
-                ),
-            ));
+            let deadlocked = detect_deadlocked_nodes(&all_nodes, &wait_reqs);
+            if !deadlocked.is_empty() {
+                let names: Vec<String> = deadlocked.iter().map(WfgNode::canonical_key).collect();
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "deadlock detected on wait.arm across {} node(s): [{}] (F2-C5/F2-C6)",
+                        names.len(),
+                        names.join(", ")
+                    ),
+                ));
+            }
+            guard.insert(record.subscription_id.clone(), record);
         }
-
-        let record = ArmedBarrierRecord {
-            subscription_id: parsed.subscription_id.clone(),
-            scope_id,
-            owner_session_id: owner_session_id.clone(),
-            owner_member,
-            wait_reason: parsed.wait_reason.clone(),
-            wait_rank,
-            predicate: parsed.predicate,
-            latches,
-            human_card_ids: parsed.human_card_ids,
-            armed_snapshot: CausalSnapshot::default(),
-            armed_lamport_ts: now_ms,
-            armed_author_peer: PeerId::from("local"),
-            expires_at_ms: resolved_expires_at_ms,
-            once: parsed.once.unwrap_or(true),
-            status: BarrierStatus::Armed,
-        };
-        self.insert_armed_barrier(record);
         self.set_session_disposition(
             &owner_session_id,
             AgentDisposition::Waiting {
@@ -1050,6 +1152,62 @@ impl DaemonState {
             "ready": false,
             "subscription_id": parsed.subscription_id,
             "expires_at_ms": resolved_expires_at_ms,
+        }))
+    }
+
+    /// JSON-RPC entry point for `wait.resume` enforcing `resolve_caller_kind` barrier ownership
+    /// (`#7 §1.4` T12, `F2-H2`, MF-8).
+    pub async fn rpc_wait_resume_rpc(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+        let mut map = match params {
+            Value::Object(m) => m,
+            _ => {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "wait.resume params must be a JSON object",
+                ));
+            }
+        };
+        let caller = self.resolve_caller_kind(&mut map)?;
+        let subscription_id =
+            extract_optional_string(&mut map, "subscription_id")?.ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "wait.resume requires 'subscription_id'",
+                )
+            })?;
+        validate_id_slug("subscription_id", &subscription_id)?;
+
+        let mut guard = self
+            .active_barriers_mutex()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(record) = guard.get_mut(&subscription_id) else {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("barrier '{subscription_id}' not found"),
+            ));
+        };
+        if let CallerKind::Agent(id) = &caller
+            && (record.owner_session_id != id.session_id || record.scope_id != id.scope_id)
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "caller '{}' does not own barrier '{subscription_id}' (MF-8)",
+                    id.session_id
+                ),
+            ));
+        }
+        if !matches!(record.status, BarrierStatus::SuspendedBySteer { .. }) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("barrier '{subscription_id}' is not suspended by steer"),
+            ));
+        }
+        record.status = BarrierStatus::Armed;
+        Ok(json!({
+            "subscription_id": subscription_id,
+            "status": "armed",
         }))
     }
 
@@ -1071,6 +1229,59 @@ impl DaemonState {
         }))
     }
 
+    /// JSON-RPC entry point for `wait.cancel` enforcing `resolve_caller_kind` barrier ownership
+    /// (`#7 §1.4` T12, MF-8).
+    pub async fn rpc_wait_cancel_rpc(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+        let mut map = match params {
+            Value::Object(m) => m,
+            _ => {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "wait.cancel params must be a JSON object",
+                ));
+            }
+        };
+        let caller = self.resolve_caller_kind(&mut map)?;
+        let subscription_id =
+            extract_optional_string(&mut map, "subscription_id")?.ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "wait.cancel requires 'subscription_id'",
+                )
+            })?;
+        validate_id_slug("subscription_id", &subscription_id)?;
+
+        let mut guard = self
+            .active_barriers_mutex()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(record) = guard.get_mut(&subscription_id) else {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("barrier '{subscription_id}' not found"),
+            ));
+        };
+        if let CallerKind::Agent(id) = &caller
+            && (record.owner_session_id != id.session_id || record.scope_id != id.scope_id)
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "caller '{}' does not own barrier '{subscription_id}' (MF-8)",
+                    id.session_id
+                ),
+            ));
+        }
+        record.status = BarrierStatus::Disarmed {
+            reason: DisarmReason::Cancelled,
+        };
+        Ok(json!({
+            "subscription_id": subscription_id,
+            "status": "disarmed",
+            "reason": "cancelled",
+        }))
+    }
+
     /// Cancel an armed or suspended barrier (`#7 §1.4` T12).
     pub async fn rpc_wait_cancel(
         self: &Arc<Self>,
@@ -1088,6 +1299,62 @@ impl DaemonState {
             "status": "disarmed",
             "reason": "cancelled",
         }))
+    }
+
+    /// JSON-RPC entry point for `agent.set_disposition` enforcing `resolve_caller_kind` session
+    /// ownership (`#7 §1.4`, `PR-08`, MF-8).
+    pub async fn rpc_agent_set_disposition_rpc(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let mut map = match params {
+            Value::Object(m) => m,
+            _ => {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "agent.set_disposition params must be a JSON object",
+                ));
+            }
+        };
+        let caller = self.resolve_caller_kind(&mut map)?;
+        let req_session_id = extract_optional_string(&mut map, "session_id")?.map(SessionId::from);
+        let disp_val = map.remove("disposition").ok_or_else(|| {
+            RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "agent.set_disposition requires 'disposition'",
+            )
+        })?;
+        let disposition: AgentDisposition = serde_json::from_value(disp_val).map_err(|err| {
+            RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("invalid disposition: {err}"),
+            )
+        })?;
+
+        let target_session_id = match caller {
+            CallerKind::Agent(id) => {
+                if let Some(ref req_sid) = req_session_id
+                    && req_sid != &id.session_id
+                {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!(
+                            "caller '{}' cannot mutate disposition of session '{req_sid}' (MF-8)",
+                            id.session_id
+                        ),
+                    ));
+                }
+                id.session_id
+            }
+            CallerKind::HumanOperator => req_session_id.ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "agent.set_disposition requires 'session_id' when called without caller_token",
+                )
+            })?,
+        };
+        self.rpc_agent_set_disposition(&target_session_id, disposition)
+            .await
     }
 
     /// Agent-callable disposition update failing closed on daemon-only `Faulted` (`#7 §1.4`,
