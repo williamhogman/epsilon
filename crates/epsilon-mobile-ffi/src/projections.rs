@@ -1862,6 +1862,12 @@ struct RawPulseNode {
     #[serde(default)]
     online: Option<bool>,
     #[serde(default)]
+    transport_path: Option<String>,
+    #[serde(default)]
+    rtt_ms: Option<u64>,
+    #[serde(default)]
+    active_addr: Option<String>,
+    #[serde(default)]
     active_swarms: Option<usize>,
     #[serde(default)]
     active_workers: Option<usize>,
@@ -1894,6 +1900,8 @@ struct RawPulseProject {
 struct RawPulseSwarmMember {
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1903,6 +1911,12 @@ struct RawPulseSwarm {
     project_slug: Option<String>,
     #[serde(default)]
     project: Option<String>,
+    #[serde(default)]
+    node_peer_id: Option<String>,
+    #[serde(default)]
+    coordinator_session_id: Option<String>,
+    #[serde(default)]
+    coordinator_session: Option<String>,
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
@@ -1947,12 +1961,24 @@ pub struct SwarmPulseSummary {
     pub open_cards: usize,
 }
 
+fn default_unknown_transport_path() -> String {
+    "unknown".to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PulseNodeView {
     pub label: String,
     pub role: String,
     pub status: String,
     pub short_fingerprint: String,
+    #[serde(default)]
+    pub peer_id: String,
+    #[serde(default = "default_unknown_transport_path")]
+    pub transport_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_addr: Option<String>,
     pub active_swarms: usize,
     pub active_workers: usize,
 }
@@ -1974,6 +2000,10 @@ pub struct PulseSwarmView {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_session_id: Option<String>,
     pub status: String,
     pub member_count: usize,
     pub active_workers: usize,
@@ -2034,7 +2064,7 @@ fn swarm_status_rank(status: &str, active_workers: usize, stalled_count: usize) 
     }
 }
 
-fn project_raw_swarm(sw: RawPulseSwarm) -> PulseSwarmView {
+fn project_raw_swarm(sw: RawPulseSwarm, owning_node_peer_id: Option<&str>) -> PulseSwarmView {
     let member_count = sw.member_count.unwrap_or(sw.members.len());
     let active_workers = sw.active_workers.unwrap_or_else(|| {
         sw.members
@@ -2059,10 +2089,24 @@ fn project_raw_swarm(sw: RawPulseSwarm) -> PulseSwarmView {
     let label = calm_label(preferred_label, &sw.swarm_id, "Swarm");
     let project_slug =
         first_non_empty([sw.project_slug.as_deref(), sw.project.as_deref()]).map(ToOwned::to_owned);
+    let node_peer_id =
+        first_non_empty([sw.node_peer_id.as_deref(), owning_node_peer_id]).map(ToOwned::to_owned);
+    let member_coord_session = sw
+        .members
+        .get("coordinator")
+        .and_then(|m| m.session_id.as_deref());
+    let coordinator_session_id = first_non_empty([
+        sw.coordinator_session_id.as_deref(),
+        sw.coordinator_session.as_deref(),
+        member_coord_session,
+    ])
+    .map(ToOwned::to_owned);
     PulseSwarmView {
         swarm_id: sw.swarm_id,
         label,
         project_slug,
+        node_peer_id,
+        coordinator_session_id,
         status,
         member_count,
         active_workers,
@@ -2101,6 +2145,36 @@ fn merge_swarm_view(by_id: &mut BTreeMap<String, PulseSwarmView>, incoming: Puls
             existing.stalled_count = existing.stalled_count.max(incoming.stalled_count);
             if incoming_rank < existing_rank {
                 existing.status = incoming.status;
+                if incoming.node_peer_id.is_some() {
+                    existing.node_peer_id = incoming.node_peer_id;
+                }
+                if incoming.coordinator_session_id.is_some() {
+                    existing.coordinator_session_id = incoming.coordinator_session_id;
+                }
+            } else if incoming_rank == existing_rank {
+                existing.node_peer_id = match (existing.node_peer_id.take(), incoming.node_peer_id)
+                {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                existing.coordinator_session_id = match (
+                    existing.coordinator_session_id.take(),
+                    incoming.coordinator_session_id,
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+            } else {
+                if existing.node_peer_id.is_none() {
+                    existing.node_peer_id = incoming.node_peer_id;
+                }
+                if existing.coordinator_session_id.is_none() {
+                    existing.coordinator_session_id = incoming.coordinator_session_id;
+                }
             }
         }
     }
@@ -2206,17 +2280,26 @@ pub fn parse_swarm_pulse_snapshot(raw_json: &str) -> Result<SwarmPulseProjection
 
     let mut swarms_by_id: BTreeMap<String, PulseSwarmView> = BTreeMap::new();
     for sw in input.swarms {
-        merge_swarm_view(&mut swarms_by_id, project_raw_swarm(sw));
+        merge_swarm_view(&mut swarms_by_id, project_raw_swarm(sw, None));
     }
 
     let mut nodes: Vec<PulseNodeView> = Vec::with_capacity(input.nodes.len());
     for node in input.nodes {
+        let trimmed_peer_id = node.peer_id.trim().to_owned();
+        let owning_peer_opt = if trimmed_peer_id.is_empty() {
+            None
+        } else {
+            Some(trimmed_peer_id.as_str())
+        };
         for proj in node.projects {
             merge_project_record(&mut projects_by_slug, proj);
         }
 
-        let node_swarms: Vec<PulseSwarmView> =
-            node.swarms.into_iter().map(project_raw_swarm).collect();
+        let node_swarms: Vec<PulseSwarmView> = node
+            .swarms
+            .into_iter()
+            .map(|sw| project_raw_swarm(sw, owning_peer_opt))
+            .collect();
         let derived_active_swarms = node_swarms
             .iter()
             .filter(|s| s.status == "active" || s.active_workers > 0)
@@ -2241,15 +2324,32 @@ pub fn parse_swarm_pulse_snapshot(raw_json: &str) -> Result<SwarmPulseProjection
             (_, Some(false)) => "offline".to_owned(),
             _ => "unknown".to_owned(),
         };
+        let transport_path = node
+            .transport_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_raw_hex_wall(s))
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(default_unknown_transport_path);
+        let active_addr = node
+            .active_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let preferred_node_label =
             first_non_empty([node.node_label.as_deref(), node.label.as_deref()]);
-        let label = calm_label(preferred_node_label, &node.peer_id, "Node");
-        let fp = short_fingerprint(&node.peer_id);
+        let label = calm_label(preferred_node_label, &trimmed_peer_id, "Node");
+        let fp = short_fingerprint(&trimmed_peer_id);
         nodes.push(PulseNodeView {
             label,
             role,
             status,
             short_fingerprint: fp,
+            peer_id: trimmed_peer_id,
+            transport_path,
+            rtt_ms: node.rtt_ms,
+            active_addr,
             active_swarms: node.active_swarms.unwrap_or(derived_active_swarms),
             active_workers: node.active_workers.unwrap_or(derived_active_workers),
         });
