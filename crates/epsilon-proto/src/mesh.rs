@@ -560,7 +560,7 @@ impl fmt::Display for RpcAccessClass {
 /// (`SEC-01`, `SEC-03`, `[D68]`, ADR 0019, ADR 0024).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DaemonRpcMethod {
-    // --- LocalOnly (27) ---
+    // --- LocalOnly (28) ---
     #[serde(rename = "mesh.init")]
     MeshInit,
     #[serde(rename = "mesh.join")]
@@ -583,12 +583,14 @@ pub enum DaemonRpcMethod {
     BusCertVerify,
     #[serde(rename = "inbox.pairing_uri")]
     InboxPairingUri,
-    #[serde(rename = "inbox.mobile_bridge.start")]
-    InboxMobileBridgeStart,
-    #[serde(rename = "inbox.mobile_bridge.status")]
-    InboxMobileBridgeStatus,
-    #[serde(rename = "inbox.mobile_bridge.stop")]
-    InboxMobileBridgeStop,
+    #[serde(rename = "mesh.rendezvous.configure")]
+    MeshRendezvousConfigure,
+    #[serde(rename = "mesh.rendezvous.status")]
+    MeshRendezvousStatus,
+    #[serde(rename = "mesh.rendezvous.resolve_contact")]
+    MeshRendezvousResolveContact,
+    #[serde(rename = "mesh.rendezvous.drain_notes")]
+    MeshRendezvousDrainNotes,
     #[serde(rename = "policy.set")]
     PolicySet,
     #[serde(rename = "mesh.gateway.proxy")]
@@ -860,9 +862,9 @@ pub enum DaemonRpcMethod {
 }
 
 impl DaemonRpcMethod {
-    /// All 143 catalogued daemon RPC methods in canonical tier order.
+    /// All 144 catalogued daemon RPC methods in canonical tier order.
     pub const ALL: &'static [Self] = &[
-        // LocalOnly (27)
+        // LocalOnly (28)
         Self::MeshInit,
         Self::MeshJoin,
         Self::MeshPair,
@@ -874,9 +876,10 @@ impl DaemonRpcMethod {
         Self::BusCertIssue,
         Self::BusCertVerify,
         Self::InboxPairingUri,
-        Self::InboxMobileBridgeStart,
-        Self::InboxMobileBridgeStatus,
-        Self::InboxMobileBridgeStop,
+        Self::MeshRendezvousConfigure,
+        Self::MeshRendezvousStatus,
+        Self::MeshRendezvousResolveContact,
+        Self::MeshRendezvousDrainNotes,
         Self::PolicySet,
         Self::MeshGatewayProxy,
         Self::MeshTunnelOpen,
@@ -1028,9 +1031,10 @@ impl DaemonRpcMethod {
             Self::BusCertIssue => "bus.cert.issue",
             Self::BusCertVerify => "bus.cert.verify",
             Self::InboxPairingUri => "inbox.pairing_uri",
-            Self::InboxMobileBridgeStart => "inbox.mobile_bridge.start",
-            Self::InboxMobileBridgeStatus => "inbox.mobile_bridge.status",
-            Self::InboxMobileBridgeStop => "inbox.mobile_bridge.stop",
+            Self::MeshRendezvousConfigure => "mesh.rendezvous.configure",
+            Self::MeshRendezvousStatus => "mesh.rendezvous.status",
+            Self::MeshRendezvousResolveContact => "mesh.rendezvous.resolve_contact",
+            Self::MeshRendezvousDrainNotes => "mesh.rendezvous.drain_notes",
             Self::PolicySet => "policy.set",
             Self::MeshGatewayProxy => "mesh.gateway.proxy",
             Self::MeshTunnelOpen => "mesh.tunnel.open",
@@ -1183,9 +1187,10 @@ impl DaemonRpcMethod {
             "bus.cert.issue" => Some(Self::BusCertIssue),
             "bus.cert.verify" => Some(Self::BusCertVerify),
             "inbox.pairing_uri" => Some(Self::InboxPairingUri),
-            "inbox.mobile_bridge.start" => Some(Self::InboxMobileBridgeStart),
-            "inbox.mobile_bridge.status" => Some(Self::InboxMobileBridgeStatus),
-            "inbox.mobile_bridge.stop" => Some(Self::InboxMobileBridgeStop),
+            "mesh.rendezvous.configure" => Some(Self::MeshRendezvousConfigure),
+            "mesh.rendezvous.status" => Some(Self::MeshRendezvousStatus),
+            "mesh.rendezvous.resolve_contact" => Some(Self::MeshRendezvousResolveContact),
+            "mesh.rendezvous.drain_notes" => Some(Self::MeshRendezvousDrainNotes),
             "policy.set" => Some(Self::PolicySet),
             "mesh.gateway.proxy" => Some(Self::MeshGatewayProxy),
             "mesh.tunnel.open" => Some(Self::MeshTunnelOpen),
@@ -1338,9 +1343,10 @@ impl DaemonRpcMethod {
             | Self::BusCertIssue
             | Self::BusCertVerify
             | Self::InboxPairingUri
-            | Self::InboxMobileBridgeStart
-            | Self::InboxMobileBridgeStatus
-            | Self::InboxMobileBridgeStop
+            | Self::MeshRendezvousConfigure
+            | Self::MeshRendezvousStatus
+            | Self::MeshRendezvousResolveContact
+            | Self::MeshRendezvousDrainNotes
             | Self::PolicySet
             | Self::MeshGatewayProxy
             | Self::MeshTunnelOpen
@@ -1968,7 +1974,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 143);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 144);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -1996,7 +2002,7 @@ mod tests {
             }
         }
 
-        assert_eq!(counts[&RpcAccessClass::LocalOnly], 27);
+        assert_eq!(counts[&RpcAccessClass::LocalOnly], 28);
         assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 42);
         assert_eq!(counts[&RpcAccessClass::ProjectMutate], 35);
         assert_eq!(counts[&RpcAccessClass::ScopedRead], 25);

@@ -1,13 +1,18 @@
 //! Per-user Unix domain socket server (`0600`) and generic async stream RPC server
 //! (`serve_stream` for Unix sockets, `epsilon attach --stdio`, and tests; ADR 0005, PR-05, PR-08).
 
+use std::collections::BTreeMap;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
+use epsilon_bus::AuthorizedNode;
 use epsilon_core::CoreError;
 use epsilon_proto::{
-    DaemonEvent, EventEnvelope, EventScope, RpcError, RpcId, RpcRequest, RpcResponse, ServerFrame,
+    DaemonEvent, DaemonRpcMethod, EventEnvelope, EventScope, MeshErrorKind, RpcError, RpcId,
+    RpcRequest, RpcResponse, ServerFrame,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,7 +20,7 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
 use crate::events::scope_matches;
@@ -23,6 +28,12 @@ use crate::state::{DaemonConfig, DaemonState};
 
 /// Proposed maximum single JSON-RPC frame size (16 MiB) to fail closed against unbounded lines.
 pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bounded per-stream writer channel capacity for remote `/epsilon/rpc/1` streams (ADR 0024).
+pub const REMOTE_STREAM_WRITER_CAPACITY: usize = 512;
+
+/// Maximum concurrent `events.subscribe` subscriptions allowed on one remote `/epsilon/rpc/1` stream.
+pub const MAX_REMOTE_SUBSCRIPTIONS_PER_STREAM: usize = 16;
 
 /// Bounded grace window for background supervisors (including the task-exit router draining
 /// already-buffered exit notifications) to exit cleanly on shutdown before aborting.
@@ -651,6 +662,737 @@ where
 
     drop(frame_tx);
     let _ = writer_task.await;
+    Ok(())
+}
+
+struct OutgoingRemoteFrame {
+    frame: ServerFrame,
+    /// `(sub_id, epoch)` for live event deltas so the writer immediately drops stale buffered
+    /// deltas after a slow-consumer overflow triggers `SnapshotCatchUp`.
+    sub_epoch: Option<(u64, u64)>,
+}
+
+struct BoundedLineState {
+    buf: Vec<u8>,
+    total: usize,
+    overflowed: bool,
+}
+
+impl BoundedLineState {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            total: 0,
+            overflowed: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.total = 0;
+        self.overflowed = false;
+    }
+}
+
+/// Cancel-safe bounded `\n`-delimited line reader preserving partial bytes in `state` across
+/// `tokio::select!` cancellations.
+async fn read_bounded_line_cancel_safe<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    state: &mut BoundedLineState,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if state.overflowed {
+                max_bytes + 1
+            } else {
+                state.total
+            });
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..=pos];
+            if !state.overflowed && state.total + chunk.len() <= max_bytes {
+                state.buf.extend_from_slice(chunk);
+            } else {
+                state.overflowed = true;
+            }
+            state.total += chunk.len();
+            reader.consume(pos + 1);
+            return Ok(if state.overflowed {
+                max_bytes + 1
+            } else {
+                state.total
+            });
+        }
+        let len = available.len();
+        if !state.overflowed && state.total + len <= max_bytes {
+            state.buf.extend_from_slice(available);
+        } else {
+            state.overflowed = true;
+        }
+        state.total += len;
+        reader.consume(len);
+    }
+}
+
+async fn send_remote_frame_or_killed(
+    tx: &mpsc::Sender<OutgoingRemoteFrame>,
+    kill_rx: &mut watch::Receiver<bool>,
+    out: OutgoingRemoteFrame,
+) -> bool {
+    if *kill_rx.borrow() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        res = kill_rx.changed() => {
+            let _ = res;
+            false
+        }
+        send_res = tx.send(out) => send_res.is_ok(),
+    }
+}
+
+/// Serve an authenticated inbound `/epsilon/rpc/1` QUIC stream with receiver-enforced 6-tier
+/// `DaemonRpcMethod` authorization, live revocation kill-switch, mid-stream certificate expiry
+/// termination, and a bounded per-stream writer channel (`mpsc::channel(512)`, ADR 0024).
+pub async fn serve_authorized_stream<R, W>(
+    state: Arc<DaemonState>,
+    authorized: AuthorizedNode,
+    mut revocation_rx: watch::Receiver<u64>,
+    reader: R,
+    mut writer: W,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    // Immediate fail-closed security check before reading or writing any frames.
+    if state.clock().now_ms() >= authorized.expires_at_ms
+        || state.is_authorized_node_revoked(&authorized).await
+    {
+        return Ok(());
+    }
+
+    let (frame_tx, mut frame_rx) =
+        mpsc::channel::<OutgoingRemoteFrame>(REMOTE_STREAM_WRITER_CAPACITY);
+    let (kill_tx, kill_rx) = watch::channel(false);
+    let sub_epochs: Arc<StdMutex<BTreeMap<u64, Arc<AtomicU64>>>> =
+        Arc::new(StdMutex::new(BTreeMap::new()));
+
+    // Writer future driven concurrently in the same task (no `'static` bound required on `W`).
+    let writer_fut = {
+        let mut w_kill_rx = kill_rx.clone();
+        let w_kill_tx = kill_tx.clone();
+        let w_sub_epochs = Arc::clone(&sub_epochs);
+        let w_state = Arc::clone(&state);
+        let expires_at_ms = authorized.expires_at_ms;
+        async move {
+            loop {
+                if *w_kill_rx.borrow() || w_state.clock().now_ms() >= expires_at_ms {
+                    let _ = w_kill_tx.send(true);
+                    break;
+                }
+                let maybe_out = tokio::select! {
+                    biased;
+                    res = w_kill_rx.changed() => {
+                        if res.is_err() || *w_kill_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    msg = frame_rx.recv() => msg,
+                };
+                let Some(out) = maybe_out else {
+                    break;
+                };
+                if *w_kill_rx.borrow() || w_state.clock().now_ms() >= expires_at_ms {
+                    let _ = w_kill_tx.send(true);
+                    break;
+                }
+                if let Some((sub_id, ep)) = out.sub_epoch {
+                    let stale = w_sub_epochs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&sub_id)
+                        .is_some_and(|cur| ep < cur.load(Ordering::SeqCst));
+                    if stale {
+                        continue;
+                    }
+                }
+                let mut line = match serde_json::to_string(&out.frame) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!("failed to serialize remote ServerFrame: {err}");
+                        continue;
+                    }
+                };
+                line.push('\n');
+
+                let write_ok = tokio::select! {
+                    biased;
+                    res = w_kill_rx.changed() => {
+                        let _ = res;
+                        false
+                    }
+                    res = async {
+                        writer.write_all(line.as_bytes()).await?;
+                        writer.flush().await
+                    } => res.is_ok(),
+                };
+                if !write_ok {
+                    let _ = w_kill_tx.send(true);
+                    break;
+                }
+            }
+        }
+    };
+
+    // Reader & security-control future driven concurrently with `writer_fut`.
+    let reader_fut = {
+        let mut r_kill_rx = kill_rx.clone();
+        let r_kill_tx = kill_tx.clone();
+        let r_sub_epochs = Arc::clone(&sub_epochs);
+        async move {
+            let mut buf_reader = BufReader::new(reader);
+            let mut line_state = BoundedLineState::new();
+            let mut sub_tasks: JoinSet<()> = JoinSet::new();
+            let mut rpc_tasks: JoinSet<()> = JoinSet::new();
+            let mut next_sub_id: u64 = 1;
+            let mut revocation_open = true;
+            let mut aborted_by_security = false;
+
+            loop {
+                let now_ms = state.clock().now_ms();
+                if now_ms >= authorized.expires_at_ms {
+                    aborted_by_security = true;
+                    let _ = r_kill_tx.send(true);
+                    break;
+                }
+                let wait_ms = authorized.expires_at_ms.saturating_sub(now_ms).min(60_000);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+                let expiry_sleep = tokio::time::sleep_until(deadline);
+                tokio::pin!(expiry_sleep);
+
+                let read_res = tokio::select! {
+                    biased;
+                    res = r_kill_rx.changed() => {
+                        if res.is_err() || *r_kill_rx.borrow() {
+                            aborted_by_security = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    rev_res = revocation_rx.changed(), if revocation_open => {
+                        match rev_res {
+                            Ok(()) => {
+                                if state.is_authorized_node_revoked(&authorized).await {
+                                    aborted_by_security = true;
+                                    let _ = r_kill_tx.send(true);
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                revocation_open = false;
+                            }
+                        }
+                        continue;
+                    }
+                    () = &mut expiry_sleep => {
+                        if state.clock().now_ms() >= authorized.expires_at_ms {
+                            aborted_by_security = true;
+                            let _ = r_kill_tx.send(true);
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(_) = sub_tasks.join_next(), if !sub_tasks.is_empty() => {
+                        continue;
+                    }
+                    Some(_) = rpc_tasks.join_next(), if !rpc_tasks.is_empty() => {
+                        continue;
+                    }
+                    res = read_bounded_line_cancel_safe(&mut buf_reader, &mut line_state, MAX_FRAME_BYTES) => res,
+                };
+
+                let bytes_read = match read_res {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => {
+                        aborted_by_security = true;
+                        let _ = r_kill_tx.send(true);
+                        break;
+                    }
+                };
+
+                let line_bytes = std::mem::take(&mut line_state.buf);
+                line_state.reset();
+
+                if state.clock().now_ms() >= authorized.expires_at_ms {
+                    aborted_by_security = true;
+                    let _ = r_kill_tx.send(true);
+                    break;
+                }
+
+                if bytes_read > MAX_FRAME_BYTES {
+                    let err_frame = ServerFrame::Response(RpcResponse::err(
+                        RpcId::Number(0),
+                        RpcError::new(
+                            RpcError::INVALID_REQUEST,
+                            format!("RPC frame exceeded maximum size ({MAX_FRAME_BYTES} bytes)"),
+                        ),
+                    ));
+                    if !send_remote_frame_or_killed(
+                        &frame_tx,
+                        &mut r_kill_rx,
+                        OutgoingRemoteFrame {
+                            frame: err_frame,
+                            sub_epoch: None,
+                        },
+                    )
+                    .await
+                    {
+                        aborted_by_security = true;
+                        break;
+                    }
+                    continue;
+                }
+
+                let raw = match std::str::from_utf8(&line_bytes) {
+                    Ok(s) => s.trim(),
+                    Err(err) => {
+                        let err_frame = ServerFrame::Response(RpcResponse::err(
+                            RpcId::Number(0),
+                            RpcError::new(
+                                RpcError::PARSE_ERROR,
+                                format!("invalid UTF-8 frame: {err}"),
+                            ),
+                        ));
+                        if !send_remote_frame_or_killed(
+                            &frame_tx,
+                            &mut r_kill_rx,
+                            OutgoingRemoteFrame {
+                                frame: err_frame,
+                                sub_epoch: None,
+                            },
+                        )
+                        .await
+                        {
+                            aborted_by_security = true;
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                if raw.is_empty() {
+                    continue;
+                }
+
+                let req = match parse_rpc_request_frame(raw) {
+                    Ok(req) => req,
+                    Err(err_resp) => {
+                        if !send_remote_frame_or_killed(
+                            &frame_tx,
+                            &mut r_kill_rx,
+                            OutgoingRemoteFrame {
+                                frame: ServerFrame::Response(err_resp),
+                                sub_epoch: None,
+                            },
+                        )
+                        .await
+                        {
+                            aborted_by_security = true;
+                            break;
+                        }
+                        continue;
+                    }
+                };
+
+                let Some(method) = DaemonRpcMethod::from_method_name(&req.method) else {
+                    let resp = RpcResponse::err(
+                        req.id,
+                        RpcError::new(
+                            RpcError::METHOD_NOT_FOUND,
+                            format!("unknown RPC method '{}'", req.method),
+                        ),
+                    );
+                    if !send_remote_frame_or_killed(
+                        &frame_tx,
+                        &mut r_kill_rx,
+                        OutgoingRemoteFrame {
+                            frame: ServerFrame::Response(resp),
+                            sub_epoch: None,
+                        },
+                    )
+                    .await
+                    {
+                        aborted_by_security = true;
+                        break;
+                    }
+                    continue;
+                };
+
+                if method == DaemonRpcMethod::EventsSubscribe {
+                    while sub_tasks.try_join_next().is_some() {}
+                    if sub_tasks.len() >= MAX_REMOTE_SUBSCRIPTIONS_PER_STREAM {
+                        let resp = RpcResponse::err(
+                            req.id,
+                            RpcError::new(
+                                MeshErrorKind::PolicyDenied.rpc_error_code(),
+                                format!(
+                                    "remote stream exceeded maximum concurrent subscriptions ({MAX_REMOTE_SUBSCRIPTIONS_PER_STREAM})"
+                                ),
+                            ),
+                        );
+                        if !send_remote_frame_or_killed(
+                            &frame_tx,
+                            &mut r_kill_rx,
+                            OutgoingRemoteFrame {
+                                frame: ServerFrame::Response(resp),
+                                sub_epoch: None,
+                            },
+                        )
+                        .await
+                        {
+                            aborted_by_security = true;
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let params_val = if req.params.is_null() {
+                        json!({})
+                    } else {
+                        req.params
+                    };
+                    let sub_params: SubscribeParams = match serde_json::from_value(params_val) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let resp = RpcResponse::err(
+                                req.id,
+                                RpcError::new(
+                                    RpcError::INVALID_PARAMS,
+                                    format!("invalid events.subscribe params: {err}"),
+                                ),
+                            );
+                            if !send_remote_frame_or_killed(
+                                &frame_tx,
+                                &mut r_kill_rx,
+                                OutgoingRemoteFrame {
+                                    frame: ServerFrame::Response(resp),
+                                    sub_epoch: None,
+                                },
+                            )
+                            .await
+                            {
+                                aborted_by_security = true;
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+
+                    let filter = match state
+                        .authorize_remote_event_subscription(&authorized, &sub_params.scope)
+                        .await
+                    {
+                        Ok(f) => f,
+                        Err(err) => {
+                            if !send_remote_frame_or_killed(
+                                &frame_tx,
+                                &mut r_kill_rx,
+                                OutgoingRemoteFrame {
+                                    frame: ServerFrame::Response(RpcResponse::err(req.id, err)),
+                                    sub_epoch: None,
+                                },
+                            )
+                            .await
+                            {
+                                aborted_by_security = true;
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+
+                    let mut prepared = state
+                        .subscribe_with_snapshot(sub_params.scope, sub_params.after_seq)
+                        .await;
+                    if let Some(ref mut snap) = prepared.snapshot {
+                        filter.redact_snapshot(snap);
+                    }
+                    let replay_filtered: Vec<EventEnvelope> = prepared
+                        .replay_events
+                        .into_iter()
+                        .filter(|env| filter.allows_envelope(env))
+                        .collect();
+
+                    let ack = json!({
+                        "subscribed": true,
+                        "scope": prepared.scope,
+                        "latest_seq": prepared.latest_seq,
+                        "replayed": replay_filtered.len(),
+                        "snapshot_required": prepared.snapshot.is_some(),
+                    });
+                    if !send_remote_frame_or_killed(
+                        &frame_tx,
+                        &mut r_kill_rx,
+                        OutgoingRemoteFrame {
+                            frame: ServerFrame::Response(RpcResponse::ok(req.id, ack)),
+                            sub_epoch: None,
+                        },
+                    )
+                    .await
+                    {
+                        aborted_by_security = true;
+                        break;
+                    }
+
+                    if let Some(snapshot) = prepared.snapshot {
+                        let catch_up = EventEnvelope {
+                            seq: prepared.latest_seq,
+                            scope: prepared.scope.clone(),
+                            event: DaemonEvent::SnapshotCatchUp {
+                                scope: prepared.scope.clone(),
+                                latest_seq: prepared.latest_seq,
+                                snapshot,
+                            },
+                        };
+                        if !send_remote_frame_or_killed(
+                            &frame_tx,
+                            &mut r_kill_rx,
+                            OutgoingRemoteFrame {
+                                frame: ServerFrame::event(catch_up),
+                                sub_epoch: None,
+                            },
+                        )
+                        .await
+                        {
+                            aborted_by_security = true;
+                            break;
+                        }
+                    } else {
+                        let mut ok = true;
+                        for env in replay_filtered {
+                            if !send_remote_frame_or_killed(
+                                &frame_tx,
+                                &mut r_kill_rx,
+                                OutgoingRemoteFrame {
+                                    frame: ServerFrame::event(env),
+                                    sub_epoch: None,
+                                },
+                            )
+                            .await
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            aborted_by_security = true;
+                            break;
+                        }
+                    }
+
+                    let sub_id = next_sub_id;
+                    next_sub_id = next_sub_id.saturating_add(1);
+                    let epoch_counter = Arc::new(AtomicU64::new(0));
+                    r_sub_epochs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(sub_id, Arc::clone(&epoch_counter));
+
+                    let tx_live = frame_tx.clone();
+                    let mut sub_kill_rx = kill_rx.clone();
+                    let state_live = Arc::clone(&state);
+                    let scope = prepared.scope;
+                    let mut rx = prepared.rx;
+                    let mut last_sent_seq = prepared.latest_seq;
+                    let mut dedup = prepared.dedup;
+                    let expires_at_ms = authorized.expires_at_ms;
+                    let epochs_cleanup = Arc::clone(&r_sub_epochs);
+
+                    sub_tasks.spawn(async move {
+                        loop {
+                            if *sub_kill_rx.borrow() || state_live.clock().now_ms() >= expires_at_ms
+                            {
+                                break;
+                            }
+                            let recv_res = tokio::select! {
+                                biased;
+                                res = sub_kill_rx.changed() => {
+                                    let _ = res;
+                                    break;
+                                }
+                                ev = rx.recv() => ev,
+                            };
+                            if *sub_kill_rx.borrow() || state_live.clock().now_ms() >= expires_at_ms
+                            {
+                                break;
+                            }
+                            let needs_catch_up = match recv_res {
+                                Ok(env) => {
+                                    if env.seq <= last_sent_seq
+                                        || !scope_matches(&scope, &env.scope)
+                                    {
+                                        continue;
+                                    }
+                                    last_sent_seq = env.seq;
+                                    if dedup.is_duplicate(&env.event)
+                                        || !filter.allows_envelope(&env)
+                                    {
+                                        continue;
+                                    }
+                                    let ep = epoch_counter.load(Ordering::SeqCst);
+                                    match tx_live.try_send(OutgoingRemoteFrame {
+                                        frame: ServerFrame::event(env),
+                                        sub_epoch: Some((sub_id, ep)),
+                                    }) {
+                                        Ok(()) => false,
+                                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            // Drop buffered live deltas for this subscription and
+                                            // emit SnapshotCatchUp once the writer drains.
+                                            epoch_counter.fetch_add(1, Ordering::SeqCst);
+                                            while rx.try_recv().is_ok() {}
+                                            true
+                                        }
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    epoch_counter.fetch_add(1, Ordering::SeqCst);
+                                    true
+                                }
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            };
+
+                            if needs_catch_up {
+                                let permit = tokio::select! {
+                                    biased;
+                                    res = sub_kill_rx.changed() => {
+                                        let _ = res;
+                                        break;
+                                    }
+                                    p = tx_live.reserve() => match p {
+                                        Ok(p) => p,
+                                        Err(_) => break,
+                                    },
+                                };
+                                if *sub_kill_rx.borrow()
+                                    || state_live.clock().now_ms() >= expires_at_ms
+                                {
+                                    break;
+                                }
+                                let mut catch_up_state = state_live.catch_up_snapshot(&scope).await;
+                                filter.redact_snapshot(&mut catch_up_state.snapshot);
+                                rx = catch_up_state.rx;
+                                last_sent_seq = catch_up_state.latest_seq;
+                                dedup = catch_up_state.dedup;
+                                let catch_up = EventEnvelope {
+                                    seq: catch_up_state.latest_seq,
+                                    scope: scope.clone(),
+                                    event: DaemonEvent::SnapshotCatchUp {
+                                        scope: scope.clone(),
+                                        latest_seq: catch_up_state.latest_seq,
+                                        snapshot: catch_up_state.snapshot,
+                                    },
+                                };
+                                permit.send(OutgoingRemoteFrame {
+                                    frame: ServerFrame::event(catch_up),
+                                    sub_epoch: None,
+                                });
+                            }
+                        }
+                        epochs_cleanup
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&sub_id);
+                    });
+                    continue;
+                }
+
+                // Dispatch all non-subscribe RPCs concurrently through the 6-tier receiver PEP.
+                let state_req = Arc::clone(&state);
+                let auth_req = authorized.clone();
+                let tx_req = frame_tx.clone();
+                let mut req_kill_rx = kill_rx.clone();
+                rpc_tasks.spawn(async move {
+                    let resp = state_req
+                        .authorize_and_dispatch_remote_rpc(&auth_req, method, req)
+                        .await;
+                    let _ = send_remote_frame_or_killed(
+                        &tx_req,
+                        &mut req_kill_rx,
+                        OutgoingRemoteFrame {
+                            frame: ServerFrame::Response(resp),
+                            sub_epoch: None,
+                        },
+                    )
+                    .await;
+                });
+            }
+
+            // Always cancel all EventHub subscriber tasks immediately on stream end/revocation/expiry.
+            sub_tasks.abort_all();
+            drop(sub_tasks);
+
+            if aborted_by_security {
+                let _ = r_kill_tx.send(true);
+                rpc_tasks.abort_all();
+                drop(rpc_tasks);
+            } else {
+                // Clean client EOF: drain in-flight RPC responses while still honoring revocation/expiry.
+                while !rpc_tasks.is_empty() {
+                    let now_ms = state.clock().now_ms();
+                    if now_ms >= authorized.expires_at_ms {
+                        let _ = r_kill_tx.send(true);
+                        rpc_tasks.abort_all();
+                        break;
+                    }
+                    let wait_ms = authorized.expires_at_ms.saturating_sub(now_ms).min(60_000);
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+                    let expiry_sleep = tokio::time::sleep_until(deadline);
+                    tokio::pin!(expiry_sleep);
+
+                    tokio::select! {
+                        biased;
+                        res = r_kill_rx.changed() => {
+                            if res.is_err() || *r_kill_rx.borrow() {
+                                rpc_tasks.abort_all();
+                                break;
+                            }
+                        }
+                        rev_res = revocation_rx.changed(), if revocation_open => {
+                            match rev_res {
+                                Ok(()) => {
+                                    if state.is_authorized_node_revoked(&authorized).await {
+                                        let _ = r_kill_tx.send(true);
+                                        rpc_tasks.abort_all();
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    revocation_open = false;
+                                }
+                            }
+                        }
+                        () = &mut expiry_sleep => {
+                            if state.clock().now_ms() >= authorized.expires_at_ms {
+                                let _ = r_kill_tx.send(true);
+                                rpc_tasks.abort_all();
+                                break;
+                            }
+                        }
+                        _ = rpc_tasks.join_next() => {}
+                    }
+                }
+            }
+            drop(frame_tx);
+        }
+    };
+
+    tokio::join!(reader_fut, writer_fut);
     Ok(())
 }
 

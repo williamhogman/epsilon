@@ -8,7 +8,7 @@
 //!   - `mesh.init`, `mesh.status`, `mesh.invite`, `mesh.join`, `mesh.pair`, `mesh.list`,
 //!     `mesh.revoke`, `mesh.ca.export`
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -19,20 +19,22 @@ use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 use std::time::Duration;
 
 use epsilon_bus::{
-    CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519KeyPairExt,
-    Ed25519Verifier, IrohBusConfig, IrohBusTransport, KeySource, RelayConfig, SwarmKey,
-    validate_http_relay_url,
+    AuthorizedNode, CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair,
+    Ed25519KeyPairExt, Ed25519Verifier, IrohBusConfig, IrohBusTransport, KeySource, RelayConfig,
+    SwarmKey, validate_http_relay_url,
 };
 use epsilon_core::{
     BusTransport, CoreError, CoreResult, EnvelopeCipher, MeshNodeAuthorizer, MultiScopeAuthorizer,
-    PeerStore, constant_time_eq, encode_base64, issue_delegated_ephemeral_cert,
-    issue_root_node_cert,
+    PeerStore, USER_AGENT_AGENT_ID, constant_time_eq, encode_base64,
+    issue_delegated_ephemeral_cert, issue_root_node_cert,
 };
 use epsilon_proto::{
-    ALPN_DISPATCH, ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, DispatchWireFrame,
-    MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION, MeshInviteToken, NodeCapabilities,
-    NodeCertClaims, NodeTrustTier, PeerId, PeerRecord, ProjectSlug, RemoteDispatchRequest,
-    RpcError, RpcProxyRequest, RpcProxyWireFrame, SignedNodeCert,
+    ALPN_DISPATCH, ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, DaemonEvent, DaemonRpcMethod,
+    DispatchWireFrame, EventEnvelope, EventScope, InboundPolicyMode, MAX_NODE_LABEL_LEN,
+    MESH_INVITE_TOKEN_VERSION, MeshErrorKind, MeshInviteToken, NodeCapabilities, NodeCertClaims,
+    NodeTrustTier, PeerId, PeerRecord, ProjectSlug, RemoteDispatchRequest, RpcAccessClass,
+    RpcError, RpcOutcome, RpcProxyRequest, RpcProxyWireFrame, RpcRequest, RpcResponse, SessionId,
+    SignedNodeCert, SwarmId, TaskId,
 };
 use rand::TryRngCore;
 use rand::rngs::OsRng;
@@ -1169,7 +1171,17 @@ impl DaemonState {
         })?
         .map_err(map_core_err)?;
 
-        // Immediately propagate cascading revocations to the live IrohBusTransport!
+        // Mirror revocations onto live_mesh_authorizer and propagate to live IrohBusTransport!
+        {
+            let mut live_authz = self
+                .live_mesh_authorizer_slot()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(ref mut authz) = *live_authz {
+                authz.revoke_certs(peer_store.revoked_cert_ids().iter().cloned());
+                authz.revoke_peers(peer_store.revoked_peers().iter().cloned());
+            }
+        }
         let transport_opt = self.iroh_transport_slot().lock().await.clone();
         if let Some(transport) = transport_opt {
             transport
@@ -1334,6 +1346,12 @@ impl DaemonState {
         mesh_authz: Option<MeshNodeAuthorizer>,
         node_cert: Option<SignedNodeCert>,
     ) -> CoreResult<Arc<IrohBusTransport>> {
+        if let Some(ref authz) = mesh_authz {
+            *self
+                .live_mesh_authorizer_slot()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(authz.clone());
+        }
         let transport = {
             let mut slot = self.iroh_transport_slot().lock().await;
             if let Some(ref existing) = *slot {
@@ -1375,7 +1393,657 @@ impl DaemonState {
         };
 
         self.spawn_iroh_inbound_supervisor(Arc::clone(&transport));
+        self.spawn_iroh_rpc_supervisor(Arc::clone(&transport));
         Ok(transport)
+    }
+
+    /// Return active non-revoked mesh peer endpoints (`direct_addrs`, `relay_url`) from `PeerStore`.
+    pub async fn mesh_peer_endpoints(
+        &self,
+    ) -> CoreResult<BTreeMap<PeerId, (Vec<String>, Option<String>)>> {
+        let Some(store) = self.load_persisted_peer_store().await? else {
+            return Ok(BTreeMap::new());
+        };
+        let mut out = BTreeMap::new();
+        for (peer_id, rec) in store.peers() {
+            if !store.is_peer_revoked(peer_id) && !store.is_cert_revoked(&rec.cert.claims.cert_id) {
+                out.insert(
+                    peer_id.clone(),
+                    (rec.direct_addrs.clone(), rec.relay_url.clone()),
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Spawn the `/epsilon/rpc/1` QUIC stream accept loop from `IrohBusTransport::take_rpc_stream_rx()`
+    /// (ADR 0024). Holds only `Weak<DaemonState>` and cancels all active stream tasks on shutdown.
+    pub(crate) fn spawn_iroh_rpc_supervisor(self: &Arc<Self>, transport: Arc<IrohBusTransport>) {
+        if !self.config().enable_iroh_inbound_supervisor {
+            return;
+        }
+        let mut slot = self
+            .iroh_rpc_supervisor_slot()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if slot.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let Some(mut rpc_rx) = transport.take_rpc_stream_rx() else {
+            return;
+        };
+        let weak_state = Arc::downgrade(self);
+        let handle = tokio::spawn(async move {
+            let mut active_streams: JoinSet<()> = JoinSet::new();
+            loop {
+                tokio::select! {
+                    maybe_stream = rpc_rx.recv() => {
+                        let Some(stream) = maybe_stream else {
+                            break;
+                        };
+                        let Some(state) = weak_state.upgrade() else {
+                            break;
+                        };
+                        if state.is_draining() {
+                            drop(stream);
+                            continue;
+                        }
+                        let rev_rx = transport.subscribe_revocations();
+                        let authorized = stream.meta.authorized;
+                        let recv = stream.recv;
+                        let send = stream.send;
+                        let _conn = stream.connection;
+                        active_streams.spawn(async move {
+                            let _keep_conn = _conn;
+                            if let Err(err) = crate::server::serve_authorized_stream(
+                                state,
+                                authorized,
+                                rev_rx,
+                                recv,
+                                send,
+                            )
+                            .await
+                            {
+                                warn!("inbound /epsilon/rpc/1 stream ended with I/O error: {err}");
+                            }
+                        });
+                    }
+                    Some(_) = active_streams.join_next(), if !active_streams.is_empty() => {}
+                }
+            }
+            active_streams.abort_all();
+        });
+        *slot = Some(handle);
+    }
+
+    /// Gracefully abort the `/epsilon/rpc/1` QUIC stream accept loop and all active remote streams.
+    pub(crate) async fn shutdown_iroh_rpc_supervisor(&self) {
+        let handle = self
+            .iroh_rpc_supervisor_slot()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    /// Re-check `authorized` against live revocation state (`live_mesh_authorizer` and persisted
+    /// `PeerStore`) and clock expiry (`SEC-07`, ADR 0024). Fails closed if no authorizer exists.
+    pub(crate) async fn is_authorized_node_revoked(&self, authorized: &AuthorizedNode) -> bool {
+        if self.clock().now_ms() >= authorized.expires_at_ms {
+            return true;
+        }
+        let live_authz = self
+            .live_mesh_authorizer_slot()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(ref authz) = live_authz
+            && (authz.is_peer_revoked(&authorized.peer_id)
+                || authz.is_cert_revoked(&authorized.cert_id)
+                || authorized
+                    .enrolled_by_peer_id
+                    .as_ref()
+                    .is_some_and(|p| authz.is_peer_revoked(p))
+                || authorized
+                    .enrolled_by_cert_id
+                    .as_ref()
+                    .is_some_and(|c| authz.is_cert_revoked(c)))
+        {
+            return true;
+        }
+        let store_opt = self.load_persisted_peer_store().await.ok().flatten();
+        if let Some(ref store) = store_opt
+            && (store.is_peer_revoked(&authorized.peer_id)
+                || store.is_cert_revoked(&authorized.cert_id)
+                || authorized
+                    .enrolled_by_peer_id
+                    .as_ref()
+                    .is_some_and(|p| store.is_peer_revoked(p))
+                || authorized
+                    .enrolled_by_cert_id
+                    .as_ref()
+                    .is_some_and(|c| store.is_cert_revoked(c)))
+        {
+            return true;
+        }
+        // Fail closed if neither live authorizer nor persisted PeerStore exists.
+        live_authz.is_none() && store_opt.is_none()
+    }
+
+    async fn resolve_rpc_target_project(
+        &self,
+        _method: DaemonRpcMethod,
+        params: &Value,
+    ) -> Option<ProjectSlug> {
+        if let Some(raw) = params
+            .get("project")
+            .or_else(|| params.get("slug"))
+            .and_then(Value::as_str)
+            && let Ok(slug) = ProjectSlug::parse(raw)
+        {
+            return Some(slug);
+        }
+        if let Some(raw_sw) = params.get("swarm_id").and_then(Value::as_str)
+            && let Some(slug) = self.swarm_project_slug_pub(&SwarmId::from(raw_sw)).await
+        {
+            return Some(slug);
+        }
+        if let Some(raw_sid) = params.get("session_id").and_then(Value::as_str)
+            && let Some(slug) = self.session_project_slug(&SessionId::from(raw_sid)).await
+        {
+            return Some(slug);
+        }
+        if let Some(raw_cid) = params.get("card_id").and_then(Value::as_str)
+            && let Some(sw_id) = self.find_swarm_id_for_card_id(raw_cid).await
+            && let Some(slug) = self.swarm_project_slug_pub(&sw_id).await
+        {
+            return Some(slug);
+        }
+        if let Some(raw_tid) = params.get("task_id").and_then(Value::as_str)
+            && let Ok(sid) = self.task_session_id(&TaskId::from(raw_tid)).await
+            && let Some(slug) = self.session_project_slug(&sid).await
+        {
+            return Some(slug);
+        }
+        if let Some(raw_aid) = params.get("agent_id").and_then(Value::as_str)
+            && let Some(slug) = self.agent_project_slug(raw_aid).await
+        {
+            return Some(slug);
+        }
+        if let Some(raw_tr) = params.get("transfer_id").and_then(Value::as_str)
+            && let Some(slug) = self.transfer_project_slug(raw_tr).await
+        {
+            return Some(slug);
+        }
+        if let Some(raw_path) = params
+            .get("workspace_path")
+            .or_else(|| params.get("repo_path"))
+            .and_then(Value::as_str)
+            && let Some(slug) = self.project_slug_for_path(raw_path).await
+        {
+            return Some(slug);
+        }
+        None
+    }
+
+    async fn rpc_targets_user_agent(&self, method: DaemonRpcMethod, params: &Value) -> bool {
+        if matches!(
+            method,
+            DaemonRpcMethod::UserAgentInit
+                | DaemonRpcMethod::UserAgentStatus
+                | DaemonRpcMethod::UserAgentMigrate
+                | DaemonRpcMethod::UserAgentPrompt
+                | DaemonRpcMethod::UserAgentFence
+                | DaemonRpcMethod::UserAgentBackupExport
+                | DaemonRpcMethod::UserAgentBackupApply
+        ) {
+            return true;
+        }
+        if params.get("agent_id").and_then(Value::as_str) == Some(USER_AGENT_AGENT_ID) {
+            return true;
+        }
+        if let Some(raw_sid) = params.get("session_id").and_then(Value::as_str)
+            && self.is_user_agent_session(&SessionId::from(raw_sid)).await
+        {
+            return true;
+        }
+        if let Some(raw_tid) = params.get("task_id").and_then(Value::as_str)
+            && let Ok(sid) = self.task_session_id(&TaskId::from(raw_tid)).await
+            && self.is_user_agent_session(&sid).await
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Authorize an inbound `/epsilon/rpc/1` `events.subscribe` scope and build the caller's
+    /// event redaction filter (`SEC-05`, ADR 0024).
+    pub(crate) async fn authorize_remote_event_subscription(
+        &self,
+        authorized: &AuthorizedNode,
+        scope: &EventScope,
+    ) -> Result<RemoteEventFilter, RpcError> {
+        let is_owner = authorized.trust_tier == NodeTrustTier::OwnerDevice;
+        let is_dev = authorized.trust_tier == NodeTrustTier::DevServer;
+        let is_vm = authorized.trust_tier == NodeTrustTier::EphemeralVm;
+
+        if is_dev {
+            let policy = self
+                .load_inbound_policy_config()
+                .await
+                .map_err(map_core_err)?;
+            if policy.per_peer.get(&authorized.peer_id) == Some(&InboundPolicyMode::Off) {
+                return Err(RpcError::new(
+                    MeshErrorKind::PolicyDenied.rpc_error_code(),
+                    format!(
+                        "remote event subscription denied for dev_server '{}': per_peer policy is 'off'",
+                        authorized.peer_id
+                    ),
+                ));
+            }
+        }
+
+        let ua_sid = if is_owner {
+            None
+        } else {
+            self.user_agent_session_id().await
+        };
+
+        match scope {
+            EventScope::Global => {
+                if is_vm || !authorized.allowed_projects.is_empty() {
+                    return Err(RpcError::new(
+                        MeshErrorKind::AuthDenied.rpc_error_code(),
+                        "EventScope::Global is denied for scoped certificates and ephemeral_vm peers",
+                    ));
+                }
+                Ok(RemoteEventFilter {
+                    strip_user_agent_and_approvals: !is_owner,
+                    user_agent_session_id: ua_sid,
+                })
+            }
+            EventScope::Swarm(swarm_id) => {
+                if is_vm || !authorized.allowed_projects.is_empty() {
+                    let Some(proj) = self.swarm_project_slug_pub(swarm_id).await else {
+                        return Err(RpcError::new(
+                            MeshErrorKind::AuthDenied.rpc_error_code(),
+                            format!(
+                                "cannot verify project scope for swarm '{swarm_id}' (fail-closed)"
+                            ),
+                        ));
+                    };
+                    if !authorized.allowed_projects.contains(&proj) {
+                        return Err(RpcError::new(
+                            MeshErrorKind::AuthDenied.rpc_error_code(),
+                            format!(
+                                "peer '{}' is not authorized for project '{}' (swarm '{swarm_id}')",
+                                authorized.peer_id, proj
+                            ),
+                        ));
+                    }
+                }
+                Ok(RemoteEventFilter {
+                    strip_user_agent_and_approvals: !is_owner,
+                    user_agent_session_id: ua_sid,
+                })
+            }
+            EventScope::Session(session_id) => {
+                if !is_owner && ua_sid.as_ref() == Some(session_id) {
+                    return Err(RpcError::new(
+                        MeshErrorKind::AuthDenied.rpc_error_code(),
+                        "UserAgent session event streams are isolated to OwnerDevice peers",
+                    ));
+                }
+                if is_vm || !authorized.allowed_projects.is_empty() {
+                    let Some(proj) = self.session_project_slug(session_id).await else {
+                        return Err(RpcError::new(
+                            MeshErrorKind::AuthDenied.rpc_error_code(),
+                            format!(
+                                "cannot verify project scope for session '{session_id}' (fail-closed)"
+                            ),
+                        ));
+                    };
+                    if !authorized.allowed_projects.contains(&proj) {
+                        return Err(RpcError::new(
+                            MeshErrorKind::AuthDenied.rpc_error_code(),
+                            format!(
+                                "peer '{}' is not authorized for project '{}' (session '{session_id}')",
+                                authorized.peer_id, proj
+                            ),
+                        ));
+                    }
+                }
+                Ok(RemoteEventFilter {
+                    strip_user_agent_and_approvals: !is_owner,
+                    user_agent_session_id: ua_sid,
+                })
+            }
+        }
+    }
+
+    /// Exhaustive receiver-side 6-tier `DaemonRpcMethod` Policy Enforcement Point (`SEC-01..SEC-06`,
+    /// `[D68]`, ADR 0024).
+    pub(crate) async fn authorize_and_dispatch_remote_rpc(
+        self: &Arc<Self>,
+        authorized: &AuthorizedNode,
+        method: DaemonRpcMethod,
+        mut req: RpcRequest,
+    ) -> RpcResponse {
+        if self.clock().now_ms() >= authorized.expires_at_ms {
+            return RpcResponse::err(
+                req.id,
+                RpcError::new(
+                    MeshErrorKind::CertExpired.rpc_error_code(),
+                    "remote node certificate expired",
+                ),
+            );
+        }
+
+        let auth_res: Result<(), RpcError> = match method.access_class() {
+            RpcAccessClass::LocalOnly => Err(RpcError::new(
+                MeshErrorKind::AuthDenied.rpc_error_code(),
+                format!(
+                    "RPC method '{}' is local-only and unconditionally denied over remote streams",
+                    method.as_method_name()
+                ),
+            )),
+
+            RpcAccessClass::OwnerAdmin => {
+                if authorized.trust_tier != NodeTrustTier::OwnerDevice {
+                    Err(RpcError::new(
+                        MeshErrorKind::AuthDenied.rpc_error_code(),
+                        format!(
+                            "OwnerAdmin RPC '{}' requires OwnerDevice tier (got {})",
+                            method.as_method_name(),
+                            authorized.trust_tier
+                        ),
+                    ))
+                } else {
+                    if !authorized.allowed_projects.is_empty()
+                        && let Some(proj) =
+                            self.resolve_rpc_target_project(method, &req.params).await
+                        && !authorized.allowed_projects.contains(&proj)
+                    {
+                        return RpcResponse::err(
+                            req.id,
+                            RpcError::new(
+                                MeshErrorKind::AuthDenied.rpc_error_code(),
+                                format!(
+                                    "OwnerDevice cert '{}' is not scoped for project '{}'",
+                                    authorized.cert_id, proj
+                                ),
+                            ),
+                        );
+                    }
+                    if method == DaemonRpcMethod::MeshGatewaySnapshot {
+                        force_bool_param(&mut req.params, "refresh_remote", false);
+                    }
+                    Ok(())
+                }
+            }
+
+            RpcAccessClass::ProjectMutate => match authorized.trust_tier {
+                NodeTrustTier::EphemeralVm => Err(RpcError::new(
+                    MeshErrorKind::AuthDenied.rpc_error_code(),
+                    format!(
+                        "ProjectMutate RPC '{}' is hard-denied for EphemeralVm peers",
+                        method.as_method_name()
+                    ),
+                )),
+                NodeTrustTier::OwnerDevice => {
+                    if !authorized.allowed_projects.is_empty() {
+                        match self.resolve_rpc_target_project(method, &req.params).await {
+                            Some(proj) if authorized.allowed_projects.contains(&proj) => Ok(()),
+                            Some(proj) => Err(RpcError::new(
+                                MeshErrorKind::AuthDenied.rpc_error_code(),
+                                format!(
+                                    "OwnerDevice cert '{}' is not authorized for project '{}'",
+                                    authorized.cert_id, proj
+                                ),
+                            )),
+                            None => Err(RpcError::new(
+                                MeshErrorKind::AuthDenied.rpc_error_code(),
+                                format!(
+                                    "scoped cert '{}' requires a verifiable target project for '{}'",
+                                    authorized.cert_id,
+                                    method.as_method_name()
+                                ),
+                            )),
+                        }
+                    } else {
+                        Ok(())
+                    }
+                }
+                NodeTrustTier::DevServer => {
+                    if self.rpc_targets_user_agent(method, &req.params).await {
+                        Err(RpcError::new(
+                            MeshErrorKind::AuthDenied.rpc_error_code(),
+                            "DevServer peers are hard-denied from mutating UserAgent sessions",
+                        ))
+                    } else {
+                        let target_project =
+                            self.resolve_rpc_target_project(method, &req.params).await;
+                        if !authorized.allowed_projects.is_empty() {
+                            match &target_project {
+                                Some(proj) if authorized.allowed_projects.contains(proj) => {}
+                                _ => {
+                                    return RpcResponse::err(
+                                        req.id,
+                                        RpcError::new(
+                                            MeshErrorKind::AuthDenied.rpc_error_code(),
+                                            format!(
+                                                "DevServer '{}' is not scoped for target project on '{}'",
+                                                authorized.peer_id,
+                                                method.as_method_name()
+                                            ),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        match self.load_inbound_policy_config().await {
+                            Err(err) => Err(map_core_err(err)),
+                            Ok(policy) => {
+                                let effective =
+                                    if let Some(&mode) = policy.per_peer.get(&authorized.peer_id) {
+                                        mode
+                                    } else if let Some(ref proj) = target_project
+                                        && let Some(proj_pol) = policy.per_project.get(proj)
+                                    {
+                                        if proj_pol.allowed_peers.is_empty()
+                                            || proj_pol.allowed_peers.contains(&authorized.peer_id)
+                                        {
+                                            proj_pol.mode
+                                        } else {
+                                            InboundPolicyMode::Off
+                                        }
+                                    } else {
+                                        policy.default_dev_server
+                                    };
+                                if effective == InboundPolicyMode::Auto {
+                                    Ok(())
+                                } else {
+                                    Err(RpcError::new(
+                                        MeshErrorKind::PolicyDenied.rpc_error_code(),
+                                        format!(
+                                            "ProjectMutate RPC '{}' denied for DevServer '{}': inbound-policy resolved to '{}' (explicit 'auto' required, [D68])",
+                                            method.as_method_name(),
+                                            authorized.peer_id,
+                                            effective
+                                        ),
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+
+            RpcAccessClass::ScopedRead => {
+                if method == DaemonRpcMethod::InboxList {
+                    force_bool_param(&mut req.params, "include_remote", false);
+                }
+                let is_targeted = is_targeted_scoped_read(method);
+                match authorized.trust_tier {
+                    NodeTrustTier::OwnerDevice => {
+                        if !authorized.allowed_projects.is_empty() {
+                            match self.resolve_rpc_target_project(method, &req.params).await {
+                                Some(proj) if authorized.allowed_projects.contains(&proj) => Ok(()),
+                                Some(proj) => Err(RpcError::new(
+                                    MeshErrorKind::AuthDenied.rpc_error_code(),
+                                    format!(
+                                        "OwnerDevice cert '{}' is not scoped for project '{}'",
+                                        authorized.cert_id, proj
+                                    ),
+                                )),
+                                None if is_targeted => Err(RpcError::new(
+                                    MeshErrorKind::AuthDenied.rpc_error_code(),
+                                    format!(
+                                        "cannot verify project scope for '{}'",
+                                        method.as_method_name()
+                                    ),
+                                )),
+                                None => Ok(()),
+                            }
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    NodeTrustTier::DevServer => {
+                        let policy = match self.load_inbound_policy_config().await {
+                            Ok(p) => p,
+                            Err(err) => return RpcResponse::err(req.id, map_core_err(err)),
+                        };
+                        if policy.per_peer.get(&authorized.peer_id) == Some(&InboundPolicyMode::Off)
+                        {
+                            Err(RpcError::new(
+                                MeshErrorKind::PolicyDenied.rpc_error_code(),
+                                format!(
+                                    "ScopedRead '{}' denied for DevServer '{}': per_peer policy is 'off'",
+                                    method.as_method_name(),
+                                    authorized.peer_id
+                                ),
+                            ))
+                        } else if self.rpc_targets_user_agent(method, &req.params).await {
+                            Err(RpcError::new(
+                                MeshErrorKind::AuthDenied.rpc_error_code(),
+                                "DevServer peers are hard-denied from reading UserAgent sessions",
+                            ))
+                        } else if !authorized.allowed_projects.is_empty() {
+                            match self.resolve_rpc_target_project(method, &req.params).await {
+                                Some(proj) if authorized.allowed_projects.contains(&proj) => Ok(()),
+                                Some(proj) => Err(RpcError::new(
+                                    MeshErrorKind::AuthDenied.rpc_error_code(),
+                                    format!(
+                                        "DevServer '{}' is not scoped for project '{}'",
+                                        authorized.peer_id, proj
+                                    ),
+                                )),
+                                None if is_targeted => Err(RpcError::new(
+                                    MeshErrorKind::AuthDenied.rpc_error_code(),
+                                    format!(
+                                        "cannot verify project scope for '{}'",
+                                        method.as_method_name()
+                                    ),
+                                )),
+                                None => Ok(()),
+                            }
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    NodeTrustTier::EphemeralVm => {
+                        if authorized.allowed_projects.is_empty() {
+                            Err(RpcError::new(
+                                MeshErrorKind::AuthDenied.rpc_error_code(),
+                                "EphemeralVm cert has no allowed_projects (fail-closed)",
+                            ))
+                        } else if self.rpc_targets_user_agent(method, &req.params).await {
+                            Err(RpcError::new(
+                                MeshErrorKind::AuthDenied.rpc_error_code(),
+                                "EphemeralVm peers are hard-denied from reading UserAgent sessions",
+                            ))
+                        } else {
+                            match self.resolve_rpc_target_project(method, &req.params).await {
+                                Some(proj) if authorized.allowed_projects.contains(&proj) => Ok(()),
+                                Some(proj) => Err(RpcError::new(
+                                    MeshErrorKind::AuthDenied.rpc_error_code(),
+                                    format!(
+                                        "EphemeralVm '{}' is not authorized for project '{}'",
+                                        authorized.peer_id, proj
+                                    ),
+                                )),
+                                None => Err(RpcError::new(
+                                    MeshErrorKind::AuthDenied.rpc_error_code(),
+                                    format!(
+                                        "EphemeralVm '{}' requires explicit in-scope project target for '{}'",
+                                        authorized.peer_id,
+                                        method.as_method_name()
+                                    ),
+                                )),
+                            }
+                        }
+                    }
+                }
+            }
+
+            RpcAccessClass::NodeRead => match authorized.trust_tier {
+                NodeTrustTier::OwnerDevice => Ok(()),
+                NodeTrustTier::DevServer => {
+                    let policy = match self.load_inbound_policy_config().await {
+                        Ok(p) => p,
+                        Err(err) => return RpcResponse::err(req.id, map_core_err(err)),
+                    };
+                    if policy.per_peer.get(&authorized.peer_id) == Some(&InboundPolicyMode::Off) {
+                        Err(RpcError::new(
+                            MeshErrorKind::PolicyDenied.rpc_error_code(),
+                            format!(
+                                "NodeRead '{}' denied for DevServer '{}': per_peer policy is 'off'",
+                                method.as_method_name(),
+                                authorized.peer_id
+                            ),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                NodeTrustTier::EphemeralVm => Err(RpcError::new(
+                    MeshErrorKind::AuthDenied.rpc_error_code(),
+                    format!(
+                        "NodeRead RPC '{}' is hard-denied for EphemeralVm peers",
+                        method.as_method_name()
+                    ),
+                )),
+            },
+
+            RpcAccessClass::EventStream => Err(RpcError::new(
+                MeshErrorKind::AuthDenied.rpc_error_code(),
+                "events.subscribe must be dispatched via stream subscription path",
+            )),
+        };
+
+        if let Err(err) = auth_res {
+            return RpcResponse::err(req.id, err);
+        }
+
+        let mut resp = self.handle_request(req).await;
+
+        // Strip UserAgent sessions from `session.list` for non-OwnerDevice callers.
+        if authorized.trust_tier != NodeTrustTier::OwnerDevice
+            && method == DaemonRpcMethod::SessionList
+            && let RpcOutcome::Ok(ref mut result) = resp.outcome
+            && let Some(ua_sid) = self.user_agent_session_id().await
+            && let Some(sessions) = result.get_mut("sessions").and_then(Value::as_array_mut)
+        {
+            sessions.retain(|item| {
+                item.get("session_id").and_then(Value::as_str) != Some(ua_sid.as_str())
+            });
+        }
+
+        resp
     }
 
     /// Spawn at most one cancellable background inbound `iroh` frame supervisor task for
@@ -1587,6 +2255,94 @@ impl DaemonState {
         self.proxy_response_notify().notify_waiters();
         self.dispatch_ack_notify().notify_waiters();
     }
+}
+
+/// Per-subscription redaction filter enforced on remote `/epsilon/rpc/1` event streams.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteEventFilter {
+    pub(crate) strip_user_agent_and_approvals: bool,
+    pub(crate) user_agent_session_id: Option<SessionId>,
+}
+
+impl RemoteEventFilter {
+    pub(crate) fn allows_envelope(&self, env: &EventEnvelope) -> bool {
+        if !self.strip_user_agent_and_approvals {
+            return true;
+        }
+        if let Some(ref ua_sid) = self.user_agent_session_id {
+            if matches!(&env.scope, EventScope::Session(sid) if sid == ua_sid) {
+                return false;
+            }
+            let event_sid = match &env.event {
+                DaemonEvent::TurnStarted { session_id, .. }
+                | DaemonEvent::TurnTextDelta { session_id, .. }
+                | DaemonEvent::ThoughtDelta { session_id, .. }
+                | DaemonEvent::TurnCompleted { session_id, .. }
+                | DaemonEvent::TurnError { session_id, .. }
+                | DaemonEvent::ToolStarted { session_id, .. }
+                | DaemonEvent::BashOutputChunk { session_id, .. }
+                | DaemonEvent::ToolCompleted { session_id, .. }
+                | DaemonEvent::ScheduleFired { session_id, .. }
+                | DaemonEvent::BranchSwitched { session_id, .. }
+                | DaemonEvent::SessionStateChanged { session_id, .. }
+                | DaemonEvent::SessionEntryAppended { session_id, .. } => Some(session_id),
+                DaemonEvent::TaskExited { task } => Some(&task.session_id),
+                DaemonEvent::BoardPosted { .. }
+                | DaemonEvent::MemberStateChanged { .. }
+                | DaemonEvent::SnapshotCatchUp { .. }
+                | DaemonEvent::Unknown { .. } => None,
+            };
+            if event_sid == Some(ua_sid) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn redact_snapshot(&self, snapshot: &mut Value) {
+        if !self.strip_user_agent_and_approvals {
+            return;
+        }
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.remove("user_agent");
+            obj.remove("approvals");
+            if let Some(ref ua_sid) = self.user_agent_session_id
+                && let Some(sessions) = obj.get_mut("sessions").and_then(Value::as_array_mut)
+            {
+                sessions.retain(|s| {
+                    s.get("session_id").and_then(Value::as_str) != Some(ua_sid.as_str())
+                });
+            }
+        }
+    }
+}
+
+fn force_bool_param(params: &mut Value, key: &str, value: bool) {
+    if params.is_null() {
+        *params = json!({});
+    }
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert(key.to_owned(), Value::Bool(value));
+    }
+}
+
+fn is_targeted_scoped_read(method: DaemonRpcMethod) -> bool {
+    matches!(
+        method,
+        DaemonRpcMethod::ProjectGet
+            | DaemonRpcMethod::SwarmStatus
+            | DaemonRpcMethod::SwarmTree
+            | DaemonRpcMethod::SwarmSyncStatus
+            | DaemonRpcMethod::AgentGet
+            | DaemonRpcMethod::BoardTail
+            | DaemonRpcMethod::BoardList
+            | DaemonRpcMethod::BoardThreads
+            | DaemonRpcMethod::CardShow
+            | DaemonRpcMethod::CardGet
+            | DaemonRpcMethod::SessionOpen
+            | DaemonRpcMethod::SessionTree
+            | DaemonRpcMethod::TaskStatus
+    )
 }
 
 // -----------------------------------------------------------------------------

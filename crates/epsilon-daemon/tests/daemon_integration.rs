@@ -1175,10 +1175,8 @@ async fn swarm_schedule_mcp_rpc_dirty_worktree_refusal_and_malformed_frames() {
     };
     assert_eq!(r1.error().unwrap().code, RpcError::PARSE_ERROR);
 
-    // 2. Unknown field on RpcRequest -> INVALID_REQUEST (-32600), preserving id=7
-    w.write_all(b"{\"id\":7,\"method\":\"daemon.ping\",\"extra\":1}\n")
-        .await
-        .unwrap();
+    // 2a. Missing required `method` on RpcRequest -> INVALID_REQUEST (-32600), preserving id=7
+    w.write_all(b"{\"id\":7,\"extra\":1}\n").await.unwrap();
     w.flush().await.unwrap();
     line.clear();
     reader.read_line(&mut line).await.unwrap();
@@ -1188,6 +1186,20 @@ async fn swarm_schedule_mcp_rpc_dirty_worktree_refusal_and_malformed_frames() {
     };
     assert_eq!(r2.id, 7u64.into());
     assert_eq!(r2.error().unwrap().code, RpcError::INVALID_REQUEST);
+
+    // 2b. Forward-compatible unknown field on RpcRequest is tolerated cleanly (ADR 0024)
+    w.write_all(b"{\"id\":8,\"method\":\"daemon.ping\",\"extra\":1}\n")
+        .await
+        .unwrap();
+    w.flush().await.unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    let f2b: ServerFrame = serde_json::from_str(line.trim()).expect("forward-compat req frame");
+    let ServerFrame::Response(r2b) = f2b else {
+        panic!("expected response");
+    };
+    assert_eq!(r2b.id, 8u64.into());
+    assert!(r2b.result().is_some());
 
     // 3. Unknown method -> METHOD_NOT_FOUND (-32601)
     let unknown_err = client

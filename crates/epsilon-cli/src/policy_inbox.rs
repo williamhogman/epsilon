@@ -140,49 +140,6 @@ pub enum InboxCommands {
     },
     /// Generate a `#fragment`-only zero-knowledge mobile pairing URI (`inbox.pairing_uri`).
     PairMobile(PairMobileArgs),
-    /// Manage the daemon-side encrypted mobile-RPC rendezvous bridge (`inbox.mobile_bridge.*`).
-    MobileBridge(MobileBridgeArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct MobileBridgeArgs {
-    #[command(subcommand)]
-    pub command: MobileBridgeCommands,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum MobileBridgeCommands {
-    /// Persist configuration and start (or restart) the encrypted mobile-RPC bridge supervisor.
-    Start(MobileBridgeStartArgs),
-    /// Show strictly redacted status and counters for the mobile-RPC bridge supervisor.
-    Status,
-    /// Stop the mobile-RPC bridge supervisor and disable auto-start.
-    Stop {
-        /// Stop temporarily without updating `<home>/mesh/mobile_bridge.json` to `enabled: false`.
-        #[arg(long)]
-        no_persist: bool,
-    },
-}
-
-#[derive(Debug, Args)]
-#[command(group(
-    ArgGroup::new("url_source")
-        .required(false)
-        .args(["url", "url_file"])
-))]
-pub struct MobileBridgeStartArgs {
-    /// Target swarm identifier for the encrypted mobile bridge.
-    #[arg(long, value_name = "SWARM_ID")]
-    pub swarm: String,
-    /// Zero-knowledge rendezvous service base URL (`https://...` or loopback `http://...`).
-    #[arg(long, value_name = "URL")]
-    pub url: Option<String>,
-    /// Regular file containing the rendezvous base URL (defaults to `<home>/mobile-relay.url` if omitted).
-    #[arg(long, value_name = "PATH")]
-    pub url_file: Option<String>,
-    /// Regular `0600`/`0400` file containing the 64-lower-hex SwarmKey (defaults to `<home>/mobile-relay.key` if omitted).
-    #[arg(long, value_name = "PATH")]
-    pub key_file: Option<String>,
 }
 
 #[derive(Args)]
@@ -213,9 +170,6 @@ pub struct PairMobileArgs {
     /// Write the `#fragment`-only pairing URI atomically to a `0600` file (never echoes secret to stdout).
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
-    /// Also persist and start the daemon-side encrypted mobile-RPC bridge for this swarm.
-    #[arg(long)]
-    pub start_bridge: bool,
 }
 
 impl fmt::Debug for PairMobileArgs {
@@ -228,7 +182,6 @@ impl fmt::Debug for PairMobileArgs {
             .field("key_env", &self.key_env)
             .field("generate_key", &self.generate_key)
             .field("out", &self.out)
-            .field("start_bridge", &self.start_bridge)
             .finish()
     }
 }
@@ -362,14 +315,8 @@ pub async fn run_inbox_command(
             }
         }
         InboxCommands::PairMobile(mut pair_args) => {
-            let original_key_file = pair_args
-                .key_file
-                .as_deref()
-                .filter(|p| *p != "-")
-                .map(ToOwned::to_owned);
-            let start_bridge = pair_args.start_bridge;
             let key_secret = resolve_pair_mobile_key(&mut pair_args)?;
-            let mut val = client
+            let val = client
                 .call(
                     "inbox.pairing_uri",
                     json!({
@@ -379,33 +326,7 @@ pub async fn run_inbox_command(
                     }),
                 )
                 .await?;
-
-            let bridge_status = if start_bridge {
-                let mut bridge_params = Map::new();
-                bridge_params.insert(
-                    "swarm_id".to_owned(),
-                    Value::String(pair_args.swarm.clone()),
-                );
-                bridge_params.insert("url".to_owned(), Value::String(pair_args.url.clone()));
-                if let Some(ref kf) = original_key_file {
-                    let resolved_kf = if ssh_host.is_none() {
-                        absolutize_local_cli_path(kf)?
-                    } else {
-                        kf.clone()
-                    };
-                    bridge_params.insert("key_file".to_owned(), Value::String(resolved_kf));
-                } else {
-                    bridge_params.insert("key_hex".to_owned(), Value::String(key_secret.0.clone()));
-                }
-                let res = client
-                    .call("inbox.mobile_bridge.start", Value::Object(bridge_params))
-                    .await;
-                drop(key_secret);
-                Some(res?)
-            } else {
-                drop(key_secret);
-                None
-            };
+            drop(key_secret);
 
             let pairing_uri = ZeroizingString(
                 val.get("pairing_uri")
@@ -424,16 +345,13 @@ pub async fn run_inbox_command(
                 write_res?;
 
                 // Strictly NEVER emit `pairing_uri` or `key` to stdout when `--out` is passed!
-                let mut redacted = json!({
+                let redacted = json!({
                     "written_to": out_path.display().to_string(),
                     "rendezvous_url": val.get("rendezvous_url").cloned().unwrap_or(Value::Null),
                     "swarm_id": val.get("swarm_id").cloned().unwrap_or(Value::Null),
                     "swarm_id_hash": val.get("swarm_id_hash").cloned().unwrap_or(Value::Null),
                     "target_peer_id": val.get("target_peer_id").cloned().unwrap_or(Value::Null),
                 });
-                if let (Some(obj), Some(bs)) = (redacted.as_object_mut(), bridge_status.as_ref()) {
-                    obj.insert("mobile_bridge".to_owned(), bs.clone());
-                }
                 if json_out {
                     print_json(&redacted)?;
                 } else {
@@ -441,117 +359,15 @@ pub async fn run_inbox_command(
                         "wrote zero-knowledge mobile pairing URI (mode 0600) to {}",
                         out_path.display()
                     );
-                    if let Some(bs) = bridge_status.as_ref() {
-                        print_mobile_bridge_status_human(bs);
-                    }
                 }
             } else if json_out {
-                if let (Some(obj), Some(bs)) = (val.as_object_mut(), bridge_status) {
-                    obj.insert("mobile_bridge".to_owned(), bs);
-                }
                 print_json(&val)?;
             } else {
                 println!("{}", pairing_uri.0);
-                if let Some(bs) = bridge_status.as_ref() {
-                    print_mobile_bridge_status_human(bs);
-                }
             }
         }
-        InboxCommands::MobileBridge(bridge_args) => match bridge_args.command {
-            MobileBridgeCommands::Start(start_args) => {
-                let mut params = Map::new();
-                params.insert("swarm_id".to_owned(), Value::String(start_args.swarm));
-                if let Some(url) = start_args.url {
-                    params.insert("url".to_owned(), Value::String(url));
-                }
-                if let Some(url_file) = start_args.url_file {
-                    let resolved = if ssh_host.is_none() {
-                        absolutize_local_cli_path(&url_file)?
-                    } else {
-                        url_file
-                    };
-                    params.insert("url_file".to_owned(), Value::String(resolved));
-                }
-                if let Some(key_file) = start_args.key_file {
-                    let resolved = if ssh_host.is_none() {
-                        absolutize_local_cli_path(&key_file)?
-                    } else {
-                        key_file
-                    };
-                    params.insert("key_file".to_owned(), Value::String(resolved));
-                }
-                let val = client
-                    .call("inbox.mobile_bridge.start", Value::Object(params))
-                    .await?;
-                if json_out {
-                    print_json(&val)?;
-                } else {
-                    print_mobile_bridge_status_human(&val);
-                }
-            }
-            MobileBridgeCommands::Status => {
-                let val = client.call("inbox.mobile_bridge.status", json!({})).await?;
-                if json_out {
-                    print_json(&val)?;
-                } else {
-                    print_mobile_bridge_status_human(&val);
-                }
-            }
-            MobileBridgeCommands::Stop { no_persist } => {
-                let val = client
-                    .call(
-                        "inbox.mobile_bridge.stop",
-                        json!({ "persist": !no_persist }),
-                    )
-                    .await?;
-                if json_out {
-                    print_json(&val)?;
-                } else {
-                    print_mobile_bridge_status_human(&val);
-                }
-            }
-        },
     }
     Ok(())
-}
-
-fn absolutize_local_cli_path(raw: &str) -> CliResult<String> {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        Ok(raw.to_owned())
-    } else {
-        Ok(std::env::current_dir()?
-            .join(p)
-            .to_string_lossy()
-            .into_owned())
-    }
-}
-
-fn print_mobile_bridge_status_human(val: &Value) {
-    let enabled = val.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-    let running = val.get("running").and_then(Value::as_bool).unwrap_or(false);
-    let swarm_id = val.get("swarm_id").and_then(Value::as_str).unwrap_or("-");
-    let origin = val
-        .get("url_origin_redacted")
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    let last_seq = val.get("last_seq").and_then(Value::as_u64).unwrap_or(0);
-    let requests = val
-        .get("requests_handled")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let approvals = val
-        .get("approvals_applied")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let rejected = val.get("rejected").and_then(Value::as_u64).unwrap_or(0);
-    let errors = val.get("errors").and_then(Value::as_u64).unwrap_or(0);
-    println!(
-        "mobile-bridge: running={running} enabled={enabled} swarm={swarm_id} origin={origin} last_seq={last_seq} requests={requests} approvals={approvals} rejected={rejected} errors={errors}"
-    );
-    if let Some(err) = val.get("last_error_redacted").and_then(Value::as_str) {
-        println!("last_error: {err}");
-    }
 }
 
 fn parse_policy_mode_str(raw: &str) -> CliResult<InboundPolicyMode> {
