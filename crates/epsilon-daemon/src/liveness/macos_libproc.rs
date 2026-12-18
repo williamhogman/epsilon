@@ -42,8 +42,14 @@ const _: () = {
     assert!(abi::EXPECTED_OFFSET_PIPE_FDINFO_HANDLE + 8 <= abi::EXPECTED_SIZE_PIPE_FDINFO);
     assert!(abi::EXPECTED_OFFSET_PIPE_FDINFO_PEERHANDLE + 8 <= abi::EXPECTED_SIZE_PIPE_FDINFO);
     assert!(abi::EXPECTED_OFFSET_SOCKET_FDINFO_FAMILY + 4 <= abi::EXPECTED_SIZE_SOCKET_FDINFO);
-    assert!(abi::EXPECTED_OFFSET_SOCKET_FDINFO_UNSI_CONN + 8 <= abi::EXPECTED_SIZE_SOCKET_FDINFO);
-    assert!(abi::EXPECTED_OFFSET_SOCKET_FDINFO_UNSI_PCB + 8 <= abi::EXPECTED_SIZE_SOCKET_FDINFO);
+    assert!(abi::EXPECTED_OFFSET_SOCKET_FDINFO_SOI_PCB + 8 <= abi::EXPECTED_SIZE_SOCKET_FDINFO);
+    assert!(
+        abi::EXPECTED_OFFSET_SOCKET_FDINFO_UNSI_CONN_PCB + 8 <= abi::EXPECTED_SIZE_SOCKET_FDINFO
+    );
+    assert!(
+        abi::EXPECTED_OFFSET_SOCKET_FDINFO_UNSI_CADDR_SUN_PATH + 104
+            <= abi::EXPECTED_SIZE_SOCKET_FDINFO
+    );
     assert!(abi::EXPECTED_OFFSET_PROC_FDINFO_FD + 4 <= abi::EXPECTED_SIZE_PROC_FDINFO);
     assert!(abi::EXPECTED_OFFSET_PROC_FDINFO_FDTYPE + 4 <= abi::EXPECTED_SIZE_PROC_FDINFO);
 };
@@ -62,7 +68,8 @@ const PROX_FDTYPE_VNODE: u32 = 1;
 const PROX_FDTYPE_SOCKET: u32 = 2;
 
 const RUSAGE_INFO_V4: libc::c_int = 4;
-const P_TRACED: u32 = 0x0000_0800;
+const PROC_FLAG_TRACED: u32 = 2;
+const MAXCOMLEN: usize = 16;
 const SSTOP: u32 = 4;
 const SZOMB: u32 = 5;
 
@@ -139,7 +146,7 @@ pub struct MacosBsdInfo {
 
 impl MacosBsdInfo {
     pub fn is_traced(&self) -> bool {
-        (self.flags & P_TRACED) != 0
+        (self.flags & PROC_FLAG_TRACED) != 0
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -175,7 +182,7 @@ pub fn read_bsdinfo(pid: u32) -> Option<MacosBsdInfo> {
         uid: read_u32_at(&buf, abi::EXPECTED_OFFSET_PROC_BSDINFO_UID),
         flags: read_u32_at(&buf, abi::EXPECTED_OFFSET_PROC_BSDINFO_FLAGS),
         status: read_u32_at(&buf, abi::EXPECTED_OFFSET_PROC_BSDINFO_STATUS),
-        comm: read_cstr_at(&buf, abi::EXPECTED_OFFSET_PROC_BSDINFO_COMM, 32),
+        comm: read_cstr_at(&buf, abi::EXPECTED_OFFSET_PROC_BSDINFO_COMM, MAXCOMLEN),
         start_token: tvsec.saturating_mul(1_000_000).saturating_add(tvusec),
     })
 }
@@ -282,12 +289,12 @@ pub fn collect_ancestor_pids(start_pid: u32) -> BTreeSet<u32> {
 pub fn passive_find_pid_file_lock_holder(pid_file: &Path) -> Option<u32> {
     let file = std::fs::File::open(pid_file).ok()?;
     let mut fl: libc::flock = unsafe { std::mem::zeroed() };
-    fl.l_type = libc::F_WRLCK as i16;
+    fl.l_type = libc::F_WRLCK;
     fl.l_whence = libc::SEEK_SET as i16;
     fl.l_start = 0;
     fl.l_len = 0;
     let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut fl) };
-    if rc == 0 && fl.l_type != libc::F_UNLCK as i16 && fl.l_pid > 0 {
+    if rc == 0 && fl.l_type != libc::F_UNLCK && fl.l_pid > 0 {
         return Some(fl.l_pid as u32);
     }
     let raw = std::fs::read_to_string(pid_file).ok()?;
@@ -457,7 +464,8 @@ impl MacosLibprocSampler {
             .collect();
 
         // Collect all AF_UNIX PCBs inside the tree for external peer exclusion (`F1-C2`).
-        let mut raw_unix_by_pid: BTreeMap<u32, Sampled<Vec<(u64, u64, String)>>> = BTreeMap::new();
+        type UnixSocketInfo = (u64, u64, String);
+        let mut raw_unix_by_pid: BTreeMap<u32, Sampled<Vec<UnixSocketInfo>>> = BTreeMap::new();
         let mut tree_unix_pcbs: BTreeSet<u64> = BTreeSet::new();
         let mut fd0_pipe_by_pid: BTreeMap<u32, Option<PipeEndpoint>> = BTreeMap::new();
 
@@ -757,32 +765,43 @@ fn list_unix_sockets_bounded(pid: u32) -> Sampled<Vec<(u64, u64, String)>> {
         if family != libc::AF_UNIX {
             continue;
         }
-        let pcb = read_u64_at(&sbuf, abi::EXPECTED_OFFSET_SOCKET_FDINFO_UNSI_PCB);
-        let conn = read_u64_at(&sbuf, abi::EXPECTED_OFFSET_SOCKET_FDINFO_UNSI_CONN);
-        // sockaddr_un has sun_len(1) + sun_family(1) + sun_path(104).
-        let sun_path_off = abi::EXPECTED_OFFSET_SOCKET_FDINFO_UNSI_CADDR + 2;
-        let path = read_cstr_at(&sbuf, sun_path_off, 104);
+        let pcb = read_u64_at(&sbuf, abi::EXPECTED_OFFSET_SOCKET_FDINFO_SOI_PCB);
+        let conn = read_u64_at(&sbuf, abi::EXPECTED_OFFSET_SOCKET_FDINFO_UNSI_CONN_PCB);
+        let path = read_cstr_at(
+            &sbuf,
+            abi::EXPECTED_OFFSET_SOCKET_FDINFO_UNSI_CADDR_SUN_PATH,
+            104,
+        );
         out.push((pcb, conn, path));
     }
     Sampled::Available(out)
 }
 
+#[derive(Debug, Clone)]
+pub struct MacosTrackedWorktreeTask {
+    pub task_id: String,
+    pub pid: u32,
+    pub start_token: u64,
+    pub comm: String,
+    pub cwd: String,
+}
+
 /// macOS [`WorktreeLivenessInspector`] via `PROC_PIDVNODEPATHINFO` + `PROC_PIDFDVNODEPATHINFO`.
 #[derive(Debug, Default)]
-pub struct MacosWorktreeLivenessInspector;
+pub struct MacosWorktreeLivenessInspector {
+    tracked_tasks: std::sync::Mutex<Vec<MacosTrackedWorktreeTask>>,
+}
 
 impl MacosWorktreeLivenessInspector {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
-}
 
-impl WorktreeLivenessInspector for MacosWorktreeLivenessInspector {
-    fn check_worktree_in_use(
-        &self,
-        worktree_root: &str,
-        _session_id: &SessionId,
-    ) -> CoreResult<WorktreeLivenessCheck> {
+    pub fn set_tracked_tasks(&self, tasks: Vec<MacosTrackedWorktreeTask>) {
+        *self.tracked_tasks.lock().unwrap_or_else(|p| p.into_inner()) = tasks;
+    }
+
+    pub fn check_path(&self, worktree_root: &str) -> CoreResult<WorktreeLivenessCheck> {
         let root_path = Path::new(worktree_root);
         let canonical_root =
             std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
@@ -792,6 +811,32 @@ impl WorktreeLivenessInspector for MacosWorktreeLivenessInspector {
         let mut holders = Vec::new();
         let mut opaque_pids = Vec::new();
 
+        // 1. Check tracked daemon tasks.
+        let tracked = self
+            .tracked_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for task in &tracked {
+            let task_cwd =
+                std::fs::canonicalize(&task.cwd).unwrap_or_else(|_| PathBuf::from(&task.cwd));
+            if task_cwd == canonical_root || task_cwd.starts_with(&canonical_root) {
+                holders.push(ProcessWorktreeHold {
+                    pid: task.pid,
+                    start_token: task.start_token,
+                    comm: task.comm.clone(),
+                    hold_kind: WorktreeHoldKind::DaemonTask {
+                        task_id: task.task_id.clone(),
+                    },
+                    matched_path: task_cwd.to_string_lossy().into_owned(),
+                });
+            }
+        }
+
+        // 2. Scan own-UID non-zombie processes and compute tracked-task ancestry/PGID closure
+        //    (mirrors Linux MF-1 so unrelated macOS desktop apps with >MAX_FDS_PER_PID or SIP
+        //    EPERM do not poison `agent.salvage` with false `Indeterminate`).
+        let mut own_infos: BTreeMap<u32, MacosBsdInfo> = BTreeMap::new();
         for pid in list_all_pids() {
             if pid == self_pid {
                 continue;
@@ -802,8 +847,49 @@ impl WorktreeLivenessInspector for MacosWorktreeLivenessInspector {
             if info.uid != own_uid || info.is_zombie() {
                 continue;
             }
+            own_infos.insert(pid, info);
+        }
+
+        let mut epsilon_associated: BTreeSet<u32> = BTreeSet::new();
+        let mut tracked_pgids: BTreeSet<i32> = BTreeSet::new();
+        let mut children_by_ppid: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (&pid, info) in &own_infos {
+            children_by_ppid.entry(info.ppid).or_default().push(pid);
+        }
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        for task in &tracked {
+            if let Some(info) = own_infos.get(&task.pid)
+                && info.pgid > 0
+            {
+                tracked_pgids.insert(info.pgid);
+            }
+            if task.pid > 0 {
+                tracked_pgids.insert(task.pid as i32);
+                if epsilon_associated.insert(task.pid) {
+                    queue.push_back(task.pid);
+                }
+            }
+        }
+        for (&pid, info) in &own_infos {
+            if tracked_pgids.contains(&info.pgid) && epsilon_associated.insert(pid) {
+                queue.push_back(pid);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(kids) = children_by_ppid.get(&cur) {
+                for &kid in kids {
+                    if epsilon_associated.insert(kid) {
+                        queue.push_back(kid);
+                    }
+                }
+            }
+        }
+
+        for (&pid, info) in &own_infos {
+            let is_epsilon_associated = epsilon_associated.contains(&pid);
 
             // Check CWD via PROC_PIDVNODEPATHINFO.
+            let mut cwd_inside = false;
             let mut vbuf = vec![0u8; abi::EXPECTED_SIZE_PROC_VNODEPATHINFO];
             let vrc = unsafe {
                 proc_pidinfo(
@@ -822,6 +908,7 @@ impl WorktreeLivenessInspector for MacosWorktreeLivenessInspector {
                 );
                 let cwd_path = PathBuf::from(&cwd);
                 if cwd_path == canonical_root || cwd_path.starts_with(&canonical_root) {
+                    cwd_inside = true;
                     holders.push(ProcessWorktreeHold {
                         pid,
                         start_token: info.start_token,
@@ -830,11 +917,22 @@ impl WorktreeLivenessInspector for MacosWorktreeLivenessInspector {
                         matched_path: cwd,
                     });
                 }
+            } else if is_epsilon_associated
+                && matches!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EPERM | libc::EACCES)
+                )
+            {
+                opaque_pids.push(pid);
             }
 
             // Check open VNODE FDs via PROC_PIDFDVNODEPATHINFO (bounded).
             match list_fds_bounded(pid) {
-                Sampled::Unavailable(_) => opaque_pids.push(pid),
+                Sampled::Unavailable(_) => {
+                    if is_epsilon_associated || cwd_inside {
+                        opaque_pids.push(pid);
+                    }
+                }
                 Sampled::Available(fds) => {
                     let mut fbuf = vec![0u8; abi::EXPECTED_SIZE_VNODE_FDINFOWITHPATH];
                     for (fd, fdtype) in fds {
@@ -886,5 +984,63 @@ impl WorktreeLivenessInspector for MacosWorktreeLivenessInspector {
             });
         }
         Ok(WorktreeLivenessCheck::Clear)
+    }
+}
+
+impl WorktreeLivenessInspector for MacosWorktreeLivenessInspector {
+    fn check_worktree_in_use(
+        &self,
+        worktree_root: &str,
+        _session_id: &SessionId,
+    ) -> CoreResult<WorktreeLivenessCheck> {
+        self.check_path(worktree_root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[test]
+    fn unix_socket_abi_pairs_soi_pcb_with_unsi_conn_pcb_and_reads_caddr() {
+        // 1. Connected socketpair inside the same process: own `soi_pcb` MUST match peer `unsi_conn_pcb`.
+        let (a, b) = UnixStream::pair().expect("unix socketpair");
+        let list = match list_unix_sockets_bounded(std::process::id()) {
+            Sampled::Available(v) => v,
+            other => panic!("expected Available unix socket list, got {other:?}"),
+        };
+        let pcbs: BTreeSet<u64> = list
+            .iter()
+            .map(|&(pcb, _, _)| pcb)
+            .filter(|&p| p != 0)
+            .collect();
+        let paired_inside = list
+            .iter()
+            .any(|&(pcb, conn, _)| pcb != 0 && conn != 0 && pcbs.contains(&conn));
+        assert!(
+            paired_inside,
+            "expected socketpair endpoints to cross-match soi_pcb <-> unsi_conn_pcb: {list:?}"
+        );
+        drop((a, b));
+
+        // 2. Client connected to a bound UnixListener: `unsi_caddr.ua_sun.sun_path` MUST carry the socket path.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("abi_probe.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind listener");
+        let client = UnixStream::connect(&sock_path).expect("connect client");
+        let _accepted = listener.accept().expect("accept");
+        let list2 = match list_unix_sockets_bounded(std::process::id()) {
+            Sampled::Available(v) => v,
+            other => panic!("expected Available unix socket list, got {other:?}"),
+        };
+        let expected_suffix = "abi_probe.sock";
+        assert!(
+            list2
+                .iter()
+                .any(|&(_, conn, ref path)| conn != 0 && path.ends_with(expected_suffix)),
+            "expected connected AF_UNIX socket to expose caddr sun_path ending with {expected_suffix}, got {list2:?}"
+        );
+        drop((client, listener));
     }
 }

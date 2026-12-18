@@ -505,9 +505,9 @@ impl CgroupV2Manager {
         }
 
         // Inspect remaining survivors for uninterruptible STAT D (`F1-H6`).
-        let mut d_state_pids = Vec::new();
         #[cfg(target_os = "linux")]
         {
+            let mut d_state_pids = Vec::new();
             for pid in Self::read_cgroup_pids(cgroup_path) {
                 if let Ok(stat) = super::linux_proc::read_proc_stat(pid)
                     && stat.state_char == 'D'
@@ -515,12 +515,11 @@ impl CgroupV2Manager {
                     d_state_pids.push(pid);
                 }
             }
+            if !d_state_pids.is_empty() {
+                return CgroupTeardownOutcome::UnkillableDState { pids: d_state_pids };
+            }
         }
-        if !d_state_pids.is_empty() {
-            CgroupTeardownOutcome::UnkillableDState { pids: d_state_pids }
-        } else {
-            CgroupTeardownOutcome::KilledSigkill
-        }
+        CgroupTeardownOutcome::KilledSigkill
     }
 }
 

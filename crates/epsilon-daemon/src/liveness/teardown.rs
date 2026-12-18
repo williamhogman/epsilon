@@ -13,7 +13,9 @@
 //! - Persists `escaped_descendants` in `<home>/active_tasks.json` and cleans them up on
 //!   cold boot even when `root` is already dead (`F1-H7`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

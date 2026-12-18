@@ -68,9 +68,10 @@ int main(void) {
     EMIT_SIZE(SOCKET_FDINFO, struct socket_fdinfo);
     EMIT_OFF(SOCKET_FDINFO_FAMILY, struct socket_fdinfo, psi.soi_family);
     EMIT_OFF(SOCKET_FDINFO_KIND, struct socket_fdinfo, psi.soi_kind);
-    EMIT_OFF(SOCKET_FDINFO_UNSI_CONN, struct socket_fdinfo, psi.soi_proto.pri_un.unsi_conn);
-    EMIT_OFF(SOCKET_FDINFO_UNSI_PCB, struct socket_fdinfo, psi.soi_proto.pri_un.unsi_pcb);
+    EMIT_OFF(SOCKET_FDINFO_SOI_PCB, struct socket_fdinfo, psi.soi_pcb);
+    EMIT_OFF(SOCKET_FDINFO_UNSI_CONN_PCB, struct socket_fdinfo, psi.soi_proto.pri_un.unsi_conn_pcb);
     EMIT_OFF(SOCKET_FDINFO_UNSI_CADDR, struct socket_fdinfo, psi.soi_proto.pri_un.unsi_caddr);
+    EMIT_OFF(SOCKET_FDINFO_UNSI_CADDR_SUN_PATH, struct socket_fdinfo, psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path);
 
     EMIT_SIZE(VNODE_FDINFOWITHPATH, struct vnode_fdinfowithpath);
     EMIT_OFF(VNODE_FDINFOWITHPATH_PATH, struct vnode_fdinfowithpath, pvip.vip_path);
