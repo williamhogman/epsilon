@@ -1145,8 +1145,8 @@ async fn zero_knowledge_contact_card_beacons_and_offline_notes_round_trip_with_z
  {
     use epsilon_bus::{
         OfflineNote, SignedOfflineNote, mesh_contact_bucket_hash, mesh_offline_inbox_bucket_hash,
-        open_contact_card, open_offline_note, seal_contact_card, seal_offline_note,
-        sign_contact_card,
+        open_contact_card_v1, open_offline_note_v1, seal_contact_card_v1, seal_offline_note_v1,
+        sign_contact_card_v1,
     };
 
     let server = RendezvousServer::bind_loopback()
@@ -1171,7 +1171,7 @@ async fn zero_knowledge_contact_card_beacons_and_offline_notes_round_trip_with_z
     assert_ne!(inbox_a, inbox_b);
 
     // 1. Publish signed encrypted ContactCard beacon.
-    let card = sign_contact_card(
+    let card = sign_contact_card_v1(
         &peer_a,
         1_750_000_001_000,
         vec![
@@ -1182,7 +1182,7 @@ async fn zero_knowledge_contact_card_beacons_and_offline_notes_round_trip_with_z
     )
     .expect("sign contact card");
     let seq_card = client
-        .publish_contact_card(&ca_pubkey_hex, &mesh_key, &card, &[1u8; 12])
+        .publish_contact_card_v1(&ca_pubkey_hex, &mesh_key, &card, &[1u8; 12])
         .await
         .expect("publish contact card");
     assert_eq!(seq_card, 1);
@@ -1222,7 +1222,7 @@ async fn zero_knowledge_contact_card_beacons_and_offline_notes_round_trip_with_z
     .expect("sign PendingIntent");
 
     let s1 = client
-        .drop_offline_note(
+        .drop_offline_note_v1(
             &ca_pubkey_hex,
             &peer_b.peer_id(),
             &mesh_key,
@@ -1232,7 +1232,7 @@ async fn zero_knowledge_contact_card_beacons_and_offline_notes_round_trip_with_z
         .await
         .expect("drop wakeup");
     let s2 = client
-        .drop_offline_note(
+        .drop_offline_note_v1(
             &ca_pubkey_hex,
             &peer_b.peer_id(),
             &mesh_key,
@@ -1242,7 +1242,7 @@ async fn zero_knowledge_contact_card_beacons_and_offline_notes_round_trip_with_z
         .await
         .expect("drop approval");
     let s3 = client
-        .drop_offline_note(
+        .drop_offline_note_v1(
             &ca_pubkey_hex,
             &peer_b.peer_id(),
             &mesh_key,
@@ -1280,7 +1280,7 @@ async fn zero_knowledge_contact_card_beacons_and_offline_notes_round_trip_with_z
 
     // 4. Round-trip fetch ContactCards and drain OfflineNotes cleanly.
     let fetched_cards = client
-        .fetch_contact_cards(&ca_pubkey_hex, &mesh_key, 0)
+        .fetch_contact_cards_v1(&ca_pubkey_hex, &mesh_key, 0)
         .await
         .expect("fetch contact cards");
     assert_eq!(fetched_cards.len(), 1);
@@ -1288,7 +1288,7 @@ async fn zero_knowledge_contact_card_beacons_and_offline_notes_round_trip_with_z
     assert_eq!(fetched_cards[0].1, card);
 
     let drained = client
-        .drain_offline_notes(&ca_pubkey_hex, &peer_b.peer_id(), &mesh_key, 0)
+        .drain_offline_notes_v1(&ca_pubkey_hex, &peer_b.peer_id(), &mesh_key, 0)
         .await
         .expect("drain offline notes");
     assert_eq!(drained.len(), 3);
@@ -1299,25 +1299,25 @@ async fn zero_knowledge_contact_card_beacons_and_offline_notes_round_trip_with_z
     // Incremental cursor drain returns empty once caught up.
     assert!(
         client
-            .drain_offline_notes(&ca_pubkey_hex, &peer_b.peer_id(), &mesh_key, 3)
+            .drain_offline_notes_v1(&ca_pubkey_hex, &peer_b.peer_id(), &mesh_key, 3)
             .await
             .expect("incremental drain")
             .is_empty()
     );
 
     // 5. Fail-closed checks: wrong key, cross-bucket replay, and forged signature!
-    let sealed_card = seal_contact_card(&mesh_key, &ca_pubkey_hex, &card, &[5u8; 12]).unwrap();
-    assert!(open_contact_card(&wrong_key, &ca_pubkey_hex, &sealed_card).is_err());
-    assert!(open_contact_card(&mesh_key, "deadbeef", &sealed_card).is_err());
+    let sealed_card = seal_contact_card_v1(&mesh_key, &ca_pubkey_hex, &card, &[5u8; 12]).unwrap();
+    assert!(open_contact_card_v1(&wrong_key, &ca_pubkey_hex, &sealed_card).is_err());
+    assert!(open_contact_card_v1(&mesh_key, "deadbeef", &sealed_card).is_err());
 
     let mut forged_card = card.clone();
     forged_card.direct_addrs = vec!["198.51.100.99:9999".to_owned()];
     assert!(
-        seal_contact_card(&mesh_key, &ca_pubkey_hex, &forged_card, &[6u8; 12]).is_err(),
+        seal_contact_card_v1(&mesh_key, &ca_pubkey_hex, &forged_card, &[6u8; 12]).is_err(),
         "forged contact card signature must fail closed"
     );
 
-    let sealed_note = seal_offline_note(
+    let sealed_note = seal_offline_note_v1(
         &mesh_key,
         &ca_pubkey_hex,
         &peer_b.peer_id(),
@@ -1326,10 +1326,10 @@ async fn zero_knowledge_contact_card_beacons_and_offline_notes_round_trip_with_z
     )
     .unwrap();
     assert!(
-        open_offline_note(&wrong_key, &ca_pubkey_hex, &peer_b.peer_id(), &sealed_note).is_err()
+        open_offline_note_v1(&wrong_key, &ca_pubkey_hex, &peer_b.peer_id(), &sealed_note).is_err()
     );
     assert!(
-        open_offline_note(&mesh_key, &ca_pubkey_hex, &peer_a.peer_id(), &sealed_note).is_err(),
+        open_offline_note_v1(&mesh_key, &ca_pubkey_hex, &peer_a.peer_id(), &sealed_note).is_err(),
         "cross-peer inbox bucket replay must fail closed"
     );
 
@@ -1337,7 +1337,7 @@ async fn zero_knowledge_contact_card_beacons_and_offline_notes_round_trip_with_z
     forged_note.signature_hex = "00".repeat(64);
     assert!(forged_note.verify().is_err());
     assert!(
-        seal_offline_note(
+        seal_offline_note_v1(
             &mesh_key,
             &ca_pubkey_hex,
             &peer_b.peer_id(),

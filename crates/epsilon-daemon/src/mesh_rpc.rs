@@ -21,7 +21,7 @@ use std::time::Duration;
 use epsilon_bus::{
     AuthorizedNode, CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair,
     Ed25519KeyPairExt, Ed25519Verifier, IrohBusConfig, IrohBusTransport, KeySource,
-    PeerTransportTelemetry, RelayConfig, RendezvousClient, SwarmKey, sign_contact_card,
+    PeerTransportTelemetry, RelayConfig, RendezvousClient, SwarmKey, sign_contact_card_v1,
     validate_http_relay_url,
 };
 use epsilon_core::{
@@ -1547,6 +1547,7 @@ impl DaemonState {
                     Some(_) = active.join_next(), if !active.is_empty() => {}
                 }
             }
+            active.abort_all();
         });
         *slot = Some(handle);
     }
@@ -1785,7 +1786,7 @@ impl DaemonState {
             .await
             .map_err(|e| CoreError::Io(e.message))?;
         let snap = transport.local_endpoint_snapshot();
-        let card = sign_contact_card(
+        let card = sign_contact_card_v1(
             &local_key,
             self.next_local_endpoint_epoch(),
             snap.direct_addrs,
@@ -1797,7 +1798,7 @@ impl DaemonState {
             .map_err(|err| CoreError::Io(format!("OS CSPRNG failed: {err}")))?;
         let client = RendezvousClient::new(rendezvous_url)?;
         client
-            .publish_contact_card(&ca_hex, contact_key, &card, &nonce)
+            .publish_contact_card_v1(&ca_hex, contact_key, &card, &nonce)
             .await?;
         Ok(())
     }
@@ -1820,7 +1821,9 @@ impl DaemonState {
             .map_err(|e| CoreError::Io(e.message))?
             .peer_id();
         let client = RendezvousClient::new(rendezvous_url)?;
-        let cards = client.fetch_contact_cards(&ca_hex, contact_key, 0).await?;
+        let cards = client
+            .fetch_contact_cards_v1(&ca_hex, contact_key, 0)
+            .await?;
         let transport_opt = self.iroh_transport().await;
         let peer_store_opt = self.load_persisted_peer_store().await?;
         let mut applied = Vec::new();

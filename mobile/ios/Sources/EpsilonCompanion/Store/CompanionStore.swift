@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwiftUI
 
 enum CompanionTab: Hashable, Sendable {
     case inbox
@@ -7,85 +8,39 @@ enum CompanionTab: Hashable, Sendable {
     case pulse
 }
 
-enum ConnectionState: Equatable, Sendable {
-    case unpaired
-    case connected
-    case reconnecting
-    case offline
-
-    var accessibilityLabel: String {
-        switch self {
-        case .unpaired: return "Unpaired"
-        case .connected: return "Connected"
-        case .reconnecting: return "Reconnecting"
-        case .offline: return "Offline"
-        }
-    }
-
-    var shortLabel: String {
-        accessibilityLabel
-    }
-}
-
-/// Thread-safe task holder allowing `@MainActor` `CompanionStore.deinit` to cancel any active
-/// push stream task cleanly under Swift strict concurrency without leaking background tasks.
-private final class StreamTaskBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var task: Task<Void, Never>?
-
-    func replace(with next: Task<Void, Never>?) {
-        let previous: Task<Void, Never>?
-        lock.lock()
-        previous = task
-        task = next
-        lock.unlock()
-        previous?.cancel()
-    }
-
-    func cancel() {
-        replace(with: nil)
-    }
-
-    deinit {
-        cancel()
-    }
-}
-
-/// Primary `@Observable @MainActor` state store orchestrating `EpsilonFFI`,
-/// `KeychainStore`, and `RendezvousClient` (`[D70]`, `[D77]`, `[D78]`, `[D81]`, `[D83]`, ADR 0021).
+/// Slim `@Observable @MainActor` app coordinator owning tab navigation, active node/chat target,
+/// projected Inbox & Pulse snapshots, SwarmTree cache, `MeshConnectionManager`, and `ChatThreadStore`
+/// (`[D70]`, `[D72]`, `[D77]`, `[D78]`, `[D81]`, `[D83]`, ADR 0024).
 ///
-/// All Attention Inbox ranking, deduplication, and 5-tier projection flow strictly through Rust
-/// FFI (`EpsilonFFI.parseInboxSnapshot`); Swift never computes local urgency ranks or sorts items.
+/// All Attention Inbox ranking/5-tier sorting and Swarm Pulse projections flow strictly through
+/// Rust FFI (`EpsilonFFI.parseInboxSnapshot` & `EpsilonFFI.parseSwarmPulseSnapshot`).
 @Observable
 @MainActor
 final class CompanionStore {
     // MARK: - Navigation & Sheet State
 
     var selectedTab: CompanionTab = .inbox
-    var isPairingSheetPresented: Bool = false
-    var activeHandoffCard: MobileInboxItem?
+    var isConnectionSheetPresented: Bool = false
+    var activeNodePeerId: String?
+    var activeChatTarget: ChatTarget?
 
-    // MARK: - Identity, Pairing & Transport State
-
-    private(set) var ownerIdentity: OwnerIdentity?
-    private(set) var pairingInfo: PairingInfo?
-    private(set) var connectionState: ConnectionState = .unpaired
-    private(set) var lastSyncDate: Date?
-    private(set) var lastSeq: UInt64 = 0
-
-    // MARK: - Projected Views (Rust FFI Single Source of Truth)
+    // MARK: - Projected Views & Swarm Tree Cache
 
     private(set) var inbox: MobileInboxProjection = .empty
     private(set) var pulse: SwarmPulseProjection = .empty
-    private(set) var cos: CosMessagesProjection = .empty
-    private(set) var optInTraceMessages: [CosChatMessage] = []
-    private(set) var optInTrailingTrace: [CosTraceEntry] = []
+    /// Cached `swarm.tree` roots keyed by `"\(nodePeerId)::\(swarmId)"`.
+    private(set) var swarmTreesByKey: [String: [SwarmTreeNode]] = [:]
 
-    // MARK: - Transient UI Feedback & In-Flight Tracking
+    // MARK: - Modular Child Stores
+
+    let connectionManager: MeshConnectionManager
+    let chatThreads: ChatThreadStore
+
+    // MARK: - Transient Feedback & Per-Item In-Flight Tracking
 
     var errorBanner: String?
-    private(set) var isSubmittingAction: Bool = false
-    /// Item IDs with an in-flight approval, response, or triage RPC (replaces local rank drift).
+    var statusNotice: String?
+    /// Item IDs with an in-flight approval, response, or triage RPC (never blocks chat!).
     private(set) var pendingActionItemIds: Set<String> = []
 
     private(set) var approvalSignedTick: Int = 0
@@ -93,1397 +48,1418 @@ final class CompanionStore {
     private(set) var selectionTick: Int = 0
     private(set) var errorTick: Int = 0
 
-    // MARK: - Internal Collaborators & Raw Snapshot Caches
+    // MARK: - Internal State
 
-    private let keychain: KeychainStore
-    private let rendezvous: RendezvousClient
     private let isPreviewMode: Bool
-    private var ffi: EpsilonFFI?
-    private let streamTaskBox = StreamTaskBox()
+    private var hasStarted: Bool = false
 
-    private static let maxInboxCards = 256
-    private static let maxInboxApprovals = 256
-    private static let maxInboxTriageOps = 256
-    private static let maxCosRawMessages = 512
-
-    // Proposed SSE reconnect & non-SSE fallback intervals ("TBD, measure first" per AGENTS.md).
-    private static let streamInitialBackoffSeconds: Double = 1.0
-    private static let streamMaxBackoffSeconds: Double = 30.0
-    private static let jsonFallbackBaseIntervalSeconds: Double = 2.0
-    private static let jsonFallbackMaxIntervalSeconds: Double = 15.0
-
-    /// Canonical daemon `InboxProjectionSnapshot` when `inbox.list` returns `"projection"`.
-    private var latestCanonicalProjection: JSONValue?
-    private var rawCardsById: [String: JSONValue] = [:]
-    private var rawApprovalsById: [String: JSONValue] = [:]
-    private var rawTriageOpsByCardId: [String: JSONValue] = [:]
-    private var rawLegacyItems: [JSONValue] = []
-    private var cosSessionId: String?
-    private var rawCosSnapshotJSON: String?
-    private var requestCounter: UInt64 = 1
-
-    // MARK: - Computed Helpers (Canonical 5-Tier Slices Preserving Rust Order)
+    // MARK: - Computed Properties
 
     var isPaired: Bool {
-        pairingInfo != nil
+        connectionManager.isPaired
+    }
+
+    var ownerIdentity: MeshOwnerIdentity? {
+        connectionManager.ownerIdentity
+    }
+
+    var knownNodes: [MeshNodeRef] {
+        connectionManager.knownPeers.map {
+            MeshNodeRef(
+                peerId: $0.peerId,
+                label: $0.label,
+                shortFingerprint: $0.shortFingerprint,
+                trustTier: $0.trustTier
+            )
+        }
+    }
+
+    var effectiveActiveNodePeerId: String? {
+        if let activeNodePeerId, !activeNodePeerId.isEmpty {
+            return activeNodePeerId
+        }
+        return connectionManager.knownPeers.first?.peerId
+    }
+
+    var activeNodeStatus: NodeTransportStatus {
+        connectionManager.status(for: effectiveActiveNodePeerId)
+    }
+
+    func nodeLabel(for peerId: String?) -> String {
+        guard let peerId, !peerId.isEmpty else { return "mesh" }
+        if let peer = connectionManager.knownPeers.first(where: { $0.peerId == peerId }) {
+            return peer.label
+        }
+        if let pulseNode = pulse.nodes.first(where: { $0.peerId == peerId }) {
+            return pulseNode.label
+        }
+        return String(peerId.prefix(8))
+    }
+
+    var effectiveChatTarget: ChatTarget {
+        if let activeChatTarget {
+            return activeChatTarget
+        }
+        let peerId = effectiveActiveNodePeerId ?? "local"
+        return .chiefOfStaff(nodePeerId: peerId)
+    }
+
+    var currentChatThread: ChatThreadState {
+        chatThreads.thread(for: effectiveChatTarget)
     }
 
     var openInboxCount: Int {
         inbox.openCount
     }
 
-    var needsApprovalItems: [MobileInboxItem] {
-        inbox.items.filter { $0.tier == 0 }
+    var openApprovalCount: Int {
+        inbox.approvalCount
     }
 
-    var questionItems: [MobileInboxItem] {
-        inbox.items.filter { $0.tier == 1 }
-    }
-
-    var alertAndUpdateItems: [MobileInboxItem] {
-        inbox.items.filter { $0.tier == 2 }
+    var openQuestionCount: Int {
+        inbox.questionCount
     }
 
     var activeInboxItems: [MobileInboxItem] {
-        inbox.items.filter(\.isOpen)
+        inbox.items.filter { $0.tier <= 2 && $0.isOpen && !$0.isSnoozed }
+    }
+
+    var needsApprovalItems: [MobileInboxItem] {
+        inbox.items.filter { $0.tier == 0 && $0.isOpen && !$0.isSnoozed }
+    }
+
+    var questionItems: [MobileInboxItem] {
+        inbox.items.filter { $0.tier == 1 && $0.isOpen && !$0.isSnoozed }
+    }
+
+    var alertAndUpdateItems: [MobileInboxItem] {
+        inbox.items.filter { $0.tier == 2 && $0.isOpen && !$0.isSnoozed }
     }
 
     var snoozedItems: [MobileInboxItem] {
-        inbox.items.filter { $0.tier == 3 }
+        inbox.items.filter { $0.tier == 3 || $0.isSnoozed }
     }
 
     var resolvedItems: [MobileInboxItem] {
-        inbox.items.filter { $0.tier == 4 }
+        inbox.items.filter { $0.tier == 4 || (!$0.isOpen && !$0.isSnoozed) }
     }
 
-    /// Peripheral vitality count for calm empty state (`"All clear — N agents active"`).
     var activeAgentsCount: Int {
-        let fromNodes = pulse.nodes.reduce(0) { $0 + max(0, $1.activeWorkers) }
-        let fromSwarms = pulse.swarms.reduce(0) { $0 + max(0, $1.activeWorkers) }
-        return max(fromNodes, fromSwarms)
+        pulse.swarms.reduce(0) { $0 + $1.activeWorkers }
     }
 
-    // MARK: - Lifecycle
-
-    init(
-        keychain: KeychainStore = KeychainStore(),
-        rendezvous: RendezvousClient = RendezvousClient(),
-        previewMode: Bool = false
-    ) {
-        self.keychain = keychain
-        self.rendezvous = rendezvous
-        self.isPreviewMode = previewMode
-
-        if !previewMode {
-            bootstrapIdentityAndPairing()
-        }
-    }
-
-    deinit {
-        streamTaskBox.cancel()
-    }
-
-    func start() {
-        guard !isPreviewMode else { return }
-        if isPaired {
-            startEventStream()
-        } else {
-            isPairingSheetPresented = true
-        }
-    }
-
-    func stop() {
-        streamTaskBox.cancel()
-    }
-
-    func triggerSelectionHaptic() {
-        selectionTick &+= 1
+    func isItemBusy(_ itemId: String) -> Bool {
+        pendingActionItemIds.contains(itemId)
     }
 
     func clearError() {
         errorBanner = nil
     }
 
-    // MARK: - Bootstrap (Keychain -> FFI)
+    func clearStatusNotice() {
+        statusNotice = nil
+    }
 
-    private func bootstrapIdentityAndPairing() {
-        do {
-            let client: EpsilonFFI
-            let identity: OwnerIdentity
+    func swarmTreeKey(nodePeerId: String, swarmId: String) -> String {
+        "\(nodePeerId)::\(swarmId)"
+    }
 
-            if let existingSeed = try keychain.loadOwnerSeedHex() {
-                (client, identity) = try EpsilonFFI.createFromSeedHex(existingSeed)
-            } else {
-                (client, identity) = try EpsilonFFI.createGenerated()
-                let freshSeed = try client.exportSeedHex()
-                try keychain.saveOwnerSeedHex(freshSeed)
-            }
+    func swarmTree(nodePeerId: String, swarmId: String) -> [SwarmTreeNode] {
+        swarmTreesByKey[swarmTreeKey(nodePeerId: nodePeerId, swarmId: swarmId)] ?? []
+    }
 
-            self.ffi = client
-            self.ownerIdentity = identity
+    // MARK: - Initialization
 
-            if let savedURI = try keychain.loadActivePairingURI() {
-                let info = try client.configurePairing(uri: savedURI)
-                self.pairingInfo = info
-                self.connectionState = .reconnecting
-            } else {
-                self.pairingInfo = try client.pairingInfo()
-                self.connectionState = self.pairingInfo == nil ? .unpaired : .reconnecting
-            }
-        } catch {
-            self.connectionState = .unpaired
-            recordSafeError("Unable to initialize device identity in Keychain.")
+    init(
+        keychain: KeychainStore = KeychainStore(),
+        isPreviewMode: Bool = false
+    ) {
+        self.isPreviewMode = isPreviewMode
+        self.connectionManager = MeshConnectionManager(keychain: keychain, isPreviewMode: isPreviewMode)
+        self.chatThreads = ChatThreadStore()
+        bindConnectionCallbacks()
+    }
+
+    private func bindConnectionCallbacks() {
+        connectionManager.onMeshEvent = { [weak self] event in
+            self?.handleMeshCallbackEvent(event)
+        }
+        connectionManager.onResumeLifecycle = { [weak self] in
+            await self?.resumeAndHydrateActiveNode()
+        }
+        connectionManager.onFlushBeforeBackground = { [weak self] in
+            await self?.flushPendingBackgroundWork()
         }
     }
 
-    // MARK: - Pairing & Disconnect (`PR-08` Zero-Secret-Echo)
+    // MARK: - Lifecycle
 
-    /// Validates and previews a `#fragment` pairing URI without mutating client state.
-    func previewPairingURI(_ rawURI: String) -> Result<PairingInfo, EpsilonFFIError> {
-        guard !isPreviewMode else {
-            return .failure(.ffiError(code: "preview_mode", message: "Pairing is disabled in preview mode."))
-        }
-        do {
-            let info = try EpsilonFFI.parsePairingURI(rawURI)
-            return .success(info)
-        } catch let ffiError as EpsilonFFIError {
-            return .failure(ffiError)
-        } catch {
-            return .failure(.ffiError(code: "invalid_pairing_uri", message: "Invalid pairing URI — check the #fragment format."))
-        }
-    }
-
-    /// Configures zero-knowledge pairing via Rust FFI and persists the URI strictly in Keychain.
-    ///
-    /// Never echoes the raw URI, `#fragment`, or `swarm_key_hex` in any error message or state.
-    func pairDevice(rawURI: String) async -> Bool {
-        guard !isPreviewMode else { return false }
-        guard let ffi else {
-            recordSafeError("Device cryptographic identity is not ready.")
-            return false
-        }
-
-        isSubmittingAction = true
-        defer { isSubmittingAction = false }
-
-        do {
-            let info = try ffi.configurePairing(uri: rawURI)
-            try keychain.saveActivePairingURI(rawURI)
-
-            self.pairingInfo = info
-            self.lastSeq = 0
-            self.latestCanonicalProjection = nil
-            self.rawCardsById.removeAll()
-            self.rawApprovalsById.removeAll()
-            self.rawTriageOpsByCardId.removeAll()
-            self.rawLegacyItems.removeAll()
-            self.pendingActionItemIds.removeAll()
-            self.cosSessionId = nil
-            self.rawCosSnapshotJSON = nil
-            self.errorBanner = nil
-            self.connectionState = .reconnecting
-            self.approvalSignedTick &+= 1
-
-            let healthy = (try? await rendezvous.checkHealth(baseURLString: info.rendezvousUrl)) ?? false
-            self.connectionState = healthy ? .connected : .reconnecting
-            if healthy {
-                self.lastSyncDate = Date()
+    func start() {
+        guard !isPreviewMode, !hasStarted else { return }
+        hasStarted = true
+        Task { @MainActor in
+            await connectionManager.bootstrap()
+            if activeNodePeerId == nil {
+                activeNodePeerId = connectionManager.knownPeers.first?.peerId
             }
-
-            startEventStream()
-            await requestRefresh()
-            return true
-        } catch {
-            recordSafeError("Invalid pairing URI — check the #fragment format.")
-            return false
+            if activeChatTarget == nil, let peerId = activeNodePeerId {
+                activeChatTarget = .chiefOfStaff(nodePeerId: peerId)
+            }
+            if isPaired {
+                await resumeAndHydrateActiveNode()
+            }
         }
     }
 
-    /// Wipes the active pairing URI from Keychain and zeroizes the in-memory symmetric swarm key.
-    func disconnectDevice() {
-        stop()
+    func handleScenePhase(_ phase: ScenePhase) {
+        connectionManager.handleScenePhase(phase)
+    }
 
-        if !isPreviewMode {
-            _ = try? ffi?.clearPairing()
-            try? keychain.deleteActivePairingURI()
+    // MARK: - Pairing & Unpairing (`epsilon-pair://v2#...`)
+
+    func pair(withURI rawURI: String) async throws {
+        errorBanner = nil
+        statusNotice = nil
+        let summary = try await connectionManager.pair(withURI: rawURI)
+        activeNodePeerId = summary.knownPeers.first?.peerId
+        if let peerId = activeNodePeerId {
+            activeChatTarget = .chiefOfStaff(nodePeerId: peerId)
         }
+        selectionTick += 1
+        await resumeAndHydrateActiveNode()
+    }
 
-        pairingInfo = nil
-        connectionState = .unpaired
-        lastSyncDate = nil
-        lastSeq = 0
-        latestCanonicalProjection = nil
-        rawCardsById.removeAll()
-        rawApprovalsById.removeAll()
-        rawTriageOpsByCardId.removeAll()
-        rawLegacyItems.removeAll()
-        pendingActionItemIds.removeAll()
-        cosSessionId = nil
-        rawCosSnapshotJSON = nil
+    func unpairDevice() async {
+        await connectionManager.unpair()
+        activeNodePeerId = nil
+        activeChatTarget = nil
         inbox = .empty
         pulse = .empty
-        cos = .empty
-        optInTraceMessages = []
-        optInTrailingTrace = []
-        activeHandoffCard = nil
+        swarmTreesByKey.removeAll()
+        chatThreads.resetAll()
+        pendingActionItemIds.removeAll()
         errorBanner = nil
-        denyConfirmedTick &+= 1
+        statusNotice = nil
+        selectionTick += 1
     }
 
-    // MARK: - Live SSE / Long-Poll Push Stream & Exponential Backoff (`OPP-08`)
+    // MARK: - Node Selection, Dialing & Refresh
 
-    /// Starts the zero-polling SSE / long-poll push stream with exponential reconnect backoff
-    /// (`"TBD, measure first"` for unmeasured backoff and fallback intervals per AGENTS.md).
-    func startEventStream() {
-        guard !isPreviewMode else { return }
-        guard let initialPairingHash = pairingInfo?.swarmIdHash else { return }
-
-        let task = Task { [weak self] in
-            var reconnectBackoff = Self.streamInitialBackoffSeconds
-            var fallbackDelay = Self.jsonFallbackBaseIntervalSeconds
-
-            while !Task.isCancelled {
-                guard let self else { return }
-                guard let info = self.pairingInfo, info.swarmIdHash == initialPairingHash else {
-                    return
-                }
-
-                let startSeq = self.lastSeq
-                var receivedAnyEnvelopes = false
-
-                do {
-                    let outcome = try await self.rendezvous.streamEnvelopes(
-                        baseURLString: info.rendezvousUrl,
-                        swarmIdHash: info.swarmIdHash,
-                        afterSeq: startSeq
-                    ) { [weak self] event in
-                        guard let self else { return }
-                        await self.handleStreamEvent(event, expectedSwarmHash: initialPairingHash)
-                    }
-
-                    guard !Task.isCancelled, self.pairingInfo?.swarmIdHash == initialPairingHash else {
-                        return
-                    }
-
-                    receivedAnyEnvelopes = self.lastSeq > startSeq
-                    reconnectBackoff = Self.streamInitialBackoffSeconds
-                    self.connectionState = .connected
-                    self.lastSyncDate = Date()
-
-                    switch outcome {
-                    case .sseEnded:
-                        // Server closed a clean SSE stream; reconnect with gentle initial backoff
-                        // ("TBD, measure first").
-                        try? await Task.sleep(for: .seconds(reconnectBackoff))
-                    case .didNotUpgradeToSSE:
-                        // Server replied with application/json instead of text/event-stream:
-                        // drain promptly when active, back off gently when idle ("TBD, measure first").
-                        if receivedAnyEnvelopes {
-                            fallbackDelay = Self.jsonFallbackBaseIntervalSeconds
-                        } else {
-                            fallbackDelay = min(
-                                fallbackDelay * 1.5,
-                                Self.jsonFallbackMaxIntervalSeconds
-                            )
-                        }
-                        try? await Task.sleep(for: .seconds(fallbackDelay))
-                    }
-                } catch is CancellationError {
-                    return
-                } catch {
-                    guard !Task.isCancelled, self.pairingInfo?.swarmIdHash == initialPairingHash else {
-                        return
-                    }
-                    if self.connectionState == .connected {
-                        self.connectionState = .reconnecting
-                    } else {
-                        self.connectionState = .offline
-                    }
-                    let delay = reconnectBackoff
-                    reconnectBackoff = min(
-                        reconnectBackoff * 2.0,
-                        Self.streamMaxBackoffSeconds
-                    )
-                    try? await Task.sleep(for: .seconds(delay))
-                }
-            }
+    func selectActiveNode(_ peerId: String) {
+        guard !peerId.isEmpty else { return }
+        activeNodePeerId = peerId
+        if activeChatTarget == nil || activeChatTarget?.nodePeerId != peerId {
+            activeChatTarget = .chiefOfStaff(nodePeerId: peerId)
         }
-        streamTaskBox.replace(with: task)
-    }
-
-    private func handleStreamEvent(
-        _ event: RendezvousStreamEvent,
-        expectedSwarmHash: String
-    ) async {
-        guard !Task.isCancelled, pairingInfo?.swarmIdHash == expectedSwarmHash else { return }
-
-        switch event {
-        case .envelopes(let sequenced), .jsonFallback(let sequenced):
-            await ingestSequencedEnvelopes(sequenced, expectedSwarmHash: expectedSwarmHash)
-        case .pushSignal(let eventName, _):
-            connectionState = .connected
-            lastSyncDate = Date()
-            if eventName == "refresh" || eventName == "inbox_changed" {
-                await requestRefresh()
-            } else {
-                await drainEnvelopesOnce()
-            }
+        selectionTick += 1
+        guard !isPreviewMode else { return }
+        Task { @MainActor in
+            await connectAndHydrateNode(peerId)
         }
     }
 
     func requestRefresh() async {
+        guard !isPreviewMode, isPaired else { return }
+        guard let peerId = effectiveActiveNodePeerId else { return }
+        await connectAndHydrateNode(peerId)
+        await hydrateTargetHistory(effectiveChatTarget)
+    }
+
+    func reconnectDirect(peerId: String) async {
         guard !isPreviewMode else { return }
-        guard let info = pairingInfo else { return }
+        await connectionManager.reconnectDirect(peerId: peerId)
+        await hydrateNodeSnapshots(peerId: peerId)
+    }
 
+    func refreshContactCard(peerId: String) async {
+        guard !isPreviewMode else { return }
         do {
-            let ok = try await rendezvous.checkHealth(baseURLString: info.rendezvousUrl)
-            guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
-            if !ok {
-                connectionState = .reconnecting
-                return
-            }
-
-            // Request fresh Inbox, Swarm Pulse, and CoS snapshots over real daemon RPC methods.
-            try await sendRPCRequest(method: "inbox.list", params: .object([:]))
-            try await sendRPCRequest(method: "mesh.gateway.snapshot", params: .object([:]))
-            try await sendRPCRequest(method: "user_agent.status", params: .object([:]))
-
-            guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
-            await drainEnvelopesOnce()
-        } catch is CancellationError {
-            return
+            _ = try await connectionManager.refreshContactCard(peerId: peerId)
+            statusNotice = "Updated ContactCard for \(nodeLabel(for: peerId))."
+            selectionTick += 1
         } catch {
-            guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
-            connectionState = .offline
-            recordSafeError("Unable to reach the rendezvous server.")
+            errorBanner = error.localizedDescription
+            errorTick += 1
         }
     }
 
-    private func drainEnvelopesOnce() async {
-        guard let info = pairingInfo else { return }
+    private func resumeAndHydrateActiveNode() async {
+        guard !isPreviewMode, isPaired else { return }
+        guard let peerId = effectiveActiveNodePeerId else { return }
+        await connectAndHydrateNode(peerId)
+        if let target = activeChatTarget {
+            await subscribeToTargetScope(target)
+            await hydrateTargetHistory(target)
+        }
+        _ = try? await connectionManager.drainOfflineNotes()
+    }
+
+    private func connectAndHydrateNode(_ peerId: String) async {
         do {
-            let sequenced = try await rendezvous.pollEnvelopes(
-                baseURLString: info.rendezvousUrl,
-                swarmIdHash: info.swarmIdHash,
-                afterSeq: lastSeq
-            )
-            await ingestSequencedEnvelopes(sequenced, expectedSwarmHash: info.swarmIdHash)
-        } catch is CancellationError {
-            return
+            _ = try await connectionManager.connectPeer(peerId)
+            _ = try? await connectionManager.subscribeEvents(peerId: peerId, scope: .global)
+            await hydrateNodeSnapshots(peerId: peerId)
+            errorBanner = nil
+        } catch let err as EpsilonFFIError where err.isRevokedError {
+            errorBanner = "This device was revoked by \(nodeLabel(for: peerId)). Re-pair with a fresh owner_device bundle."
+            errorTick += 1
         } catch {
-            guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
-            if connectionState == .connected {
-                connectionState = .reconnecting
-            } else {
-                connectionState = .offline
-            }
+            // Node may be asleep; Offline Note mode remains usable cleanly without harsh failure.
+            await refreshPulseWithLocalNodeTelemetry()
         }
     }
 
-    private func ingestSequencedEnvelopes(
-        _ sequenced: [SequencedRendezvousEnvelope],
-        expectedSwarmHash: String
-    ) async {
-        guard let ffi else { return }
-        guard !Task.isCancelled, pairingInfo?.swarmIdHash == expectedSwarmHash else { return }
+    private func hydrateNodeSnapshots(peerId: String) async {
+        async let inboxResult: JSONValue? = try? connectionManager.rpcCall(
+            peerId: peerId,
+            method: "inbox.list",
+            params: .object([:])
+        )
+        async let meshResult: JSONValue? = try? connectionManager.rpcCall(
+            peerId: peerId,
+            method: "mesh.status",
+            params: .object([:])
+        )
+        async let swarmsResult: JSONValue? = try? connectionManager.rpcCall(
+            peerId: peerId,
+            method: "swarm.list",
+            params: .object([:])
+        )
+        async let uaResult: JSONValue? = try? connectionManager.rpcCall(
+            peerId: peerId,
+            method: "user_agent.status",
+            params: .object([:])
+        )
 
-        var inboxDirty = false
-        var cosSessionIdToOpen: String?
+        let (rawInbox, rawMesh, rawSwarms, rawUA) = await (inboxResult, meshResult, swarmsResult, uaResult)
 
-        for item in sequenced {
-            if item.seq > lastSeq {
-                lastSeq = item.seq
+        if let rawInbox {
+            reprojectInbox(from: rawInbox)
+        }
+
+        if let rawUA, let sid = rawUA.objectValue?["session_id"]?.stringValue {
+            chatThreads.registerChiefOfStaffSession(nodePeerId: peerId, sessionId: sid)
+        }
+
+        var combinedPulse: [String: JSONValue] = [:]
+        if let rawMesh {
+            if let nodes = rawMesh.objectValue?["nodes"] ?? rawMesh.objectValue?["peers"] {
+                combinedPulse["nodes"] = nodes
             }
-            guard let opened = try? ffi.openEnvelope(item.envelope) else {
-                continue
-            }
-            let outcome = ingestOpenedMessage(opened)
-            if outcome.inboxDirty {
-                inboxDirty = true
-            }
-            if let sessionId = outcome.cosSessionIdToOpen {
-                cosSessionIdToOpen = sessionId
+            if let projects = rawMesh.objectValue?["projects"] {
+                combinedPulse["projects"] = projects
             }
         }
-
-        if inboxDirty {
-            reprojectInbox()
-        }
-
-        if let sessionIdToOpen = cosSessionIdToOpen {
-            guard !Task.isCancelled, pairingInfo?.swarmIdHash == expectedSwarmHash else { return }
-            try? await sendRPCRequest(
-                method: "session.open",
-                params: .object([
-                    "session_id": .string(sessionIdToOpen)
-                ])
-            )
-        }
-
-        connectionState = .connected
-        lastSyncDate = Date()
-    }
-
-    // MARK: - Outgoing Actions (Approvals, Card Responses, Durable Triage, CoS Handoff & Chat)
-
-    func signAndSendApproval(
-        item: MobileInboxItem,
-        decision: ApprovalDecisionKind,
-        reason: String? = nil
-    ) async -> Bool {
-        guard let approval = item.approval else {
-            recordSafeError("Approval metadata is missing for this item.")
-            return false
-        }
-
-        if isPreviewMode {
-            pendingActionItemIds.insert(item.id)
-            if decision == .deny {
-                denyConfirmedTick &+= 1
-            } else {
-                approvalSignedTick &+= 1
+        if let rawSwarms {
+            if let swarms = rawSwarms.objectValue?["swarms"] {
+                combinedPulse["swarms"] = swarms
+            } else if case .array = rawSwarms {
+                combinedPulse["swarms"] = rawSwarms
             }
-            return true
         }
-
-        guard let ffi, let info = pairingInfo, let identity = ownerIdentity else {
-            recordSafeError("Pair your device before signing approvals.")
-            return false
-        }
-
-        isSubmittingAction = true
-        pendingActionItemIds.insert(item.id)
-        defer {
-            isSubmittingAction = false
-            pendingActionItemIds.remove(item.id)
-        }
-
-        let nowMs = Self.nowEpochMs()
-        let expiresAtMs: UInt64
-        if let itemExpiresAtMs = item.expiresAtMs {
-            guard itemExpiresAtMs > nowMs else {
-                recordSafeError("This approval request has expired.")
-                return false
-            }
-            expiresAtMs = itemExpiresAtMs
+        if !combinedPulse.isEmpty {
+            reprojectPulse(from: .object(combinedPulse))
         } else {
-            // Proposed fallback approval TTL if daemon omitted expiry ("TBD, measure first").
-            expiresAtMs = nowMs + 300_000
+            await refreshPulseWithLocalNodeTelemetry()
         }
-        let targetPeer = approval.targetPeerId ?? info.targetPeerId
 
-        let request = SignApprovalRequest(
-            approvalId: approval.approvalId,
-            dispatchId: approval.dispatchId,
-            payloadSha256Hex: approval.payloadSha256Hex,
-            targetPeerId: targetPeer,
-            decision: decision,
-            reason: reason,
-            issuedAtMs: nowMs,
-            expiresAtMs: expiresAtMs
-        )
+        // Prefetch swarm trees for listed swarms on this node.
+        for swarm in pulse.swarms {
+            let targetNode = swarm.nodePeerId ?? peerId
+            if targetNode == peerId {
+                await fetchSwarmTree(nodePeerId: peerId, swarmId: swarm.swarmId)
+            }
+        }
+    }
 
+    func fetchSwarmTree(nodePeerId: String, swarmId: String) async {
+        guard !isPreviewMode else { return }
         do {
-            let signed = try ffi.signApproval(request)
-            let decisionJSON = try signed.decision.toJSONString()
-            let verify = try EpsilonFFI.verifyApproval(
-                decisionJSON: decisionJSON,
-                expectedOwnerPubkeyHex: identity.ownerPublicKeyHex,
-                nowMs: nowMs
+            let raw = try await connectionManager.rpcCall(
+                peerId: nodePeerId,
+                method: "swarm.tree",
+                params: .object(["swarm_id": .string(swarmId)])
             )
-            guard verify.valid else {
-                recordSafeError("Device signature self-check failed.")
-                return false
-            }
+            let data = try JSONEncoder().encode(raw)
+            let decoded = try JSONDecoder().decode(SwarmTreeResponse.self, from: data)
+            swarmTreesByKey[swarmTreeKey(nodePeerId: nodePeerId, swarmId: swarmId)] = decoded.tree
+        } catch {
+            // Non-fatal: keep any previously cached tree.
+        }
+    }
 
-            let messageJSON = try signed.message.toJSONString()
-            let envelope = try ffi.sealEnvelope(messageJSON: messageJSON, createdAtMs: nowMs)
-            _ = try await rendezvous.postEnvelope(baseURLString: info.rendezvousUrl, envelope: envelope)
+    // MARK: - Multi-Target Chat Routing, Streaming & Offline Notes
 
-            // Trigger authoritative daemon re-projection (zero local ranking drift).
-            try? await sendRPCRequest(method: "inbox.list", params: .object([:]))
-            errorBanner = nil
-            if decision == .deny {
-                denyConfirmedTick &+= 1
+    func selectChatTarget(_ target: ChatTarget, switchToChatTab: Bool = false) {
+        activeNodePeerId = target.nodePeerId
+        activeChatTarget = target
+        _ = chatThreads.thread(for: target)
+        if switchToChatTab {
+            selectedTab = .cos
+        }
+        selectionTick += 1
+
+        guard !isPreviewMode else { return }
+        Task { @MainActor in
+            await subscribeToTargetScope(target)
+            await hydrateTargetHistory(target)
+        }
+    }
+
+    private func subscribeToTargetScope(_ target: ChatTarget) async {
+        guard connectionManager.status(for: target.nodePeerId).isLiveQuic else { return }
+        switch target {
+        case .chiefOfStaff(let peerId):
+            if let sid = chatThreads.chiefOfStaffSessionId(for: peerId) {
+                _ = try? await connectionManager.subscribeEvents(peerId: peerId, scope: .session(sid))
             } else {
-                approvalSignedTick &+= 1
+                _ = try? await connectionManager.subscribeEvents(peerId: peerId, scope: .global)
             }
-            return true
-        } catch {
-            recordSafeError("Could not sign and deliver approval decision.")
-            return false
+        case .swarmBoard(let peerId, let swarmId, _):
+            _ = try? await connectionManager.subscribeEvents(peerId: peerId, scope: .swarm(swarmId))
+        case .agentSession(let peerId, _, _, let sessionId):
+            _ = try? await connectionManager.subscribeEvents(peerId: peerId, scope: .session(sessionId))
         }
     }
 
-    func sendCardResponse(
-        item: MobileInboxItem,
-        choiceIds: [String],
-        text: String?,
-        action: String? = nil
-    ) async -> Bool {
-        let cardId = item.card?.cardId ?? item.id
+    private func hydrateTargetHistory(_ target: ChatTarget) async {
+        let thread = chatThreads.thread(for: target)
+        guard connectionManager.status(for: target.nodePeerId).isLiveQuic else { return }
 
-        if isPreviewMode {
-            pendingActionItemIds.insert(item.id)
-            approvalSignedTick &+= 1
-            return true
-        }
-
-        guard let ffi, let info = pairingInfo else {
-            recordSafeError("Pair your device before replying to cards.")
-            return false
-        }
-
-        isSubmittingAction = true
-        pendingActionItemIds.insert(item.id)
-        defer {
-            isSubmittingAction = false
-            pendingActionItemIds.remove(item.id)
-        }
-
-        let req = BuildCardResponseRequest(
-            requestId: nextRequestId(prefix: "mobile-card"),
-            swarmId: item.swarmId.isEmpty ? nil : item.swarmId,
-            peerId: item.peerId,
-            cardId: cardId,
-            actor: "user",
-            delegatedBy: nil,
-            choiceIds: choiceIds.isEmpty ? nil : choiceIds,
-            text: text,
-            action: action,
-            approved: nil,
-            nextState: "responded"
-        )
-
-        do {
-            let built = try EpsilonFFI.buildCardResponsePayload(req)
-            let messageJSON = try built.message.toJSONString()
-            let envelope = try ffi.sealEnvelope(messageJSON: messageJSON, createdAtMs: Self.nowEpochMs())
-            _ = try await rendezvous.postEnvelope(baseURLString: info.rendezvousUrl, envelope: envelope)
-
-            // Trigger authoritative daemon re-projection (zero local ranking drift).
-            try? await sendRPCRequest(method: "inbox.list", params: .object([:]))
-            errorBanner = nil
-            approvalSignedTick &+= 1
-            return true
-        } catch {
-            recordSafeError("Could not send card response.")
-            return false
-        }
-    }
-
-    /// Persist a durable snooze (`snoozedUntilMs != nil`) or explicit unsnooze (`snoozedUntilMs == nil`)
-    /// via daemon `inbox.triage` (`OPP-06`, `[D83]`, ADR 0021) and re-project strictly via Rust FFI.
-    func triageInboxItem(
-        item: MobileInboxItem,
-        snoozedUntilMs: UInt64?,
-        wakeOnActivity: Bool = true
-    ) async -> Bool {
-        let cardId = item.card?.cardId ?? item.approval?.approvalId ?? item.id
-        let nowMs = Self.nowEpochMs()
-
-        if isPreviewMode {
-            pendingActionItemIds.insert(item.id)
-            selectionTick &+= 1
-            return true
-        }
-
-        guard let ffi, let info = pairingInfo else {
-            recordSafeError("Pair your device before snoozing inbox items.")
-            return false
-        }
-
-        isSubmittingAction = true
-        pendingActionItemIds.insert(item.id)
-        defer {
-            isSubmittingAction = false
-            pendingActionItemIds.remove(item.id)
-        }
-
-        let req = BuildInboxTriageRequest(
-            requestId: nextRequestId(prefix: "mobile-triage"),
-            cardId: cardId,
-            snoozedUntilMs: snoozedUntilMs,
-            wakeOnActivity: wakeOnActivity,
-            actor: "user",
-            peerId: item.peerId,
-            updatedAtMs: nowMs
-        )
-
-        do {
-            let built = try EpsilonFFI.buildInboxTriageRequest(req)
-            let messageJSON = try built.message.toJSONString()
-            let envelope = try ffi.sealEnvelope(messageJSON: messageJSON, createdAtMs: nowMs)
-            _ = try await rendezvous.postEnvelope(baseURLString: info.rendezvousUrl, envelope: envelope)
-
-            // Record the validated CardTriageOp and immediately re-project through Rust FFI
-            // so canonical 5-tier placement updates instantaneously without any Swift ranking logic.
-            rawTriageOpsByCardId[cardId] = built.op
-            reprojectInbox()
-            try? await sendRPCRequest(method: "inbox.list", params: .object([:]))
-            errorBanner = nil
-            selectionTick &+= 1
-            return true
-        } catch {
-            recordSafeError("Could not update snooze state for this item.")
-            return false
-        }
-    }
-
-    func discussCardWithCoS(_ item: MobileInboxItem) {
-        activeHandoffCard = item
-        selectedTab = .cos
-        selectionTick &+= 1
-    }
-
-    func dismissCardHandoff() {
-        activeHandoffCard = nil
-        selectionTick &+= 1
-    }
-
-    func sendCoSMessage(_ rawText: String) async -> Bool {
-        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || activeHandoffCard != nil else { return false }
-
-        let nowMs = Self.nowEpochMs()
-        let handoff = activeHandoffCard
-
-        if isPreviewMode {
-            let displayText: String
-            if let handoff {
-                displayText = trimmed.isEmpty
-                    ? "Let's discuss card \"\(handoff.title)\"."
-                    : "[\(handoff.title)] \(trimmed)"
-            } else {
-                displayText = trimmed
+        switch target {
+        case .swarmBoard(let peerId, let swarmId, _):
+            if swarmTree(nodePeerId: peerId, swarmId: swarmId).isEmpty {
+                await fetchSwarmTree(nodePeerId: peerId, swarmId: swarmId)
             }
-            appendLocalCosTurn(userText: displayText, nowMs: nowMs)
-            activeHandoffCard = nil
-            selectionTick &+= 1
-            return true
+            if let raw = try? await connectionManager.rpcCall(
+                peerId: peerId,
+                method: "board.tail",
+                params: .object(["swarm_id": .string(swarmId)])
+            ) {
+                let messages = raw.objectValue?["messages"]?.arrayValue ?? raw.arrayValue ?? []
+                for entry in messages {
+                    guard let obj = entry.objectValue else { continue }
+                    let seq = obj["seq"]?.uint64Value ?? 0
+                    let from = obj["from"]?.stringValue ?? "agent"
+                    let body = obj["body"]?.stringValue ?? ""
+                    let mentions = obj["mentions"]?.arrayValue?.compactMap(\.stringValue) ?? []
+                    let tsMs = obj["ts_ms"]?.uint64Value ?? 0
+                    let isOwner = from.lowercased() == "owner" || from.lowercased() == "user"
+                    thread.appendCommittedMessage(
+                        ChatMessage(
+                            id: "board-\(swarmId)-\(seq)",
+                            role: isOwner ? .user : .board,
+                            senderLabel: isOwner ? nil : from,
+                            rawText: body,
+                            tsMs: tsMs,
+                            mentions: mentions
+                        )
+                    )
+                }
+                thread.hasLoadedHistory = true
+            }
+
+        case .agentSession(let peerId, _, let agentName, let sessionId):
+            await hydrateSessionEntries(peerId: peerId, sessionId: sessionId, senderLabel: agentName, thread: thread)
+
+        case .chiefOfStaff(let peerId):
+            if let sid = chatThreads.chiefOfStaffSessionId(for: peerId) {
+                await hydrateSessionEntries(peerId: peerId, sessionId: sid, senderLabel: "Chief of Staff", thread: thread)
+            }
         }
+    }
 
-        guard let ffi, let info = pairingInfo else {
-            recordSafeError("Pair your device before messaging Chief of Staff.")
-            return false
+    private func hydrateSessionEntries(
+        peerId: String,
+        sessionId: String,
+        senderLabel: String,
+        thread: ChatThreadState
+    ) async {
+        guard let raw = try? await connectionManager.rpcCall(
+            peerId: peerId,
+            method: "session.open",
+            params: .object(["session_id": .string(sessionId)])
+        ) else {
+            return
         }
+        let entries = raw.objectValue?["entries"]?.arrayValue
+            ?? raw.objectValue?["messages"]?.arrayValue
+            ?? []
+        for entry in entries {
+            guard let obj = entry.objectValue else { continue }
+            let id = obj["id"]?.stringValue ?? UUID().uuidString
+            let tsMs = obj["ts_ms"]?.uint64Value ?? 0
+            let roleStr = (obj["role"]?.stringValue ?? obj["kind"]?.objectValue?["role"]?.stringValue ?? "").lowercased()
+            let text = obj["text"]?.stringValue
+                ?? obj["content"]?.stringValue
+                ?? obj["kind"]?.objectValue?["text"]?.stringValue
+                ?? ""
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let role: ChatMessageRole = roleStr == "user" ? .user : .assistant
+            thread.appendCommittedMessage(
+                ChatMessage(
+                    id: id,
+                    role: role,
+                    senderLabel: role == .user ? nil : senderLabel,
+                    rawText: text,
+                    tsMs: tsMs
+                )
+            )
+        }
+        thread.hasLoadedHistory = true
+    }
 
-        isSubmittingAction = true
-        defer { isSubmittingAction = false }
+    /// Sends a message to `target` over `/epsilon/rpc/1` when connected, or falls back seamlessly
+    /// to a signed, AEAD-sealed `/v2` `PendingIntent` offline note when the node is asleep.
+    func sendMessage(for target: ChatTarget) async {
+        let thread = chatThreads.thread(for: target)
+        let trimmed = thread.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let handoff = thread.activeHandoffCard
+        guard !trimmed.isEmpty || handoff != nil else { return }
+        guard !thread.isSending else { return }
 
-        do {
-            let messageJSON: String
-            let displayText: String
-
-            if let handoff {
-                let req = BuildCosCardHandoffRequest(
-                    requestId: nextRequestId(prefix: "mobile-cos-card"),
-                    cardId: handoff.card?.cardId ?? handoff.id,
+        let composedText: String
+        if let handoff, case .chiefOfStaff = target {
+            if let built = try? EpsilonFFI.buildCosCardHandoffRequest(
+                BuildCosCardHandoffRequest(
+                    requestId: nil,
+                    cardId: handoff.id,
                     cardTitle: handoff.title,
                     cardKind: handoff.itemKind,
-                    swarmId: handoff.swarmId.isEmpty ? nil : handoff.swarmId,
+                    swarmId: handoff.swarmId,
                     projectSlug: handoff.projectSlug,
                     userNote: trimmed.isEmpty ? nil : trimmed,
                     wait: false
                 )
-                let built = try EpsilonFFI.buildCosCardHandoffRequest(req)
-                messageJSON = try built.message.toJSONString()
-                displayText = trimmed.isEmpty
-                    ? "Let's discuss card \"\(handoff.title)\"."
-                    : "[\(handoff.title)] \(trimmed)"
+            ) {
+                composedText = built.prompt
             } else {
-                let rpcMsg: JSONValue = .object([
-                    "kind": .string("rpc_request"),
-                    "id": .string(nextRequestId(prefix: "mobile-cos")),
-                    "method": .string("user_agent.prompt"),
-                    "params": .object([
-                        "prompt": .string(trimmed),
-                        "wait": .bool(false)
-                    ])
+                composedText = trimmed.isEmpty ? "Let's discuss card \(handoff.title)." : trimmed
+            }
+        } else {
+            composedText = trimmed
+        }
+
+        let capturedMentions = Array(thread.boardMentions).sorted()
+        let capturedUrgent = thread.boardUrgent
+        let mode: PromptModePayload = thread.streaming.turnState.isActive
+            ? thread.promptModeDuringTurn
+            : .normal
+
+        thread.draftText = ""
+        thread.activeHandoffCard = nil
+        thread.boardMentions.removeAll()
+        thread.boardUrgent = false
+        thread.threadError = nil
+        thread.isSending = true
+        defer { thread.isSending = false }
+
+        if isPreviewMode {
+            let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+            if connectionManager.status(for: target.nodePeerId).isOfflineNote {
+                let bubble = OfflineNoteBubble(
+                    idempotencyKey: UUID().uuidString,
+                    noteId: "note-\(nowMs)",
+                    seq: 1,
+                    nodeLabel: nodeLabel(for: target.nodePeerId),
+                    rawText: composedText,
+                    state: .waitingForNode
+                )
+                thread.upsertOfflineNote(bubble)
+            } else {
+                thread.appendCommittedMessage(
+                    ChatMessage(
+                        id: "local-\(nowMs)",
+                        role: .user,
+                        senderLabel: nil,
+                        rawText: composedText,
+                        tsMs: nowMs,
+                        mentions: capturedMentions
+                    )
+                )
+            }
+            selectionTick += 1
+            return
+        }
+
+        let nodeStatus = connectionManager.status(for: target.nodePeerId)
+        if nodeStatus.isLiveQuic {
+            do {
+                try await sendLiveRPCMessage(
+                    target: target,
+                    text: composedText,
+                    mode: mode,
+                    mentions: capturedMentions,
+                    urgent: capturedUrgent,
+                    thread: thread
+                )
+                selectionTick += 1
+                return
+            } catch let err as EpsilonFFIError where err.isTransportOrOfflineError {
+                // Fall through cleanly into `/v2` OfflineNote fallback!
+            } catch {
+                thread.threadError = error.localizedDescription
+                errorTick += 1
+                return
+            }
+        }
+
+        // Asleep node -> seal & post `/v2` PendingIntent OfflineNote.
+        await sendOfflineNoteMessage(
+            target: target,
+            text: composedText,
+            mentions: capturedMentions,
+            thread: thread
+        )
+    }
+
+    private func sendLiveRPCMessage(
+        target: ChatTarget,
+        text: String,
+        mode: PromptModePayload,
+        mentions: [String],
+        urgent: Bool,
+        thread: ChatThreadState
+    ) async throws {
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        switch target {
+        case .chiefOfStaff(let peerId):
+            let params: JSONValue = .object([
+                "prompt": .string(text),
+                "mode": .string(mode.rawValue),
+                "wait": .bool(false)
+            ])
+            let result = try await connectionManager.rpcCall(
+                peerId: peerId,
+                method: "user_agent.prompt",
+                params: params
+            )
+            if let sid = result.objectValue?["session_id"]?.stringValue {
+                chatThreads.registerChiefOfStaffSession(nodePeerId: peerId, sessionId: sid)
+                _ = try? await connectionManager.subscribeEvents(peerId: peerId, scope: .session(sid))
+            }
+            thread.appendCommittedMessage(
+                ChatMessage(id: "user-\(nowMs)", role: .user, rawText: text, tsMs: nowMs)
+            )
+
+        case .agentSession(let peerId, _, _, let sessionId):
+            let params: JSONValue = .object([
+                "session_id": .string(sessionId),
+                "text": .string(text),
+                "mode": .string(mode.rawValue),
+                "wait": .bool(false)
+            ])
+            _ = try await connectionManager.rpcCall(
+                peerId: peerId,
+                method: "session.prompt",
+                params: params
+            )
+            thread.appendCommittedMessage(
+                ChatMessage(id: "user-\(nowMs)", role: .user, rawText: text, tsMs: nowMs)
+            )
+
+        case .swarmBoard(let peerId, let swarmId, _):
+            var paramsObj: [String: JSONValue] = [
+                "swarm_id": .string(swarmId),
+                "from": .string("owner"),
+                "body": .string(text)
+            ]
+            if !mentions.isEmpty {
+                paramsObj["to"] = .array(mentions.map { .string($0) })
+            }
+            if urgent {
+                paramsObj["urgent"] = .bool(true)
+            }
+            let result = try await connectionManager.rpcCall(
+                peerId: peerId,
+                method: "board.post",
+                params: .object(paramsObj)
+            )
+            let seq = result.objectValue?["seq"]?.uint64Value ?? nowMs
+            thread.appendCommittedMessage(
+                ChatMessage(
+                    id: "board-\(swarmId)-\(seq)",
+                    role: .user,
+                    rawText: text,
+                    tsMs: nowMs,
+                    mentions: mentions
+                )
+            )
+        }
+    }
+
+    private func sendOfflineNoteMessage(
+        target: ChatTarget,
+        text: String,
+        mentions: [String],
+        thread: ChatThreadState
+    ) async {
+        let intentId = "ios-\(UUID().uuidString.lowercased().prefix(12))"
+        let label = nodeLabel(for: target.nodePeerId)
+        var bubble = OfflineNoteBubble(
+            idempotencyKey: intentId,
+            nodeLabel: label,
+            rawText: text,
+            state: .sending
+        )
+        thread.upsertOfflineNote(bubble)
+
+        let payload: JSONValue
+        switch target {
+        case .chiefOfStaff:
+            payload = OfflineNotePayloadBuilder.pendingIntentUserAgentPrompt(
+                intentId: intentId,
+                prompt: text
+            )
+        case .swarmBoard(_, let swarmId, _):
+            payload = OfflineNotePayloadBuilder.pendingIntentBoardPost(
+                intentId: intentId,
+                swarmId: swarmId,
+                mentions: mentions,
+                body: text
+            )
+        case .agentSession(_, let swarmId, let agentName, let sessionId):
+            if let swarmId, !swarmId.isEmpty {
+                payload = OfflineNotePayloadBuilder.pendingIntentAgentPrompt(
+                    intentId: intentId,
+                    swarmId: swarmId,
+                    memberName: agentName,
+                    sessionId: sessionId,
+                    prompt: text
+                )
+            } else {
+                payload = OfflineNotePayloadBuilder.pendingIntentUserAgentPrompt(
+                    intentId: intentId,
+                    prompt: text
+                )
+            }
+        }
+
+        do {
+            let response = try await connectionManager.sendOfflineNote(
+                targetPeerId: target.nodePeerId,
+                payload: payload,
+                ttlMs: RendezvousV2Defaults.pendingIntentTTLMs
+            )
+            bubble = OfflineNoteBubble(
+                idempotencyKey: intentId,
+                noteId: response.noteId,
+                seq: response.seq,
+                nodeLabel: label,
+                rawText: text,
+                createdAtMs: bubble.createdAtMs,
+                state: .waitingForNode
+            )
+            thread.upsertOfflineNote(bubble)
+            selectionTick += 1
+        } catch {
+            bubble.state = .failed
+            bubble.errorMessage = error.localizedDescription
+            thread.upsertOfflineNote(bubble)
+            thread.threadError = error.localizedDescription
+            errorTick += 1
+        }
+    }
+
+    func cancelActiveTurn(for target: ChatTarget) async {
+        let thread = chatThreads.thread(for: target)
+        thread.streaming.markCancelling()
+
+        guard !isPreviewMode else {
+            thread.streaming.resetToIdle()
+            return
+        }
+
+        let sessionId: String?
+        switch target {
+        case .agentSession(_, _, _, let sid):
+            sessionId = sid
+        case .chiefOfStaff(let peerId):
+            sessionId = chatThreads.chiefOfStaffSessionId(for: peerId)
+        case .swarmBoard:
+            sessionId = nil
+        }
+
+        guard let sessionId, !sessionId.isEmpty else { return }
+        do {
+            _ = try await connectionManager.rpcCall(
+                peerId: target.nodePeerId,
+                method: "session.cancel",
+                params: .object([
+                    "session_id": .string(sessionId),
+                    "reason": .string("cancelled by owner on iOS")
                 ])
-                messageJSON = try rpcMsg.toJSONString()
-                displayText = trimmed
+            )
+            selectionTick += 1
+        } catch {
+            thread.threadError = error.localizedDescription
+            errorTick += 1
+        }
+    }
+
+    // MARK: - Attention Inbox Actions (`[D70]` Approvals, Responses, Snooze, Handoffs)
+
+    /// Signs a `[D70]` approval decision with this device's Ed25519 owner key and sends it via
+    /// `/epsilon/rpc/1` (`inbox.approve_signed`), automatically falling back to a `/v2`
+    /// `SignedApprovalDecision` offline note when the target node is asleep!
+    @discardableResult
+    func signAndSendApproval(
+        item: MobileInboxItem,
+        decision: ApprovalDecisionKind,
+        reason: String?
+    ) async -> Bool {
+        guard let approval = item.approval else { return false }
+        guard !pendingActionItemIds.contains(item.id) else { return false }
+
+        pendingActionItemIds.insert(item.id)
+        errorBanner = nil
+        defer { pendingActionItemIds.remove(item.id) }
+
+        if isPreviewMode {
+            if decision == .deny {
+                denyConfirmedTick += 1
+            } else {
+                approvalSignedTick += 1
+            }
+            return true
+        }
+
+        let targetPeerId = approval.targetPeerId ?? item.peerId ?? effectiveActiveNodePeerId ?? ""
+        guard !targetPeerId.isEmpty else {
+            errorBanner = "Missing target node for approval."
+            errorTick += 1
+            return false
+        }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let candidateExpiresAtMs = item.expiresAtMs ?? (nowMs + RendezvousV2Defaults.signedApprovalTTLMs)
+        let clampedExpiresAtMs = min(
+            max(candidateExpiresAtMs, nowMs + 60_000),
+            nowMs + RendezvousV2Defaults.signedApprovalTTLMs
+        )
+        let request = SignApprovalRequest(
+            approvalId: approval.approvalId,
+            dispatchId: approval.dispatchId,
+            payloadSha256Hex: approval.payloadSha256Hex,
+            targetPeerId: targetPeerId,
+            decision: decision,
+            reason: reason,
+            issuedAtMs: nowMs,
+            expiresAtMs: clampedExpiresAtMs
+        )
+
+        do {
+            let signed = try await connectionManager.signApproval(request)
+            let rpcPeerId = item.peerId ?? effectiveActiveNodePeerId ?? targetPeerId
+
+            // 1. Try live `/epsilon/rpc/1` first.
+            if connectionManager.status(for: rpcPeerId).isLiveQuic {
+                do {
+                    _ = try await connectionManager.rpcCall(
+                        peerId: rpcPeerId,
+                        method: "inbox.approve_signed",
+                        params: .object(["decision": signed.decision])
+                    )
+                    if decision == .deny { denyConfirmedTick += 1 } else { approvalSignedTick += 1 }
+                    await hydrateNodeSnapshots(peerId: rpcPeerId)
+                    return true
+                } catch let err as EpsilonFFIError where err.isTransportOrOfflineError {
+                    // Fall through to `/v2` SignedApprovalDecision offline note.
+                }
             }
 
-            let envelope = try ffi.sealEnvelope(messageJSON: messageJSON, createdAtMs: nowMs)
-            _ = try await rendezvous.postEnvelope(baseURLString: info.rendezvousUrl, envelope: envelope)
-
-            appendLocalCosTurn(userText: displayText, nowMs: nowMs)
-            activeHandoffCard = nil
-            errorBanner = nil
-            selectionTick &+= 1
+            // 2. Automatic `/v2` SignedApprovalDecision offline-note fallback when node is asleep.
+            let notePayload = try OfflineNotePayloadBuilder.signedApprovalDecision(from: signed.decision)
+            _ = try await connectionManager.sendOfflineNote(
+                targetPeerId: rpcPeerId,
+                payload: notePayload,
+                ttlMs: RendezvousV2Defaults.signedApprovalTTLMs
+            )
+            statusNotice = "Signed approval queued as offline note for \(nodeLabel(for: rpcPeerId))."
+            if decision == .deny { denyConfirmedTick += 1 } else { approvalSignedTick += 1 }
             return true
         } catch {
-            recordSafeError("Could not send message to Chief of Staff.")
+            errorBanner = error.localizedDescription
+            errorTick += 1
             return false
         }
     }
 
-    /// Re-projects the cached Chief-of-Staff conversation with `includeTrace == true` strictly
-    /// when the user explicitly opens the opt-in "Show trace" sheet (`[D77]`).
-    func loadOptInTrace() {
+    @discardableResult
+    func sendCardResponse(
+        item: MobileInboxItem,
+        choiceIds: [String] = [],
+        text: String? = nil,
+        action: String? = nil
+    ) async -> Bool {
+        guard !pendingActionItemIds.contains(item.id) else { return false }
+        pendingActionItemIds.insert(item.id)
+        errorBanner = nil
+        defer { pendingActionItemIds.remove(item.id) }
+
         if isPreviewMode {
-            return
-        }
-        guard let rawJSON = rawCosSnapshotJSON else {
-            optInTraceMessages = cos.messages
-            optInTrailingTrace = []
-            return
-        }
-        if let projected = try? EpsilonFFI.parseCosMessages(rawJSON: rawJSON, includeTrace: true) {
-            optInTraceMessages = projected.messages
-            optInTrailingTrace = projected.trailingTrace
-        }
-    }
-
-    // MARK: - Envelope Ingestion & Rust FFI Re-Projection
-
-    private struct IngestOutcome {
-        var inboxDirty = false
-        var cosSessionIdToOpen: String?
-    }
-
-    private func ingestOpenedMessage(_ message: JSONValue) -> IngestOutcome {
-        var outcome = IngestOutcome()
-        guard let obj = message.objectValue,
-              let kind = obj["kind"]?.stringValue
-        else {
-            return outcome
+            selectionTick += 1
+            return true
         }
 
-        switch kind {
-        case "pending_approval_notice":
-            if let approvalId = obj["approval_id"]?.stringValue {
-                var record = obj
-                record.removeValue(forKey: "kind")
-                latestCanonicalProjection = nil
-                rawApprovalsById[approvalId] = .object(record)
-                pruneAndBoundInboxCaches(nowMs: Self.nowEpochMs())
-                outcome.inboxDirty = true
-            }
-            return outcome
-
-        case "approval_record":
-            if let record = obj["record"],
-               let id = record.objectValue?["approval_id"]?.stringValue
-            {
-                latestCanonicalProjection = nil
-                rawApprovalsById[id] = record
-                pruneAndBoundInboxCaches(nowMs: Self.nowEpochMs())
-                outcome.inboxDirty = true
-            }
-            return outcome
-
-        case "card_event":
-            if let card = obj["card"],
-               let id = card.objectValue?["card_id"]?.stringValue
-            {
-                latestCanonicalProjection = nil
-                rawCardsById[id] = card
-                pruneAndBoundInboxCaches(nowMs: Self.nowEpochMs())
-                outcome.inboxDirty = true
-            }
-            return outcome
-
-        case "server_frame", "rpc_response":
-            guard let result = obj["result"]?.objectValue else { return outcome }
-
-            // Canonical Wave 2 `inbox.list` response carries `"projection": InboxProjectionSnapshot`
-            // plus optional legacy fields (`open_cards`, `cards`, `approvals`, `triage_ops`, `items`).
-            if let projection = result["projection"], projection.objectValue != nil {
-                latestCanonicalProjection = projection
-                outcome.inboxDirty = true
-            }
-
-            if result["cards"] != nil
-                || result["open_cards"] != nil
-                || result["approvals"] != nil
-                || result["triage_ops"] != nil
-                || result["items"] != nil
-            {
-                if result["projection"] == nil {
-                    latestCanonicalProjection = nil
-                }
-                if let cards = (result["cards"] ?? result["open_cards"])?.arrayValue {
-                    var nextCards: [String: JSONValue] = [:]
-                    nextCards.reserveCapacity(min(cards.count, Self.maxInboxCards))
-                    for card in cards {
-                        if let id = card.objectValue?["card_id"]?.stringValue {
-                            nextCards[id] = card
-                        }
-                    }
-                    rawCardsById = nextCards
-                    outcome.inboxDirty = true
-                }
-                if let approvals = result["approvals"]?.arrayValue {
-                    var nextApprovals: [String: JSONValue] = [:]
-                    nextApprovals.reserveCapacity(min(approvals.count, Self.maxInboxApprovals))
-                    for rec in approvals {
-                        if let id = rec.objectValue?["approval_id"]?.stringValue {
-                            nextApprovals[id] = rec
-                        }
-                    }
-                    rawApprovalsById = nextApprovals
-                    outcome.inboxDirty = true
-                }
-                if let triageOps = result["triage_ops"]?.arrayValue {
-                    var nextTriage: [String: JSONValue] = [:]
-                    nextTriage.reserveCapacity(min(triageOps.count, Self.maxInboxTriageOps))
-                    for op in triageOps {
-                        if let cardId = op.objectValue?["card_id"]?.stringValue {
-                            nextTriage[cardId] = op
-                        }
-                    }
-                    rawTriageOpsByCardId = nextTriage
-                    outcome.inboxDirty = true
-                }
-                if let legacyItems = result["items"]?.arrayValue {
-                    rawLegacyItems = Array(legacyItems.prefix(Self.maxInboxCards))
-                    outcome.inboxDirty = true
-                }
-                if outcome.inboxDirty {
-                    pruneAndBoundInboxCaches(nowMs: Self.nowEpochMs())
-                }
-            }
-
-            if result["nodes"] != nil || result["swarms"] != nil || result["projects"] != nil {
-                if let pulseJSON = try? JSONValue.object(result).toJSONString(),
-                   let projected = try? EpsilonFFI.parseSwarmPulseSnapshot(rawJSON: pulseJSON)
-                {
-                    self.pulse = projected
-                }
-            }
-
-            // `user_agent.status` returns `{ initialized, user_agent: { session_id, ... } }`.
-            // Follow up with `session.open` for that `session_id` to load real CoS conversation history.
-            if let userAgentObj = result["user_agent"]?.objectValue,
-               let rawSessionId = userAgentObj["session_id"]?.stringValue
-            {
-                let trimmedSessionId = rawSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedSessionId.isEmpty {
-                    self.cosSessionId = trimmedSessionId
-                    outcome.cosSessionIdToOpen = trimmedSessionId
-                }
-            } else if result["initialized"]?.boolValue == false {
-                self.cosSessionId = nil
-            }
-
-            // `session.open` returns `{ session, meta, entries, active_branch, latest_seq }`.
-            // Prefer `active_branch` (linear conversation branch), falling back to `entries` / `messages`.
-            let responseSessionId = result["session"]?.objectValue?["session_id"]?.stringValue
-            let matchesCosSession = responseSessionId == nil
-                || cosSessionId == nil
-                || responseSessionId == cosSessionId
-
-            if matchesCosSession,
-               let rawEntries = (result["active_branch"] ?? result["entries"] ?? result["messages"])?.arrayValue
-            {
-                let boundedEntries = rawEntries.count > Self.maxCosRawMessages
-                    ? Array(rawEntries.suffix(Self.maxCosRawMessages))
-                    : rawEntries
-
-                let activeStatus: JSONValue
-                if let explicitStatus = result["active_status"], explicitStatus != .null {
-                    activeStatus = explicitStatus
-                } else if let sessionState = result["session"]?.objectValue?["state"]?.stringValue,
-                          sessionState == "streaming" || sessionState == "running_tool" || sessionState == "compacting"
-                {
-                    activeStatus = .string("Working...")
-                } else {
-                    activeStatus = .null
-                }
-
-                let cosPayload: JSONValue = .object([
-                    "messages": .array(boundedEntries),
-                    "active_status": activeStatus
-                ])
-                if let cosJSON = try? cosPayload.toJSONString(),
-                   let projected = try? EpsilonFFI.parseCosMessages(rawJSON: cosJSON, includeTrace: false)
-                {
-                    self.rawCosSnapshotJSON = cosJSON
-                    self.cos = projected
-                }
-            }
-
-            return outcome
-
-        default:
-            return outcome
-        }
-    }
-
-    private func pruneAndBoundInboxCaches(nowMs: UInt64) {
-        Self.pruneAndBoundMap(
-            &rawCardsById,
-            maxCount: Self.maxInboxCards,
-            nowMs: nowMs,
-            isOpen: { Self.isOpenCard($0, nowMs: $1) }
-        )
-        Self.pruneAndBoundMap(
-            &rawApprovalsById,
-            maxCount: Self.maxInboxApprovals,
-            nowMs: nowMs,
-            isOpen: { Self.isOpenApproval($0, nowMs: $1) }
-        )
-        if rawTriageOpsByCardId.count > Self.maxInboxTriageOps {
-            let kept = rawTriageOpsByCardId.sorted { lhs, rhs in
-                let lhsTs = lhs.value.objectValue?["updated_at_ms"]?.uint64Value ?? 0
-                let rhsTs = rhs.value.objectValue?["updated_at_ms"]?.uint64Value ?? 0
-                if lhsTs != rhsTs { return lhsTs > rhsTs }
-                return lhs.key < rhs.key
-            }
-            .prefix(Self.maxInboxTriageOps)
-            var bounded: [String: JSONValue] = [:]
-            bounded.reserveCapacity(Self.maxInboxTriageOps)
-            for (k, v) in kept {
-                bounded[k] = v
-            }
-            rawTriageOpsByCardId = bounded
-        }
-    }
-
-    private static func isOpenCard(_ raw: JSONValue, nowMs: UInt64) -> Bool {
-        guard let obj = raw.objectValue else { return false }
-        guard obj["state"]?.stringValue?.lowercased() == "open" else { return false }
-        let expiresAtMs = obj["kind"]?.objectValue?["expires_at_ms"]?.uint64Value
-            ?? obj["expires_at_ms"]?.uint64Value
-        if let expiresAtMs, nowMs >= expiresAtMs {
+        guard let peerId = item.peerId ?? effectiveActiveNodePeerId else {
+            errorBanner = "No active node selected."
+            errorTick += 1
             return false
         }
-        return true
-    }
 
-    private static func isOpenApproval(_ raw: JSONValue, nowMs: UInt64) -> Bool {
-        guard let obj = raw.objectValue else { return false }
-        guard obj["status"]?.stringValue?.lowercased() == "pending" else { return false }
-        if let expiresAtMs = obj["expires_at_ms"]?.uint64Value, nowMs >= expiresAtMs {
-            return false
-        }
-        return true
-    }
-
-    private static func pruneAndBoundMap(
-        _ map: inout [String: JSONValue],
-        maxCount: Int,
-        nowMs: UInt64,
-        isOpen: (JSONValue, UInt64) -> Bool
-    ) {
-        guard map.count > maxCount else { return }
-
-        // Evict resolved/expired entries before open items, then keep newest timestamps
-        // with deterministic ID tie-breaking (`PR-01`, `PR-08`).
-        let kept = map.sorted { lhs, rhs in
-            let lhsOpen = isOpen(lhs.value, nowMs)
-            let rhsOpen = isOpen(rhs.value, nowMs)
-            if lhsOpen != rhsOpen {
-                return lhsOpen && !rhsOpen
-            }
-            let lhsUpdated = lhs.value.objectValue?["updated_at_ms"]?.uint64Value
-                ?? lhs.value.objectValue?["created_at_ms"]?.uint64Value ?? 0
-            let rhsUpdated = rhs.value.objectValue?["updated_at_ms"]?.uint64Value
-                ?? rhs.value.objectValue?["created_at_ms"]?.uint64Value ?? 0
-            if lhsUpdated != rhsUpdated {
-                return lhsUpdated > rhsUpdated
-            }
-            return lhs.key < rhs.key
-        }
-        .prefix(maxCount)
-
-        var bounded: [String: JSONValue] = [:]
-        bounded.reserveCapacity(maxCount)
-        for (key, value) in kept {
-            bounded[key] = value
-        }
-        map = bounded
-    }
-
-    private func reprojectInbox() {
-        let nowMs = Self.nowEpochMs()
-        pruneAndBoundInboxCaches(nowMs: nowMs)
-
-        var payload: [String: JSONValue] = [
-            "cards": .array(Array(rawCardsById.values)),
-            "approvals": .array(Array(rawApprovalsById.values)),
-            "triage_ops": .array(Array(rawTriageOpsByCardId.values))
-        ]
-        if let projection = latestCanonicalProjection {
-            payload["projection"] = projection
-        } else if !rawLegacyItems.isEmpty {
-            payload["items"] = .array(rawLegacyItems)
-        }
-
-        guard let rawJSON = try? JSONValue.object(payload).toJSONString(),
-              let projected = try? EpsilonFFI.parseInboxSnapshot(rawJSON: rawJSON, nowMs: nowMs)
-        else {
-            return
-        }
-        self.inbox = projected
-    }
-
-    private func sendRPCRequest(method: String, params: JSONValue) async throws {
-        guard let ffi, let info = pairingInfo else { return }
-        let msg: JSONValue = .object([
-            "kind": .string("rpc_request"),
-            "id": .string(nextRequestId(prefix: "mobile-rpc")),
-            "method": .string(method),
-            "params": params
-        ])
-        let json = try msg.toJSONString()
-        let envelope = try ffi.sealEnvelope(messageJSON: json, createdAtMs: Self.nowEpochMs())
-        _ = try await rendezvous.postEnvelope(baseURLString: info.rendezvousUrl, envelope: envelope)
-    }
-
-    private func appendLocalCosTurn(userText: String, nowMs: UInt64) {
-        var nextMessages = cos.messages
-        nextMessages.append(
-            CosChatMessage(
-                id: "local-user-\(nowMs)-\(nextMessages.count)",
-                role: "user",
-                text: userText,
-                tsMs: nowMs,
-                stepCount: 0,
-                trace: []
+        do {
+            let built = try EpsilonFFI.buildCardResponsePayload(
+                BuildCardResponseRequest(
+                    requestId: nil,
+                    swarmId: item.swarmId.isEmpty ? nil : item.swarmId,
+                    peerId: item.peerId,
+                    cardId: item.card?.cardId ?? item.id,
+                    actor: "owner",
+                    delegatedBy: nil,
+                    choiceIds: choiceIds.isEmpty ? nil : choiceIds,
+                    text: text,
+                    action: action,
+                    approved: nil,
+                    nextState: nil
+                )
             )
+            let method = built.rpcRequest.objectValue?["method"]?.stringValue ?? "card.respond"
+            let params = built.rpcRequest.objectValue?["params"] ?? .object([:])
+
+            if connectionManager.status(for: peerId).isLiveQuic {
+                do {
+                    _ = try await connectionManager.rpcCall(peerId: peerId, method: method, params: params)
+                    selectionTick += 1
+                    await hydrateNodeSnapshots(peerId: peerId)
+                    return true
+                } catch let err as EpsilonFFIError where err.isTransportOrOfflineError {
+                    // Fall through to `/v2` PendingIntent::CardRespond.
+                }
+            }
+
+            let intentPayload = OfflineNotePayloadBuilder.pendingIntentCardRespond(
+                intentId: "card-\(UUID().uuidString.lowercased().prefix(12))",
+                project: item.projectSlug,
+                cardId: item.card?.cardId ?? item.id,
+                swarmId: item.swarmId.isEmpty ? nil : item.swarmId,
+                cardAction: action ?? "reply",
+                body: text ?? (choiceIds.isEmpty ? nil : choiceIds.joined(separator: ", "))
+            )
+            _ = try await connectionManager.sendOfflineNote(
+                targetPeerId: peerId,
+                payload: intentPayload,
+                ttlMs: RendezvousV2Defaults.pendingIntentTTLMs
+            )
+            statusNotice = "Response queued as offline note for \(nodeLabel(for: peerId))."
+            selectionTick += 1
+            return true
+        } catch {
+            errorBanner = error.localizedDescription
+            errorTick += 1
+            return false
+        }
+    }
+
+    @discardableResult
+    func triageCard(
+        item: MobileInboxItem,
+        snoozedUntilMs: UInt64?,
+        wakeOnActivity: Bool = true
+    ) async -> Bool {
+        guard !pendingActionItemIds.contains(item.id) else { return false }
+        pendingActionItemIds.insert(item.id)
+        errorBanner = nil
+        defer { pendingActionItemIds.remove(item.id) }
+
+        if isPreviewMode {
+            selectionTick += 1
+            return true
+        }
+
+        guard let peerId = item.peerId ?? effectiveActiveNodePeerId else {
+            errorBanner = "No active node selected."
+            errorTick += 1
+            return false
+        }
+
+        do {
+            let built = try EpsilonFFI.buildInboxTriageRequest(
+                BuildInboxTriageRequest(
+                    requestId: nil,
+                    cardId: item.card?.cardId ?? item.id,
+                    snoozedUntilMs: snoozedUntilMs,
+                    wakeOnActivity: wakeOnActivity,
+                    actor: "owner",
+                    peerId: item.peerId,
+                    updatedAtMs: UInt64(Date().timeIntervalSince1970 * 1000)
+                )
+            )
+            let method = built.rpcRequest.objectValue?["method"]?.stringValue ?? "inbox.triage"
+            let params = built.rpcRequest.objectValue?["params"] ?? .object([:])
+            _ = try await connectionManager.rpcCall(peerId: peerId, method: method, params: params)
+            selectionTick += 1
+            await hydrateNodeSnapshots(peerId: peerId)
+            return true
+        } catch {
+            errorBanner = error.localizedDescription
+            errorTick += 1
+            return false
+        }
+    }
+
+    func handoffToChiefOfStaff(_ item: MobileInboxItem) {
+        let peerId = item.peerId ?? effectiveActiveNodePeerId ?? "local"
+        let target = ChatTarget.chiefOfStaff(nodePeerId: peerId)
+        let thread = chatThreads.thread(for: target)
+        thread.activeHandoffCard = item
+        selectChatTarget(target, switchToChatTab: true)
+    }
+
+    /// Jumps from an Inbox card directly to the originating Swarm Board or Agent session.
+    func openInSwarmContext(_ item: MobileInboxItem) {
+        let peerId = item.peerId ?? effectiveActiveNodePeerId ?? "local"
+        let swarmId = item.swarmId
+
+        if !swarmId.isEmpty, let from = item.from, !from.isEmpty {
+            let flattened = swarmTree(nodePeerId: peerId, swarmId: swarmId).flatMap { $0.flattened() }
+            if let member = flattened.first(where: { $0.name == from }) {
+                selectChatTarget(
+                    .agentSession(
+                        nodePeerId: peerId,
+                        swarmId: swarmId,
+                        agentName: member.name,
+                        sessionId: member.sessionId
+                    ),
+                    switchToChatTab: true
+                )
+                return
+            }
+        }
+
+        if !swarmId.isEmpty {
+            let swarmLabel = pulse.swarms.first(where: { $0.swarmId == swarmId })?.label ?? swarmId
+            selectChatTarget(
+                .swarmBoard(nodePeerId: peerId, swarmId: swarmId, label: swarmLabel),
+                switchToChatTab: true
+            )
+        } else {
+            handoffToChiefOfStaff(item)
+        }
+    }
+
+    func triggerSelectionHaptic() {
+        selectionTick += 1
+    }
+
+    // MARK: - Event Routing & Rust Projections
+
+    private func handleMeshCallbackEvent(_ event: MeshCallbackEvent) {
+        switch event {
+        case .connectionState:
+            Task { @MainActor in
+                await refreshPulseWithLocalNodeTelemetry()
+            }
+
+        case .daemonEvent(let peerId, _, _, _, let parsed):
+            // 1. Route directly to ChatThreadStore (isolated 30Hz streaming buffer).
+            chatThreads.ingestDaemonEvent(peerId: peerId, event: parsed, activeTarget: activeChatTarget)
+
+            // 2. Update Inbox / Pulse / SwarmTree state on Global & Swarm events.
+            switch parsed {
+            case .memberStateChanged(let swarmId, let member, let state):
+                updateSwarmTreeMemberState(nodePeerId: peerId, swarmId: swarmId, member: member, state: state)
+
+            case .snapshotCatchUp(let scopeKind, _, _, let snapshot):
+                if scopeKind == "global" {
+                    reprojectFromCatchUpSnapshot(snapshot)
+                }
+
+            case .boardPosted:
+                if !isPreviewMode {
+                    Task { @MainActor in
+                        await hydrateNodeSnapshots(peerId: peerId)
+                    }
+                }
+
+            default:
+                break
+            }
+
+        case .peerEndpointsUpdated, .offlineNotesDrained:
+            break
+        }
+    }
+
+    private func updateSwarmTreeMemberState(
+        nodePeerId: String,
+        swarmId: String,
+        member: String,
+        state: String
+    ) {
+        let key = swarmTreeKey(nodePeerId: nodePeerId, swarmId: swarmId)
+        guard let roots = swarmTreesByKey[key] else { return }
+        swarmTreesByKey[key] = roots.map { updateNodeRecursive($0, member: member, state: state) }
+    }
+
+    private func updateNodeRecursive(_ node: SwarmTreeNode, member: String, state: String) -> SwarmTreeNode {
+        SwarmTreeNode(
+            name: node.name,
+            parent: node.parent,
+            depth: node.depth,
+            state: node.name == member ? state : node.state,
+            model: node.model,
+            workspaceMode: node.workspaceMode,
+            branch: node.branch,
+            sessionId: node.sessionId,
+            children: node.children.map { updateNodeRecursive($0, member: member, state: state) }
         )
-        cos = CosMessagesProjection(
-            includeTrace: false,
-            activityPill: "Working…",
-            hiddenStepCount: cos.hiddenStepCount,
-            messages: nextMessages,
-            trailingTrace: cos.trailingTrace
-        )
     }
 
-    private func nextRequestId(prefix: String) -> String {
-        requestCounter &+= 1
-        return "\(prefix)-\(requestCounter)"
+    private func reprojectInbox(from rawValue: JSONValue) {
+        guard let json = try? rawValue.jsonString() else { return }
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        if let projected = try? EpsilonFFI.parseInboxSnapshot(rawJSON: json, nowMs: nowMs) {
+            inbox = projected
+        }
     }
 
-    private func recordSafeError(_ message: String) {
-        errorBanner = message
-        errorTick &+= 1
+    private func reprojectPulse(from rawValue: JSONValue) {
+        guard let json = try? rawValue.jsonString() else { return }
+        if let projected = try? EpsilonFFI.parseSwarmPulseSnapshot(rawJSON: json) {
+            pulse = projected
+        }
     }
 
-    private static func nowEpochMs() -> UInt64 {
-        UInt64(max(0, Date().timeIntervalSince1970 * 1000.0))
+    private func reprojectFromCatchUpSnapshot(_ snapshot: JSONValue) {
+        guard let obj = snapshot.objectValue else { return }
+        if let inboxVal = obj["inbox"] ?? obj["projection"] {
+            reprojectInbox(from: inboxVal)
+        } else if obj["cards"] != nil || obj["approvals"] != nil {
+            reprojectInbox(from: snapshot)
+        }
+        if obj["nodes"] != nil || obj["swarms"] != nil || obj["projects"] != nil {
+            reprojectPulse(from: snapshot)
+        }
     }
 
-    // MARK: - Deterministic SwiftUI `#Preview` Fixture Factory
+    private func refreshPulseWithLocalNodeTelemetry() async {
+        guard !isPreviewMode else { return }
+        let peers = connectionManager.knownPeers
+        guard !peers.isEmpty else { return }
+
+        var nodesArray: [JSONValue] = []
+        for peer in peers {
+            let status = connectionManager.status(for: peer.peerId)
+            let telemetry = connectionManager.nodeTelemetry[peer.peerId]
+            let statusStr: String
+            let transportStr: String
+            let rttMs: UInt64?
+            switch status {
+            case .directQuic(let rtt):
+                statusStr = "online"
+                transportStr = "direct_quic"
+                rttMs = rtt
+            case .relayQuic(let rtt):
+                statusStr = "online"
+                transportStr = "relay"
+                rttMs = rtt
+            case .connecting:
+                statusStr = "connecting"
+                transportStr = "unknown"
+                rttMs = nil
+            case .offlineNote, .disconnected, .unpaired:
+                statusStr = "offline"
+                transportStr = "unreachable"
+                rttMs = nil
+            case .revoked:
+                statusStr = "revoked"
+                transportStr = "unreachable"
+                rttMs = nil
+            }
+            var nodeObj: [String: JSONValue] = [
+                "label": .string(peer.label),
+                "role": .string(peer.trustTier),
+                "status": .string(statusStr),
+                "peer_id": .string(peer.peerId),
+                "transport_path": .string(transportStr)
+            ]
+            if let rttMs {
+                nodeObj["rtt_ms"] = .uint(rttMs)
+            }
+            if let addr = telemetry?.activeAddr {
+                nodeObj["active_addr"] = .string(addr)
+            }
+            nodesArray.append(.object(nodeObj))
+        }
+
+        if pulse.nodes.isEmpty {
+            reprojectPulse(from: .object(["nodes": .array(nodesArray)]))
+        }
+    }
+
+    private func flushPendingBackgroundWork() async {
+        // Hook for any future queued local offline-note flush before background suspend.
+    }
+
+    // MARK: - SwiftUI `#Preview` Factory
 
     static func previewDemo(paired: Bool = true) -> CompanionStore {
-        let store = CompanionStore(previewMode: true)
-        let nowMs = nowEpochMs()
+        let store = CompanionStore(isPreviewMode: true)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let orcristPeer = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        let glamdringPeer = "102030405060708090a0b0c0d0e0f001102030405060708090a0b0c0d0e0f001"
+        let ownerPeer = "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f"
 
-        store.ownerIdentity = OwnerIdentity(
-            ownerPublicKeyHex: String(repeating: "4f8a", count: 16),
-            ownerPeerId: String(repeating: "4f8a", count: 16),
-            shortFingerprint: "4f8a…c21d"
+        let owner = MeshOwnerIdentity(
+            peerId: ownerPeer,
+            publicKeyHex: ownerPeer,
+            shortFingerprint: "f0e1d2c3"
         )
 
         if paired {
-            store.pairingInfo = PairingInfo(
-                version: 1,
-                rendezvousUrl: "https://rendezvous.example.invalid",
-                rendezvousHost: "rendezvous.example.invalid",
-                swarmId: "self-host",
-                swarmIdHash: String(repeating: "a1b2", count: 16),
-                targetPeerId: String(repeating: "8f2a", count: 16),
-                targetShortFingerprint: "peer…8f2a"
+            let summary = MeshIdentitySummary(
+                ownerPeerId: ownerPeer,
+                ownerPublicKeyHex: ownerPeer,
+                shortFingerprint: "f0e1d2c3",
+                certExpiresAtMs: nowMs + 28 * 24 * 60 * 60 * 1000,
+                peerCount: 2,
+                rendezvousConfigured: true,
+                rendezvousHost: "rendezvous.epsilon.local",
+                knownPeers: [
+                    MeshPeerSummary(
+                        peerId: orcristPeer,
+                        shortFingerprint: "a1b2c3d4",
+                        label: "orcrist",
+                        trustTier: "owner_node",
+                        directAddrs: ["192.168.1.42:4433"],
+                        relayUrl: "https://relay.iroh.network",
+                        endpointEpochMs: nowMs,
+                        certExpiresAtMs: nowMs + 60 * 24 * 60 * 60 * 1000
+                    ),
+                    MeshPeerSummary(
+                        peerId: glamdringPeer,
+                        shortFingerprint: "10203040",
+                        label: "glamdring",
+                        trustTier: "owner_node",
+                        directAddrs: [],
+                        relayUrl: "https://relay.iroh.network",
+                        endpointEpochMs: nowMs - 3_600_000,
+                        certExpiresAtMs: nowMs + 60 * 24 * 60 * 60 * 1000
+                    )
+                ]
             )
-            store.connectionState = .connected
-            store.lastSyncDate = Date().addingTimeInterval(-12)
-        } else {
-            store.connectionState = .unpaired
+            store.connectionManager.seedPreview(
+                owner: owner,
+                summary: summary,
+                statuses: [
+                    orcristPeer: .directQuic(rttMs: 14),
+                    glamdringPeer: .offlineNote(rendezvousReachable: true)
+                ]
+            )
+            store.activeNodePeerId = orcristPeer
+            store.activeChatTarget = .chiefOfStaff(nodePeerId: orcristPeer)
         }
 
-        let approvalItem = MobileInboxItem(
-            id: "appr-spawn-laptop-01",
-            itemKind: "approval",
-            title: "Spawn worker on laptop for mobile FFI tests",
-            subtitle: "dev-server • epsilon",
-            summary: "Remote dispatch requests spawning a scoped worker on **laptop** to run `cargo nextest run -p epsilon-mobile-ffi` inside an isolated worktree.",
-            swarmId: "self-host",
-            projectSlug: "epsilon",
-            nodeLabel: "dev-server",
-            peerId: String(repeating: "3b1e", count: 16),
-            from: "chief-of-staff",
-            delegatedBy: "user",
-            state: "pending",
-            isOpen: true,
-            isExpired: false,
-            isSnoozed: false,
-            tier: 0,
-            tierName: "needs_approval",
-            snoozedUntilMs: nil,
-            wakeOnActivity: false,
-            createdAtMs: nowMs - 120_000,
-            updatedAtMs: nowMs - 120_000,
-            expiresAtMs: nowMs + 45_000,
-            approval: MobileApprovalMeta(
-                approvalId: "appr-spawn-laptop-01",
-                dispatchId: "disp-9182",
-                payloadSha256Hex: "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abc9f0e",
-                targetPeerId: String(repeating: "8f2a", count: 16),
-                shortTargetFingerprint: "laptop (8f2a)",
-                shortDigestFingerprint: "a1b2c3d4",
-                requesterLabel: "dev-server",
-                requesterTier: "trusted_peer"
-            ),
-            card: nil
-        )
-
-        let questionItem = MobileInboxItem(
-            id: "card-q-rollout-02",
-            itemKind: "question",
-            title: "Choose verification cadence for nightly swarm runs",
-            subtitle: "chief-of-staff • self-host",
-            summary: "Should nightly simulation replay run only on modified core crates or across the full workspace?",
-            swarmId: "self-host",
-            projectSlug: "epsilon",
-            nodeLabel: "laptop",
-            peerId: String(repeating: "8f2a", count: 16),
-            from: "chief-of-staff",
-            delegatedBy: "user",
-            state: "open",
-            isOpen: true,
-            isExpired: false,
-            isSnoozed: false,
-            tier: 1,
-            tierName: "questions",
-            snoozedUntilMs: nil,
-            wakeOnActivity: false,
-            createdAtMs: nowMs - 480_000,
-            updatedAtMs: nowMs - 480_000,
-            expiresAtMs: nil,
-            approval: nil,
-            card: MobileCardMeta(
-                cardId: "card-q-rollout-02",
-                cardKind: "question",
-                from: "chief-of-staff",
-                choices: [
-                    CardChoice(
-                        id: "changed-crates",
-                        label: "Changed crates only",
-                        description: "Fastest feedback; runs full workspace on release branches."
-                    ),
-                    CardChoice(
-                        id: "full-workspace",
-                        label: "Full workspace replay",
-                        description: "Maximum determinism coverage every night."
-                    )
-                ],
-                multiSelect: false,
-                allowFreeform: true,
-                actions: [],
-                responseCount: 0
-            )
-        )
-
-        let alertItem = MobileInboxItem(
-            id: "card-alert-disk-03",
-            itemKind: "alert",
-            title: "Alert: worktree-cache-pressure",
-            subtitle: "home-server • self-host",
-            summary: "Ephemeral build cache on `home-server` passed 85% watermark; clean old worktree targets when convenient.",
-            swarmId: "self-host",
-            projectSlug: "epsilon",
-            nodeLabel: "home-server",
-            peerId: String(repeating: "c904", count: 16),
-            from: "self-reflect",
-            delegatedBy: nil,
-            state: "open",
-            isOpen: true,
-            isExpired: false,
-            isSnoozed: false,
-            tier: 2,
-            tierName: "alerts_and_updates",
-            snoozedUntilMs: nil,
-            wakeOnActivity: false,
-            createdAtMs: nowMs - 600_000,
-            updatedAtMs: nowMs - 600_000,
-            expiresAtMs: nil,
-            approval: nil,
-            card: MobileCardMeta(
-                cardId: "card-alert-disk-03",
-                cardKind: "alert",
-                from: "self-reflect",
-                choices: [],
-                multiSelect: false,
-                allowFreeform: false,
-                actions: [],
-                responseCount: 0
-            )
-        )
-
-        let snoozedItem = MobileInboxItem(
-            id: "card-snoozed-04",
-            itemKind: "handoff",
-            title: "Review benchmark harness summary",
-            subtitle: "director • self-host",
-            summary: "Deferred until after lunch; wakes automatically if a worker posts a new measurement.",
-            swarmId: "self-host",
-            projectSlug: "sim-bench",
-            nodeLabel: "dev-server",
-            peerId: String(repeating: "3b1e", count: 16),
-            from: "director",
-            delegatedBy: nil,
-            state: "open",
-            isOpen: false,
-            isExpired: false,
-            isSnoozed: true,
-            tier: 3,
-            tierName: "snoozed",
-            snoozedUntilMs: nowMs + 3_600_000,
-            wakeOnActivity: true,
-            createdAtMs: nowMs - 900_000,
-            updatedAtMs: nowMs - 900_000,
-            expiresAtMs: nil,
-            approval: nil,
-            card: MobileCardMeta(
-                cardId: "card-snoozed-04",
-                cardKind: "handoff",
-                from: "director",
-                choices: [],
-                multiSelect: false,
-                allowFreeform: false,
-                actions: [],
-                responseCount: 0
-            )
-        )
-
-        let recentReview = MobileInboxItem(
-            id: "card-rev-05",
-            itemKind: "review",
-            title: "Review (no_refutation) from correctness-reviewer",
-            subtitle: "correctness-reviewer • self-host",
-            summary: "Verified zero-knowledge pairing fragment validation and C-ABI volatile zeroization with zero refutations.",
-            swarmId: "self-host",
-            projectSlug: "epsilon",
-            nodeLabel: "laptop",
-            peerId: String(repeating: "8f2a", count: 16),
-            from: "correctness-reviewer",
-            delegatedBy: nil,
-            state: "resolved",
-            isOpen: false,
-            isExpired: false,
-            isSnoozed: false,
-            tier: 4,
-            tierName: "resolved",
-            snoozedUntilMs: nil,
-            wakeOnActivity: false,
-            createdAtMs: nowMs - 2_400_000,
-            updatedAtMs: nowMs - 1_800_000,
-            expiresAtMs: nil,
-            approval: nil,
-            card: MobileCardMeta(
-                cardId: "card-rev-05",
-                cardKind: "review",
-                from: "correctness-reviewer",
-                choices: [],
-                multiSelect: false,
-                allowFreeform: false,
-                actions: [],
-                responseCount: 1
-            )
-        )
-
         store.inbox = MobileInboxProjection(
-            openCount: 3,
+            openCount: 2,
             approvalCount: 1,
             questionCount: 1,
             tierCounts: InboxTierCounts(
                 needsApproval: 1,
                 questions: 1,
-                alertsAndUpdates: 1,
-                snoozed: 1,
-                resolved: 1
+                alertsAndUpdates: 0,
+                snoozed: 0,
+                resolved: 0
             ),
-            prunedCount: 0,
-            generatedAtMs: nowMs,
-            revision: 1,
-            cursor: nil,
-            items: [approvalItem, questionItem, alertItem, snoozedItem, recentReview]
+            items: [
+                MobileInboxItem(
+                    id: "appr-demo-1",
+                    itemKind: "approval",
+                    title: "Approve production migration",
+                    subtitle: "orcrist · swarm ios-iroh-mesh",
+                    summary: "Coordinator requests approval to run `tools/verify full` and merge branch `epsilon/ios-swiftui`.",
+                    swarmId: "ios-iroh-mesh",
+                    projectSlug: "epsilon",
+                    nodeLabel: "orcrist",
+                    peerId: orcristPeer,
+                    from: "coordinator",
+                    state: "pending",
+                    isOpen: true,
+                    isExpired: false,
+                    tier: 0,
+                    tierName: "needs_approval",
+                    createdAtMs: nowMs - 180_000,
+                    expiresAtMs: nowMs + 900_000,
+                    approval: MobileApprovalMeta(
+                        approvalId: "appr-demo-1",
+                        dispatchId: "disp-demo-1",
+                        payloadSha256Hex: String(repeating: "a", count: 64),
+                        targetPeerId: orcristPeer,
+                        shortTargetFingerprint: "a1b2c3d4",
+                        shortDigestFingerprint: "aaaaaaaa",
+                        requesterLabel: "orcrist",
+                        requesterTier: "owner_node"
+                    )
+                ),
+                MobileInboxItem(
+                    id: "card-demo-2",
+                    itemKind: "question",
+                    title: "Confirm iOS local network copy",
+                    subtitle: "maker-ios-swiftui · ios-iroh-mesh",
+                    summary: "Should the local network permission string mention LAN QUIC mesh discovery explicitly?",
+                    swarmId: "ios-iroh-mesh",
+                    projectSlug: "epsilon",
+                    nodeLabel: "orcrist",
+                    peerId: orcristPeer,
+                    from: "maker-ios-swiftui",
+                    state: "open",
+                    isOpen: true,
+                    isExpired: false,
+                    tier: 1,
+                    tierName: "questions",
+                    createdAtMs: nowMs - 600_000,
+                    card: MobileCardMeta(
+                        cardId: "card-demo-2",
+                        cardKind: "question",
+                        from: "maker-ios-swiftui",
+                        choices: [
+                            CardChoice(id: "yes", label: "Yes, mention direct LAN QUIC", description: nil),
+                            CardChoice(id: "short", label: "Keep it brief", description: nil)
+                        ],
+                        multiSelect: false,
+                        allowFreeform: true
+                    )
+                )
+            ]
         )
-
-        let traceEntries = [
-            CosTraceEntry(
-                kind: "tool_call",
-                label: "Tool: swarm.status",
-                summary: "Checked 3 online mesh nodes and 2 active swarms.",
-                tsMs: nowMs - 300_000
-            ),
-            CosTraceEntry(
-                kind: "tool_result",
-                label: "Tool output: inbox.list",
-                summary: "3 active items: 1 remote approval expiring in 45s, 1 cadence question, 1 alert.",
-                tsMs: nowMs - 295_000
-            ),
-            CosTraceEntry(
-                kind: "thought",
-                label: "Thinking",
-                summary: "Summarized priority items concisely without dumping raw logs.",
-                tsMs: nowMs - 292_000
-            )
-        ]
-
-        let cosMessages = [
-            CosChatMessage(
-                id: "cos-1",
-                role: "user",
-                text: "What needs my attention before I head out?",
-                tsMs: nowMs - 310_000,
-                stepCount: 0,
-                trace: []
-            ),
-            CosChatMessage(
-                id: "cos-2",
-                role: "assistant",
-                text: "Three items are waiting in your Attention Inbox:\n\n1. **Approval on laptop** — `dev-server` wants to run the mobile FFI test suite in a clean worktree (safe to approve once).\n2. **Nightly cadence question** — choose whether simulation replay runs on changed crates or the full workspace.\n3. **Worktree cache alert** — `home-server` passed 85% cache watermark.",
-                tsMs: nowMs - 290_000,
-                stepCount: 3,
-                trace: traceEntries
-            )
-        ]
-
-        store.cos = CosMessagesProjection(
-            includeTrace: false,
-            activityPill: "Completed in 3 steps",
-            hiddenStepCount: 3,
-            messages: cosMessages.map {
-                CosChatMessage(id: $0.id, role: $0.role, text: $0.text, tsMs: $0.tsMs, stepCount: $0.stepCount, trace: [])
-            },
-            trailingTrace: []
-        )
-        store.optInTraceMessages = cosMessages
-        store.optInTrailingTrace = []
 
         store.pulse = SwarmPulseProjection(
             summary: SwarmPulseSummary(
-                totalNodes: 3,
-                onlineNodes: 3,
-                totalProjects: 2,
-                activeSwarms: 2,
+                totalNodes: 2,
+                onlineNodes: 1,
+                totalProjects: 1,
+                activeSwarms: 1,
                 stalledSwarms: 0,
-                openCards: 3
+                openCards: 2
             ),
             nodes: [
-                PulseNodeView(label: "laptop", role: "laptop", status: "online", shortFingerprint: "8f2a…19cd", activeSwarms: 2, activeWorkers: 2),
-                PulseNodeView(label: "dev-server", role: "dev-server", status: "online", shortFingerprint: "3b1e…7a44", activeSwarms: 2, activeWorkers: 3),
-                PulseNodeView(label: "home-server", role: "vm", status: "online", shortFingerprint: "c904…e512", activeSwarms: 1, activeWorkers: 0)
+                PulseNodeView(
+                    label: "orcrist",
+                    role: "owner_node",
+                    status: "online",
+                    shortFingerprint: "a1b2c3d4",
+                    peerId: orcristPeer,
+                    transportPath: "direct_quic",
+                    rttMs: 14,
+                    activeAddr: "192.168.1.42:4433",
+                    activeSwarms: 1,
+                    activeWorkers: 3
+                ),
+                PulseNodeView(
+                    label: "glamdring",
+                    role: "owner_node",
+                    status: "offline",
+                    shortFingerprint: "10203040",
+                    peerId: glamdringPeer,
+                    transportPath: "unreachable",
+                    rttMs: nil,
+                    activeAddr: nil,
+                    activeSwarms: 0,
+                    activeWorkers: 0
+                )
             ],
             projects: [
-                PulseProjectView(slug: "epsilon", label: "Epsilon Harness", status: "active", activeSwarms: 2, openCards: 3, spendUsd: 1.42),
-                PulseProjectView(slug: "sim-bench", label: "Simulation Bench", status: "idle", activeSwarms: 0, openCards: 0, spendUsd: 0.18)
+                PulseProjectView(
+                    slug: "epsilon",
+                    label: "epsilon",
+                    status: "active",
+                    activeSwarms: 1,
+                    openCards: 2,
+                    spendUsd: 4.28
+                )
             ],
             swarms: [
-                PulseSwarmView(swarmId: "self-host", label: "Self-Host Companion", projectSlug: "epsilon", status: "active", memberCount: 4, activeWorkers: 3, openCards: 3, stalledCount: 0),
-                PulseSwarmView(swarmId: "docs-audit", label: "Docs Gate Audit", projectSlug: "epsilon", status: "active", memberCount: 2, activeWorkers: 1, openCards: 0, stalledCount: 0)
+                PulseSwarmView(
+                    swarmId: "ios-iroh-mesh",
+                    label: "ios-iroh-mesh",
+                    projectSlug: "epsilon",
+                    nodePeerId: orcristPeer,
+                    coordinatorSessionId: "sess-coord-1",
+                    status: "active",
+                    memberCount: 3,
+                    activeWorkers: 2,
+                    openCards: 2,
+                    stalledCount: 0
+                )
             ],
             boardHighlights: [
-                PulseBoardHighlightView(id: "hl-1", swarmId: "self-host", from: "coordinator", kind: "handoff", summary: "Merged epsilon-mobile-ffi with canonical 5-tier InboxProjectionSnapshot.", createdAtMs: nowMs - 180_000),
-                PulseBoardHighlightView(id: "hl-2", swarmId: "self-host", from: "chief-of-staff", kind: "summary", summary: "Prepared nightly verification cadence options for owner review.", createdAtMs: nowMs - 490_000),
-                PulseBoardHighlightView(id: "hl-3", swarmId: "docs-audit", from: "verifier", kind: "status", summary: "All documentation files pass check_docs.py cleanly.", createdAtMs: nowMs - 1_500_000)
+                PulseBoardHighlightView(
+                    id: "bh-1",
+                    swarmId: "ios-iroh-mesh",
+                    from: "maker-ios-swiftui",
+                    kind: "update",
+                    summary: "Direct QUIC streaming chat & Target Switcher wired cleanly.",
+                    createdAtMs: nowMs - 90_000
+                )
             ]
+        )
+
+        store.swarmTreesByKey[store.swarmTreeKey(nodePeerId: orcristPeer, swarmId: "ios-iroh-mesh")] = [
+            SwarmTreeNode(
+                name: "coordinator",
+                parent: nil,
+                depth: 0,
+                state: "working",
+                model: "claude-opus-4-6",
+                workspaceMode: "inherit",
+                branch: "main",
+                sessionId: "sess-coord-1",
+                children: [
+                    SwarmTreeNode(
+                        name: "maker-ios-swiftui",
+                        parent: "coordinator",
+                        depth: 1,
+                        state: "working",
+                        model: "gpt-5.4",
+                        workspaceMode: "worktree",
+                        branch: "epsilon/ios-swiftui",
+                        sessionId: "sess-maker-ios",
+                        children: []
+                    ),
+                    SwarmTreeNode(
+                        name: "reviewer-ffi",
+                        parent: "coordinator",
+                        depth: 1,
+                        state: "idle",
+                        model: "claude-sonnet-4-6",
+                        workspaceMode: "worktree",
+                        branch: "epsilon/mobile-ffi",
+                        sessionId: "sess-reviewer-ffi",
+                        children: []
+                    )
+                ]
+            )
+        ]
+
+        let cosThread = store.chatThreads.thread(for: .chiefOfStaff(nodePeerId: orcristPeer))
+        cosThread.appendCommittedMessage(
+            ChatMessage(
+                id: "demo-msg-1",
+                role: .user,
+                rawText: "How is the iOS direct QUIC mesh rollout looking?",
+                tsMs: nowMs - 120_000
+            )
+        )
+        cosThread.appendCommittedMessage(
+            ChatMessage(
+                id: "demo-msg-2",
+                role: .assistant,
+                senderLabel: "Chief of Staff",
+                rawText: "Connected directly to **orcrist** (14 ms QUIC). `ios-iroh-mesh` has 2 active workers and 1 approval waiting in your Inbox.",
+                tsMs: nowMs - 60_000,
+                stepCount: 2
+            )
         )
 
         return store

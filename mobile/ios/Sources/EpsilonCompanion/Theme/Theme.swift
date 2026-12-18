@@ -160,6 +160,13 @@ extension View {
             .modifier(HairlineRoundedBorder(cornerRadius: cornerRadius, color: borderColor))
     }
 
+    func companionCard(
+        fill: Color = Theme.bgSurface,
+        borderColor: Color = Theme.borderSubtle
+    ) -> some View {
+        companionSurface(fill: fill, cornerRadius: Theme.Radius.card, borderColor: borderColor)
+    }
+
     func companionCapsule(
         fill: Color = Theme.bgSubtle,
         borderColor: Color = Theme.borderSubtle
@@ -305,6 +312,37 @@ enum CalmFormat {
             return "wakes in \(remaining / 3600)h"
         } else {
             return "wakes in \(remaining / 86_400)d"
+        }
+    }
+
+    /// Formats a certificate expiration timestamp cleanly (`"in 28 days"`, `"in 4 hours"`, `"expired"`).
+    static func expiryLabel(expiresAtMs: UInt64, now: Date = Date()) -> String {
+        guard expiresAtMs > 0 else { return "unknown" }
+        let exp = Date(timeIntervalSince1970: TimeInterval(expiresAtMs) / 1000.0)
+        let remaining = Int(exp.timeIntervalSince(now))
+        if remaining <= 0 {
+            return "expired"
+        } else if remaining < 3600 {
+            return "in \(max(1, remaining / 60))m"
+        } else if remaining < 86_400 {
+            return "in \(remaining / 3600)h"
+        } else {
+            let days = remaining / 86_400
+            return "in \(days) \(days == 1 ? "day" : "days")"
+        }
+    }
+
+    /// Maps a `SwarmTreeNode` `MemberState` string to its semantic status color.
+    static func memberStateColor(_ state: String) -> Color {
+        switch state.lowercased() {
+        case "working", "running", "active":
+            return Theme.statusOnline
+        case "waiting", "stalled", "paused":
+            return Theme.statusWarn
+        case "error", "failed", "killed":
+            return Theme.statusError
+        default:
+            return Theme.statusOffline
         }
     }
 }

@@ -30,7 +30,9 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>Scan a zero-knowledge pairing QR code to connect securely to your Epsilon swarm.</string>
+	<string>Scan a zero-knowledge pairing QR code to connect securely to your Epsilon Personal Mesh.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Connect directly over local LAN QUIC (/epsilon/rpc/1) to your paired Epsilon Personal Mesh nodes for low-latency streaming chat and inbox updates.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

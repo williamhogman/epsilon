@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use epsilon_bus::{
     Ed25519KeyPair, Ed25519KeyPairExt, RendezvousServer, RendezvousServerConfig, SwarmKey,
-    sign_contact_card,
+    sign_contact_card_v1,
 };
 use epsilon_core::{
     Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
@@ -1005,7 +1005,7 @@ async fn self_healing_endpoint_refresh_layer0_and_rendezvous_contact_card_after_
     let dev_key =
         Ed25519KeyPair::load_from_file(&dev.home_dir.join("bus.key")).expect("dev bus.key");
     let fresh_epoch = clock.now_ms() + 10_000;
-    let fresh_record = sign_contact_card(&dev_key, fresh_epoch, new_addrs.clone(), None)
+    let fresh_record = sign_contact_card_v1(&dev_key, fresh_epoch, new_addrs.clone(), None)
         .expect("sign fresh endpoint record");
 
     let announce_bytes = serde_json::to_vec(&MeshControlFrame::EndpointAnnounce {
@@ -1019,7 +1019,7 @@ async fn self_healing_endpoint_refresh_layer0_and_rendezvous_contact_card_after_
         .expect("fresh EndpointAnnounce applied");
 
     // Stale lower-epoch record pointing to dead address MUST be ignored fail-closed!
-    let stale_record = sign_contact_card(
+    let stale_record = sign_contact_card_v1(
         &dev_key,
         fresh_epoch - 1,
         vec!["127.0.0.1:1".to_owned()],

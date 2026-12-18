@@ -13,9 +13,10 @@
 
 pub mod crypto;
 pub mod ffi_util;
+pub mod mesh_client;
 pub mod projections;
 
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, c_char, c_void};
 use std::panic::{self, AssertUnwindSafe};
 
 pub use crypto::{
@@ -23,9 +24,22 @@ pub use crypto::{
     SignApprovalResponse, VerifyApprovalResponse,
 };
 use ffi_util::{
-    FfiError, MAX_HEX_INPUT_BYTES, MAX_JSON_INPUT_BYTES, MAX_PAIRING_URI_BYTES, catch_ffi,
-    catch_ffi_raw, encode_error_json, free_secret_c_string_in_place, read_c_str_bounded,
+    FfiError, MAX_HEX_INPUT_BYTES, MAX_JSON_INPUT_BYTES, MAX_PAIRING_URI_BYTES,
+    MAX_PAIRING_URI_V2_BYTES, MAX_SHORT_TOKEN_BYTES, catch_ffi, catch_ffi_raw, encode_error_json,
+    free_secret_c_string_in_place, read_c_str_bounded,
 };
+pub use mesh_client::{
+    DisconnectPeerResponse, DrainOfflineNotesResponse, DrainedOfflineNote,
+    EpsilonMeshEventCallback, MAX_KNOWN_PEERS, MESH_CREDENTIALS_V2_VERSION, MeshCallbackEvent,
+    MeshClientConfig, MeshCreateResponse, MeshIdentitySummary, MeshLifecycleResponse,
+    MeshOwnerCredentialsV2, MeshOwnerIdentity, MeshPairingV2Preview, MeshPeerSummary,
+    MobileMeshClient, NetworkChangeResponse, PairedPeerEntry, PeerConnectionInfo,
+    PeerTelemetrySnapshot, RefreshContactCardResponse, SendOfflineNoteResponse,
+    UnsubscribeEventsResponse, parse_mesh_pairing_uri_v2,
+};
+
+/// Opaque C-ABI handle type alias for [`MobileMeshClient`].
+pub type EpsilonMeshClient = MobileMeshClient;
 
 /// Convert a non-NULL const client pointer into a shared reference, failing closed on NULL.
 ///
@@ -475,4 +489,380 @@ pub unsafe extern "C" fn epsilon_mobile_build_cos_card_handoff_request(
             unsafe { read_c_str_bounded(request_json, MAX_JSON_INPUT_BYTES, "request_json") }?;
         projections::build_cos_card_handoff_request(req_str)
     })
+}
+
+// -----------------------------------------------------------------------------
+// Embedded `iroh 1.7` Personal Mesh Peer & Thin `/v2` Rendezvous C-ABI
+// -----------------------------------------------------------------------------
+
+/// Convert a non-NULL const mesh client pointer into a shared reference, failing closed on NULL.
+///
+/// # Safety
+/// If `handle` is non-NULL, it must point to a live [`EpsilonMeshClient`] created by
+/// `epsilon_mobile_mesh_create` that will not be freed during the call.
+unsafe fn mesh_client_ref<'a>(
+    handle: *const EpsilonMeshClient,
+) -> Result<&'a EpsilonMeshClient, FfiError> {
+    if handle.is_null() {
+        return Err(FfiError::NullPointer(
+            "mesh client handle pointer must not be null".to_owned(),
+        ));
+    }
+    // SAFETY: Caller guarantees `handle` is a valid, aligned, live `EpsilonMeshClient` pointer.
+    Ok(unsafe { &*handle })
+}
+
+/// Create an embedded `iroh 1.7` Personal Mesh peer client with an owned bounded Tokio runtime
+/// and dedicated non-blocking callback dispatcher thread.
+///
+/// # Safety
+/// - If `config_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
+///   `MAX_JSON_INPUT_BYTES + 1` bytes).
+/// - If `out_handle` is non-NULL, it must be a valid, aligned, writable pointer to a
+///   `*mut EpsilonMeshClient`.
+/// - If `callback` is non-NULL, `callback_ctx` must remain valid until
+///   `epsilon_mobile_mesh_handle_free` returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_create(
+    config_json: *const c_char,
+    callback: EpsilonMeshEventCallback,
+    callback_ctx: *mut c_void,
+    out_handle: *mut *mut EpsilonMeshClient,
+) -> *mut c_char {
+    catch_ffi(|| {
+        if out_handle.is_null() {
+            return Err(FfiError::NullPointer(
+                "out_handle pointer must not be null".to_owned(),
+            ));
+        }
+        // SAFETY: `out_handle` was checked non-NULL and caller guarantees it is writable.
+        unsafe { *out_handle = std::ptr::null_mut() };
+
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
+        let cfg_str =
+            unsafe { read_c_str_bounded(config_json, MAX_JSON_INPUT_BYTES, "config_json") }?;
+        let (client, resp) = MobileMeshClient::create(cfg_str, callback, callback_ctx)?;
+        let raw = Box::into_raw(Box::new(client));
+        // SAFETY: `out_handle` was checked non-NULL and caller guarantees it is writable.
+        unsafe { *out_handle = raw };
+        Ok(resp)
+    })
+}
+
+/// Strictly parse and validate a `#fragment`-only `epsilon-pair://v2#<base64url>` pairing URI,
+/// returning safe preview metadata WITHOUT echoing `rendezvous_key_hex`.
+///
+/// # Safety
+/// If `uri` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
+/// `MAX_PAIRING_URI_V2_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_parse_pairing_uri_v2(
+    uri: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_PAIRING_URI_V2_BYTES + 1` bytes.
+        let uri_str = unsafe { read_c_str_bounded(uri, MAX_PAIRING_URI_V2_BYTES, "uri") }?;
+        mesh_client::parse_mesh_pairing_uri_v2(uri_str)
+    })
+}
+
+/// Fail-closed validate and activate Keychain-backed `MeshOwnerCredentialsV2` JSON.
+///
+/// # Safety
+/// - `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+/// - `creds_json` must be NULL or readable NUL-terminated bytes (scanned at most
+///   `MAX_JSON_INPUT_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_apply_credentials(
+    handle: *mut EpsilonMeshClient,
+    creds_json: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
+        let creds_str =
+            unsafe { read_c_str_bounded(creds_json, MAX_JSON_INPUT_BYTES, "creds_json") }?;
+        client.apply_credentials(creds_str)
+    })
+}
+
+/// Idempotently bind a fresh client-only `iroh::Endpoint` (`PortmapperConfig::Disabled`) and
+/// mark the mesh client running.
+///
+/// # Safety
+/// `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_resume(handle: *mut EpsilonMeshClient) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        client.resume()
+    })
+}
+
+/// Drain in-flight RPCs (bounded timeout), close active QUIC streams (preserving `last_seen_seq`),
+/// and cleanly close and drop the `iroh::Endpoint` for iOS background suspend.
+///
+/// # Safety
+/// `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_suspend(
+    handle: *mut EpsilonMeshClient,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        client.suspend()
+    })
+}
+
+/// Notify the active `iroh::Endpoint` of a network interface transition (`NWPathMonitor`).
+///
+/// # Safety
+/// `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_notify_network_change(
+    handle: *mut EpsilonMeshClient,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        client.notify_network_change()
+    })
+}
+
+/// Run the 4-stage dial cascade for `peer_id` and open a mutually authenticated `/epsilon/rpc/1`
+/// QUIC stream.
+///
+/// # Safety
+/// - `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+/// - `peer_id` must be NULL or readable NUL-terminated bytes (scanned at most
+///   `MAX_SHORT_TOKEN_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_connect_peer(
+    handle: *mut EpsilonMeshClient,
+    peer_id: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_SHORT_TOKEN_BYTES + 1` bytes.
+        let peer_str = unsafe { read_c_str_bounded(peer_id, MAX_SHORT_TOKEN_BYTES, "peer_id") }?;
+        client.connect_peer(peer_str)
+    })
+}
+
+/// Cleanly disconnect an active `/epsilon/rpc/1` stream for `peer_id` (preserving `last_seen_seq`).
+///
+/// # Safety
+/// - `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+/// - `peer_id` must be NULL or readable NUL-terminated bytes (scanned at most
+///   `MAX_SHORT_TOKEN_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_disconnect_peer(
+    handle: *mut EpsilonMeshClient,
+    peer_id: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_SHORT_TOKEN_BYTES + 1` bytes.
+        let peer_str = unsafe { read_c_str_bounded(peer_id, MAX_SHORT_TOKEN_BYTES, "peer_id") }?;
+        client.disconnect_peer(peer_str)
+    })
+}
+
+/// Execute a correlated JSON-RPC call over `peer_id`'s active `/epsilon/rpc/1` stream.
+///
+/// # Safety
+/// - `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+/// - `peer_id`, `method`, and `params_json` must be NULL or readable NUL-terminated bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_rpc_call(
+    handle: *mut EpsilonMeshClient,
+    peer_id: *const c_char,
+    method: *const c_char,
+    params_json: *const c_char,
+    timeout_ms: u64,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        // SAFETY: bounded C-string reads check NULL.
+        let peer_str = unsafe { read_c_str_bounded(peer_id, MAX_SHORT_TOKEN_BYTES, "peer_id") }?;
+        let method_str = unsafe { read_c_str_bounded(method, MAX_SHORT_TOKEN_BYTES, "method") }?;
+        let params_str =
+            unsafe { read_c_str_bounded(params_json, MAX_JSON_INPUT_BYTES, "params_json") }?;
+        client.rpc_call(peer_str, method_str, params_str, timeout_ms)
+    })
+}
+
+/// Subscribe to sequenced daemon events on `peer_id` over `/epsilon/rpc/1`.
+///
+/// `after_seq < 0` means `None` (automatically reusing preserved `last_seen_seq` if present);
+/// `after_seq >= 0` means `Some(after_seq as u64)`.
+///
+/// # Safety
+/// - `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+/// - `peer_id` and `scope_json` must be NULL or readable NUL-terminated bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_subscribe_events(
+    handle: *mut EpsilonMeshClient,
+    peer_id: *const c_char,
+    scope_json: *const c_char,
+    after_seq: i64,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        // SAFETY: bounded C-string reads check NULL.
+        let peer_str = unsafe { read_c_str_bounded(peer_id, MAX_SHORT_TOKEN_BYTES, "peer_id") }?;
+        let scope_str =
+            unsafe { read_c_str_bounded(scope_json, MAX_JSON_INPUT_BYTES, "scope_json") }?;
+        let after_seq_opt = if after_seq < 0 {
+            None
+        } else {
+            Some(after_seq as u64)
+        };
+        client.subscribe_events(peer_str, scope_str, after_seq_opt)
+    })
+}
+
+/// Stop forwarding daemon event callbacks for `peer_id` while preserving `last_seen_seq`.
+///
+/// # Safety
+/// - `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+/// - `peer_id` must be NULL or readable NUL-terminated bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_unsubscribe_events(
+    handle: *mut EpsilonMeshClient,
+    peer_id: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        // SAFETY: bounded C-string read checks NULL.
+        let peer_str = unsafe { read_c_str_bounded(peer_id, MAX_SHORT_TOKEN_BYTES, "peer_id") }?;
+        client.unsubscribe_events(peer_str)
+    })
+}
+
+/// Return live connection state, `TransportPath`, RTT, active addr, and `last_seen_seq` for `peer_id`.
+///
+/// # Safety
+/// - `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+/// - `peer_id` must be NULL or readable NUL-terminated bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_peer_telemetry(
+    handle: *const EpsilonMeshClient,
+    peer_id: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        // SAFETY: bounded C-string read checks NULL.
+        let peer_str = unsafe { read_c_str_bounded(peer_id, MAX_SHORT_TOKEN_BYTES, "peer_id") }?;
+        client.peer_telemetry(peer_str)
+    })
+}
+
+/// Fetch, decrypt, verify, and apply a peer's `/v2` `ContactCard` from Rendezvous.
+///
+/// # Safety
+/// - `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+/// - `peer_id` must be NULL or readable NUL-terminated bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_refresh_contact_card(
+    handle: *mut EpsilonMeshClient,
+    peer_id: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        // SAFETY: bounded C-string read checks NULL.
+        let peer_str = unsafe { read_c_str_bounded(peer_id, MAX_SHORT_TOKEN_BYTES, "peer_id") }?;
+        client.refresh_contact_card(peer_str)
+    })
+}
+
+/// Sign, AEAD-seal, and post a `/v2` `OfflineNote` to `target_peer_id`'s opaque Rendezvous mailbox.
+///
+/// # Safety
+/// - `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+/// - `target_peer_id` and `payload_json` must be NULL or readable NUL-terminated bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_send_offline_note(
+    handle: *mut EpsilonMeshClient,
+    target_peer_id: *const c_char,
+    payload_json: *const c_char,
+    ttl_ms: u64,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        // SAFETY: bounded C-string reads check NULL.
+        let peer_str =
+            unsafe { read_c_str_bounded(target_peer_id, MAX_SHORT_TOKEN_BYTES, "target_peer_id") }?;
+        let payload_str =
+            unsafe { read_c_str_bounded(payload_json, MAX_JSON_INPUT_BYTES, "payload_json") }?;
+        client.send_offline_note(peer_str, payload_str, ttl_ms)
+    })
+}
+
+/// Poll, open, and individually verify `/v2` `OfflineNote`s addressed to this device's opaque
+/// Rendezvous mailbox.
+///
+/// # Safety
+/// `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_drain_offline_notes(
+    handle: *mut EpsilonMeshClient,
+    after_seq: u64,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        client.drain_offline_notes(after_seq)
+    })
+}
+
+/// Sign and self-verify an owner Attention Inbox approval decision (`[D70]`) using the mesh
+/// client's Ed25519 owner key.
+///
+/// # Safety
+/// - `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+/// - `request_json` must be NULL or readable NUL-terminated bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_sign_approval(
+    handle: *const EpsilonMeshClient,
+    request_json: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        // SAFETY: bounded C-string read checks NULL.
+        let req_str =
+            unsafe { read_c_str_bounded(request_json, MAX_JSON_INPUT_BYTES, "request_json") }?;
+        client.sign_approval(req_str)
+    })
+}
+
+/// Safely tear down and free an [`EpsilonMeshClient`] handle.
+///
+/// Stops active streams, closes the `iroh::Endpoint`, shuts down the Tokio runtime, and joins the
+/// callback dispatcher thread BEFORE returning — guaranteeing zero callbacks can ever fire on
+/// `callback_ctx` after this function returns. NULL-safe.
+///
+/// # Safety
+/// `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create` that has not
+/// already been freed and is not concurrently accessed by another thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_handle_free(handle: *mut EpsilonMeshClient) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            // SAFETY: Caller transfers unique ownership of a live `Box::into_raw` handle.
+            unsafe { drop(Box::from_raw(handle)) };
+        }
+    }));
 }

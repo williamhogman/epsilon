@@ -343,9 +343,9 @@ async fn rpc_stream_full_duplex_roundtrip_and_authorized_node_propagation_includ
                 matches!(
                     close_err,
                     iroh::endpoint::ConnectionError::ApplicationClosed(ref app)
-                        if app.error_code == iroh::endpoint::VarInt::from_u32(1)
+                        if app.error_code == iroh::endpoint::VarInt::from_u32(2)
                 ),
-                "expected ApplicationClosed(ERR_UNAUTHORIZED) on version mismatch, got: {close_err:?}"
+                "expected ApplicationClosed(ERR_PROTOCOL) on version mismatch, got: {close_err:?}"
             );
         }
     }

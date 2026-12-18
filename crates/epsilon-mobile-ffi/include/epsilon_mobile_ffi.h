@@ -311,6 +311,242 @@ char *epsilon_mobile_parse_cos_messages(
  */
 char *epsilon_mobile_build_cos_card_handoff_request(const char *request_json);
 
+/* --------------------------------------------------------------------------
+ * Embedded `iroh 1.7` Personal Mesh Peer & Thin `/v2` Rendezvous
+ * -------------------------------------------------------------------------- */
+
+/**
+ * Opaque handle for the embedded client-only `iroh 1.7` QUIC `/epsilon/rpc/1`
+ * Personal Mesh peer + thin `/v2` Rendezvous client.
+ *
+ * Ownership & lifecycle:
+ * - Created by `epsilon_mobile_mesh_create`.
+ * - Must be destroyed exactly once with `epsilon_mobile_mesh_handle_free`.
+ * - `epsilon_mobile_mesh_handle_free` stops active streams, closes the
+ *   `iroh::Endpoint`, shuts down the owned Tokio runtime, and joins the
+ *   callback dispatcher thread BEFORE returning — guaranteeing zero callbacks
+ *   can ever fire on `callback_ctx` after free completes.
+ * - All `char *` return values MUST be freed with `epsilon_mobile_string_free`.
+ */
+typedef struct EpsilonMeshClient EpsilonMeshClient;
+
+/**
+ * Serial background event callback invoked by `EpsilonMeshClient`.
+ *
+ * `event_json` is a temporary NUL-terminated UTF-8 JSON string valid only for
+ * the duration of the callback invocation (tagged with `"type"`:
+ * `"connection_state"`, `"daemon_event"`, `"peer_endpoints_updated"`, or
+ * `"offline_notes_drained"`).
+ */
+typedef void (*EpsilonMeshEventCallback)(void *ctx, const char *event_json);
+
+/**
+ * Create an embedded `iroh 1.7` Personal Mesh peer client.
+ *
+ * `config_json` supports:
+ * `{seed_hex?, relay_mode? ("public"|"local"|"https://..."),
+ *   stage1_timeout_ms?, stage2_timeout_ms?, stage3_timeout_ms?,
+ *   handshake_timeout_ms?, suspend_drain_timeout_ms?}`.
+ *
+ * Any `seed_hex` passed in `config_json` is volatile-zeroized immediately after
+ * parsing. `callback` may be NULL.
+ *
+ * Returns `{"ok":true,"data":{"owner_identity":{"peer_id":"...","public_key_hex":"...","short_fingerprint":"..."}}}`.
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_create(
+    const char *config_json,
+    EpsilonMeshEventCallback callback,
+    void *callback_ctx,
+    EpsilonMeshClient **out_handle
+);
+
+/**
+ * Parse and validate a `#fragment`-only `epsilon-pair://v2#<base64url>` pairing
+ * URI, returning SAFE preview metadata WITHOUT echoing `rendezvous_key_hex`.
+ *
+ * Strictly rejects `?query` parameters, non-`epsilon-pair://v2` prefixes,
+ * invalid/expired/wrong-tier certs, and malformed rendezvous URLs/keys.
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_parse_pairing_uri_v2(const char *uri);
+
+/**
+ * Fail-closed validate and activate Keychain-backed `MeshOwnerCredentialsV2`
+ * JSON (verifying Root CA signature, `OwnerDevice` depth-0 cert bound to the
+ * local `owner_peer_id`, non-expiry, every `known_peers[i].cert`, and
+ * Rendezvous URL/key).
+ *
+ * Returns `MeshIdentitySummary` JSON.
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_apply_credentials(
+    EpsilonMeshClient *handle,
+    const char *creds_json
+);
+
+/**
+ * Idempotently bind a fresh client-only `iroh::Endpoint`
+ * (`PortmapperConfig::Disabled`) and mark the mesh client running.
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_resume(EpsilonMeshClient *handle);
+
+/**
+ * Drain in-flight RPCs (bounded timeout), cancel active streams while
+ * preserving `last_seen_seq` cursors, and cleanly close and drop the
+ * `iroh::Endpoint` (zero leaked UDP FDs).
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_suspend(EpsilonMeshClient *handle);
+
+/**
+ * Inform the active `iroh::Endpoint` of a network interface change (e.g.
+ * `NWPathMonitor` Wi-Fi <-> Cellular handoff).
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_notify_network_change(EpsilonMeshClient *handle);
+
+/**
+ * Execute the 4-stage dial cascade for `peer_id` (warm reuse -> direct+cached
+ * relay -> Rendezvous `/v2` `ContactCard` -> pure relay fallback) and negotiate
+ * a mutually authenticated `/epsilon/rpc/1` QUIC stream.
+ *
+ * Returns `PeerConnectionInfo` JSON.
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_connect_peer(
+    EpsilonMeshClient *handle,
+    const char *peer_id
+);
+
+/**
+ * Cleanly disconnect an active `/epsilon/rpc/1` stream to `peer_id` while
+ * preserving `last_seen_seq`.
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_disconnect_peer(
+    EpsilonMeshClient *handle,
+    const char *peer_id
+);
+
+/**
+ * Execute a correlated JSON-RPC call over `peer_id`'s active `/epsilon/rpc/1`
+ * stream (`timeout_ms == 0` uses default 30000ms).
+ *
+ * Returns `{"ok":true,"data":<result>}` or structured error envelope
+ * `{"ok":false,"error":{"code":"...","message":"...","rpc_code":...,"data":...}}`
+ * preserving daemon `RpcError` faithfully.
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_rpc_call(
+    EpsilonMeshClient *handle,
+    const char *peer_id,
+    const char *method,
+    const char *params_json,
+    uint64_t timeout_ms
+);
+
+/**
+ * Subscribe to sequenced daemon events on `peer_id` over `/epsilon/rpc/1`.
+ *
+ * `after_seq < 0` means `None` (automatically reusing preserved `last_seen_seq`
+ * if present for lossless reconnect replay); `after_seq >= 0` means
+ * `Some((uint64_t)after_seq)`.
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_subscribe_events(
+    EpsilonMeshClient *handle,
+    const char *peer_id,
+    const char *scope_json,
+    int64_t after_seq
+);
+
+/**
+ * Stop forwarding live `daemon_event` callbacks for `peer_id` while preserving
+ * `last_seen_seq`.
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_unsubscribe_events(
+    EpsilonMeshClient *handle,
+    const char *peer_id
+);
+
+/**
+ * Return live connection status, `transport_path`, `rtt_ms`, `active_addr`,
+ * and `last_seen_seq` for `peer_id`.
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_peer_telemetry(
+    const EpsilonMeshClient *handle,
+    const char *peer_id
+);
+
+/**
+ * Fetch, decrypt, verify (Ed25519 + expiry + monotonic epoch), and apply a
+ * peer's `/v2` `ContactCard` from Rendezvous.
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_refresh_contact_card(
+    EpsilonMeshClient *handle,
+    const char *peer_id
+);
+
+/**
+ * Sign, AEAD-seal, and post a `/v2` `OfflineNote` to `target_peer_id`'s opaque
+ * Rendezvous mailbox (`payload_json` must be a valid `OfflineNotePayload`).
+ *
+ * Returns `{"ok":true,"data":{"seq":...,"note_id":"..."}}`.
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_send_offline_note(
+    EpsilonMeshClient *handle,
+    const char *target_peer_id,
+    const char *payload_json,
+    uint64_t ttl_ms
+);
+
+/**
+ * Poll, open, and individually verify `/v2` `OfflineNote`s addressed to this
+ * device's opaque Rendezvous mailbox (`after_seq`), isolating malformed/forged/
+ * expired notes per note.
+ *
+ * Returns `{"ok":true,"data":{"notes":[...],"next_seq":...,"rejected_count":...}}`.
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_drain_offline_notes(
+    EpsilonMeshClient *handle,
+    uint64_t after_seq
+);
+
+/**
+ * Sign and self-verify an owner Attention Inbox approval decision (`[D70]`)
+ * using the mesh client's Ed25519 owner key.
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_sign_approval(
+    const EpsilonMeshClient *handle,
+    const char *request_json
+);
+
+/**
+ * Safely tear down and destroy an `EpsilonMeshClient` handle, joining the
+ * callback dispatcher thread before returning so zero callbacks can ever fire
+ * after free. NULL-safe.
+ */
+void epsilon_mobile_mesh_handle_free(EpsilonMeshClient *handle);
+
 #ifdef __cplusplus
 }
 #endif

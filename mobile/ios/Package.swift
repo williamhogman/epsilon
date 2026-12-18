@@ -28,7 +28,12 @@ let package = Package(
                 .linkedFramework("Security"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreImage"),
-                .linkedFramework("PhotosUI")
+                .linkedFramework("PhotosUI"),
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("CFNetwork"),
+                .linkedFramework("Network"),
+                .linkedLibrary("resolv")
             ]
         )
     ]

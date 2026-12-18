@@ -1,10 +1,22 @@
 import SwiftUI
 
-/// Tab 3: Glanceable Swarm Pulse showing mesh nodes, active projects & swarms,
-/// and 3–5 calm board highlights without raw hex PeerId walls (`[D72]`, `[D81]`).
+/// Tab 3: Interactive Swarm Pulse showing mesh nodes (tappable to switch/filter active node),
+/// active projects & swarms (tappable to push `SwarmDetailView` with live `SwarmTree`),
+/// and recent board highlights (tappable to open the Swarm Board directly) without raw hex walls
+/// (`[D72]`, `[D81]`, ADR 0024).
 struct SwarmPulseView: View {
     @Bindable var store: CompanionStore
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var selectedNodeFilterPeerId: String?
+
+    private var filteredSwarms: [PulseSwarmView] {
+        guard let filterId = selectedNodeFilterPeerId, !filterId.isEmpty else {
+            return store.pulse.swarms
+        }
+        return store.pulse.swarms.filter { swarm in
+            guard let nodePeer = swarm.nodePeerId, !nodePeer.isEmpty else { return true }
+            return nodePeer == filterId
+        }
+    }
 
     private var highlights: [PulseBoardHighlightView] {
         Array(store.pulse.boardHighlights.prefix(5))
@@ -20,7 +32,7 @@ struct SwarmPulseView: View {
                         nodesSection
                     }
 
-                    if !store.pulse.swarms.isEmpty || !store.pulse.projects.isEmpty {
+                    if !filteredSwarms.isEmpty || !store.pulse.projects.isEmpty {
                         activeWorkSection
                     }
 
@@ -28,10 +40,10 @@ struct SwarmPulseView: View {
                         highlightsSection
                     }
 
-                    if store.pulse.nodes.isEmpty &&
-                        store.pulse.swarms.isEmpty &&
-                        store.pulse.projects.isEmpty &&
-                        highlights.isEmpty
+                    if store.pulse.nodes.isEmpty
+                        && filteredSwarms.isEmpty
+                        && store.pulse.projects.isEmpty
+                        && highlights.isEmpty
                     {
                         emptyPulseState
                     }
@@ -43,14 +55,17 @@ struct SwarmPulseView: View {
             .refreshable {
                 await store.requestRefresh()
             }
-            .navigationTitle("Swarm Pulse")
+            .navigationTitle("Pulse")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    ConnectionToolbarButton(state: store.connectionState) {
+                    ConnectionToolbarButton(status: store.activeNodeStatus) {
                         store.triggerSelectionHaptic()
-                        store.isPairingSheetPresented = true
+                        store.isConnectionSheetPresented = true
                     }
                 }
+            }
+            .navigationDestination(for: PulseSwarmView.self) { swarm in
+                SwarmDetailView(store: store, swarm: swarm)
             }
         }
     }
@@ -59,68 +74,78 @@ struct SwarmPulseView: View {
 
     private var meshStatusStrip: some View {
         let summary = store.pulse.summary
+        let status = store.activeNodeStatus
         let dotColor: Color = {
-            switch store.connectionState {
-            case .connected:
+            switch status {
+            case .directQuic:
                 return summary.stalledSwarms > 0 ? Theme.statusWarn : Theme.statusOnline
-            case .reconnecting:
+            case .relayQuic:
+                return Theme.accent
+            case .connecting, .offlineNote:
                 return Theme.statusWarn
-            case .offline, .unpaired:
+            case .revoked:
+                return Theme.statusError
+            case .disconnected, .unpaired:
                 return Theme.statusOffline
             }
         }()
 
         let headlineText: String = {
             if !store.isPaired {
-                return "Not paired to a swarm"
+                return "Not paired to a Personal Mesh"
             }
             let nodeWord = summary.onlineNodes == 1 ? "node" : "nodes"
             let swarmWord = summary.activeSwarms == 1 ? "active swarm" : "active swarms"
             return "\(summary.onlineNodes) \(nodeWord) online · \(summary.activeSwarms) \(swarmWord)"
         }()
 
-        let syncText: String = {
-            guard let date = store.lastSyncDate else {
-                return store.connectionState.shortLabel
-            }
-            let ms = UInt64(max(0, date.timeIntervalSince1970 * 1000.0))
-            return "Synced \(CalmFormat.relativeTime(fromMs: ms))"
-        }()
-
         return HStack(spacing: Theme.Spacing.md) {
             Circle()
                 .fill(dotColor)
-                .frame(width: 8, height: 8)
-                .accessibilityHidden(true)
+                .frame(width: 10, height: 10)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(headlineText)
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
-                Text(syncText)
+                Text("Active: \(store.nodeLabel(for: store.effectiveActiveNodePeerId)) · \(status.shortLabel)")
                     .font(.caption)
-                    .foregroundStyle(Theme.textMuted)
+                    .foregroundStyle(Theme.textSecondary)
             }
 
-            Spacer(minLength: Theme.Spacing.sm)
+            Spacer()
+
+            if summary.openCards > 0 {
+                Text("\(summary.openCards) open")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, Theme.Spacing.sm)
+                    .padding(.vertical, 4)
+                    .companionCapsule(fill: Theme.accentSoft, borderColor: Theme.borderSubtle)
+            }
         }
-        .padding(Theme.Spacing.lg)
-        .companionSurface(
-            fill: Theme.bgSurface,
-            cornerRadius: Theme.Radius.card,
-            borderColor: Theme.borderSubtle
-        )
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(store.connectionState.accessibilityLabel). \(headlineText). \(syncText)")
+        .padding(Theme.Spacing.md)
+        .companionCard()
     }
 
-    // MARK: - Mesh Nodes
+    // MARK: - Interactive Mesh Nodes Section
 
     private var nodesSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            Text("Mesh Nodes")
-                .font(.headline)
-                .foregroundStyle(Theme.textPrimary)
+            HStack {
+                Text("Nodes")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textMuted)
+                    .textCase(.uppercase)
+                Spacer()
+                if selectedNodeFilterPeerId != nil {
+                    Button("Show All") {
+                        selectedNodeFilterPeerId = nil
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                }
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Spacing.sm) {
@@ -133,206 +158,249 @@ struct SwarmPulseView: View {
     }
 
     private func nodePill(_ node: PulseNodeView) -> some View {
-        let isOnline = node.status.lowercased() == "online"
-        let dotColor = isOnline ? Theme.statusOnline : Theme.statusOffline
+        let peerId = node.peerId
+        let liveStatus = peerId.isEmpty ? nil : store.connectionManager.status(for: peerId)
+        let isSelected = !peerId.isEmpty && (selectedNodeFilterPeerId == peerId || (selectedNodeFilterPeerId == nil && store.effectiveActiveNodePeerId == peerId))
+        let transportText: String = {
+            if let liveStatus, liveStatus != .disconnected {
+                return liveStatus.shortLabel
+            }
+            if node.transportPath == "direct_quic" {
+                if let rtt = node.rttMs { return "Direct · \(rtt)ms" }
+                return "Direct"
+            }
+            if node.transportPath == "relay" {
+                if let rtt = node.rttMs { return "Relay · \(rtt)ms" }
+                return "Relay"
+            }
+            return node.status.capitalized
+        }()
 
-        return HStack(spacing: Theme.Spacing.sm) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 8, height: 8)
-                .accessibilityHidden(true)
+        let dotColor: Color = {
+            if let liveStatus {
+                switch liveStatus {
+                case .directQuic: return Theme.statusOnline
+                case .relayQuic: return Theme.accent
+                case .connecting, .offlineNote: return Theme.statusWarn
+                case .revoked: return Theme.statusError
+                default: break
+                }
+            }
+            return node.status.lowercased() == "online" ? Theme.statusOnline : Theme.statusOffline
+        }()
 
-            Text(node.label)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(Theme.textPrimary)
-
-            Text(node.role)
-                .font(.caption)
-                .foregroundStyle(Theme.textSecondary)
-                .padding(.horizontal, Theme.Spacing.sm)
-                .padding(.vertical, 2)
-                .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+        return Button {
+            guard !peerId.isEmpty else { return }
+            if selectedNodeFilterPeerId == peerId {
+                selectedNodeFilterPeerId = nil
+            } else {
+                selectedNodeFilterPeerId = peerId
+                store.selectActiveNode(peerId)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 8, height: 8)
+                    Text(node.label)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                }
+                Text(transportText)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Theme.textSecondary)
+                Text("\(node.activeWorkers) workers · \(node.shortFingerprint)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(Theme.textMuted)
+            }
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.vertical, 10)
+            .frame(minHeight: Theme.minTapTarget)
+            .companionSurface(
+                fill: isSelected ? Theme.accentSoft : Theme.bgSurface,
+                cornerRadius: Theme.Radius.row,
+                borderColor: isSelected ? Theme.accent.opacity(0.45) : Theme.borderSubtle
+            )
         }
-        .padding(.horizontal, Theme.Spacing.md)
-        .padding(.vertical, Theme.Spacing.sm)
-        .frame(minHeight: Theme.minTapTarget)
-        .companionSurface(
-            fill: Theme.bgSurface,
-            cornerRadius: Theme.Radius.row,
-            borderColor: Theme.borderSubtle
-        )
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(
-            "\(node.label), \(node.role), \(isOnline ? "online" : "offline"), \(node.activeWorkers) active workers"
-        )
+        .buttonStyle(.plain)
+        .accessibilityLabel("Node \(node.label), \(transportText)")
     }
 
-    // MARK: - Active Projects & Swarms
+    // MARK: - Active Swarms & Projects
 
     private var activeWorkSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            Text("Active Projects & Swarms")
-                .font(.headline)
-                .foregroundStyle(Theme.textPrimary)
+            Text("Active Swarms")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.textMuted)
+                .textCase(.uppercase)
 
-            VStack(spacing: Theme.Spacing.sm) {
-                ForEach(store.pulse.swarms) { swarm in
-                    swarmRow(swarm)
+            if !filteredSwarms.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(filteredSwarms.enumerated()), id: \.element.id) { index, swarm in
+                        if index > 0 {
+                            HairlineDivider()
+                        }
+                        NavigationLink(value: swarm) {
+                            swarmRow(swarm)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
+                .companionCard()
+            }
 
-                if store.pulse.swarms.isEmpty {
-                    ForEach(store.pulse.projects) { project in
+            if !store.pulse.projects.isEmpty {
+                Text("Projects")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textMuted)
+                    .textCase(.uppercase)
+                    .padding(.top, Theme.Spacing.xs)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(store.pulse.projects.enumerated()), id: \.element.id) { index, project in
+                        if index > 0 {
+                            HairlineDivider()
+                        }
                         projectRow(project)
                     }
                 }
+                .companionCard()
             }
         }
     }
 
     private func swarmRow(_ swarm: PulseSwarmView) -> some View {
-        let isStalled = swarm.stalledCount > 0 || swarm.status.lowercased() == "stalled"
-        let statusText = isStalled ? "Stalled" : "\(swarm.activeWorkers) active"
+        HStack(spacing: Theme.Spacing.md) {
+            Circle()
+                .fill(swarm.stalledCount > 0 ? Theme.statusWarn : (swarm.activeWorkers > 0 ? Theme.statusOnline : Theme.statusOffline))
+                .frame(width: 9, height: 9)
 
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: Theme.Spacing.md) {
-                VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: Theme.Spacing.xs) {
                     Text(swarm.label)
-                        .font(.subheadline.weight(.medium))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Theme.textPrimary)
-                    if let project = swarm.projectSlug, !project.isEmpty {
-                        Text("\(project) · \(swarm.swarmId)")
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
-                    } else {
-                        Text(swarm.swarmId)
-                            .font(.caption)
-                            .foregroundStyle(Theme.textSecondary)
+                    if let slug = swarm.projectSlug, !slug.isEmpty {
+                        Text(slug)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Theme.textMuted)
                     }
                 }
-                Spacer(minLength: Theme.Spacing.sm)
-                swarmBadge(text: statusText, isStalled: isStalled)
+                Text("\(swarm.activeWorkers) working · \(swarm.memberCount) members\(swarm.openCards > 0 ? " · \(swarm.openCards) open" : "")")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
             }
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                Text(swarm.label)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(Theme.textPrimary)
-                swarmBadge(text: statusText, isStalled: isStalled)
-            }
-        }
-        .padding(Theme.Spacing.md)
-        .frame(maxWidth: .infinity, minHeight: Theme.minTapTarget, alignment: .leading)
-        .companionSurface(
-            fill: Theme.bgSurface,
-            cornerRadius: Theme.Radius.row,
-            borderColor: Theme.borderSubtle
-        )
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(swarm.label), \(swarm.projectSlug ?? swarm.swarmId), \(statusText)")
-    }
 
-    private func swarmBadge(text: String, isStalled: Bool) -> some View {
-        Text(text)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(isStalled ? Theme.statusWarn : Theme.statusOnline)
-            .padding(.horizontal, Theme.Spacing.sm)
-            .padding(.vertical, Theme.Spacing.xs)
-            .companionCapsule(
-                fill: isStalled ? Theme.statusWarnSoft : Theme.statusOnlineSoft,
-                borderColor: Theme.borderSubtle
-            )
+            Spacer()
+
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.textMuted)
+        }
+        .padding(.horizontal, Theme.Spacing.md)
+        .padding(.vertical, 12)
+        .frame(minHeight: Theme.minTapTarget)
+        .contentShape(Rectangle())
     }
 
     private func projectRow(_ project: PulseProjectView) -> some View {
         HStack(spacing: Theme.Spacing.md) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(project.label)
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
-                Text(project.slug)
+                Text("\(project.activeSwarms) active · \(project.openCards) open cards")
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
             }
-            Spacer(minLength: Theme.Spacing.sm)
-            Text("\(project.activeSwarms) swarms")
-                .font(.caption)
-                .foregroundStyle(Theme.textSecondary)
+            Spacer()
+            if let spend = project.spendUsd {
+                Text(String(format: "$%.2f", spend))
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(Theme.textSecondary)
+            }
         }
-        .padding(Theme.Spacing.md)
-        .frame(maxWidth: .infinity, minHeight: Theme.minTapTarget, alignment: .leading)
-        .companionSurface(
-            fill: Theme.bgSurface,
-            cornerRadius: Theme.Radius.row,
-            borderColor: Theme.borderSubtle
-        )
-        .accessibilityElement(children: .combine)
+        .padding(.horizontal, Theme.Spacing.md)
+        .padding(.vertical, 12)
     }
 
-    // MARK: - Recent Board Highlights
+    // MARK: - Interactive Board Highlights
 
     private var highlightsSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            Text("Recent Board Highlights")
-                .font(.headline)
-                .foregroundStyle(Theme.textPrimary)
+            Text("Board Highlights")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.textMuted)
+                .textCase(.uppercase)
 
-            VStack(spacing: Theme.Spacing.sm) {
-                ForEach(highlights) { item in
-                    VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                        HStack(spacing: Theme.Spacing.sm) {
-                            Text("@\(item.from)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Theme.accent)
-                            Spacer(minLength: Theme.Spacing.sm)
-                            Text(CalmFormat.relativeTime(fromMs: item.createdAtMs))
-                                .font(.caption)
-                                .foregroundStyle(Theme.textMuted)
-                        }
-
-                        Text(item.summary)
-                            .font(.subheadline)
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(2)
+            VStack(spacing: 0) {
+                ForEach(Array(highlights.enumerated()), id: \.element.id) { index, item in
+                    if index > 0 {
+                        HairlineDivider()
                     }
-                    .padding(Theme.Spacing.md)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .companionSurface(
-                        fill: Theme.bgSurface,
-                        cornerRadius: Theme.Radius.row,
-                        borderColor: Theme.borderSubtle
-                    )
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(
-                        "\(item.from), \(item.summary), \(CalmFormat.relativeTime(fromMs: item.createdAtMs))"
-                    )
+                    Button {
+                        let matchingSwarm = store.pulse.swarms.first(where: { $0.swarmId == item.swarmId })
+                        let nodeId = matchingSwarm?.nodePeerId ?? store.effectiveActiveNodePeerId ?? "local"
+                        store.selectChatTarget(
+                            .swarmBoard(
+                                nodePeerId: nodeId,
+                                swarmId: item.swarmId,
+                                label: matchingSwarm?.label ?? item.swarmId
+                            ),
+                            switchToChatTab: true
+                        )
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: Theme.Spacing.xs) {
+                                Text("#\(item.swarmId)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.accent)
+                                Text("· @\(item.from)")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Theme.textSecondary)
+                                Spacer()
+                                Text(CalmFormat.relativeTime(fromMs: item.createdAtMs))
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.textMuted)
+                            }
+                            Text(item.summary)
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.textPrimary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+                        .padding(.horizontal, Theme.Spacing.md)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, minHeight: Theme.minTapTarget, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
+            .companionCard()
         }
     }
 
     // MARK: - Empty State
 
     private var emptyPulseState: some View {
-        VStack(spacing: Theme.Spacing.sm) {
-            Image(systemName: "waveform.path.ecg")
-                .font(.largeTitle)
-                .foregroundStyle(Theme.textMuted)
-                .accessibilityHidden(true)
-
-            Text(store.isPaired ? "Waiting for pulse" : "No swarm connected")
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text(store.isPaired ? "No swarm activity yet" : "Pair your iPhone")
                 .font(.headline)
                 .foregroundStyle(Theme.textPrimary)
-
             Text(
                 store.isPaired
-                    ? "Pull down to sync mesh nodes and active swarms."
-                    : "Pair this device to monitor your mesh and active swarms."
+                    ? "Pull to refresh once a paired mesh node is online."
+                    : "Tap Pair in the top-right corner to import an epsilon-pair://v2# bundle."
             )
             .font(.subheadline)
             .foregroundStyle(Theme.textSecondary)
-            .multilineTextAlignment(.center)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 48)
+        .padding(Theme.Spacing.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .companionCard()
     }
 }
 

@@ -11,39 +11,71 @@
 //!    SHA-256 `swarm_id_hash` and per-swarm monotonic `seq: u64` (`[D52]`). The server holds
 //!    zero decryption keys and observes zero plaintext.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(feature = "server")]
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "server")]
 use std::convert::Infallible;
+#[cfg(feature = "server")]
 use std::fmt;
+#[cfg(feature = "server")]
 use std::future::Future;
+#[cfg(feature = "server")]
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(feature = "server")]
+use std::net::Ipv4Addr;
+use std::net::{IpAddr, SocketAddr};
+#[cfg(feature = "server")]
 use std::pin::Pin;
+#[cfg(feature = "server")]
 use std::sync::{Arc, RwLock as StdRwLock};
+#[cfg(feature = "server")]
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(feature = "server")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    BusError, BusResult, Clock, EnvelopeCipher, MAX_DIRECT_ADDRS, SignatureSigner,
-    SignatureVerifier, constant_time_eq, decode_base64, encode_base64, hash_swarm_id,
-    open_rendezvous_envelope, rendezvous_aad, seal_rendezvous_envelope, sha256_hex,
-    validate_http_relay_url,
+    BusError, BusResult, EnvelopeCipher, MAX_DIRECT_ADDRS, SignatureSigner, SignatureVerifier,
+    constant_time_eq, decode_base64, encode_base64, hash_swarm_id, open_rendezvous_envelope,
+    rendezvous_aad, seal_rendezvous_envelope, sha256_hex, validate_http_relay_url,
 };
+#[cfg(feature = "server")]
+use crate::{Clock, verify_sealed_contact_write_signature};
+#[cfg(feature = "server")]
 use bytes::Bytes;
-use epsilon_proto::{PeerId, RendezvousEnvelope, SignedPeerEndpointRecord, SwarmId};
-use http::header::{
-    CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+use epsilon_proto::{
+    MAX_CONTACT_BODY_BYTES, MAX_OFFLINE_NOTE_BODY_BYTES, PeerId, RendezvousEnvelope,
+    SealedContactCard, SealedOfflineNote, SequencedOfflineNote, SignedPeerEndpointRecord, SwarmId,
 };
-use http::{HeaderValue, Method, Request, Response, StatusCode};
+#[cfg(feature = "server")]
+use epsilon_proto::{MAX_OFFLINE_NOTES_PER_MAILBOX, MAX_OFFLINE_NOTES_POLL_RESPONSE_BYTES};
+use http::StatusCode;
+use http::header::CONTENT_TYPE;
+#[cfg(feature = "server")]
+use http::header::{CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, X_CONTENT_TYPE_OPTIONS};
+#[cfg(feature = "server")]
+use http::{HeaderValue, Method, Request, Response};
+#[cfg(feature = "server")]
 use http_body_util::{BodyExt, Full};
+#[cfg(feature = "server")]
 use hyper::body::{Body, Incoming};
+#[cfg(feature = "server")]
 use hyper::server::conn::http1;
+#[cfg(feature = "server")]
 use hyper::service::service_fn;
+#[cfg(feature = "server")]
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "server")]
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+#[cfg(feature = "server")]
 use tokio::net::TcpListener;
+#[cfg(feature = "server")]
 use tokio::sync::{Semaphore, watch};
+#[cfg(feature = "server")]
 use tokio::task::{JoinHandle, JoinSet};
+#[cfg(feature = "server")]
 use tracing::{debug, warn};
 use url::{Host, Url};
 
@@ -99,7 +131,7 @@ pub fn mesh_offline_inbox_bucket_hash(ca_pubkey_hex: &str, target_peer: &PeerId)
 }
 
 /// Sign a [`SignedPeerEndpointRecord`] ContactCard with `signer` (`[D52]`, `PR-08`, ADR 0024).
-pub fn sign_contact_card(
+pub fn sign_contact_card_v1(
     signer: &Ed25519KeyPair,
     endpoint_epoch_ms: u64,
     direct_addrs: Vec<String>,
@@ -203,7 +235,7 @@ fn open_opaque_bucket_envelope(
 /// [`RendezvousEnvelope`] addressed to the opaque mesh contact bucket (`[D52]`, ADR 0024).
 ///
 /// The rendezvous server sees ZERO plaintext peer IDs, IPs, relay URLs, or CA keys.
-pub fn seal_contact_card(
+pub fn seal_contact_card_v1(
     key: &SwarmKey,
     ca_pubkey_hex: &str,
     record: &SignedPeerEndpointRecord,
@@ -230,7 +262,7 @@ pub fn seal_contact_card(
 
 /// Decrypt a zero-knowledge ContactCard [`RendezvousEnvelope`] and strictly verify the inner
 /// [`SignedPeerEndpointRecord`] Ed25519 signature and address bounds fail-closed (`[D52]`, ADR 0024).
-pub fn open_contact_card(
+pub fn open_contact_card_v1(
     key: &SwarmKey,
     expected_ca_pubkey_hex: &str,
     env: &RendezvousEnvelope,
@@ -426,7 +458,7 @@ impl SignedOfflineNote {
 
 /// Seal a verified [`SignedOfflineNote`] into a zero-knowledge AEAD-encrypted [`RendezvousEnvelope`]
 /// addressed to `target_peer`'s opaque offline inbox bucket (`[D52]`, ADR 0024).
-pub fn seal_offline_note(
+pub fn seal_offline_note_v1(
     key: &SwarmKey,
     ca_pubkey_hex: &str,
     target_peer: &PeerId,
@@ -455,7 +487,7 @@ pub fn seal_offline_note(
 
 /// Decrypt a zero-knowledge [`SignedOfflineNote`] [`RendezvousEnvelope`] and strictly verify the
 /// inner Ed25519 signature fail-closed (`[D52]`, ADR 0024).
-pub fn open_offline_note(
+pub fn open_offline_note_v1(
     key: &SwarmKey,
     expected_ca_pubkey_hex: &str,
     expected_target_peer: &PeerId,
@@ -544,6 +576,12 @@ pub const MAX_ENVELOPE_CIPHERTEXT_BYTES: usize = 192 * 1024;
 /// Default maximum number of distinct swarm buckets tracked by [`RendezvousServer`].
 pub const DEFAULT_MAX_SWARMS: usize = 1024;
 
+/// Default maximum number of `/v2` contact slots tracked simultaneously by [`RendezvousServer`].
+pub const DEFAULT_MAX_CONTACT_SLOTS: usize = 4096;
+
+/// Default maximum number of `/v2` offline-note mailboxes tracked simultaneously by [`RendezvousServer`].
+pub const DEFAULT_MAX_NOTE_MAILBOXES: usize = 4096;
+
 /// Default maximum number of active peer announcements retained per swarm.
 pub const DEFAULT_MAX_PEERS_PER_SWARM: usize = 256;
 
@@ -570,7 +608,9 @@ pub const DEFAULT_CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_CLIENT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 const MAX_SWARM_ID_LEN: usize = 128;
+#[cfg(feature = "server")]
 const SHUTDOWN_CONN_GRACE: Duration = Duration::from_secs(2);
+#[cfg(feature = "server")]
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Validate that `swarm_id_hash` is strictly 64 lowercase hexadecimal characters (SHA-256 hex).
@@ -578,6 +618,26 @@ pub fn validate_swarm_id_hash(swarm_id_hash: &str) -> BusResult<()> {
     if !is_strict_64_lower_hex(swarm_id_hash) {
         return Err(BusError::InvalidEntry(
             "invalid swarm_id_hash: must be exactly 64 lowercase hex characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that a `/v2` contact `slot_id` is strictly 64 lowercase hexadecimal characters.
+pub fn validate_contact_slot_id(slot_id: &str) -> BusResult<()> {
+    if !is_strict_64_lower_hex(slot_id) {
+        return Err(BusError::InvalidEntry(
+            "invalid slot_id: must be exactly 64 lowercase hex characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that a `/v2` offline-note `mailbox_id` is strictly 64 lowercase hexadecimal characters.
+pub fn validate_note_mailbox_id(mailbox_id: &str) -> BusResult<()> {
+    if !is_strict_64_lower_hex(mailbox_id) {
+        return Err(BusError::InvalidEntry(
+            "invalid mailbox_id: must be exactly 64 lowercase hex characters".to_owned(),
         ));
     }
     Ok(())
@@ -832,12 +892,42 @@ pub struct EnvelopePollResponse {
     pub envelopes: Vec<SequencedRendezvousEnvelope>,
 }
 
+/// Response body for `GET /v2/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthV2Response {
+    pub ok: bool,
+    pub version: u32,
+}
+
+/// Response body for `GET /v2/contacts/{slot_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactCardGetResponse {
+    pub card: SealedContactCard,
+}
+
+/// Response body for `POST /v2/notes/{mailbox_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostOfflineNoteResponse {
+    pub seq: u64,
+}
+
+/// Response body for `GET /v2/notes/{mailbox_id}?after_seq=<N>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfflineNotesPollResponse {
+    pub notes: Vec<SequencedOfflineNote>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ErrorResponse {
     error: String,
 }
 
 /// Configuration for [`RendezvousServer`].
+#[cfg(feature = "server")]
 #[derive(Clone)]
 pub struct RendezvousServerConfig {
     pub bind_addr: SocketAddr,
@@ -847,11 +937,16 @@ pub struct RendezvousServerConfig {
     pub max_swarms: usize,
     pub max_peers_per_swarm: usize,
     pub max_envelopes_per_swarm: usize,
+    pub max_contact_slots: usize,
+    pub max_note_mailboxes: usize,
+    pub max_notes_per_mailbox: usize,
+    pub max_notes_poll_response_bytes: usize,
     pub max_concurrent_connections: usize,
     pub request_timeout: Duration,
     pub clock: Option<Arc<dyn Clock>>,
 }
 
+#[cfg(feature = "server")]
 impl fmt::Debug for RendezvousServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RendezvousServerConfig")
@@ -865,6 +960,13 @@ impl fmt::Debug for RendezvousServerConfig {
             .field("max_swarms", &self.max_swarms)
             .field("max_peers_per_swarm", &self.max_peers_per_swarm)
             .field("max_envelopes_per_swarm", &self.max_envelopes_per_swarm)
+            .field("max_contact_slots", &self.max_contact_slots)
+            .field("max_note_mailboxes", &self.max_note_mailboxes)
+            .field("max_notes_per_mailbox", &self.max_notes_per_mailbox)
+            .field(
+                "max_notes_poll_response_bytes",
+                &self.max_notes_poll_response_bytes,
+            )
             .field(
                 "max_concurrent_connections",
                 &self.max_concurrent_connections,
@@ -875,6 +977,7 @@ impl fmt::Debug for RendezvousServerConfig {
     }
 }
 
+#[cfg(feature = "server")]
 impl Default for RendezvousServerConfig {
     fn default() -> Self {
         Self {
@@ -885,6 +988,10 @@ impl Default for RendezvousServerConfig {
             max_swarms: DEFAULT_MAX_SWARMS,
             max_peers_per_swarm: DEFAULT_MAX_PEERS_PER_SWARM,
             max_envelopes_per_swarm: DEFAULT_MAX_ENVELOPES_PER_SWARM,
+            max_contact_slots: DEFAULT_MAX_CONTACT_SLOTS,
+            max_note_mailboxes: DEFAULT_MAX_NOTE_MAILBOXES,
+            max_notes_per_mailbox: MAX_OFFLINE_NOTES_PER_MAILBOX,
+            max_notes_poll_response_bytes: MAX_OFFLINE_NOTES_POLL_RESPONSE_BYTES,
             max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
             request_timeout: DEFAULT_SERVER_REQUEST_TIMEOUT,
             clock: None,
@@ -892,6 +999,7 @@ impl Default for RendezvousServerConfig {
     }
 }
 
+#[cfg(feature = "server")]
 impl RendezvousServerConfig {
     /// Validate server configuration fail-closed before binding.
     pub fn validate(&self) -> BusResult<()> {
@@ -929,6 +1037,26 @@ impl RendezvousServerConfig {
                 "invalid max_envelopes_per_swarm: must be at least 1".to_owned(),
             ));
         }
+        if self.max_contact_slots == 0 {
+            return Err(BusError::InvalidEntry(
+                "invalid max_contact_slots: must be at least 1".to_owned(),
+            ));
+        }
+        if self.max_note_mailboxes == 0 {
+            return Err(BusError::InvalidEntry(
+                "invalid max_note_mailboxes: must be at least 1".to_owned(),
+            ));
+        }
+        if self.max_notes_per_mailbox == 0 {
+            return Err(BusError::InvalidEntry(
+                "invalid max_notes_per_mailbox: must be at least 1".to_owned(),
+            ));
+        }
+        if self.max_notes_poll_response_bytes == 0 {
+            return Err(BusError::InvalidEntry(
+                "invalid max_notes_poll_response_bytes: must be at least 1".to_owned(),
+            ));
+        }
         if self.max_concurrent_connections == 0 {
             return Err(BusError::InvalidEntry(
                 "invalid max_concurrent_connections: must be at least 1".to_owned(),
@@ -943,6 +1071,7 @@ impl RendezvousServerConfig {
     }
 }
 
+#[cfg(feature = "server")]
 #[derive(Debug, Default, Serialize)]
 struct SwarmBucket {
     peers: BTreeMap<PeerId, PeerAnnouncement>,
@@ -950,11 +1079,36 @@ struct SwarmBucket {
     envelopes: VecDeque<SequencedRendezvousEnvelope>,
 }
 
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Serialize)]
+struct StoredContactSlot {
+    card: SealedContactCard,
+    expires_at_ms: u64,
+}
+
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Serialize)]
+struct StoredOfflineNote {
+    note: SequencedOfflineNote,
+    expires_at_ms: u64,
+}
+
+#[cfg(feature = "server")]
+#[derive(Debug, Default, Serialize)]
+struct OfflineNoteMailbox {
+    next_seq: u64,
+    notes: VecDeque<StoredOfflineNote>,
+}
+
+#[cfg(feature = "server")]
 #[derive(Debug, Default, Serialize)]
 struct RendezvousStore {
     swarms: BTreeMap<String, SwarmBucket>,
+    contact_slots: BTreeMap<String, StoredContactSlot>,
+    note_mailboxes: BTreeMap<String, OfflineNoteMailbox>,
 }
 
+#[cfg(feature = "server")]
 impl RendezvousStore {
     fn prune_expired_peers_for_swarm(&mut self, swarm_id_hash: &str, now_ms: u64) {
         let should_remove = if let Some(bucket) = self.swarms.get_mut(swarm_id_hash) {
@@ -974,13 +1128,47 @@ impl RendezvousStore {
             !(bucket.peers.is_empty() && bucket.envelopes.is_empty() && bucket.next_seq == 0)
         });
     }
+
+    fn prune_expired_contact_slot(&mut self, slot_id: &str, now_ms: u64) {
+        if let Some(existing) = self.contact_slots.get(slot_id)
+            && now_ms >= existing.expires_at_ms
+        {
+            self.contact_slots.remove(slot_id);
+        }
+    }
+
+    fn prune_all_expired_contact_slots(&mut self, now_ms: u64) {
+        self.contact_slots
+            .retain(|_, slot| now_ms < slot.expires_at_ms);
+    }
+
+    fn prune_expired_notes_for_mailbox(&mut self, mailbox_id: &str, now_ms: u64) {
+        let should_remove = if let Some(mb) = self.note_mailboxes.get_mut(mailbox_id) {
+            mb.notes.retain(|entry| now_ms < entry.expires_at_ms);
+            mb.notes.is_empty() && mb.next_seq == 0
+        } else {
+            false
+        };
+        if should_remove {
+            self.note_mailboxes.remove(mailbox_id);
+        }
+    }
+
+    fn prune_all_expired_note_mailboxes(&mut self, now_ms: u64) {
+        self.note_mailboxes.retain(|_, mb| {
+            mb.notes.retain(|entry| now_ms < entry.expires_at_ms);
+            !(mb.notes.is_empty() && mb.next_seq == 0)
+        });
+    }
 }
 
+#[cfg(feature = "server")]
 struct ServerSharedState {
     config: RendezvousServerConfig,
     store: StdRwLock<RendezvousStore>,
 }
 
+#[cfg(feature = "server")]
 impl ServerSharedState {
     fn now_ms(&self) -> u64 {
         if let Some(ref clock) = self.config.clock {
@@ -994,6 +1182,7 @@ impl ServerSharedState {
 }
 
 /// Lightweight zero-knowledge async HTTP/1.1 JSON rendezvous server (`[D49]`, `[D52]`, ADR 0016).
+#[cfg(feature = "server")]
 pub struct RendezvousServer {
     bound_addr: SocketAddr,
     shared: Arc<ServerSharedState>,
@@ -1001,6 +1190,7 @@ pub struct RendezvousServer {
     accept_task: Option<JoinHandle<()>>,
 }
 
+#[cfg(feature = "server")]
 impl fmt::Debug for RendezvousServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RendezvousServer")
@@ -1009,6 +1199,7 @@ impl fmt::Debug for RendezvousServer {
     }
 }
 
+#[cfg(feature = "server")]
 impl RendezvousServer {
     /// Validate `config`, bind the TCP listener, and start serving rendezvous requests.
     pub async fn bind(config: RendezvousServerConfig) -> BusResult<Self> {
@@ -1161,6 +1352,24 @@ impl RendezvousServer {
                 }
             }
         }
+        for slot in store.contact_slots.values() {
+            if let Ok(nonce) = decode_base64(&slot.card.nonce_b64) {
+                raw.extend_from_slice(&nonce);
+            }
+            if let Ok(ct) = decode_base64(&slot.card.ciphertext_b64) {
+                raw.extend_from_slice(&ct);
+            }
+        }
+        for mailbox in store.note_mailboxes.values() {
+            for stored in &mailbox.notes {
+                if let Ok(nonce) = decode_base64(&stored.note.envelope.nonce_b64) {
+                    raw.extend_from_slice(&nonce);
+                }
+                if let Ok(ct) = decode_base64(&stored.note.envelope.ciphertext_b64) {
+                    raw.extend_from_slice(&ct);
+                }
+            }
+        }
         raw
     }
 
@@ -1174,6 +1383,7 @@ impl RendezvousServer {
     }
 }
 
+#[cfg(feature = "server")]
 impl Drop for RendezvousServer {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
@@ -1186,12 +1396,14 @@ impl Drop for RendezvousServer {
 /// Stream wrapper enforcing a bounded write-progress timeout on every `AsyncWrite` operation
 /// (`poll_write`, `poll_write_vectored`, `poll_flush`, `poll_shutdown`) while passing reads
 /// straight through, preventing slow-reader peers from pinning connection permits indefinitely.
+#[cfg(feature = "server")]
 struct WriteTimeoutStream<S> {
     inner: S,
     timeout: Duration,
     write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
+#[cfg(feature = "server")]
 impl<S> WriteTimeoutStream<S> {
     fn new(inner: S, timeout: Duration) -> Self {
         Self {
@@ -1228,6 +1440,7 @@ impl<S> WriteTimeoutStream<S> {
     }
 }
 
+#[cfg(feature = "server")]
 impl<S: AsyncRead + Unpin> AsyncRead for WriteTimeoutStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -1238,6 +1451,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for WriteTimeoutStream<S> {
     }
 }
 
+#[cfg(feature = "server")]
 impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -1276,15 +1490,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutStream<S> {
     }
 }
 
+#[cfg(feature = "server")]
 async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|shutting_down| *shutting_down).await;
 }
 
+#[cfg(feature = "server")]
 struct HttpApiError {
     status: StatusCode,
     message: String,
 }
 
+#[cfg(feature = "server")]
 impl HttpApiError {
     fn bad_request(message: impl Into<String>) -> Self {
         Self {
@@ -1296,6 +1513,20 @@ impl HttpApiError {
     fn unauthorized(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
+            message: message.into(),
+        }
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
             message: message.into(),
         }
     }
@@ -1336,6 +1567,7 @@ impl HttpApiError {
     }
 }
 
+#[cfg(feature = "server")]
 async fn handle_http_request(
     req: Request<Incoming>,
     shared: Arc<ServerSharedState>,
@@ -1343,6 +1575,47 @@ async fn handle_http_request(
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(str::to_owned);
+
+    if path == "/v2/health" {
+        if method != Method::GET {
+            return error_json_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        return json_response(
+            StatusCode::OK,
+            &HealthV2Response {
+                ok: true,
+                version: 2,
+            },
+        );
+    }
+
+    if let Some(slot_id) = path.strip_prefix("/v2/contacts/") {
+        return match method {
+            Method::PUT => match handle_put_contact_card(slot_id, req, &shared).await {
+                Ok(()) => json_response(StatusCode::OK, &HealthResponse { ok: true }),
+                Err(err) => error_json_response(err.status, &err.message),
+            },
+            Method::GET => match handle_get_contact_card(slot_id, &shared) {
+                Ok(resp) => json_response(StatusCode::OK, &resp),
+                Err(err) => error_json_response(err.status, &err.message),
+            },
+            _ => error_json_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        };
+    }
+
+    if let Some(mailbox_id) = path.strip_prefix("/v2/notes/") {
+        return match method {
+            Method::POST => match handle_post_offline_note(mailbox_id, req, &shared).await {
+                Ok(resp) => json_response(StatusCode::OK, &resp),
+                Err(err) => error_json_response(err.status, &err.message),
+            },
+            Method::GET => match handle_get_offline_notes(mailbox_id, query.as_deref(), &shared) {
+                Ok(encoded) => raw_json_response(StatusCode::OK, encoded),
+                Err(err) => error_json_response(err.status, &err.message),
+            },
+            _ => error_json_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        };
+    }
 
     if path == "/v1/health" {
         if method != Method::GET {
@@ -1394,6 +1667,7 @@ async fn handle_http_request(
     error_json_response(StatusCode::NOT_FOUND, "not found")
 }
 
+#[cfg(feature = "server")]
 async fn read_bounded_request_body(
     req: Request<Incoming>,
     max_bytes: usize,
@@ -1445,6 +1719,7 @@ async fn read_bounded_request_body(
         .map_err(|_| HttpApiError::request_timeout())?
 }
 
+#[cfg(feature = "server")]
 async fn handle_post_peer_announce(
     req: Request<Incoming>,
     shared: &ServerSharedState,
@@ -1508,6 +1783,7 @@ async fn handle_post_peer_announce(
     Ok(())
 }
 
+#[cfg(feature = "server")]
 fn handle_get_peers(
     swarm_id_hash: &str,
     shared: &ServerSharedState,
@@ -1528,6 +1804,7 @@ fn handle_get_peers(
     Ok(PeerDirectoryResponse { peers })
 }
 
+#[cfg(feature = "server")]
 fn validate_server_envelope(
     envelope: &RendezvousEnvelope,
     max_ciphertext_bytes: usize,
@@ -1563,6 +1840,7 @@ fn validate_server_envelope(
     Ok(())
 }
 
+#[cfg(feature = "server")]
 async fn handle_post_envelope(
     req: Request<Incoming>,
     shared: &ServerSharedState,
@@ -1613,6 +1891,7 @@ async fn handle_post_envelope(
     Ok(PostEnvelopeResponse { seq: next_seq })
 }
 
+#[cfg(feature = "server")]
 fn parse_after_seq_query(query: Option<&str>) -> Result<u64, HttpApiError> {
     let Some(q) = query else {
         return Ok(0);
@@ -1651,6 +1930,7 @@ fn parse_after_seq_query(query: Option<&str>) -> Result<u64, HttpApiError> {
     Ok(seen.unwrap_or(0))
 }
 
+#[cfg(feature = "server")]
 fn handle_get_envelopes(
     swarm_id_hash: &str,
     query: Option<&str>,
@@ -1706,6 +1986,215 @@ fn handle_get_envelopes(
     Ok(out)
 }
 
+#[cfg(feature = "server")]
+async fn handle_put_contact_card(
+    slot_id: &str,
+    req: Request<Incoming>,
+    shared: &ServerSharedState,
+) -> Result<(), HttpApiError> {
+    validate_contact_slot_id(slot_id).map_err(|err| HttpApiError::bad_request(err.to_string()))?;
+    let max_body = shared.config.max_body_bytes.min(MAX_CONTACT_BODY_BYTES);
+    let raw = read_bounded_request_body(req, max_body, shared.config.request_timeout).await?;
+    let card: SealedContactCard = serde_json::from_slice(&raw).map_err(|err| {
+        HttpApiError::bad_request(format!("invalid SealedContactCard JSON: {err}"))
+    })?;
+    if !constant_time_eq(card.slot_id.as_bytes(), slot_id.as_bytes()) {
+        return Err(HttpApiError::bad_request(
+            "SealedContactCard slot_id does not match URL path slot_id",
+        ));
+    }
+    card.validate_structure()
+        .map_err(HttpApiError::bad_request)?;
+    verify_sealed_contact_write_signature(&card, &Ed25519Verifier)
+        .map_err(|err| HttpApiError::unauthorized(err.to_string()))?;
+
+    let server_now_ms = shared.now_ms();
+    let mut store = shared
+        .store
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    store.prune_expired_contact_slot(slot_id, server_now_ms);
+
+    if let Some(existing) = store.contact_slots.get(slot_id) {
+        if !constant_time_eq(
+            existing.card.writer_pubkey_hex.as_bytes(),
+            card.writer_pubkey_hex.as_bytes(),
+        ) {
+            return Err(HttpApiError::forbidden(
+                "contact slot is owned by a different writer_pubkey_hex",
+            ));
+        }
+        if card.updated_at_ms <= existing.card.updated_at_ms {
+            return Err(HttpApiError::conflict(
+                "stale contact card: updated_at_ms must strictly advance",
+            ));
+        }
+    } else if store.contact_slots.len() >= shared.config.max_contact_slots {
+        store.prune_all_expired_contact_slots(server_now_ms);
+        if store.contact_slots.len() >= shared.config.max_contact_slots {
+            return Err(HttpApiError::too_many_requests(
+                "rendezvous server reached maximum contact slot capacity",
+            ));
+        }
+    }
+
+    let expires_at_ms = server_now_ms.saturating_add(card.ttl_ms);
+    store.contact_slots.insert(
+        slot_id.to_owned(),
+        StoredContactSlot {
+            card,
+            expires_at_ms,
+        },
+    );
+    Ok(())
+}
+
+#[cfg(feature = "server")]
+fn handle_get_contact_card(
+    slot_id: &str,
+    shared: &ServerSharedState,
+) -> Result<ContactCardGetResponse, HttpApiError> {
+    validate_contact_slot_id(slot_id).map_err(|err| HttpApiError::bad_request(err.to_string()))?;
+    let server_now_ms = shared.now_ms();
+    let mut store = shared
+        .store
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    store.prune_expired_contact_slot(slot_id, server_now_ms);
+    let Some(existing) = store.contact_slots.get(slot_id) else {
+        return Err(HttpApiError::not_found("contact card not found"));
+    };
+    Ok(ContactCardGetResponse {
+        card: existing.card.clone(),
+    })
+}
+
+#[cfg(feature = "server")]
+async fn handle_post_offline_note(
+    mailbox_id: &str,
+    req: Request<Incoming>,
+    shared: &ServerSharedState,
+) -> Result<PostOfflineNoteResponse, HttpApiError> {
+    validate_note_mailbox_id(mailbox_id)
+        .map_err(|err| HttpApiError::bad_request(err.to_string()))?;
+    let max_body = shared
+        .config
+        .max_body_bytes
+        .min(MAX_OFFLINE_NOTE_BODY_BYTES);
+    let raw = read_bounded_request_body(req, max_body, shared.config.request_timeout).await?;
+    let envelope: SealedOfflineNote = serde_json::from_slice(&raw).map_err(|err| {
+        HttpApiError::bad_request(format!("invalid SealedOfflineNote JSON: {err}"))
+    })?;
+    if !constant_time_eq(envelope.mailbox_id.as_bytes(), mailbox_id.as_bytes()) {
+        return Err(HttpApiError::bad_request(
+            "SealedOfflineNote mailbox_id does not match URL path mailbox_id",
+        ));
+    }
+    envelope
+        .validate_structure()
+        .map_err(HttpApiError::bad_request)?;
+
+    let server_now_ms = shared.now_ms();
+    let mut store = shared
+        .store
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !store.note_mailboxes.contains_key(mailbox_id)
+        && store.note_mailboxes.len() >= shared.config.max_note_mailboxes
+    {
+        store.prune_all_expired_note_mailboxes(server_now_ms);
+        if store.note_mailboxes.len() >= shared.config.max_note_mailboxes {
+            return Err(HttpApiError::too_many_requests(
+                "rendezvous server reached maximum offline note mailbox capacity",
+            ));
+        }
+    }
+
+    let mailbox = store
+        .note_mailboxes
+        .entry(mailbox_id.to_owned())
+        .or_default();
+    mailbox
+        .notes
+        .retain(|entry| server_now_ms < entry.expires_at_ms);
+
+    let next_seq = mailbox.next_seq.checked_add(1).ok_or_else(|| {
+        HttpApiError::service_unavailable("mailbox offline note sequence counter exhausted")
+    })?;
+    mailbox.next_seq = next_seq;
+    while mailbox.notes.len() >= shared.config.max_notes_per_mailbox {
+        mailbox.notes.pop_front();
+    }
+    let expires_at_ms = server_now_ms.saturating_add(envelope.ttl_ms);
+    mailbox.notes.push_back(StoredOfflineNote {
+        note: SequencedOfflineNote {
+            seq: next_seq,
+            envelope,
+        },
+        expires_at_ms,
+    });
+    Ok(PostOfflineNoteResponse { seq: next_seq })
+}
+
+#[cfg(feature = "server")]
+fn handle_get_offline_notes(
+    mailbox_id: &str,
+    query: Option<&str>,
+    shared: &ServerSharedState,
+) -> Result<Vec<u8>, HttpApiError> {
+    validate_note_mailbox_id(mailbox_id)
+        .map_err(|err| HttpApiError::bad_request(err.to_string()))?;
+    let after_seq = parse_after_seq_query(query)?;
+    let max_bytes = shared.config.max_notes_poll_response_bytes;
+    let server_now_ms = shared.now_ms();
+
+    let mut store = shared
+        .store
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    store.prune_expired_notes_for_mailbox(mailbox_id, server_now_ms);
+
+    const PREFIX: &[u8] = br#"{"notes":["#;
+    const SUFFIX: &[u8] = b"]}";
+
+    let mut out = Vec::with_capacity(PREFIX.len() + SUFFIX.len());
+    out.extend_from_slice(PREFIX);
+
+    if let Some(mailbox) = store.note_mailboxes.get(mailbox_id) {
+        let mut scratch = Vec::new();
+        for (included, stored) in mailbox
+            .notes
+            .iter()
+            .filter(|entry| entry.note.seq > after_seq && server_now_ms < entry.expires_at_ms)
+            .enumerate()
+        {
+            scratch.clear();
+            serde_json::to_writer(&mut scratch, &stored.note).map_err(|err| HttpApiError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: format!("failed to serialize offline notes response: {err}"),
+            })?;
+            // Always include at least one matching note for forward progress, then stop before
+            // exceeding `max_notes_poll_response_bytes`.
+            if included > 0 {
+                let projected_len = out
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(scratch.len())
+                    .saturating_add(SUFFIX.len());
+                if projected_len > max_bytes {
+                    break;
+                }
+                out.push(b',');
+            }
+            out.extend_from_slice(&scratch);
+        }
+    }
+
+    out.extend_from_slice(SUFFIX);
+    Ok(out)
+}
+
+#[cfg(feature = "server")]
 fn raw_json_response(status: StatusCode, encoded: Vec<u8>) -> Response<Full<Bytes>> {
     let mut resp = Response::new(Full::new(Bytes::from(encoded)));
     *resp.status_mut() = status;
@@ -1716,12 +2205,14 @@ fn raw_json_response(status: StatusCode, encoded: Vec<u8>) -> Response<Full<Byte
     resp
 }
 
+#[cfg(feature = "server")]
 fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
     let encoded = serde_json::to_vec(body)
         .unwrap_or_else(|_| br#"{"error":"internal serialization error"}"#.to_vec());
     raw_json_response(status, encoded)
 }
 
+#[cfg(feature = "server")]
 fn error_json_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
     let mut resp = json_response(
         status,
@@ -2139,6 +2630,144 @@ impl RendezvousClient {
         Ok(parsed.seq)
     }
 
+    /// Query `GET /v2/health` on the rendezvous server and return the advertised protocol version.
+    pub async fn health_v2(&self) -> BusResult<u32> {
+        let url = format!("{}/v2/health", self.base_url);
+        let resp =
+            self.http.get(&url).send().await.map_err(|err| {
+                BusError::Io(format!("rendezvous v2 health request failed: {err}"))
+            })?;
+        let status = resp.status();
+        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
+        ensure_success_status(status, &bytes, "health_v2")?;
+        let parsed: HealthV2Response = serde_json::from_slice(&bytes).map_err(|err| {
+            BusError::InvalidState(format!("invalid rendezvous v2 health JSON: {err}"))
+        })?;
+        if !parsed.ok {
+            return Err(BusError::InvalidState(
+                "rendezvous server returned ok=false for health_v2".to_owned(),
+            ));
+        }
+        Ok(parsed.version)
+    }
+
+    /// Publish a signed, AEAD-sealed [`SealedContactCard`] to `PUT /v2/contacts/{slot_id}`.
+    pub async fn publish_contact_card(&self, sealed: &SealedContactCard) -> BusResult<()> {
+        sealed
+            .validate_structure()
+            .map_err(BusError::InvalidEntry)?;
+        let body = serde_json::to_vec(sealed).map_err(|err| {
+            BusError::InvalidEntry(format!("failed to serialize SealedContactCard: {err}"))
+        })?;
+        if body.len() > MAX_CONTACT_BODY_BYTES {
+            return Err(BusError::InvalidEntry(format!(
+                "serialized SealedContactCard ({} bytes) exceeds maximum {MAX_CONTACT_BODY_BYTES} bytes",
+                body.len()
+            )));
+        }
+        let url = format!("{}/v2/contacts/{}", self.base_url, sealed.slot_id);
+        let resp = self
+            .http
+            .put(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|err| {
+                BusError::Io(format!(
+                    "rendezvous publish_contact_card request failed: {err}"
+                ))
+            })?;
+        let status = resp.status();
+        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
+        ensure_success_status(status, &bytes, "publish_contact_card")?;
+        let parsed: HealthResponse = serde_json::from_slice(&bytes).map_err(|err| {
+            BusError::InvalidState(format!("invalid publish_contact_card response JSON: {err}"))
+        })?;
+        if !parsed.ok {
+            return Err(BusError::InvalidState(
+                "rendezvous server returned ok=false for publish_contact_card".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fetch an opaque [`SealedContactCard`] from `GET /v2/contacts/{slot_id}`.
+    ///
+    /// Returns `Ok(None)` on `404 Not Found`. Fails closed if the returned envelope is
+    /// structurally invalid or targets a different `slot_id`.
+    pub async fn fetch_contact_card(&self, slot_id: &str) -> BusResult<Option<SealedContactCard>> {
+        validate_contact_slot_id(slot_id)?;
+        let url = format!("{}/v2/contacts/{slot_id}", self.base_url);
+        let resp = self.http.get(&url).send().await.map_err(|err| {
+            BusError::Io(format!(
+                "rendezvous fetch_contact_card request failed: {err}"
+            ))
+        })?;
+        let status = resp.status();
+        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        ensure_success_status(status, &bytes, "fetch_contact_card")?;
+        let parsed: ContactCardGetResponse = serde_json::from_slice(&bytes).map_err(|err| {
+            BusError::InvalidState(format!("invalid fetch_contact_card response JSON: {err}"))
+        })?;
+        parsed
+            .card
+            .validate_structure()
+            .map_err(BusError::InvalidState)?;
+        if !constant_time_eq(parsed.card.slot_id.as_bytes(), slot_id.as_bytes()) {
+            return Err(BusError::InvalidState(
+                "rendezvous server returned SealedContactCard for mismatched slot_id".to_owned(),
+            ));
+        }
+        Ok(Some(parsed.card))
+    }
+
+    /// Post an AEAD-sealed [`SealedOfflineNote`] to `POST /v2/notes/{mailbox_id}`.
+    ///
+    /// Returns the monotonic per-mailbox sequence number assigned by the server (`>= 1`).
+    pub async fn leave_offline_note(&self, sealed: &SealedOfflineNote) -> BusResult<u64> {
+        sealed
+            .validate_structure()
+            .map_err(BusError::InvalidEntry)?;
+        let body = serde_json::to_vec(sealed).map_err(|err| {
+            BusError::InvalidEntry(format!("failed to serialize SealedOfflineNote: {err}"))
+        })?;
+        if body.len() > MAX_OFFLINE_NOTE_BODY_BYTES {
+            return Err(BusError::InvalidEntry(format!(
+                "serialized SealedOfflineNote ({} bytes) exceeds maximum {MAX_OFFLINE_NOTE_BODY_BYTES} bytes",
+                body.len()
+            )));
+        }
+        let url = format!("{}/v2/notes/{}", self.base_url, sealed.mailbox_id);
+        let resp = self
+            .http
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|err| {
+                BusError::Io(format!(
+                    "rendezvous leave_offline_note request failed: {err}"
+                ))
+            })?;
+        let status = resp.status();
+        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
+        ensure_success_status(status, &bytes, "leave_offline_note")?;
+        let parsed: PostOfflineNoteResponse = serde_json::from_slice(&bytes).map_err(|err| {
+            BusError::InvalidState(format!("invalid leave_offline_note response JSON: {err}"))
+        })?;
+        if parsed.seq == 0 {
+            return Err(BusError::InvalidState(
+                "rendezvous server returned invalid offline note sequence number 0".to_owned(),
+            ));
+        }
+        Ok(parsed.seq)
+    }
+
     async fn poll_bucket_envelopes(
         &self,
         bucket_hash: &str,
@@ -2174,20 +2803,20 @@ impl RendezvousClient {
 
     /// Seal and publish a signed ContactCard beacon into the opaque mesh contact bucket
     /// (`[D52]`, ADR 0024).
-    pub async fn publish_contact_card(
+    pub async fn publish_contact_card_v1(
         &self,
         ca_pubkey_hex: &str,
         key: &SwarmKey,
         record: &SignedPeerEndpointRecord,
         nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
     ) -> BusResult<u64> {
-        let env = seal_contact_card(key, ca_pubkey_hex, record, nonce)?;
+        let env = seal_contact_card_v1(key, ca_pubkey_hex, record, nonce)?;
         self.post_raw_envelope(&env).await
     }
 
     /// Fetch, AEAD-open, and Ed25519-verify ContactCard beacons from the opaque mesh contact
     /// bucket (`[D52]`, ADR 0024).
-    pub async fn fetch_contact_cards(
+    pub async fn fetch_contact_cards_v1(
         &self,
         ca_pubkey_hex: &str,
         key: &SwarmKey,
@@ -2202,7 +2831,7 @@ impl RendezvousClient {
         let envelopes = self.poll_bucket_envelopes(&bucket_hash, after_seq).await?;
         let mut out = Vec::with_capacity(envelopes.len());
         for item in envelopes {
-            let record = open_contact_card(key, ca_pubkey_hex, &item.envelope)?;
+            let record = open_contact_card_v1(key, ca_pubkey_hex, &item.envelope)?;
             out.push((item.seq, record));
         }
         Ok(out)
@@ -2210,7 +2839,7 @@ impl RendezvousClient {
 
     /// Seal and drop a signed [`SignedOfflineNote`] into `target_peer`'s opaque offline inbox
     /// bucket (`[D52]`, ADR 0024).
-    pub async fn drop_offline_note(
+    pub async fn drop_offline_note_v1(
         &self,
         ca_pubkey_hex: &str,
         target_peer: &PeerId,
@@ -2218,13 +2847,13 @@ impl RendezvousClient {
         signed_note: &SignedOfflineNote,
         nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
     ) -> BusResult<u64> {
-        let env = seal_offline_note(key, ca_pubkey_hex, target_peer, signed_note, nonce)?;
+        let env = seal_offline_note_v1(key, ca_pubkey_hex, target_peer, signed_note, nonce)?;
         self.post_raw_envelope(&env).await
     }
 
     /// Drain, AEAD-open, and Ed25519-verify [`SignedOfflineNote`]s from `target_peer`'s opaque
     /// offline inbox bucket (`[D52]`, ADR 0024).
-    pub async fn drain_offline_notes(
+    pub async fn drain_offline_notes_v1(
         &self,
         ca_pubkey_hex: &str,
         target_peer: &PeerId,
@@ -2241,10 +2870,57 @@ impl RendezvousClient {
         let envelopes = self.poll_bucket_envelopes(&bucket_hash, after_seq).await?;
         let mut out = Vec::with_capacity(envelopes.len());
         for item in envelopes {
-            let note = open_offline_note(key, ca_pubkey_hex, target_peer, &item.envelope)?;
+            let note = open_offline_note_v1(key, ca_pubkey_hex, target_peer, &item.envelope)?;
             out.push((item.seq, note));
         }
         Ok(out)
+    }
+
+    /// Poll `GET /v2/notes/{mailbox_id}?after_seq={after_seq}` and return sequenced opaque
+    /// [`SequencedOfflineNote`]s after strictly verifying `seq > after_seq`, strictly ascending
+    /// `seq`, matching `mailbox_id`, and structural envelope validity.
+    pub async fn drain_offline_notes(
+        &self,
+        mailbox_id: &str,
+        after_seq: u64,
+    ) -> BusResult<Vec<SequencedOfflineNote>> {
+        validate_note_mailbox_id(mailbox_id)?;
+        let url = format!(
+            "{}/v2/notes/{mailbox_id}?after_seq={after_seq}",
+            self.base_url
+        );
+        let resp = self.http.get(&url).send().await.map_err(|err| {
+            BusError::Io(format!(
+                "rendezvous drain_offline_notes request failed: {err}"
+            ))
+        })?;
+        let status = resp.status();
+        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
+        ensure_success_status(status, &bytes, "drain_offline_notes")?;
+        let parsed: OfflineNotesPollResponse = serde_json::from_slice(&bytes).map_err(|err| {
+            BusError::InvalidState(format!("invalid drain_offline_notes response JSON: {err}"))
+        })?;
+
+        let mut prev_seq = after_seq;
+        for item in &parsed.notes {
+            if item.seq <= prev_seq {
+                return Err(BusError::InvalidState(format!(
+                    "rendezvous server returned non-ascending offline note seq {} (previous={prev_seq})",
+                    item.seq
+                )));
+            }
+            if !constant_time_eq(item.envelope.mailbox_id.as_bytes(), mailbox_id.as_bytes()) {
+                return Err(BusError::InvalidState(
+                    "rendezvous server returned SealedOfflineNote for mismatched mailbox_id"
+                        .to_owned(),
+                ));
+            }
+            item.envelope
+                .validate_structure()
+                .map_err(BusError::InvalidState)?;
+            prev_seq = item.seq;
+        }
+        Ok(parsed.notes)
     }
 }
 
@@ -2457,6 +3133,7 @@ mod tests {
         assert!(RendezvousClient::new("").is_err());
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn after_seq_query_parser_is_strict() {
         assert_eq!(parse_after_seq_query(None).ok(), Some(0));
@@ -2481,6 +3158,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn default_poll_response_budget_is_strictly_below_client_limit_and_validates_nonzero() {
         const { assert!(DEFAULT_MAX_POLL_RESPONSE_BYTES < DEFAULT_CLIENT_MAX_RESPONSE_BYTES) };
@@ -2492,8 +3170,10 @@ mod tests {
         assert!(cfg.validate().is_err());
     }
 
+    #[cfg(feature = "server")]
     struct AlwaysPendingWriter;
 
+    #[cfg(feature = "server")]
     impl AsyncWrite for AlwaysPendingWriter {
         fn poll_write(
             self: Pin<&mut Self>,
@@ -2524,12 +3204,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "server")]
     struct StepStallWriter {
         step_delay: Duration,
         pending_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
         written: Vec<u8>,
     }
 
+    #[cfg(feature = "server")]
     impl StepStallWriter {
         fn new(step_delay: Duration) -> Self {
             Self {
@@ -2540,6 +3222,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "server")]
     impl AsyncWrite for StepStallWriter {
         fn poll_write(
             self: Pin<&mut Self>,
@@ -2568,6 +3251,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "server")]
     #[tokio::test]
     async fn write_timeout_stream_times_out_stalled_ops_and_resets_timer_on_progress() {
         use tokio::io::AsyncWriteExt;
@@ -2610,5 +3294,574 @@ mod tests {
             .expect("progress must reset write timeout");
         s.flush().await.expect("flush");
         assert_eq!(s.inner.written, b"abcdefghijkl");
+    }
+
+    #[cfg(feature = "server")]
+    struct ManualClock(std::sync::atomic::AtomicU64);
+
+    #[cfg(feature = "server")]
+    impl ManualClock {
+        fn new(initial_ms: u64) -> Self {
+            Self(std::sync::atomic::AtomicU64::new(initial_ms))
+        }
+
+        fn set(&self, ms: u64) {
+            self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(feature = "server")]
+    impl Clock for ManualClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn v2_roundtrip_contact_card_and_offline_notes_zero_knowledge_storage_audit() {
+        use epsilon_proto::{
+            ApprovalWakeupHint, ContactCard, OfflineNote, OfflineNotePayload, PendingIntentKind,
+            PendingIntentNote, ProjectSlug, RENDEZVOUS_V2_VERSION, SyncWakeupNote,
+            SyncWakeupReason,
+        };
+
+        use crate::{
+            MeshRendezvousKey, derive_contact_slot_id, derive_contact_slot_writer_seed,
+            derive_note_mailbox_id, open_and_verify_contact_card, open_and_verify_offline_note,
+            seal_contact_card, seal_offline_note, sign_contact_card, sign_offline_note,
+        };
+
+        let now_ms = 1_700_000_000_000u64;
+        let clock = Arc::new(ManualClock::new(now_ms));
+        let server = RendezvousServer::bind(RendezvousServerConfig {
+            clock: Some(clock),
+            ..RendezvousServerConfig::default()
+        })
+        .await
+        .expect("bind v2 server");
+        let client = RendezvousClient::new(&server.base_url()).expect("client");
+
+        // GET /v2/health
+        assert_eq!(client.health_v2().await.expect("health_v2"), 2);
+        // Legacy /v1/health remains intact.
+        assert!(client.health().await.expect("health_v1"));
+
+        let mesh_key = MeshRendezvousKey::from_bytes([0x42; 32]);
+        let ca_kp = Ed25519KeyPair::from_secret_bytes(&[1u8; 32]);
+        let ca_hex = ca_kp.public_key_hex();
+        let node_kp = Ed25519KeyPair::from_secret_bytes(&[2u8; 32]);
+        let phone_kp = Ed25519KeyPair::from_secret_bytes(&[3u8; 32]);
+        let writer_kp = Ed25519KeyPair::from_secret_bytes(&derive_contact_slot_writer_seed(
+            &node_kp.secret_bytes(),
+        ));
+
+        let direct_addr = "198.51.100.77:51820";
+        let relay_url = "https://secret-relay.example.invalid";
+        let card = sign_contact_card(
+            ContactCard {
+                version: RENDEZVOUS_V2_VERSION,
+                peer_id: node_kp.peer_id(),
+                direct_addrs: vec![direct_addr.to_owned()],
+                relay_url: Some(relay_url.to_owned()),
+                ts_ms: now_ms,
+                expires_at_ms: now_ms + 300_000,
+                signature_hex: String::new(),
+            },
+            &node_kp,
+        )
+        .expect("sign contact card");
+        let sealed_card = seal_contact_card(
+            &mesh_key,
+            &ca_hex,
+            &card,
+            &writer_kp.public_key_hex(),
+            &writer_kp,
+            now_ms,
+            300_000,
+            [11u8; CHACHA20_POLY1305_NONCE_LEN],
+        )
+        .expect("seal contact card");
+
+        let slot_id =
+            derive_contact_slot_id(&mesh_key, &ca_hex, &node_kp.peer_id()).expect("slot_id");
+        assert_eq!(
+            client.fetch_contact_card(&slot_id).await.expect("404"),
+            None
+        );
+
+        client
+            .publish_contact_card(&sealed_card)
+            .await
+            .expect("publish contact card");
+        let fetched_card = client
+            .fetch_contact_card(&slot_id)
+            .await
+            .expect("fetch")
+            .expect("present");
+        let opened_card = open_and_verify_contact_card(
+            &mesh_key,
+            &ca_hex,
+            &node_kp.peer_id(),
+            &fetched_card,
+            now_ms + 1_000,
+            &Ed25519Verifier,
+        )
+        .expect("open contact card");
+        assert_eq!(opened_card, card);
+
+        // Leave two OfflineNotes (SyncWakeup with ApprovalWakeupHint + PendingIntent prompt).
+        let note_id_1 = "note-secret-wakeup-001";
+        let approval_id = "appr-secret-99911";
+        let swarm_secret = "swarm-secret-delta";
+        let note_1 = sign_offline_note(
+            OfflineNote {
+                version: RENDEZVOUS_V2_VERSION,
+                note_id: note_id_1.to_owned(),
+                sender_peer: node_kp.peer_id(),
+                recipient_peer: phone_kp.peer_id(),
+                created_at_ms: now_ms,
+                expires_at_ms: now_ms + 600_000,
+                payload: OfflineNotePayload::SyncWakeup(SyncWakeupNote {
+                    reason: SyncWakeupReason::ApprovalPending,
+                    swarm_id: Some(SwarmId::from(swarm_secret)),
+                    project: Some(ProjectSlug::from("epsilon")),
+                    cursor_hint: Some(12),
+                    approval_hint: Some(ApprovalWakeupHint {
+                        approval_id: approval_id.to_owned(),
+                        dispatch_id: "disp-secret-42".to_owned(),
+                        payload_sha256_hex: "aa".repeat(32),
+                        target_peer_id: node_kp.peer_id(),
+                        requester_label: "orcrist-host".to_owned(),
+                        op_summary: "run release check".to_owned(),
+                        expires_at_ms: now_ms + 600_000,
+                    }),
+                }),
+                signature_hex: String::new(),
+            },
+            &node_kp,
+        )
+        .expect("sign wakeup");
+
+        let note_id_2 = "note-secret-intent-002";
+        let prompt_secret = "TOP_SECRET_OFFLINE_PROMPT_TOKEN_8842";
+        let note_2 = sign_offline_note(
+            OfflineNote {
+                version: RENDEZVOUS_V2_VERSION,
+                note_id: note_id_2.to_owned(),
+                sender_peer: phone_kp.peer_id(),
+                recipient_peer: node_kp.peer_id(),
+                created_at_ms: now_ms,
+                expires_at_ms: now_ms + 600_000,
+                payload: OfflineNotePayload::PendingIntent(PendingIntentNote {
+                    intent_id: "intent-secret-77".to_owned(),
+                    project: Some(ProjectSlug::from("epsilon")),
+                    action: PendingIntentKind::UserAgentPrompt {
+                        prompt: prompt_secret.to_owned(),
+                    },
+                }),
+                signature_hex: String::new(),
+            },
+            &phone_kp,
+        )
+        .expect("sign intent");
+
+        let sealed_1 = seal_offline_note(
+            &mesh_key,
+            &ca_hex,
+            &note_1,
+            600_000,
+            [12u8; CHACHA20_POLY1305_NONCE_LEN],
+        )
+        .expect("seal 1");
+        let sealed_2 = seal_offline_note(
+            &mesh_key,
+            &ca_hex,
+            &note_2,
+            600_000,
+            [13u8; CHACHA20_POLY1305_NONCE_LEN],
+        )
+        .expect("seal 2");
+
+        let seq1 = client
+            .leave_offline_note(&sealed_1)
+            .await
+            .expect("leave note 1");
+        let seq2 = client
+            .leave_offline_note(&sealed_2)
+            .await
+            .expect("leave note 2");
+        assert_eq!(seq1, 1);
+        assert_eq!(seq2, 1);
+
+        // Zero-knowledge storage audit: ZERO plaintext identifiers/contents anywhere in server RAM!
+        let raw_storage = server.inspect_raw_storage_bytes();
+        for forbidden in [
+            node_kp.peer_id().as_str().as_bytes(),
+            phone_kp.peer_id().as_str().as_bytes(),
+            direct_addr.as_bytes(),
+            relay_url.as_bytes(),
+            note_id_1.as_bytes(),
+            note_id_2.as_bytes(),
+            approval_id.as_bytes(),
+            prompt_secret.as_bytes(),
+            swarm_secret.as_bytes(),
+        ] {
+            assert!(
+                !contains_subslice(&raw_storage, forbidden),
+                "server raw storage leaked plaintext: {}",
+                String::from_utf8_lossy(forbidden)
+            );
+        }
+
+        // Drain and verify both mailboxes.
+        let phone_mbox =
+            derive_note_mailbox_id(&mesh_key, &ca_hex, &phone_kp.peer_id()).expect("phone mbox");
+        let phone_notes = client
+            .drain_offline_notes(&phone_mbox, 0)
+            .await
+            .expect("drain phone");
+        assert_eq!(phone_notes.len(), 1);
+        assert_eq!(phone_notes[0].seq, 1);
+        let opened_1 = open_and_verify_offline_note(
+            &mesh_key,
+            &ca_hex,
+            &phone_kp.peer_id(),
+            &phone_notes[0].envelope,
+            now_ms + 1_000,
+            &Ed25519Verifier,
+        )
+        .expect("open 1");
+        assert_eq!(opened_1, note_1);
+
+        let node_mbox =
+            derive_note_mailbox_id(&mesh_key, &ca_hex, &node_kp.peer_id()).expect("node mbox");
+        let node_notes = client
+            .drain_offline_notes(&node_mbox, 0)
+            .await
+            .expect("drain node");
+        assert_eq!(node_notes.len(), 1);
+        let opened_2 = open_and_verify_offline_note(
+            &mesh_key,
+            &ca_hex,
+            &node_kp.peer_id(),
+            &node_notes[0].envelope,
+            now_ms + 1_000,
+            &Ed25519Verifier,
+        )
+        .expect("open 2");
+        assert_eq!(opened_2, note_2);
+
+        server.shutdown().await;
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn v2_contact_card_enforces_403_vandalism_409_rollback_and_ttl_expiry() {
+        use epsilon_proto::{ContactCard, RENDEZVOUS_V2_VERSION};
+
+        use crate::{
+            MeshRendezvousKey, derive_contact_slot_id, derive_contact_slot_writer_seed,
+            seal_contact_card, sign_contact_card,
+        };
+
+        let now_ms = 1_700_000_000_000u64;
+        let clock = Arc::new(ManualClock::new(now_ms));
+        let server = RendezvousServer::bind(RendezvousServerConfig {
+            clock: Some(Arc::clone(&clock) as Arc<dyn Clock>),
+            ..RendezvousServerConfig::default()
+        })
+        .await
+        .expect("bind");
+        let client = RendezvousClient::new(&server.base_url()).expect("client");
+
+        let mesh_key = MeshRendezvousKey::from_bytes([0x99; 32]);
+        let ca_hex = Ed25519KeyPair::from_secret_bytes(&[1u8; 32]).public_key_hex();
+        let owner_kp = Ed25519KeyPair::from_secret_bytes(&[2u8; 32]);
+        let writer_kp = Ed25519KeyPair::from_secret_bytes(&derive_contact_slot_writer_seed(
+            &owner_kp.secret_bytes(),
+        ));
+        let vandal_writer_kp = Ed25519KeyPair::from_secret_bytes(&[99u8; 32]);
+
+        let make_card = |ts_ms: u64, port: u16| {
+            sign_contact_card(
+                ContactCard {
+                    version: RENDEZVOUS_V2_VERSION,
+                    peer_id: owner_kp.peer_id(),
+                    direct_addrs: vec![format!("192.0.2.10:{port}")],
+                    relay_url: None,
+                    ts_ms,
+                    expires_at_ms: ts_ms + 10_000,
+                    signature_hex: String::new(),
+                },
+                &owner_kp,
+            )
+            .expect("sign")
+        };
+
+        let c1 = make_card(now_ms, 4001);
+        let s1 = seal_contact_card(
+            &mesh_key,
+            &ca_hex,
+            &c1,
+            &writer_kp.public_key_hex(),
+            &writer_kp,
+            now_ms,
+            10_000,
+            [1u8; 12],
+        )
+        .expect("seal 1");
+        client.publish_contact_card(&s1).await.expect("initial put");
+
+        // Different writer_pubkey_hex on unexpired slot -> 403 Forbidden (anti-vandalism).
+        let vandal_sealed = seal_contact_card(
+            &mesh_key,
+            &ca_hex,
+            &c1,
+            &vandal_writer_kp.public_key_hex(),
+            &vandal_writer_kp,
+            now_ms + 500,
+            10_000,
+            [2u8; 12],
+        )
+        .expect("seal vandal");
+        let err_403 = client
+            .publish_contact_card(&vandal_sealed)
+            .await
+            .expect_err("vandalism must fail");
+        assert!(
+            err_403.to_string().contains("HTTP 403"),
+            "expected HTTP 403, got: {err_403}"
+        );
+
+        // Same writer with equal or older updated_at_ms -> 409 Conflict (anti-rollback).
+        let err_409_eq = client
+            .publish_contact_card(&s1)
+            .await
+            .expect_err("replay must fail");
+        assert!(
+            err_409_eq.to_string().contains("HTTP 409"),
+            "expected HTTP 409 on equal updated_at_ms, got: {err_409_eq}"
+        );
+        let older = seal_contact_card(
+            &mesh_key,
+            &ca_hex,
+            &c1,
+            &writer_kp.public_key_hex(),
+            &writer_kp,
+            now_ms - 1,
+            10_000,
+            [3u8; 12],
+        )
+        .expect("seal older");
+        let err_409_old = client
+            .publish_contact_card(&older)
+            .await
+            .expect_err("rollback must fail");
+        assert!(
+            err_409_old.to_string().contains("HTTP 409"),
+            "expected HTTP 409 on older updated_at_ms, got: {err_409_old}"
+        );
+
+        // Invalid write_sig_hex -> 401 Unauthorized.
+        let mut bad_sig = s1.clone();
+        bad_sig.updated_at_ms = now_ms + 100;
+        bad_sig.write_sig_hex = "00".repeat(64);
+        let err_401 = client
+            .publish_contact_card(&bad_sig)
+            .await
+            .expect_err("bad write_sig must fail");
+        assert!(
+            err_401.to_string().contains("HTTP 401"),
+            "expected HTTP 401, got: {err_401}"
+        );
+
+        // Strictly newer updated_at_ms from same writer succeeds.
+        let c2 = make_card(now_ms + 1_000, 4002);
+        let s2 = seal_contact_card(
+            &mesh_key,
+            &ca_hex,
+            &c2,
+            &writer_kp.public_key_hex(),
+            &writer_kp,
+            now_ms + 1_000,
+            10_000,
+            [4u8; 12],
+        )
+        .expect("seal 2");
+        client
+            .publish_contact_card(&s2)
+            .await
+            .expect("valid update succeeds");
+
+        // Advance server clock past server-assigned TTL expiry -> GET returns None (404).
+        let slot_id =
+            derive_contact_slot_id(&mesh_key, &ca_hex, &owner_kp.peer_id()).expect("slot_id");
+        clock.set(now_ms + 10_000);
+        assert_eq!(
+            client
+                .fetch_contact_card(&slot_id)
+                .await
+                .expect("fetch expired"),
+            None
+        );
+
+        // After expiry, slot can be freshly written again.
+        client
+            .publish_contact_card(&vandal_sealed)
+            .await
+            .expect("slot reclaimed after expiry");
+
+        server.shutdown().await;
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn v2_offline_notes_enforce_fifo_bound_ttl_expiry_and_cursor_pagination() {
+        use epsilon_proto::{
+            MAX_OFFLINE_NOTES_PER_MAILBOX, OfflineNote, OfflineNotePayload, RENDEZVOUS_V2_VERSION,
+            SyncWakeupNote, SyncWakeupReason,
+        };
+
+        use crate::{
+            MeshRendezvousKey, derive_note_mailbox_id, seal_offline_note, sign_offline_note,
+        };
+
+        let now_ms = 1_700_000_000_000u64;
+        let clock = Arc::new(ManualClock::new(now_ms));
+        let server = RendezvousServer::bind(RendezvousServerConfig {
+            clock: Some(Arc::clone(&clock) as Arc<dyn Clock>),
+            ..RendezvousServerConfig::default()
+        })
+        .await
+        .expect("bind");
+        let client = RendezvousClient::new(&server.base_url()).expect("client");
+
+        let mesh_key = MeshRendezvousKey::from_bytes([0xab; 32]);
+        let ca_hex = Ed25519KeyPair::from_secret_bytes(&[1u8; 32]).public_key_hex();
+        let sender_kp = Ed25519KeyPair::from_secret_bytes(&[2u8; 32]);
+        let recipient_kp = Ed25519KeyPair::from_secret_bytes(&[3u8; 32]);
+        let mailbox_id =
+            derive_note_mailbox_id(&mesh_key, &ca_hex, &recipient_kp.peer_id()).expect("mbox");
+
+        // Post 135 notes (> MAX_OFFLINE_NOTES_PER_MAILBOX = 128) and verify FIFO cap.
+        let total = MAX_OFFLINE_NOTES_PER_MAILBOX + 7;
+        for idx in 1..=total {
+            let note = sign_offline_note(
+                OfflineNote {
+                    version: RENDEZVOUS_V2_VERSION,
+                    note_id: format!("n-{idx}"),
+                    sender_peer: sender_kp.peer_id(),
+                    recipient_peer: recipient_kp.peer_id(),
+                    created_at_ms: now_ms,
+                    expires_at_ms: now_ms + 30_000,
+                    payload: OfflineNotePayload::SyncWakeup(SyncWakeupNote {
+                        reason: SyncWakeupReason::BoardSync,
+                        swarm_id: None,
+                        project: None,
+                        cursor_hint: Some(idx as u64),
+                        approval_hint: None,
+                    }),
+                    signature_hex: String::new(),
+                },
+                &sender_kp,
+            )
+            .expect("sign");
+            let mut nonce = [0u8; 12];
+            nonce[..8].copy_from_slice(&(idx as u64).to_be_bytes());
+            let sealed = seal_offline_note(&mesh_key, &ca_hex, &note, 30_000, nonce).expect("seal");
+            let seq = client.leave_offline_note(&sealed).await.expect("post");
+            assert_eq!(seq, idx as u64);
+        }
+
+        // Drain all available notes: must retain strictly the newest 128 (seq 8..=135).
+        let drained = client
+            .drain_offline_notes(&mailbox_id, 0)
+            .await
+            .expect("drain all");
+        assert_eq!(drained.len(), MAX_OFFLINE_NOTES_PER_MAILBOX);
+        assert_eq!(drained.first().expect("first").seq, 8);
+        assert_eq!(drained.last().expect("last").seq, total as u64);
+
+        // Cursor pagination via after_seq.
+        let tail = client
+            .drain_offline_notes(&mailbox_id, (total - 3) as u64)
+            .await
+            .expect("drain tail");
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail[0].seq, (total - 2) as u64);
+        assert_eq!(tail[2].seq, total as u64);
+
+        // Advance server clock past TTL -> mailbox drains empty.
+        clock.set(now_ms + 30_000);
+        let expired = client
+            .drain_offline_notes(&mailbox_id, 0)
+            .await
+            .expect("drain expired");
+        assert!(expired.is_empty());
+
+        server.shutdown().await;
+
+        // Verify poll response byte budget bounds returned page size and advances cursor cleanly.
+        let budget_server = RendezvousServer::bind(RendezvousServerConfig {
+            clock: Some(Arc::new(ManualClock::new(now_ms))),
+            max_notes_poll_response_bytes: 900,
+            ..RendezvousServerConfig::default()
+        })
+        .await
+        .expect("bind budget server");
+        let budget_client = RendezvousClient::new(&budget_server.base_url()).expect("client");
+        for idx in 1..=5u64 {
+            let note = sign_offline_note(
+                OfflineNote {
+                    version: RENDEZVOUS_V2_VERSION,
+                    note_id: format!("p-{idx}"),
+                    sender_peer: sender_kp.peer_id(),
+                    recipient_peer: recipient_kp.peer_id(),
+                    created_at_ms: now_ms,
+                    expires_at_ms: now_ms + 30_000,
+                    payload: OfflineNotePayload::SyncWakeup(SyncWakeupNote {
+                        reason: SyncWakeupReason::PeerOnline,
+                        swarm_id: None,
+                        project: None,
+                        cursor_hint: Some(idx),
+                        approval_hint: None,
+                    }),
+                    signature_hex: String::new(),
+                },
+                &sender_kp,
+            )
+            .expect("sign");
+            let mut nonce = [0u8; 12];
+            nonce[..8].copy_from_slice(&idx.to_be_bytes());
+            let sealed = seal_offline_note(&mesh_key, &ca_hex, &note, 30_000, nonce).expect("seal");
+            budget_client
+                .leave_offline_note(&sealed)
+                .await
+                .expect("post");
+        }
+        let mut cursor = 0u64;
+        let mut collected = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            let page = budget_client
+                .drain_offline_notes(&mailbox_id, cursor)
+                .await
+                .expect("drain page");
+            if page.is_empty() {
+                break;
+            }
+            pages += 1;
+            cursor = page.last().expect("non-empty").seq;
+            collected.extend(page.into_iter().map(|n| n.seq));
+        }
+        assert!(pages >= 2, "expected multiple bounded pages, got {pages}");
+        assert_eq!(collected, vec![1, 2, 3, 4, 5]);
+        budget_server.shutdown().await;
     }
 }

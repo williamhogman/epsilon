@@ -12,23 +12,14 @@ struct EpsilonCompanionApp: App {
                     store.start()
                 }
                 .onChange(of: scenePhase) { _, phase in
-                    switch phase {
-                    case .active:
-                        if store.isPaired {
-                            store.startEventStream()
-                        }
-                    case .background:
-                        store.stop()
-                    default:
-                        break
-                    }
+                    store.handleScenePhase(phase)
                 }
         }
     }
 }
 
-/// Strictly 3-tab app shell (`Inbox`, `CoS`, `Pulse`) with connection toolbar button
-/// and dismissible `PairDeviceView` sheet (`[D72]`, `[D81]`).
+/// Strictly 3-tab app shell (`Inbox`, `Chat`, `Pulse`) with honest transport telemetry
+/// toolbar button and dismissible `ConnectionSheetView` (`[D72]`, `[D81]`, ADR 0024).
 struct RootTabView: View {
     @Bindable var store: CompanionStore
 
@@ -43,7 +34,7 @@ struct RootTabView: View {
 
             ChiefOfStaffView(store: store)
                 .tabItem {
-                    Label("CoS", systemImage: "bubble.left.and.bubble.right.fill")
+                    Label("Chat", systemImage: "bubble.left.and.bubble.right.fill")
                 }
                 .tag(CompanionTab.cos)
 
@@ -57,8 +48,8 @@ struct RootTabView: View {
         .onChange(of: store.selectedTab) { _, _ in
             store.triggerSelectionHaptic()
         }
-        .sheet(isPresented: $store.isPairingSheetPresented) {
-            PairDeviceView(store: store)
+        .sheet(isPresented: $store.isConnectionSheetPresented) {
+            ConnectionSheetView(store: store)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
@@ -69,60 +60,81 @@ struct RootTabView: View {
     }
 }
 
-/// Shared top-right toolbar connection status button opening `PairDeviceView`.
+/// Honest top-right toolbar connection button reflecting active node's real `NodeTransportStatus`:
+/// - Direct QUIC: green dot
+/// - Relay QUIC: blue dot
+/// - Dialing / Resolving: amber pulsing dot (respecting `accessibilityReduceMotion`)
+/// - Offline Note: amber hollow ring
+/// - Revoked: red dot
+/// - Offline / Pair: gray dot
 struct ConnectionToolbarButton: View {
-    let state: ConnectionState
+    let status: NodeTransportStatus
     let action: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isPulsing = false
 
-    private var dotColor: Color {
-        switch state {
-        case .connected: return Theme.statusOnline
-        case .reconnecting: return Theme.statusWarn
-        case .offline, .unpaired: return Theme.statusOffline
+    private var indicatorColor: Color {
+        switch status {
+        case .directQuic: return Theme.statusOnline
+        case .relayQuic: return Theme.accent
+        case .connecting: return Theme.statusWarn
+        case .offlineNote: return Theme.statusWarn
+        case .revoked: return Theme.statusError
+        case .disconnected, .unpaired: return Theme.statusOffline
         }
     }
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: Theme.Spacing.xs) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 8, height: 8)
-                    .opacity(shouldPulse && isPulsing ? 0.45 : 1.0)
-                    .animation(
-                        shouldPulse
-                            ? .easeInOut(duration: 1.1).repeatForever(autoreverses: true)
-                            : nil,
-                        value: isPulsing
-                    )
-                Text(state.shortLabel)
+                indicatorGlyph
+                Text(status.toolbarCompactLabel)
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(Theme.textSecondary)
+                    .foregroundStyle(status.isRevoked ? Theme.statusError : Theme.textSecondary)
             }
             .padding(.horizontal, Theme.Spacing.sm)
             .padding(.vertical, 6)
-            .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+            .companionCapsule(
+                fill: status.isRevoked ? Theme.statusErrorSoft : Theme.bgSubtle,
+                borderColor: status.isRevoked ? Theme.statusError.opacity(0.35) : Theme.borderSubtle
+            )
             .frame(minWidth: Theme.minTapTarget, minHeight: Theme.minTapTarget)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Connection: \(state.accessibilityLabel)")
-        .accessibilityHint("Opens device pairing and identity details.")
+        .accessibilityLabel("Connection: \(status.accessibilityLabel)")
+        .accessibilityHint("Opens Personal Mesh connection telemetry and device pairing.")
         .onAppear {
-            if shouldPulse {
-                isPulsing = true
-            }
+            isPulsing = shouldPulse
         }
-        .onChange(of: state) { _, _ in
+        .onChange(of: status) { _, _ in
             isPulsing = shouldPulse
         }
     }
 
+    @ViewBuilder
+    private var indicatorGlyph: some View {
+        if status.isOfflineNote {
+            Circle()
+                .strokeBorder(indicatorColor, lineWidth: 1.75)
+                .frame(width: 8, height: 8)
+        } else {
+            Circle()
+                .fill(indicatorColor)
+                .frame(width: 8, height: 8)
+                .opacity(shouldPulse && isPulsing ? 0.35 : 1.0)
+                .animation(
+                    shouldPulse
+                        ? .easeInOut(duration: 1.0).repeatForever(autoreverses: true)
+                        : nil,
+                    value: isPulsing
+                )
+        }
+    }
+
     private var shouldPulse: Bool {
-        !reduceMotion && state == .reconnecting
+        !reduceMotion && status.isDialing
     }
 }
 

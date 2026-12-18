@@ -146,7 +146,7 @@ struct PolicySetParams {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct InboxListParams {
     #[serde(default)]
     pending_only: Option<bool>,
@@ -163,7 +163,7 @@ struct InboxListParams {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct InboxTriageParams {
     #[serde(default, alias = "item_id")]
     card_id: String,
@@ -182,7 +182,7 @@ struct InboxTriageParams {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct InboxRespondParams {
     #[serde(default, alias = "item_id")]
     card_id: String,
@@ -219,7 +219,7 @@ struct InboxRespondParams {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct InboxApproveParams {
     approval_id: String,
     #[serde(default)]
@@ -233,7 +233,7 @@ struct InboxApproveParams {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct InboxDenyParams {
     approval_id: String,
     #[serde(default)]
@@ -2627,7 +2627,7 @@ impl DaemonState {
                         .await?;
                     self.tighten_private_jsonl_mode(&self.approvals_jsonl_path())
                         .await?;
-                    self.notify_mobile_bridge_pending_approval(rec.clone());
+                    self.notify_rendezvous_pending_approval(rec.clone());
                     sign_dispatch_ack(
                         DispatchAck {
                             dispatch_id: req.dispatch_id.clone(),
