@@ -5,9 +5,465 @@
 
   outputs = { self, nixpkgs, ... }:
     let
+      lib = nixpkgs.lib;
       systems = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
-      forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      forAll = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+
+      # Normalized Nix store prefix (typically "/nix/store").
+      storeDirNormalized =
+        let
+          segs = builtins.filter (seg: seg != "" && seg != ".") (lib.splitString "/" builtins.storeDir);
+        in
+        "/" + lib.concatStringsSep "/" segs;
+
+      # Canonical single-line absolute runtime path strictly outside /nix/store,
+      # rejecting string context, control characters, relative segments, and trailing slashes.
+      isRuntimeAbsPath = p:
+        let
+          rawSegments = lib.splitString "/" (lib.removePrefix "/" p);
+          hasCanonicalSegments =
+            rawSegments != [ ]
+            && builtins.all (seg: seg != "" && seg != "." && seg != "..") rawSegments;
+          normSegments = builtins.filter (seg: seg != "" && seg != ".") rawSegments;
+          normalized = "/" + lib.concatStringsSep "/" normSegments;
+        in
+        builtins.isString p
+        && !(builtins.hasContext p)
+        && !(lib.hasInfix "\n" p)
+        && !(lib.hasInfix "\r" p)
+        && builtins.match ".*[[:cntrl:]].*" p == null
+        && lib.hasPrefix "/" p
+        && !(lib.hasSuffix "/" p)
+        && !(lib.hasInfix "//" p)
+        && !(lib.hasInfix "/./" p)
+        && !(lib.hasSuffix "/." p)
+        && !(lib.hasInfix "/../" p)
+        && !(lib.hasSuffix "/.." p)
+        && hasCanonicalSegments
+        && normalized != storeDirNormalized
+        && !(lib.hasPrefix "${storeDirNormalized}/" normalized);
+
+      # Valid iroh relay mode: "public", "local", or single-line http(s):// URL with host.
+      isValidIrohRelayMode = mode:
+        builtins.isString mode
+        && !(builtins.hasContext mode)
+        && (
+          mode == "public"
+          || mode == "local"
+          || builtins.match "^https?://([^[:space:][:cntrl:]/:]+|\\[[0-9A-Fa-f:.]+])(:[0-9]+)?(/[^[:space:][:cntrl:]]*)?$" mode != null
+        );
+
+      # systemd EnvironmentFile= does not accept outer quotes and treats trailing '\'
+      # as line continuation, so reject whitespace, control chars, quotes, and backslashes.
+      isSafeSystemdEnvFilePath = p:
+        isRuntimeAbsPath p
+        && builtins.match ".*[[:space:][:cntrl:]\"'\\].*" p == null;
+
+      # Reject empty, leading '-' (option injection), whitespace, control chars, or store context.
+      isValidModel = m:
+        builtins.isString m
+        && !(builtins.hasContext m)
+        && m != ""
+        && builtins.match "^[^[:space:][:cntrl:]-][^[:space:][:cntrl:]]*$" m != null;
+
+      isValidLogLevel = s:
+        builtins.isString s
+        && !(builtins.hasContext s)
+        && s != ""
+        && builtins.match ".*[[:space:][:cntrl:]].*" s == null;
+
+      isValidEnvKey = k:
+        builtins.isString k
+        && !(builtins.hasContext k)
+        && builtins.match "^[A-Za-z_][A-Za-z0-9_]*$" k != null;
+
+      isSafeEnvValue = v:
+        builtins.isString v
+        && !(lib.hasInfix "\n" v)
+        && !(lib.hasInfix "\r" v)
+        && builtins.match ".*[[:cntrl:]].*" v == null;
+
+      isSafeTmpfilesToken = s:
+        builtins.isString s
+        && !(builtins.hasContext s)
+        && s != ""
+        && builtins.match ".*[[:space:][:cntrl:]\"'\\].*" s == null;
+
+      # Pure-lib systemd escaping helpers (no NixOS `utils` dependency so Home Manager can reuse them).
+      escapeSystemdExecArg = arg:
+        builtins.replaceStrings [ "%" "$" ] [ "%%" "$$" ] (builtins.toJSON (toString arg));
+
+      escapeSystemdExecArgs = args:
+        lib.concatMapStringsSep " " escapeSystemdExecArg args;
+
+      escapeSystemdUnquotedPath = p:
+        builtins.replaceStrings [ "%" ] [ "%%" ] p;
+
+      escapeSystemdEnvPair = k: v:
+        builtins.replaceStrings [ "%" ] [ "%%" ] (builtins.toJSON "${k}=${toString v}");
+
+      mkDaemonArgs = cfg:
+        [
+          "${cfg.package}/bin/epsilon"
+          "--home"
+          cfg.homeDir
+        ]
+        ++ lib.optionals (cfg.socketPath != null) [ "--sock" cfg.socketPath ]
+        ++ [ "daemon" ]
+        ++ lib.optionals (cfg.model != null) [ "--model" cfg.model ]
+        ++ [ "--iroh-relay" cfg.iroh.relayMode ]
+        ++ lib.optionals (cfg.iroh.port != null) [ "--iroh-port" (toString cfg.iroh.port) ]
+        ++ [ "--direnv" cfg.direnvMode ]
+        ++ cfg.extraArgs;
+
+      mkWebArgs = cfg:
+        [
+          "${cfg.package}/bin/epsilon"
+          "--no-autostart"
+          "--home"
+          cfg.homeDir
+        ]
+        ++ lib.optionals (cfg.socketPath != null) [ "--sock" cfg.socketPath ]
+        ++ [
+          "web"
+          "--port"
+          (toString cfg.web.port)
+        ]
+        ++ lib.optionals (cfg.web.wasmPath != null) [ "--wasm" "${cfg.web.wasmPath}" ]
+        ++ cfg.web.extraArgs;
+
+      mkDaemonEnv = cfg:
+        cfg.extraEnvironment
+        // lib.optionalAttrs (cfg.homeDir != null) {
+          EPSILON_HOME = cfg.homeDir;
+        }
+        // lib.optionalAttrs (cfg.socketPath != null) {
+          EPSILON_SOCK = cfg.socketPath;
+        }
+        // {
+          EPSILON_IROH_RELAY = cfg.iroh.relayMode;
+          EPSILON_DIRENV = cfg.direnvMode;
+        }
+        // lib.optionalAttrs (cfg.iroh.port != null) {
+          EPSILON_IROH_PORT = toString cfg.iroh.port;
+        }
+        // lib.optionalAttrs (!cfg.autoReflect) {
+          EPSILON_AUTO_REFLECT = "0";
+        }
+        // lib.optionalAttrs (cfg.logLevel != null) {
+          RUST_LOG = cfg.logLevel;
+        }
+        // lib.optionalAttrs (cfg.joinCertFile != null) {
+          EPSILON_JOIN_CERT_FILE = cfg.joinCertFile;
+        };
+
+      mkWebEnv = cfg:
+        cfg.extraEnvironment
+        // lib.optionalAttrs (cfg.homeDir != null) {
+          EPSILON_HOME = cfg.homeDir;
+        }
+        // lib.optionalAttrs (cfg.socketPath != null) {
+          EPSILON_SOCK = cfg.socketPath;
+        }
+        // lib.optionalAttrs (cfg.logLevel != null) {
+          RUST_LOG = cfg.logLevel;
+        };
+
+      # Hardened launchd wrapper taking ONLY runtime paths (zero secrets baked into /nix/store or .plist).
+      mkLaunchdStartScript = pkgs: cfg:
+        let
+          daemonExecArgs =
+            lib.optionals (cfg.socketPath != null) [ "--sock" cfg.socketPath ]
+            ++ [ "daemon" ]
+            ++ lib.optionals (cfg.model != null) [ "--model" cfg.model ]
+            ++ [ "--iroh-relay" cfg.iroh.relayMode ]
+            ++ lib.optionals (cfg.iroh.port != null) [ "--iroh-port" (toString cfg.iroh.port) ]
+            ++ [ "--direnv" cfg.direnvMode ]
+            ++ cfg.extraArgs;
+        in
+        pkgs.writeShellScript "epsilon-launchd-start" ''
+          set -euo pipefail
+          umask 077
+
+          ${if cfg.homeDir != null then ''
+            resolved_home=${lib.escapeShellArg cfg.homeDir}
+          '' else ''
+            resolved_home="''${HOME:?HOME must be set}/.epsilon"
+          ''}
+          ${pkgs.coreutils}/bin/mkdir -p "$resolved_home" "$resolved_home/logs"
+          ${pkgs.coreutils}/bin/chmod 0700 "$resolved_home" "$resolved_home/logs"
+
+          ${lib.optionalString (cfg.environmentFile != null) ''
+            env_file=${lib.escapeShellArg cfg.environmentFile}
+            if [ ! -f "$env_file" ] || [ ! -r "$env_file" ]; then
+              printf 'epsilon: environmentFile %s is missing, unreadable, or not a regular file\n' "$env_file" >&2
+              exit 1
+            fi
+            mode="$(${pkgs.coreutils}/bin/stat -L -c '%a' "$env_file")"
+            mode_oct=$(( 8#$mode ))
+            if (( (mode_oct & 8#0007) != 0 || (mode_oct & 8#0022) != 0 )); then
+              printf 'epsilon: environmentFile %s has unsafe permissions %s (world access and group/world write are forbidden)\n' "$env_file" "$mode" >&2
+              exit 1
+            fi
+            while IFS= read -r line || [ -n "$line" ]; do
+              line="''${line%$'\r'}"
+              trimmed="''${line#"''${line%%[![:space:]]*}"}"
+              if [ -z "$trimmed" ] || [[ "$trimmed" == \#* ]]; then
+                continue
+              fi
+              if [[ "$trimmed" != *=* ]]; then
+                printf 'epsilon: invalid line in environmentFile %s (expected KEY=VALUE)\n' "$env_file" >&2
+                exit 1
+              fi
+              key="''${trimmed%%=*}"
+              val="''${trimmed#*=}"
+              if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                printf 'epsilon: invalid variable name in environmentFile %s\n' "$env_file" >&2
+                exit 1
+              fi
+              if [ "''${#val}" -ge 2 ]; then
+                first_char="''${val:0:1}"
+                last_char="''${val: -1}"
+                if [ "$first_char" = '"' ] && [ "$last_char" = '"' ]; then
+                  val="''${val:1:''${#val}-2}"
+                elif [ "$first_char" = "'" ] && [ "$last_char" = "'" ]; then
+                  val="''${val:1:''${#val}-2}"
+                fi
+              fi
+              export -- "$key=$val"
+            done < "$env_file"
+          ''}
+
+          export EPSILON_HOME="$resolved_home"
+          exec ${lib.escapeShellArg "${cfg.package}/bin/epsilon"} --home "$resolved_home" ${lib.escapeShellArgs daemonExecArgs}
+        '';
+
+      # Hardened launchd wrapper for the loopback WebUI companion service.
+      mkLaunchdWebScript = pkgs: cfg:
+        let
+          webExecArgs =
+            lib.optionals (cfg.socketPath != null) [ "--sock" cfg.socketPath ]
+            ++ [
+              "web"
+              "--port"
+              (toString cfg.web.port)
+            ]
+            ++ lib.optionals (cfg.web.wasmPath != null) [ "--wasm" "${cfg.web.wasmPath}" ]
+            ++ cfg.web.extraArgs;
+        in
+        pkgs.writeShellScript "epsilon-launchd-web" ''
+          set -euo pipefail
+          umask 077
+
+          ${if cfg.homeDir != null then ''
+            resolved_home=${lib.escapeShellArg cfg.homeDir}
+          '' else ''
+            resolved_home="''${HOME:?HOME must be set}/.epsilon"
+          ''}
+          ${pkgs.coreutils}/bin/mkdir -p "$resolved_home" "$resolved_home/logs"
+          ${pkgs.coreutils}/bin/chmod 0700 "$resolved_home" "$resolved_home/logs"
+
+          export EPSILON_HOME="$resolved_home"
+          exec ${lib.escapeShellArg "${cfg.package}/bin/epsilon"} --no-autostart --home "$resolved_home" ${lib.escapeShellArgs webExecArgs}
+        '';
+
+      # Shared services.epsilon options across NixOS, nix-darwin, and Home Manager.
+      mkCommonOptions = { lib, pkgs, defaultHomeDir, homeDirType, extraIrohOptions ? { } }: {
+        enable = lib.mkEnableOption "epsilon persistent coding-agent daemon";
+
+        package = lib.mkOption {
+          type = lib.types.package;
+          default = pkgs.epsilon or self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          defaultText = lib.literalExpression "pkgs.epsilon or self.packages.\${pkgs.stdenv.hostPlatform.system}.default";
+          description = "The epsilon package providing the daemon binary and WASM WebUI asset.";
+        };
+
+        installPackage = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Whether to install the epsilon package (and hyperrepo when enabled) into the environment PATH.";
+        };
+
+        homeDir = lib.mkOption {
+          type = homeDirType;
+          default = defaultHomeDir;
+          description = "Runtime state directory for the epsilon daemon (must be a canonical absolute path outside /nix/store).";
+        };
+
+        socketPath = lib.mkOption {
+          type = lib.types.nullOr lib.types.nonEmptyStr;
+          default = null;
+          description = "Optional Unix socket path for the daemon passed via --sock (defaults to <homeDir>/daemon.sock when null).";
+        };
+
+        model = lib.mkOption {
+          type = lib.types.nullOr lib.types.nonEmptyStr;
+          default = null;
+          description = "Optional default model identifier passed to the epsilon daemon via --model.";
+        };
+
+        autoReflect = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Whether automatic background reflection is enabled (sets EPSILON_AUTO_REFLECT=0 when false).";
+        };
+
+        logLevel = lib.mkOption {
+          type = lib.types.nullOr lib.types.nonEmptyStr;
+          default = null;
+          description = "Optional RUST_LOG filter directive for the epsilon daemon and WebUI services.";
+        };
+
+        environmentFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.nonEmptyStr;
+          default = null;
+          description = "Optional runtime path outside /nix/store to an environment file (mode 0600/0400/0440 recommended, e.g. for API keys). Never store secrets in /nix/store.";
+        };
+
+        joinCertFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.nonEmptyStr;
+          default = null;
+          description = "Optional runtime mode 0600 path outside /nix/store to a swarm join certificate exported as EPSILON_JOIN_CERT_FILE. Never store secrets in /nix/store.";
+        };
+
+        extraEnvironment = lib.mkOption {
+          type = lib.types.attrsOf lib.types.str;
+          default = { };
+          description = "Additional non-secret environment variables passed to the epsilon daemon.";
+        };
+
+        extraPackages = lib.mkOption {
+          type = lib.types.listOf lib.types.package;
+          default = [ ];
+          description = "Additional packages appended to the epsilon daemon runtime PATH.";
+        };
+
+        extraArgs = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Additional command-line arguments appended to the epsilon daemon invocation.";
+        };
+
+        iroh = {
+          relayMode = lib.mkOption {
+            type = lib.types.str;
+            default = "public";
+            description = "iroh relay mode for the live peer bus (\"public\", \"local\", or an explicit http(s):// relay URL).";
+          };
+
+          port = lib.mkOption {
+            type = lib.types.nullOr lib.types.port;
+            default = null;
+            description = "Optional fixed UDP port (1..65535) for the live iroh peer bus.";
+          };
+        } // extraIrohOptions;
+
+        web = {
+          enable = lib.mkEnableOption "epsilon loopback Rust/WASM WebUI companion service";
+
+          port = lib.mkOption {
+            type = lib.types.port;
+            default = 8787;
+            description = "Loopback TCP port bound on 127.0.0.1 by epsilon web.";
+          };
+
+          wasmPath = lib.mkOption {
+            type = lib.types.nullOr lib.types.path;
+            default = null;
+            description = "Optional explicit path to epsilon_web_ui.wasm passed via --wasm.";
+          };
+
+          extraArgs = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            description = "Additional command-line arguments appended to the epsilon web invocation.";
+          };
+        };
+
+        hyperrepo = {
+          enable = lib.mkEnableOption "hyperrepo copy-on-write worktree tooling on the epsilon daemon PATH";
+
+          package = lib.mkOption {
+            type = lib.types.nullOr lib.types.package;
+            default = pkgs.hyperrepo or null;
+            defaultText = lib.literalExpression "pkgs.hyperrepo or null";
+            description = "Package providing the hyperrepo CLI when services.epsilon.hyperrepo.enable is true.";
+          };
+        };
+
+        direnv = {
+          enable = lib.mkEnableOption "direnv on the epsilon daemon PATH";
+
+          package = lib.mkOption {
+            type = lib.types.package;
+            default = pkgs.direnv;
+            defaultText = lib.literalExpression "pkgs.direnv";
+            description = "Package providing direnv when services.epsilon.direnv.enable is true.";
+          };
+        };
+
+        direnvMode = lib.mkOption {
+          type = lib.types.enum [ "auto" "on" "off" ];
+          default = "auto";
+          description = "Daemon-wide automatic direnv loading mode passed via --direnv and EPSILON_DIRENV.";
+        };
+      };
+
+      mkCommonAssertions = { cfg, requireSystemdSafeEnvFile }: [
+        {
+          assertion = cfg.socketPath == null || isRuntimeAbsPath cfg.socketPath;
+          message = "services.epsilon.socketPath must be null or a canonical single-line absolute runtime path outside ${builtins.storeDir}.";
+        }
+        {
+          assertion = cfg.model == null || isValidModel cfg.model;
+          message = "services.epsilon.model must be null or a non-empty model identifier without leading '-', whitespace, or control characters.";
+        }
+        {
+          assertion = cfg.logLevel == null || isValidLogLevel cfg.logLevel;
+          message = "services.epsilon.logLevel must be null or a single-line RUST_LOG directive without whitespace or control characters.";
+        }
+        {
+          assertion =
+            cfg.environmentFile == null
+            || (if requireSystemdSafeEnvFile then isSafeSystemdEnvFilePath cfg.environmentFile else isRuntimeAbsPath cfg.environmentFile);
+          message =
+            if requireSystemdSafeEnvFile then
+              "services.epsilon.environmentFile must be null or a canonical single-line absolute runtime path outside ${builtins.storeDir} without whitespace, quotes, or backslashes; never bake secrets into the Nix store."
+            else
+              "services.epsilon.environmentFile must be null or a canonical single-line absolute runtime path outside ${builtins.storeDir}; never bake secrets into the Nix store.";
+        }
+        {
+          assertion = cfg.joinCertFile == null || isRuntimeAbsPath cfg.joinCertFile;
+          message = "services.epsilon.joinCertFile must be null or a canonical single-line absolute runtime path (mode 0600) outside ${builtins.storeDir}; never bake swarm join certs into the Nix store.";
+        }
+        {
+          assertion = isValidIrohRelayMode cfg.iroh.relayMode;
+          message = "services.epsilon.iroh.relayMode must be \"public\", \"local\", or a single-line http(s):// URL with a host.";
+        }
+        {
+          assertion = cfg.iroh.port == null || cfg.iroh.port != 0;
+          message = "services.epsilon.iroh.port must be null or in 1..65535 (0 is not allowed).";
+        }
+        {
+          assertion = !cfg.hyperrepo.enable || cfg.hyperrepo.package != null;
+          message = "services.epsilon.hyperrepo.package must be set (non-null) when services.epsilon.hyperrepo.enable is true.";
+        }
+        {
+          assertion = builtins.all (k: isValidEnvKey k && isSafeEnvValue cfg.extraEnvironment.${k}) (builtins.attrNames cfg.extraEnvironment);
+          message = "services.epsilon.extraEnvironment keys must match ^[A-Za-z_][A-Za-z0-9_]*$ and values must not contain control characters or newlines.";
+        }
+      ];
     in {
+      overlays =
+        let
+          epsilonOverlay = final: _prev: {
+            epsilon = self.packages.${final.stdenv.hostPlatform.system}.epsilon;
+          };
+        in {
+          default = epsilonOverlay;
+          epsilon = epsilonOverlay;
+        };
+
       packages = forAll (pkgs:
         let
           epsilon = pkgs.rustPlatform.buildRustPackage {
@@ -62,39 +518,79 @@
           default = epsilon;
         });
 
+      apps = forAll (pkgs:
+        let
+          epsilonPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.epsilon;
+          bootstrapApp = pkgs.writeShellApplication {
+            name = "epsilon-bootstrap";
+            text = ''
+              store_pkg=${lib.escapeShellArg "${epsilonPkg}"}
+              install_profile=1
+              skip_profile_mutation=0
+              forward_args=()
+
+              for arg in "$@"; do
+                case "$arg" in
+                  --no-profile)
+                    install_profile=0
+                    ;;
+                  -h|--help|--dry-run)
+                    skip_profile_mutation=1
+                    forward_args+=("$arg")
+                    ;;
+                  *)
+                    forward_args+=("$arg")
+                    ;;
+                esac
+              done
+
+              if [ "$install_profile" -eq 1 ] && [ "$skip_profile_mutation" -eq 0 ]; then
+                if command -v nix >/dev/null 2>&1; then
+                  nix_flags=(--extra-experimental-features "nix-command flakes")
+                  nix "''${nix_flags[@]}" profile remove --regex '.*epsilon.*' >/dev/null 2>&1 \
+                    || nix "''${nix_flags[@]}" profile remove epsilon >/dev/null 2>&1 \
+                    || true
+                  if ! nix "''${nix_flags[@]}" profile add "$store_pkg"; then
+                    nix "''${nix_flags[@]}" profile install "$store_pkg"
+                  fi
+                else
+                  printf 'epsilon-bootstrap: nix not found on PATH; skipping profile install\n' >&2
+                fi
+              fi
+
+              if [ "$install_profile" -eq 1 ] && [ "$skip_profile_mutation" -eq 0 ] && [ -n "''${HOME:-}" ] && [ -x "$HOME/.nix-profile/bin/epsilon" ]; then
+                epsilon_bin="$HOME/.nix-profile/bin/epsilon"
+              elif [ "$install_profile" -eq 1 ] && [ "$skip_profile_mutation" -eq 0 ] && [ -x "/nix/var/nix/profiles/default/bin/epsilon" ]; then
+                epsilon_bin="/nix/var/nix/profiles/default/bin/epsilon"
+              else
+                epsilon_bin="$store_pkg/bin/epsilon"
+              fi
+
+              exec "$epsilon_bin" mesh bootstrap --local --binary "$epsilon_bin" "''${forward_args[@]}"
+            '';
+          };
+        in {
+          default = {
+            type = "app";
+            program = "${epsilonPkg}/bin/epsilon";
+            meta = {
+              description = "Run the epsilon native Rust coding-agent CLI";
+            };
+          };
+          bootstrap = {
+            type = "app";
+            program = "${bootstrapApp}/bin/epsilon-bootstrap";
+            meta = {
+              description = "Install epsilon into the Nix profile and bootstrap the local systemd daemon";
+            };
+          };
+        });
+
       nixosModules =
         let
-          epsilonModule = { config, lib, pkgs, utils, ... }:
+          epsilonModule = { config, lib, pkgs, ... }:
             let
               cfg = config.services.epsilon;
-              storeDirNormalized =
-                let
-                  segs = builtins.filter (seg: seg != "" && seg != ".") (lib.splitString "/" builtins.storeDir);
-                in
-                "/" + lib.concatStringsSep "/" segs;
-              isRuntimeAbsPath = p:
-                let
-                  rawSegments = lib.splitString "/" (lib.removePrefix "/" p);
-                  hasCanonicalSegments =
-                    rawSegments != [ ]
-                    && builtins.all (seg: seg != "" && seg != "." && seg != "..") rawSegments;
-                  normSegments = builtins.filter (seg: seg != "" && seg != ".") rawSegments;
-                  normalized = "/" + lib.concatStringsSep "/" normSegments;
-                in
-                builtins.isString p
-                && !(builtins.hasContext p)
-                && !(lib.hasInfix "\n" p)
-                && !(lib.hasInfix "\r" p)
-                && lib.hasPrefix "/" p
-                && !(lib.hasSuffix "/" p)
-                && !(lib.hasInfix "//" p)
-                && !(lib.hasInfix "/./" p)
-                && !(lib.hasSuffix "/." p)
-                && !(lib.hasInfix "/../" p)
-                && !(lib.hasSuffix "/.." p)
-                && hasCanonicalSegments
-                && normalized != storeDirNormalized
-                && !(lib.hasPrefix "${storeDirNormalized}/" normalized);
               stateDirectory =
                 let
                   rel = lib.removePrefix "/var/lib/" cfg.homeDir;
@@ -103,24 +599,24 @@
                   isRuntimeAbsPath cfg.homeDir
                   && lib.hasPrefix "/var/lib/" cfg.homeDir
                   && rel != ""
-                  && !(lib.hasInfix " " rel)
-                  && !(lib.hasInfix "\t" rel)
-                  && !(lib.hasInfix ":" rel)
+                  && builtins.match "^[A-Za-z0-9._/-]+$" rel != null
                 then
                   rel
                 else
                   null;
             in {
-              options.services.epsilon = {
-                enable = lib.mkEnableOption "epsilon persistent coding-agent daemon";
-
-                package = lib.mkOption {
-                  type = lib.types.package;
-                  default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-                  defaultText = lib.literalExpression "self.packages.\${pkgs.stdenv.hostPlatform.system}.default";
-                  description = "The epsilon package providing the daemon binary.";
+              options.services.epsilon = (mkCommonOptions {
+                inherit lib pkgs;
+                defaultHomeDir = "/var/lib/epsilon";
+                homeDirType = lib.types.nonEmptyStr;
+                extraIrohOptions = {
+                  openFirewall = lib.mkOption {
+                    type = lib.types.bool;
+                    default = false;
+                    description = "Whether to open services.epsilon.iroh.port in networking.firewall.allowedUDPPorts (requires iroh.port != null and iroh.relayMode != \"local\").";
+                  };
                 };
-
+              }) // {
                 user = lib.mkOption {
                   type = lib.types.nonEmptyStr;
                   default = "epsilon";
@@ -138,42 +634,6 @@
                   default = true;
                   description = "Whether to automatically create the configured system user and group.";
                 };
-
-                homeDir = lib.mkOption {
-                  type = lib.types.nonEmptyStr;
-                  default = "/var/lib/epsilon";
-                  description = "Runtime state directory for the epsilon daemon (must be an absolute path outside /nix/store).";
-                };
-
-                socketPath = lib.mkOption {
-                  type = lib.types.nullOr lib.types.nonEmptyStr;
-                  default = null;
-                  description = "Optional Unix socket path for the daemon (defaults to <homeDir>/daemon.sock when null).";
-                };
-
-                model = lib.mkOption {
-                  type = lib.types.nullOr lib.types.nonEmptyStr;
-                  default = null;
-                  description = "Optional default model identifier passed to the epsilon daemon.";
-                };
-
-                environmentFile = lib.mkOption {
-                  type = lib.types.nullOr lib.types.nonEmptyStr;
-                  default = null;
-                  description = "Optional runtime path outside /nix/store to a systemd EnvironmentFile (e.g. for API keys). Never store secrets in /nix/store.";
-                };
-
-                joinCertFile = lib.mkOption {
-                  type = lib.types.nullOr lib.types.nonEmptyStr;
-                  default = null;
-                  description = "Optional runtime mode 0600 path outside /nix/store to a swarm join certificate exported as EPSILON_JOIN_CERT_FILE. Never store secrets in /nix/store.";
-                };
-
-                extraArgs = lib.mkOption {
-                  type = lib.types.listOf lib.types.str;
-                  default = [ ];
-                  description = "Additional command-line arguments appended to the epsilon daemon invocation.";
-                };
               };
 
               config = lib.mkIf cfg.enable {
@@ -183,18 +643,22 @@
                     message = "services.epsilon.homeDir must be a canonical single-line absolute runtime path outside ${builtins.storeDir} (got: ${cfg.homeDir}).";
                   }
                   {
-                    assertion = cfg.socketPath == null || isRuntimeAbsPath cfg.socketPath;
-                    message = "services.epsilon.socketPath must be null or a canonical single-line absolute runtime path outside ${builtins.storeDir}.";
+                    assertion = stateDirectory != null || (isSafeTmpfilesToken cfg.homeDir && isSafeTmpfilesToken cfg.user && isSafeTmpfilesToken cfg.group);
+                    message = "services.epsilon.homeDir, user, and group must not contain whitespace, quotes, backslashes, or control characters when managed via systemd.tmpfiles.rules.";
                   }
                   {
-                    assertion = cfg.environmentFile == null || isRuntimeAbsPath cfg.environmentFile;
-                    message = "services.epsilon.environmentFile must be null or a canonical single-line absolute runtime path outside ${builtins.storeDir}; never bake secrets into the Nix store.";
+                    assertion = !cfg.iroh.openFirewall || (cfg.iroh.port != null && cfg.iroh.relayMode != "local");
+                    message = "services.epsilon.iroh.openFirewall requires services.epsilon.iroh.port != null and services.epsilon.iroh.relayMode != \"local\".";
                   }
-                  {
-                    assertion = cfg.joinCertFile == null || isRuntimeAbsPath cfg.joinCertFile;
-                    message = "services.epsilon.joinCertFile must be null or a canonical single-line absolute runtime path (mode 0600) outside ${builtins.storeDir}; never bake swarm join certs into the Nix store.";
-                  }
-                ];
+                ] ++ mkCommonAssertions {
+                  inherit cfg;
+                  requireSystemdSafeEnvFile = true;
+                };
+
+                environment.systemPackages = lib.mkIf cfg.installPackage (
+                  [ cfg.package ]
+                  ++ lib.optionals (cfg.hyperrepo.enable && cfg.hyperrepo.package != null) [ cfg.hyperrepo.package ]
+                );
 
                 users.users = lib.mkIf cfg.createUser {
                   ${cfg.user} = {
@@ -209,47 +673,75 @@
                   ${cfg.group} = { };
                 };
 
+                networking.firewall.allowedUDPPorts = lib.mkIf (cfg.iroh.openFirewall && cfg.iroh.port != null) [
+                  cfg.iroh.port
+                ];
+
+                systemd.tmpfiles.rules = lib.mkIf (stateDirectory == null) [
+                  "d ${cfg.homeDir} 0700 ${cfg.user} ${cfg.group} -"
+                ];
+
                 systemd.services.epsilon = {
                   description = "epsilon persistent coding-agent daemon";
                   after = [ "network-online.target" ];
                   wants = [ "network-online.target" ];
                   wantedBy = [ "multi-user.target" ];
 
-                  path = [
-                    cfg.package
-                    pkgs.bash
-                    pkgs.git
-                  ];
+                  path =
+                    [
+                      cfg.package
+                      pkgs.bash
+                      pkgs.coreutils
+                      pkgs.git
+                      pkgs.openssh
+                    ]
+                    ++ lib.optionals cfg.direnv.enable [ cfg.direnv.package ]
+                    ++ lib.optionals (cfg.hyperrepo.enable && cfg.hyperrepo.package != null) [
+                      cfg.hyperrepo.package
+                      pkgs.util-linux
+                    ]
+                    ++ cfg.extraPackages;
 
-                  environment = {
-                    EPSILON_HOME = cfg.homeDir;
-                  } // lib.optionalAttrs (cfg.joinCertFile != null) {
-                    EPSILON_JOIN_CERT_FILE = cfg.joinCertFile;
-                  };
+                  environment = mkDaemonEnv cfg;
 
                   serviceConfig = {
                     Type = "simple";
                     User = cfg.user;
                     Group = cfg.group;
-                    ExecStart = utils.escapeSystemdExecArgs (
-                      [
-                        "${cfg.package}/bin/epsilon"
-                        "daemon"
-                        "--home"
-                        cfg.homeDir
-                      ]
-                      ++ lib.optionals (cfg.socketPath != null) [ "--socket" cfg.socketPath ]
-                      ++ lib.optionals (cfg.model != null) [ "--model" cfg.model ]
-                      ++ cfg.extraArgs
-                    );
+                    ExecStart = escapeSystemdExecArgs (mkDaemonArgs cfg);
                     Restart = "on-failure";
                     RestartSec = "5s";
+                    TimeoutStopSec = "35s";
                     UMask = "0077";
                   } // lib.optionalAttrs (stateDirectory != null) {
                     StateDirectory = stateDirectory;
                     StateDirectoryMode = "0700";
                   } // lib.optionalAttrs (cfg.environmentFile != null) {
-                    EnvironmentFile = cfg.environmentFile;
+                    EnvironmentFile = escapeSystemdUnquotedPath cfg.environmentFile;
+                  };
+                };
+
+                systemd.services.epsilon-web = lib.mkIf cfg.web.enable {
+                  description = "epsilon loopback WebUI server";
+                  after = [ "epsilon.service" ];
+                  requires = [ "epsilon.service" ];
+                  wantedBy = [ "multi-user.target" ];
+
+                  path = [
+                    cfg.package
+                    pkgs.coreutils
+                  ];
+
+                  environment = mkWebEnv cfg;
+
+                  serviceConfig = {
+                    Type = "simple";
+                    User = cfg.user;
+                    Group = cfg.group;
+                    ExecStart = escapeSystemdExecArgs (mkWebArgs cfg);
+                    Restart = "on-failure";
+                    RestartSec = "3s";
+                    UMask = "0077";
                   };
                 };
               };
@@ -257,6 +749,283 @@
         in {
           default = epsilonModule;
           epsilon = epsilonModule;
+        };
+
+      darwinModules =
+        let
+          epsilonDarwinModule = { config, lib, pkgs, ... }:
+            let
+              cfg = config.services.epsilon;
+              runtimePackages =
+                [
+                  cfg.package
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.git
+                  pkgs.openssh
+                ]
+                ++ lib.optionals cfg.direnv.enable [ cfg.direnv.package ]
+                ++ lib.optionals (cfg.hyperrepo.enable && cfg.hyperrepo.package != null) [ cfg.hyperrepo.package ]
+                ++ cfg.extraPackages;
+              daemonPath = "${lib.makeBinPath runtimePackages}:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+              webPath = "${lib.makeBinPath [ cfg.package pkgs.coreutils ]}:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+              daemonServiceConfig = {
+                ProgramArguments = [ "${mkLaunchdStartScript pkgs cfg}" ];
+                RunAtLoad = true;
+                KeepAlive = {
+                  SuccessfulExit = false;
+                };
+                ThrottleInterval = 5;
+                ProcessType = "Standard";
+                Umask = 63;
+                EnvironmentVariables = (mkDaemonEnv cfg) // {
+                  PATH = daemonPath;
+                };
+              } // lib.optionalAttrs (cfg.homeDir != null) {
+                StandardOutPath = "${cfg.homeDir}/logs/daemon.log";
+                StandardErrorPath = "${cfg.homeDir}/logs/daemon.err.log";
+              };
+              webServiceConfig = {
+                ProgramArguments = [ "${mkLaunchdWebScript pkgs cfg}" ];
+                RunAtLoad = true;
+                KeepAlive = {
+                  SuccessfulExit = false;
+                };
+                ThrottleInterval = 5;
+                ProcessType = "Standard";
+                Umask = 63;
+                EnvironmentVariables = (mkWebEnv cfg) // {
+                  PATH = webPath;
+                };
+              } // lib.optionalAttrs (cfg.homeDir != null) {
+                StandardOutPath = "${cfg.homeDir}/logs/web.log";
+                StandardErrorPath = "${cfg.homeDir}/logs/web.err.log";
+              };
+            in {
+              options.services.epsilon = (mkCommonOptions {
+                inherit lib pkgs;
+                defaultHomeDir = null;
+                homeDirType = lib.types.nullOr lib.types.nonEmptyStr;
+              }) // {
+                launchdMode = lib.mkOption {
+                  type = lib.types.enum [ "user-agent" "daemon" ];
+                  default = "user-agent";
+                  description = "Launchd service scope on macOS: \"user-agent\" (launchd.user.agents) or \"daemon\" (launchd.daemons, requires user and homeDir).";
+                };
+
+                user = lib.mkOption {
+                  type = lib.types.nullOr lib.types.nonEmptyStr;
+                  default = null;
+                  description = "User account for launchd.daemons.epsilon when launchdMode = \"daemon\".";
+                };
+
+                group = lib.mkOption {
+                  type = lib.types.nullOr lib.types.nonEmptyStr;
+                  default = null;
+                  description = "Optional group for launchd.daemons.epsilon when launchdMode = \"daemon\".";
+                };
+              };
+
+              config = lib.mkIf cfg.enable {
+                assertions = [
+                  {
+                    assertion = cfg.homeDir == null || isRuntimeAbsPath cfg.homeDir;
+                    message = "services.epsilon.homeDir must be null or a canonical single-line absolute runtime path outside ${builtins.storeDir}.";
+                  }
+                  {
+                    assertion = cfg.launchdMode != "daemon" || (cfg.user != null && cfg.homeDir != null);
+                    message = "services.epsilon.launchdMode = \"daemon\" requires both services.epsilon.user and services.epsilon.homeDir to be set.";
+                  }
+                ] ++ mkCommonAssertions {
+                  inherit cfg;
+                  requireSystemdSafeEnvFile = false;
+                };
+
+                environment.systemPackages = lib.mkIf cfg.installPackage (
+                  [ cfg.package ]
+                  ++ lib.optionals (cfg.hyperrepo.enable && cfg.hyperrepo.package != null) [ cfg.hyperrepo.package ]
+                );
+
+                launchd.user.agents = lib.mkIf (cfg.launchdMode == "user-agent") ({
+                  epsilon = {
+                    serviceConfig = daemonServiceConfig;
+                  };
+                } // lib.optionalAttrs cfg.web.enable {
+                  epsilon-web = {
+                    serviceConfig = webServiceConfig;
+                  };
+                });
+
+                launchd.daemons = lib.mkIf (cfg.launchdMode == "daemon") (
+                  let
+                    ownerAttrs =
+                      lib.optionalAttrs (cfg.user != null) { UserName = cfg.user; }
+                      // lib.optionalAttrs (cfg.group != null) { GroupName = cfg.group; };
+                  in {
+                    epsilon = {
+                      serviceConfig = daemonServiceConfig // ownerAttrs;
+                    };
+                  } // lib.optionalAttrs cfg.web.enable {
+                    epsilon-web = {
+                      serviceConfig = webServiceConfig // ownerAttrs;
+                    };
+                  }
+                );
+              };
+            };
+        in {
+          default = epsilonDarwinModule;
+          epsilon = epsilonDarwinModule;
+        };
+
+      homeManagerModules =
+        let
+          epsilonHomeModule = { config, lib, pkgs, ... }:
+            let
+              cfg = config.services.epsilon;
+              defaultHomeDir = "${config.home.homeDirectory}/.epsilon";
+              isLinux = pkgs.stdenv.hostPlatform.isLinux;
+              isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
+              runtimePackages =
+                [
+                  cfg.package
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.git
+                  pkgs.openssh
+                ]
+                ++ lib.optionals cfg.direnv.enable [ cfg.direnv.package ]
+                ++ lib.optionals (cfg.hyperrepo.enable && cfg.hyperrepo.package != null) (
+                  [ cfg.hyperrepo.package ]
+                  ++ lib.optionals isLinux [ pkgs.util-linux ]
+                )
+                ++ cfg.extraPackages;
+              linuxDaemonPath = "${lib.makeBinPath runtimePackages}:${config.home.homeDirectory}/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin";
+              linuxWebPath = "${lib.makeBinPath [ cfg.package pkgs.coreutils ]}:${config.home.homeDirectory}/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin";
+              darwinDaemonPath = "${lib.makeBinPath runtimePackages}:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+              darwinWebPath = "${lib.makeBinPath [ cfg.package pkgs.coreutils ]}:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+              linuxDaemonEnv = (mkDaemonEnv cfg) // { PATH = linuxDaemonPath; };
+              linuxWebEnv = (mkWebEnv cfg) // { PATH = linuxWebPath; };
+              envAttrsToSystemdList = env:
+                map (k: escapeSystemdEnvPair k env.${k}) (builtins.attrNames env);
+            in {
+              options.services.epsilon = mkCommonOptions {
+                inherit lib pkgs;
+                inherit defaultHomeDir;
+                homeDirType = lib.types.nonEmptyStr;
+              };
+
+              config = lib.mkIf cfg.enable {
+                assertions = [
+                  {
+                    assertion = isRuntimeAbsPath cfg.homeDir;
+                    message = "services.epsilon.homeDir must be a canonical single-line absolute runtime path outside ${builtins.storeDir} (got: ${cfg.homeDir}).";
+                  }
+                ] ++ mkCommonAssertions {
+                  inherit cfg;
+                  requireSystemdSafeEnvFile = isLinux;
+                };
+
+                home.packages = lib.mkIf cfg.installPackage (
+                  [ cfg.package ]
+                  ++ lib.optionals (cfg.hyperrepo.enable && cfg.hyperrepo.package != null) [ cfg.hyperrepo.package ]
+                );
+
+                home.sessionVariables =
+                  lib.optionalAttrs (cfg.homeDir != defaultHomeDir) {
+                    EPSILON_HOME = cfg.homeDir;
+                  }
+                  // lib.optionalAttrs (cfg.socketPath != null) {
+                    EPSILON_SOCK = cfg.socketPath;
+                  };
+
+                systemd.user.services = lib.mkIf isLinux ({
+                  epsilon = {
+                    Unit = {
+                      Description = "epsilon persistent coding-agent daemon";
+                      After = [ "network-online.target" ];
+                      Wants = [ "network-online.target" ];
+                    };
+                    Service = {
+                      Type = "simple";
+                      ExecStart = escapeSystemdExecArgs (mkDaemonArgs cfg);
+                      Environment = envAttrsToSystemdList linuxDaemonEnv;
+                      Restart = "on-failure";
+                      RestartSec = 5;
+                      TimeoutStopSec = 35;
+                      UMask = "0077";
+                    } // lib.optionalAttrs (cfg.environmentFile != null) {
+                      EnvironmentFile = escapeSystemdUnquotedPath cfg.environmentFile;
+                    };
+                    Install = {
+                      WantedBy = [ "default.target" ];
+                    };
+                  };
+                } // lib.optionalAttrs cfg.web.enable {
+                  epsilon-web = {
+                    Unit = {
+                      Description = "epsilon loopback WebUI server";
+                      After = [ "epsilon.service" ];
+                      Requires = [ "epsilon.service" ];
+                    };
+                    Service = {
+                      Type = "simple";
+                      ExecStart = escapeSystemdExecArgs (mkWebArgs cfg);
+                      Environment = envAttrsToSystemdList linuxWebEnv;
+                      Restart = "on-failure";
+                      RestartSec = 3;
+                      UMask = "0077";
+                    };
+                    Install = {
+                      WantedBy = [ "default.target" ];
+                    };
+                  };
+                });
+
+                launchd.agents = lib.mkIf isDarwin ({
+                  epsilon = {
+                    enable = true;
+                    config = {
+                      ProgramArguments = [ "${mkLaunchdStartScript pkgs cfg}" ];
+                      RunAtLoad = true;
+                      KeepAlive = {
+                        SuccessfulExit = false;
+                      };
+                      ThrottleInterval = 5;
+                      ProcessType = "Standard";
+                      Umask = 63;
+                      EnvironmentVariables = (mkDaemonEnv cfg) // {
+                        PATH = darwinDaemonPath;
+                      };
+                      StandardOutPath = "${cfg.homeDir}/logs/daemon.log";
+                      StandardErrorPath = "${cfg.homeDir}/logs/daemon.err.log";
+                    };
+                  };
+                } // lib.optionalAttrs cfg.web.enable {
+                  epsilon-web = {
+                    enable = true;
+                    config = {
+                      ProgramArguments = [ "${mkLaunchdWebScript pkgs cfg}" ];
+                      RunAtLoad = true;
+                      KeepAlive = {
+                        SuccessfulExit = false;
+                      };
+                      ThrottleInterval = 5;
+                      ProcessType = "Standard";
+                      Umask = 63;
+                      EnvironmentVariables = (mkWebEnv cfg) // {
+                        PATH = darwinWebPath;
+                      };
+                      StandardOutPath = "${cfg.homeDir}/logs/web.log";
+                      StandardErrorPath = "${cfg.homeDir}/logs/web.err.log";
+                    };
+                  };
+                });
+              };
+            };
+        in {
+          default = epsilonHomeModule;
+          epsilon = epsilonHomeModule;
         };
 
       devShells = forAll (pkgs:
@@ -276,6 +1045,7 @@
               just
               git
               pkg-config
+              direnv
             ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
               libiconv
             ];
@@ -347,6 +1117,646 @@
               fi
             '';
           };
+        });
+
+      checks = forAll (pkgs:
+        let
+          system = pkgs.stdenv.hostPlatform.system;
+          fakeEpsilon = pkgs.writeShellScriptBin "epsilon" ''
+            exit 0
+          '';
+          fakeHyperrepo = pkgs.writeShellScriptBin "hyperrepo" ''
+            exit 0
+          '';
+          fakeWasm = pkgs.writeText "epsilon_web_ui.wasm" "fake-wasm";
+          contextSecret = "${pkgs.writeText "leaked.env" "GEMINI_API_KEY=bad"}";
+
+          failedAssertions = evaled:
+            map (a: a.message) (builtins.filter (a: !a.assertion) evaled.config.assertions);
+
+          mkEvalCheck = name: ok:
+            if ok then
+              pkgs.runCommand "check-${name}" { } ''
+                echo "PASS: ${name}" > "$out"
+              ''
+            else
+              throw "flake check ${name} failed";
+
+          # Schema stubs for nix-darwin and Home Manager (zero extra flake inputs).
+          assertionType = lib.types.submodule {
+            options = {
+              assertion = lib.mkOption { type = lib.types.bool; };
+              message = lib.mkOption { type = lib.types.str; };
+            };
+          };
+
+          darwinStubModule = {
+            options = {
+              assertions = lib.mkOption {
+                type = lib.types.listOf assertionType;
+                default = [ ];
+              };
+              environment.systemPackages = lib.mkOption {
+                type = lib.types.listOf lib.types.package;
+                default = [ ];
+              };
+              launchd.user.agents = lib.mkOption {
+                type = lib.types.attrsOf (lib.types.submodule {
+                  options.serviceConfig = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.anything;
+                    default = { };
+                  };
+                });
+                default = { };
+              };
+              launchd.daemons = lib.mkOption {
+                type = lib.types.attrsOf (lib.types.submodule {
+                  options.serviceConfig = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.anything;
+                    default = { };
+                  };
+                });
+                default = { };
+              };
+            };
+            config._module.args.pkgs = pkgs;
+          };
+
+          mkHmStubModule = targetPkgs: homeDir: {
+            options = {
+              assertions = lib.mkOption {
+                type = lib.types.listOf assertionType;
+                default = [ ];
+              };
+              home.homeDirectory = lib.mkOption {
+                type = lib.types.str;
+                default = homeDir;
+              };
+              home.packages = lib.mkOption {
+                type = lib.types.listOf lib.types.package;
+                default = [ ];
+              };
+              home.sessionVariables = lib.mkOption {
+                type = lib.types.attrsOf lib.types.str;
+                default = { };
+              };
+              systemd.user.services = lib.mkOption {
+                type = lib.types.attrsOf (lib.types.submodule {
+                  options = {
+                    Unit = lib.mkOption {
+                      type = lib.types.attrsOf lib.types.anything;
+                      default = { };
+                    };
+                    Service = lib.mkOption {
+                      type = lib.types.attrsOf lib.types.anything;
+                      default = { };
+                    };
+                    Install = lib.mkOption {
+                      type = lib.types.attrsOf lib.types.anything;
+                      default = { };
+                    };
+                  };
+                });
+                default = { };
+              };
+              launchd.agents = lib.mkOption {
+                type = lib.types.attrsOf (lib.types.submodule {
+                  options = {
+                    enable = lib.mkOption {
+                      type = lib.types.bool;
+                      default = false;
+                    };
+                    config = lib.mkOption {
+                      type = lib.types.attrsOf lib.types.anything;
+                      default = { };
+                    };
+                  };
+                });
+                default = { };
+              };
+            };
+            config._module.args.pkgs = targetPkgs;
+          };
+
+          linuxMockPkgs = pkgs // {
+            stdenv = pkgs.stdenv // {
+              hostPlatform = pkgs.stdenv.hostPlatform // {
+                isLinux = true;
+                isDarwin = false;
+              };
+            };
+          };
+
+          darwinMockPkgs = pkgs // {
+            stdenv = pkgs.stdenv // {
+              hostPlatform = pkgs.stdenv.hostPlatform // {
+                isLinux = false;
+                isDarwin = true;
+              };
+            };
+          };
+
+          evalDarwin = serviceCfg:
+            lib.evalModules {
+              modules = [
+                darwinStubModule
+                self.darwinModules.default
+                {
+                  services.epsilon = {
+                    enable = true;
+                    package = fakeEpsilon;
+                  } // serviceCfg;
+                }
+              ];
+            };
+
+          evalHm = targetPkgs: homeDir: serviceCfg:
+            lib.evalModules {
+              modules = [
+                (mkHmStubModule targetPkgs homeDir)
+                self.homeManagerModules.default
+                {
+                  services.epsilon = {
+                    enable = true;
+                    package = fakeEpsilon;
+                  } // serviceCfg;
+                }
+              ];
+            };
+
+          evalNixos = serviceCfg:
+            lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.default
+                {
+                  system.stateVersion = "24.11";
+                  boot.loader.grub.enable = false;
+                  fileSystems."/" = {
+                    device = "/dev/null";
+                    fsType = "ext4";
+                  };
+                  services.epsilon = {
+                    enable = true;
+                    package = fakeEpsilon;
+                  } // serviceCfg;
+                }
+              ];
+            };
+
+          # Overlay evaluation check (pure eval, never builds Rust).
+          overlayOk =
+            let
+              overlaidDefault = import nixpkgs {
+                inherit system;
+                overlays = [ self.overlays.default ];
+              };
+              overlaidNamed = import nixpkgs {
+                inherit system;
+                overlays = [ self.overlays.epsilon ];
+              };
+              expectedDrv = builtins.unsafeDiscardStringContext self.packages.${system}.epsilon.drvPath;
+            in
+            overlaidDefault ? epsilon
+            && overlaidNamed ? epsilon
+            && overlaidDefault.epsilon.pname == "epsilon"
+            && overlaidDefault.epsilon.meta.mainProgram == "epsilon"
+            && builtins.unsafeDiscardStringContext overlaidDefault.epsilon.drvPath == expectedDrv
+            && builtins.unsafeDiscardStringContext overlaidNamed.epsilon.drvPath == expectedDrv;
+
+          # NixOS module evaluation check (Linux only).
+          nixosOk =
+            let
+              defaultEval = evalNixos { };
+              fullEval = evalNixos {
+                homeDir = "/var/lib/epsilon";
+                socketPath = "/run/epsilon/daemon.sock";
+                model = "gemini-2.5-pro";
+                autoReflect = false;
+                logLevel = "info";
+                environmentFile = "/run/secrets/epsilon.env";
+                joinCertFile = "/run/secrets/join.cert";
+                extraEnvironment = { CUSTOM_FLAG = "1"; };
+                extraPackages = [ pkgs.jq ];
+                extraArgs = [ "--extra-arg" ];
+                iroh = {
+                  relayMode = "https://relay.example.com:8443/v1";
+                  port = 11204;
+                  openFirewall = true;
+                };
+                web = {
+                  enable = true;
+                  port = 8899;
+                  wasmPath = fakeWasm;
+                  extraArgs = [ "--json" ];
+                };
+                hyperrepo = {
+                  enable = true;
+                  package = fakeHyperrepo;
+                };
+                direnv = {
+                  enable = true;
+                };
+                direnvMode = "on";
+              };
+              tmpfilesEval = evalNixos {
+                homeDir = "/srv/epsilon";
+              };
+              negCases = [
+                (evalNixos { environmentFile = "/nix/store/fake-secret.env"; })
+                (evalNixos { environmentFile = contextSecret; })
+                (evalNixos { environmentFile = "/run/secrets/my epsilon.env"; })
+                (evalNixos { environmentFile = "/run/secrets/\"epsilon\".env"; })
+                (evalNixos { environmentFile = "/run/secrets/'epsilon'.env"; })
+                (evalNixos { environmentFile = "/run/secrets/epsilon\\bad.env"; })
+                (evalNixos { joinCertFile = "/nix/store/fake-join.cert"; })
+                (evalNixos { homeDir = "/nix/store/fake-home"; })
+                (evalNixos { homeDir = "/srv/bad home"; })
+                (evalNixos { iroh.relayMode = "ftp://relay.example.com"; })
+                (evalNixos { iroh.relayMode = "invalid-mode"; })
+                (evalNixos { iroh.port = 0; })
+                (evalNixos { iroh = { openFirewall = true; port = null; }; })
+                (evalNixos { iroh = { openFirewall = true; port = 11204; relayMode = "local"; }; })
+                (evalNixos { hyperrepo = { enable = true; package = null; }; })
+                (evalNixos { model = "--injected"; })
+              ];
+              defaultSvc = defaultEval.config.systemd.services.epsilon;
+              fullSvc = fullEval.config.systemd.services.epsilon;
+              fullWebSvc = fullEval.config.systemd.services.epsilon-web;
+            in
+            failedAssertions defaultEval == [ ]
+            && defaultSvc.serviceConfig.StateDirectory == "epsilon"
+            && defaultSvc.serviceConfig.StateDirectoryMode == "0700"
+            && defaultSvc.serviceConfig.UMask == "0077"
+            && defaultSvc.serviceConfig.TimeoutStopSec == "35s"
+            && defaultSvc.environment.EPSILON_HOME == "/var/lib/epsilon"
+            && defaultSvc.environment.EPSILON_IROH_RELAY == "public"
+            && defaultSvc.environment.EPSILON_DIRENV == "auto"
+            && !(defaultEval.config.systemd.services ? epsilon-web)
+            && builtins.elem fakeEpsilon defaultEval.config.environment.systemPackages
+            && failedAssertions fullEval == [ ]
+            && fullSvc.serviceConfig.EnvironmentFile == "/run/secrets/epsilon.env"
+            && fullSvc.environment.EPSILON_AUTO_REFLECT == "0"
+            && fullSvc.environment.RUST_LOG == "info"
+            && fullSvc.environment.EPSILON_IROH_PORT == "11204"
+            && fullSvc.environment.EPSILON_DIRENV == "on"
+            && fullSvc.environment.EPSILON_JOIN_CERT_FILE == "/run/secrets/join.cert"
+            && fullSvc.environment.CUSTOM_FLAG == "1"
+            && lib.hasInfix "--sock" fullSvc.serviceConfig.ExecStart
+            && lib.hasInfix "--model" fullSvc.serviceConfig.ExecStart
+            && lib.hasInfix "--iroh-port" fullSvc.serviceConfig.ExecStart
+            && lib.hasInfix "--direnv" fullSvc.serviceConfig.ExecStart
+            && fullEval.config.networking.firewall.allowedUDPPorts == [ 11204 ]
+            && lib.hasInfix "--no-autostart" fullWebSvc.serviceConfig.ExecStart
+            && lib.hasInfix "8899" fullWebSvc.serviceConfig.ExecStart
+            && lib.hasInfix "--wasm" fullWebSvc.serviceConfig.ExecStart
+            && fullWebSvc.after == [ "epsilon.service" ]
+            && fullWebSvc.requires == [ "epsilon.service" ]
+            && builtins.elem fakeHyperrepo fullSvc.path
+            && builtins.elem pkgs.util-linux fullSvc.path
+            && builtins.elem pkgs.direnv fullSvc.path
+            && builtins.elem pkgs.jq fullSvc.path
+            && failedAssertions tmpfilesEval == [ ]
+            && !(tmpfilesEval.config.systemd.services.epsilon.serviceConfig ? StateDirectory)
+            && builtins.elem "d /srv/epsilon 0700 epsilon epsilon -" tmpfilesEval.config.systemd.tmpfiles.rules
+            && builtins.all (e: failedAssertions e != [ ]) negCases;
+
+          # nix-darwin module evaluation check (all systems).
+          darwinOk =
+            let
+              userAgentEval = evalDarwin {
+                launchdMode = "user-agent";
+                web.enable = true;
+              };
+              daemonEval = evalDarwin {
+                launchdMode = "daemon";
+                user = "_epsilon";
+                group = "_epsilon";
+                homeDir = "/var/lib/epsilon";
+                environmentFile = "/etc/epsilon/daemon.env";
+                model = "gemini-2.5-pro";
+                direnv.enable = true;
+                direnvMode = "on";
+                hyperrepo = {
+                  enable = true;
+                  package = fakeHyperrepo;
+                };
+                web.enable = true;
+              };
+              negCases = [
+                (evalDarwin { launchdMode = "daemon"; user = null; homeDir = "/var/lib/epsilon"; })
+                (evalDarwin { launchdMode = "daemon"; user = "_epsilon"; homeDir = null; })
+                (evalDarwin { environmentFile = "/nix/store/secret.env"; })
+                (evalDarwin { environmentFile = contextSecret; })
+                (evalDarwin { joinCertFile = "/nix/store/join.cert"; })
+                (evalDarwin { homeDir = "/nix/store/home"; })
+                (evalDarwin { iroh.relayMode = "invalid"; })
+                (evalDarwin { iroh.port = 0; })
+                (evalDarwin { hyperrepo = { enable = true; package = null; }; })
+                (evalDarwin { model = "-bad"; })
+              ];
+              uaCfg = userAgentEval.config.launchd.user.agents.epsilon.serviceConfig;
+              dmCfg = daemonEval.config.launchd.daemons.epsilon.serviceConfig;
+              dmWebCfg = daemonEval.config.launchd.daemons.epsilon-web.serviceConfig;
+            in
+            failedAssertions userAgentEval == [ ]
+            && userAgentEval.config.launchd.user.agents ? epsilon
+            && userAgentEval.config.launchd.user.agents ? epsilon-web
+            && !(userAgentEval.config.launchd.daemons ? epsilon)
+            && uaCfg.Umask == 63
+            && uaCfg.RunAtLoad == true
+            && uaCfg.KeepAlive == { SuccessfulExit = false; }
+            && uaCfg.ThrottleInterval == 5
+            && uaCfg.ProcessType == "Standard"
+            && !(uaCfg ? StandardOutPath)
+            && failedAssertions daemonEval == [ ]
+            && daemonEval.config.launchd.daemons ? epsilon
+            && daemonEval.config.launchd.daemons ? epsilon-web
+            && !(daemonEval.config.launchd.user.agents ? epsilon)
+            && dmCfg.Umask == 63
+            && dmCfg.UserName == "_epsilon"
+            && dmCfg.GroupName == "_epsilon"
+            && dmCfg.StandardOutPath == "/var/lib/epsilon/logs/daemon.log"
+            && dmCfg.StandardErrorPath == "/var/lib/epsilon/logs/daemon.err.log"
+            && dmWebCfg.StandardOutPath == "/var/lib/epsilon/logs/web.log"
+            && builtins.all (e: failedAssertions e != [ ]) negCases;
+
+          # Home Manager module evaluation checks (Linux + Darwin branches, all systems).
+          hmLinuxOk =
+            let
+              defaultEval = evalHm linuxMockPkgs "/home/testuser" { };
+              customEval = evalHm linuxMockPkgs "/home/testuser" {
+                homeDir = "/home/testuser/.local/share/epsilon";
+                socketPath = "/home/testuser/.local/share/epsilon/custom.sock";
+                environmentFile = "/home/testuser/.config/epsilon/daemon.env";
+                model = "gemini-2.5-pro";
+                autoReflect = false;
+                iroh = {
+                  relayMode = "local";
+                  port = 11204;
+                };
+                web = {
+                  enable = true;
+                  port = 8788;
+                };
+                direnv.enable = true;
+                direnvMode = "on";
+                hyperrepo = {
+                  enable = true;
+                  package = fakeHyperrepo;
+                };
+              };
+              negCases = [
+                (evalHm linuxMockPkgs "/home/testuser" { environmentFile = "/nix/store/secret.env"; })
+                (evalHm linuxMockPkgs "/home/testuser" { environmentFile = contextSecret; })
+                (evalHm linuxMockPkgs "/home/testuser" { environmentFile = "/home/testuser/my secret.env"; })
+                (evalHm linuxMockPkgs "/home/testuser" { environmentFile = "/home/testuser/\"secret\".env"; })
+                (evalHm linuxMockPkgs "/home/testuser" { joinCertFile = "/nix/store/join.cert"; })
+                (evalHm linuxMockPkgs "/home/testuser" { homeDir = "/nix/store/home"; })
+                (evalHm linuxMockPkgs "/home/testuser" { iroh.relayMode = "bad"; })
+                (evalHm linuxMockPkgs "/home/testuser" { iroh.port = 0; })
+                (evalHm linuxMockPkgs "/home/testuser" { hyperrepo = { enable = true; package = null; }; })
+                (evalHm linuxMockPkgs "/home/testuser" { model = "-bad"; })
+              ];
+              svc = customEval.config.systemd.user.services.epsilon;
+              webSvc = customEval.config.systemd.user.services.epsilon-web;
+            in
+            failedAssertions defaultEval == [ ]
+            && defaultEval.config.home.sessionVariables == { }
+            && defaultEval.config.systemd.user.services ? epsilon
+            && !(defaultEval.config.launchd.agents ? epsilon)
+            && failedAssertions customEval == [ ]
+            && customEval.config.home.sessionVariables == {
+              EPSILON_HOME = "/home/testuser/.local/share/epsilon";
+              EPSILON_SOCK = "/home/testuser/.local/share/epsilon/custom.sock";
+            }
+            && builtins.isList svc.Service.Environment
+            && builtins.any (s: lib.hasInfix "PATH=" s) svc.Service.Environment
+            && builtins.any (s: lib.hasInfix "EPSILON_AUTO_REFLECT=0" s) svc.Service.Environment
+            && svc.Service.EnvironmentFile == "/home/testuser/.config/epsilon/daemon.env"
+            && svc.Service.UMask == "0077"
+            && svc.Service.Restart == "on-failure"
+            && svc.Service.RestartSec == 5
+            && svc.Install.WantedBy == [ "default.target" ]
+            && lib.hasInfix "--no-autostart" webSvc.Service.ExecStart
+            && lib.hasInfix "8788" webSvc.Service.ExecStart
+            && builtins.all (e: failedAssertions e != [ ]) negCases;
+
+          hmDarwinOk =
+            let
+              defaultEval = evalHm darwinMockPkgs "/Users/testuser" {
+                web.enable = true;
+              };
+              customEval = evalHm darwinMockPkgs "/Users/testuser" {
+                homeDir = "/Users/testuser/.config/epsilon";
+                socketPath = "/Users/testuser/.config/epsilon/daemon.sock";
+                environmentFile = "/Users/testuser/.config/epsilon/daemon.env";
+                direnv.enable = true;
+                direnvMode = "auto";
+              };
+              negCases = [
+                (evalHm darwinMockPkgs "/Users/testuser" { environmentFile = "/nix/store/secret.env"; })
+                (evalHm darwinMockPkgs "/Users/testuser" { environmentFile = contextSecret; })
+                (evalHm darwinMockPkgs "/Users/testuser" { joinCertFile = "/nix/store/join.cert"; })
+                (evalHm darwinMockPkgs "/Users/testuser" { homeDir = "/nix/store/home"; })
+                (evalHm darwinMockPkgs "/Users/testuser" { iroh.relayMode = "bad"; })
+                (evalHm darwinMockPkgs "/Users/testuser" { iroh.port = 0; })
+                (evalHm darwinMockPkgs "/Users/testuser" { hyperrepo = { enable = true; package = null; }; })
+                (evalHm darwinMockPkgs "/Users/testuser" { model = "-bad"; })
+              ];
+              agent = defaultEval.config.launchd.agents.epsilon;
+              webAgent = defaultEval.config.launchd.agents.epsilon-web;
+            in
+            failedAssertions defaultEval == [ ]
+            && defaultEval.config.home.sessionVariables == { }
+            && !(defaultEval.config.systemd.user.services ? epsilon)
+            && agent.enable == true
+            && agent.config.Umask == 63
+            && agent.config.RunAtLoad == true
+            && agent.config.KeepAlive == { SuccessfulExit = false; }
+            && agent.config.ThrottleInterval == 5
+            && agent.config.ProcessType == "Standard"
+            && agent.config.StandardOutPath == "/Users/testuser/.epsilon/logs/daemon.log"
+            && webAgent.enable == true
+            && webAgent.config.StandardOutPath == "/Users/testuser/.epsilon/logs/web.log"
+            && failedAssertions customEval == [ ]
+            && customEval.config.home.sessionVariables == {
+              EPSILON_HOME = "/Users/testuser/.config/epsilon";
+              EPSILON_SOCK = "/Users/testuser/.config/epsilon/daemon.sock";
+            }
+            && builtins.all (e: failedAssertions e != [ ]) negCases;
+
+          # Real runtime bash test executing mkLaunchdStartScript & mkLaunchdWebScript.
+          wrapperTestRoot = "/tmp/epsilon-launchd-wrapper-test-${system}";
+          echoEpsilon = pkgs.writeShellScriptBin "epsilon" ''
+            printf 'ARGS:%s\n' "$*"
+            printf 'EPSILON_HOME=%s\n' "''${EPSILON_HOME:-}"
+            printf 'GEMINI_API_KEY=%s\n' "''${GEMINI_API_KEY:-}"
+            printf 'BASE64_TOKEN=%s\n' "''${BASE64_TOKEN:-}"
+            printf 'QUOTED_SINGLE=%s\n' "''${QUOTED_SINGLE:-}"
+            printf 'QUOTED_DOUBLE=%s\n' "''${QUOTED_DOUBLE:-}"
+            printf 'EMPTY_QUOTED=%s\n' "''${EMPTY_QUOTED-__UNSET__}"
+            printf 'CMD_INJECT=%s\n' "''${CMD_INJECT:-}"
+            printf 'BACKTICK_INJECT=%s\n' "''${BACKTICK_INJECT:-}"
+            printf 'QUOTED_INJECT=%s\n' "''${QUOTED_INJECT:-}"
+            printf 'NO_TRAILING_NL=%s\n' "''${NO_TRAILING_NL:-}"
+          '';
+          baseWrapperCfg = {
+            package = echoEpsilon;
+            homeDir = "${wrapperTestRoot}/home";
+            socketPath = null;
+            model = "gemini-2.5-pro";
+            environmentFile = "${wrapperTestRoot}/daemon.env";
+            iroh = {
+              relayMode = "public";
+              port = 11204;
+            };
+            direnvMode = "auto";
+            extraArgs = [ ];
+            web = {
+              enable = true;
+              port = 8787;
+              wasmPath = null;
+              extraArgs = [ ];
+            };
+          };
+          wrapperWithEnv = mkLaunchdStartScript pkgs baseWrapperCfg;
+          wrapperMissingEnv = mkLaunchdStartScript pkgs (baseWrapperCfg // {
+            environmentFile = "${wrapperTestRoot}/missing.env";
+          });
+          wrapperNullHome = mkLaunchdStartScript pkgs (baseWrapperCfg // {
+            homeDir = null;
+            environmentFile = null;
+          });
+          wrapperWeb = mkLaunchdWebScript pkgs baseWrapperCfg;
+
+          launchdEnvWrapperTest = pkgs.runCommand "check-launchd-env-wrapper" { } ''
+            set -euo pipefail
+            root=${lib.escapeShellArg wrapperTestRoot}
+            cleanup() {
+              rm -rf "$root"
+            }
+            trap cleanup EXIT
+            rm -rf "$root"
+            mkdir -p "$root"
+
+            assert_eq() {
+              local label="$1" got="$2" want="$3"
+              if [ "$got" != "$want" ]; then
+                printf 'FAIL [%s]: got %q, want %q\n' "$label" "$got" "$want" >&2
+                exit 1
+              fi
+            }
+
+            # 1. Mode 0600 dotenv with comments, quotes, base64 '=', injection payloads, no trailing newline.
+            {
+              printf '\n'
+              printf '# leading comment\n'
+              printf '  # indented comment\n'
+              printf 'GEMINI_API_KEY=plain_secret_123\n'
+              printf 'BASE64_TOKEN=abc=def==\n'
+              printf "QUOTED_SINGLE='hello world = literal'\n"
+              printf 'QUOTED_DOUBLE="quoted value"\n'
+              printf 'EMPTY_QUOTED=""\n'
+              printf 'CMD_INJECT=$(touch "%s/pwned1"; echo PWNED)\n' "$root"
+              printf 'BACKTICK_INJECT=`touch "%s/pwned2"; echo PWNED`\n' "$root"
+              printf 'QUOTED_INJECT="$(touch "%s/pwned3"; echo PWNED)"\n' "$root"
+              printf 'NO_TRAILING_NL=ok_end'
+            } > "$root/daemon.env"
+            chmod 0600 "$root/daemon.env"
+
+            captured_out="$("${wrapperWithEnv}")"
+            [ ! -e "$root/pwned1" ] && [ ! -e "$root/pwned2" ] && [ ! -e "$root/pwned3" ]
+            assert_eq "home-mode" "$(${pkgs.coreutils}/bin/stat -c '%a' "$root/home")" "700"
+            assert_eq "logs-mode" "$(${pkgs.coreutils}/bin/stat -c '%a' "$root/home/logs")" "700"
+
+            get_field() {
+              printf '%s\n' "$captured_out" | ${pkgs.gnugrep}/bin/grep -m1 "^$1=" | ${pkgs.coreutils}/bin/cut -d= -f2-
+            }
+            assert_eq "GEMINI_API_KEY" "$(get_field GEMINI_API_KEY)" "plain_secret_123"
+            assert_eq "BASE64_TOKEN" "$(get_field BASE64_TOKEN)" "abc=def=="
+            assert_eq "QUOTED_SINGLE" "$(get_field QUOTED_SINGLE)" "hello world = literal"
+            assert_eq "QUOTED_DOUBLE" "$(get_field QUOTED_DOUBLE)" "quoted value"
+            assert_eq "EMPTY_QUOTED" "$(get_field EMPTY_QUOTED)" ""
+            assert_eq "CMD_INJECT" "$(get_field CMD_INJECT)" "\$(touch \"$root/pwned1\"; echo PWNED)"
+            assert_eq "BACKTICK_INJECT" "$(get_field BACKTICK_INJECT)" "\`touch \"$root/pwned2\"; echo PWNED\`"
+            assert_eq "QUOTED_INJECT" "$(get_field QUOTED_INJECT)" "\$(touch \"$root/pwned3\"; echo PWNED)"
+            assert_eq "NO_TRAILING_NL" "$(get_field NO_TRAILING_NL)" "ok_end"
+            printf '%s\n' "$captured_out" | ${pkgs.gnugrep}/bin/grep -Fq "ARGS:--home $root/home daemon --model gemini-2.5-pro --iroh-relay public --iroh-port 11204 --direnv auto"
+
+            # 2. Mode 0440 (sops-nix / agenix) and 0400 must succeed.
+            chmod 0440 "$root/daemon.env"
+            "${wrapperWithEnv}" >/dev/null
+            chmod 0400 "$root/daemon.env"
+            "${wrapperWithEnv}" >/dev/null
+
+            # 3. Symlink to 0600 file must succeed; symlink to 0644 file must fail closed.
+            chmod 0600 "$root/daemon.env"
+            mv "$root/daemon.env" "$root/real.env"
+            ln -s "$root/real.env" "$root/daemon.env"
+            "${wrapperWithEnv}" >/dev/null
+            chmod 0644 "$root/real.env"
+            if "${wrapperWithEnv}" >/dev/null 2>&1; then
+              echo "FAIL: symlink to 0644 file unexpectedly succeeded" >&2
+              exit 1
+            fi
+            rm -f "$root/daemon.env" "$root/real.env"
+
+            # 4. Mode 0644 and 0660 must fail closed.
+            printf 'GEMINI_API_KEY=ok\n' > "$root/daemon.env"
+            chmod 0644 "$root/daemon.env"
+            if "${wrapperWithEnv}" >/dev/null 2>&1; then
+              echo "FAIL: 0644 env file unexpectedly succeeded" >&2
+              exit 1
+            fi
+            chmod 0660 "$root/daemon.env"
+            if "${wrapperWithEnv}" >/dev/null 2>&1; then
+              echo "FAIL: 0660 env file unexpectedly succeeded" >&2
+              exit 1
+            fi
+
+            # 5. Missing file must fail closed.
+            if "${wrapperMissingEnv}" >/dev/null 2>&1; then
+              echo "FAIL: missing env file unexpectedly succeeded" >&2
+              exit 1
+            fi
+
+            # 6. Invalid variable name 123BAD=x must fail closed.
+            printf '123BAD=x\n' > "$root/daemon.env"
+            chmod 0600 "$root/daemon.env"
+            if "${wrapperWithEnv}" >/dev/null 2>&1; then
+              echo "FAIL: invalid variable name unexpectedly succeeded" >&2
+              exit 1
+            fi
+
+            # 7. Line without '=' must fail closed.
+            printf 'NOT_A_PAIR\n' > "$root/daemon.env"
+            chmod 0600 "$root/daemon.env"
+            if "${wrapperWithEnv}" >/dev/null 2>&1; then
+              echo "FAIL: line missing '=' unexpectedly succeeded" >&2
+              exit 1
+            fi
+
+            # 8. Null homeDir resolves $HOME/.epsilon with 0700.
+            mkdir -p "$root/fake-user-home"
+            out_null="$(HOME="$root/fake-user-home" "${wrapperNullHome}")"
+            assert_eq "null-home-mode" "$(${pkgs.coreutils}/bin/stat -c '%a' "$root/fake-user-home/.epsilon")" "700"
+            printf '%s\n' "$out_null" | ${pkgs.gnugrep}/bin/grep -Fq "EPSILON_HOME=$root/fake-user-home/.epsilon"
+
+            # 9. Web wrapper passes --no-autostart and prepares 0700 logs dir.
+            out_web="$("${wrapperWeb}")"
+            printf '%s\n' "$out_web" | ${pkgs.gnugrep}/bin/grep -Fq "ARGS:--no-autostart --home $root/home web --port 8787"
+
+            echo "PASS: launchd-env-wrapper-test" > "$out"
+          '';
+        in {
+          overlay-eval = mkEvalCheck "overlay-eval" overlayOk;
+          darwin-module-eval = mkEvalCheck "darwin-module-eval" darwinOk;
+          home-manager-module-eval-linux = mkEvalCheck "home-manager-module-eval-linux" hmLinuxOk;
+          home-manager-module-eval-darwin = mkEvalCheck "home-manager-module-eval-darwin" hmDarwinOk;
+          launchd-env-wrapper-test = launchdEnvWrapperTest;
+        } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          nixos-module-eval = mkEvalCheck "nixos-module-eval" nixosOk;
         });
     };
 }
