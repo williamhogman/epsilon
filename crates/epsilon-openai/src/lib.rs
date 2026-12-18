@@ -12,7 +12,8 @@ pub use auth::{
     validate_response_id,
 };
 pub use client::{
-    BackgroundResponseHandle, DEFAULT_MAX_POLLS, DEFAULT_POLL_INTERVAL, OpenAiClient, RetryPolicy,
+    BackgroundResponseHandle, BackgroundResponseObserver, DEFAULT_MAX_POLLS, DEFAULT_POLL_INTERVAL,
+    FileBackgroundResponseStore, OpenAiClient, PendingBackgroundResponse, RetryPolicy,
     is_retryable_status, parse_retry_after,
 };
 pub use sse::{MAX_SSE_EVENT_BYTES, SseFrame, SseParser};

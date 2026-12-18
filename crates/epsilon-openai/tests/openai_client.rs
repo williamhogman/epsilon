@@ -1918,3 +1918,207 @@ async fn loopback_sse_cancelled_premature_done_and_mismatched_terminal_status_fa
 
     let _ = handle.await.expect("join server");
 }
+
+#[tokio::test]
+async fn loopback_persistent_mode_persists_response_id_before_polling_on_failure_and_cancel() {
+    use epsilon_openai::{
+        BackgroundResponseObserver, FileBackgroundResponseStore, PendingBackgroundResponse,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingObserver {
+        inner: FileBackgroundResponseStore,
+        created: Mutex<Vec<PendingBackgroundResponse>>,
+        finished: Mutex<Vec<(String, ResponseStatus)>>,
+    }
+
+    impl BackgroundResponseObserver for RecordingObserver {
+        fn on_created(&self, pending: &PendingBackgroundResponse) {
+            self.inner.on_created(pending);
+            self.created.lock().unwrap().push(pending.clone());
+        }
+
+        fn on_finished(&self, response_id: &str, terminal_status: ResponseStatus) {
+            self.inner.on_finished(response_id, terminal_status);
+            self.finished
+                .lock()
+                .unwrap()
+                .push((response_id.to_owned(), terminal_status));
+        }
+    }
+
+    let (base_url, count, handle) = spawn_mock_server(vec![
+        // Scenario 1: POST creates resp_persist_fail, 1 GET poll still in_progress -> fails max_polls=1.
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_fail",
+                "status": "queued",
+                "model": "gpt-6.3-astra",
+                "background": true
+            }),
+        ),
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_fail",
+                "status": "in_progress",
+                "model": "gpt-6.3-astra"
+            }),
+        ),
+        // Scenario 1b: Resume polling resp_persist_fail -> completed.
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_fail",
+                "status": "completed",
+                "model": "gpt-6.3-astra",
+                "output": [{
+                    "id": "msg_resumed",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Resumed cleanly." }]
+                }]
+            }),
+        ),
+        // Scenario 2: POST creates resp_persist_cancel; stream dropped BEFORE polling -> best-effort /cancel!
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_cancel",
+                "status": "queued",
+                "model": "gpt-6.3-astra",
+                "background": true
+            }),
+        ),
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_cancel",
+                "status": "cancelled",
+                "model": "gpt-6.3-astra"
+            }),
+        ),
+    ])
+    .await;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("epsilon-openai-bg-persist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let pending_path = tmp_dir.join("pending_responses.json");
+
+    let observer = Arc::new(RecordingObserver {
+        inner: FileBackgroundResponseStore::new(&pending_path),
+        created: Mutex::new(Vec::new()),
+        finished: Mutex::new(Vec::new()),
+    });
+
+    let auth = OpenAiAuth::with_base_url("sk-persist-obs", &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries())
+        .with_poll_config(Duration::ZERO, 1)
+        .with_background_observer(Arc::clone(&observer) as Arc<dyn BackgroundResponseObserver>);
+
+    let mut model = ModelConfig::new("gpt-6.3-astra");
+    model.persistent_mode = true;
+
+    // 1. Call stream_turn() -> POST returns immediately; response_id MUST be persisted BEFORE any GET poll!
+    let mut stream = client
+        .stream_turn(sample_request(model.clone()))
+        .await
+        .expect("create persistent stream");
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let on_disk_before_poll = observer.inner.load_pending().expect("load pending");
+    assert_eq!(on_disk_before_poll.len(), 1);
+    assert_eq!(on_disk_before_poll[0].response_id, "resp_persist_fail");
+    assert_eq!(client.in_flight_background_responses().len(), 1);
+    assert_eq!(
+        client.in_flight_background_responses()[0].response_id,
+        "resp_persist_fail"
+    );
+
+    // Poll fails (max_polls=1, still in_progress) -> response_id MUST remain persisted on disk!
+    let poll_err = stream.next().await.expect("poll err item").unwrap_err();
+    assert!(
+        matches!(poll_err, CoreError::Model(ref m) if m.contains("did not reach a terminal state")),
+        "unexpected error: {poll_err:?}"
+    );
+    drop(stream);
+
+    let on_disk_after_fail = observer.inner.load_pending().expect("load after fail");
+    assert_eq!(on_disk_after_fail.len(), 1);
+    assert_eq!(on_disk_after_fail[0].response_id, "resp_persist_fail");
+
+    // 1b. Resume polling the persisted response_id -> completes cleanly and clears persisted entry.
+    let mut resumed = client
+        .resume_background_stream("resp_persist_fail", BTreeSet::new())
+        .expect("resume stream");
+    let mut resumed_events = Vec::new();
+    while let Some(item) = resumed.next().await {
+        resumed_events.push(item.expect("resumed event"));
+    }
+    assert_eq!(
+        resumed_events[0],
+        ModelStreamEvent::TextDelta {
+            text: "Resumed cleanly.".to_owned(),
+            thought_signature: None,
+        }
+    );
+    assert!(observer.inner.load_pending().expect("cleared").is_empty());
+    assert!(client.in_flight_background_responses().is_empty());
+
+    // 2. Create a second persistent stream and drop it BEFORE polling completes ->
+    //    response_id is persisted before drop, and Drop fires best-effort POST .../cancel.
+    let stream2 = client
+        .stream_turn(sample_request(model))
+        .await
+        .expect("create second persistent stream");
+    let on_disk_before_cancel = observer.inner.load_pending().expect("load before cancel");
+    assert_eq!(on_disk_before_cancel.len(), 1);
+    assert_eq!(on_disk_before_cancel[0].response_id, "resp_persist_cancel");
+
+    drop(stream2);
+
+    // Wait for the spawned best-effort cancel request to finish cleanly on the loopback server.
+    let captured = handle.await.expect("join server");
+    assert_eq!(captured.len(), 5);
+    assert_eq!(captured[4].method, "POST");
+    assert_eq!(captured[4].path, "/v1/responses/resp_persist_cancel/cancel");
+
+    // Once /cancel confirms terminal `cancelled`, persisted store is cleaned up.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if observer
+            .inner
+            .load_pending()
+            .expect("load final")
+            .is_empty()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "persisted response_id was not cleared after confirmed cancel"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let created = observer.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0].response_id, "resp_persist_fail");
+    assert_eq!(created[1].response_id, "resp_persist_cancel");
+
+    let finished = observer.finished.lock().unwrap().clone();
+    assert_eq!(
+        finished,
+        vec![
+            ("resp_persist_fail".to_owned(), ResponseStatus::Completed),
+            ("resp_persist_cancel".to_owned(), ResponseStatus::Cancelled),
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

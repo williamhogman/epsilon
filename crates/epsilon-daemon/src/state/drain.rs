@@ -72,6 +72,10 @@ pub struct DrainReviveEntry {
     pub swarm_id: Option<SwarmId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<String>,
+    /// Pre-drain swarm member state captured while live rosters are intact so startup revival
+    /// distinguishes live (`Working`/`Waiting`) members from explicitly `Stopped`/`Killed` ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_state: Option<MemberState>,
     #[serde(default)]
     pub queued_prompts: Vec<String>,
     #[serde(default)]
@@ -141,7 +145,7 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let params: DaemonDrainParams = parse_optional_params(params)?;
         if params.cancel_drain == Some(true) {
-            self.draining.store(false, Ordering::SeqCst);
+            let was_draining = self.draining.swap(false, Ordering::SeqCst);
             let revive_path = self.drain_revive_path();
             if let Err(err) = tokio::fs::remove_file(&revive_path).await
                 && err.kind() != std::io::ErrorKind::NotFound
@@ -151,19 +155,47 @@ impl DaemonState {
                     revive_path.display()
                 );
             }
-            self.resume_paused_sessions().await;
-            if let Some(transport) = self.iroh_transport().await {
-                self.spawn_iroh_inbound_supervisor(Arc::clone(&transport));
-                self.spawn_iroh_rpc_stream_acceptor(Arc::clone(&transport));
-                self.spawn_iroh_endpoint_refresh_tasks(transport);
+            if was_draining {
+                self.resume_paused_sessions().await;
+                if let Some(transport) = self.iroh_transport().await {
+                    let inbound_running = self
+                        .iroh_inbound_supervisor_slot()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .as_ref()
+                        .is_some_and(|h| !h.is_finished());
+                    if !inbound_running {
+                        self.spawn_iroh_inbound_supervisor(Arc::clone(&transport));
+                    }
+                    let acceptor_running = self
+                        .iroh_rpc_stream_acceptor_slot()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .as_ref()
+                        .is_some_and(|h| !h.is_finished());
+                    if !acceptor_running {
+                        self.spawn_iroh_rpc_stream_acceptor(Arc::clone(&transport));
+                    }
+                    let endpoints_running = {
+                        let mut slot = self
+                            .iroh_endpoint_tasks_slot()
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        slot.retain(|h| !h.is_finished());
+                        !slot.is_empty()
+                    };
+                    if !endpoints_running {
+                        self.spawn_iroh_endpoint_refresh_tasks(transport);
+                    }
+                }
+                self.drain_notify.notify_waiters();
             }
-            self.drain_notify.notify_waiters();
             let active_turns = self.active_drivers_count().await;
             let running_tasks = self.running_tasks_count().await;
             return Ok(json!({
                 "drained": false,
                 "timed_out": false,
-                "cancelled": true,
+                "cancelled": was_draining,
                 "draining": false,
                 "active_turns": active_turns,
                 "running_tasks": running_tasks,
@@ -396,10 +428,30 @@ impl DaemonState {
             };
 
             if !pending_work.is_empty() {
+                let member_state = if let (Some(swarm_id), Some(member_name)) =
+                    (&record.swarm_id, &record.agent_name)
+                {
+                    let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
+                    if let Some(swarm_arc) = swarm_opt {
+                        let swarm = swarm_arc.lock().await;
+                        swarm.member(member_name).map(|m| m.state)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if matches!(
+                    member_state,
+                    Some(MemberState::Killed | MemberState::Stopped)
+                ) {
+                    continue;
+                }
                 entries.push(DrainReviveEntry {
                     session_id: record.session_id.clone(),
                     swarm_id: record.swarm_id.clone(),
                     member: record.agent_name.clone(),
+                    member_state,
                     queued_prompts,
                     pending_work,
                 });
@@ -520,7 +572,22 @@ impl DaemonState {
                         );
                         continue;
                     };
-                    if m.state == MemberState::Killed || m.session_id != entry.session_id {
+                    // Never resurrect `Killed` or explicitly `Stopped` members: allow reviving a
+                    // member whose roster state became `Stopped` via boot-time `mark_all_stopped`
+                    // ONLY when `drain_revive.json` recorded a live pre-drain state
+                    // (`Working` or `Waiting`).
+                    let live_pre_drain = matches!(
+                        entry.member_state,
+                        Some(MemberState::Working | MemberState::Waiting)
+                    );
+                    if m.state == MemberState::Killed
+                        || (m.state == MemberState::Stopped && !live_pre_drain)
+                        || matches!(
+                            entry.member_state,
+                            Some(MemberState::Killed | MemberState::Stopped)
+                        )
+                        || m.session_id != entry.session_id
+                    {
                         continue;
                     }
                     let workspace_path = m.workspace_path.clone();

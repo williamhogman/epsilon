@@ -202,6 +202,7 @@ pub(crate) enum PendingSessionWork {
 struct DispatchState {
     running: bool,
     in_turn: bool,
+    in_compact: bool,
     /// Count of live `run_session_driver` tasks for this session (including post-loop
     /// swarm state teardown). Incremented alongside `running = true` in `begin_driver`
     /// and decremented in `SessionDriverGuard::drop`.
@@ -371,7 +372,7 @@ impl DaemonState {
         ) {
             (Some(m), g, _o) => (m, g, None, None),
             (None, None, None) => {
-                let init = MultiProviderModelClient::from_env();
+                let init = MultiProviderModelClient::from_env_with_home_dir(&config.home_dir);
                 let combined_err = init.combined_auth_error();
                 if let Some(ref reason) = combined_err {
                     warn!("No model provider clients are configured: {reason}");
@@ -2136,6 +2137,11 @@ impl DaemonState {
             if let Err(err) = self.write_drain_revive_manifest(&entries) {
                 warn!("failed to flush final drain revive manifest during shutdown: {err}");
             }
+        }
+        if let Some(os_runner) = &self.os_process {
+            os_runner
+                .terminate_all_process_groups(os_runner.kill_grace_ms())
+                .await;
         }
         if let Some(pool) = &self.global_mcp_pool {
             pool.shutdown().await;

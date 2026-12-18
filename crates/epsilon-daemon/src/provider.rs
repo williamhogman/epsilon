@@ -11,6 +11,7 @@
 //!   `CoreError::Model` naming the required environment variables (`PR-08`).
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -161,6 +162,16 @@ impl MultiProviderModelClient {
     /// Initialize both native `GeminiClient` (API key or Vertex gcloud ADC) and `OpenAiClient`
     /// (`OPENAI_API_KEY` + optional `OPENAI_BASE_URL`) from the daemon host environment.
     pub fn from_env() -> MultiProviderEnvInit {
+        Self::from_env_inner(None)
+    }
+
+    /// Initialize both native provider clients from the daemon host environment, wiring durable
+    /// `0600`+`fsync` persistence for OpenAI `background: true` `response_id`s under `home_dir`.
+    pub fn from_env_with_home_dir(home_dir: &Path) -> MultiProviderEnvInit {
+        Self::from_env_inner(Some(home_dir.join("openai_background_responses.json")))
+    }
+
+    fn from_env_inner(pending_responses_path: Option<PathBuf>) -> MultiProviderEnvInit {
         let (gemini_client, gemini_error) = match GeminiAuth::from_env().and_then(GeminiClient::new)
         {
             Ok(client) => (Some(Arc::new(client)), None),
@@ -169,7 +180,13 @@ impl MultiProviderModelClient {
 
         let (openai_client, openai_error) = match OpenAiAuth::from_env().and_then(OpenAiClient::new)
         {
-            Ok(client) => (Some(Arc::new(client)), None),
+            Ok(client) => {
+                let client = match pending_responses_path {
+                    Some(path) => client.with_pending_responses_path(path),
+                    None => client,
+                };
+                (Some(Arc::new(client)), None)
+            }
             Err(err) => (None, Some(err.to_string())),
         };
 

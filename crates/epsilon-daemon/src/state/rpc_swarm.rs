@@ -929,7 +929,7 @@ impl DaemonState {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 dispatch.terminating = true;
-                if dispatch.in_turn {
+                if dispatch.in_turn || dispatch.in_compact {
                     record.control().request_cancel(Some(cancel_reason.clone()));
                     dispatch.pending_cancel_reason = Some(cancel_reason.clone());
                 }
@@ -1342,7 +1342,7 @@ impl DaemonState {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     dispatch.terminating = true;
-                    if dispatch.in_turn {
+                    if dispatch.in_turn || dispatch.in_compact {
                         record.control().request_cancel(Some(cancel_reason.clone()));
                         dispatch.pending_cancel_reason = Some(cancel_reason);
                     }
