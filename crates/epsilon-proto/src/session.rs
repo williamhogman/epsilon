@@ -3,6 +3,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::{BlockReason, TerminalKind};
+use crate::health::FaultClass;
 use crate::model::{ModelConfig, PromptMode, TokenUsage};
 use crate::project::DirenvMode;
 use crate::swarm::SwarmId;
@@ -124,6 +126,57 @@ pub enum SystemNoticeKind {
     SwarmMention,
     StallCheck,
     Info,
+    /// Post-drain resume notice injected after Phase-2 interrupt & `[D35]` salvage (`#7 §4.2`).
+    DrainResumed,
+}
+
+/// Settled outcome latched for one branch of a monotone `(member, dispatch_epoch)` barrier
+/// (`#7 §1.2B`, `F2-C2`, `PR-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum BranchOutcome {
+    Succeeded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    Faulted {
+        class: FaultClass,
+        summary: String,
+        fault_epoch: u64,
+    },
+    Blocked {
+        reason: BlockReason,
+    },
+    Terminated {
+        disposition: TerminalKind,
+    },
+    CardUpdated {
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_id: Option<String>,
+    },
+    ExternalMatched {
+        payload_digest: String,
+    },
+    TimedOut,
+}
+
+impl BranchOutcome {
+    /// Returns `true` iff this branch outcome counts as a succeeded branch toward `AllOf` / `Quorum`.
+    pub const fn is_succeeded(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded { .. } | Self::CardUpdated { .. } | Self::ExternalMatched { .. }
+        )
+    }
+
+    /// Returns `true` iff this branch outcome represents a failure/fault/timeout/termination.
+    pub const fn is_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Faulted { .. } | Self::Terminated { .. } | Self::TimedOut
+        )
+    }
 }
 
 /// One ordered content part produced by the model inside an `AssistantTurn` (ADR 0009, PR-07).
@@ -195,6 +248,10 @@ pub struct SessionEntry {
     pub parent_id: Option<EntryId>,
     pub ts_ms: u64,
     pub kind: EntryKind,
+    /// Deterministic idempotency key for replicated wake-ups & drain revives (`#7 §1.3`, `F2-C3`,
+    /// `F2-C8`, `PR-02` additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 #[cfg(test)]

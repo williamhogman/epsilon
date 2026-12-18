@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::bus::PeerId;
+use crate::health::FaultClass;
 use crate::model::ModelConfig;
 use crate::project::ProjectSlug;
 use crate::session::{SessionId, SessionState};
@@ -141,6 +142,211 @@ pub struct InboxItem {
     pub expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+}
+
+/// Side-effect safety classification attached to a daemon-authored `AgentDisposition::Faulted`
+/// record (`#7 §1.4`, `PR-07`, `PR-08`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SideEffectSafety {
+    Pure,
+    ReadOnly,
+    Idempotent,
+    Committed,
+    #[default]
+    Unknown,
+}
+
+/// Terminal disposition kind for absorbing agent states (`INV-W2`, `[D35]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalKind {
+    Stopped,
+    Killed,
+}
+
+/// Canonical reason why an agent is in `AgentDisposition::Waiting` (`#7 §1.4`, `F2-H2`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "wait_kind", rename_all = "snake_case")]
+pub enum WaitReason {
+    Children,
+    /// Strictly entered ONLY when direct children are in `AgentDisposition::Working` (`F2-H2`,
+    /// `INV-W1`). Never entered for `Blocked`, `Faulted`, `Waiting`, `Idle`, `Stopped`, or `Killed`.
+    WorkingChildrenImplicit {
+        working_count: u32,
+    },
+    ExternalEvent,
+    SiblingHandoff,
+    Compound,
+    Cooldown,
+    EscalatedBubble,
+    BackgroundTask,
+}
+
+/// Canonical reason why an agent is in `AgentDisposition::Blocked` (`#7 §1.4`, `INV-W6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockReason {
+    HumanApproval,
+    HumanQuestion,
+    BudgetCap,
+    DependencyFaulted,
+    ModelLoopOrCap,
+    SyncPending,
+    RewindBudgetExhausted,
+    RewindRecoveryNeedsOwner,
+    Explicit,
+}
+
+impl BlockReason {
+    /// Returns `true` for human-input or budget-cap blocks that are exempt from `StallDetected`
+    /// and receive advisory CC rather than parent-triage faulting (`INV-W6`, `F2-H1`).
+    pub const fn is_human_or_budget(self) -> bool {
+        matches!(
+            self,
+            Self::HumanApproval | Self::HumanQuestion | Self::BudgetCap
+        )
+    }
+
+    /// Returns `true` when this block requires parent/ancestor triage on Turn-Exit Precedence #5.
+    pub const fn needs_parent_triage(self) -> bool {
+        matches!(
+            self,
+            Self::DependencyFaulted
+                | Self::ModelLoopOrCap
+                | Self::RewindBudgetExhausted
+                | Self::RewindRecoveryNeedsOwner
+                | Self::Explicit
+        )
+    }
+}
+
+/// Canonical Wait/Block/Yield FSM disposition (`#7 §1.4`, `INV-W1..INV-W8`, `PR-02` additive).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "disposition", rename_all = "snake_case")]
+pub enum AgentDisposition {
+    Working,
+    Waiting {
+        reason: WaitReason,
+    },
+    Blocked {
+        reason: BlockReason,
+    },
+    Idle {
+        #[serde(default)]
+        implicit: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    /// Daemon-only disposition; rejected fail-closed from agent RPCs (`PR-08`).
+    Faulted {
+        class: FaultClass,
+        summary: String,
+        #[serde(default)]
+        side_effect_safety: SideEffectSafety,
+        #[serde(default)]
+        recoverable: bool,
+        #[serde(default)]
+        fault_epoch: u64,
+    },
+    /// Absorbing terminal state preserving dirty worktrees (`[D35]`, `INV-W2`).
+    Stopped {
+        reason: String,
+    },
+    /// Absorbing terminal state (`INV-W2`).
+    Killed {
+        reason: String,
+    },
+}
+
+impl AgentDisposition {
+    /// Returns `true` iff this disposition is an absorbing terminal state (`Stopped` or `Killed`,
+    /// `INV-W2`).
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self, Self::Stopped { .. } | Self::Killed { .. })
+    }
+
+    pub const fn is_working(&self) -> bool {
+        matches!(self, Self::Working)
+    }
+
+    pub const fn is_faulted(&self) -> bool {
+        matches!(self, Self::Faulted { .. })
+    }
+
+    pub const fn is_blocked_human_or_budget(&self) -> bool {
+        matches!(self, Self::Blocked { reason } if reason.is_human_or_budget())
+    }
+
+    pub const fn is_blocked_needing_parent(&self) -> bool {
+        matches!(self, Self::Blocked { reason } if reason.needs_parent_triage())
+    }
+
+    pub const fn terminal_kind(&self) -> Option<TerminalKind> {
+        match self {
+            Self::Stopped { .. } => Some(TerminalKind::Stopped),
+            Self::Killed { .. } => Some(TerminalKind::Killed),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle phase of the single-flight `DrainController` (`#7 §4.1`, shared with Slice 2C).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DrainPhase {
+    #[default]
+    Idle,
+    Phase0Quiesce,
+    Phase1Cooperative,
+    /// Point of no return: `cancel_drain` MUST fail closed (`F2-C7`).
+    Phase2InterruptAndSalvage,
+    Phase3ManifestAndReap,
+    Complete,
+    Cancelled,
+}
+
+/// Canonical 2-variant drain policy reconciled across Specs `#6` and `#7` (`#11 §1 #1`, shared
+/// with Slice 2C).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DrainPolicy {
+    /// Phase 0 -> Phase 1 wait only; never interrupts healthy active turns.
+    #[default]
+    StrictWait,
+    /// Phase 0 -> Phase 1 (evicts ConfirmedWedged early) -> Phase 2 (non-mutating [D35] salvage
+    /// + interrupt) -> Phase 3.
+    #[serde(alias = "evict_stuck_then_wait")]
+    EvictStuckThenInterruptActive,
+}
+
+/// Monotonic observable snapshot of `DrainController` progress (`#7 §4.1`, shared with Slice 2C).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainSnapshot {
+    pub drain_id: u64,
+    pub phase: DrainPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<DrainPolicy>,
+    pub active_turns: usize,
+    pub running_tasks: usize,
+    pub revive_count: usize,
+    pub timed_out: bool,
+}
+
+/// Phase-2 drain interruption boundary classification preventing `EntryKind::Cancelled`
+/// corruption on pre-tool interrupts (`#7 §4.2`, `F2-C8`, shared with Slice 2C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrainInterruptPhase {
+    PurePreTool,
+    CommittedPrevToolOnly,
+    MidToolInterrupted,
 }
 
 #[cfg(test)]

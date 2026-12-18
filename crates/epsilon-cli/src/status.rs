@@ -993,6 +993,9 @@ mod tests {
                     last_board_seq: 0,
                     host_peer: None,
                     ephemeral: false,
+                    dispatch_epoch: 0,
+                    fault_counters: Default::default(),
+                    disposition: None,
                 },
             );
         }

@@ -2454,6 +2454,9 @@ mod tests {
             parent: parent.map(str::to_owned),
             host_peer,
             ephemeral: false,
+            dispatch_epoch: 0,
+            fault_counters: Default::default(),
+            disposition: None,
         }
     }
 
@@ -3030,6 +3033,7 @@ mod tests {
                     text: "root prompt".to_owned(),
                     mode: epsilon_proto::PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e1"),
@@ -3039,6 +3043,7 @@ mod tests {
                     text: "child branch".to_owned(),
                     mode: epsilon_proto::PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
         ];
         let mut tree_html = String::new();

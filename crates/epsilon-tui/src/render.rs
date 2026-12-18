@@ -254,6 +254,7 @@ fn push_transcript_item_lines(lines: &mut Vec<Line<'static>>, item: &TranscriptI
                 SystemNoticeKind::SwarmMention => "mention",
                 SystemNoticeKind::StallCheck => "stall",
                 SystemNoticeKind::Info => "info",
+                SystemNoticeKind::DrainResumed => "drain",
             };
             lines.push(Line::from(vec![
                 Span::styled(

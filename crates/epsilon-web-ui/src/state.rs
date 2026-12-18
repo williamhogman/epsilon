@@ -8865,6 +8865,9 @@ mod state_engine_tests {
                     last_board_seq: 0,
                     host_peer: None,
                     ephemeral: false,
+                    dispatch_epoch: 0,
+                    fault_counters: Default::default(),
+                    disposition: None,
                 },
             );
         }
@@ -9099,6 +9102,7 @@ mod state_engine_tests {
                 text: "Hello from NEW session".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         };
         state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
             new_open_id,
@@ -9121,6 +9125,7 @@ mod state_engine_tests {
                 text: "Stale OLD session".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         };
         state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
             old_open_id,

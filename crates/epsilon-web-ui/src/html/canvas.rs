@@ -1783,6 +1783,9 @@ mod tests {
             depth: 0,
             last_board_seq: 0,
             ephemeral: false,
+            dispatch_epoch: 0,
+            fault_counters: Default::default(),
+            disposition: None,
         }
     }
 
@@ -1889,6 +1892,7 @@ mod tests {
                     text: "Line 1\nLine 2".to_owned(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e-a1"),
@@ -1898,6 +1902,7 @@ mod tests {
                     text: String::new(),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             },
         ];
         state.transcript = vec![

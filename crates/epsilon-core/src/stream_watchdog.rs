@@ -520,6 +520,8 @@ impl StreamWatchdog {
             stream_phase: Some(self.phase),
             wire_bytes_received: self.wire_bytes_received,
             partial_output_emitted: self.partial_output_emitted,
+            is_cached_content_error: false,
+            is_payload_size_limit: false,
         }
     }
 

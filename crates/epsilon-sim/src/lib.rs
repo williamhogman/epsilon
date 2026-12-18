@@ -69,6 +69,7 @@ mod tests {
                 is_reflector: false,
                 direnv_mode: None,
             }),
+            idempotency_key: None,
         })
         .expect("append root meta");
 
@@ -82,6 +83,7 @@ mod tests {
                 text: "Run cargo test".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         })
         .expect("append user message");
 
@@ -119,6 +121,7 @@ mod tests {
                 }),
                 finish_reason: Some("STOP".to_owned()),
             },
+            idempotency_key: None,
         })
         .expect("append assistant turn");
 
@@ -139,6 +142,7 @@ mod tests {
                 task_id: None,
                 image: None,
             }),
+            idempotency_key: None,
         })
         .expect("append tool result");
 
@@ -152,6 +156,7 @@ mod tests {
                 summary: "Tests passed on branch.".to_owned(),
                 replaces_through_id: tool_res_id,
             },
+            idempotency_key: None,
         })
         .expect("append compaction");
 
@@ -165,6 +170,7 @@ mod tests {
                 text: "Summarize results.".to_owned(),
                 mode: PromptMode::FollowUp,
             },
+            idempotency_key: None,
         })
         .expect("append follow-up");
 
@@ -318,6 +324,7 @@ mod tests {
                 summary: "Trying alternate approach.".to_owned(),
                 abandoned_head_id: old_head.unwrap(),
             },
+            idempotency_key: None,
         })
         .expect("append branch summary");
 
@@ -498,6 +505,7 @@ mod tests {
                 is_reflector: false,
                 direnv_mode: None,
             }),
+            idempotency_key: None,
         })
         .expect("append root");
 
@@ -550,6 +558,7 @@ mod tests {
                 }),
                 finish_reason: Some("STOP".to_owned()),
             },
+            idempotency_key: None,
         })
         .expect("append assistant turn");
 
@@ -607,6 +616,7 @@ mod tests {
                 text: text.to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         }
     }
 
@@ -628,6 +638,7 @@ mod tests {
                 is_reflector: false,
                 direnv_mode: None,
             }),
+            idempotency_key: None,
         }
     }
 
@@ -652,6 +663,7 @@ mod tests {
                 summary: "Summary of e0..=e2".to_owned(),
                 replaces_through_id: EntryId::from("e2"),
             },
+            idempotency_key: None,
         })
         .unwrap();
         tree.append(make_user_entry("e6", "e5", 700, "turn 6 (after)"))
@@ -706,6 +718,7 @@ mod tests {
                 summary: "bad".to_owned(),
                 replaces_through_id: EntryId::from("does-not-exist"),
             },
+            idempotency_key: None,
         })
         .unwrap();
         let err = SessionTree::from_jsonl(&format!("{base_jsonl}{bad_missing_compaction}\n"))
@@ -721,6 +734,7 @@ mod tests {
                 summary: "bad sibling pointer".to_owned(),
                 replaces_through_id: EntryId::from("s1"),
             },
+            idempotency_key: None,
         })
         .unwrap();
         let err = SessionTree::from_jsonl(&format!("{base_jsonl}{bad_sibling_compaction}\n"))
@@ -736,6 +750,7 @@ mod tests {
                 summary: "bad abandoned head".to_owned(),
                 abandoned_head_id: EntryId::from("ghost-head"),
             },
+            idempotency_key: None,
         })
         .unwrap();
         let err =

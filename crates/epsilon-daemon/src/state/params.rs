@@ -620,6 +620,12 @@ pub(super) struct SwarmAddParams {
     pub(super) dispatch_ttl_ms: Option<u64>,
     #[serde(default)]
     pub(super) await_ack_ms: Option<u64>,
+    /// Server-side `EPSILON_CALLER_TOKEN` presented by agent subprocesses (`#7 §3.2`, `F2-C4`).
+    #[serde(default)]
+    pub(super) caller_token: Option<String>,
+    /// Client-supplied provenance (strictly IGNORED when `caller_token` authenticates an agent!).
+    #[serde(default)]
+    pub(super) provenance: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]

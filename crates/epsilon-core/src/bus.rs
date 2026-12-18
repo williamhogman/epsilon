@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::base64::exact_base64_decoded_len;
+use crate::board_events::{
+    BubbleSyncOp, CausalSnapshot, ScopeBoardEventPayload, SubscriptionSyncOp,
+};
 use crate::error::{CoreError, CoreResult};
 
 const MAX_ID_LEN: usize = 128;
@@ -1303,6 +1306,27 @@ pub enum ScopeSyncOpKind {
     /// Tombstone certificate revocation: rejects all future ops signed by `cert_id` while
     /// preserving all already-committed historical DAG ancestors (`PR-02`, `PR-08`, ADR 0021).
     RevokeCert { cert_id: String },
+    /// Typed causal Board Event with optional semantic cross-peer `dedup_key` folded at
+    /// projection time (`#7 §1.1`, `F2-C1`; NEVER placed in `envelope.op_id`!).
+    BoardEvent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dedup_key: Option<String>,
+        event: ScopeBoardEventPayload,
+    },
+    /// Typed causal Subscription / Barrier lifecycle op with optional semantic `dedup_key`
+    /// (`#7 §1.1`, `F2-C1`).
+    SubscriptionOp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dedup_key: Option<String>,
+        action: SubscriptionSyncOp,
+    },
+    /// Typed causal Bubble / durable fault-ack op with optional semantic `dedup_key`
+    /// (`#7 §1.1`, `§3.1`, `F2-C1`, `F2-H1`).
+    BubbleOp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dedup_key: Option<String>,
+        action: BubbleSyncOp,
+    },
 }
 
 impl ScopeSyncOpKind {
@@ -1353,6 +1377,27 @@ impl ScopeSyncOpKind {
             Self::RevokeCert { cert_id } => {
                 buf.push(6);
                 write_len_prefixed_str(buf, cert_id);
+            }
+            Self::BoardEvent { dedup_key, event } => {
+                buf.push(7);
+                write_opt_str(buf, dedup_key.as_deref());
+                let event_bytes = canonical_json_bytes_from_serializable(event);
+                buf.extend_from_slice(&(event_bytes.len() as u64).to_be_bytes());
+                buf.extend_from_slice(&event_bytes);
+            }
+            Self::SubscriptionOp { dedup_key, action } => {
+                buf.push(8);
+                write_opt_str(buf, dedup_key.as_deref());
+                let op_bytes = canonical_json_bytes_from_serializable(action);
+                buf.extend_from_slice(&(op_bytes.len() as u64).to_be_bytes());
+                buf.extend_from_slice(&op_bytes);
+            }
+            Self::BubbleOp { dedup_key, action } => {
+                buf.push(9);
+                write_opt_str(buf, dedup_key.as_deref());
+                let op_bytes = canonical_json_bytes_from_serializable(action);
+                buf.extend_from_slice(&(op_bytes.len() as u64).to_be_bytes());
+                buf.extend_from_slice(&op_bytes);
             }
         }
     }
@@ -1725,6 +1770,126 @@ impl ScopeSyncLog {
         env
     }
 
+    /// Format the canonical strictly-unique author operation ID `"{author_peer}:{author_seq}"`
+    /// (`#7 §1.1`, `F2-C1`). Cross-peer deterministic `op_id`s are strictly forbidden!
+    pub fn author_op_id(author_peer: &PeerId, author_seq: u64) -> String {
+        format!("{}:{author_seq}", author_peer.as_str())
+    }
+
+    /// Next monotonic sequence number for `author_peer` strictly above all committed ops
+    /// authored by `author_peer` (including any out-of-order ops above the contiguous prefix).
+    pub fn next_author_seq(&self, author_peer: &PeerId) -> u64 {
+        let max_seen = self
+            .author_seqs
+            .get(author_peer)
+            .and_then(|seqs| seqs.keys().next_back().copied())
+            .unwrap_or(0)
+            .max(self.clock.get(author_peer));
+        max_seen.saturating_add(1)
+    }
+
+    /// Construct and sign a [`ScopeSyncEnvelope`] with strictly author-unique
+    /// `op_id = "{author_peer}:{author_seq}"` (`#7 §1.1`, `F2-C1`).
+    pub fn create_signed_author_envelope(
+        &self,
+        author_peer: PeerId,
+        created_at_ms: u64,
+        kind: ScopeSyncOpKind,
+        signer: &dyn SignatureSigner,
+    ) -> ScopeSyncEnvelope {
+        let author_seq = self.next_author_seq(&author_peer);
+        let op_id = Self::author_op_id(&author_peer, author_seq);
+        let mut next_clock = self.clock.clone();
+        next_clock.entries.insert(author_peer.clone(), author_seq);
+        let mut env = ScopeSyncEnvelope {
+            op_id,
+            scope_id: self.scope_id.clone(),
+            swarm_id: None,
+            author_peer,
+            lamport_ts: self.next_lamport_ts(),
+            clock: next_clock,
+            created_at_ms,
+            kind,
+            signature_hex: String::new(),
+        };
+        let payload = env.canonical_bytes();
+        env.signature_hex = signer.sign(&payload);
+        env
+    }
+
+    /// Apply a locally-created or already-verified [`ScopeSyncEnvelope`] directly into this log,
+    /// enforcing full structural & equivocation checks (`F2-C1`, `F2-C3`).
+    pub fn apply_verified_local_envelope(&mut self, env: ScopeSyncEnvelope) -> CoreResult<bool> {
+        let author_seq = self.validate_envelope_structure(&env)?;
+        self.check_live_peer_and_break_glass(&env)?;
+        let payload = env.canonical_bytes();
+        self.dedup_and_commit_envelope(env, &payload, author_seq, None)
+    }
+
+    /// Capture an exact [`CausalSnapshot`] (`clock` + any out-of-order `op_id`s strictly above
+    /// `clock[peer]`) at subscription arming time (`#7 §1.2A`, `F2-C2`).
+    pub fn capture_causal_snapshot(&self) -> CausalSnapshot {
+        let mut above_watermark_ops = BTreeSet::new();
+        for (peer, seqs) in &self.author_seqs {
+            let wm = self.clock.get(peer);
+            for (&seq, op_id) in seqs.range((wm.saturating_add(1))..) {
+                if seq > wm {
+                    above_watermark_ops.insert(op_id.clone());
+                }
+            }
+        }
+        CausalSnapshot {
+            clock: self.clock.clone(),
+            above_watermark_ops,
+        }
+    }
+
+    /// Returns `true` iff any committed `ScopeSyncOpKind::SessionAppend` for `session_id` carries
+    /// `entry.idempotency_key == Some(idempotency_key)` (`#7 §1.3`, `F2-C3`).
+    pub fn has_session_append_key(&self, session_id: &SessionId, idempotency_key: &str) -> bool {
+        if idempotency_key.is_empty() {
+            return false;
+        }
+        self.ops.values().any(|env| {
+            matches!(
+                &env.kind,
+                ScopeSyncOpKind::SessionAppend {
+                    session_id: sid,
+                    entry,
+                } if sid == session_id && entry.idempotency_key.as_deref() == Some(idempotency_key)
+            )
+        })
+    }
+
+    /// Returns the lexicographically canonical committed `entry.idempotency_key` matching
+    /// `prefix` for `session_id`, if any (`#7 §1.3`, `F2-C3`, MF-4).
+    ///
+    /// Used by one-shot (`once: true`) `AnyOf`/`Quorum`/`FailFast` barriers to prevent duplicate
+    /// wakes across failover when additional branches settle after the first wake was committed.
+    pub fn find_session_append_key_with_prefix(
+        &self,
+        session_id: &SessionId,
+        prefix: &str,
+    ) -> Option<String> {
+        if prefix.is_empty() {
+            return None;
+        }
+        self.ops
+            .values()
+            .filter_map(|env| match &env.kind {
+                ScopeSyncOpKind::SessionAppend {
+                    session_id: sid,
+                    entry,
+                } if sid == session_id => entry
+                    .idempotency_key
+                    .as_deref()
+                    .filter(|k| k.starts_with(prefix))
+                    .map(ToOwned::to_owned),
+                _ => None,
+            })
+            .min()
+    }
+
     /// Verify, authorize via `JoinCertAuthorizer`, deduplicate, and commit one signed
     /// [`ScopeSyncEnvelope`].
     pub fn apply(
@@ -1806,7 +1971,10 @@ impl ScopeSyncLog {
             ScopeSyncOpKind::BoardEntry(_)
             | ScopeSyncOpKind::SessionAppend { .. }
             | ScopeSyncOpKind::MemoryWrite { .. }
-            | ScopeSyncOpKind::CardTriage(_) => {
+            | ScopeSyncOpKind::CardTriage(_)
+            | ScopeSyncOpKind::BoardEvent { .. }
+            | ScopeSyncOpKind::SubscriptionOp { .. }
+            | ScopeSyncOpKind::BubbleOp { .. } => {
                 if !role.can_post_board() {
                     return Err(CoreError::InvalidState(format!(
                         "peer role '{role:?}' is not authorized to append scope operations"
@@ -2551,6 +2719,39 @@ fn validate_scope_sync_op_kind(kind: &ScopeSyncOpKind) -> CoreResult<()> {
             Ok(())
         }
         ScopeSyncOpKind::RevokeCert { cert_id } => validate_non_empty_id("cert_id", cert_id),
+        ScopeSyncOpKind::BoardEvent { dedup_key, .. } => {
+            if let Some(key) = dedup_key {
+                validate_non_empty_id("dedup_key", key)?;
+            }
+            Ok(())
+        }
+        ScopeSyncOpKind::SubscriptionOp { dedup_key, action } => {
+            if let Some(key) = dedup_key {
+                validate_non_empty_id("dedup_key", key)?;
+            }
+            let sub_id = match action {
+                SubscriptionSyncOp::Arm {
+                    subscription_id, ..
+                }
+                | SubscriptionSyncOp::SuspendBySteer {
+                    subscription_id, ..
+                }
+                | SubscriptionSyncOp::Resume { subscription_id }
+                | SubscriptionSyncOp::Satisfied {
+                    subscription_id, ..
+                }
+                | SubscriptionSyncOp::Disarm {
+                    subscription_id, ..
+                } => subscription_id,
+            };
+            validate_non_empty_id("subscription_id", sub_id)
+        }
+        ScopeSyncOpKind::BubbleOp { dedup_key, .. } => {
+            if let Some(key) = dedup_key {
+                validate_non_empty_id("dedup_key", key)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2788,6 +2989,7 @@ mod tests {
             parent_id: parent_id.map(EntryId::from),
             ts_ms,
             kind,
+            idempotency_key: None,
         }
     }
 
