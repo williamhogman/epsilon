@@ -242,13 +242,18 @@ struct DirTrustFp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CacheFingerprint {
-    rc_stat: FileStatFp,
-    sibling_stats: Vec<FileStatFp>,
+struct TrustConfigFp {
     allow_dir: DirTrustFp,
     deny_dir: DirTrustFp,
     direnv_toml: FileStatFp,
     config_toml: FileStatFp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheFingerprint {
+    rc_stat: FileStatFp,
+    sibling_stats: Vec<FileStatFp>,
+    trust_config: TrustConfigFp,
 }
 
 #[derive(Debug, Clone)]
@@ -267,10 +272,18 @@ enum CwdBinding {
         /// Present when `canon_cwd` is in a linked worktree that had its own `.envrc` matching
         /// `main_root`'s `.envrc`. If this file's stat changes, hot hit must miss immediately.
         worktree_rc: Option<(PathBuf, FileStatFp)>,
-        /// Present when `canon_cwd` is in a linked worktree whose `.envrc` was absent (inheriting
-        /// a gitignored `.envrc` from `main_root`): stores worktree ancestor dirs to ensure no
-        /// new `.envrc` appeared inside the worktree.
-        worktree_absent_ancestors: Vec<PathBuf>,
+        /// Optional `.git` pointer file stat so modifying/removing `<wt>/.git` invalidates immediately.
+        dot_git_stat: Option<(PathBuf, FileStatFp)>,
+        /// Intermediate ancestor directories from `canon_cwd` up to (excluding) the matched rc's
+        /// parent dir in `canon_cwd`'s tree (inclusive of `worktree_root` for the gitignored-main
+        /// `NotFound` case). If `.envrc` or `.env` appears in any of these dirs, hot hit misses.
+        absent_closer_ancestors: Vec<PathBuf>,
+        /// Per-binding trust/config fingerprint verified independently of `CacheEntry.fingerprint`
+        /// so a cache refresh from `main_root` can NEVER silently revalidate an explicitly
+        /// `direnv block`ed linked worktree.
+        trust_config_fp: Box<TrustConfigFp>,
+        /// Per-binding verification timestamp checked independently against `soft_ttl_ms`.
+        verified_at_ms: u64,
         last_used_ms: u64,
     },
     NoEnvrc {
@@ -311,7 +324,8 @@ enum TrustPlan {
         eval_dir: PathBuf,
         rc_path: PathBuf,
         worktree_rc: Option<(PathBuf, FileStatFp)>,
-        worktree_absent_ancestors: Vec<PathBuf>,
+        dot_git_stat: Option<(PathBuf, FileStatFp)>,
+        absent_closer_ancestors: Vec<PathBuf>,
     },
 }
 
@@ -322,6 +336,7 @@ enum SubprocessFailure {
         stderr_snippet: String,
     },
     StdoutOverflow,
+    StreamError(String),
 }
 
 struct SubprocessOutput {
@@ -486,7 +501,8 @@ impl OsDirenvResolver {
                 eval_dir,
                 rc_path,
                 worktree_rc,
-                worktree_absent_ancestors,
+                dot_git_stat,
+                absent_closer_ancestors,
             } => {
                 let key = CacheKey {
                     eval_dir: eval_dir.clone(),
@@ -515,7 +531,10 @@ impl OsDirenvResolver {
                                 CwdBinding::Positive {
                                     key: key.clone(),
                                     worktree_rc,
-                                    worktree_absent_ancestors,
+                                    dot_git_stat,
+                                    absent_closer_ancestors,
+                                    trust_config_fp: Box::new(current_fp.trust_config.clone()),
+                                    verified_at_ms: current_now,
                                     last_used_ms: current_now,
                                 },
                                 self.config.max_entries,
@@ -607,6 +626,7 @@ impl OsDirenvResolver {
                         Ok(ExportOutcome::Unchanged) => {
                             let verified_at = self.clock.now_ms();
                             let refreshed_fp = self.compute_cache_fingerprint(&rc_path);
+                            let binding_trust_fp = refreshed_fp.trust_config.clone();
                             let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
                             if let Some(entry) = guard.entries.get_mut(&key) {
                                 entry.fingerprint = refreshed_fp;
@@ -619,7 +639,10 @@ impl OsDirenvResolver {
                                 CwdBinding::Positive {
                                     key,
                                     worktree_rc,
-                                    worktree_absent_ancestors,
+                                    dot_git_stat,
+                                    absent_closer_ancestors,
+                                    trust_config_fp: Box::new(binding_trust_fp),
+                                    verified_at_ms: verified_at,
                                     last_used_ms: verified_at,
                                 },
                                 self.config.max_entries,
@@ -643,6 +666,7 @@ impl OsDirenvResolver {
                     Ok(ExportOutcome::Changed((delta, saved_env))) => {
                         let verified_at = self.clock.now_ms();
                         let fresh_fp = self.compute_cache_fingerprint(&rc_path);
+                        let binding_trust_fp = fresh_fp.trust_config.clone();
                         let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
                         insert_cache_entry_locked(
                             &mut guard.entries,
@@ -662,7 +686,10 @@ impl OsDirenvResolver {
                             CwdBinding::Positive {
                                 key,
                                 worktree_rc,
-                                worktree_absent_ancestors,
+                                dot_git_stat,
+                                absent_closer_ancestors,
+                                trust_config_fp: Box::new(binding_trust_fp),
+                                verified_at_ms: verified_at,
                                 last_used_ms: verified_at,
                             },
                             self.config.max_entries,
@@ -675,6 +702,7 @@ impl OsDirenvResolver {
                         let delta = DirenvDelta::default();
                         let verified_at = self.clock.now_ms();
                         let fresh_fp = self.compute_cache_fingerprint(&rc_path);
+                        let binding_trust_fp = fresh_fp.trust_config.clone();
                         let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
                         insert_cache_entry_locked(
                             &mut guard.entries,
@@ -694,7 +722,10 @@ impl OsDirenvResolver {
                             CwdBinding::Positive {
                                 key,
                                 worktree_rc,
-                                worktree_absent_ancestors,
+                                dot_git_stat,
+                                absent_closer_ancestors,
+                                trust_config_fp: Box::new(binding_trust_fp),
+                                verified_at_ms: verified_at,
                                 last_used_ms: verified_at,
                             },
                             self.config.max_entries,
@@ -797,21 +828,40 @@ impl OsDirenvResolver {
             CwdBinding::Positive {
                 key,
                 worktree_rc,
-                worktree_absent_ancestors,
+                dot_git_stat,
+                absent_closer_ancestors,
+                trust_config_fp,
+                verified_at_ms,
                 ..
             } => {
+                if now_ms.saturating_sub(verified_at_ms) >= self.config.soft_ttl_ms {
+                    return None;
+                }
+                if let Some((ref dot_git_path, ref prev_git_fp)) = dot_git_stat
+                    && stat_file_fp(dot_git_path) != *prev_git_fp
+                {
+                    return None;
+                }
                 if let Some((ref wt_rc_path, ref prev_wt_fp)) = worktree_rc
                     && stat_file_fp(wt_rc_path) != *prev_wt_fp
                 {
                     return None;
                 }
-                for dir in &worktree_absent_ancestors {
-                    if std::fs::symlink_metadata(dir.join(".envrc")).is_ok() {
+                for dir in &absent_closer_ancestors {
+                    if std::fs::symlink_metadata(dir.join(".envrc")).is_ok()
+                        || std::fs::symlink_metadata(dir.join(".env")).is_ok()
+                    {
                         return None;
                     }
                 }
 
                 let current_fp = self.compute_cache_fingerprint(&key.rc_path);
+                // Verify per-binding trust/config fingerprint independently of `CacheEntry` so a
+                // refresh from `main_root` can NEVER silently revalidate an explicitly blocked worktree.
+                if current_fp.trust_config != *trust_config_fp {
+                    return None;
+                }
+
                 let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
                 let delta = {
                     let entry = guard.entries.get_mut(&key)?;
@@ -861,7 +911,14 @@ impl OsDirenvResolver {
         guard.cwd_index.remove(canon_cwd);
         guard.entries.retain(|k, _| k.rc_path != canon_rc);
         guard.cwd_index.retain(|_, binding| match binding {
-            CwdBinding::Positive { key, .. } => key.rc_path != canon_rc,
+            CwdBinding::Positive {
+                key, worktree_rc, ..
+            } => {
+                key.rc_path != canon_rc
+                    && worktree_rc
+                        .as_ref()
+                        .is_none_or(|(wt_p, _)| canonicalize_or_keep(wt_p) != canon_rc)
+            }
             CwdBinding::NoEnvrc { .. } => true,
         });
     }
@@ -893,11 +950,22 @@ impl OsDirenvResolver {
                 allowed: AllowedState::Allowed,
             } => {
                 let canon_rc = canonicalize_or_keep(&rc_path);
+                let absent_closer_ancestors = rc_path
+                    .parent()
+                    .map(canonicalize_or_keep)
+                    .map(|rc_parent| collect_ancestors_before(canon_cwd, &rc_parent))
+                    .unwrap_or_default();
+                let dot_git_stat = worktree.as_ref().map(|wt| {
+                    let p = wt.worktree_root.join(".git");
+                    let fp = stat_file_fp(&p);
+                    (p, fp)
+                });
                 Ok(TrustPlan::Evaluate {
                     eval_dir: canon_cwd.to_path_buf(),
                     rc_path: canon_rc,
                     worktree_rc: None,
-                    worktree_absent_ancestors: Vec::new(),
+                    dot_git_stat,
+                    absent_closer_ancestors,
                 })
             }
             DirenvStatus::Found {
@@ -954,11 +1022,19 @@ impl OsDirenvResolver {
                         if sha256(&wt_bytes) == sha256(&main_bytes) {
                             let wt_fp = stat_file_fp(&rc_path);
                             let canon_main_rc = canonicalize_or_keep(&main_rc_path);
+                            let absent_closer_ancestors = rc_path
+                                .parent()
+                                .map(canonicalize_or_keep)
+                                .map(|rc_parent| collect_ancestors_before(canon_cwd, &rc_parent))
+                                .unwrap_or_default();
+                            let dot_git_path = wt.worktree_root.join(".git");
+                            let dot_git_fp = stat_file_fp(&dot_git_path);
                             Ok(TrustPlan::Evaluate {
                                 eval_dir: main_eval_dir,
                                 rc_path: canon_main_rc,
                                 worktree_rc: Some((rc_path, wt_fp)),
-                                worktree_absent_ancestors: Vec::new(),
+                                dot_git_stat: Some((dot_git_path, dot_git_fp)),
+                                absent_closer_ancestors,
                             })
                         } else {
                             Ok(TrustPlan::WorktreeDiverged {
@@ -984,13 +1060,26 @@ impl OsDirenvResolver {
                     } = main_status
                         && relative_path_inside_root(&main_rc_path, &wt.main_root).is_ok()
                     {
-                        let wt_ancestors = collect_ancestors_within(canon_cwd, &wt.worktree_root);
+                        let mut absent_closer_ancestors =
+                            collect_ancestors_within(canon_cwd, &wt.worktree_root);
+                        if let Some(main_rc_parent) =
+                            main_rc_path.parent().map(canonicalize_or_keep)
+                        {
+                            for anc in collect_ancestors_before(&main_eval_dir, &main_rc_parent) {
+                                if !absent_closer_ancestors.iter().any(|p| p == &anc) {
+                                    absent_closer_ancestors.push(anc);
+                                }
+                            }
+                        }
+                        let dot_git_path = wt.worktree_root.join(".git");
+                        let dot_git_fp = stat_file_fp(&dot_git_path);
                         let canon_main_rc = canonicalize_or_keep(&main_rc_path);
                         return Ok(TrustPlan::Evaluate {
                             eval_dir: main_eval_dir,
                             rc_path: canon_main_rc,
                             worktree_rc: None,
-                            worktree_absent_ancestors: wt_ancestors,
+                            dot_git_stat: Some((dot_git_path, dot_git_fp)),
+                            absent_closer_ancestors,
                         });
                     }
                     let mut checked_dirs: Vec<PathBuf> =
@@ -1044,7 +1133,9 @@ impl OsDirenvResolver {
                     &stderr_snippet,
                 ));
             }
-            Err(SubprocessFailure::Spawn(msg)) => return Err(msg),
+            Err(SubprocessFailure::Spawn(msg) | SubprocessFailure::StreamError(msg)) => {
+                return Err(msg);
+            }
             Err(SubprocessFailure::StdoutOverflow) => {
                 return Err("direnv status output exceeded 2 MiB limit".to_owned());
             }
@@ -1070,7 +1161,9 @@ impl OsDirenvResolver {
                     &stderr_snippet,
                 ));
             }
-            Err(SubprocessFailure::Spawn(msg)) => return Err(msg),
+            Err(SubprocessFailure::Spawn(msg) | SubprocessFailure::StreamError(msg)) => {
+                return Err(msg);
+            }
             Err(SubprocessFailure::StdoutOverflow) => {
                 return Err("direnv status output exceeded 2 MiB limit".to_owned());
             }
@@ -1120,7 +1213,9 @@ impl OsDirenvResolver {
                     &stderr_snippet,
                 ));
             }
-            Err(SubprocessFailure::Spawn(msg)) => return Err(msg),
+            Err(SubprocessFailure::Spawn(msg) | SubprocessFailure::StreamError(msg)) => {
+                return Err(msg);
+            }
             Err(SubprocessFailure::StdoutOverflow) => {
                 return Err("direnv export json output exceeded 2 MiB limit".to_owned());
             }
@@ -1216,13 +1311,13 @@ impl OsDirenvResolver {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        let stdout_task = tokio::spawn(async move {
+        let mut stdout_task = tokio::spawn(async move {
             match stdout_pipe {
                 Some(pipe) => read_bounded_stream(pipe, MAX_DIRENV_STDOUT_BYTES, false).await,
                 None => (Vec::new(), false),
             }
         });
-        let stderr_task = tokio::spawn(async move {
+        let mut stderr_task = tokio::spawn(async move {
             match stderr_pipe {
                 Some(pipe) => read_bounded_stream(pipe, MAX_DIRENV_STDERR_BYTES, true).await,
                 None => (Vec::new(), false),
@@ -1232,17 +1327,57 @@ impl OsDirenvResolver {
         match tokio::time::timeout(timeout, child.wait()).await {
             Ok(Ok(status)) => {
                 let (stdout, stdout_overflow) =
-                    tokio::time::timeout(Duration::from_secs(1), stdout_task)
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or_default();
-                let (stderr, _) = tokio::time::timeout(Duration::from_secs(1), stderr_task)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default();
+                    match tokio::time::timeout(Duration::from_secs(1), &mut stdout_task).await {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(join_err)) => {
+                            if pgid > 0 {
+                                terminate_process_group(pgid, self.config.kill_grace_ms).await;
+                            }
+                            stdout_task.abort();
+                            stderr_task.abort();
+                            return Err(SubprocessFailure::StreamError(format!(
+                                "direnv stdout reader task failed: {join_err}"
+                            )));
+                        }
+                        Err(_elapsed) => {
+                            if pgid > 0 {
+                                terminate_process_group(pgid, self.config.kill_grace_ms).await;
+                            }
+                            stdout_task.abort();
+                            stderr_task.abort();
+                            return Err(SubprocessFailure::StreamError(
+                                "timed out draining direnv stdout after process exit".to_owned(),
+                            ));
+                        }
+                    };
+
+                let (stderr, _) =
+                    match tokio::time::timeout(Duration::from_secs(1), &mut stderr_task).await {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(join_err)) => {
+                            if pgid > 0 {
+                                terminate_process_group(pgid, self.config.kill_grace_ms).await;
+                            }
+                            stderr_task.abort();
+                            return Err(SubprocessFailure::StreamError(format!(
+                                "direnv stderr reader task failed: {join_err}"
+                            )));
+                        }
+                        Err(_elapsed) => {
+                            if pgid > 0 {
+                                terminate_process_group(pgid, self.config.kill_grace_ms).await;
+                            }
+                            stderr_task.abort();
+                            return Err(SubprocessFailure::StreamError(
+                                "timed out draining direnv stderr after process exit".to_owned(),
+                            ));
+                        }
+                    };
+
                 if stdout_overflow {
+                    if pgid > 0 {
+                        terminate_process_group(pgid, self.config.kill_grace_ms).await;
+                    }
                     return Err(SubprocessFailure::StdoutOverflow);
                 }
                 Ok(SubprocessOutput {
@@ -1256,6 +1391,8 @@ impl OsDirenvResolver {
                 if pgid > 0 {
                     terminate_process_group(pgid, self.config.kill_grace_ms).await;
                 }
+                stdout_task.abort();
+                stderr_task.abort();
                 Err(SubprocessFailure::Spawn(format!(
                     "failed waiting for direnv: {err}"
                 )))
@@ -1266,11 +1403,18 @@ impl OsDirenvResolver {
                 }
                 let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
                 stdout_task.abort();
-                let (stderr, _) = tokio::time::timeout(Duration::from_millis(250), stderr_task)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default();
+                let stderr = match tokio::time::timeout(
+                    Duration::from_millis(250),
+                    &mut stderr_task,
+                )
+                .await
+                {
+                    Ok(Ok((bytes, _))) => bytes,
+                    _ => {
+                        stderr_task.abort();
+                        Vec::new()
+                    }
+                };
                 Err(SubprocessFailure::Timeout {
                     timeout,
                     stderr_snippet: format_stderr_snippet(&stderr),
@@ -1293,10 +1437,12 @@ impl OsDirenvResolver {
         CacheFingerprint {
             rc_stat,
             sibling_stats,
-            allow_dir: stat_dir_trust_fp(&allow_dir),
-            deny_dir: stat_dir_trust_fp(&deny_dir),
-            direnv_toml: stat_file_fp(&cfg_dir.join("direnv.toml")),
-            config_toml: stat_file_fp(&cfg_dir.join("config.toml")),
+            trust_config: TrustConfigFp {
+                allow_dir: stat_dir_trust_fp(&allow_dir),
+                deny_dir: stat_dir_trust_fp(&deny_dir),
+                direnv_toml: stat_file_fp(&cfg_dir.join("direnv.toml")),
+                config_toml: stat_file_fp(&cfg_dir.join("config.toml")),
+            },
         }
     }
 
@@ -1553,6 +1699,18 @@ fn collect_ancestors_within(start: &Path, root: &Path) -> Vec<PathBuf> {
         if anc == root {
             break;
         }
+    }
+    out
+}
+
+/// Collect every ancestor directory from `start` up to (excluding) `stop_exclusive`.
+fn collect_ancestors_before(start: &Path, stop_exclusive: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for anc in start.ancestors() {
+        if anc == stop_exclusive {
+            break;
+        }
+        out.push(anc.to_path_buf());
     }
     out
 }

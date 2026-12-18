@@ -1279,6 +1279,31 @@ impl ProcessRunner for OsProcessRunner {
             );
         }
 
+        // Register cancellation waiter BEFORE checking `cancelled` (lost-wakeup-free pattern).
+        let resolve_cancel = cancel_notify.notified();
+        tokio::pin!(resolve_cancel);
+        resolve_cancel.as_mut().enable();
+        if cancelled.load(Ordering::SeqCst) {
+            {
+                let mut fg = self
+                    .foreground
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                fg.remove(&req.session_id);
+            }
+            let _ = exited_tx.send(true);
+            drop(output_tx);
+            return Ok(BashRunResult {
+                exit_code: None,
+                tail_output: String::new(),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: true,
+                direnv_notice: None,
+            });
+        }
+
         // Resolve `direnv` in a detached spawned task so `tokio::select!` cancellation returns
         // promptly for this session without aborting shared single-flight work for other workers.
         let (direnv_delta, direnv_notice) = if effective_mode == DirenvMode::Off {
@@ -1289,8 +1314,9 @@ impl ProcessRunner for OsProcessRunner {
             let resolve_handle =
                 tokio::spawn(async move { resolver.resolve(&cwd_path, effective_mode).await });
             let resolved = tokio::select! {
+                biased;
+                () = &mut resolve_cancel => None,
                 join_res = resolve_handle => Some(join_res),
-                () = cancel_notify.notified() => None,
             };
             match resolved {
                 None => {
@@ -1344,6 +1370,28 @@ impl ProcessRunner for OsProcessRunner {
             }
         };
 
+        // Re-check cancellation before spawning `bash` so a concurrent cancel never launches a child.
+        if cancelled.load(Ordering::SeqCst) {
+            {
+                let mut fg = self
+                    .foreground
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                fg.remove(&req.session_id);
+            }
+            let _ = exited_tx.send(true);
+            drop(output_tx);
+            return Ok(BashRunResult {
+                exit_code: None,
+                tail_output: String::new(),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: true,
+                direnv_notice,
+            });
+        }
+
         let started_at_ms = self.clock.now_ms();
         let spill_id = format!("{}-{}", req.session_id.as_str(), req.call_id);
         let spill_log_path = self.log_path_for(&spill_id);
@@ -1365,14 +1413,47 @@ impl ProcessRunner for OsProcessRunner {
                 }
             };
 
-        {
+        // Atomically record `pgid` and check `cancelled` under the same `self.foreground` lock.
+        // Because `cancel_foreground` also sets `cancelled` under this lock before reading `pgid`,
+        // either we observe `cancelled == true` here and terminate `pgid` immediately, or
+        // `cancel_foreground` is guaranteed to observe `Some(pgid)`.
+        let cancelled_during_spawn = {
             let mut fg = self
                 .foreground
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(handle) = fg.get_mut(&req.session_id) {
-                handle.pgid = Some(pgid);
+            let already_cancelled = fg
+                .get(&req.session_id)
+                .is_none_or(|h| h.cancelled.load(Ordering::SeqCst))
+                || cancelled.load(Ordering::SeqCst);
+            if already_cancelled {
+                fg.remove(&req.session_id);
+                true
+            } else {
+                if let Some(handle) = fg.get_mut(&req.session_id) {
+                    handle.pgid = Some(pgid);
+                }
+                false
             }
+        };
+
+        if cancelled_during_spawn {
+            drop(child.stdin.take());
+            drop(child.stdout.take());
+            drop(child.stderr.take());
+            terminate_process_group(pgid, self.kill_grace_ms).await;
+            let _ = tokio::time::timeout(Duration::from_millis(1_000), child.wait()).await;
+            let _ = exited_tx.send(true);
+            drop(output_tx);
+            return Ok(BashRunResult {
+                exit_code: None,
+                tail_output: String::new(),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: true,
+                direnv_notice,
+            });
         }
 
         let stdin = child.stdin.take();
@@ -1409,6 +1490,12 @@ impl ProcessRunner for OsProcessRunner {
         let sleep_fut = tokio::time::sleep(Duration::from_millis(wait_ms));
         tokio::pin!(sleep_fut);
 
+        // Pin and enable a fresh cancellation waiter BEFORE re-checking `cancelled` so no wakeup
+        // from `cancel_foreground` can ever be lost before `tokio::select!`.
+        let wait_cancel = cancel_notify.notified();
+        tokio::pin!(wait_cancel);
+        wait_cancel.as_mut().enable();
+
         enum Outcome {
             Exited(std::io::Result<std::process::ExitStatus>),
             Cancelled,
@@ -1419,8 +1506,9 @@ impl ProcessRunner for OsProcessRunner {
             Outcome::Cancelled
         } else {
             tokio::select! {
+                biased;
+                () = &mut wait_cancel => Outcome::Cancelled,
                 status = child.wait() => Outcome::Exited(status),
-                () = cancel_notify.notified() => Outcome::Cancelled,
                 () = &mut sleep_fut => Outcome::Backgrounded,
             }
         };
@@ -1656,20 +1744,17 @@ impl ProcessRunner for OsProcessRunner {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             fg.get(session_id).map(|h| {
-                (
-                    h.pgid,
-                    Arc::clone(&h.cancel_notify),
-                    Arc::clone(&h.cancelled),
-                    h.exited_rx.clone(),
-                )
+                // Set `cancelled` while holding `self.foreground` so `run_bash` cannot race
+                // between spawning a child and storing `handle.pgid = Some(pgid)`.
+                h.cancelled.store(true, Ordering::SeqCst);
+                (h.pgid, Arc::clone(&h.cancel_notify), h.exited_rx.clone())
             })
         };
 
-        let Some((pgid, notify, cancelled, mut exited_rx)) = active else {
+        let Some((pgid, notify, mut exited_rx)) = active else {
             return Ok(false);
         };
 
-        cancelled.store(true, Ordering::SeqCst);
         notify.notify_waiters();
         if let Some(pgid) = pgid {
             terminate_process_group(pgid, self.kill_grace_ms).await;

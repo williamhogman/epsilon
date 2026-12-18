@@ -201,6 +201,22 @@ if [[ "${{1:-}}" == "export" && "${{2:-}}" == "json" ]]; then
       wait
       exit 0
       ;;
+    hold_stdout)
+      # Parent exits 0 immediately while a grandchild inherits stdout and holds the pipe open.
+      sleep 30 &
+      echo $! > "$STATE_DIR/hold_stdout_gc.pid"
+      exit 0
+      ;;
+    slow_cancel)
+      # Signal that direnv export has started, then wait before returning valid JSON.
+      echo "started" > "$STATE_DIR/slow_cancel.started"
+      sleep 0.6
+      rc="$(find_rc)"
+      val="$(cat "$rc")"
+      printf '{{"FROM_DIRENV":"%s","DIRENV_DIR":"-%s","DIRENV_FILE":"%s","DIRENV_DIFF":"diff1","DIRENV_WATCHES":"watch1"}}\n' \
+        "$val" "$(pwd)" "$rc"
+      exit 0
+      ;;
     *)
       echo "unknown behavior: $behavior" >&2
       exit 2
@@ -1307,5 +1323,472 @@ async fn daemon_rpc_direnv_precedence_info_and_iroh_port_validation() {
     assert_eq!(
         seen_modes.lock().unwrap().last().copied(),
         Some(Some(DirenvMode::On))
+    );
+}
+
+/// Regression test (Review Finding #1): refreshing the shared `main_root` cache entry after
+/// `direnv block worktree_1` must NEVER silently revalidate `worktree_1`'s cached binding, and
+/// modifying/removing `<wt>/.git` must invalidate the worktree hot hit immediately.
+#[tokio::test]
+async fn regression_finding1_main_refresh_never_revalidates_blocked_worktree_and_git_pointer_change_invalidates()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let (fake_bin, _state_dir, xdg_data, cfg_dir) = install_fake_direnv(tmp.path());
+
+    let main_repo = tmp.path().join("main-repo");
+    std::fs::create_dir_all(&main_repo).unwrap();
+    let main_rc = main_repo.join(".envrc");
+    std::fs::write(&main_rc, "main_env_v1").unwrap();
+    fake_allow(&xdg_data, &main_rc);
+
+    let wt1 = tmp.path().join("wt-1");
+    setup_pure_fs_worktree(&main_repo, &wt1, "wt-1");
+    std::fs::write(wt1.join(".envrc"), "main_env_v1").unwrap();
+
+    let wt2 = tmp.path().join("wt-2");
+    setup_pure_fs_worktree(&main_repo, &wt2, "wt-2");
+    std::fs::write(wt2.join(".envrc"), "main_env_v1").unwrap();
+
+    let clock = Arc::new(FrozenClock::new(600_000));
+    let runner = make_runner(
+        &tmp.path().join("logs"),
+        clock.clone(),
+        DirenvConfig::default()
+            .with_direnv_bin(&fake_bin)
+            .with_xdg_data_home(&xdg_data)
+            .with_direnv_config_dir(&cfg_dir)
+            .with_soft_ttl_ms(60_000),
+        DirenvMode::Auto,
+        None,
+    );
+
+    // 1. Warm cache for both `main_repo`, `wt1`, and `wt2`.
+    let r_main = runner
+        .run_bash(
+            bash_req(
+                "rf1",
+                "c1",
+                &main_repo,
+                "printf '%s' \"$FROM_DIRENV\"",
+                Some(DirenvMode::On),
+            ),
+            None,
+        )
+        .await
+        .expect("main warm");
+    assert_eq!(r_main.tail_output, "main_env_v1");
+
+    let r_wt1 = runner
+        .run_bash(
+            bash_req(
+                "rf1",
+                "c2",
+                &wt1,
+                "printf '%s' \"$FROM_DIRENV\"",
+                Some(DirenvMode::On),
+            ),
+            None,
+        )
+        .await
+        .expect("wt1 inherits warm");
+    assert_eq!(r_wt1.tail_output, "main_env_v1");
+
+    let r_wt2 = runner
+        .run_bash(
+            bash_req(
+                "rf1",
+                "c3",
+                &wt2,
+                "printf '%s' \"$FROM_DIRENV\"",
+                Some(DirenvMode::On),
+            ),
+            None,
+        )
+        .await
+        .expect("wt2 inherits warm");
+    assert_eq!(r_wt2.tail_output, "main_env_v1");
+
+    // 2. Block `wt1/.envrc` explicitly.
+    fake_block(&xdg_data, &wt1.join(".envrc"));
+
+    // 3. Run `bash` in `main_repo`: this misses hot hit on changed `deny_dir`, re-validates
+    //    `main_repo`, and updates the shared `CacheEntry`'s fingerprint to match the new `deny_dir`!
+    let r_main2 = runner
+        .run_bash(
+            bash_req(
+                "rf1",
+                "c4",
+                &main_repo,
+                "printf '%s' \"$FROM_DIRENV\"",
+                Some(DirenvMode::On),
+            ),
+            None,
+        )
+        .await
+        .expect("main still allowed after wt1 block");
+    assert_eq!(r_main2.tail_output, "main_env_v1");
+
+    // 4. Immediately run `bash` in `wt1` (0 ms lag): MUST be blocked, NEVER served cached delta!
+    let err_wt1 = runner
+        .run_bash(
+            bash_req("rf1", "c5", &wt1, "echo must_not_run", Some(DirenvMode::On)),
+            None,
+        )
+        .await
+        .expect_err("blocked wt1 must fail closed even after main_repo refreshed shared cache");
+    assert!(
+        err_wt1.to_string().contains("blocked"),
+        "expected blocked error, got: {err_wt1}"
+    );
+
+    let auto_wt1 = runner
+        .run_bash(
+            bash_req(
+                "rf1",
+                "c6",
+                &wt1,
+                "printf '%s' \"${FROM_DIRENV:-blocked_clean}\"",
+                Some(DirenvMode::Auto),
+            ),
+            None,
+        )
+        .await
+        .expect("auto mode skips blocked wt1");
+    assert_eq!(auto_wt1.tail_output, "blocked_clean");
+    assert!(
+        auto_wt1
+            .direnv_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("blocked"))
+    );
+
+    // 5. Removing `wt2/.git` (breaking linked worktree link) must immediately invalidate `wt2`'s
+    //    cached binding at 0 ms lag so `wt2`'s unallowed `.envrc` is no longer trusted!
+    std::fs::remove_file(wt2.join(".git")).expect("remove wt2 .git");
+    let err_wt2 = runner
+        .run_bash(
+            bash_req("rf1", "c7", &wt2, "echo must_not_run", Some(DirenvMode::On)),
+            None,
+        )
+        .await
+        .expect_err("removing wt2/.git must invalidate worktree inheritance immediately");
+    assert!(
+        err_wt2.to_string().contains("unallowed"),
+        "expected unallowed error after .git removal, got: {err_wt2}"
+    );
+}
+
+/// Regression test (Review Finding #2): creating a closer unallowed `.envrc` in an intermediate
+/// ancestor directory within soft TTL must immediately invalidate the hot cache hit.
+#[tokio::test]
+async fn regression_finding2_closer_ancestor_envrc_invalidates_hot_cache_immediately() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (fake_bin, _state_dir, xdg_data, cfg_dir) = install_fake_direnv(tmp.path());
+
+    let repo = tmp.path().join("repo");
+    let sub = repo.join("sub");
+    let dir = sub.join("dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root_rc = repo.join(".envrc");
+    std::fs::write(&root_rc, "root_allowed_val").unwrap();
+    fake_allow(&xdg_data, &root_rc);
+
+    let clock = Arc::new(FrozenClock::new(700_000));
+    let runner = make_runner(
+        &tmp.path().join("logs"),
+        clock,
+        DirenvConfig::default()
+            .with_direnv_bin(&fake_bin)
+            .with_xdg_data_home(&xdg_data)
+            .with_direnv_config_dir(&cfg_dir)
+            .with_soft_ttl_ms(60_000),
+        DirenvMode::Auto,
+        None,
+    );
+
+    // 1. Warm cache from nested `repo/sub/dir` hitting `repo/.envrc`.
+    let r1 = runner
+        .run_bash(
+            bash_req(
+                "rf2",
+                "c1",
+                &dir,
+                "printf '%s' \"$FROM_DIRENV\"",
+                Some(DirenvMode::On),
+            ),
+            None,
+        )
+        .await
+        .expect("initial nested run");
+    assert_eq!(r1.tail_output, "root_allowed_val");
+
+    // 2. Create a closer unallowed `repo/sub/.envrc` with ZERO clock advance (within soft TTL).
+    std::fs::write(sub.join(".envrc"), "untrusted_sub_val").unwrap();
+
+    // 3. Next `bash` in `repo/sub/dir` MUST miss hot cache and fail closed (`On`) / skip + notice (`Auto`).
+    let err_on = runner
+        .run_bash(
+            bash_req("rf2", "c2", &dir, "echo nope", Some(DirenvMode::On)),
+            None,
+        )
+        .await
+        .expect_err("closer unallowed repo/sub/.envrc must fail closed immediately");
+    assert!(
+        err_on.to_string().contains("unallowed") && err_on.to_string().contains("sub/.envrc"),
+        "unexpected error: {err_on}"
+    );
+
+    let r_auto = runner
+        .run_bash(
+            bash_req(
+                "rf2",
+                "c3",
+                &dir,
+                "printf '%s' \"${FROM_DIRENV:-clean_after_closer}\"",
+                Some(DirenvMode::Auto),
+            ),
+            None,
+        )
+        .await
+        .expect("auto skips closer unallowed .envrc");
+    assert_eq!(r_auto.tail_output, "clean_after_closer");
+    assert!(
+        r_auto
+            .direnv_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("sub/.envrc")),
+        "notice={:?}",
+        r_auto.direnv_notice
+    );
+}
+
+/// Regression test (Review Finding #3): cancelling a foreground session during `direnv` resolution
+/// or immediately after `bash` spawn never leaks/spawns `bash` and never loses cancellation wakeups.
+#[tokio::test]
+async fn regression_finding3_cancellation_during_direnv_and_post_direnv_never_leaks_bash() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (fake_bin, state_dir, xdg_data, cfg_dir) = install_fake_direnv(tmp.path());
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let rc_path = repo.join(".envrc");
+    std::fs::write(&rc_path, "cancel_val").unwrap();
+    fake_allow(&xdg_data, &rc_path);
+    std::fs::write(state_dir.join("export_behavior"), "slow_cancel").unwrap();
+
+    let clock = Arc::new(FrozenClock::new(800_000));
+    let runner = Arc::new(make_runner(
+        &tmp.path().join("logs"),
+        clock,
+        DirenvConfig::default()
+            .with_direnv_bin(&fake_bin)
+            .with_xdg_data_home(&xdg_data)
+            .with_direnv_config_dir(&cfg_dir),
+        DirenvMode::Auto,
+        None,
+    ));
+
+    // 3a. Cancel during `direnv export json`: `bash` must NEVER be spawned!
+    let bash_marker = tmp.path().join("bash_ran.marker");
+    let sid_a = SessionId::from("rf3-during-direnv");
+    let runner_a = Arc::clone(&runner);
+    let repo_a = repo.clone();
+    let marker_a = bash_marker.clone();
+    let run_task = tokio::spawn(async move {
+        runner_a
+            .run_bash(
+                bash_req(
+                    "rf3-during-direnv",
+                    "c1",
+                    &repo_a,
+                    &format!("touch '{}' && echo ran", marker_a.display()),
+                    Some(DirenvMode::On),
+                ),
+                None,
+            )
+            .await
+    });
+
+    // Wait until fake direnv has started running `export json`.
+    let started_flag = state_dir.join("slow_cancel.started");
+    for _ in 0..100 {
+        if started_flag.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        started_flag.exists(),
+        "slow_cancel direnv should have started"
+    );
+
+    let cancelled_ok = runner
+        .cancel_foreground(&sid_a)
+        .await
+        .expect("cancel_foreground");
+    assert!(
+        cancelled_ok,
+        "expected active foreground handle during direnv resolve"
+    );
+
+    let res_a = tokio::time::timeout(Duration::from_secs(2), run_task)
+        .await
+        .expect("run_bash must return promptly on cancel during direnv")
+        .expect("join")
+        .expect("run_bash Ok");
+    assert!(res_a.cancelled, "expected cancelled=true");
+    assert_eq!(res_a.exit_code, None);
+    assert!(
+        !bash_marker.exists(),
+        "bash must NEVER be spawned when cancelled during direnv resolution"
+    );
+
+    // 3b. Post-direnv cancellation (cache is now warm or completes): `bash` child is reaped cleanly!
+    std::fs::write(state_dir.join("export_behavior"), "ok").unwrap();
+    let bash_pid_file = tmp.path().join("bash_child.pid");
+    let sid_b = SessionId::from("rf3-post-direnv");
+    let runner_b = Arc::clone(&runner);
+    let repo_b = repo.clone();
+    let pid_file_b = bash_pid_file.clone();
+    let run_task_b = tokio::spawn(async move {
+        runner_b
+            .run_bash(
+                bash_req(
+                    "rf3-post-direnv",
+                    "c2",
+                    &repo_b,
+                    &format!("sleep 30 & echo $! > '{}'; wait", pid_file_b.display()),
+                    Some(DirenvMode::On),
+                ),
+                None,
+            )
+            .await
+    });
+
+    for _ in 0..100 {
+        if bash_pid_file.exists()
+            && !std::fs::read_to_string(&bash_pid_file)
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        bash_pid_file.exists(),
+        "bash child should have written pid file"
+    );
+    let child_pid: i32 = std::fs::read_to_string(&bash_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("parse bash grandchild pid");
+
+    assert!(
+        runner
+            .cancel_foreground(&sid_b)
+            .await
+            .expect("cancel post-direnv")
+    );
+    let res_b = tokio::time::timeout(Duration::from_secs(2), run_task_b)
+        .await
+        .expect("run_bash must return promptly on post-direnv cancel")
+        .expect("join")
+        .expect("run_bash Ok");
+    assert!(res_b.cancelled, "expected cancelled=true");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // SAFETY: signal 0 probes whether the grandchild sleep process is still alive.
+    let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+    assert!(
+        !alive,
+        "bash grandchild pid {child_pid} must be reaped after cancel"
+    );
+}
+
+/// Regression test (Review Finding #4): if a `direnv` subprocess exits 0 while a grandchild holds
+/// stdout open, `stdout_task` drain timeout MUST fail closed (never caching an empty `DirenvDelta`
+/// as `Applied`) and terminate the process group.
+#[tokio::test]
+async fn regression_finding4_stdout_drain_timeout_fails_closed_and_kills_pgid() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (fake_bin, state_dir, xdg_data, cfg_dir) = install_fake_direnv(tmp.path());
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let rc_path = repo.join(".envrc");
+    std::fs::write(&rc_path, "hold_stdout_val").unwrap();
+    fake_allow(&xdg_data, &rc_path);
+    std::fs::write(state_dir.join("export_behavior"), "hold_stdout").unwrap();
+
+    let clock = Arc::new(FrozenClock::new(900_000));
+    let runner = make_runner(
+        &tmp.path().join("logs"),
+        clock,
+        DirenvConfig::default()
+            .with_direnv_bin(&fake_bin)
+            .with_xdg_data_home(&xdg_data)
+            .with_direnv_config_dir(&cfg_dir)
+            .with_kill_grace_ms(100),
+        DirenvMode::Auto,
+        None,
+    );
+
+    // Must fail closed in `On` mode (NOT silently return Applied with empty DirenvDelta!).
+    let err = runner
+        .run_bash(
+            bash_req(
+                "rf4",
+                "c1",
+                &repo,
+                "echo must_not_run",
+                Some(DirenvMode::On),
+            ),
+            None,
+        )
+        .await
+        .expect_err("stdout drain timeout must fail closed in On mode");
+    assert!(
+        err.to_string().contains("timed out draining direnv stdout"),
+        "unexpected error: {err}"
+    );
+
+    // Grandchild holding stdout open must have been terminated via process group kill.
+    let gc_pid: i32 = std::fs::read_to_string(state_dir.join("hold_stdout_gc.pid"))
+        .expect("read hold_stdout_gc.pid")
+        .trim()
+        .parse()
+        .expect("parse gc pid");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // SAFETY: signal 0 probes whether the grandchild still exists.
+    let alive = unsafe { libc::kill(gc_pid, 0) } == 0;
+    assert!(
+        !alive,
+        "grandchild pid {gc_pid} holding stdout open must be killed"
+    );
+
+    // In `Auto` mode, must NOT have cached an empty `Applied` entry — must re-evaluate and emit notice.
+    let r_auto = runner
+        .run_bash(
+            bash_req(
+                "rf4",
+                "c2",
+                &repo,
+                "printf 'clean_auto'",
+                Some(DirenvMode::Auto),
+            ),
+            None,
+        )
+        .await
+        .expect("auto mode runs clean base env with notice");
+    assert_eq!(r_auto.tail_output, "clean_auto");
+    assert!(
+        r_auto
+            .direnv_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("timed out draining direnv stdout")),
+        "expected stdout drain timeout notice, got: {:?}",
+        r_auto.direnv_notice
     );
 }

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,7 @@ use epsilon_proto::{
     ALPN_SWARM_SYNC, PeerId, SignedJoinCert, SignedNodeCert, StreamScope, SwarmId, TransportLayer,
 };
 use iroh::endpoint::{
-    Connection, NetReportConfig, PortmapperConfig, ReadError, ReadExactError, RecvStream,
+    BindOpts, Connection, NetReportConfig, PortmapperConfig, ReadError, ReadExactError, RecvStream,
     SendStream, VarInt, WriteError, presets,
 };
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
@@ -1009,7 +1009,16 @@ impl IrohBusTransport {
                         .bind_addr((Ipv4Addr::UNSPECIFIED, port))
                         .map_err(|err| {
                             BusError::Io(format!(
-                                "failed to configure custom-relay bind addr on port {port}: {err}"
+                                "failed to configure custom-relay IPv4 bind addr on port {port}: {err}"
+                            ))
+                        })?
+                        .bind_addr_with_opts(
+                            (Ipv6Addr::UNSPECIFIED, port),
+                            BindOpts::default().set_is_required(false),
+                        )
+                        .map_err(|err| {
+                            BusError::Io(format!(
+                                "failed to configure custom-relay IPv6 bind addr on port {port}: {err}"
                             ))
                         })?;
                 }
@@ -1027,7 +1036,16 @@ impl IrohBusTransport {
                         .bind_addr((Ipv4Addr::UNSPECIFIED, port))
                         .map_err(|err| {
                             BusError::Io(format!(
-                                "failed to configure public-relay bind addr on port {port}: {err}"
+                                "failed to configure public-relay IPv4 bind addr on port {port}: {err}"
+                            ))
+                        })?
+                        .bind_addr_with_opts(
+                            (Ipv6Addr::UNSPECIFIED, port),
+                            BindOpts::default().set_is_required(false),
+                        )
+                        .map_err(|err| {
+                            BusError::Io(format!(
+                                "failed to configure public-relay IPv6 bind addr on port {port}: {err}"
                             ))
                         })?;
                 }
@@ -2262,9 +2280,35 @@ mod tests {
             .expect("bind with explicit valid port");
         let bound_addrs = transport.bound_sockets();
         assert!(
-            bound_addrs.iter().any(|addr| addr.port() == port),
-            "expected endpoint to bind on requested port {port}, got {bound_addrs:?}"
+            !bound_addrs.is_empty() && bound_addrs.iter().all(|addr| addr.port() == port),
+            "expected EVERY bound socket on local_only to use requested port {port}, got {bound_addrs:?}"
         );
         let _ = transport.shutdown().await;
+
+        // Also verify `RelayConfig::Custom` binds BOTH IPv4 and optional IPv6 strictly on `port`
+        // (never leaving a stray ephemeral `[::]:<random>` socket on dual-stack hosts).
+        let probe_v4 =
+            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("probe free port");
+        let custom_port = probe_v4.local_addr().expect("probe v4 local addr").port();
+        drop(probe_v4);
+
+        let ca = Ed25519KeyPair::try_generate().expect("ca key");
+        let authz = MultiScopeAuthorizer::new()
+            .with_mesh_authorizer(MeshNodeAuthorizer::new(ca.peer_id().as_str()));
+        let custom_cfg = IrohBusConfig::new(
+            KeySource::Ephemeral,
+            RelayConfig::Custom(Url::parse("https://127.0.0.1:1/").expect("relay url")),
+        )
+        .with_multi_scope_authorizer(authz)
+        .with_bind_port(Some(custom_port));
+        let custom_transport = IrohBusTransport::bind(custom_cfg)
+            .await
+            .expect("bind custom relay endpoint with explicit valid port");
+        let custom_addrs = custom_transport.bound_sockets();
+        assert!(
+            !custom_addrs.is_empty() && custom_addrs.iter().all(|addr| addr.port() == custom_port),
+            "expected EVERY bound socket (IPv4 + IPv6) on Custom relay to use requested port {custom_port}, got {custom_addrs:?}"
+        );
+        let _ = custom_transport.shutdown().await;
     }
 }
