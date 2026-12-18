@@ -679,6 +679,105 @@ pub enum DaemonAction {
     /// Internal detached worker spawned by `epsilon daemon upgrade --detached`.
     #[command(hide = true)]
     UpgradeWorker(DaemonUpgradeWorkerArgs),
+    /// Install, enable, and start a persistent systemd service for the local epsilon daemon.
+    Install(DaemonInstallArgs),
+    /// Stop, disable, and remove the systemd service for the local epsilon daemon.
+    Uninstall(DaemonUninstallArgs),
+}
+
+/// Systemd service scope for `epsilon daemon install|uninstall` and `epsilon mesh bootstrap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum DaemonServiceScope {
+    #[default]
+    User,
+    System,
+}
+
+impl DaemonServiceScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System => "system",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonInstallArgs {
+    /// Systemd service scope (`user` installs `~/.config/systemd/user/epsilon.service`, `system` installs `/etc/systemd/system/epsilon.service`).
+    #[arg(long, value_enum, default_value_t = DaemonServiceScope::User)]
+    pub service: DaemonServiceScope,
+
+    /// Explicit path to the `epsilon` executable (defaults to the current executable).
+    #[arg(long, value_name = "PATH")]
+    pub binary: Option<PathBuf>,
+
+    /// Default Gemini model identifier baked into the service ExecStart.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// `iroh` relay mode (`public`, `local`, or `http(s)://...`, validated fail-closed).
+    #[arg(long, value_name = "public|local|URL")]
+    pub iroh_relay: Option<String>,
+
+    /// Runtime environment file (mode `0600`/`0400`, outside `/nix/store`) to copy into the managed daemon env file.
+    #[arg(long, value_name = "PATH", conflicts_with = "env_stdin")]
+    pub env_file: Option<PathBuf>,
+
+    /// Read runtime environment file bytes strictly from stdin (mutually exclusive with `--env-file`).
+    #[arg(long, conflicts_with = "env_file")]
+    pub env_stdin: bool,
+
+    /// Allow overwriting an existing managed daemon env file when `--env-file` or `--env-stdin` is supplied.
+    #[arg(long)]
+    pub force_env: bool,
+
+    /// Enable `systemd-logind` lingering so the user service survives SSH logout (default: enabled in user mode).
+    #[arg(long, conflicts_with = "no_linger")]
+    pub linger: bool,
+
+    /// Disable automatic `loginctl enable-linger` in user mode.
+    #[arg(long, conflicts_with = "linger", conflicts_with = "strict_linger")]
+    pub no_linger: bool,
+
+    /// Fail closed if `loginctl enable-linger` cannot be enabled in user mode.
+    #[arg(long, conflicts_with = "no_linger")]
+    pub strict_linger: bool,
+
+    /// Service Unix account name (`--service system` only; default: `epsilon`).
+    #[arg(long, value_name = "NAME")]
+    pub user: Option<String>,
+
+    /// Service Unix group name (`--service system` only; default: `epsilon`).
+    #[arg(long, value_name = "NAME")]
+    pub group: Option<String>,
+
+    /// Render the systemd unit and print planned paths without modifying disk or invoking `systemctl`.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonUninstallArgs {
+    /// Systemd service scope (`user` or `system`, default: `user`).
+    #[arg(long, value_enum, default_value_t = DaemonServiceScope::User)]
+    pub service: DaemonServiceScope,
+
+    /// Also remove the managed daemon environment file (`daemon.env` / `/etc/epsilon/epsilon.env`); default preserves secrets and state.
+    #[arg(long)]
+    pub purge_env: bool,
+
+    /// Show planned uninstall actions without modifying disk or invoking `systemctl`.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args, Default)]

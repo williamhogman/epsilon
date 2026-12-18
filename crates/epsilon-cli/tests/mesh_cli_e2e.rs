@@ -676,3 +676,312 @@ async fn daemon_upgrade_preserves_iroh_relay_mode_and_rejects_invalid_flag() {
     assert!(stop_out.status.success());
     node.stop().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mesh_bootstrap_ssh_pipes_0600_env_on_stdin_and_pairs_with_live_mtls_e2e() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let laptop = IsolatedNode::spawn(tmp.path(), "laptop-bootstrap").await;
+    let remote = IsolatedNode::spawn(tmp.path(), "remote-vm").await;
+
+    // 1. Initialize Root CA strictly on laptop.
+    let init = laptop
+        .run_json(&[
+            "mesh", "init", "--label", "laptop", "--ttl", "30d", "--json",
+        ])
+        .await;
+    let laptop_peer = init["peer_id"].as_str().unwrap().to_owned();
+
+    // 2. Prepare a local mode-0600 env file containing a unique test sentinel.
+    let secret_sentinel = "TEST_SECRET_VALUE_NEVER_IN_ARGV_9f8e7d";
+    let env_file = tmp.path().join("vm-secrets.env");
+    fs::write(
+        &env_file,
+        format!("GEMINI_API_KEY={secret_sentinel}\nEPSILON_IROH_RELAY=local\n"),
+    )
+    .expect("write env file");
+    fs::set_permissions(&env_file, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    // 3. Create fake EPSILON_SSH_BIN recording argv and stdin for Steps 1..3.
+    let log_dir = tmp.path().join("ssh-logs");
+    fs::create_dir_all(&log_dir).expect("create log dir");
+    let mock_ssh = tmp.path().join("mock-ssh-bootstrap.sh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+LOG_DIR='{log_dir}'
+printf '%s\n' "$*" >> "$LOG_DIR/all_argv.log"
+
+# Verify fail-closed SSH prefix up to `-- fakehost`.
+if [ "$1" = "-T" ] && [ "$2" = "-o" ] && [ "$3" = "BatchMode=yes" ] && [ "$4" = "--" ] && [ "$5" = "fakehost" ]; then
+  shift 5
+elif [ "$1" = "-T" ] && [ "$2" = "--" ] && [ "$3" = "fakehost" ]; then
+  shift 3
+else
+  echo "unexpected ssh prefix: $*" >&2
+  exit 99
+fi
+
+if [ "$1" = "sh" ] && [ "${{2:-}}" = "-s" ] && [ "${{3:-}}" = "--" ]; then
+  printf '%s' "${{4:-}}" > "$LOG_DIR/step1_flake_arg.txt"
+  cat > "$LOG_DIR/step1_stdin.sh"
+  exit 0
+fi
+
+case "$1" in
+  *"exec epsilon daemon install"*)
+    printf '%s' "$1" > "$LOG_DIR/step2_cmd.txt"
+    cat > "$LOG_DIR/step2_stdin.env"
+    printf '{{"service_active":true,"iroh_listening":true,"service_scope":"user","linger_enabled":true}}\n'
+    exit 0
+    ;;
+esac
+
+if [ "$1" = "epsilon" ] && [ "${{2:-}}" = "attach" ] && [ "${{3:-}}" = "--stdio" ]; then
+  exec '{epsilon_bin}' --home '{remote_home}' --sock '{remote_sock}' attach --stdio
+fi
+
+echo "unexpected remote command: $*" >&2
+exit 97
+"#,
+        log_dir = log_dir.display(),
+        epsilon_bin = epsilon_bin(),
+        remote_home = remote.home.display(),
+        remote_sock = remote.sock.display(),
+    );
+    fs::write(&mock_ssh, script).expect("write mock ssh");
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755)).expect("chmod mock ssh");
+
+    // 4. Execute 1-command `epsilon --ssh fakehost mesh bootstrap ...`.
+    let out = laptop
+        .run_with_env(
+            &[("EPSILON_SSH_BIN", mock_ssh.to_str().unwrap())],
+            &[
+                "--ssh",
+                "fakehost",
+                "mesh",
+                "bootstrap",
+                "--flake",
+                "github:example/epsilon",
+                "--label",
+                "vm-bootstrapped",
+                "--tier",
+                "dev-server",
+                "--can-enroll-ephemeral",
+                "--env-file",
+                env_file.to_str().unwrap(),
+                "--force-env",
+                "--json",
+            ],
+        )
+        .await;
+    assert!(
+        out.status.success(),
+        "mesh bootstrap failed (status {:?})\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    let summary: Value = serde_json::from_slice(&out.stdout).expect("parse bootstrap JSON");
+    assert_eq!(summary["mode"], json!("remote"));
+    assert_eq!(summary["flake"], json!("github:example/epsilon"));
+    assert_eq!(summary["env_streamed"], json!(true));
+    assert_eq!(summary["verified"], json!(true));
+    assert_eq!(summary["pair"]["local_peer_id"], json!(laptop_peer));
+    assert_eq!(summary["pair"]["remote_label"], json!("vm-bootstrapped"));
+    assert_eq!(summary["pair"]["trust_tier"], json!("dev_server"));
+    assert_eq!(summary["pair"]["can_enroll_ephemeral"], json!(true));
+    assert!(
+        summary["inbound_policy_hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("policy set")
+    );
+
+    // 5. Verify Step 1 received flake ref strictly as positional `$1`, and Step 2 streamed secrets
+    //    strictly on stdin with ZERO secret leakage into ANY argv!
+    let all_argv = fs::read_to_string(log_dir.join("all_argv.log")).expect("read all_argv");
+    assert!(
+        !all_argv.contains(secret_sentinel),
+        "secret must NEVER appear in SSH argv: {all_argv}"
+    );
+    assert_eq!(
+        fs::read_to_string(log_dir.join("step1_flake_arg.txt")).expect("step1 flake"),
+        "github:example/epsilon"
+    );
+    let step1_stdin = fs::read_to_string(log_dir.join("step1_stdin.sh")).expect("step1 stdin");
+    assert!(step1_stdin.contains("FLAKE_REF=\"$1\""));
+    assert!(step1_stdin.contains("profile add"));
+
+    let step2_cmd = fs::read_to_string(log_dir.join("step2_cmd.txt")).expect("step2 cmd");
+    assert!(step2_cmd.contains("--env-stdin"));
+    assert!(step2_cmd.contains("--force-env"));
+    assert!(step2_cmd.contains("--json"));
+    assert!(!step2_cmd.contains(secret_sentinel));
+
+    let step2_stdin = fs::read_to_string(log_dir.join("step2_stdin.env")).expect("step2 stdin");
+    assert!(
+        step2_stdin.contains(secret_sentinel),
+        "0600 env file bytes must be piped verbatim over SSH stdin"
+    );
+
+    // 6. Verify receiver inbound-policy.json was NOT silently changed to auto.
+    assert!(
+        !remote.home.join("inbound-policy.json").exists(),
+        "bootstrap must never silently modify receiver inbound-policy.json"
+    );
+
+    remote.stop().await;
+    laptop.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mesh_bootstrap_ssh_rejects_0644_env_file_and_metachar_flake_before_spawning_ssh() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let laptop = IsolatedNode::spawn(tmp.path(), "laptop-preflight").await;
+    let _ = laptop
+        .run_json(&[
+            "mesh", "init", "--label", "laptop", "--ttl", "30d", "--json",
+        ])
+        .await;
+
+    let marker = tmp.path().join("ssh_was_spawned");
+    let sentinel_ssh = tmp.path().join("sentinel-ssh.sh");
+    fs::write(
+        &sentinel_ssh,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    )
+    .expect("write sentinel ssh");
+    fs::set_permissions(&sentinel_ssh, fs::Permissions::from_mode(0o755))
+        .expect("chmod sentinel ssh");
+
+    // 1. 0644 `--env-file` fails closed before SSH is ever spawned.
+    let bad_env = tmp.path().join("open.env");
+    fs::write(&bad_env, "GEMINI_API_KEY=dummy\n").expect("write bad env");
+    fs::set_permissions(&bad_env, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    let out_env = laptop
+        .run_with_env(
+            &[("EPSILON_SSH_BIN", sentinel_ssh.to_str().unwrap())],
+            &[
+                "--ssh",
+                "fakehost",
+                "mesh",
+                "bootstrap",
+                "--flake",
+                "github:example/epsilon",
+                "--env-file",
+                bad_env.to_str().unwrap(),
+            ],
+        )
+        .await;
+    assert!(!out_env.status.success(), "0644 env file must fail closed");
+    assert!(
+        String::from_utf8_lossy(&out_env.stderr).contains("0644"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out_env.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "SSH must NOT be spawned when 0644 --env-file preflight fails"
+    );
+
+    // 2. Shell metacharacter in `--flake` fails closed before SSH is ever spawned.
+    let out_flake = laptop
+        .run_with_env(
+            &[("EPSILON_SSH_BIN", sentinel_ssh.to_str().unwrap())],
+            &[
+                "--ssh",
+                "fakehost",
+                "mesh",
+                "bootstrap",
+                "--flake",
+                "github:example/epsilon;id",
+            ],
+        )
+        .await;
+    assert!(
+        !out_flake.status.success(),
+        "shell metacharacter --flake must fail closed"
+    );
+    assert!(
+        !marker.exists(),
+        "SSH must NOT be spawned when --flake preflight fails"
+    );
+
+    laptop.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_attach_exit_127_retries_once_with_nix_path_fallback_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let remote = IsolatedNode::spawn(tmp.path(), "remote-nix-path").await;
+    let attempts_file = tmp.path().join("attempts.log");
+    let mock_ssh = tmp.path().join("mock-ssh-127.sh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{attempts}'
+if [ "$1" = "-T" ] && [ "$2" = "--" ] && [ "$3" = "fakehost" ]; then
+  shift 3
+else
+  exit 99
+fi
+if [ "$1" = "epsilon" ] && [ "${{2:-}}" = "attach" ]; then
+  echo "sh: epsilon: command not found" >&2
+  exit 127
+fi
+case "$1" in
+  'PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$HOME/.local/bin:$PATH" exec epsilon attach --stdio --autostart')
+    exec '{epsilon_bin}' --home '{remote_home}' --sock '{remote_sock}' attach --stdio
+    ;;
+esac
+exit 98
+"#,
+        attempts = attempts_file.display(),
+        epsilon_bin = epsilon_bin(),
+        remote_home = remote.home.display(),
+        remote_sock = remote.sock.display(),
+    );
+    fs::write(&mock_ssh, script).expect("write mock ssh 127");
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755)).expect("chmod mock ssh 127");
+
+    let mut cmd = TokioCommand::new(epsilon_bin());
+    strip_hermetic_env(&mut cmd);
+    cmd.env("EPSILON_SSH_BIN", &mock_ssh)
+        .args(["--ssh", "fakehost", "mesh", "status", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let out = tokio::time::timeout(CMD_TIMEOUT, cmd.output())
+        .await
+        .expect("timeout")
+        .expect("run ssh mesh status");
+    assert!(
+        out.status.success(),
+        "exit-127 fallback failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse mesh status json");
+    assert!(parsed["peer_id"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let attempts = fs::read_to_string(&attempts_file).expect("read attempts");
+    assert_eq!(
+        attempts.lines().count(),
+        2,
+        "expected exactly 1 shell-free attempt + 1 Nix-PATH fallback retry:\n{attempts}"
+    );
+
+    remote.stop().await;
+}
