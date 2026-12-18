@@ -1,9 +1,14 @@
 //! Slash-command autocomplete/execution and `Cmd/Ctrl+K` Command Palette (`[D65]`).
 
-use epsilon_proto::{SessionId, ThinkingLevel};
+use std::collections::BTreeSet;
+
+use epsilon_proto::{MemberState, SessionId, SessionState, ThinkingLevel};
 
 use crate::state::{SwarmKey, WebUiState};
 use crate::transport::{ActiveModal, InspectorTab};
+
+/// Maximum number of rows returned by [`build_palette_items`] (`WUI-P0-08`).
+pub const PALETTE_MAX_ITEMS: usize = 50;
 
 /// Descriptor for one `/` composer slash command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,8 +200,44 @@ pub struct PaletteItem {
     pub action: PaletteAction,
 }
 
-/// Build deterministic, filtered Command Palette items for `state` and `query`.
-pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> {
+fn humanize_member_state(state: MemberState) -> &'static str {
+    match state {
+        MemberState::Working => "Working",
+        MemberState::Waiting => "Waiting",
+        MemberState::Stopped | MemberState::Killed => "Retired",
+    }
+}
+
+fn member_state_rank(state: MemberState) -> u8 {
+    match state {
+        MemberState::Working => 0,
+        MemberState::Waiting => 1,
+        MemberState::Stopped | MemberState::Killed => 2,
+    }
+}
+
+fn humanize_session_state(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting => "Working",
+        SessionState::Waiting => "Waiting",
+        SessionState::Idle => "Idle",
+    }
+}
+
+fn session_state_rank(state: SessionState) -> u8 {
+    match state {
+        SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting => 0,
+        SessionState::Waiting => 1,
+        SessionState::Idle => 2,
+    }
+}
+
+fn is_reflection_session(session_id: &SessionId, title: Option<&str>) -> bool {
+    session_id.as_str().starts_with("refl_")
+        || title.is_some_and(|t| t.starts_with("self-reflect:"))
+}
+
+fn collect_palette_candidates(state: &WebUiState, query: &str) -> Vec<PaletteItem> {
     let mut all = Vec::new();
 
     // 1. Chief of Staff (User Agent)
@@ -316,6 +357,13 @@ pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> 
     });
     all.push(PaletteItem {
         category: "Action",
+        title: "Pair Mobile".to_owned(),
+        subtitle: "Configure zero-knowledge E2E rendezvous pairing for mobile".to_owned(),
+        badge: Some("mobile".to_owned()),
+        action: PaletteAction::OpenModal(ActiveModal::PairMobile),
+    });
+    all.push(PaletteItem {
+        category: "Action",
         title: "Diagnostics".to_owned(),
         subtitle:
             "Inspect live mesh connectivity, daemon runtime, inbound policy, spend, and RPC errors"
@@ -349,7 +397,11 @@ pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> 
         });
     }
 
-    // 4. Swarms & nested Workers (node-scoped via SwarmKey, #83)
+    // 4. Swarms & nested Workers (node-scoped via SwarmKey, #83), prioritizing active workers first
+    let mut worker_session_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut worker_items: Vec<(u8, PaletteItem)> = Vec::new();
+    let mut swarm_items: Vec<(u8, PaletteItem)> = Vec::new();
+
     for sw in &state.swarms {
         let sw_key = sw.key();
         let node_str = sw
@@ -362,50 +414,91 @@ pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> 
             .as_ref()
             .map(|p| format!("proj:{p} · "))
             .unwrap_or_default();
-        all.push(PaletteItem {
-            category: "Swarm",
-            title: if sw.title.is_empty() {
-                sw.swarm_id.as_str().to_owned()
-            } else {
-                sw.title.clone()
+        let active_count = state.swarm_active_member_count(&sw_key);
+        let swarm_rank = if active_count > 0 { 0 } else { 1 };
+        let count_desc = if active_count > 0 {
+            format!("{active_count} active · {} total", sw.member_count)
+        } else {
+            format!("{} agents", sw.member_count)
+        };
+        swarm_items.push((
+            swarm_rank,
+            PaletteItem {
+                category: "Swarm",
+                title: if sw.title.is_empty() {
+                    sw.swarm_id.as_str().to_owned()
+                } else {
+                    sw.title.clone()
+                },
+                subtitle: format!("{node_str}{proj_str}{} ({count_desc})", sw.swarm_id),
+                badge: Some(sw.swarm_id.as_str().to_owned()),
+                action: PaletteAction::OpenSwarm(sw_key.clone()),
             },
-            subtitle: format!(
-                "{node_str}{proj_str}{} ({} agents)",
-                sw.swarm_id, sw.member_count
-            ),
-            badge: Some(sw.swarm_id.as_str().to_owned()),
-            action: PaletteAction::OpenSwarm(sw_key.clone()),
-        });
+        ));
 
         if let Some(roster) = state.swarm_rosters.get(&sw_key) {
             for member in roster.members.values() {
-                all.push(PaletteItem {
-                    category: "Worker",
-                    title: format!("{} / {}", sw.swarm_id, member.name),
-                    subtitle: format!("{node_str}{} · {}", member.model.model, member.session_id),
-                    badge: Some(format!("{:?}", member.state).to_ascii_lowercase()),
-                    action: PaletteAction::JumpToWorker {
-                        swarm_key: sw_key.clone(),
-                        name: member.name.clone(),
+                worker_session_ids.insert(member.session_id.as_str());
+                worker_items.push((
+                    member_state_rank(member.state),
+                    PaletteItem {
+                        category: "Worker",
+                        title: format!("{} / {}", sw.swarm_id, member.name),
+                        subtitle: format!(
+                            "{node_str}{} · {}",
+                            member.model.model, member.session_id
+                        ),
+                        badge: Some(humanize_member_state(member.state).to_owned()),
+                        action: PaletteAction::JumpToWorker {
+                            swarm_key: sw_key.clone(),
+                            name: member.name.clone(),
+                        },
                     },
-                });
+                ));
             }
         }
     }
+    if let Some(roster) = &state.swarm_roster {
+        for member in roster.members.values() {
+            worker_session_ids.insert(member.session_id.as_str());
+        }
+    }
 
-    // 5. Solo Sessions
+    swarm_items.sort_by_key(|(rank, _)| *rank);
+    for (_, item) in swarm_items {
+        all.push(item);
+    }
+    worker_items.sort_by_key(|(rank, _)| *rank);
+    for (_, item) in worker_items {
+        all.push(item);
+    }
+
+    // 5. Solo Sessions (deduplicated against swarm workers, active & non-reflection prioritized first)
+    let mut session_items: Vec<(u8, u8, PaletteItem)> = Vec::new();
     for s in &state.sessions {
+        if worker_session_ids.contains(s.session_id.as_str()) {
+            continue;
+        }
+        let refl_rank = u8::from(is_reflection_session(&s.session_id, s.title.as_deref()));
         let title = s
             .title
             .clone()
             .unwrap_or_else(|| s.session_id.as_str().to_owned());
-        all.push(PaletteItem {
-            category: "Session",
-            title,
-            subtitle: format!("{} · {}", s.session_id, s.workspace_path),
-            badge: Some(format!("{:?}", s.state).to_ascii_lowercase()),
-            action: PaletteAction::OpenSession(s.session_id.clone()),
-        });
+        session_items.push((
+            session_state_rank(s.state),
+            refl_rank,
+            PaletteItem {
+                category: "Session",
+                title,
+                subtitle: format!("{} · {}", s.session_id, s.workspace_path),
+                badge: Some(humanize_session_state(s.state).to_owned()),
+                action: PaletteAction::OpenSession(s.session_id.clone()),
+            },
+        ));
+    }
+    session_items.sort_by_key(|(state_rank, refl_rank, _)| (*state_rank, *refl_rank));
+    for (_, _, item) in session_items {
+        all.push(item);
     }
 
     let q = query.trim().to_ascii_lowercase();
@@ -425,4 +518,150 @@ pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> 
             terms.iter().all(|term| hay.contains(term))
         })
         .collect()
+}
+
+/// Return the total number of matching Command Palette entries prior to capping at [`PALETTE_MAX_ITEMS`].
+pub fn count_palette_matches(state: &WebUiState, query: &str) -> usize {
+    collect_palette_candidates(state, query).len()
+}
+
+/// Build deterministic, filtered Command Palette items for `state` and `query`
+/// (deduplicated, humanized, active-prioritized, capped at [`PALETTE_MAX_ITEMS`]).
+pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> {
+    let mut items = collect_palette_candidates(state, query);
+    items.truncate(PALETTE_MAX_ITEMS);
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use epsilon_proto::{ModelConfig, SwarmId, SwarmMember, SwarmRoster, WorkspaceMode};
+
+    use super::*;
+    use crate::state::{WebSessionSummary, WebSwarmSummary};
+
+    #[test]
+    fn palette_dedupes_workers_humanizes_badges_prioritizes_active_caps_at_50_and_includes_pair_mobile()
+     {
+        let mut state = WebUiState::new();
+        let sw_id = SwarmId::from("sw-alpha");
+        let sw_key = SwarmKey::local(sw_id.clone());
+
+        let mut members = BTreeMap::new();
+        members.insert(
+            "a-retired".to_owned(),
+            SwarmMember {
+                name: "a-retired".to_owned(),
+                session_id: SessionId::from("sess-worker-retired"),
+                model: ModelConfig::new("gemini-4-neon"),
+                state: MemberState::Stopped,
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: "/tmp".to_owned(),
+                branch: None,
+                parent: None,
+                spawned_by: None,
+                depth: 0,
+                last_board_seq: 0,
+                host_peer: None,
+            },
+        );
+        members.insert(
+            "z-working".to_owned(),
+            SwarmMember {
+                name: "z-working".to_owned(),
+                session_id: SessionId::from("sess-worker-working"),
+                model: ModelConfig::new("gemini-4-neon"),
+                state: MemberState::Working,
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: "/tmp".to_owned(),
+                branch: None,
+                parent: None,
+                spawned_by: None,
+                depth: 0,
+                last_board_seq: 0,
+                host_peer: None,
+            },
+        );
+        state.swarms.push(WebSwarmSummary {
+            swarm_id: sw_id.clone(),
+            title: "Alpha".to_owned(),
+            member_count: 2,
+            project: None,
+            host_peer: None,
+        });
+        state.swarm_rosters.insert(
+            sw_key,
+            SwarmRoster {
+                swarm_id: sw_id,
+                title: "Alpha".to_owned(),
+                base_repo_path: "/tmp".to_owned(),
+                project: None,
+                created_at_ms: 1,
+                stall_timeout_ms: None,
+                archived: false,
+                archived_at_ms: None,
+                members,
+            },
+        );
+
+        // Duplicate swarm worker sessions + 80 solo sessions (one RunningTool)
+        state.sessions.push(WebSessionSummary {
+            session_id: SessionId::from("sess-worker-working"),
+            title: Some("sw-alpha/z-working".to_owned()),
+            workspace_path: "/tmp".to_owned(),
+            state: SessionState::RunningTool,
+            model: None,
+            swarm_id: Some(SwarmId::from("sw-alpha")),
+            agent_name: Some("z-working".to_owned()),
+        });
+        for i in 0..80 {
+            state.sessions.push(WebSessionSummary {
+                session_id: SessionId::from(format!("sess-solo-{i}")),
+                title: Some(format!("Solo {i}")),
+                workspace_path: "/tmp".to_owned(),
+                state: if i == 75 {
+                    SessionState::RunningTool
+                } else {
+                    SessionState::Idle
+                },
+                model: None,
+                swarm_id: None,
+                agent_name: None,
+            });
+        }
+
+        let items = build_palette_items(&state, "");
+        assert_eq!(items.len(), PALETTE_MAX_ITEMS);
+        assert!(count_palette_matches(&state, "") > PALETTE_MAX_ITEMS);
+
+        // Pair Mobile action present
+        assert!(items.iter().any(|i| i.title == "Pair Mobile"
+            && i.action == PaletteAction::OpenModal(ActiveModal::PairMobile)));
+
+        // Swarm worker session MUST NOT be duplicated under "Session"
+        assert!(!items.iter().any(|i| i.category == "Session"
+            && i.action == PaletteAction::OpenSession(SessionId::from("sess-worker-working"))));
+
+        // Active worker ("Working") sorts before retired worker ("Retired")
+        let workers: Vec<&PaletteItem> = items.iter().filter(|i| i.category == "Worker").collect();
+        assert_eq!(workers.len(), 2);
+        assert_eq!(workers[0].title, "sw-alpha / z-working");
+        assert_eq!(workers[0].badge.as_deref(), Some("Working"));
+        assert_eq!(workers[1].title, "sw-alpha / a-retired");
+        assert_eq!(workers[1].badge.as_deref(), Some("Retired"));
+
+        // Active solo session ("RunningTool" humanized to "Working") sorts first among Sessions
+        let sessions: Vec<&PaletteItem> =
+            items.iter().filter(|i| i.category == "Session").collect();
+        assert!(!sessions.is_empty());
+        assert_eq!(sessions[0].title, "Solo 75");
+        assert_eq!(sessions[0].badge.as_deref(), Some("Working"));
+        assert!(
+            !sessions
+                .iter()
+                .any(|s| s.badge.as_deref() == Some("runningtool"))
+        );
+    }
 }

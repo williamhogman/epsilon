@@ -333,6 +333,16 @@ pub enum WebAction {
     OpenSwarm {
         swarm_id: SwarmId,
     },
+    ListBoard {
+        swarm_id: SwarmId,
+        #[serde(default)]
+        since_seq: u64,
+    },
+    TailBoard {
+        swarm_id: SwarmId,
+        #[serde(default)]
+        since_seq: u64,
+    },
     PostBoard {
         swarm_id: SwarmId,
         from: String,
@@ -716,6 +726,28 @@ pub enum UiEvent {
         host_peer: Option<PeerId>,
     },
     LoadOlderEntries,
+    LoadMoreBoard,
+    ToggleReflections,
+    ToggleAgentsRetired,
+    SetAgentsFilter {
+        query: String,
+    },
+    SetAgentsStatusFilter {
+        status: String,
+    },
+    SetBoardUrgent {
+        urgent: bool,
+    },
+    SetModelPopoverOpen {
+        open: bool,
+    },
+    DismissCompletedTasks,
+    SetTasksFilter {
+        filter: String,
+    },
+    ToggleTaskLog {
+        task_id: String,
+    },
     DisconnectRendezvous,
     ConnectionChanged {
         status: ConnectionStatus,
