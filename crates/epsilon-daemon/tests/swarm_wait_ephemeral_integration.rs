@@ -694,6 +694,74 @@ async fn ephemeral_rejects_persistent_conflict_and_preserves_lead_with_live_desc
         "unexpected model_err: {model_err}"
     );
 
+    // MUST-3: `session.set_model` and `session.set_tools` MUST also reject `persistent_mode: true`
+    // fail-closed for an `--ephemeral` swarm worker session!
+    let lead_sid = roster.members["lead"].session_id.as_str().to_owned();
+
+    let set_model_flag_err = client
+        .call(
+            "session.set_model",
+            json!({
+                "session_id": lead_sid,
+                "persistent_mode": true,
+            }),
+        )
+        .await
+        .expect_err("session.set_model persistent_mode=true on ephemeral worker must fail closed");
+    assert!(
+        set_model_flag_err.to_string().contains("ephemeral"),
+        "unexpected set_model_flag_err: {set_model_flag_err}"
+    );
+
+    let set_model_cfg_err = client
+        .call(
+            "session.set_model",
+            json!({
+                "session_id": lead_sid,
+                "model": {
+                    "model": "gemini-4-neon",
+                    "persistent_mode": true,
+                },
+            }),
+        )
+        .await
+        .expect_err(
+            "session.set_model with ModelConfig.persistent_mode=true on ephemeral worker must fail closed",
+        );
+    assert!(
+        set_model_cfg_err.to_string().contains("ephemeral"),
+        "unexpected set_model_cfg_err: {set_model_cfg_err}"
+    );
+
+    let set_tools_err = client
+        .call(
+            "session.set_tools",
+            json!({
+                "session_id": lead_sid,
+                "persistent_mode": true,
+            }),
+        )
+        .await
+        .expect_err("session.set_tools persistent_mode=true on ephemeral worker must fail closed");
+    assert!(
+        set_tools_err.to_string().contains("ephemeral"),
+        "unexpected set_tools_err: {set_tools_err}"
+    );
+
+    // Non-persistent tool toggle on the ephemeral worker session still succeeds cleanly.
+    let tools_ok = client
+        .call(
+            "session.set_tools",
+            json!({
+                "session_id": lead_sid,
+                "google_search": true,
+            }),
+        )
+        .await
+        .expect("non-persistent session.set_tools on ephemeral worker should succeed");
+    assert_eq!(tools_ok["model"]["google_search"], json!(true));
+    assert_eq!(tools_ok["model"]["persistent_mode"], json!(false));
+
     running.shutdown().await.expect("shutdown");
 }
 

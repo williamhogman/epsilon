@@ -651,3 +651,358 @@ async fn cli_binary_swarm_spawn_ephemeral_and_swarm_wait_json_and_timeout_exit_c
     timeout_gate.release();
     running.shutdown().await.expect("shutdown");
 }
+
+fn make_mock_roster(swarm_id: &str, worker_state: MemberState) -> Value {
+    json!({
+        "swarm_id": swarm_id,
+        "title": "Mock Swarm",
+        "base_repo_path": "/repo",
+        "created_at_ms": 1,
+        "members": {
+            "coordinator": {
+                "name": "coordinator",
+                "session_id": "sess-coord",
+                "state": "waiting",
+                "model": { "model": "gemini-4-neon" },
+                "workspace_mode": "inherit",
+                "workspace_path": "/repo"
+            },
+            "w1": {
+                "name": "w1",
+                "session_id": "sess-w1",
+                "state": worker_state,
+                "model": { "model": "gemini-4-neon" },
+                "workspace_mode": "inherit",
+                "workspace_path": "/repo"
+            }
+        }
+    })
+}
+
+async fn write_server_frame<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &epsilon_proto::ServerFrame,
+) {
+    use tokio::io::AsyncWriteExt;
+    let mut line = serde_json::to_string(frame).expect("serialize ServerFrame");
+    line.push('\n');
+    writer
+        .write_all(line.as_bytes())
+        .await
+        .expect("write frame");
+    writer.flush().await.expect("flush frame");
+}
+
+#[tokio::test]
+async fn await_swarm_members_does_not_settle_on_stale_waiting_when_fresh_roster_is_working() {
+    use epsilon_proto::{
+        DaemonEvent, EventEnvelope, EventScope, RpcRequest, RpcResponse, ServerFrame,
+    };
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    // Case A: stale Waiting event -> fresh roster shows re-woken Working -> keeps waiting ->
+    // real second Waiting event + fresh roster Waiting settles cleanly.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_r, client_w) = tokio::io::split(client_io);
+    let (server_r, mut server_w) = tokio::io::split(server_io);
+
+    let status_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let status_calls_srv = Arc::clone(&status_calls);
+
+    let server_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_r);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.expect("read line") > 0 {
+            let req: RpcRequest = serde_json::from_str(line.trim()).expect("parse RpcRequest");
+            line.clear();
+            match req.method.as_str() {
+                "events.subscribe" => {
+                    let scope: EventScope = serde_json::from_value(req.params["scope"].clone())
+                        .expect("parse EventScope");
+                    let is_session = matches!(scope, EventScope::Session(_));
+                    write_server_frame(
+                        &mut server_w,
+                        &ServerFrame::Response(RpcResponse::ok(
+                            req.id,
+                            json!({
+                                "subscribed": true,
+                                "scope": req.params["scope"],
+                                "latest_seq": 10,
+                                "replayed": 0,
+                                "snapshot_required": false,
+                            }),
+                        )),
+                    )
+                    .await;
+                    if is_session {
+                        // Immediately emit a stale Waiting event right as worker gets re-woken.
+                        write_server_frame(
+                            &mut server_w,
+                            &ServerFrame::event(EventEnvelope {
+                                seq: 11,
+                                scope: EventScope::Swarm(SwarmId::from("sw-rewake")),
+                                event: DaemonEvent::MemberStateChanged {
+                                    swarm_id: SwarmId::from("sw-rewake"),
+                                    member: "w1".to_owned(),
+                                    state: MemberState::Waiting,
+                                },
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                "swarm.status" => {
+                    let call_idx =
+                        status_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let state = match call_idx {
+                        // #1 initial status: Working
+                        // #2 re-check after stale Waiting: re-woken Working!
+                        1 | 2 => MemberState::Working,
+                        // #3 re-check after real final Waiting: settled!
+                        _ => MemberState::Waiting,
+                    };
+                    write_server_frame(
+                        &mut server_w,
+                        &ServerFrame::Response(RpcResponse::ok(
+                            req.id,
+                            json!({ "roster": make_mock_roster("sw-rewake", state) }),
+                        )),
+                    )
+                    .await;
+                    if call_idx == 2 {
+                        // After returning re-woken Working on call #2, emit the real final Waiting.
+                        write_server_frame(
+                            &mut server_w,
+                            &ServerFrame::event(EventEnvelope {
+                                seq: 12,
+                                scope: EventScope::Swarm(SwarmId::from("sw-rewake")),
+                                event: DaemonEvent::MemberStateChanged {
+                                    swarm_id: SwarmId::from("sw-rewake"),
+                                    member: "w1".to_owned(),
+                                    state: MemberState::Waiting,
+                                },
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                other => panic!("unexpected RPC method: {other}"),
+            }
+        }
+    });
+
+    let client = RpcClient::connect_io(client_r, client_w);
+    let res = await_swarm_members(
+        &client,
+        &SwarmId::from("sw-rewake"),
+        &["w1".to_owned()],
+        Duration::from_secs(5),
+        false,
+    )
+    .await
+    .expect("await_swarm_members succeeds after real settlement");
+    assert_eq!(
+        status_calls.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "must not falsely settle on call #2 when fresh roster reported Working"
+    );
+    assert!(res.settled);
+    assert!(!res.timed_out);
+    assert_eq!(res.members[0].state, MemberState::Waiting);
+    drop(client);
+    let _ = server_task.await;
+
+    // Case B: stale Waiting event -> fresh roster shows re-woken Working -> no further event ->
+    // MUST time out (`settled: false, timed_out: true, state: Working`) instead of lying!
+    let (client_io2, server_io2) = tokio::io::duplex(64 * 1024);
+    let (client_r2, client_w2) = tokio::io::split(client_io2);
+    let (server_r2, mut server_w2) = tokio::io::split(server_io2);
+
+    let server_task2 = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_r2);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.expect("read line") > 0 {
+            let req: RpcRequest = serde_json::from_str(line.trim()).expect("parse RpcRequest");
+            line.clear();
+            match req.method.as_str() {
+                "events.subscribe" => {
+                    let scope: EventScope = serde_json::from_value(req.params["scope"].clone())
+                        .expect("parse EventScope");
+                    let is_session = matches!(scope, EventScope::Session(_));
+                    write_server_frame(
+                        &mut server_w2,
+                        &ServerFrame::Response(RpcResponse::ok(
+                            req.id,
+                            json!({
+                                "subscribed": true,
+                                "scope": req.params["scope"],
+                                "latest_seq": 10,
+                                "replayed": 0,
+                                "snapshot_required": false,
+                            }),
+                        )),
+                    )
+                    .await;
+                    if is_session {
+                        write_server_frame(
+                            &mut server_w2,
+                            &ServerFrame::event(EventEnvelope {
+                                seq: 11,
+                                scope: EventScope::Swarm(SwarmId::from("sw-rewake-to")),
+                                event: DaemonEvent::MemberStateChanged {
+                                    swarm_id: SwarmId::from("sw-rewake-to"),
+                                    member: "w1".to_owned(),
+                                    state: MemberState::Waiting,
+                                },
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                "swarm.status" => {
+                    write_server_frame(
+                        &mut server_w2,
+                        &ServerFrame::Response(RpcResponse::ok(
+                            req.id,
+                            json!({ "roster": make_mock_roster("sw-rewake-to", MemberState::Working) }),
+                        )),
+                    )
+                    .await;
+                }
+                other => panic!("unexpected RPC method: {other}"),
+            }
+        }
+    });
+
+    let client2 = RpcClient::connect_io(client_r2, client_w2);
+    let res2 = await_swarm_members(
+        &client2,
+        &SwarmId::from("sw-rewake-to"),
+        &["w1".to_owned()],
+        Duration::from_millis(80),
+        false,
+    )
+    .await
+    .expect("timeout outcome returned cleanly");
+    assert!(!res2.settled, "must NOT report settled: true while Working");
+    assert!(res2.timed_out);
+    assert_eq!(res2.members[0].state, MemberState::Working);
+    drop(client2);
+    let _ = server_task2.await;
+}
+
+#[tokio::test]
+async fn await_swarm_members_fast_path_captures_fault_in_subscribe_to_status_window() {
+    use epsilon_proto::{
+        DaemonEvent, EventEnvelope, EventScope, RpcRequest, RpcResponse, ServerFrame, SessionId,
+    };
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_r, client_w) = tokio::io::split(client_io);
+    let (server_r, mut server_w) = tokio::io::split(server_io);
+
+    let server_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_r);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.expect("read line") > 0 {
+            let req: RpcRequest = serde_json::from_str(line.trim()).expect("parse RpcRequest");
+            line.clear();
+            match req.method.as_str() {
+                "events.subscribe" => {
+                    let scope: EventScope = serde_json::from_value(req.params["scope"].clone())
+                        .expect("parse EventScope");
+                    let is_session = matches!(scope, EventScope::Session(_));
+                    if is_session {
+                        assert_eq!(
+                            req.params["after_seq"],
+                            json!(20),
+                            "session subscribe must anchor replay at initial_seq from swarm subscribe"
+                        );
+                        // Send subscribe ack followed synchronously by replayed TurnError from the
+                        // Step 1 -> Step 2 window (exact same FIFO order as `server.rs`).
+                        write_server_frame(
+                            &mut server_w,
+                            &ServerFrame::Response(RpcResponse::ok(
+                                req.id,
+                                json!({
+                                    "subscribed": true,
+                                    "scope": req.params["scope"],
+                                    "latest_seq": 22,
+                                    "replayed": 1,
+                                    "snapshot_required": false,
+                                }),
+                            )),
+                        )
+                        .await;
+                        write_server_frame(
+                            &mut server_w,
+                            &ServerFrame::event(EventEnvelope {
+                                seq: 21,
+                                scope: EventScope::Session(SessionId::from("sess-w1")),
+                                event: DaemonEvent::TurnError {
+                                    session_id: SessionId::from("sess-w1"),
+                                    message: "step1-to-step2 provider failure".to_owned(),
+                                },
+                            }),
+                        )
+                        .await;
+                    } else {
+                        write_server_frame(
+                            &mut server_w,
+                            &ServerFrame::Response(RpcResponse::ok(
+                                req.id,
+                                json!({
+                                    "subscribed": true,
+                                    "scope": req.params["scope"],
+                                    "latest_seq": 20,
+                                    "replayed": 0,
+                                    "snapshot_required": false,
+                                }),
+                            )),
+                        )
+                        .await;
+                    }
+                }
+                "swarm.status" => {
+                    // Initial status ALREADY shows `w1` in `Waiting` (faulted between Step 1 & 2).
+                    write_server_frame(
+                        &mut server_w,
+                        &ServerFrame::Response(RpcResponse::ok(
+                            req.id,
+                            json!({ "roster": make_mock_roster("sw-race", MemberState::Waiting) }),
+                        )),
+                    )
+                    .await;
+                }
+                other => panic!("unexpected RPC method: {other}"),
+            }
+        }
+    });
+
+    let client = RpcClient::connect_io(client_r, client_w);
+    let res = await_swarm_members(
+        &client,
+        &SwarmId::from("sw-race"),
+        &["w1".to_owned()],
+        Duration::from_secs(5),
+        false,
+    )
+    .await
+    .expect("fast-path wait succeeds");
+
+    assert!(res.settled);
+    assert!(!res.timed_out);
+    assert!(
+        res.any_faulted,
+        "fast-path MUST report TurnError emitted between Step 1 subscribe and Step 2 status"
+    );
+    assert_eq!(res.members.len(), 1);
+    assert!(res.members[0].faulted);
+    assert_eq!(
+        res.members[0].error.as_deref(),
+        Some("step1-to-step2 provider failure")
+    );
+    drop(client);
+    let _ = server_task.await;
+}

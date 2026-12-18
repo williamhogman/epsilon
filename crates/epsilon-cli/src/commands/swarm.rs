@@ -546,6 +546,34 @@ fn extract_fault_alert_message(body: &str) -> String {
     }
 }
 
+fn apply_fault_event(
+    event: &DaemonEvent,
+    swarm_id: &SwarmId,
+    watched_states: &BTreeMap<String, MemberState>,
+    session_to_member: &BTreeMap<SessionId, String>,
+    faults: &mut BTreeMap<String, String>,
+) {
+    match event {
+        DaemonEvent::TurnError {
+            session_id,
+            message,
+        } => {
+            if let Some(member_name) = session_to_member.get(session_id) {
+                faults.insert(member_name.clone(), message.clone());
+            }
+        }
+        DaemonEvent::BoardPosted { message }
+            if &message.swarm_id == swarm_id
+                && watched_states.contains_key(&message.from)
+                && message.body.starts_with("[daemon fault alert]") =>
+        {
+            let parsed = extract_fault_alert_message(&message.body);
+            faults.entry(message.from.clone()).or_insert(parsed);
+        }
+        _ => {}
+    }
+}
+
 fn apply_wait_event(
     event: &DaemonEvent,
     swarm_id: &SwarmId,
@@ -565,22 +593,8 @@ fn apply_wait_event(
             }
             false
         }
-        DaemonEvent::TurnError {
-            session_id,
-            message,
-        } => {
-            if let Some(member_name) = session_to_member.get(session_id) {
-                faults.insert(member_name.clone(), message.clone());
-            }
-            false
-        }
-        DaemonEvent::BoardPosted { message } if &message.swarm_id == swarm_id => {
-            if states.contains_key(&message.from)
-                && message.body.starts_with("[daemon fault alert]")
-            {
-                let parsed = extract_fault_alert_message(&message.body);
-                faults.entry(message.from.clone()).or_insert(parsed);
-            }
+        DaemonEvent::TurnError { .. } | DaemonEvent::BoardPosted { .. } => {
+            apply_fault_event(event, swarm_id, states, session_to_member, faults);
             false
         }
         DaemonEvent::SnapshotCatchUp { .. } => true,
@@ -597,6 +611,24 @@ fn drain_buffered_events(
 ) {
     while let Ok(env) = rx.try_recv() {
         let _ = apply_wait_event(&env.event, swarm_id, session_to_member, states, faults);
+    }
+}
+
+fn drain_buffered_faults(
+    rx: &mut mpsc::UnboundedReceiver<EventEnvelope>,
+    swarm_id: &SwarmId,
+    watched_states: &BTreeMap<String, MemberState>,
+    session_to_member: &BTreeMap<SessionId, String>,
+    faults: &mut BTreeMap<String, String>,
+) {
+    while let Ok(env) = rx.try_recv() {
+        apply_fault_event(
+            &env.event,
+            swarm_id,
+            watched_states,
+            session_to_member,
+            faults,
+        );
     }
 }
 
@@ -702,8 +734,8 @@ pub async fn await_swarm_members(
         }
     }
 
-    // 3. Return immediately if already settled (including empty live non-coordinator roster).
-    if is_wait_settled(&watched_names, &states, any) {
+    // 3. Empty live non-coordinator roster settles immediately with zero extra RPCs.
+    if watched_names.is_empty() {
         return Ok(build_wait_result(
             swarm_id,
             &watched_names,
@@ -716,13 +748,35 @@ pub async fn await_swarm_members(
     }
 
     // 4. Subscribe each watched member's session scope with `after_seq = initial_seq` on the
-    //    same multiplexed connection so `DaemonEvent::TurnError` streams into `rx` gap-free.
+    //    same multiplexed connection BEFORE checking the fast-path so any `TurnError` emitted
+    //    between Step 1 (`events.subscribe`) and Step 2 (`swarm.status`) is replayed into `rx`.
     for sid in session_to_member.keys() {
         let params = match initial_seq {
             Some(seq) => json!({ "scope": EventScope::Session(sid.clone()), "after_seq": seq }),
             None => json!({ "scope": EventScope::Session(sid.clone()) }),
         };
         client.call("events.subscribe", params).await?;
+    }
+
+    // 4b. Fast-path when initial `swarm.status` already showed settled members: issue a fresh
+    //     `swarm.status` round-trip on the same FIFO connection (which both acts as a strict FIFO
+    //     barrier guaranteeing all replayed `TurnError` / `BoardPosted` frames from Step 1->2
+    //     have arrived in `rx`, AND re-verifies no member was re-woken to `Working`).
+    if is_wait_settled(&watched_names, &states, any) {
+        roster = fetch_swarm_roster(client, swarm_id).await?;
+        sync_states_from_roster(&watched_names, &roster, &mut states);
+        if is_wait_settled(&watched_names, &states, any) {
+            drain_buffered_faults(&mut rx, swarm_id, &states, &session_to_member, &mut faults);
+            return Ok(build_wait_result(
+                swarm_id,
+                &watched_names,
+                &roster,
+                &states,
+                &faults,
+                true,
+                false,
+            ));
+        }
     }
 
     // 5. Reactively await events until settled or bounded timeout expires.
@@ -793,7 +847,9 @@ pub async fn await_swarm_members(
                     check_settled = true;
                 }
                 if check_settled && is_wait_settled(&watched_names, &states, any) {
-                    roster = fetch_swarm_roster(client, swarm_id).await?;
+                    // Drain any already-buffered events BEFORE fetching authoritative `swarm.status`,
+                    // then re-check `is_wait_settled` against the fresh roster so a stale `Waiting`
+                    // event followed by a re-wake (`Working`) never falsely reports `settled: true`.
                     drain_buffered_events(
                         &mut rx,
                         swarm_id,
@@ -801,16 +857,26 @@ pub async fn await_swarm_members(
                         &mut states,
                         &mut faults,
                     );
+                    roster = fetch_swarm_roster(client, swarm_id).await?;
                     sync_states_from_roster(&watched_names, &roster, &mut states);
-                    return Ok(build_wait_result(
-                        swarm_id,
-                        &watched_names,
-                        &roster,
-                        &states,
-                        &faults,
-                        true,
-                        false,
-                    ));
+                    if is_wait_settled(&watched_names, &states, any) {
+                        drain_buffered_faults(
+                            &mut rx,
+                            swarm_id,
+                            &states,
+                            &session_to_member,
+                            &mut faults,
+                        );
+                        return Ok(build_wait_result(
+                            swarm_id,
+                            &watched_names,
+                            &roster,
+                            &states,
+                            &faults,
+                            true,
+                            false,
+                        ));
+                    }
                 }
             }
         }
