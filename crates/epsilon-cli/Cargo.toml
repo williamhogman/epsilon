@@ -13,6 +13,7 @@ name = "epsilon"
 path = "src/main.rs"
 
 [dependencies]
+base64 = { workspace = true }
 clap = { workspace = true }
 dirs = { workspace = true }
 epsilon-bus = { workspace = true }
@@ -33,5 +34,6 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 crossterm = { workspace = true }
+epsilon-mobile-ffi = { path = "../epsilon-mobile-ffi" }
 ratatui = { workspace = true }
 tempfile = { workspace = true }
