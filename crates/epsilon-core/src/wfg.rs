@@ -143,8 +143,9 @@ impl WfgNode {
 pub enum JoinCondition {
     /// AND-join: requires ALL distinct waited-on targets to become unblocked.
     All,
-    /// K-of-N join (`Any == Quorum { needed: 1 }`): requires `needed.min(out_degree)` distinct
-    /// waited-on targets to become unblocked.
+    /// K-of-N join (`Any == Quorum { needed: 1 }`): requires `needed` distinct waited-on targets
+    /// to become unblocked (never clamped by `out_degree`; an impossible quorum where
+    /// `needed > unique_targets.len()` fails closed as deadlocked).
     Quorum { needed: usize },
 }
 
@@ -158,7 +159,7 @@ impl JoinCondition {
     pub fn required_count(self, out_degree: usize) -> usize {
         match self {
             Self::All => out_degree,
-            Self::Quorum { needed } => needed.min(out_degree),
+            Self::Quorum { needed } => needed,
         }
     }
 }
@@ -508,9 +509,22 @@ impl WaitForGraph {
             return Err(VictimSelectionError::NoDeadlock);
         }
 
+        // Build adjacency over G[deadlocked_nodes] and restrict victim candidates strictly to
+        // cycle edges (edges (u, e) where e.target can reach u inside G[deadlocked_nodes]) so a
+        // bystander tail edge pointing into a cycle is never chosen over an actual cycle edge,
+        // and pure impossible-quorum deadlocks without any cycle fail closed with NoBreakableEdge.
+        let mut deadlocked_adj: BTreeMap<&WfgNode, BTreeSet<&WfgNode>> = BTreeMap::new();
+        for (waiter, edge) in &analysis.deadlocked_edges {
+            deadlocked_adj
+                .entry(waiter)
+                .or_default()
+                .insert(&edge.target);
+        }
+
         let (victim_waiter, victim_edge) = analysis
             .deadlocked_edges
             .iter()
+            .filter(|(waiter, edge)| can_reach_in_subgraph(&deadlocked_adj, &edge.target, waiter))
             .max_by(|(w_a, e_a), (w_b, e_b)| {
                 let key_a = (
                     w_a.is_agent(),
@@ -556,6 +570,33 @@ impl WaitForGraph {
             deadlock_digest: analysis.deadlock_digest,
         })
     }
+}
+
+fn can_reach_in_subgraph(
+    adj: &BTreeMap<&WfgNode, BTreeSet<&WfgNode>>,
+    start: &WfgNode,
+    goal: &WfgNode,
+) -> bool {
+    if start == goal {
+        return true;
+    }
+    let mut visited: BTreeSet<&WfgNode> = BTreeSet::new();
+    let mut queue: VecDeque<&WfgNode> = VecDeque::new();
+    visited.insert(start);
+    queue.push_back(start);
+    while let Some(curr) = queue.pop_front() {
+        if let Some(neighbors) = adj.get(curr) {
+            for &next in neighbors {
+                if next == goal {
+                    return true;
+                }
+                if visited.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    false
 }
 
 fn compute_deadlock_digest(

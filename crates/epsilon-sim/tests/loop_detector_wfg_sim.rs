@@ -27,7 +27,7 @@ use epsilon_core::SessionTree;
 use epsilon_core::loop_detector::{
     CommandOutcomeClass, CompactionObservation, InterventionAction, InterventionStage,
     LoopDetector, LoopDetectorConfig, LoopSignalKind, RewindWorkspacePolicy, TurnObservation,
-    TurnToolObservation, WorkspaceDigest, classify_command_outcome,
+    TurnToolObservation, WorkspaceDigest, classify_command_outcome, parse_read_intent,
 };
 use epsilon_core::wfg::{
     CardId, JoinCondition, LeaseAuthority, SinkKind, VictimSelectionError, WaitEdgeKind,
@@ -1519,4 +1519,451 @@ fn sim_wfg_f2_c6_and_f2_c1_deterministic_victim_selection_lease_guard_and_author
     assert_eq!(tie_dec.victim_waiter, worker_b);
     assert_eq!(tie_dec.victim_edge.origin_peer, "peer-beta");
     assert_eq!(tie_dec.op_id, "peer-coord:7");
+}
+
+// ============================================================================
+// 4. ADR 0015 Review Fix Round Regression Proofs (MUST-FIX 1..5)
+// ============================================================================
+
+#[test]
+fn sim_wfg_must_fix_1_impossible_quorum_never_clamped_by_out_degree() {
+    let a = WfgNode::agent("scope-mf1", "A");
+    let live = WfgNode::agent("scope-mf1", "Live");
+
+    // Quorum { needed: 0 } and All with 0 targets remain vacuously unblocked.
+    let mut g_vacuous = WaitForGraph::new();
+    g_vacuous.set_waiting(a.clone(), JoinCondition::Quorum { needed: 0 }, vec![]);
+    assert!(!g_vacuous.analyze_deadlocks().has_deadlock());
+    g_vacuous.set_waiting(a.clone(), JoinCondition::All, vec![]);
+    assert!(!g_vacuous.analyze_deadlocks().has_deadlock());
+
+    // Quorum { needed: 2 } with 0 targets MUST fail closed as deadlocked.
+    let mut g_empty = WaitForGraph::new();
+    assert!(
+        g_empty
+            .check_wait_admission(a.clone(), JoinCondition::Quorum { needed: 2 }, vec![])
+            .is_err(),
+        "Quorum(needed=2) with 0 targets MUST be rejected fail-closed"
+    );
+    g_empty.set_waiting(a.clone(), JoinCondition::Quorum { needed: 2 }, vec![]);
+    let res_empty = g_empty.analyze_deadlocks();
+    assert_eq!(res_empty.deadlocked_nodes, BTreeSet::from([a.clone()]));
+    assert_eq!(
+        g_empty.select_deadlock_victim(&LeaseAuthority {
+            is_active_writer_lease_holder: true,
+            author_peer: "peer-1".to_owned(),
+            author_seq: 1,
+        }),
+        Err(VictimSelectionError::NoBreakableEdge)
+    );
+
+    // Quorum { needed: 2 } with 1 unique live target (even with 2 duplicate edges!) MUST fail closed.
+    let mut g_dup = WaitForGraph::new();
+    g_dup.set_active(live.clone());
+    let dup_edges = vec![
+        wfg_edge(live.clone(), WaitEdgeKind::ExplicitChild, 1, "p1", "p1:1"),
+        wfg_edge(live.clone(), WaitEdgeKind::SiblingHandoff, 2, "p1", "p1:2"),
+    ];
+    assert!(
+        g_dup
+            .check_wait_admission(
+                a.clone(),
+                JoinCondition::Quorum { needed: 2 },
+                dup_edges.clone(),
+            )
+            .is_err(),
+        "Quorum(needed=2) with 2 duplicate edges to 1 live target MUST fail closed"
+    );
+    g_dup.set_waiting(a.clone(), JoinCondition::Quorum { needed: 2 }, dup_edges);
+    let res_dup = g_dup.analyze_deadlocks();
+    assert_eq!(res_dup.deadlocked_nodes, BTreeSet::from([a]));
+    assert!(res_dup.unblocked_nodes.contains(&live));
+}
+
+#[test]
+fn sim_wfg_must_fix_2_victim_selection_ignores_bystander_tail_edge_and_breaks_cycle() {
+    let a = WfgNode::agent("scope-mf2", "A");
+    let b = WfgNode::agent("scope-mf2", "B");
+    let c = WfgNode::agent("scope-mf2", "C");
+    let x = WfgNode::agent("scope-mf2", "X");
+
+    // Cycle A <-> B (lamport_ts 1 & 2) plus bystander C waiting Quorum(2) on [A, B, X]
+    // where C -> B has a MUCH higher lamport_ts = 999 and SiblingHandoff priority!
+    let mut g = WaitForGraph::new();
+    g.set_active(x.clone());
+    g.set_waiting(
+        a.clone(),
+        JoinCondition::All,
+        vec![wfg_edge(
+            b.clone(),
+            WaitEdgeKind::ExplicitChild,
+            1,
+            "p1",
+            "p1:1",
+        )],
+    );
+    g.set_waiting(
+        b.clone(),
+        JoinCondition::All,
+        vec![wfg_edge(
+            a.clone(),
+            WaitEdgeKind::ExplicitChild,
+            2,
+            "p1",
+            "p1:2",
+        )],
+    );
+    g.set_waiting(
+        c.clone(),
+        JoinCondition::Quorum { needed: 2 },
+        vec![
+            wfg_edge(a.clone(), WaitEdgeKind::SiblingHandoff, 998, "p9", "p9:998"),
+            wfg_edge(b.clone(), WaitEdgeKind::SiblingHandoff, 999, "p9", "p9:999"),
+            wfg_edge(x.clone(), WaitEdgeKind::SiblingHandoff, 997, "p9", "p9:997"),
+        ],
+    );
+
+    let analysis = g.analyze_deadlocks();
+    assert_eq!(
+        analysis.deadlocked_nodes,
+        BTreeSet::from([a.clone(), b.clone(), c.clone()])
+    );
+
+    let decision = g
+        .select_deadlock_victim(&LeaseAuthority {
+            is_active_writer_lease_holder: true,
+            author_peer: "peer-coord".to_owned(),
+            author_seq: 11,
+        })
+        .expect("must select a cycle edge inside {A, B}");
+    assert_ne!(
+        decision.victim_waiter, c,
+        "MUST-FIX 2: bystander tail edge C -> B must NEVER be chosen as victim"
+    );
+    assert_eq!(decision.victim_waiter, b);
+    assert_eq!(decision.victim_edge.target, a);
+
+    // Pure impossible-quorum chain without any directed cycle fails closed with NoBreakableEdge.
+    let mut g_chain = WaitForGraph::new();
+    g_chain.set_active(x.clone());
+    g_chain.set_waiting(
+        b.clone(),
+        JoinCondition::Quorum { needed: 2 },
+        vec![wfg_edge(x, WaitEdgeKind::ExplicitChild, 1, "p1", "p1:1")],
+    );
+    g_chain.set_waiting(
+        c.clone(),
+        JoinCondition::All,
+        vec![wfg_edge(b, WaitEdgeKind::SiblingHandoff, 2, "p1", "p1:2")],
+    );
+    assert_eq!(
+        g_chain.select_deadlock_victim(&LeaseAuthority {
+            is_active_writer_lease_holder: true,
+            author_peer: "peer-coord".to_owned(),
+            author_seq: 12,
+        }),
+        Err(VictimSelectionError::NoBreakableEdge)
+    );
+}
+
+#[test]
+fn sim_loop_detector_must_fix_3_tree_wide_rewind_counting_and_stage3_consistency() {
+    // Part A: Abandoned sibling branch BranchSummary MUST be counted by rebuild_from_tree
+    // without double-counting active-branch summaries!
+    let mut tree = SessionTree::new();
+    tree.append(SessionEntry {
+        id: EntryId::from("ent-0"),
+        parent_id: None,
+        ts_ms: 1_000,
+        kind: EntryKind::SessionMeta(SessionMeta {
+            session_id: SessionId::from("sess-mf3"),
+            project_key: "epsilon".to_owned(),
+            workspace_path: "/work/epsilon".to_owned(),
+            title: None,
+            model: ModelConfig::new("gemini-4-neon"),
+            created_at_ms: 1_000,
+            head_id: None,
+            swarm_id: None,
+            agent_name: Some("maker".to_owned()),
+            is_reflector: false,
+            direnv_mode: None,
+        }),
+    })
+    .unwrap();
+    tree.append(SessionEntry {
+        id: EntryId::from("ent-bad-1"),
+        parent_id: Some(EntryId::from("ent-0")),
+        ts_ms: 1_010,
+        kind: EntryKind::UserMessage {
+            text: "attempt 1".to_owned(),
+            mode: PromptMode::default(),
+        },
+    })
+    .unwrap();
+    // Rewind #1 back to ent-0 -> creates branch 1 (will later be abandoned)
+    tree.append(SessionEntry {
+        id: EntryId::from("ent-bs-1"),
+        parent_id: Some(EntryId::from("ent-0")),
+        ts_ms: 1_020,
+        kind: EntryKind::BranchSummary {
+            summary: "rewind 1".to_owned(),
+            abandoned_head_id: EntryId::from("ent-bad-1"),
+        },
+    })
+    .unwrap();
+    tree.append(SessionEntry {
+        id: EntryId::from("ent-bad-2"),
+        parent_id: Some(EntryId::from("ent-bs-1")),
+        ts_ms: 1_030,
+        kind: EntryKind::UserMessage {
+            text: "attempt 2".to_owned(),
+            mode: PromptMode::default(),
+        },
+    })
+    .unwrap();
+    // Rewind #2 back to ent-0 -> ent-bs-1 is now on an abandoned sibling branch, while ent-bs-2 is on active_branch!
+    tree.append(SessionEntry {
+        id: EntryId::from("ent-bs-2"),
+        parent_id: Some(EntryId::from("ent-0")),
+        ts_ms: 1_040,
+        kind: EntryKind::BranchSummary {
+            summary: "rewind 2".to_owned(),
+            abandoned_head_id: EntryId::from("ent-bad-2"),
+        },
+    })
+    .unwrap();
+
+    let mut cfg = enforce_config(WorkspaceMode::Inherit);
+    cfg.max_rewinds_per_checkpoint = 2;
+    let mut rebuilt = LoopDetector::rebuild_from_tree(cfg, &tree).expect("rebuild_from_tree");
+    assert_eq!(
+        rebuilt.rewinds_for_checkpoint(&EntryId::from("ent-0")),
+        2,
+        "MUST-FIX 3: rebuild_from_tree MUST count sibling-branch BranchSummary entries without double-counting"
+    );
+    assert_eq!(rebuilt.total_session_rewinds(), 2);
+
+    // Since budget (2/2) is already exhausted across the tree, next loop episode skips Stage 3 -> Stage 4!
+    let sleep_obs = bash_turn(
+        "sleep 10 && epsilon swarm status",
+        "",
+        Some(0),
+        false,
+        None,
+        None,
+    );
+    let _ = rebuilt.observe_turn(&sleep_obs); // streak 1
+    let s1 = rebuilt.observe_turn(&sleep_obs); // Stage 1
+    assert_eq!(s1.stage, InterventionStage::SoftNudge);
+    let s2 = rebuilt.observe_turn(&sleep_obs); // Stage 2
+    assert_eq!(s2.stage, InterventionStage::HypothesisReset);
+    let s4 = rebuilt.observe_turn(&sleep_obs); // skips Stage 3 -> Stage 4!
+    assert_eq!(s4.stage, InterventionStage::EscalateAndHalt);
+    assert!(matches!(
+        s4.action,
+        InterventionAction::EscalateAndHalt { .. }
+    ));
+
+    // Part B: Stage 3 stage/action consistency when k_stage4_turns > 1 (never double-consumes rewind
+    // and never emits EscalateAndHalt while stage == CheckpointRewind!).
+    let mut hold_cfg = enforce_config(WorkspaceMode::Inherit);
+    hold_cfg.k_stage4_turns = 2;
+    hold_cfg.max_rewinds_per_checkpoint = 1;
+    let mut hold = LoopDetector::new(hold_cfg);
+    hold.record_checkpoint(EntryId::from("ent-ckpt-hold"));
+
+    let _ = hold.observe_turn(&sleep_obs); // streak 1
+    let _ = hold.observe_turn(&sleep_obs); // Stage 1
+    let _ = hold.observe_turn(&sleep_obs); // Stage 2
+
+    // Entering Stage 3: consumes rewind once (1/1) and emits CheckpointRewind.
+    let enter_s3 = hold.observe_turn(&sleep_obs);
+    assert_eq!(enter_s3.stage, InterventionStage::CheckpointRewind);
+    assert!(matches!(
+        enter_s3.action,
+        InterventionAction::CheckpointRewind {
+            rewind_attempt: 1,
+            max_rewinds: 1,
+            ..
+        }
+    ));
+    assert_eq!(
+        hold.rewinds_for_checkpoint(&EntryId::from("ent-ckpt-hold")),
+        1
+    );
+
+    // Holding in Stage 3 for turn 2 of k_stage4_turns=2: stage == CheckpointRewind, action == None,
+    // rewind count STILL 1 (NOT double-consumed, NOT mismatched EscalateAndHalt)!
+    let stay_s3 = hold.observe_turn(&sleep_obs);
+    assert_eq!(stay_s3.stage, InterventionStage::CheckpointRewind);
+    assert_eq!(stay_s3.action, InterventionAction::None);
+    assert_eq!(
+        hold.rewinds_for_checkpoint(&EntryId::from("ent-ckpt-hold")),
+        1
+    );
+
+    // Turn 3 in Stage 3 reaches k_stage4_turns=2 -> transitions cleanly to Stage 4 EscalateAndHalt!
+    let enter_s4 = hold.observe_turn(&sleep_obs);
+    assert_eq!(enter_s4.stage, InterventionStage::EscalateAndHalt);
+    assert!(matches!(
+        enter_s4.action,
+        InterventionAction::EscalateAndHalt { .. }
+    ));
+}
+
+#[test]
+fn sim_loop_detector_must_fix_4_composed_pipeline_pagination_has_zero_s5_fp() {
+    // Verify exact range composition for `tail -n +K file | head -n N`
+    assert_eq!(
+        parse_read_intent("tail -n +1 src/big.rs | head -n 100")
+            .unwrap()
+            .range,
+        Some((1, 100))
+    );
+    assert_eq!(
+        parse_read_intent("tail -n +101 src/big.rs | head -n 100")
+            .unwrap()
+            .range,
+        Some((101, 200))
+    );
+    assert_eq!(
+        parse_read_intent("tail -n +201 src/big.rs | head -n 100")
+            .unwrap()
+            .range,
+        Some((201, 300))
+    );
+
+    // Verify exact range composition for `head -n M file | tail -n N`
+    assert_eq!(
+        parse_read_intent("head -n 200 src/big.rs | tail -n 100")
+            .unwrap()
+            .range,
+        Some((101, 200))
+    );
+    assert_eq!(
+        parse_read_intent("head -n 300 src/big.rs | tail -n 100")
+            .unwrap()
+            .range,
+        Some((201, 300))
+    );
+    assert_eq!(
+        parse_read_intent("head -n 400 src/big.rs | tail -n 100")
+            .unwrap()
+            .range,
+        Some((301, 400))
+    );
+
+    // 5 consecutive `tail -n +K | head -n 100` paginated reads -> 0 S5 false positives!
+    let mut det_tail_head = LoopDetector::new(enforce_config(WorkspaceMode::Inherit));
+    for page in 0..5u64 {
+        let start = page * 100 + 1;
+        let eval = det_tail_head.observe_turn(&bash_turn(
+            &format!("tail -n +{start} src/big.rs | head -n 100"),
+            "lines",
+            Some(0),
+            false,
+            None,
+            None,
+        ));
+        assert!(
+            eval.triggered_signal.is_none(),
+            "tail -n +{start} | head -n 100 page {page} must NEVER false-trigger S5"
+        );
+    }
+
+    // 4 consecutive `head -n M | tail -n 100` paginated reads -> 0 S5 false positives!
+    let mut det_head_tail = LoopDetector::new(enforce_config(WorkspaceMode::Inherit));
+    for end in [100u64, 200, 300, 400] {
+        let eval = det_head_tail.observe_turn(&bash_turn(
+            &format!("head -n {end} src/big.rs | tail -n 100"),
+            "lines",
+            Some(0),
+            false,
+            None,
+            None,
+        ));
+        assert!(
+            eval.triggered_signal.is_none(),
+            "head -n {end} | tail -n 100 must NEVER false-trigger S5"
+        );
+    }
+
+    // Sanity: repeating the EXACT same composed slice 3x STILL triggers S5!
+    let mut det_repeat = LoopDetector::new(enforce_config(WorkspaceMode::Inherit));
+    let _ = det_repeat.observe_turn(&bash_turn(
+        "tail -n +101 src/big.rs | head -n 100",
+        "",
+        Some(0),
+        false,
+        None,
+        None,
+    ));
+    let _ = det_repeat.observe_turn(&bash_turn(
+        "tail -n +101 src/big.rs | head -n 100",
+        "",
+        Some(0),
+        false,
+        None,
+        None,
+    ));
+    let eval_rep = det_repeat.observe_turn(&bash_turn(
+        "head -n 200 src/big.rs | tail -n 100",
+        "",
+        Some(0),
+        false,
+        None,
+        None,
+    ));
+    assert_eq!(
+        eval_rep.triggered_signal,
+        Some(LoopSignalKind::ReadOrScrollSpin)
+    );
+}
+
+#[test]
+fn sim_loop_detector_must_fix_5_compound_echo_commands_never_false_trigger_s6() {
+    let mut detector = LoopDetector::new(enforce_config(WorkspaceMode::Inherit));
+
+    let compound_cmds = [
+        r#"echo "=== status ===" && git status"#,
+        r#"echo "step 2"; cargo check"#,
+        "echo \"step 3\"\ngit diff --stat",
+        r#"echo "$(git rev-parse HEAD)""#,
+        "echo `git branch --show-current`",
+    ];
+    for cmd in compound_cmds {
+        let eval = detector.observe_turn(&bash_turn(cmd, "ok", Some(0), false, None, None));
+        assert!(
+            eval.triggered_signal.is_none(),
+            "MUST-FIX 5: compound command `{cmd}` must NEVER false-trigger S6"
+        );
+        assert_eq!(eval.stage, InterventionStage::Observing);
+    }
+
+    // Plain pure no-op turns STILL trigger S6 at k_s6_streak = 3!
+    let mut pure_noop = LoopDetector::new(enforce_config(WorkspaceMode::Inherit));
+    assert!(
+        pure_noop
+            .observe_turn(&bash_turn(
+                r#"echo "just chatting; still noop""#,
+                "ok",
+                Some(0),
+                false,
+                None,
+                None
+            ))
+            .triggered_signal
+            .is_none()
+    );
+    assert!(
+        pure_noop
+            .observe_turn(&bash_turn("true", "", Some(0), false, None, None))
+            .triggered_signal
+            .is_none()
+    );
+    let eval_s6 = pure_noop.observe_turn(&bash_turn(":", "", Some(0), false, None, None));
+    assert_eq!(
+        eval_s6.triggered_signal,
+        Some(LoopSignalKind::NoOpTurnStreak)
+    );
 }

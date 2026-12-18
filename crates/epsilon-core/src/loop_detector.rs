@@ -575,6 +575,11 @@ impl LoopDetector {
     /// (`PR-01`/`PR-02`).
     pub fn rebuild_from_entries(config: LoopDetectorConfig, entries: &[SessionEntry]) -> Self {
         let mut detector = Self::new(config);
+        detector.replay_entries(entries);
+        detector
+    }
+
+    fn replay_entries(&mut self, entries: &[SessionEntry]) {
         let mut idx = 0usize;
         let mut last_prompt_tokens: Option<u64> = None;
 
@@ -582,20 +587,20 @@ impl LoopDetector {
             let entry = &entries[idx];
             match &entry.kind {
                 EntryKind::SessionMeta(_) => {
-                    detector.record_checkpoint(entry.id.clone());
+                    self.record_checkpoint(entry.id.clone());
                     idx += 1;
                 }
                 EntryKind::BranchSummary {
                     abandoned_head_id, ..
                 } => {
                     let target_ckpt = entry.parent_id.as_ref().unwrap_or(abandoned_head_id);
-                    detector.record_committed_rewind(target_ckpt);
+                    self.record_committed_rewind(target_ckpt);
                     idx += 1;
                 }
                 EntryKind::Compaction { .. } => {
                     let pre_tokens = last_prompt_tokens.unwrap_or(0);
                     let post_tokens = find_next_prompt_tokens(&entries[idx + 1..]).unwrap_or(0);
-                    detector.observe_compaction(&CompactionObservation {
+                    self.observe_compaction(&CompactionObservation {
                         entry_id: Some(entry.id.clone()),
                         pre_tokens,
                         post_tokens,
@@ -689,7 +694,7 @@ impl LoopDetector {
                         board_or_card_posted: false,
                         checkpoint_id: None,
                     };
-                    detector.observe_turn(&obs);
+                    self.observe_turn(&obs);
                     idx = j;
                 }
                 _ => {
@@ -697,15 +702,36 @@ impl LoopDetector {
                 }
             }
         }
-
-        detector
     }
 
-    /// Rebuild an identical `LoopDetector` from a `SessionTree`'s active branch (`PR-01`/`PR-02`).
+    /// Rebuild an identical `LoopDetector` from a `SessionTree` (`PR-01`/`PR-02`).
+    ///
+    /// Replays turns and compactions along `tree.active_branch()?` while tallying
+    /// `EntryKind::BranchSummary` rewind budgets across the ENTIRE tree (`tree.entry_ids()`)
+    /// without double-counting active-branch summaries, so abandoned sibling branches can NEVER
+    /// reset `max_rewinds_per_checkpoint` or `max_rewinds_per_session` across restarts (`F3-H3`).
     pub fn rebuild_from_tree(config: LoopDetectorConfig, tree: &SessionTree) -> CoreResult<Self> {
         let branch = tree.active_branch()?;
+        let active_ids: BTreeSet<&EntryId> = branch.iter().map(|entry| &entry.id).collect();
         let owned: Vec<SessionEntry> = branch.into_iter().cloned().collect();
-        Ok(Self::rebuild_from_entries(config, &owned))
+
+        let mut detector = Self::new(config);
+        for id in tree.entry_ids() {
+            if active_ids.contains(id) {
+                continue;
+            }
+            if let Some(entry) = tree.get(id)
+                && let EntryKind::BranchSummary {
+                    abandoned_head_id, ..
+                } = &entry.kind
+            {
+                let target_ckpt = entry.parent_id.as_ref().unwrap_or(abandoned_head_id);
+                detector.record_committed_rewind(target_ckpt);
+            }
+        }
+
+        detector.replay_entries(&owned);
+        Ok(detector)
     }
 
     /// Evaluate a committed compaction boundary (`S4`).
@@ -1337,8 +1363,17 @@ impl LoopDetector {
 
         if self.config.shadow_mode {
             // Advance counterfactual shadow stage ONLY — never mutate live stage or rewind budgets!
-            let next_stage = self.compute_next_stage(self.shadow_stage, self.shadow_turns_at_stage);
-            if next_stage != self.shadow_stage {
+            let prev_stage = self.shadow_stage;
+            let mut next_stage =
+                self.compute_next_stage(self.shadow_stage, self.shadow_turns_at_stage);
+            let entered = next_stage != prev_stage;
+            if entered
+                && next_stage == InterventionStage::CheckpointRewind
+                && self.can_rewind().is_none()
+            {
+                next_stage = InterventionStage::EscalateAndHalt;
+            }
+            if next_stage != prev_stage {
                 self.shadow_stage = next_stage;
                 self.shadow_turns_at_stage = 1;
             } else {
@@ -1347,7 +1382,7 @@ impl LoopDetector {
             self.shadow_active_signal = Some(signal);
 
             let would_action =
-                self.build_action_for_stage(self.shadow_stage, signal, &detail, false);
+                self.build_action_for_stage(self.shadow_stage, signal, &detail, entered, false);
             let obs = CounterfactualObservation {
                 turn_index: now_turn,
                 signal,
@@ -1370,8 +1405,16 @@ impl LoopDetector {
             }
         } else {
             // Enforcement mode: walk graduated ladder Observing -> Stage1 -> Stage2 -> Stage3 -> Stage4.
-            let next_stage = self.compute_next_stage(self.stage, self.turns_at_stage);
-            if next_stage != self.stage {
+            let prev_stage = self.stage;
+            let mut next_stage = self.compute_next_stage(self.stage, self.turns_at_stage);
+            let entered = next_stage != prev_stage;
+            if entered
+                && next_stage == InterventionStage::CheckpointRewind
+                && self.can_rewind().is_none()
+            {
+                next_stage = InterventionStage::EscalateAndHalt;
+            }
+            if next_stage != prev_stage {
                 self.stage = next_stage;
                 self.turns_at_stage = 1;
             } else {
@@ -1382,7 +1425,7 @@ impl LoopDetector {
             self.shadow_turns_at_stage = self.turns_at_stage;
             self.shadow_active_signal = Some(signal);
 
-            let action = self.build_action_for_stage(self.stage, signal, &detail, true);
+            let action = self.build_action_for_stage(self.stage, signal, &detail, entered, true);
             let obs = CounterfactualObservation {
                 turn_index: now_turn,
                 signal,
@@ -1458,6 +1501,7 @@ impl LoopDetector {
         stage: InterventionStage,
         signal: LoopSignalKind,
         detail: &str,
+        entered_stage: bool,
         commit_rewind_budget: bool,
     ) -> InterventionAction {
         match stage {
@@ -1492,8 +1536,14 @@ impl LoopDetector {
                 pin_cli_anchors: signal == LoopSignalKind::CompactionLoop,
             },
             InterventionStage::CheckpointRewind => {
+                // Consume rewind budget and emit CheckpointRewind ONLY on the transition INTO
+                // CheckpointRewind so holding in Stage 3 when `k_stage4_turns > 1` neither
+                // double-consumes rewind budget nor emits a mismatched EscalateAndHalt action.
+                if !entered_stage {
+                    return InterventionAction::None;
+                }
                 let Some((ckpt_ref, ckpt_used)) = self.can_rewind() else {
-                    return self.build_escalate_action(signal, detail);
+                    return InterventionAction::None;
                 };
                 let ckpt = ckpt_ref.clone();
                 let attempt = ckpt_used.saturating_add(1);
@@ -2231,27 +2281,56 @@ pub fn parse_read_intent(command: &str) -> Option<ReadIntent> {
         _ => return None,
     };
 
-    // Apply downstream `sed -n 'A,Bp'` / `head -n N` / `tail -n N` range slicer in a pipeline!
+    // Compose downstream `sed -n 'A,Bp'` / `head -n N` / `tail -n N` / `tail -n +K` range slicers
+    // onto the existing range rather than overwriting (e.g., `tail -n +101 file | head -n 100`
+    // composes to `(101, 200)` and `head -n 200 file | tail -n 100` composes to `(101, 200)`).
     for stage in stages.iter().skip(1) {
         let sbin = basename_str(&stage[0]);
         if sbin == "sed" {
-            if let Some(range) = extract_sed_range(stage) {
-                intent.range = Some(range);
+            if let Some((a, b)) = extract_sed_range(stage) {
+                intent.range = Some(match intent.range {
+                    Some((lo, hi)) => {
+                        let new_lo = lo.saturating_add(a.saturating_sub(1)).min(hi);
+                        let new_hi = if b == u64::MAX {
+                            hi
+                        } else {
+                            lo.saturating_add(b.saturating_sub(1)).min(hi)
+                        };
+                        (new_lo, new_hi)
+                    }
+                    None => (a, b),
+                });
             }
         } else if sbin == "head" {
             if let Some(n) = extract_n_flag(stage) {
-                intent.range = Some((1, n));
+                let count = n.max(1);
+                intent.range = Some(match intent.range {
+                    Some((lo, hi)) => (lo, lo.saturating_add(count.saturating_sub(1)).min(hi)),
+                    None => (1, count),
+                });
             }
         } else if sbin == "tail"
             && let Some(arg) = extract_tail_n_raw(stage)
         {
             if let Some(start) = arg.strip_prefix('+').and_then(|v| v.parse::<u64>().ok()) {
-                intent.range = Some((start, u64::MAX));
-            } else if let Ok(n) = arg.parse::<u64>() {
-                intent.query = Some(match &intent.query {
-                    Some(q) => format!("{q}|tail:{n}"),
-                    None => format!("tail:{n}"),
+                let offset = start.saturating_sub(1);
+                intent.range = Some(match intent.range {
+                    Some((lo, hi)) => (lo.saturating_add(offset).min(hi), hi),
+                    None => (start.max(1), u64::MAX),
                 });
+            } else if let Ok(n) = arg.parse::<u64>() {
+                match intent.range {
+                    Some((lo, hi)) if hi < u64::MAX && n > 0 => {
+                        let new_lo = hi.saturating_sub(n.saturating_sub(1)).max(lo);
+                        intent.range = Some((new_lo, hi));
+                    }
+                    _ => {
+                        intent.query = Some(match &intent.query {
+                            Some(q) => format!("{q}|tail:{n}"),
+                            None => format!("tail:{n}"),
+                        });
+                    }
+                }
             }
         }
     }
@@ -2434,12 +2513,37 @@ fn is_noop_turn(obs: &TurnObservation, has_productive_cmd: bool) -> bool {
     false
 }
 
+fn has_unquoted_shell_compound_or_subst(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if !in_single => {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            // Command substitution executes even inside double quotes.
+            b'$' if !in_single && i + 1 < bytes.len() && bytes[i + 1] == b'(' => return true,
+            b'`' if !in_single => return true,
+            // Unquoted compound separators / pipelines / background / newlines.
+            b';' | b'&' | b'|' | b'\n' if !in_single && !in_double => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_pure_noop_bash(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.contains('|') || has_file_output_redirect(trimmed) {
+    if has_unquoted_shell_compound_or_subst(trimmed) || has_file_output_redirect(trimmed) {
         return false;
     }
     let tokens = split_simple_shell_tokens(trimmed);
