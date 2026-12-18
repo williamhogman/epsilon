@@ -1,6 +1,6 @@
 //! Portable stock `git worktree` backend implementation (ADR 0008).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -396,6 +396,11 @@ impl WorkspaceBackend for GitWorktreeBackend {
             .await
             .unwrap_or_else(|_| wt_path.to_path_buf());
         let wt_str = path_to_string(&abs_wt_path)?;
+
+        // PR-09 has already verified the worktree is clean (or `force` was explicitly passed).
+        // Unlink any recorded live hydrated symlinks first so `git worktree remove` succeeds
+        // cleanly without `--force` and without ever touching main repo targets or `.git/info/exclude`.
+        crate::hydrate::unlink_recorded_hydrated_symlinks(&self.git_bin, wt_path).await?;
 
         let mut args = vec!["worktree", "remove"];
         if force {
@@ -960,7 +965,20 @@ pub(crate) async fn git_dirty_status_with_extra_refs(
         &["status", "--porcelain=v1", "-uall", "-z"],
     )
     .await?;
-    let uncommitted_files = parse_porcelain_v1_z(&status_bytes)?;
+    let parsed_entries = parse_porcelain_v1_z_with_kind(&status_bytes)?;
+    let hydrated_symlinks = crate::hydrate::read_hydrated_symlinks(git_bin, wt_path).await;
+    let uncommitted_files: Vec<String> = parsed_entries
+        .into_iter()
+        .filter(|(path, is_untracked)| {
+            !(*is_untracked
+                && crate::hydrate::is_recorded_live_hydrated_symlink(
+                    wt_path,
+                    path,
+                    &hydrated_symlinks,
+                ))
+        })
+        .map(|(path, _)| path)
+        .collect();
 
     let linked = is_linked_worktree(git_bin, wt_path).await?;
     let recorded_base = read_base_ref(git_bin, wt_path).await?;
@@ -1140,8 +1158,16 @@ pub(crate) async fn salvage_worktree_to(
 }
 
 /// Parse `git status --porcelain=v1 -uall -z` output into sorted, unique relative paths.
+#[cfg(test)]
 pub(crate) fn parse_porcelain_v1_z(bytes: &[u8]) -> CoreResult<Vec<String>> {
-    let mut paths = BTreeSet::new();
+    Ok(parse_porcelain_v1_z_with_kind(bytes)?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
+}
+
+fn parse_porcelain_v1_z_with_kind(bytes: &[u8]) -> CoreResult<Vec<(String, bool)>> {
+    let mut paths: BTreeMap<String, bool> = BTreeMap::new();
     let records: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
     let mut idx = 0;
 
@@ -1160,10 +1186,15 @@ pub(crate) fn parse_porcelain_v1_z(bytes: &[u8]) -> CoreResult<Vec<String>> {
 
         let x = rec[0];
         let y = rec[1];
+        let is_untracked = x == b'?' && y == b'?';
         let path_str = std::str::from_utf8(&rec[3..]).map_err(|err| {
             CoreError::Workspace(format!("non-UTF-8 path in git status output: {err}"))
         })?;
-        paths.insert(path_str.to_owned());
+        // If a path appears both tracked/staged and untracked, treat as NOT purely untracked.
+        paths
+            .entry(path_str.to_owned())
+            .and_modify(|prev| *prev &= is_untracked)
+            .or_insert(is_untracked);
 
         // In porcelain v1 -z, renames ('R') and copies ('C') are followed by an extra NUL-terminated orig path.
         if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {

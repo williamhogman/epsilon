@@ -12,10 +12,13 @@
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use epsilon_core::{CoreError, CoreResult};
 use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tracing::{debug, warn};
 
@@ -35,6 +38,21 @@ pub const NON_COW_DIR_COPY_CAP_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Bounded per-command timeout for optional `setup` hooks in `.epsilon/worktree.{toml,json}`.
 pub const SETUP_COMMAND_TIMEOUT_SECS: u64 = 60;
+
+/// Per-stream RAM cap (64 KiB) when draining stdout/stderr of `setup` hooks so a chatty hook
+/// cannot OOM the daemon.
+const SETUP_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+
+/// Grace window between `SIGTERM` and `SIGKILL` when reaping a timed-out `setup` process group.
+#[cfg(unix)]
+const SETUP_KILL_GRACE_MS: u64 = 200;
+
+/// Per-worktree metadata file stored inside `<worktree-gitdir>/epsilon-hydrated-symlinks`
+/// recording gitignored symlinks created by hydration so `PR-09` stays clean without ever
+/// mutating `<git-common-dir>/info/exclude`.
+pub const HYDRATED_SYMLINKS_METADATA_FILE: &str = "epsilon-hydrated-symlinks";
+
+static HYDRATED_META_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Declarative worktree hydration config parsed from `.epsilon/worktree.toml` or
 /// `.epsilon/worktree.json`.
@@ -148,6 +166,7 @@ pub async fn hydrate_worktree(
             .await?;
         }
 
+        let mut newly_recorded_symlinks = Vec::new();
         for raw_rel in &cfg.symlink {
             let rel_path = validate_hydration_rel_path(raw_rel)?;
             let rel_str = path_to_posix_str(&rel_path)?;
@@ -175,15 +194,12 @@ pub async fn hydrate_worktree(
                 &mut report,
             )
             .await?;
-            if symlinked_now {
-                ensure_gitignored_symlink_excluded(
-                    git_bin,
-                    &canonical_main,
-                    &canonical_wt,
-                    &rel_str,
-                )
-                .await?;
+            if symlinked_now && is_git_ignored(git_bin, &canonical_main, &rel_str).await? {
+                newly_recorded_symlinks.push(rel_str);
             }
+        }
+        if !newly_recorded_symlinks.is_empty() {
+            record_hydrated_symlinks(git_bin, &canonical_wt, &newly_recorded_symlinks).await?;
         }
 
         for setup_cmd in &cfg.setup {
@@ -293,22 +309,22 @@ async fn read_repo_config_file(
     file_path: &Path,
 ) -> CoreResult<Option<String>> {
     match tokio::fs::symlink_metadata(file_path).await {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                let resolved = tokio::fs::canonicalize(file_path).await.map_err(|err| {
-                    CoreError::Workspace(format!(
-                        "resolve config symlink '{}': {err}",
-                        file_path.display()
-                    ))
-                })?;
-                if !resolved.starts_with(canonical_main) {
-                    return Err(CoreError::Workspace(format!(
-                        "refusing to read config symlink '{}' escaping repository root",
-                        file_path.display()
-                    )));
-                }
+        Ok(_) => {
+            // Unconditionally canonicalize even when the leaf is a regular file so an escaping
+            // parent-directory symlink (e.g. `<repo>/.epsilon -> /tmp/outside`) fails closed.
+            let resolved = tokio::fs::canonicalize(file_path).await.map_err(|err| {
+                CoreError::Workspace(format!(
+                    "resolve hydration config '{}': {err}",
+                    file_path.display()
+                ))
+            })?;
+            if !resolved.starts_with(canonical_main) {
+                return Err(CoreError::Workspace(format!(
+                    "refusing to read hydration config '{}': resolved path escapes repository root",
+                    file_path.display()
+                )));
             }
-            let content = tokio::fs::read_to_string(file_path).await.map_err(|err| {
+            let content = tokio::fs::read_to_string(&resolved).await.map_err(|err| {
                 CoreError::Io(format!(
                     "read hydration config '{}': {err}",
                     file_path.display()
@@ -640,20 +656,41 @@ fn matches_include_rules(rules: &[IncludeRule], rel_path: &str, is_dir: bool) ->
     let mut matched = false;
     for rule in rules {
         let hit = if rule.dir_only {
-            if is_dir && rule_path_matches(rule, rel_path) {
-                true
-            } else {
-                // Also match files inside a matched directory pattern.
-                ancestor_dir_matches(rule, rel_path)
-            }
+            (is_dir && rule_path_matches(rule, rel_path)) || ancestor_dir_matches(rule, rel_path)
         } else {
-            rule_path_matches(rule, rel_path)
+            rule_path_matches(rule, rel_path) || ancestor_dir_matches(rule, rel_path)
         };
         if hit {
             matched = !rule.negated;
         }
     }
     matched
+}
+
+fn has_negated_rule_affecting_dir(rules: &[IncludeRule], dir_rel: &str) -> bool {
+    let dir_prefix = format!("{dir_rel}/");
+    for rule in rules {
+        if !rule.negated {
+            continue;
+        }
+        if !rule.anchored {
+            return true;
+        }
+        if rule.pattern.starts_with("**/")
+            || rule.pattern == "**"
+            || rule.pattern.starts_with(&dir_prefix)
+            || rule.pattern.contains('*')
+        {
+            if let Some(first_seg) = rule.pattern.split('/').next()
+                && first_seg != "**"
+                && !glob_match_segment(first_seg, dir_rel.split('/').next().unwrap_or(dir_rel))
+            {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
 }
 
 fn ancestor_dir_matches(rule: &IncludeRule, rel_path: &str) -> bool {
@@ -790,7 +827,13 @@ async fn enumerate_worktreeinclude_candidates(
             continue;
         }
         if matches_include_rules(rules, rel, is_dir) {
-            matched.insert(rel.to_owned());
+            // When a negated (`!`) rule could exclude files inside a matched directory, descend
+            // into per-file candidates instead of bulk-copying the entire directory.
+            if is_dir && has_negated_rule_affecting_dir(rules, rel) {
+                dirs_to_descend.push(rel.to_owned());
+            } else {
+                matched.insert(rel.to_owned());
+            }
         } else if is_dir && could_match_nested_inside_dir(rules, rel) {
             dirs_to_descend.push(rel.to_owned());
         }
@@ -883,89 +926,164 @@ async fn is_git_ignored(git_bin: &Path, repo_dir: &Path, rel_str: &str) -> CoreR
     Ok(status.success())
 }
 
-/// When `.gitignore` uses a trailing-slash directory rule (e.g. `.venv/`, `node_modules/`), git
-/// ignores the real directory in `main_repo_root` (`S_IFDIR`) but NOT a symlink (`S_IFLNK`) of the
-/// same name in a linked worktree, which would falsely dirty `git status` under `PR-09`.
-///
-/// Whenever `rel_str` is already gitignored in `main_repo_root` but NOT yet ignored as a symlink
-/// in `worktree_path`, idempotently add `/<rel_str>` to `<git-common-dir>/info/exclude` without
-/// touching tracked `.gitignore`.
-async fn ensure_gitignored_symlink_excluded(
-    git_bin: &Path,
-    canonical_main: &Path,
-    canonical_wt: &Path,
-    rel_str: &str,
-) -> CoreResult<()> {
-    if !is_git_ignored(git_bin, canonical_main, rel_str).await? {
-        return Ok(());
-    }
-    if is_git_ignored(git_bin, canonical_wt, rel_str).await? {
-        return Ok(());
-    }
-
+async fn resolve_worktree_git_dir(git_bin: &Path, wt_path: &Path) -> Option<PathBuf> {
     let out = Command::new(git_bin)
-        .current_dir(canonical_wt)
-        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(wt_path)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["rev-parse", "--git-dir"])
         .output()
         .await
-        .map_err(|err| {
-            CoreError::Workspace(format!("spawn git rev-parse --git-common-dir: {err}"))
-        })?;
+        .ok()?;
     if !out.status.success() {
-        return Ok(());
+        return None;
     }
-    let common_raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if common_raw.is_empty() {
-        return Ok(());
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if raw.is_empty() {
+        return None;
     }
-    let common_dir = {
-        let p = PathBuf::from(&common_raw);
-        if p.is_absolute() {
-            p
-        } else {
-            canonical_wt.join(p)
-        }
+    let p = PathBuf::from(&raw);
+    Some(if p.is_absolute() { p } else { wt_path.join(p) })
+}
+
+/// Atomically record hydrated gitignored symlink paths inside this worktree's private
+/// `<worktree-gitdir>/epsilon-hydrated-symlinks` metadata file (temp+rename, zero shared
+/// `<git-common-dir>/info/exclude` mutation).
+async fn record_hydrated_symlinks(
+    git_bin: &Path,
+    canonical_wt: &Path,
+    new_paths: &[String],
+) -> CoreResult<()> {
+    let Some(git_dir) = resolve_worktree_git_dir(git_bin, canonical_wt).await else {
+        return Ok(());
     };
-    let info_dir = common_dir.join("info");
-    let exclude_path = info_dir.join("exclude");
-    let rule = format!("/{rel_str}");
+    let meta_path = git_dir.join(HYDRATED_SYMLINKS_METADATA_FILE);
+    let added: Vec<String> = new_paths.to_vec();
 
     tokio::task::spawn_blocking(move || -> CoreResult<()> {
-        std::fs::create_dir_all(&info_dir).map_err(|err| {
-            CoreError::Io(format!(
-                "create git info dir '{}': {err}",
-                info_dir.display()
-            ))
-        })?;
-        let existing = match std::fs::read_to_string(&exclude_path) {
-            Ok(s) => s,
-            Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+        let mut entries = BTreeSet::new();
+        match std::fs::read_to_string(&meta_path) {
+            Ok(existing) => {
+                for line in existing.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && validate_hydration_rel_path(trimmed).is_ok() {
+                        entries.insert(trimmed.to_owned());
+                    }
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(CoreError::Io(format!(
-                    "read git info/exclude '{}': {err}",
-                    exclude_path.display()
+                    "read hydrated symlinks metadata '{}': {err}",
+                    meta_path.display()
                 )));
             }
-        };
-        if existing.lines().any(|line| line.trim() == rule) {
-            return Ok(());
         }
-        let mut updated = existing;
-        if !updated.is_empty() && !updated.ends_with('\n') {
-            updated.push('\n');
+        for path in added {
+            entries.insert(path);
         }
-        updated.push_str(&rule);
-        updated.push('\n');
-        std::fs::write(&exclude_path, updated).map_err(|err| {
+
+        let mut payload = String::new();
+        for entry in &entries {
+            payload.push_str(entry);
+            payload.push('\n');
+        }
+
+        let seq = HYDRATED_META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = git_dir.join(format!(
+            ".{HYDRATED_SYMLINKS_METADATA_FILE}.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, payload.as_bytes()).map_err(|err| {
             CoreError::Io(format!(
-                "write git info/exclude '{}': {err}",
-                exclude_path.display()
+                "write temp hydrated symlinks metadata '{}': {err}",
+                tmp_path.display()
             ))
         })?;
+        if let Err(err) = std::fs::rename(&tmp_path, &meta_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CoreError::Io(format!(
+                "atomically rename hydrated symlinks metadata '{}' -> '{}': {err}",
+                tmp_path.display(),
+                meta_path.display()
+            )));
+        }
         Ok(())
     })
     .await
-    .map_err(|err| CoreError::Io(format!("join git info/exclude task: {err}")))?
+    .map_err(|err| CoreError::Io(format!("join hydrated symlinks metadata task: {err}")))?
+}
+
+/// Read the per-worktree recorded hydrated gitignored symlink paths from
+/// `<worktree-gitdir>/epsilon-hydrated-symlinks`. Returns an empty set if absent.
+pub(crate) async fn read_hydrated_symlinks(git_bin: &Path, wt_path: &Path) -> BTreeSet<String> {
+    let Some(git_dir) = resolve_worktree_git_dir(git_bin, wt_path).await else {
+        return BTreeSet::new();
+    };
+    let meta_path = git_dir.join(HYDRATED_SYMLINKS_METADATA_FILE);
+    let Ok(raw) = tokio::fs::read_to_string(&meta_path).await else {
+        return BTreeSet::new();
+    };
+    let mut set = BTreeSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && validate_hydration_rel_path(trimmed).is_ok() {
+            set.insert(trimmed.to_owned());
+        }
+    }
+    set
+}
+
+/// Return `true` ONLY when `rel` is recorded in this worktree's hydrated-symlinks metadata AND
+/// `<wt_path>/<rel>` is STILL a symlink (`S_IFLNK`). If an agent replaced the symlink with a
+/// regular file or directory, returns `false` so `PR-09` fails closed as dirty.
+pub(crate) fn is_recorded_live_hydrated_symlink(
+    wt_path: &Path,
+    rel: &str,
+    recorded: &BTreeSet<String>,
+) -> bool {
+    if !recorded.contains(rel) {
+        return false;
+    }
+    let Ok(rel_path) = validate_hydration_rel_path(rel) else {
+        return false;
+    };
+    let candidate = wt_path.join(rel_path);
+    std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Unlink verified live hydrated symlinks recorded in `<worktree-gitdir>/epsilon-hydrated-symlinks`
+/// right before `git worktree remove` (strictly AFTER `PR-09` dirty verification has passed) so
+/// git removes the clean worktree without `--force` and without ever touching main repo targets.
+pub(crate) async fn unlink_recorded_hydrated_symlinks(
+    git_bin: &Path,
+    wt_path: &Path,
+) -> CoreResult<()> {
+    let recorded = read_hydrated_symlinks(git_bin, wt_path).await;
+    if recorded.is_empty() {
+        return Ok(());
+    }
+    let wt_owned = wt_path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> CoreResult<()> {
+        for rel in recorded {
+            let Ok(rel_path) = validate_hydration_rel_path(&rel) else {
+                continue;
+            };
+            let target = wt_owned.join(rel_path);
+            if let Ok(meta) = std::fs::symlink_metadata(&target)
+                && meta.file_type().is_symlink()
+            {
+                std::fs::remove_file(&target).map_err(|err| {
+                    CoreError::Io(format!(
+                        "unlink hydrated symlink '{}': {err}",
+                        target.display()
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| CoreError::Io(format!("join unlink hydrated symlinks task: {err}")))?
 }
 
 fn source_exists_inside_root(canonical_main: &Path, rel: &Path) -> CoreResult<bool> {
@@ -1315,6 +1433,56 @@ async fn apply_symlink(
     }
 }
 
+fn spawn_bounded_reader<R>(mut reader: R, cap_bytes: usize) -> tokio::task::JoinHandle<Vec<u8>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured.len() < cap_bytes {
+                        let remaining = cap_bytes - captured.len();
+                        let take = n.min(remaining);
+                        captured.extend_from_slice(&buf[..take]);
+                    }
+                }
+            }
+        }
+        captured
+    })
+}
+
+#[cfg(unix)]
+async fn terminate_setup_process_group(pgid: i32, grace_ms: u64) {
+    if pgid <= 0 {
+        return;
+    }
+    // SAFETY: `-pgid` targets the isolated process group created with `cmd.process_group(0)`.
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGTERM);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
+    while tokio::time::Instant::now() < deadline {
+        // SAFETY: signal 0 probes whether any process remains in process group `-pgid`.
+        let rc = unsafe { libc::kill(-pgid, 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // SAFETY: escalate to SIGKILL for the entire process group so zero grandchildren survive.
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
 async fn run_setup_command(
     setup_cmd: &str,
     canonical_main: &Path,
@@ -1330,16 +1498,54 @@ async fn run_setup_command(
         .env("EPSILON_ROOT_PATH", canonical_main)
         .env("EPSILON_WORKSPACE_PATH", canonical_wt)
         .env("EPSILON_WORKTREE_NAME", worker_name)
-        .kill_on_drop(true);
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(false);
 
-    match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(Ok(out)) => {
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let msg = format!("failed to spawn worktree setup command `{setup_cmd}`: {err}");
+            warn!(worker = worker_name, "{msg}");
+            report.warnings.push(msg);
+            return;
+        }
+    };
+
+    #[cfg(unix)]
+    let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
+
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|out| spawn_bounded_reader(out, SETUP_OUTPUT_CAP_BYTES));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|err| spawn_bounded_reader(err, SETUP_OUTPUT_CAP_BYTES));
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
             report.setup_ran += 1;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr_bytes = if let Some(task) = stderr_task {
+                match tokio::time::timeout(Duration::from_secs(1), task).await {
+                    Ok(Ok(bytes)) => bytes,
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            if let Some(task) = stdout_task {
+                let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+            }
+            if !status.success() {
+                let stderr = String::from_utf8_lossy(&stderr_bytes);
                 let msg = format!(
-                    "worktree setup command `{setup_cmd}` failed ({}): {}",
-                    out.status,
+                    "worktree setup command `{setup_cmd}` failed ({status}): {}",
                     stderr.trim()
                 );
                 warn!(worker = worker_name, "{msg}");
@@ -1347,14 +1553,37 @@ async fn run_setup_command(
             }
         }
         Ok(Err(err)) => {
-            let msg = format!("failed to spawn worktree setup command `{setup_cmd}`: {err}");
+            if let Some(task) = stdout_task {
+                task.abort();
+            }
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            let msg = format!("failed waiting on worktree setup command `{setup_cmd}`: {err}");
             warn!(worker = worker_name, "{msg}");
             report.warnings.push(msg);
         }
         Err(_) => {
+            #[cfg(unix)]
+            if let Some(pgid) = pgid {
+                terminate_setup_process_group(pgid, SETUP_KILL_GRACE_MS).await;
+            } else {
+                let _ = child.start_kill();
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = child.start_kill();
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            if let Some(task) = stdout_task {
+                task.abort();
+            }
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
             let msg = format!(
-                "worktree setup command `{setup_cmd}` timed out after {}s",
-                timeout.as_secs()
+                "worktree setup command `{setup_cmd}` timed out after {}ms",
+                timeout.as_millis()
             );
             warn!(worker = worker_name, "{msg}");
             report.warnings.push(msg);
@@ -1581,12 +1810,47 @@ setup = ["printf '%s|%s' \"$EPSILON_WORKTREE_NAME\" \"$EPSILON_ROOT_PATH\" > .en
             format!("worker-toml|{}", canonical_repo.display())
         );
 
+        let info_exclude_path = repo.join(".git/info/exclude");
+        let info_exclude_after = std::fs::read_to_string(&info_exclude_path).unwrap_or_default();
+        assert!(
+            !info_exclude_after.contains("/.venv"),
+            "MUST-1: main repo .git/info/exclude must NEVER be mutated: {info_exclude_after:?}"
+        );
+
         // CRITICAL PR-09 SAFETY: gitignored symlink + copied .env do NOT make git status dirty!
         let dirty = backend.is_dirty(&handle).await.expect("check dirty");
         assert!(
             !dirty.is_dirty,
             "gitignored symlink and .env must not dirty worktree: {dirty:?}"
         );
+
+        // MUST-1 SAFETY: if an agent deletes the hydrated symlink and writes a real file at `.venv`,
+        // `PR-09` MUST immediately report dirty and refuse non-force remove!
+        std::fs::remove_file(wt.join(".venv")).expect("unlink .venv symlink");
+        std::fs::write(wt.join(".venv"), "real agent file content\n").expect("write real .venv");
+        let dirty_after_replace = backend
+            .is_dirty(&handle)
+            .await
+            .expect("check dirty after replace");
+        assert!(
+            dirty_after_replace.is_dirty,
+            "replacing hydrated symlink with regular file MUST make is_dirty=true"
+        );
+        assert!(
+            dirty_after_replace
+                .uncommitted_files
+                .contains(&".venv".to_owned()),
+            "expected .venv in uncommitted_files: {dirty_after_replace:?}"
+        );
+        assert!(matches!(
+            backend.remove(&handle, false).await,
+            Err(CoreError::DirtyWorkspace { .. })
+        ));
+
+        // Restore the symlink and verify clean remove preserves main repo `.venv` untouched.
+        std::fs::remove_file(wt.join(".venv")).expect("remove regular .venv");
+        std::os::unix::fs::symlink(canonical_repo.join(".venv"), wt.join(".venv"))
+            .expect("restore .venv symlink");
 
         // CRITICAL PR-09 SAFETY: `remove()` removes ONLY the symlink and NEVER deletes main repo `.venv`!
         backend
@@ -1601,6 +1865,122 @@ setup = ["printf '%s|%s' \"$EPSILON_WORKTREE_NAME\" \"$EPSILON_ROOT_PATH\" > .en
         assert_eq!(
             std::fs::read_to_string(repo.join(".venv/bin/python")).unwrap(),
             "#!/bin/sh\necho venv-ok\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn worktreeinclude_respects_negated_rules_inside_ignored_directories() {
+        let base = temp_test_dir("negated");
+        let repo = base.join("repo");
+        init_test_repo(&repo).await;
+
+        std::fs::write(
+            repo.join(".worktreeinclude"),
+            "secrets/\n!secrets/prod.key\n",
+        )
+        .expect("write .worktreeinclude with negation");
+        std::fs::create_dir_all(repo.join("secrets")).expect("mkdir secrets");
+        std::fs::write(repo.join("secrets/dev.key"), "DEV_SECRET\n").expect("write dev.key");
+        std::fs::write(repo.join("secrets/prod.key"), "PROD_SECRET\n").expect("write prod.key");
+
+        let backend = GitWorktreeBackend::new()
+            .with_worktree_root(WorktreeRoot::Directory(base.join("worktrees")));
+        let handle = backend
+            .create(
+                repo.to_str().unwrap(),
+                "worker-neg",
+                WorkspaceMode::Worktree,
+            )
+            .await
+            .expect("create hydrated worktree");
+
+        let wt = Path::new(&handle.path);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("secrets/dev.key")).expect("dev.key copied"),
+            "DEV_SECRET\n"
+        );
+        assert!(
+            !wt.join("secrets/prod.key").exists(),
+            "MUST-4: negated `!secrets/prod.key` must NOT be copied"
+        );
+
+        backend.remove(&handle, false).await.expect("clean remove");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parent_directory_symlink_for_dot_epsilon_fails_closed() {
+        let base = temp_test_dir("parent-symlink");
+        let repo = base.join("repo");
+        let wt = base.join("wt");
+        let outside_eps = base.join("outside-eps");
+        init_test_repo(&repo).await;
+        std::fs::create_dir_all(&wt).expect("mkdir wt");
+        std::fs::create_dir_all(&outside_eps).expect("mkdir outside-eps");
+        std::fs::write(outside_eps.join("worktree.toml"), "copy = [\".env\"]\n")
+            .expect("write outside worktree.toml");
+
+        // Plant `<repo>/.epsilon -> outside-eps` so the leaf `worktree.toml` is a regular file
+        // but its parent directory escapes the repository root.
+        std::os::unix::fs::symlink(&outside_eps, repo.join(".epsilon"))
+            .expect("plant .epsilon symlink");
+
+        let err = hydrate_worktree(Path::new("git"), &repo, &wt, "w-parent")
+            .await
+            .expect_err("MUST-3: escaping parent .epsilon symlink must fail closed");
+        assert!(err.to_string().contains("escapes"), "err={err}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_setup_hook_terminates_entire_process_group_leaving_zero_orphans() {
+        let base = temp_test_dir("setup-pgid");
+        let repo = base.join("repo");
+        let wt = base.join("wt");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        std::fs::create_dir_all(&wt).expect("mkdir wt");
+
+        let mut report = HydrationReport::default();
+        run_setup_command(
+            "sleep 60 & echo $! > grandchild.pid; wait",
+            &repo,
+            &wt,
+            "w-timeout",
+            Duration::from_millis(300),
+            &mut report,
+        )
+        .await;
+
+        assert!(
+            report.warnings.iter().any(|w| w.contains("timed out")),
+            "expected timeout warning: {:?}",
+            report.warnings
+        );
+
+        let pid_str = std::fs::read_to_string(wt.join("grandchild.pid"))
+            .expect("grandchild.pid written before timeout");
+        let grandchild_pid: i32 = pid_str.trim().parse().expect("parse grandchild pid");
+        assert!(grandchild_pid > 0);
+
+        // Poll briefly for kernel reaping and confirm grandchild is dead (`ESRCH`).
+        let mut alive = true;
+        for _ in 0..20 {
+            // SAFETY: signal 0 only probes PID liveness.
+            let rc = unsafe { libc::kill(grandchild_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !alive,
+            "MUST-2: grandchild pid {grandchild_pid} survived setup timeout as an orphan!"
         );
 
         let _ = std::fs::remove_dir_all(&base);

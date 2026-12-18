@@ -696,15 +696,59 @@ impl OutputCapture {
     }
 
     fn tail_and_spill(&self) -> (String, bool, Option<String>) {
+        self.tail_and_spill_with_suffix(None)
+    }
+
+    /// Return the bounded output strictly within `self.tail_max_bytes`, reserving space up front
+    /// for an optional diagnostic `suffix` (e.g. POSIX signal footer) so appending the footer
+    /// NEVER exceeds `tail_max_bytes` or triggers double-truncation in `AgentLoop::execute_bash`.
+    fn tail_and_spill_with_suffix(&self, suffix: Option<&str>) -> (String, bool, Option<String>) {
         let log_path = if self.spilled {
             self.log_path.clone()
         } else {
             None
         };
+        let suffix_str = suffix.unwrap_or("");
+        let append_suffix = |buf: &mut String| {
+            if !suffix_str.is_empty() {
+                if !buf.is_empty() && !buf.ends_with('\n') {
+                    buf.push('\n');
+                }
+                buf.push_str(suffix_str);
+            }
+        };
 
-        if self.total_bytes <= self.tail_max_bytes && !self.truncated {
-            return (self.tail_buf.clone(), false, log_path);
+        let sep_len = usize::from(
+            !suffix_str.is_empty() && !self.tail_buf.is_empty() && !self.tail_buf.ends_with('\n'),
+        );
+        let untruncated_len = self
+            .tail_buf
+            .len()
+            .saturating_add(sep_len)
+            .saturating_add(suffix_str.len());
+
+        if self.total_bytes <= self.tail_max_bytes
+            && !self.truncated
+            && untruncated_len <= self.tail_max_bytes
+        {
+            let mut out = self.tail_buf.clone();
+            append_suffix(&mut out);
+            debug_assert!(out.len() <= self.tail_max_bytes);
+            return (out, false, log_path);
         }
+
+        if suffix_str.len() >= self.tail_max_bytes {
+            let (bounded_suffix, _) = truncate_tail_utf8(suffix_str, self.tail_max_bytes);
+            return (bounded_suffix.to_owned(), true, log_path);
+        }
+
+        // Reserve suffix + worst-case 1-byte newline separator inside `self.tail_max_bytes`.
+        let reserved_suffix = if suffix_str.is_empty() {
+            0
+        } else {
+            suffix_str.len().saturating_add(1)
+        };
+        let body_max_bytes = self.tail_max_bytes.saturating_sub(reserved_suffix);
 
         let format_marker = |omitted: usize| -> String {
             match log_path.as_deref() {
@@ -714,12 +758,15 @@ impl OutputCapture {
         };
 
         let max_marker_len = format_marker(self.total_bytes).len();
-        if self.tail_max_bytes <= max_marker_len {
-            let (tail, _) = truncate_tail_utf8(&self.tail_buf, self.tail_max_bytes);
-            return (tail.to_owned(), true, log_path);
+        if body_max_bytes <= max_marker_len {
+            let (tail, _) = truncate_tail_utf8(&self.tail_buf, body_max_bytes);
+            let mut out = tail.to_owned();
+            append_suffix(&mut out);
+            debug_assert!(out.len() <= self.tail_max_bytes);
+            return (out, true, log_path);
         }
 
-        let content_budget = self.tail_max_bytes - max_marker_len;
+        let content_budget = body_max_bytes - max_marker_len;
         let head_budget = (content_budget / 4).min(self.head_buf.len());
         let tail_budget = content_budget - head_budget;
 
@@ -763,16 +810,21 @@ impl OutputCapture {
             || kept_tail_len == 0
             || head_end.saturating_add(kept_tail_len) >= self.total_bytes
         {
-            let (tail, _) = truncate_tail_utf8(&self.tail_buf, self.tail_max_bytes);
-            return (tail.to_owned(), true, log_path);
+            let (tail, _) = truncate_tail_utf8(&self.tail_buf, body_max_bytes);
+            let mut out = tail.to_owned();
+            append_suffix(&mut out);
+            debug_assert!(out.len() <= self.tail_max_bytes);
+            return (out, true, log_path);
         }
 
         let omitted = self.total_bytes - head_end - kept_tail_len;
         let marker = format_marker(omitted);
-        let mut out = String::with_capacity(head_end + marker.len() + kept_tail_len);
+        let mut out =
+            String::with_capacity(head_end + marker.len() + kept_tail_len + reserved_suffix);
         out.push_str(&self.head_buf[..head_end]);
         out.push_str(&marker);
         out.push_str(&self.tail_buf[tail_start..]);
+        append_suffix(&mut out);
         debug_assert!(out.len() <= self.tail_max_bytes);
         (out, true, log_path)
     }
@@ -1550,22 +1602,19 @@ impl ProcessRunner for OsProcessRunner {
                 let exit_status = status_res
                     .map_err(|err| CoreError::Process(format!("wait bash child: {err}")))?;
                 let (code, sig_opt) = exit_status_code_and_signal(&exit_status);
-                let (mut tail_output, truncated, spilled_log_path) = {
-                    let cap = capture.lock().await;
-                    cap.tail_and_spill()
-                };
-
-                if !was_cancelled && let Some(sig) = sig_opt {
+                let footer = if !was_cancelled && let Some(sig) = sig_opt {
                     let exit_code_val = code.unwrap_or(128 + sig);
                     let name = signal_name(sig);
-                    let footer = format!(
+                    Some(format!(
                         "[process terminated by signal {sig} ({name}); exit_code={exit_code_val}]"
-                    );
-                    if !tail_output.is_empty() && !tail_output.ends_with('\n') {
-                        tail_output.push('\n');
-                    }
-                    tail_output.push_str(&footer);
-                }
+                    ))
+                } else {
+                    None
+                };
+                let (tail_output, truncated, spilled_log_path) = {
+                    let cap = capture.lock().await;
+                    cap.tail_and_spill_with_suffix(footer.as_deref())
+                };
 
                 Ok(BashRunResult {
                     exit_code: if was_cancelled { None } else { code },
@@ -2712,5 +2761,63 @@ mod tests {
         runner.cleanup_session_tmp(&sid);
         assert!(!provisioned.exists());
         runner.cleanup_session_tmp(&sid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_output_plus_sigkill_stays_within_tail_max_bytes_with_single_marker_and_footer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tail_max = DEFAULT_BASH_TAIL_MAX_BYTES; // 16 KiB
+        let runner = OsProcessRunner::new(
+            dir.path().join("logs"),
+            Arc::new(SystemClock),
+            Arc::new(SystemRng),
+        )
+        .with_tail_max_bytes(tail_max)
+        .with_default_wait_ms(10_000);
+
+        // Emit >20 KiB of structured lines and then die by SIGKILL.
+        let res = runner
+            .run_bash(
+                BashRunRequest {
+                    session_id: SessionId::from("sess-large-sigkill"),
+                    call_id: "call-20k-sigkill".to_owned(),
+                    command: "printf 'HEAD_BEGIN_MARKER\\n'; i=0; while [ $i -lt 600 ]; do printf 'line_%04d_padding_0123456789abcdef0123456789\\n' \"$i\"; i=$((i + 1)); done; printf 'TAIL_BEFORE_DEATH\\n'; kill -9 $$".to_owned(),
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    env: BTreeMap::new(),
+                    wait_ms: Some(10_000),
+                    background: false,
+                },
+                None,
+            )
+            .await
+            .expect("run >20KiB + sigkill");
+
+        assert!(!res.cancelled);
+        assert_eq!(res.exit_code, Some(137));
+        assert!(res.truncated);
+        assert!(res.spilled_log_path.is_some());
+        assert!(
+            res.tail_output.len() <= tail_max,
+            "MUST-5: tail_output len {} exceeded tail_max_bytes {tail_max}",
+            res.tail_output.len()
+        );
+        assert_eq!(
+            res.tail_output.matches(" bytes omitted").count(),
+            1,
+            "MUST-5: expected exactly ONE omission marker, got: {:?}",
+            res.tail_output
+        );
+        assert!(
+            res.tail_output.starts_with("HEAD_BEGIN_MARKER"),
+            "expected head preserved: {:?}",
+            &res.tail_output[..res.tail_output.len().min(120)]
+        );
+        assert!(
+            res.tail_output
+                .ends_with("[process terminated by signal 9 (SIGKILL); exit_code=137]"),
+            "MUST-5: signal footer must remain intact at the end: {:?}",
+            &res.tail_output[res.tail_output.len().saturating_sub(140)..]
+        );
     }
 }
