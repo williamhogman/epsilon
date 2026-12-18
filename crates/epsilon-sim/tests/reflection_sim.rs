@@ -685,3 +685,107 @@ async fn deterministic_dedup_cooldown_outcome_verification_and_calibration_repla
         "seed={seed:#x}: deterministic replay must produce bit-for-bit identical trace"
     );
 }
+
+#[tokio::test]
+async fn reflection_high_volume_partition_merge_over_4096_events_zero_replay_storm() {
+    let seed: u64 = 0x5EED_0021_4097;
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let fs = FakeFs::new();
+    let sub = BoardEventSubscription::builtin_self_reflect();
+
+    let mut log_a = ReflectionBoardLog::new();
+    let mut log_b = ReflectionBoardLog::new();
+
+    // Peer Alpha emits 5,000 events (>4096 cap) while partitioned from Peer Beta.
+    for i in 1..=5_000u64 {
+        let ts = log_a.next_lamport_ts();
+        log_a.insert(ReflectionBoardEvent {
+            op_id: format!("op-alpha-{i:05}"),
+            lamport_ts: ts,
+            origin_peer: "peer-alpha".to_owned(),
+            emitted_at_ms: 10_000 + i,
+            kind: BoardEventKind::SessionCompleted,
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            source_session_id: Some(SessionId::from(format!("sess-a-{i:05}"))),
+            schedule_id: None,
+            reasons: vec![],
+            metrics: None,
+            provenance: CausalProvenance::default(),
+        });
+    }
+
+    // Peer Beta emits 40 events with LOWER lamport_ts (1..=40) while offline.
+    for i in 1..=40u64 {
+        let ts = log_b.next_lamport_ts();
+        log_b.insert(ReflectionBoardEvent {
+            op_id: format!("op-beta-{i:05}"),
+            lamport_ts: ts,
+            origin_peer: "peer-beta".to_owned(),
+            emitted_at_ms: 10_100 + i,
+            kind: BoardEventKind::AnomalyDetected,
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            source_session_id: Some(SessionId::from(format!("sess-b-{i:05}"))),
+            schedule_id: None,
+            reasons: vec![],
+            metrics: None,
+            provenance: CausalProvenance::default(),
+        });
+    }
+
+    // Peer Alpha delivers all 5,000 local events, persists cursor via FakeFs, and restarts.
+    let mut cursor_a = SubscriptionDeliveryCursor::new(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
+    let initial_a = drain_subscription_events(&sub, &mut cursor_a, &log_a);
+    assert_eq!(initial_a.len(), 5_000);
+
+    let persisted = serde_json::to_vec(&cursor_a).expect("serialize cursor_a");
+    fs.write_bytes("/sim/high-vol/cursor_a.json", &persisted)
+        .await
+        .expect("write cursor_a");
+    let reloaded_bytes = fs
+        .read_bytes("/sim/high-vol/cursor_a.json")
+        .await
+        .expect("read cursor_a");
+    let mut cursor_a: SubscriptionDeliveryCursor =
+        serde_json::from_slice(&reloaded_bytes).expect("deserialize cursor_a");
+    cursor_a.normalize();
+
+    // Partition heals with shuffled + duplicated sync envelopes.
+    let mut incoming = log_b.canonical_events();
+    incoming.extend(log_b.canonical_events());
+    incoming.extend(log_a.canonical_events().into_iter().take(500));
+    incoming.shuffle(&mut rng);
+    log_a.merge(incoming);
+
+    // Re-draining merged 5,040-event log delivers ONLY the 40 unseen Peer Beta events (ZERO replays).
+    let post_merge = drain_subscription_events(&sub, &mut cursor_a, &log_a);
+    assert_eq!(
+        post_merge.len(),
+        40,
+        "seed={seed:#x}: only the 40 unseen peer-beta events should fire after >4096 compaction"
+    );
+    assert!(
+        post_merge
+            .iter()
+            .all(|(ev, _)| ev.origin_peer == "peer-beta"),
+        "seed={seed:#x}: zero historical peer-alpha events may replay"
+    );
+
+    // Another simulated restart + full log re-scan yields strictly ZERO deliveries.
+    let persisted2 = serde_json::to_vec(&cursor_a).expect("serialize cursor_a 2");
+    fs.write_bytes("/sim/high-vol/cursor_a.json", &persisted2)
+        .await
+        .expect("write cursor_a 2");
+    let reloaded_bytes2 = fs
+        .read_bytes("/sim/high-vol/cursor_a.json")
+        .await
+        .expect("read cursor_a 2");
+    let mut cursor_a: SubscriptionDeliveryCursor =
+        serde_json::from_slice(&reloaded_bytes2).expect("deserialize cursor_a 2");
+    cursor_a.normalize();
+    assert!(
+        drain_subscription_events(&sub, &mut cursor_a, &log_a).is_empty(),
+        "seed={seed:#x}: second restart must yield zero replays"
+    );
+}

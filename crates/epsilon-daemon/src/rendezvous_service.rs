@@ -23,9 +23,9 @@ use epsilon_bus::{
 use epsilon_core::{CoreError, CoreResult};
 use epsilon_proto::{
     ApprovalRecord, ApprovalWakeupHint, CardKind, ContactCard, MAX_CONTACT_CARD_TTL_MS,
-    MAX_OFFLINE_NOTE_TTL_MS, NodeTrustTier, OfflineNote, OfflineNotePayload, PeerId,
-    PendingIntentKind, PendingIntentNote, RENDEZVOUS_V2_VERSION, RpcError, RpcId, RpcOutcome,
-    RpcRequest, SwarmId, SyncWakeupNote, SyncWakeupReason,
+    MAX_CONTACT_CLOCK_SKEW_MS, MAX_OFFLINE_NOTE_TTL_MS, NodeTrustTier, OfflineNote,
+    OfflineNotePayload, PeerId, PendingIntentKind, PendingIntentNote, RENDEZVOUS_V2_VERSION,
+    RpcError, RpcId, RpcOutcome, RpcRequest, SwarmId, SyncWakeupNote, SyncWakeupReason,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -44,8 +44,18 @@ pub const DEFAULT_CONTACT_KEEPALIVE_INTERVAL_MS: u64 = 15 * 60 * 1000;
 pub const DEFAULT_CONTACT_CARD_TTL_MS: u64 = 60 * 60 * 1000;
 pub const DEFAULT_OFFLINE_NOTE_POLL_INTERVAL_MS: u64 = 30 * 1000;
 pub const DEFAULT_WAKEUP_NOTE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
-pub const MAX_PROCESSED_NOTE_IDS: usize = 1024;
+/// Hard memory-safety cap on simultaneously active (unexpired) processed `/v2` `OfflineNote` IDs.
+///
+/// Entries are pruned strictly by expiry (`retain_until_ms <= now_ms`) and are NEVER FIFO-evicted
+/// while unexpired. If this cap is reached after pruning expired entries, new notes fail closed
+/// so an attacker cannot flood the cursor to evict unexpired note IDs and trigger replays (`PR-08`).
+pub const MAX_PROCESSED_NOTE_IDS: usize = 16_384;
 const MAX_RENDEZVOUS_JSON_BYTES: u64 = 256 * 1024;
+/// Maximum persisted cursor JSON size (8 MiB), sized safely above the worst-case pretty JSON
+/// encoding of `MAX_PROCESSED_NOTE_IDS` (16,384) 128-byte `"`/`\`-escaped `note_id`s (~4.5 MiB)
+/// plus `contact_epochs`, and enforced on both write and read so `save_rendezvous_cursor` can
+/// never commit a cursor that `load_rendezvous_cursor` would refuse to load (`PR-08`).
+const MAX_RENDEZVOUS_CURSOR_JSON_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_KEY_FILE_BYTES: usize = 256;
 const MAX_REDACTED_ERROR_LEN: usize = 256;
 
@@ -177,24 +187,133 @@ impl Drop for RendezvousServiceConfig {
 struct RendezvousCursorFile {
     #[serde(default)]
     last_seq: u64,
-    #[serde(default)]
+    /// Legacy FIFO queue retained strictly for backward-compatible deserialization of cursor
+    /// files written before expiry-based replay tracking. Migrated into `processed_notes` on
+    /// load/use with a conservative full-TTL + clock-skew retention deadline and omitted once empty.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     processed_note_ids: VecDeque<String>,
+    /// Active processed `note_id -> retain_until_ms` replay-protection map.
+    ///
+    /// Entries are pruned ONLY when `retain_until_ms <= now_ms` (strictly past the note's
+    /// effective expiry plus [`MAX_CONTACT_CLOCK_SKEW_MS`]). Unexpired entries are NEVER
+    /// FIFO-evicted (`PR-08`).
+    #[serde(default)]
+    processed_notes: BTreeMap<String, u64>,
     #[serde(default)]
     contact_epochs: BTreeMap<PeerId, u64>,
 }
 
+/// Fail-closed freshness/TTL validation for a verified `/v2` [`OfflineNote`].
+///
+/// Rejects notes that are already expired (`now_ms >= effective_expiry`), exceed
+/// [`MAX_OFFLINE_NOTE_TTL_MS`], or carry `created_at_ms` / `expires_at_ms` beyond
+/// [`MAX_CONTACT_CLOCK_SKEW_MS`] in the future (preventing far-future timestamps from pinning
+/// replay-table memory indefinitely). Returns the `retain_until_ms` deadline
+/// (`effective_expiry + MAX_CONTACT_CLOCK_SKEW_MS`) until which `note.note_id` must remain
+/// tracked.
+fn validate_offline_note_freshness(note: &OfflineNote, now_ms: u64) -> Result<u64, String> {
+    if note.created_at_ms == 0 || note.created_at_ms >= note.expires_at_ms {
+        return Err(format!(
+            "invalid OfflineNote '{}' validity window: created_at_ms={} expires_at_ms={}",
+            note.note_id, note.created_at_ms, note.expires_at_ms
+        ));
+    }
+    let ttl_ms = note.expires_at_ms - note.created_at_ms;
+    if ttl_ms > MAX_OFFLINE_NOTE_TTL_MS {
+        return Err(format!(
+            "OfflineNote '{}' TTL {}ms exceeds maximum {MAX_OFFLINE_NOTE_TTL_MS}ms",
+            note.note_id, ttl_ms
+        ));
+    }
+    let max_allowed_created_ms = now_ms.saturating_add(MAX_CONTACT_CLOCK_SKEW_MS);
+    if note.created_at_ms > max_allowed_created_ms {
+        return Err(format!(
+            "OfflineNote '{}' created_at_ms ({}) exceeds clock skew limit ({max_allowed_created_ms})",
+            note.note_id, note.created_at_ms
+        ));
+    }
+    let effective_expiry = note
+        .expires_at_ms
+        .min(note.created_at_ms.saturating_add(MAX_OFFLINE_NOTE_TTL_MS));
+    let max_allowed_expiry_ms = now_ms
+        .saturating_add(MAX_OFFLINE_NOTE_TTL_MS)
+        .saturating_add(MAX_CONTACT_CLOCK_SKEW_MS);
+    if effective_expiry > max_allowed_expiry_ms {
+        return Err(format!(
+            "OfflineNote '{}' effective expiry ({effective_expiry}) exceeds max replay TTL window ({max_allowed_expiry_ms})",
+            note.note_id
+        ));
+    }
+    if now_ms >= effective_expiry {
+        return Err(format!(
+            "OfflineNote '{}' expired at {effective_expiry}ms (now={now_ms}ms)",
+            note.note_id
+        ));
+    }
+    Ok(effective_expiry.saturating_add(MAX_CONTACT_CLOCK_SKEW_MS))
+}
+
 impl RendezvousCursorFile {
-    fn contains_note_id(&self, note_id: &str) -> bool {
-        self.processed_note_ids.iter().any(|id| id == note_id)
+    /// Migrate any legacy `processed_note_ids` entries into `processed_notes` with a conservative
+    /// full-TTL + clock-skew retention deadline so upgrades preserve fail-closed replay protection.
+    fn migrate_legacy_note_ids(&mut self, now_ms: u64) -> bool {
+        if self.processed_note_ids.is_empty() {
+            return false;
+        }
+        let legacy_retain_until_ms = now_ms
+            .saturating_add(MAX_OFFLINE_NOTE_TTL_MS)
+            .saturating_add(MAX_CONTACT_CLOCK_SKEW_MS);
+        for note_id in self.processed_note_ids.drain(..) {
+            self.processed_notes
+                .entry(note_id)
+                .and_modify(|ts| *ts = (*ts).max(legacy_retain_until_ms))
+                .or_insert(legacy_retain_until_ms);
+        }
+        true
     }
 
-    fn record_note_id(&mut self, note_id: String) {
-        if !self.contains_note_id(&note_id) {
-            if self.processed_note_ids.len() >= MAX_PROCESSED_NOTE_IDS {
-                self.processed_note_ids.pop_front();
-            }
-            self.processed_note_ids.push_back(note_id);
+    /// Prune entries ONLY once `retain_until_ms <= now_ms`. Never evicts an unexpired note ID.
+    fn prune_expired_note_ids(&mut self, now_ms: u64) -> usize {
+        let before = self.processed_notes.len();
+        self.processed_notes
+            .retain(|_, retain_until_ms| *retain_until_ms > now_ms);
+        before - self.processed_notes.len()
+    }
+
+    fn contains_note_id(&self, note_id: &str) -> bool {
+        self.processed_notes.contains_key(note_id)
+            || self.processed_note_ids.iter().any(|id| id == note_id)
+    }
+
+    /// Record a verified, unexpired `note_id` with its `retain_until_ms` expiry deadline.
+    ///
+    /// First migrates legacy IDs and prunes strictly expired entries (`retain_until_ms <= now_ms`).
+    /// Never FIFO-evicts an unexpired entry: if [`MAX_PROCESSED_NOTE_IDS`] active unexpired entries
+    /// are still present after pruning, fails closed with `Err(...)` (`PR-08`).
+    fn try_record_note_id(
+        &mut self,
+        note_id: String,
+        retain_until_ms: u64,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        self.migrate_legacy_note_ids(now_ms);
+        self.prune_expired_note_ids(now_ms);
+        if retain_until_ms <= now_ms {
+            return Err(format!(
+                "refusing to record already-expired OfflineNote '{}' (retain_until_ms={} <= now_ms={})",
+                note_id, retain_until_ms, now_ms
+            ));
         }
+        if self.processed_notes.contains_key(&note_id) {
+            return Ok(false);
+        }
+        if self.processed_notes.len() >= MAX_PROCESSED_NOTE_IDS {
+            return Err(format!(
+                "OfflineNote replay-protection table reached hard safety cap ({MAX_PROCESSED_NOTE_IDS} active unexpired entries); failing closed without evicting unexpired note IDs"
+            ));
+        }
+        self.processed_notes.insert(note_id, retain_until_ms);
+        Ok(true)
     }
 }
 
@@ -406,6 +525,26 @@ fn write_private_key_atomic(dir: &Path, path: &Path, key_hex: &str) -> CoreResul
     Ok(())
 }
 
+/// Atomically persist [`RendezvousCursorFile`] while enforcing that the serialized JSON never
+/// exceeds [`MAX_RENDEZVOUS_CURSOR_JSON_BYTES`] (preventing write-succeed / reload-fail lockouts).
+fn write_rendezvous_cursor_atomic(
+    dir: &Path,
+    path: &Path,
+    cursor: &RendezvousCursorFile,
+) -> CoreResult<()> {
+    let serialized = serde_json::to_vec_pretty(cursor).map_err(|err| {
+        CoreError::InvalidEntry(format!("serialize rendezvous cursor JSON failed: {err}"))
+    })?;
+    if serialized.len() as u64 > MAX_RENDEZVOUS_CURSOR_JSON_BYTES {
+        return Err(CoreError::InvalidState(format!(
+            "refusing to write oversized rendezvous cursor '{}' ({} bytes > max {MAX_RENDEZVOUS_CURSOR_JSON_BYTES} bytes)",
+            path.display(),
+            serialized.len()
+        )));
+    }
+    write_private_json_atomic(dir, path, cursor)
+}
+
 // -----------------------------------------------------------------------------
 // DaemonState Rendezvous `/v2` Service Implementation
 // -----------------------------------------------------------------------------
@@ -445,19 +584,21 @@ impl DaemonState {
     async fn load_rendezvous_cursor(&self) -> CoreResult<RendezvousCursorFile> {
         let dir = self.mesh_dir();
         let path = self.rendezvous_cursor_path();
-        Ok(tokio::task::spawn_blocking(move || {
-            read_private_json::<RendezvousCursorFile>(&dir, &path, MAX_RENDEZVOUS_JSON_BYTES)
+        let mut cursor = tokio::task::spawn_blocking(move || {
+            read_private_json::<RendezvousCursorFile>(&dir, &path, MAX_RENDEZVOUS_CURSOR_JSON_BYTES)
         })
         .await
         .map_err(|err| CoreError::Io(format!("rendezvous cursor read panicked: {err}")))??
-        .unwrap_or_default())
+        .unwrap_or_default();
+        cursor.migrate_legacy_note_ids(self.clock().now_ms());
+        Ok(cursor)
     }
 
     async fn save_rendezvous_cursor(&self, cursor: &RendezvousCursorFile) -> CoreResult<()> {
         let dir = self.mesh_dir();
         let path = self.rendezvous_cursor_path();
         let cursor = cursor.clone();
-        tokio::task::spawn_blocking(move || write_private_json_atomic(&dir, &path, &cursor))
+        tokio::task::spawn_blocking(move || write_rendezvous_cursor_atomic(&dir, &path, &cursor))
             .await
             .map_err(|err| CoreError::Io(format!("rendezvous cursor write panicked: {err}")))?
     }
@@ -758,6 +899,7 @@ impl DaemonState {
                     card.ts_ms, cached_epoch
                 ));
             }
+            cursor.prune_expired_note_ids(now_ms);
             cursor.contact_epochs.insert(peer_id.clone(), card.ts_ms);
             self.save_rendezvous_cursor(&cursor)
                 .await
@@ -825,14 +967,25 @@ impl DaemonState {
             ..DrainNotesReport::default()
         };
 
+        let initial_now_ms = self.clock().now_ms();
+        let mut pruned_on_open = cursor.migrate_legacy_note_ids(initial_now_ms);
+        if cursor.prune_expired_note_ids(initial_now_ms) > 0 {
+            pruned_on_open = true;
+        }
+        if notes.is_empty() && pruned_on_open {
+            self.save_rendezvous_cursor(&cursor)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
         let mut authz = MeshNodeAuthorizer::new(ca_pubkey.clone());
         authz.revoke_certs(peer_store.revoked_cert_ids().iter().cloned());
         authz.revoke_peers(peer_store.revoked_peers().iter().cloned());
 
         for item in notes {
             let now_ms = self.clock().now_ms();
-            cursor.last_seq = cursor.last_seq.max(item.seq);
-            report.last_seq = cursor.last_seq;
+            cursor.migrate_legacy_note_ids(now_ms);
+            cursor.prune_expired_note_ids(now_ms);
 
             let note = match open_and_verify_offline_note(
                 &mesh_key,
@@ -848,6 +1001,8 @@ impl DaemonState {
                         "rejecting poisoned/unverified offline note seq={}: {err}",
                         item.seq
                     );
+                    cursor.last_seq = cursor.last_seq.max(item.seq);
+                    report.last_seq = cursor.last_seq;
                     report.rejected += 1;
                     metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
                     self.save_rendezvous_cursor(&cursor)
@@ -857,16 +1012,57 @@ impl DaemonState {
                 }
             };
 
-            if now_ms >= note.expires_at_ms {
+            let retain_until_ms = match validate_offline_note_freshness(&note, now_ms) {
+                Ok(deadline) => deadline,
+                Err(reason) => {
+                    warn!(
+                        "rejecting offline note seq={} failing freshness/TTL checks: {reason}",
+                        item.seq
+                    );
+                    cursor.last_seq = cursor.last_seq.max(item.seq);
+                    report.last_seq = cursor.last_seq;
+                    report.rejected += 1;
+                    metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                    self.save_rendezvous_cursor(&cursor)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                }
+            };
+
+            // Fail-closed sender authz BEFORE consuming replay-table capacity: every OfflineNote
+            // sender (SyncWakeup, SignedApprovalDecision, PendingIntent) must be an active,
+            // non-revoked enrolled mesh peer in PeerStore (`PR-08`).
+            let sender_trust_tier = peer_store
+                .get_peer(&note.sender_peer)
+                .filter(|peer_rec| {
+                    !peer_store.is_peer_revoked(&note.sender_peer)
+                        && !peer_store.is_cert_revoked(&peer_rec.cert.claims.cert_id)
+                })
+                .and_then(|peer_rec| {
+                    authz
+                        .authorize(&peer_rec.cert, &note.sender_peer, now_ms, &Ed25519Verifier)
+                        .ok()
+                        .map(|auth| auth.trust_tier)
+                });
+            let Some(sender_tier) = sender_trust_tier else {
+                warn!(
+                    "rejecting OfflineNote '{}' seq={} from unenrolled/revoked/expired peer '{}'",
+                    note.note_id, item.seq, note.sender_peer
+                );
+                cursor.last_seq = cursor.last_seq.max(item.seq);
+                report.last_seq = cursor.last_seq;
                 report.rejected += 1;
                 metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
                 self.save_rendezvous_cursor(&cursor)
                     .await
                     .map_err(|e| e.to_string())?;
                 continue;
-            }
+            };
 
             if cursor.contains_note_id(&note.note_id) {
+                cursor.last_seq = cursor.last_seq.max(item.seq);
+                report.last_seq = cursor.last_seq;
                 report.duplicates += 1;
                 self.save_rendezvous_cursor(&cursor)
                     .await
@@ -876,7 +1072,19 @@ impl DaemonState {
 
             match note.payload {
                 OfflineNotePayload::SyncWakeup(wakeup) => {
-                    cursor.record_note_id(note.note_id);
+                    if let Err(err) =
+                        cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms)
+                    {
+                        warn!(
+                            "halting drain before SyncWakeup note seq={} on local hard cap: {err}",
+                            item.seq
+                        );
+                        report.rejected += 1;
+                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    cursor.last_seq = cursor.last_seq.max(item.seq);
+                    report.last_seq = cursor.last_seq;
                     self.save_rendezvous_cursor(&cursor)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -888,7 +1096,19 @@ impl DaemonState {
                     metrics.notes_applied.fetch_add(1, Ordering::SeqCst);
                 }
                 OfflineNotePayload::SignedApprovalDecision(decision) => {
-                    cursor.record_note_id(note.note_id);
+                    if let Err(err) =
+                        cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms)
+                    {
+                        warn!(
+                            "halting drain before SignedApprovalDecision note seq={} on local hard cap: {err}",
+                            item.seq
+                        );
+                        report.rejected += 1;
+                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    cursor.last_seq = cursor.last_seq.max(item.seq);
+                    report.last_seq = cursor.last_seq;
                     self.save_rendezvous_cursor(&cursor)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -907,28 +1127,13 @@ impl DaemonState {
                 }
                 OfflineNotePayload::PendingIntent(intent) => {
                     // Fail-closed authz: sender MUST hold an active non-revoked OwnerDevice cert!
-                    let sender_authorized =
-                        peer_store
-                            .get_peer(&note.sender_peer)
-                            .is_some_and(|peer_rec| {
-                                !peer_store.is_peer_revoked(&note.sender_peer)
-                                    && !peer_store.is_cert_revoked(&peer_rec.cert.claims.cert_id)
-                                    && authz
-                                        .authorize(
-                                            &peer_rec.cert,
-                                            &note.sender_peer,
-                                            now_ms,
-                                            &Ed25519Verifier,
-                                        )
-                                        .is_ok_and(|auth| {
-                                            auth.trust_tier == NodeTrustTier::OwnerDevice
-                                        })
-                            });
-                    if !sender_authorized {
+                    if sender_tier != NodeTrustTier::OwnerDevice {
                         warn!(
-                            "rejecting PendingIntent '{}' from non-OwnerDevice/revoked peer '{}'",
+                            "rejecting PendingIntent '{}' from non-OwnerDevice peer '{}'",
                             intent.intent_id, note.sender_peer
                         );
+                        cursor.last_seq = cursor.last_seq.max(item.seq);
+                        report.last_seq = cursor.last_seq;
                         report.rejected += 1;
                         metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
                         self.save_rendezvous_cursor(&cursor)
@@ -942,6 +1147,8 @@ impl DaemonState {
                             "rejecting PendingIntent '{}' by action guard: {reason}",
                             intent.intent_id
                         );
+                        cursor.last_seq = cursor.last_seq.max(item.seq);
+                        report.last_seq = cursor.last_seq;
                         report.rejected += 1;
                         metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
                         self.save_rendezvous_cursor(&cursor)
@@ -951,7 +1158,21 @@ impl DaemonState {
                     }
 
                     // Crash-safe at-most-once: persist note_id + seq BEFORE executing intent!
-                    cursor.record_note_id(note.note_id);
+                    // On local hard-cap saturation, halt without advancing `last_seq` so valid
+                    // notes can be retried cleanly once expired replay entries prune.
+                    if let Err(err) =
+                        cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms)
+                    {
+                        warn!(
+                            "halting drain before PendingIntent '{}' seq={} on local hard cap: {err}",
+                            intent.intent_id, item.seq
+                        );
+                        report.rejected += 1;
+                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    cursor.last_seq = cursor.last_seq.max(item.seq);
+                    report.last_seq = cursor.last_seq;
                     self.save_rendezvous_cursor(&cursor)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -1440,5 +1661,298 @@ impl DaemonState {
             .map_err(|msg| RpcError::new(error_codes::INVALID_STATE, msg))?;
         serde_json::to_value(report)
             .map_err(|e| RpcError::new(RpcError::INTERNAL_ERROR, e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_note(note_id: &str, created_at_ms: u64, expires_at_ms: u64) -> OfflineNote {
+        let sender = PeerId::from("a".repeat(64));
+        let recipient = PeerId::from("b".repeat(64));
+        OfflineNote {
+            version: RENDEZVOUS_V2_VERSION,
+            note_id: note_id.to_owned(),
+            sender_peer: sender,
+            recipient_peer: recipient,
+            created_at_ms,
+            expires_at_ms,
+            payload: OfflineNotePayload::SyncWakeup(SyncWakeupNote {
+                reason: SyncWakeupReason::BoardSync,
+                swarm_id: None,
+                project: None,
+                cursor_hint: None,
+                approval_hint: None,
+            }),
+            signature_hex: "0".repeat(128),
+        }
+    }
+
+    #[test]
+    fn rendezvous_cursor_never_fifo_evicts_unexpired_note_after_1200_notes() {
+        let now_ms = 1_700_000_000_000u64;
+        let ttl_ms = MAX_OFFLINE_NOTE_TTL_MS;
+        let mut cursor = RendezvousCursorFile::default();
+
+        // Record note #1 with full 7-day TTL, followed by 1,200 more unexpired notes (> old 1024 FIFO cap).
+        let note_1 = sample_note("note-0001", now_ms, now_ms + ttl_ms);
+        let retain_1 = validate_offline_note_freshness(&note_1, now_ms).expect("note 1 valid");
+        assert!(
+            cursor
+                .try_record_note_id(note_1.note_id.clone(), retain_1, now_ms)
+                .expect("record note 1")
+        );
+
+        for i in 2..=1_201 {
+            let t = now_ms + i;
+            let note = sample_note(&format!("note-{i:04}"), t, t + ttl_ms);
+            let retain = validate_offline_note_freshness(&note, t).expect("note valid");
+            assert!(
+                cursor
+                    .try_record_note_id(note.note_id, retain, t)
+                    .expect("record unexpired note")
+            );
+        }
+
+        // Note #1 MUST still be tracked and replaying it MUST be rejected as duplicate!
+        assert_eq!(cursor.processed_notes.len(), 1_201);
+        assert!(
+            cursor.contains_note_id("note-0001"),
+            "note #1 must never be FIFO-evicted while unexpired"
+        );
+        let replay_now = now_ms + 4 * 60 * 1000; // 4 minutes later, well inside 7-day TTL
+        let replay_retain =
+            validate_offline_note_freshness(&note_1, replay_now).expect("note 1 still unexpired");
+        assert!(
+            !cursor
+                .try_record_note_id(note_1.note_id.clone(), replay_retain, replay_now)
+                .expect("duplicate check"),
+            "replaying unexpired note #1 must return duplicate (false)"
+        );
+    }
+
+    #[test]
+    fn rendezvous_cursor_prunes_only_after_expiry_plus_skew_and_rejects_expired_replay() {
+        let base_ms = 1_700_000_000_000u64;
+        let short_ttl = 60_000u64;
+        let long_ttl = MAX_OFFLINE_NOTE_TTL_MS;
+        let mut cursor = RendezvousCursorFile::default();
+
+        let note_short = sample_note("note-short", base_ms, base_ms + short_ttl);
+        let note_long = sample_note("note-long", base_ms, base_ms + long_ttl);
+
+        let retain_short =
+            validate_offline_note_freshness(&note_short, base_ms).expect("short note valid");
+        let retain_long =
+            validate_offline_note_freshness(&note_long, base_ms).expect("long note valid");
+
+        assert!(
+            cursor
+                .try_record_note_id(note_short.note_id.clone(), retain_short, base_ms)
+                .expect("record short")
+        );
+        assert!(
+            cursor
+                .try_record_note_id(note_long.note_id.clone(), retain_long, base_ms)
+                .expect("record long")
+        );
+
+        // At exact expiry (`base_ms + short_ttl`), replay is already rejected fail-closed by
+        // freshness check, while the retention entry remains until expiry + clock-skew bound.
+        let at_expiry = base_ms + short_ttl;
+        assert!(
+            validate_offline_note_freshness(&note_short, at_expiry).is_err(),
+            "expired note must be rejected fail-closed at exact expiry"
+        );
+        assert_eq!(cursor.prune_expired_note_ids(at_expiry), 0);
+        assert!(cursor.contains_note_id("note-short"));
+
+        // Once clock advances past `expires_at_ms + MAX_CONTACT_CLOCK_SKEW_MS`, expired entry
+        // IS pruned while unexpired `note-long` remains protected.
+        let past_skew = at_expiry + MAX_CONTACT_CLOCK_SKEW_MS;
+        assert_eq!(cursor.prune_expired_note_ids(past_skew), 1);
+        assert!(!cursor.contains_note_id("note-short"));
+        assert!(cursor.contains_note_id("note-long"));
+
+        // Replaying expired `note-short` after pruning is STILL rejected fail-closed by expiry check.
+        assert!(
+            validate_offline_note_freshness(&note_short, past_skew).is_err(),
+            "replaying pruned expired note must still fail closed on expiry check"
+        );
+    }
+
+    #[test]
+    fn rendezvous_cursor_freshness_rejects_future_clock_skew_and_oversized_ttl() {
+        let now_ms = 1_700_000_000_000u64;
+
+        // Forward clock skew beyond MAX_CONTACT_CLOCK_SKEW_MS must fail closed (prevents pinning memory).
+        let far_future = sample_note(
+            "note-future",
+            now_ms + MAX_CONTACT_CLOCK_SKEW_MS + 1,
+            now_ms + MAX_CONTACT_CLOCK_SKEW_MS + 60_001,
+        );
+        assert!(validate_offline_note_freshness(&far_future, now_ms).is_err());
+
+        // TTL exceeding MAX_OFFLINE_NOTE_TTL_MS must fail closed.
+        let oversized_ttl = sample_note(
+            "note-huge-ttl",
+            now_ms,
+            now_ms + MAX_OFFLINE_NOTE_TTL_MS + 1,
+        );
+        assert!(validate_offline_note_freshness(&oversized_ttl, now_ms).is_err());
+
+        // Exact boundary within clock skew succeeds.
+        let within_skew = sample_note(
+            "note-within-skew",
+            now_ms + MAX_CONTACT_CLOCK_SKEW_MS,
+            now_ms + MAX_CONTACT_CLOCK_SKEW_MS + 10_000,
+        );
+        assert!(validate_offline_note_freshness(&within_skew, now_ms).is_ok());
+    }
+
+    #[test]
+    fn rendezvous_cursor_persists_across_restart_and_migrates_legacy_format() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("mesh");
+        let path = dir.join(RENDEZVOUS_CURSOR_FILENAME);
+        let now_ms = 1_700_000_000_000u64;
+        let ttl_ms = MAX_OFFLINE_NOTE_TTL_MS;
+
+        // 1. Persist 1,200 unexpired notes atomically and reload across simulated restart.
+        let mut cursor = RendezvousCursorFile {
+            last_seq: 1_200,
+            ..RendezvousCursorFile::default()
+        };
+        for i in 1..=1_200 {
+            let note = sample_note(&format!("persisted-{i:04}"), now_ms, now_ms + ttl_ms);
+            let retain = validate_offline_note_freshness(&note, now_ms).expect("valid");
+            cursor
+                .try_record_note_id(note.note_id, retain, now_ms)
+                .expect("record");
+        }
+        write_private_json_atomic(&dir, &path, &cursor).expect("write cursor");
+        let reloaded: RendezvousCursorFile =
+            read_private_json(&dir, &path, MAX_RENDEZVOUS_CURSOR_JSON_BYTES)
+                .expect("read cursor")
+                .expect("cursor exists");
+        assert_eq!(reloaded.last_seq, 1_200);
+        assert_eq!(reloaded.processed_notes.len(), 1_200);
+        assert!(reloaded.contains_note_id("persisted-0001"));
+        assert!(reloaded.contains_note_id("persisted-1200"));
+
+        // 2. Verify backward-compatible migration of legacy `processed_note_ids` JSON on disk.
+        let legacy_json = serde_json::json!({
+            "last_seq": 42,
+            "processed_note_ids": ["legacy-note-1", "legacy-note-2"],
+            "contact_epochs": {}
+        });
+        write_private_json_atomic(&dir, &path, &legacy_json).expect("write legacy cursor");
+        let mut migrated: RendezvousCursorFile =
+            read_private_json(&dir, &path, MAX_RENDEZVOUS_CURSOR_JSON_BYTES)
+                .expect("read legacy cursor")
+                .expect("legacy cursor exists");
+        assert!(migrated.contains_note_id("legacy-note-1"));
+        assert!(migrated.migrate_legacy_note_ids(now_ms));
+        assert!(migrated.processed_note_ids.is_empty());
+        assert!(migrated.contains_note_id("legacy-note-1"));
+        assert!(migrated.contains_note_id("legacy-note-2"));
+
+        // Re-serializing migrated cursor omits empty `processed_note_ids`.
+        let serialized = serde_json::to_string(&migrated).expect("serialize migrated");
+        assert!(!serialized.contains("processed_note_ids"));
+    }
+
+    #[test]
+    fn rendezvous_cursor_hard_cap_fails_closed_without_evicting_unexpired_entries() {
+        let now_ms = 1_700_000_000_000u64;
+        let ttl_ms = 300_000u64;
+        let retain_ms = now_ms + ttl_ms + MAX_CONTACT_CLOCK_SKEW_MS;
+        let mut cursor = RendezvousCursorFile::default();
+
+        // Fill table exactly to MAX_PROCESSED_NOTE_IDS active unexpired entries.
+        for i in 0..MAX_PROCESSED_NOTE_IDS {
+            assert!(
+                cursor
+                    .try_record_note_id(format!("cap-note-{i:05}"), retain_ms, now_ms)
+                    .expect("within cap")
+            );
+        }
+        assert_eq!(cursor.processed_notes.len(), MAX_PROCESSED_NOTE_IDS);
+
+        // One more distinct unexpired note MUST fail closed (Err) and MUST NOT evict cap-note-00000!
+        let overflow = cursor.try_record_note_id("cap-overflow-note".to_owned(), retain_ms, now_ms);
+        assert!(
+            overflow.is_err(),
+            "reaching hard safety cap of unexpired notes must fail closed"
+        );
+        assert_eq!(cursor.processed_notes.len(), MAX_PROCESSED_NOTE_IDS);
+        assert!(
+            cursor.contains_note_id("cap-note-00000"),
+            "note #0 must NOT be evicted when hard cap is hit"
+        );
+        assert!(!cursor.contains_note_id("cap-overflow-note"));
+
+        // Replaying an already-recorded note at cap still returns Ok(false) (duplicate).
+        assert!(
+            !cursor
+                .try_record_note_id("cap-note-00000".to_owned(), retain_ms, now_ms)
+                .expect("existing duplicate check")
+        );
+
+        // Once time advances past `retain_ms`, pruning frees space and new notes succeed again.
+        let after_expiry = retain_ms;
+        let next_retain = after_expiry + ttl_ms + MAX_CONTACT_CLOCK_SKEW_MS;
+        assert!(
+            cursor
+                .try_record_note_id("post-expiry-note".to_owned(), next_retain, after_expiry)
+                .expect("succeeds after pruning expired entries")
+        );
+        assert_eq!(cursor.processed_notes.len(), 1);
+        assert!(cursor.contains_note_id("post-expiry-note"));
+    }
+
+    #[test]
+    fn rendezvous_cursor_worst_case_escaped_128_byte_note_ids_round_trip_within_read_cap() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("mesh");
+        let path = dir.join(RENDEZVOUS_CURSOR_FILENAME);
+        let now_ms = 1_700_000_000_000u64;
+        let retain_ms = now_ms + MAX_OFFLINE_NOTE_TTL_MS + MAX_CONTACT_CLOCK_SKEW_MS;
+
+        let mut cursor = RendezvousCursorFile {
+            last_seq: MAX_PROCESSED_NOTE_IDS as u64,
+            ..RendezvousCursorFile::default()
+        };
+        // Fill to 100% hard cap with worst-case 128-byte `"`-filled note_ids (each `"` escapes to `\"` in JSON).
+        let quote_pad = "\"".repeat(123);
+        for i in 0..MAX_PROCESSED_NOTE_IDS {
+            let note_id = format!("{i:05}{quote_pad}");
+            assert_eq!(note_id.len(), 128);
+            assert!(
+                cursor
+                    .try_record_note_id(note_id, retain_ms, now_ms)
+                    .expect("record worst-case 128-byte note_id")
+            );
+        }
+        assert_eq!(cursor.processed_notes.len(), MAX_PROCESSED_NOTE_IDS);
+
+        write_rendezvous_cursor_atomic(&dir, &path, &cursor)
+            .expect("write full worst-case cursor within byte cap");
+        let file_len = fs::metadata(&path).expect("stat cursor file").len();
+        assert!(
+            file_len <= MAX_RENDEZVOUS_CURSOR_JSON_BYTES,
+            "worst-case full cursor ({file_len} bytes) must fit inside MAX_RENDEZVOUS_CURSOR_JSON_BYTES ({MAX_RENDEZVOUS_CURSOR_JSON_BYTES})"
+        );
+
+        let reloaded: RendezvousCursorFile =
+            read_private_json(&dir, &path, MAX_RENDEZVOUS_CURSOR_JSON_BYTES)
+                .expect("reload full worst-case cursor")
+                .expect("cursor file exists");
+        assert_eq!(reloaded.processed_notes.len(), MAX_PROCESSED_NOTE_IDS);
+        assert!(reloaded.contains_note_id(&format!("00000{quote_pad}")));
+        assert!(
+            reloaded.contains_note_id(&format!("{:05}{quote_pad}", MAX_PROCESSED_NOTE_IDS - 1))
+        );
     }
 }

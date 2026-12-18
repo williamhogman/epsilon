@@ -53,9 +53,13 @@ pub const MAX_TELEMETRY_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum file size read from `synthesis_state.json` (`PR-08`, 64 KiB).
 const MAX_SYNTHESIS_STATE_BYTES: usize = 64 * 1024;
 
-/// Maximum file size read from `subscription_cursors.json` or `session_provenance.json`
-/// (`OPP-09`, `PR-08`, 2 MiB).
+/// Maximum file size read from `session_provenance.json` (`OPP-09`, `PR-08`, 2 MiB).
 const MAX_REFLECTION_STATE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum file size read/written for `subscription_cursors.json` (`OPP-09`, `PR-08`, 16 MiB).
+/// Serialized compactly (`serde_json::to_vec`) so multiple full 4,096-entry subscriptions with
+/// 64-hex `PeerId`s and `delivered_op_meta` always persist and reload cleanly across restarts.
+const MAX_SUBSCRIPTION_CURSORS_BYTES: usize = 16 * 1024 * 1024;
 
 static TELEMETRY_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -573,7 +577,7 @@ impl DaemonState {
         let cursors_path = self.telemetry_subscription_cursors_path();
         let cursors = match read_private_json_or_default::<
             BTreeMap<String, SubscriptionDeliveryCursor>,
-        >(&dir, &cursors_path, MAX_REFLECTION_STATE_BYTES)
+        >(&dir, &cursors_path, MAX_SUBSCRIPTION_CURSORS_BYTES)
         {
             Ok(map) => map,
             Err(err) => {
@@ -962,6 +966,7 @@ impl DaemonState {
             self.mark_subscription_delivered_and_persist(
                 BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID,
                 board_event.op_id.clone(),
+                board_event.origin_peer.clone(),
                 board_event.lamport_ts,
             )
             .await;
@@ -1391,6 +1396,7 @@ impl DaemonState {
             self.mark_subscription_delivered_and_persist(
                 BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID,
                 board_event.op_id.clone(),
+                board_event.origin_peer.clone(),
                 board_event.lamport_ts,
             )
             .await;
@@ -1635,6 +1641,7 @@ impl DaemonState {
         &self,
         subscription_id: &str,
         op_id: String,
+        origin_peer: String,
         lamport_ts: u64,
     ) {
         let guard = self.telemetry_lock().lock().await;
@@ -1644,7 +1651,7 @@ impl DaemonState {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let cursor = tracker.subscription_cursor_mut(subscription_id);
-            cursor.mark_delivered(op_id, lamport_ts);
+            cursor.mark_delivered_with_origin(op_id, origin_peer, lamport_ts);
             tracker.subscription_cursors_snapshot()
         };
         if let Err(err) = self
@@ -1693,11 +1700,11 @@ impl DaemonState {
         let dir = self.telemetry_dir();
         let path = self.telemetry_subscription_cursors_path();
         let cloned = cursors.clone();
-        tokio::task::spawn_blocking(move || write_private_json_atomic(&dir, &path, &cloned))
-            .await
-            .map_err(|err| {
-                CoreError::Io(format!("subscription_cursors write task failed: {err}"))
-            })?
+        tokio::task::spawn_blocking(move || {
+            write_private_json_compact_atomic(&dir, &path, &cloned, MAX_SUBSCRIPTION_CURSORS_BYTES)
+        })
+        .await
+        .map_err(|err| CoreError::Io(format!("subscription_cursors write task failed: {err}")))?
     }
 
     /// Persist `provenance` while holding `self.telemetry_lock()` (`telemetry_lock ->
@@ -3329,6 +3336,27 @@ pub(crate) fn write_private_json_atomic<T: Serialize>(
     write_private_bytes_atomic(dir, path, &bytes)
 }
 
+/// Crash-safe atomic write of a compact private `0600` JSON file bounded by `max_bytes` (`PR-08`).
+pub(crate) fn write_private_json_compact_atomic<T: Serialize>(
+    dir: &Path,
+    path: &Path,
+    value: &T,
+    max_bytes: usize,
+) -> CoreResult<()> {
+    let mut bytes = serde_json::to_vec(value).map_err(|err| {
+        CoreError::InvalidEntry(format!("serialize telemetry JSON failed: {err}"))
+    })?;
+    bytes.push(b'\n');
+    if bytes.len() > max_bytes {
+        return Err(CoreError::InvalidState(format!(
+            "refusing to write oversized telemetry JSON '{}' ({} bytes > max {max_bytes} bytes)",
+            path.display(),
+            bytes.len()
+        )));
+    }
+    write_private_bytes_atomic(dir, path, &bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3854,5 +3882,48 @@ mod tests {
         let refl_model = state.reflector_model_config();
         assert_eq!(refl_model.model, "gemini-4-neon");
         assert!(refl_model.disable_implicit_cache);
+    }
+
+    #[test]
+    fn subscription_cursors_multi_sub_4096_with_64_hex_peers_round_trip_well_below_cap() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("telemetry");
+        let path = dir.join("subscription_cursors.json");
+
+        let mut cursors: BTreeMap<String, SubscriptionDeliveryCursor> = BTreeMap::new();
+        let peer_hex = "a".repeat(64);
+        let op_prefix = "ev_session_completed_0123456789abcdef_1700000000000_sub_"; // 56 bytes + 9 = 65 bytes
+        for sub_idx in 0..4usize {
+            let sub_id = format!("sub:multi-{sub_idx}");
+            let mut cursor = SubscriptionDeliveryCursor::new(&sub_id);
+            for i in 1..=epsilon_core::reflection::MAX_DELIVERED_EVENT_CURSORS {
+                let op_id = format!("{op_prefix}{sub_idx}_{i:07}");
+                assert_eq!(op_id.len(), 65);
+                assert!(cursor.mark_delivered_with_origin(op_id, peer_hex.clone(), i as u64));
+            }
+            assert_eq!(
+                cursor.delivered_op_ids.len(),
+                epsilon_core::reflection::MAX_DELIVERED_EVENT_CURSORS
+            );
+            cursors.insert(sub_id, cursor);
+        }
+
+        write_private_json_compact_atomic(&dir, &path, &cursors, MAX_SUBSCRIPTION_CURSORS_BYTES)
+            .expect("write 4 full 4096-entry subscription cursors");
+        let file_size = fs::metadata(&path).expect("stat cursors").len() as usize;
+        assert!(
+            file_size < MAX_SUBSCRIPTION_CURSORS_BYTES / 2,
+            "compact 4-subscription cursors ({file_size} bytes) should stay well below {MAX_SUBSCRIPTION_CURSORS_BYTES}"
+        );
+
+        let mut reloaded: BTreeMap<String, SubscriptionDeliveryCursor> =
+            read_private_json_or_default(&dir, &path, MAX_SUBSCRIPTION_CURSORS_BYTES)
+                .expect("reload multi-subscription cursors cleanly");
+        assert_eq!(reloaded.len(), 4);
+        for (sub_id, expected) in &cursors {
+            let loaded = reloaded.get_mut(sub_id).expect("subscription present");
+            loaded.normalize();
+            assert_eq!(loaded, expected);
+        }
     }
 }
