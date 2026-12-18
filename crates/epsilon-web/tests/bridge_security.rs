@@ -538,15 +538,13 @@ async fn bridge_rejects_malformed_jsonrpc_newline_injection_and_missing_daemon()
         None | Some(Ok(Message::Close(_))) | Some(Err(_))
     ));
 
-    // Unknown field / invalid RpcRequest -> closed fail-closed
+    // Malformed RpcRequest (missing required `method` field; ADR 0024 tolerates unknown fields) -> closed fail-closed
     let (mut ws2, _) = connect_async(ws_request(&url, Some(&origin), None))
         .await
         .expect("connect ws2");
-    ws2.send(Message::Text(
-        r#"{"id":1,"method":"session.list","params":{},"rogue":true}"#.into(),
-    ))
-    .await
-    .expect("send rogue");
+    ws2.send(Message::Text(r#"{"id":1,"params":{}}"#.into()))
+        .await
+        .expect("send malformed");
     let next2 = tokio::time::timeout(Duration::from_secs(2), ws2.next())
         .await
         .expect("must close on malformed RpcRequest");
