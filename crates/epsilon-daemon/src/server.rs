@@ -3,26 +3,42 @@
 
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use epsilon_core::CoreError;
 use epsilon_proto::{
-    DaemonEvent, EventEnvelope, EventScope, RpcError, RpcId, RpcRequest, RpcResponse, ServerFrame,
+    DaemonEvent, EventEnvelope, EventScope, PeerId, RpcError, RpcId, RpcRequest, RpcResponse,
+    ServerFrame,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::events::scope_matches;
-use crate::state::{DaemonConfig, DaemonState};
+use crate::mesh_authz::{
+    RemoteSubscriptionGuard, RemoteSubscriptionTracker, RpcCallerContext, VerifiedMeshPeer,
+    check_and_strip_must_understand,
+};
+use crate::mesh_gateway::TunnelTarget;
+use crate::state::{DaemonConfig, DaemonState, error_codes};
 
 /// Proposed maximum single JSON-RPC frame size (16 MiB) to fail closed against unbounded lines.
 pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bounded outbound frame queue capacity for remote `/epsilon/rpc/1` streams (`SEC-12`).
+const REMOTE_STREAM_OUTBOUND_CAPACITY: usize = 512;
+
+/// Maximum poll slice for remote certificate expiry checks so both real short-TTL certificates
+/// and injected `ManualClock` advances tear down idle streams promptly (`SEC-08`).
+const REMOTE_EXPIRY_CHECK_SLICE_MS: u64 = 50;
 
 /// Bounded grace window for background supervisors (including the task-exit router draining
 /// already-buffered exit notifications) to exit cleanly on shutdown before aborting.
@@ -418,7 +434,6 @@ fn set_owner_only_file_mode(_path: &Path) -> io::Result<()> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SubscribeParams {
     #[serde(default = "default_event_scope")]
     scope: EventScope,
@@ -426,22 +441,171 @@ struct SubscribeParams {
     after_seq: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TunnelOpenParams {
+    node: String,
+}
+
 fn default_event_scope() -> EventScope {
     EventScope::Global
 }
 
+#[derive(Clone)]
+enum OutboundFrameSender {
+    Unbounded(mpsc::UnboundedSender<ServerFrame>),
+    Bounded(mpsc::Sender<ServerFrame>),
+}
+
+impl OutboundFrameSender {
+    async fn send(&self, frame: ServerFrame) -> Result<(), ()> {
+        match self {
+            Self::Unbounded(tx) => tx.send(frame).map_err(|_| ()),
+            Self::Bounded(tx) => tx.send(frame).await.map_err(|_| ()),
+        }
+    }
+}
+
+enum OutboundFrameReceiver {
+    Unbounded(mpsc::UnboundedReceiver<ServerFrame>),
+    Bounded(mpsc::Receiver<ServerFrame>),
+}
+
+impl OutboundFrameReceiver {
+    async fn recv(&mut self) -> Option<ServerFrame> {
+        match self {
+            Self::Unbounded(rx) => rx.recv().await,
+            Self::Bounded(rx) => rx.recv().await,
+        }
+    }
+}
+
+/// Wrapper combining independent `AsyncRead` and `AsyncWrite` halves into a single bidirectional
+/// stream for `tokio::io::copy_bidirectional`.
+struct SplitIo<R, W> {
+    reader: R,
+    writer: W,
+}
+
+impl<R: AsyncRead + Unpin, W: Unpin> AsyncRead for SplitIo<R, W> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for SplitIo<R, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.writer).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_shutdown(cx)
+    }
+}
+
+async fn wait_until_peer_revoked(
+    state: &DaemonState,
+    peer_id: &PeerId,
+    rev_rx: &mut watch::Receiver<u64>,
+) {
+    loop {
+        if rev_rx.changed().await.is_err() {
+            // Transport shut down.
+            return;
+        }
+        if let Ok(Some(store)) = state.load_persisted_peer_store().await
+            && (store.is_peer_revoked(peer_id)
+                || store.peers().get(peer_id).is_some_and(|r| r.revoked))
+        {
+            return;
+        }
+    }
+}
+
 /// Serve multiplexed newline-delimited JSON-RPC (`RpcRequest` -> `ServerFrame::{Response, Event}`)
-/// over any async stream (`UnixStream`, `epsilon attach --stdio`, or in-memory `tokio::io::duplex`
-/// in tests; ADR 0005, PR-05, PR-08).
-pub async fn serve_stream<R, W>(state: Arc<DaemonState>, reader: R, mut writer: W) -> io::Result<()>
+/// over any trusted local async stream (`UnixStream`, `epsilon attach --stdio`, or in-memory
+/// `tokio::io::duplex` in tests; ADR 0005, PR-05, PR-08).
+pub async fn serve_stream<R, W>(state: Arc<DaemonState>, reader: R, writer: W) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<ServerFrame>();
+    serve_stream_with_caller(state, RpcCallerContext::LocalUnix, reader, writer, None).await
+}
 
-    let writer_task = tokio::spawn(async move {
-        while let Some(frame) = frame_rx.recv().await {
+/// Serve multiplexed newline-delimited JSON-RPC + streaming `events.subscribe` under an explicit
+/// [`RpcCallerContext`], supporting local `mesh.tunnel.open` upgrade onto `/epsilon/rpc/1`,
+/// receiver-enforced zero-trust PEP authorization, bounded remote outbound queues, and immediate
+/// mid-stream revocation and certificate-expiry termination (`SEC-01..SEC-12`, ADR 0024).
+pub async fn serve_stream_with_caller<R, W>(
+    state: Arc<DaemonState>,
+    caller: RpcCallerContext,
+    reader: R,
+    mut writer: W,
+    mut revocation_rx: Option<watch::Receiver<u64>>,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    // Initial live verification for remote mesh peers before serving any frame (`SEC-02`).
+    if let RpcCallerContext::MeshPeer(ref peer) = caller
+        && state.verify_mesh_peer_live(peer).await.is_err()
+    {
+        return Ok(());
+    }
+
+    let (frame_tx, mut frame_rx) = match caller {
+        RpcCallerContext::LocalUnix => {
+            let (tx, rx) = mpsc::unbounded_channel::<ServerFrame>();
+            (
+                OutboundFrameSender::Unbounded(tx),
+                OutboundFrameReceiver::Unbounded(rx),
+            )
+        }
+        RpcCallerContext::MeshPeer(_) => {
+            let (tx, rx) = mpsc::channel::<ServerFrame>(REMOTE_STREAM_OUTBOUND_CAPACITY);
+            (
+                OutboundFrameSender::Bounded(tx),
+                OutboundFrameReceiver::Bounded(rx),
+            )
+        }
+    };
+
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+
+    let writer_task: JoinHandle<W> = tokio::spawn(async move {
+        loop {
+            if *cancel_rx.borrow() {
+                break;
+            }
+            let frame = tokio::select! {
+                biased;
+                changed = cancel_rx.changed() => {
+                    if changed.is_err() || *cancel_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                maybe_frame = frame_rx.recv() => {
+                    match maybe_frame {
+                        Some(f) => f,
+                        None => break,
+                    }
+                }
+            };
             let mut line = match serde_json::to_string(&frame) {
                 Ok(s) => s,
                 Err(err) => {
@@ -457,16 +621,80 @@ where
                 break;
             }
         }
+        writer
     });
 
     let mut buf_reader = BufReader::new(reader);
     let mut line_buf = Vec::new();
     let mut sub_tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut rpc_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mut terminated_for_security = false;
 
     loop {
         line_buf.clear();
-        let bytes_read = read_bounded_line(&mut buf_reader, &mut line_buf, MAX_FRAME_BYTES).await?;
+
+        let bytes_read = if let RpcCallerContext::MeshPeer(ref peer) = caller {
+            let remaining_ms = peer
+                .auth_node
+                .expires_at_ms
+                .saturating_sub(state.clock().now_ms());
+            if remaining_ms == 0 {
+                terminated_for_security = true;
+                break;
+            }
+            let slice_ms = remaining_ms.clamp(1, REMOTE_EXPIRY_CHECK_SLICE_MS);
+            let expiry_sleep = tokio::time::sleep(Duration::from_millis(slice_ms));
+            tokio::pin!(expiry_sleep);
+
+            enum LoopEvent {
+                Line(io::Result<usize>),
+                RevocationChanged(bool),
+                ExpiryTick,
+            }
+
+            let ev = if let Some(ref mut rev_rx) = revocation_rx {
+                tokio::select! {
+                    biased;
+                    changed = rev_rx.changed() => LoopEvent::RevocationChanged(changed.is_ok()),
+                    _ = &mut expiry_sleep => LoopEvent::ExpiryTick,
+                    res = read_bounded_line(&mut buf_reader, &mut line_buf, MAX_FRAME_BYTES) => {
+                        LoopEvent::Line(res)
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut expiry_sleep => LoopEvent::ExpiryTick,
+                    res = read_bounded_line(&mut buf_reader, &mut line_buf, MAX_FRAME_BYTES) => {
+                        LoopEvent::Line(res)
+                    }
+                }
+            };
+
+            match ev {
+                LoopEvent::RevocationChanged(ok) => {
+                    if !ok || state.verify_mesh_peer_live(peer).await.is_err() {
+                        terminated_for_security = true;
+                        break;
+                    }
+                    continue;
+                }
+                LoopEvent::ExpiryTick => {
+                    if state.clock().now_ms() >= peer.auth_node.expires_at_ms {
+                        terminated_for_security = true;
+                        break;
+                    }
+                    continue;
+                }
+                LoopEvent::Line(res) => match res {
+                    Ok(n) => n,
+                    Err(_) => break,
+                },
+            }
+        } else {
+            read_bounded_line(&mut buf_reader, &mut line_buf, MAX_FRAME_BYTES).await?
+        };
+
         if bytes_read == 0 {
             break;
         }
@@ -478,17 +706,19 @@ where
                     format!("RPC frame exceeded maximum size ({MAX_FRAME_BYTES} bytes)"),
                 ),
             ));
-            let _ = frame_tx.send(err_frame);
+            let _ = frame_tx.send(err_frame).await;
             continue;
         }
 
         let raw = match std::str::from_utf8(&line_buf) {
             Ok(s) => s.trim(),
             Err(err) => {
-                let _ = frame_tx.send(ServerFrame::Response(RpcResponse::err(
-                    RpcId::Number(0),
-                    RpcError::new(RpcError::PARSE_ERROR, format!("invalid UTF-8 frame: {err}")),
-                )));
+                let _ = frame_tx
+                    .send(ServerFrame::Response(RpcResponse::err(
+                        RpcId::Number(0),
+                        RpcError::new(RpcError::PARSE_ERROR, format!("invalid UTF-8 frame: {err}")),
+                    )))
+                    .await;
                 continue;
             }
         };
@@ -500,36 +730,225 @@ where
         let req = match parse_rpc_request_frame(raw) {
             Ok(req) => req,
             Err(err_resp) => {
-                if frame_tx.send(ServerFrame::Response(err_resp)).is_err() {
+                if frame_tx
+                    .send(ServerFrame::Response(err_resp))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 continue;
             }
         };
 
-        if req.method == "events.subscribe" {
-            let params_val = if req.params.is_null() {
+        // Local-only `mesh.tunnel.open` upgrade onto `/epsilon/rpc/1` (ADR 0024).
+        if req.method == "mesh.tunnel.open" && matches!(caller, RpcCallerContext::LocalUnix) {
+            let mut params_val = if req.params.is_null() {
                 json!({})
             } else {
                 req.params
             };
+            if let Err(err) = check_and_strip_must_understand(&mut params_val) {
+                if frame_tx
+                    .send(ServerFrame::Response(RpcResponse::err(req.id, err)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            sub_tasks.retain(|h| !h.is_finished());
+            if !sub_tasks.is_empty() {
+                let err = RpcError::new(
+                    error_codes::INVALID_STATE,
+                    "cannot invoke mesh.tunnel.open on a socket with active event subscriptions",
+                );
+                if frame_tx
+                    .send(ServerFrame::Response(RpcResponse::err(req.id, err)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            let tunnel_params: TunnelOpenParams = match serde_json::from_value(params_val) {
+                Ok(p) => p,
+                Err(err) => {
+                    let resp = RpcResponse::err(
+                        req.id,
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("invalid mesh.tunnel.open params: {err}"),
+                        ),
+                    );
+                    if frame_tx.send(ServerFrame::Response(resp)).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            match state.open_mesh_tunnel_target(&tunnel_params.node).await {
+                Ok(TunnelTarget::Local(resp_payload)) => {
+                    let val = serde_json::to_value(resp_payload).unwrap_or(Value::Null);
+                    if frame_tx
+                        .send(ServerFrame::Response(RpcResponse::ok(req.id, val)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                Ok(TunnelTarget::Remote {
+                    response,
+                    mut rpc_stream,
+                    transport,
+                    target_peer_id,
+                }) => {
+                    // Drain any prior in-flight local RPCs and cleanly recover raw `writer`.
+                    for handle in rpc_tasks {
+                        let _ = handle.await;
+                    }
+                    drop(frame_tx);
+                    let mut raw_writer = match writer_task.await {
+                        Ok(w) => w,
+                        Err(_) => return Ok(()),
+                    };
+
+                    let ok_val = serde_json::to_value(&response).unwrap_or(Value::Null);
+                    let ok_frame = ServerFrame::Response(RpcResponse::ok(req.id, ok_val));
+                    let mut line = serde_json::to_string(&ok_frame).map_err(io::Error::other)?;
+                    line.push('\n');
+                    raw_writer.write_all(line.as_bytes()).await?;
+                    raw_writer.flush().await?;
+
+                    // Forward any client bytes already buffered in `buf_reader` before splicing.
+                    let buffered = buf_reader.buffer().to_vec();
+                    if !buffered.is_empty() {
+                        buf_reader.consume(buffered.len());
+                        rpc_stream
+                            .send
+                            .write_all(&buffered)
+                            .await
+                            .map_err(io::Error::other)?;
+                        rpc_stream.send.flush().await.map_err(io::Error::other)?;
+                    }
+                    let raw_reader = buf_reader.into_inner();
+
+                    let mut local_io = SplitIo {
+                        reader: raw_reader,
+                        writer: raw_writer,
+                    };
+                    let mut remote_io = SplitIo {
+                        reader: rpc_stream.recv,
+                        writer: rpc_stream.send,
+                    };
+                    let mut local_rev_rx = transport.subscribe_revocations();
+                    tokio::select! {
+                        res = tokio::io::copy_bidirectional(&mut local_io, &mut remote_io) => {
+                            let _ = res;
+                        }
+                        _ = wait_until_peer_revoked(&state, &target_peer_id, &mut local_rev_rx) => {}
+                    }
+                    return Ok(());
+                }
+                Err(rpc_err) => {
+                    if frame_tx
+                        .send(ServerFrame::Response(RpcResponse::err(req.id, rpc_err)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if req.method == "events.subscribe" {
+            let mut params_val = if req.params.is_null() {
+                json!({})
+            } else {
+                req.params
+            };
+            if let Err(err) = check_and_strip_must_understand(&mut params_val) {
+                if frame_tx
+                    .send(ServerFrame::Response(RpcResponse::err(req.id, err)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
             let parsed: Result<SubscribeParams, _> = serde_json::from_value(params_val);
             match parsed {
                 Ok(sub_params) => {
+                    let filter_policy = match state
+                        .authorize_event_subscription(&caller, &sub_params.scope)
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(err) => {
+                            if frame_tx
+                                .send(ServerFrame::Response(RpcResponse::err(req.id, err)))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+
+                    let sub_guard: Option<RemoteSubscriptionGuard> =
+                        if let RpcCallerContext::MeshPeer(ref peer) = caller {
+                            match RemoteSubscriptionTracker::try_acquire(
+                                state.remote_sub_tracker(),
+                                peer.auth_node.peer_id.clone(),
+                            ) {
+                                Ok(g) => Some(g),
+                                Err(err) => {
+                                    if frame_tx
+                                        .send(ServerFrame::Response(RpcResponse::err(req.id, err)))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
                     let prepared = state
                         .subscribe_with_snapshot(sub_params.scope, sub_params.after_seq)
                         .await;
+
+                    let mut filtered_replay = Vec::with_capacity(prepared.replay_events.len());
+                    for env in prepared.replay_events {
+                        if state.should_forward_event(&filter_policy, &env).await {
+                            filtered_replay.push(env);
+                        }
+                    }
+
                     let ack = json!({
                         "subscribed": true,
                         "scope": prepared.scope,
                         "latest_seq": prepared.latest_seq,
-                        "replayed": prepared.replay_events.len(),
+                        "replayed": filtered_replay.len(),
                         "snapshot_required": prepared.snapshot.is_some(),
                     });
 
                     // 1. Send subscribe acknowledgement response first.
                     if frame_tx
                         .send(ServerFrame::Response(RpcResponse::ok(req.id, ack)))
+                        .await
                         .is_err()
                     {
                         break;
@@ -537,7 +956,10 @@ where
 
                     // 2. Synchronously enqueue either SnapshotCatchUp or every replayed event
                     //    onto the single FIFO writer channel BEFORE spawning the live forwarder.
-                    if let Some(snapshot) = prepared.snapshot {
+                    if let Some(mut snapshot) = prepared.snapshot {
+                        state
+                            .filter_catch_up_snapshot(&filter_policy, &mut snapshot)
+                            .await;
                         let catch_up = EventEnvelope {
                             seq: prepared.latest_seq,
                             scope: prepared.scope.clone(),
@@ -547,13 +969,13 @@ where
                                 snapshot,
                             },
                         };
-                        if frame_tx.send(ServerFrame::event(catch_up)).is_err() {
+                        if frame_tx.send(ServerFrame::event(catch_up)).await.is_err() {
                             break;
                         }
                     } else {
                         let mut failed = false;
-                        for env in prepared.replay_events {
-                            if frame_tx.send(ServerFrame::event(env)).is_err() {
+                        for env in filtered_replay {
+                            if frame_tx.send(ServerFrame::event(env)).await.is_err() {
                                 failed = true;
                                 break;
                             }
@@ -564,49 +986,121 @@ where
                     }
 
                     // 3. Stream live events with `seq > last_sent_seq` concurrently, deduplicating
-                    //    any entries already reflected in the catch-up snapshot.
+                    //    any entries already reflected in the catch-up snapshot and enforcing
+                    //    live revocation/expiry & UserAgent redaction (`SEC-07`, `SEC-08`).
                     let tx_live = frame_tx.clone();
                     let state_live = Arc::clone(&state);
                     let scope = prepared.scope;
                     let mut rx = prepared.rx;
                     let mut last_sent_seq = prepared.latest_seq;
                     let mut dedup = prepared.dedup;
+                    let mut sub_cancel_rx = cancel_tx.subscribe();
+                    let mut sub_rev_rx = revocation_rx.clone();
+                    let peer_for_live: Option<VerifiedMeshPeer> = caller.mesh_peer().cloned();
                     let handle = tokio::spawn(async move {
+                        let _guard = sub_guard;
                         loop {
-                            match rx.recv().await {
-                                Ok(env) => {
-                                    if env.seq <= last_sent_seq
-                                        || !scope_matches(&scope, &env.scope)
+                            if *sub_cancel_rx.borrow() {
+                                break;
+                            }
+                            if let Some(ref peer) = peer_for_live
+                                && state_live.clock().now_ms() >= peer.auth_node.expires_at_ms
+                            {
+                                break;
+                            }
+
+                            enum SubEvent {
+                                Cancelled,
+                                RevocationChanged(bool),
+                                Recv(Box<Result<EventEnvelope, broadcast::error::RecvError>>),
+                            }
+
+                            let ev = if let Some(ref mut rrx) = sub_rev_rx {
+                                tokio::select! {
+                                    biased;
+                                    _ = sub_cancel_rx.changed() => SubEvent::Cancelled,
+                                    changed = rrx.changed() => SubEvent::RevocationChanged(changed.is_ok()),
+                                    res = rx.recv() => SubEvent::Recv(Box::new(res)),
+                                }
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    _ = sub_cancel_rx.changed() => SubEvent::Cancelled,
+                                    res = rx.recv() => SubEvent::Recv(Box::new(res)),
+                                }
+                            };
+
+                            match ev {
+                                SubEvent::Cancelled => break,
+                                SubEvent::RevocationChanged(ok) => {
+                                    if !ok {
+                                        break;
+                                    }
+                                    if let Some(ref peer) = peer_for_live
+                                        && state_live.verify_mesh_peer_live(peer).await.is_err()
                                     {
-                                        continue;
-                                    }
-                                    last_sent_seq = env.seq;
-                                    if dedup.is_duplicate(&env.event) {
-                                        continue;
-                                    }
-                                    if tx_live.send(ServerFrame::event(env)).is_err() {
                                         break;
                                     }
                                 }
-                                Err(broadcast::error::RecvError::Lagged(_)) => {
-                                    let catch_up_state = state_live.catch_up_snapshot(&scope).await;
-                                    rx = catch_up_state.rx;
-                                    last_sent_seq = catch_up_state.latest_seq;
-                                    dedup = catch_up_state.dedup;
-                                    let catch_up = EventEnvelope {
-                                        seq: catch_up_state.latest_seq,
-                                        scope: scope.clone(),
-                                        event: DaemonEvent::SnapshotCatchUp {
+                                SubEvent::Recv(boxed) => match *boxed {
+                                    Ok(env) => {
+                                        if let Some(ref peer) = peer_for_live
+                                            && state_live.verify_mesh_peer_live(peer).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                        if env.seq <= last_sent_seq
+                                            || !scope_matches(&scope, &env.scope)
+                                        {
+                                            continue;
+                                        }
+                                        last_sent_seq = env.seq;
+                                        if dedup.is_duplicate(&env.event) {
+                                            continue;
+                                        }
+                                        if !state_live
+                                            .should_forward_event(&filter_policy, &env)
+                                            .await
+                                        {
+                                            continue;
+                                        }
+                                        if tx_live.send(ServerFrame::event(env)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                                        if let Some(ref peer) = peer_for_live
+                                            && state_live.verify_mesh_peer_live(peer).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                        let mut catch_up_state =
+                                            state_live.catch_up_snapshot(&scope).await;
+                                        state_live
+                                            .filter_catch_up_snapshot(
+                                                &filter_policy,
+                                                &mut catch_up_state.snapshot,
+                                            )
+                                            .await;
+                                        rx = catch_up_state.rx;
+                                        last_sent_seq = catch_up_state.latest_seq;
+                                        dedup = catch_up_state.dedup;
+                                        let catch_up = EventEnvelope {
+                                            seq: catch_up_state.latest_seq,
                                             scope: scope.clone(),
-                                            latest_seq: catch_up_state.latest_seq,
-                                            snapshot: catch_up_state.snapshot,
-                                        },
-                                    };
-                                    if tx_live.send(ServerFrame::event(catch_up)).is_err() {
-                                        break;
+                                            event: DaemonEvent::SnapshotCatchUp {
+                                                scope: scope.clone(),
+                                                latest_seq: catch_up_state.latest_seq,
+                                                snapshot: catch_up_state.snapshot,
+                                            },
+                                        };
+                                        if tx_live.send(ServerFrame::event(catch_up)).await.is_err()
+                                        {
+                                            break;
+                                        }
                                     }
-                                }
-                                Err(broadcast::error::RecvError::Closed) => break,
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                },
                             }
                         }
                     });
@@ -621,7 +1115,7 @@ where
                             format!("invalid events.subscribe params: {err}"),
                         ),
                     );
-                    if frame_tx.send(ServerFrame::Response(resp)).is_err() {
+                    if frame_tx.send(ServerFrame::Response(resp)).await.is_err() {
                         break;
                     }
                 }
@@ -631,13 +1125,29 @@ where
 
         // Dispatch all other RPC requests concurrently so slow calls never block cancel/steer/ping.
         let state_req = Arc::clone(&state);
+        let caller_req = caller.clone();
         let tx_req = frame_tx.clone();
         let handle = tokio::spawn(async move {
-            let resp = state_req.handle_request(req).await;
-            let _ = tx_req.send(ServerFrame::Response(resp));
+            let resp = state_req.handle_request_with_caller(&caller_req, req).await;
+            let _ = tx_req.send(ServerFrame::Response(resp)).await;
         });
         rpc_tasks.retain(|h| !h.is_finished());
         rpc_tasks.push(handle);
+    }
+
+    if terminated_for_security {
+        // Immediate kill-switch on revocation or cert expiry: cancel writer, abort all
+        // subscription and in-flight RPC tasks so ZERO further frames are emitted (`SEC-07`, `SEC-08`).
+        let _ = cancel_tx.send(true);
+        for handle in sub_tasks {
+            handle.abort();
+        }
+        for handle in rpc_tasks {
+            handle.abort();
+        }
+        drop(frame_tx);
+        let _ = writer_task.await;
+        return Ok(());
     }
 
     // Client disconnected (or closed write half): stop streaming subscriptions immediately

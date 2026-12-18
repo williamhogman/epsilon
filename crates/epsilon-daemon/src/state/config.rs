@@ -50,6 +50,8 @@ pub struct DaemonConfig {
     pub enable_iroh_inbound_supervisor: bool,
     pub enable_auto_reflection: bool,
     pub iroh_relay_config: RelayConfig,
+    pub iroh_bind_port: Option<u16>,
+    pub iroh_bind_port_strict: bool,
     pub model: Option<Arc<dyn ModelClient>>,
     pub gemini_client: Option<Arc<GeminiClient>>,
     pub openai_client: Option<Arc<OpenAiClient>>,
@@ -92,6 +94,8 @@ impl fmt::Debug for DaemonConfig {
             )
             .field("enable_auto_reflection", &self.enable_auto_reflection)
             .field("iroh_relay_config", &self.iroh_relay_config)
+            .field("iroh_bind_port", &self.iroh_bind_port)
+            .field("iroh_bind_port_strict", &self.iroh_bind_port_strict)
             .finish_non_exhaustive()
     }
 }
@@ -138,6 +142,8 @@ impl DaemonConfig {
             enable_iroh_inbound_supervisor: true,
             enable_auto_reflection: false,
             iroh_relay_config: RelayConfig::DisabledLocalOnly,
+            iroh_bind_port: None,
+            iroh_bind_port_strict: false,
             model: None,
             gemini_client: None,
             openai_client: None,
@@ -208,6 +214,12 @@ impl DaemonConfig {
 
     pub fn with_iroh_relay_config(mut self, relay: RelayConfig) -> Self {
         self.iroh_relay_config = relay;
+        self
+    }
+
+    pub fn with_iroh_bind_port(mut self, port: Option<u16>, strict: bool) -> Self {
+        self.iroh_bind_port = port;
+        self.iroh_bind_port_strict = strict;
         self
     }
 

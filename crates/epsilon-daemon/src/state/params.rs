@@ -4,9 +4,9 @@ use epsilon_core::CoreError;
 use epsilon_gemini::{WireContent, WirePart, WireTool};
 use epsilon_proto::{
     CausalProvenance, EntryId, EpochFenceNotice, FileTransferChunk, FileTransferHeader,
-    ModelConfig, PeerId, ProjectSlug, PromptMode, ReflectionPolicy, RemoteProjectSummary, RpcError,
-    ScheduleId, ScopeId, SessionId, SwarmId, TaskId, ThinkingLevel, TokenBudget,
-    UserAgentBackupSnapshot, WorkspaceMode,
+    MeshErrorKind, ModelConfig, PeerId, ProjectSlug, PromptMode, ReflectionPolicy,
+    RemoteProjectSummary, RpcError, ScheduleId, ScopeId, SessionId, SwarmId, TaskId, ThinkingLevel,
+    TokenBudget, UserAgentBackupSnapshot, WorkspaceMode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +23,24 @@ pub mod error_codes {
     pub const MODEL_ERROR: i32 = -32015;
     pub const IO_ERROR: i32 = -32016;
     pub const CANCELLED: i32 = -32017;
+    pub const MESH_PEER_UNKNOWN: i32 = -32040;
+    pub const MESH_PEER_AMBIGUOUS: i32 = -32041;
+    pub const MESH_PEER_OFFLINE: i32 = -32042;
+    pub const MESH_PEER_REVOKED: i32 = -32043;
+    pub const MESH_VERSION_SKEW: i32 = -32044;
+    pub const MESH_AUTH_DENIED: i32 = -32045;
+    pub const MESH_POLICY_DENIED: i32 = -32046;
+    pub const MESH_LOCAL_DISABLED: i32 = -32047;
+    pub const MESH_PROXY_HOP_LIMIT: i32 = -32048;
+    pub const MESH_CERT_EXPIRED: i32 = -32049;
+}
+
+/// Build a structured mesh transport/authorization [`RpcError`] carrying both the canonical
+/// `-32040..-32049` code and `data.mesh_error_kind` (ADR 0024).
+pub fn mesh_rpc_error(kind: MeshErrorKind, message: impl Into<String>) -> RpcError {
+    RpcError::new(kind.rpc_error_code(), message).with_data(json!({
+        "mesh_error_kind": kind,
+    }))
 }
 
 pub(crate) fn validate_id_slug(kind: &str, raw: &str) -> Result<(), RpcError> {
@@ -158,7 +176,6 @@ impl ModelInput {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct EmptyParams {}
 
 #[derive(Debug, Default, Deserialize)]
@@ -222,20 +239,17 @@ pub(super) struct SessionCreateParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct SessionListParams {
     #[serde(default)]
     pub(super) workspace_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct SessionIdParams {
     pub(super) session_id: SessionId,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct OptionalSessionIdParams {
     #[serde(default)]
     pub(super) session_id: Option<SessionId>,
@@ -329,6 +343,11 @@ pub(super) struct SessionSetToolsParams {
 }
 
 #[derive(Debug, Deserialize)]
+pub(super) struct TaskStatusParams {
+    pub(super) task_id: TaskId,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TaskIdParams {
     pub(super) task_id: TaskId,
@@ -388,6 +407,11 @@ pub(super) struct ProjectCreateParams {
     pub(super) skills_paths: Option<Vec<String>>,
     #[serde(default)]
     pub(super) reflection_policy: Option<ReflectionPolicy>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ProjectGetParams {
+    pub(super) slug: ProjectSlug,
 }
 
 #[derive(Debug, Deserialize)]
@@ -477,7 +501,6 @@ pub(super) struct UserAgentBackupApplyParams {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct SwarmListParams {
     #[serde(default)]
     pub(super) project: Option<ProjectSlug>,
@@ -509,7 +532,6 @@ pub(super) struct SwarmCreateParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct SwarmIdParams {
     pub(super) swarm_id: SwarmId,
 }
@@ -610,7 +632,6 @@ pub(super) struct BoardPostParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct BoardTailParams {
     pub(super) swarm_id: SwarmId,
     #[serde(default)]
