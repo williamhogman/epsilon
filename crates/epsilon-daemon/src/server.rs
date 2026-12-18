@@ -624,16 +624,13 @@ where
         writer
     });
 
-    let mut buf_reader = BufReader::new(reader);
-    let mut line_buf = Vec::new();
+    let mut line_reader = BoundedLineReader::new(reader, MAX_FRAME_BYTES);
     let mut sub_tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut rpc_tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut terminated_for_security = false;
 
     loop {
-        line_buf.clear();
-
-        let bytes_read = if let RpcCallerContext::MeshPeer(ref peer) = caller {
+        let line_event = if let RpcCallerContext::MeshPeer(ref peer) = caller {
             let remaining_ms = peer
                 .auth_node
                 .expires_at_ms
@@ -647,7 +644,7 @@ where
             tokio::pin!(expiry_sleep);
 
             enum LoopEvent {
-                Line(io::Result<usize>),
+                Line(io::Result<BoundedLine>),
                 RevocationChanged(bool),
                 ExpiryTick,
             }
@@ -657,17 +654,13 @@ where
                     biased;
                     changed = rev_rx.changed() => LoopEvent::RevocationChanged(changed.is_ok()),
                     _ = &mut expiry_sleep => LoopEvent::ExpiryTick,
-                    res = read_bounded_line(&mut buf_reader, &mut line_buf, MAX_FRAME_BYTES) => {
-                        LoopEvent::Line(res)
-                    }
+                    res = line_reader.next_line() => LoopEvent::Line(res),
                 }
             } else {
                 tokio::select! {
                     biased;
                     _ = &mut expiry_sleep => LoopEvent::ExpiryTick,
-                    res = read_bounded_line(&mut buf_reader, &mut line_buf, MAX_FRAME_BYTES) => {
-                        LoopEvent::Line(res)
-                    }
+                    res = line_reader.next_line() => LoopEvent::Line(res),
                 }
             };
 
@@ -687,28 +680,29 @@ where
                     continue;
                 }
                 LoopEvent::Line(res) => match res {
-                    Ok(n) => n,
+                    Ok(line) => line,
                     Err(_) => break,
                 },
             }
         } else {
-            read_bounded_line(&mut buf_reader, &mut line_buf, MAX_FRAME_BYTES).await?
+            line_reader.next_line().await?
         };
 
-        if bytes_read == 0 {
-            break;
-        }
-        if bytes_read > MAX_FRAME_BYTES {
-            let err_frame = ServerFrame::Response(RpcResponse::err(
-                RpcId::Number(0),
-                RpcError::new(
-                    RpcError::INVALID_REQUEST,
-                    format!("RPC frame exceeded maximum size ({MAX_FRAME_BYTES} bytes)"),
-                ),
-            ));
-            let _ = frame_tx.send(err_frame).await;
-            continue;
-        }
+        let line_buf = match line_event {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLarge => {
+                let err_frame = ServerFrame::Response(RpcResponse::err(
+                    RpcId::Number(0),
+                    RpcError::new(
+                        RpcError::INVALID_REQUEST,
+                        format!("RPC frame exceeded maximum size ({MAX_FRAME_BYTES} bytes)"),
+                    ),
+                ));
+                let _ = frame_tx.send(err_frame).await;
+                continue;
+            }
+            BoundedLine::Line(buf) => buf,
+        };
 
         let raw = match std::str::from_utf8(&line_buf) {
             Ok(s) => s.trim(),
@@ -825,10 +819,9 @@ where
                     raw_writer.write_all(line.as_bytes()).await?;
                     raw_writer.flush().await?;
 
-                    // Forward any client bytes already buffered in `buf_reader` before splicing.
-                    let buffered = buf_reader.buffer().to_vec();
+                    // Forward any client bytes already buffered in `line_reader` before splicing.
+                    let (buffered, raw_reader) = line_reader.into_buffered_and_inner();
                     if !buffered.is_empty() {
-                        buf_reader.consume(buffered.len());
                         rpc_stream
                             .send
                             .write_all(&buffered)
@@ -836,7 +829,6 @@ where
                             .map_err(io::Error::other)?;
                         rpc_stream.send.flush().await.map_err(io::Error::other)?;
                     }
-                    let raw_reader = buf_reader.into_inner();
 
                     let mut local_io = SplitIo {
                         reader: raw_reader,
@@ -1146,6 +1138,7 @@ where
             handle.abort();
         }
         drop(frame_tx);
+        writer_task.abort();
         let _ = writer_task.await;
         return Ok(());
     }
@@ -1196,6 +1189,105 @@ fn parse_rpc_request_frame(raw: &str) -> Result<RpcRequest, RpcResponse> {
     }
 }
 
+/// Outcome of reading one newline-delimited frame from [`BoundedLineReader`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    /// Clean EOF with no buffered partial bytes.
+    Eof,
+    /// Complete `\n`-terminated line (or final trailing line before EOF) within `max_bytes`.
+    Line(Vec<u8>),
+    /// Line exceeded `max_bytes`; all bytes through `\n` (or EOF) have been drained fail-closed.
+    TooLarge,
+}
+
+/// Stateful, cancellation-safe bounded newline-delimited line reader.
+///
+/// Retains partial `buf`, cumulative `total` bytes, and `overflowed` state across `tokio::select!`
+/// cancellations (such as 50ms expiry ticks and revocation watch updates) until `\n` or EOF so
+/// multi-chunk frames are never corrupted and `max_bytes` is never reset.
+pub(crate) struct BoundedLineReader<R> {
+    reader: BufReader<R>,
+    buf: Vec<u8>,
+    total: usize,
+    overflowed: bool,
+    max_bytes: usize,
+}
+
+impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
+    pub(crate) fn new(reader: R, max_bytes: usize) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            buf: Vec::new(),
+            total: 0,
+            overflowed: false,
+            max_bytes,
+        }
+    }
+
+    /// Consume any bytes already buffered inside the underlying `BufReader` and return
+    /// `(buffered, inner)` for zero-byte-loss stream upgrades (e.g. `mesh.tunnel.open`).
+    pub(crate) fn into_buffered_and_inner(mut self) -> (Vec<u8>, R) {
+        let buffered = self.reader.buffer().to_vec();
+        if !buffered.is_empty() {
+            self.reader.consume(buffered.len());
+        }
+        (buffered, self.reader.into_inner())
+    }
+
+    /// Read the next `\n`-terminated line (or final trailing line before EOF) up to `max_bytes`.
+    ///
+    /// Cancellation safety:
+    /// - `self.buf`, `self.total`, and `self.overflowed` are NEVER cleared until a complete line,
+    ///   drained oversized line, or EOF is returned.
+    pub(crate) async fn next_line(&mut self) -> io::Result<BoundedLine> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                if self.overflowed {
+                    self.buf.clear();
+                    self.total = 0;
+                    self.overflowed = false;
+                    return Ok(BoundedLine::TooLarge);
+                }
+                if self.total == 0 {
+                    return Ok(BoundedLine::Eof);
+                }
+                self.total = 0;
+                return Ok(BoundedLine::Line(std::mem::take(&mut self.buf)));
+            }
+
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                let chunk_len = pos + 1;
+                let new_total = self.total.saturating_add(chunk_len);
+                let is_overflow = self.overflowed || new_total > self.max_bytes;
+                if !is_overflow {
+                    self.buf.extend_from_slice(&available[..chunk_len]);
+                }
+                self.reader.consume(chunk_len);
+                let line = std::mem::take(&mut self.buf);
+                self.total = 0;
+                self.overflowed = false;
+                return Ok(if is_overflow {
+                    BoundedLine::TooLarge
+                } else {
+                    BoundedLine::Line(line)
+                });
+            }
+
+            let chunk_len = available.len();
+            let new_total = self.total.saturating_add(chunk_len);
+            if !self.overflowed && new_total <= self.max_bytes {
+                self.buf.extend_from_slice(available);
+            } else {
+                self.overflowed = true;
+                self.buf.clear();
+            }
+            self.total = new_total;
+            self.reader.consume(chunk_len);
+        }
+    }
+}
+
 /// Read one `\n`-terminated line up to `max_bytes`; if a single line exceeds `max_bytes`, drain
 /// through the next `\n` (or EOF) and return `max_bytes + 1` so the caller fails closed cleanly.
 pub(crate) async fn read_bounded_line<R: AsyncRead + Unpin>(
@@ -1232,5 +1324,77 @@ pub(crate) async fn read_bounded_line<R: AsyncRead + Unpin>(
         }
         total += len;
         reader.consume(len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_line_reader_preserves_partial_frame_and_overflow_across_select_cancellations()
+    {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let mut line_reader = BoundedLineReader::new(reader, 64);
+
+        // Writer sends a valid JSON-RPC line split across >50ms ticks, then an oversized
+        // multi-chunk line split across >50ms ticks, then a trailing valid line.
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(b"{\"jsonrpc\":\"2.0\",").await.unwrap();
+            writer.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            writer
+                .write_all(b"\"id\":1,\"method\":\"ping\"}\n")
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // Oversized line (40 + 40 = 80 > 64) split across >50ms ticks.
+            writer.write_all(&[b'a'; 40]).await.unwrap();
+            writer.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            writer.write_all(&[b'b'; 39]).await.unwrap();
+            writer.write_all(b"\n").await.unwrap();
+            writer.flush().await.unwrap();
+
+            // Follow-up valid frame after oversized frame was drained.
+            writer.write_all(b"{\"ok\":true}\n").await.unwrap();
+            writer.flush().await.unwrap();
+        });
+
+        let mut results = Vec::new();
+        let mut ticks = 0usize;
+        loop {
+            let tick = tokio::time::sleep(Duration::from_millis(20));
+            tokio::pin!(tick);
+            tokio::select! {
+                biased;
+                _ = &mut tick => {
+                    ticks += 1;
+                    continue;
+                }
+                res = line_reader.next_line() => {
+                    let line = res.expect("next_line io ok");
+                    if line == BoundedLine::Eof {
+                        break;
+                    }
+                    results.push(line);
+                }
+            }
+        }
+        writer_task.await.unwrap();
+
+        assert!(
+            ticks >= 2,
+            "expected multiple select cancellations, got {ticks}"
+        );
+        assert_eq!(
+            results,
+            vec![
+                BoundedLine::Line(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec()),
+                BoundedLine::TooLarge,
+                BoundedLine::Line(b"{\"ok\":true}\n".to_vec()),
+            ]
+        );
     }
 }

@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use epsilon_core::{AuthorizedNode, CoreError, USER_AGENT_AGENT_ID};
 use epsilon_proto::{
-    DaemonEvent, DaemonRpcMethod, EventEnvelope, EventScope, InboundPolicyMode, MeshErrorKind,
-    NodeTrustTier, PeerId, ProjectSlug, RpcAccessClass, RpcError, RpcRequest, RpcResponse,
-    ScheduleId, SessionId, SwarmId, TaskId,
+    DaemonEvent, DaemonRpcMethod, EventEnvelope, EventScope, InboundPolicyMode,
+    InboxProjectionSnapshot, InboxTier, InboxTierCounts, MeshErrorKind, NodeTrustTier, PeerId,
+    ProjectSlug, RpcAccessClass, RpcError, RpcRequest, RpcResponse, ScheduleId, SessionId, SwarmId,
+    TaskId,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -860,25 +861,64 @@ impl DaemonState {
         caller_peer: &PeerId,
         params: &Value,
     ) -> Result<(), RpcError> {
-        let Some(node_raw) = params.get("node").and_then(Value::as_str) else {
-            return Ok(());
+        let node = match params.get("node") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "swarm.add 'node' must be a string",
+                ));
+            }
         };
-        if node_raw == caller_peer.as_str() {
-            return Err(mesh_rpc_error(
-                MeshErrorKind::ProxyHopLimit,
-                format!(
-                    "swarm.add node '{node_raw}' equals requester peer '{caller_peer}' (anti-loop)"
-                ),
-            ));
+        let node_selector = match params.get("node_selector") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "swarm.add 'node_selector' must be a string",
+                ));
+            }
+        };
+        if node.is_none() && node_selector.is_none() {
+            return Ok(());
         }
-        if let Ok(Some(peer_store)) = self.load_persisted_peer_store().await
-            && let Some(rec) = peer_store.peers().get(caller_peer)
-            && rec.label.eq_ignore_ascii_case(node_raw)
+
+        if let Some(raw_node) = node {
+            let trimmed = raw_node.trim();
+            if trimmed == caller_peer.as_str() {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::ProxyHopLimit,
+                    format!(
+                        "swarm.add node '{trimmed}' equals requester peer '{caller_peer}' (anti-loop)"
+                    ),
+                ));
+            }
+            if let Ok(Some(peer_store)) = self.load_persisted_peer_store().await
+                && let Some(rec) = peer_store.peers().get(caller_peer)
+                && rec.label.eq_ignore_ascii_case(trimmed)
+            {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::ProxyHopLimit,
+                    format!(
+                        "swarm.add node '{trimmed}' resolves to requester peer '{caller_peer}' (anti-loop)"
+                    ),
+                ));
+            }
+        }
+
+        if let Ok(resolved) = self.resolve_remote_peer(node, node_selector).await
+            && resolved.peer_id == *caller_peer
         {
+            let target_desc = node
+                .map(|n| format!("node '{}'", n.trim()))
+                .or_else(|| node_selector.map(|s| format!("node_selector '{}'", s.trim())))
+                .unwrap_or_default();
             return Err(mesh_rpc_error(
                 MeshErrorKind::ProxyHopLimit,
                 format!(
-                    "swarm.add node '{node_raw}' resolves to requester peer '{caller_peer}' (anti-loop)"
+                    "swarm.add {target_desc} resolves to requester peer '{caller_peer}' (anti-loop)"
                 ),
             ));
         }
@@ -892,13 +932,18 @@ impl DaemonState {
         allowed: &BTreeSet<ProjectSlug>,
     ) -> Result<(), RpcError> {
         match method {
-            DaemonRpcMethod::ProjectCreate
-            | DaemonRpcMethod::ProjectUpdate
-            | DaemonRpcMethod::ProjectDelete => {
+            DaemonRpcMethod::ProjectCreate | DaemonRpcMethod::ProjectDelete => Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!(
+                    "scoped owner_device is denied node-wide project lifecycle method '{}'",
+                    method.as_method_name()
+                ),
+            )),
+            DaemonRpcMethod::ProjectUpdate => {
                 let slug_str = params.get("slug").and_then(Value::as_str).ok_or_else(|| {
                     RpcError::new(
                         RpcError::INVALID_PARAMS,
-                        format!("{} requires string 'slug'", method.as_method_name()),
+                        "project.update requires string 'slug'",
                     )
                 })?;
                 let slug = ProjectSlug::parse(slug_str)
@@ -908,6 +953,18 @@ impl DaemonState {
                         MeshErrorKind::AuthDenied,
                         format!("scoped owner_device is not authorized for project '{slug}'"),
                     ));
+                }
+                if let Some(obj) = params.as_object() {
+                    for forbidden in ["repo_path", "mcp_config_path", "skills_paths"] {
+                        if obj.contains_key(forbidden) {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "scoped owner_device cannot modify '{forbidden}' via project.update"
+                                ),
+                            ));
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -1150,30 +1207,59 @@ impl DaemonState {
             | DaemonRpcMethod::SessionCancel
             | DaemonRpcMethod::SessionSwitchBranch
             | DaemonRpcMethod::SessionCompact
-            | DaemonRpcMethod::SessionPromote
             | DaemonRpcMethod::SessionSetModel
             | DaemonRpcMethod::SessionSetTools
             | DaemonRpcMethod::ScheduleCreate => {
                 self.require_session_project_param(params, tier).await?
             }
-            DaemonRpcMethod::AgentSpawn => {
-                if params.get("swarm_id").and_then(Value::as_str).is_some() {
-                    let slug = self.require_swarm_project_param(params, tier).await?;
-                    if let Some(ws_dir) = params.get("workspace_dir").and_then(Value::as_str) {
-                        let (ws_proj, _) = self
-                            .resolve_project_for_canonical_path(ws_dir, allowed)
-                            .await?;
-                        if ws_proj != slug {
-                            return Err(mesh_rpc_error(
-                                MeshErrorKind::AuthDenied,
-                                format!(
-                                    "agent.spawn workspace_dir belongs to project '{ws_proj}', not swarm project '{slug}'"
-                                ),
-                            ));
-                        }
+            DaemonRpcMethod::SessionPromote => {
+                let session_project = self.require_session_project_param(params, tier).await?;
+                if let Some(proj_val) = params.get("project")
+                    && !proj_val.is_null()
+                {
+                    let explicit = proj_val.as_str().ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "session.promote 'project' must be a string",
+                        )
+                    })?;
+                    let explicit_slug = ProjectSlug::parse(explicit)
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    if explicit_slug != session_project {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "session.promote project '{explicit_slug}' does not match session project '{session_project}'"
+                            ),
+                        ));
                     }
-                    slug
-                } else {
+                }
+                session_project
+            }
+            DaemonRpcMethod::AgentSpawn => {
+                let has_swarm_id = params.get("swarm_id").is_some_and(|v| !v.is_null());
+                let has_workspace_path = params.get("workspace_path").is_some_and(|v| !v.is_null());
+                let has_non_empty_swarm_id = params
+                    .get("swarm_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_non_empty_name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let is_solo = match params.get("kind") {
+                    Some(Value::String(k)) if k == "solo" => true,
+                    Some(Value::String(k)) if k == "swarm_member" => false,
+                    Some(_) => {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "agent.spawn 'kind' must be 'solo' or 'swarm_member'",
+                        ));
+                    }
+                    None => !(has_non_empty_swarm_id && has_non_empty_name),
+                };
+
+                let workspace_project = if has_workspace_path || is_solo {
                     let ws = params
                         .get("workspace_path")
                         .and_then(Value::as_str)
@@ -1181,12 +1267,59 @@ impl DaemonState {
                             mesh_rpc_error(
                                 MeshErrorKind::AuthDenied,
                                 format!(
-                                    "agent.spawn requires 'swarm_id' or canonical 'workspace_path' for {tier} peer"
+                                    "agent.spawn requires canonical 'workspace_path' inside an authorized project for {tier} peer"
                                 ),
                             )
                         })?;
-                    let (proj, _) = self.resolve_project_for_canonical_path(ws, allowed).await?;
-                    proj
+                    let (ws_proj, _) = self.resolve_project_for_canonical_path(ws, allowed).await?;
+                    Some(ws_proj)
+                } else {
+                    None
+                };
+
+                if has_swarm_id {
+                    let swarm_proj = self.require_swarm_project_param(params, tier).await?;
+                    if let Some(ws_dir_val) = params.get("workspace_dir")
+                        && !ws_dir_val.is_null()
+                    {
+                        let ws_dir = ws_dir_val.as_str().ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "agent.spawn 'workspace_dir' must be a string",
+                            )
+                        })?;
+                        let (ws_dir_proj, _) = self
+                            .resolve_project_for_canonical_path(ws_dir, allowed)
+                            .await?;
+                        if ws_dir_proj != swarm_proj {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "agent.spawn workspace_dir belongs to project '{ws_dir_proj}', not swarm project '{swarm_proj}'"
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(ref ws_proj) = workspace_project
+                        && ws_proj != &swarm_proj
+                    {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "agent.spawn workspace_path belongs to project '{ws_proj}', not swarm project '{swarm_proj}'"
+                            ),
+                        ));
+                    }
+                    swarm_proj
+                } else {
+                    workspace_project.ok_or_else(|| {
+                        mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "agent.spawn requires 'swarm_id' or canonical 'workspace_path' for {tier} peer"
+                            ),
+                        )
+                    })?
                 }
             }
             DaemonRpcMethod::TaskInput | DaemonRpcMethod::TaskKill => {
@@ -1970,6 +2103,51 @@ impl DaemonState {
                         if let Some(tier) = item.get("tier").and_then(Value::as_str) {
                             *recomputed_tiers.entry(tier.to_owned()).or_insert(0) += 1;
                         }
+                    }
+                }
+                if let Some(proj_val) = value.get_mut("projection") {
+                    if let Ok(mut snapshot) =
+                        serde_json::from_value::<InboxProjectionSnapshot>(proj_val.clone())
+                    {
+                        snapshot
+                            .items
+                            .retain(|item| match item.project_slug.as_ref() {
+                                Some(proj) => allowed.contains(proj),
+                                None => item
+                                    .swarm_id
+                                    .as_ref()
+                                    .is_some_and(|sw| allowed_swarms.contains(sw.as_str())),
+                            });
+                        snapshot.counts = InboxTierCounts::from_items(&snapshot.items);
+                        *proj_val = serde_json::to_value(&snapshot).unwrap_or(Value::Null);
+                    } else if let Some(proj_obj) = proj_val.as_object_mut() {
+                        let mut counts = InboxTierCounts::default();
+                        if let Some(items_arr) =
+                            proj_obj.get_mut("items").and_then(Value::as_array_mut)
+                        {
+                            items_arr.retain(|item| {
+                                match item.get("project_slug").and_then(Value::as_str) {
+                                    Some(proj) => allowed.contains(&ProjectSlug::from(proj)),
+                                    None => item
+                                        .get("swarm_id")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|sw| allowed_swarms.contains(sw)),
+                                }
+                            });
+                            for item in items_arr.iter() {
+                                if let Some(tier_str) = item.get("tier").and_then(Value::as_str)
+                                    && let Ok(tier) = tier_str.parse::<InboxTier>()
+                                {
+                                    counts.increment(tier);
+                                }
+                            }
+                        }
+                        proj_obj.insert(
+                            "counts".to_owned(),
+                            serde_json::to_value(counts).unwrap_or(Value::Null),
+                        );
+                    } else {
+                        *proj_val = Value::Null;
                     }
                 }
                 if let Some(obj) = value.as_object_mut() {
