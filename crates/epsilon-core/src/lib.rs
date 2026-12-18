@@ -79,6 +79,7 @@ pub use liveness::{
     LivenessClassifier, LivenessConfig, LivenessVerdict, LockHolderState, PipeEndpoint,
     PressureSample, PressureScope, ProcessIdentity, ProcessNodeSample, ProcessTreeSample,
     ResourceStarvationCause, SocketEndpoint, ThreadRunState, ThreadSample,
+    WorktreeLivenessInspector, canonical_forensic_json_bytes, forensic_bundle_sha256_hex,
 };
 pub use loop_detector::{
     CommandOutcomeClass, CompactionObservation, CounterfactualObservation, InterventionAction,

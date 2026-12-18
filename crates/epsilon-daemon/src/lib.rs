@@ -10,6 +10,7 @@ pub mod client;
 pub mod direnv;
 pub mod events;
 pub mod layers_rpc;
+pub mod liveness;
 pub mod mesh_authz;
 pub mod mesh_dispatch;
 pub mod mesh_gateway;

@@ -8,9 +8,11 @@ use async_trait::async_trait;
 use epsilon_core::{
     Clock, CoreError, CoreResult, PipeLeakCheckOutcome, ProcessIdentity, ProcessInspector,
     ProcessTelemetrySampler, ProcessTreeSample, RngSource, SignalDeliveryOutcome, SignalTarget,
-    sha256_hex,
+    WorktreeLivenessInspector, forensic_bundle_sha256_hex, sha256_hex,
 };
-use epsilon_proto::{FaultClass, ForensicBundle, ForensicCaptureStatus, SessionId};
+use epsilon_proto::{
+    FaultClass, ForensicBundle, ForensicCaptureStatus, SessionId, WorktreeLivenessCheck,
+};
 
 use crate::{SeededRng, VirtualClock};
 
@@ -213,12 +215,16 @@ impl ProcessInspector for FakeProcessInspector {
             }
         };
 
-        let bundle = ForensicBundle {
+        let mut bundle = ForensicBundle {
             bundle_id,
             session_id: session_id.clone(),
+            target_peer_id: None,
+            project_slug: None,
+            incident_epoch: 0,
             captured_at_ms: now_ms,
             status,
             fault_class,
+            enforcement_track: None,
             bundle_path,
             bundle_sha256,
             summary,
@@ -229,6 +235,9 @@ impl ProcessInspector for FakeProcessInspector {
             platform_tracking_mode: Some("sim_deterministic".to_owned()),
             extra_notes: BTreeMap::new(),
         };
+        if bundle.bundle_sha256.is_none() {
+            bundle.bundle_sha256 = Some(forensic_bundle_sha256_hex(&bundle));
+        }
         self.captured_bundles
             .lock()
             .expect("bundles lock")
@@ -309,5 +318,49 @@ impl ProcessInspector for FakeProcessInspector {
                 drained_cleanly: true,
                 leaked_pipe_pids: Vec::new(),
             }))
+    }
+}
+
+/// Deterministic simulation fake for [`WorktreeLivenessInspector`] (`SIM-18`, `#11 §1.2`).
+#[derive(Debug, Default)]
+pub struct FakeWorktreeLivenessInspector {
+    responses: Mutex<BTreeMap<String, VecDeque<WorktreeLivenessCheck>>>,
+    calls: Mutex<Vec<(String, SessionId)>>,
+}
+
+impl FakeWorktreeLivenessInspector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_response(&self, worktree_root: impl Into<String>, check: WorktreeLivenessCheck) {
+        self.responses
+            .lock()
+            .expect("worktree responses lock")
+            .entry(worktree_root.into())
+            .or_default()
+            .push_back(check);
+    }
+
+    pub fn recorded_calls(&self) -> Vec<(String, SessionId)> {
+        self.calls.lock().expect("worktree calls lock").clone()
+    }
+}
+
+impl WorktreeLivenessInspector for FakeWorktreeLivenessInspector {
+    fn check_worktree_in_use(
+        &self,
+        worktree_root: &str,
+        session_id: &SessionId,
+    ) -> CoreResult<WorktreeLivenessCheck> {
+        self.calls
+            .lock()
+            .expect("worktree calls lock")
+            .push((worktree_root.to_owned(), session_id.clone()));
+        let mut guard = self.responses.lock().expect("worktree responses lock");
+        Ok(guard
+            .get_mut(worktree_root)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or(WorktreeLivenessCheck::Clear))
     }
 }

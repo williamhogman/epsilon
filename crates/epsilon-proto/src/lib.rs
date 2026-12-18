@@ -52,10 +52,12 @@ pub use dispatch::{
 };
 pub use event::{DaemonEvent, StreamChannel};
 pub use health::{
-    AgentHealthSnapshot, AgentStatusBadge, BadgeTone, DescendantForensicRow, EscalationLevel,
-    FaultClass, ForensicBundle, ForensicCaptureStatus, GraceSnooze, LivenessConfidence,
-    LivenessTier, Sampled, SignalCompleteness, StuckRecoveryStage, SubprocessStuckCause,
-    SubprocessStuckReport, UnavailableReason, WatchdogMode,
+    AgentHealthSnapshot, AgentStatusBadge, BadgeTone, DescendantForensicRow, DrainEvictOutcome,
+    EnforcementMode, EscalationLevel, ExplicitWaitHint, FaultClass, FaultEnforcementTrack,
+    ForensicBundle, ForensicCaptureStatus, GraceSnooze, LivenessConfidence, LivenessTier,
+    ProcessWorktreeHold, Sampled, SignalCompleteness, StuckRecoveryStage, SubprocessStuckCause,
+    SubprocessStuckReport, UnavailableReason, WatchdogMode, WorktreeHoldKind,
+    WorktreeLivenessCheck,
 };
 pub use inbox::{InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};

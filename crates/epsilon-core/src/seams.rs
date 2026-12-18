@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::CoreResult;
+pub use crate::liveness::WorktreeLivenessInspector;
 
 pub use epsilon_crypto::Clock;
 
