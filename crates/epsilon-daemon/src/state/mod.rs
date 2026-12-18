@@ -397,7 +397,8 @@ impl DaemonState {
             (Some(client), None)
         } else {
             let global_mcp_path = config.global_config_dir.join("mcp.json");
-            let mcp_cfg = McpConfig::load_merged(Some(global_mcp_path.as_path()), None)?;
+            let mcp_cfg =
+                McpConfig::load_merged_async(Some(global_mcp_path.as_path()), None).await?;
             (None, Some(Arc::new(McpPool::from_config(mcp_cfg))))
         };
 
@@ -2196,8 +2197,11 @@ impl DaemonState {
             }
             let global_path = self.config.global_config_dir.join("mcp.json");
             let project_path = McpConfig::project_path(&norm);
-            let cfg =
-                McpConfig::load_merged(Some(global_path.as_path()), Some(project_path.as_path()))?;
+            let cfg = McpConfig::load_merged_async(
+                Some(global_path.as_path()),
+                Some(project_path.as_path()),
+            )
+            .await?;
             let pool = Arc::new(McpPool::from_config(cfg));
             pools.insert(norm, Arc::clone(&pool));
             let dyn_client: Arc<dyn McpClient> = pool;

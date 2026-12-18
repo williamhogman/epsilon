@@ -47,6 +47,38 @@ const REMOTE_EXPIRY_CHECK_SLICE_MS: u64 = 50;
 /// already-buffered exit notifications) to exit cleanly on shutdown before aborting.
 const SUPERVISOR_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Initial exponential backoff on transient `UnixListener::accept` errors (`EMFILE`, `ENFILE`,
+/// `ECONNABORTED`, `ENOBUFS`) so FD exhaustion never pegs a Tokio worker in a 100% CPU tight loop
+/// (initial provisional bound; `"TBD, measure first"`).
+const ACCEPT_ERROR_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
+
+/// Maximum exponential backoff cap on repeated `UnixListener::accept` errors
+/// (initial provisional bound; `"TBD, measure first"`).
+const ACCEPT_ERROR_BACKOFF_MAX: Duration = Duration::from_millis(500);
+
+pub(crate) fn next_accept_error_backoff(prev: Duration) -> Duration {
+    if prev.is_zero() {
+        ACCEPT_ERROR_BACKOFF_INITIAL
+    } else {
+        prev.saturating_mul(2).min(ACCEPT_ERROR_BACKOFF_MAX)
+    }
+}
+
+/// Sleep for `backoff` after a transient accept error while remaining immediately responsive to
+/// daemon shutdown. Returns `true` when shutdown was signaled.
+pub(crate) async fn wait_accept_error_backoff(
+    backoff: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if *shutdown_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        () = tokio::time::sleep(backoff) => false,
+        changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
+    }
+}
+
 /// Errors returned while binding, validating, or running the daemon server.
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -238,12 +270,14 @@ impl DaemonServer {
         } = self;
 
         let mut client_tasks: Vec<JoinHandle<()>> = Vec::new();
+        let mut accept_backoff = Duration::ZERO;
 
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _addr)) => {
+                            accept_backoff = Duration::ZERO;
                             let state = Arc::clone(&state);
                             let handle = tokio::spawn(async move {
                                 let (reader, writer) = stream.into_split();
@@ -255,7 +289,14 @@ impl DaemonServer {
                             client_tasks.push(handle);
                         }
                         Err(err) => {
-                            warn!("UnixListener accept error: {err}");
+                            accept_backoff = next_accept_error_backoff(accept_backoff);
+                            warn!(
+                                "UnixListener accept error: {err}; backing off {}ms",
+                                accept_backoff.as_millis()
+                            );
+                            if wait_accept_error_backoff(accept_backoff, &mut shutdown_rx).await {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1470,6 +1511,65 @@ mod tests {
                 BoundedLine::TooLarge,
                 BoundedLine::Line(b"{\"ok\":true}\n".to_vec()),
             ]
+        );
+    }
+
+    #[test]
+    fn accept_error_backoff_scales_exponentially_and_caps() {
+        let mut backoff = Duration::ZERO;
+        let mut sequence = Vec::new();
+        for _ in 0..9 {
+            backoff = next_accept_error_backoff(backoff);
+            sequence.push(backoff.as_millis());
+        }
+        assert_eq!(sequence, vec![10, 20, 40, 80, 160, 320, 500, 500, 500]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_error_backoff_throttles_transient_errors_and_wakes_on_shutdown() {
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        // Simulate repeated transient accept errors (e.g., EMFILE) over 100ms of virtual time.
+        // Without backoff this would spin unthrottled; with exponential backoff (10+20+40+80ms),
+        // strictly 4 attempts execute within 100ms.
+        let mut backoff = Duration::ZERO;
+        let mut attempts = 0usize;
+        let start = tokio::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(100) {
+            attempts += 1;
+            backoff = next_accept_error_backoff(backoff);
+            let stopped = wait_accept_error_backoff(backoff, &mut shutdown_rx).await;
+            assert!(!stopped, "shutdown has not been signaled yet");
+        }
+        assert_eq!(
+            attempts, 4,
+            "exponential backoff (10+20+40+80ms) must throttle repeated accept errors"
+        );
+
+        // Resetting backoff on successful accept restarts from the initial delay.
+        backoff = Duration::ZERO;
+        assert_eq!(
+            next_accept_error_backoff(backoff),
+            ACCEPT_ERROR_BACKOFF_INITIAL
+        );
+
+        // Signaling shutdown during a max-duration backoff sleep must wake immediately.
+        let mut shutdown_rx_clone = shutdown_rx.clone();
+        let wait_start = tokio::time::Instant::now();
+        let waiter = tokio::spawn(async move {
+            wait_accept_error_backoff(ACCEPT_ERROR_BACKOFF_MAX, &mut shutdown_rx_clone).await
+        });
+        tokio::task::yield_now().await;
+        shutdown_tx.send(true).expect("signal shutdown");
+        let exited = waiter.await.expect("join waiter");
+        assert!(
+            exited,
+            "wait_accept_error_backoff must return true on shutdown"
+        );
+        assert!(
+            wait_start.elapsed() < Duration::from_millis(1),
+            "shutdown must wake immediately instead of sleeping full backoff ({:?})",
+            wait_start.elapsed()
         );
     }
 }

@@ -2292,43 +2292,57 @@ impl DaemonState {
             && let Ok(swarm_arc) = self.get_swarm(&target.swarm_id).await
         {
             let mut swarm = swarm_arc.lock().await;
-            let is_proxy = swarm
+            let current_state = swarm
                 .member(&target.member_name)
-                .is_some_and(|m| m.host_peer.as_ref() == Some(from_peer));
-            if is_proxy {
+                .filter(|m| m.host_peer.as_ref() == Some(from_peer))
+                .map(|m| m.state);
+            if let Some(current_state) = current_state {
                 match (target.kind, &ack.status) {
                     (
                         OutboundDispatchKind::Spawn,
                         DispatchAckStatus::Admitted { session_id, .. },
                     ) => {
-                        let _ = swarm
-                            .update_remote_proxy_member(
-                                &target.member_name,
-                                session_id.clone(),
-                                MemberState::Working,
-                            )
-                            .await;
+                        // Never resurrect an already-killed remote proxy member if an offloaded
+                        // `Kill -> Killed` ACK acquired `swarm_arc` before an earlier `Spawn` ACK.
+                        if current_state != MemberState::Killed {
+                            let _ = swarm
+                                .update_remote_proxy_member(
+                                    &target.member_name,
+                                    session_id.clone(),
+                                    MemberState::Working,
+                                )
+                                .await;
+                        }
                     }
                     (OutboundDispatchKind::Spawn, DispatchAckStatus::PendingApproval { .. }) => {
-                        let _ = swarm
-                            .update_remote_proxy_member(
-                                &target.member_name,
-                                None,
-                                MemberState::Waiting,
-                            )
-                            .await;
+                        // Do not regress an already-finalized proxy member state if an offloaded
+                        // non-final `PendingApproval` ACK finishes after a final ACK.
+                        if !matches!(
+                            current_state,
+                            MemberState::Working | MemberState::Stopped | MemberState::Killed
+                        ) {
+                            let _ = swarm
+                                .update_remote_proxy_member(
+                                    &target.member_name,
+                                    None,
+                                    MemberState::Waiting,
+                                )
+                                .await;
+                        }
                     }
                     (
                         OutboundDispatchKind::Spawn,
                         DispatchAckStatus::Denied { .. } | DispatchAckStatus::Expired { .. },
                     ) => {
-                        let _ = swarm
-                            .update_remote_proxy_member(
-                                &target.member_name,
-                                None,
-                                MemberState::Stopped,
-                            )
-                            .await;
+                        if current_state != MemberState::Killed {
+                            let _ = swarm
+                                .update_remote_proxy_member(
+                                    &target.member_name,
+                                    None,
+                                    MemberState::Stopped,
+                                )
+                                .await;
+                        }
                     }
                     (OutboundDispatchKind::Kill, DispatchAckStatus::Killed { .. }) => {
                         let _ = swarm
@@ -2346,13 +2360,20 @@ impl DaemonState {
         {
             let mut cache = self.received_dispatch_acks().lock().await;
             let ack_key = (from_peer.clone(), ack.dispatch_id.clone());
-            if cache.len() >= MAX_CACHED_INBOUND_ACKS
-                && !cache.contains_key(&ack_key)
-                && let Some(oldest_key) = cache.keys().next().cloned()
-            {
-                cache.remove(&oldest_key);
+            // Never let any late offloaded ACK (non-final or duplicate/conflicting final)
+            // overwrite an already-finalized cached ACK.
+            let already_final = cache
+                .get(&ack_key)
+                .is_some_and(|existing| existing.status.is_final());
+            if !already_final {
+                if cache.len() >= MAX_CACHED_INBOUND_ACKS
+                    && !cache.contains_key(&ack_key)
+                    && let Some(oldest_key) = cache.keys().next().cloned()
+                {
+                    cache.remove(&oldest_key);
+                }
+                cache.insert(ack_key, ack);
             }
-            cache.insert(ack_key, ack);
         }
         self.dispatch_ack_notify().notify_waiters();
         Ok(())

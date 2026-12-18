@@ -143,7 +143,7 @@ impl DaemonState {
         if params.cancel_drain == Some(true) {
             self.draining.store(false, Ordering::SeqCst);
             let revive_path = self.drain_revive_path();
-            if let Err(err) = std::fs::remove_file(&revive_path)
+            if let Err(err) = tokio::fs::remove_file(&revive_path).await
                 && err.kind() != std::io::ErrorKind::NotFound
             {
                 warn!(
@@ -224,12 +224,14 @@ impl DaemonState {
 
         let entries = self.collect_drain_revive_entries().await;
         let revive_count = entries.len();
-        self.write_drain_revive_manifest(&entries).map_err(|err| {
-            RpcError::new(
-                error_codes::IO_ERROR,
-                format!("failed to persist drain revive manifest: {err}"),
-            )
-        })?;
+        self.write_drain_revive_manifest_async(entries)
+            .await
+            .map_err(|err| {
+                RpcError::new(
+                    error_codes::IO_ERROR,
+                    format!("failed to persist drain revive manifest: {err}"),
+                )
+            })?;
 
         let drained = !timed_out && active_turns == 0 && running_tasks == 0;
         Ok(json!({
@@ -410,54 +412,31 @@ impl DaemonState {
         &self,
         entries: &[DrainReviveEntry],
     ) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.config.home_dir)?;
-        let manifest = DrainReviveManifest {
-            version: DRAIN_REVIVE_SCHEMA_VERSION,
-            created_at_ms: self.clock.now_ms(),
-            entries: entries.to_vec(),
-        };
-        let payload = serde_json::to_vec_pretty(&manifest)
-            .map_err(|err| std::io::Error::other(format!("serialize drain manifest: {err}")))?;
-
+        let home_dir = self.config.home_dir.clone();
         let final_path = self.drain_revive_path();
         let seq = self.revive_temp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".{DRAIN_REVIVE_FILENAME}.tmp.{}.{seq}", std::process::id());
-        let tmp_path = self.config.home_dir.join(tmp_name);
+        let created_at_ms = self.clock.now_ms();
+        write_drain_revive_manifest_sync(&home_dir, &final_path, seq, created_at_ms, entries)
+    }
 
-        let write_result = (|| -> std::io::Result<()> {
-            #[cfg(unix)]
-            let mut file = {
-                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-                let f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&tmp_path)?;
-                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
-                f
-            };
-            #[cfg(not(unix))]
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-
-            file.write_all(&payload)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp_path, &final_path)?;
-            Ok(())
-        })();
-
-        if write_result.is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-        write_result
+    pub(super) async fn write_drain_revive_manifest_async(
+        &self,
+        entries: Vec<DrainReviveEntry>,
+    ) -> std::io::Result<()> {
+        let home_dir = self.config.home_dir.clone();
+        let final_path = self.drain_revive_path();
+        let seq = self.revive_temp_seq.fetch_add(1, Ordering::Relaxed);
+        let created_at_ms = self.clock.now_ms();
+        tokio::task::spawn_blocking(move || {
+            write_drain_revive_manifest_sync(&home_dir, &final_path, seq, created_at_ms, &entries)
+        })
+        .await
+        .map_err(|err| std::io::Error::other(format!("drain manifest writer task failed: {err}")))?
     }
 
     pub(super) async fn revive_from_drain_manifest(self: &Arc<Self>) {
         let revive_path = self.drain_revive_path();
-        let raw = match std::fs::read_to_string(&revive_path) {
+        let raw = match tokio::fs::read_to_string(&revive_path).await {
             Ok(content) => content,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
             Err(err) => {
@@ -465,7 +444,7 @@ impl DaemonState {
                     "failed to read drain revive manifest '{}': {err}",
                     revive_path.display()
                 );
-                self.quarantine_corrupt_revive_manifest(&revive_path);
+                self.quarantine_corrupt_revive_manifest(&revive_path).await;
                 return;
             }
         };
@@ -478,7 +457,7 @@ impl DaemonState {
                     revive_path.display(),
                     parsed.version
                 );
-                self.quarantine_corrupt_revive_manifest(&revive_path);
+                self.quarantine_corrupt_revive_manifest(&revive_path).await;
                 return;
             }
             Err(err) => {
@@ -486,7 +465,7 @@ impl DaemonState {
                     "ignoring corrupt drain revive manifest '{}': {err}",
                     revive_path.display()
                 );
-                self.quarantine_corrupt_revive_manifest(&revive_path);
+                self.quarantine_corrupt_revive_manifest(&revive_path).await;
                 return;
             }
         };
@@ -499,7 +478,7 @@ impl DaemonState {
                     revive_path.display(),
                     entry.session_id
                 );
-                self.quarantine_corrupt_revive_manifest(&revive_path);
+                self.quarantine_corrupt_revive_manifest(&revive_path).await;
                 return;
             }
             if let Some(ref swid) = entry.swarm_id
@@ -510,7 +489,7 @@ impl DaemonState {
                     revive_path.display(),
                     swid
                 );
-                self.quarantine_corrupt_revive_manifest(&revive_path);
+                self.quarantine_corrupt_revive_manifest(&revive_path).await;
                 return;
             }
         }
@@ -667,7 +646,7 @@ impl DaemonState {
         }
 
         // Consume manifest cleanly after queueing all entries so it cannot replay twice.
-        if let Err(err) = std::fs::remove_file(&revive_path)
+        if let Err(err) = tokio::fs::remove_file(&revive_path).await
             && err.kind() != std::io::ErrorKind::NotFound
         {
             warn!(
@@ -677,13 +656,13 @@ impl DaemonState {
         }
     }
 
-    pub(super) fn quarantine_corrupt_revive_manifest(&self, path: &Path) {
+    pub(super) async fn quarantine_corrupt_revive_manifest(&self, path: &Path) {
         let corrupt_path = self
             .config
             .home_dir
             .join(format!("{DRAIN_REVIVE_FILENAME}.corrupt"));
-        if std::fs::rename(path, &corrupt_path).is_err() {
-            let _ = std::fs::remove_file(path);
+        if tokio::fs::rename(path, &corrupt_path).await.is_err() {
+            let _ = tokio::fs::remove_file(path).await;
         }
     }
 
@@ -721,4 +700,54 @@ impl DaemonState {
             }
         }
     }
+}
+
+fn write_drain_revive_manifest_sync(
+    home_dir: &Path,
+    final_path: &Path,
+    seq: u64,
+    created_at_ms: u64,
+    entries: &[DrainReviveEntry],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(home_dir)?;
+    let manifest = DrainReviveManifest {
+        version: DRAIN_REVIVE_SCHEMA_VERSION,
+        created_at_ms,
+        entries: entries.to_vec(),
+    };
+    let payload = serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| std::io::Error::other(format!("serialize drain manifest: {err}")))?;
+
+    let tmp_name = format!(".{DRAIN_REVIVE_FILENAME}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = home_dir.join(tmp_name);
+
+    let write_result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+            f
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, final_path)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_result
 }

@@ -184,6 +184,35 @@ impl McpConfig {
         global
     }
 
+    /// Async variant of `from_file` that runs disk reads off Tokio async worker threads.
+    pub async fn from_file_async(path: impl AsRef<Path>) -> CoreResult<Self> {
+        let path = path.as_ref();
+        let raw = tokio::fs::read_to_string(path).await.map_err(|err| {
+            CoreError::Mcp(format!(
+                "failed to read MCP config '{}': {err}",
+                path.display()
+            ))
+        })?;
+        Self::from_json_str(&raw).map_err(|err| {
+            CoreError::Mcp(format!("invalid MCP config '{}': {err}", path.display()))
+        })
+    }
+
+    /// Async variant of `load_optional_file` that runs disk reads off Tokio async worker threads.
+    pub async fn load_optional_file_async(path: impl AsRef<Path>) -> CoreResult<Option<Self>> {
+        let path = path.as_ref();
+        match tokio::fs::read_to_string(path).await {
+            Ok(raw) => Self::from_json_str(&raw).map(Some).map_err(|err| {
+                CoreError::Mcp(format!("invalid MCP config '{}': {err}", path.display()))
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(CoreError::Mcp(format!(
+                "failed to read MCP config '{}': {err}",
+                path.display()
+            ))),
+        }
+    }
+
     /// Load and merge optional global and project `mcp.json` paths (project overrides global).
     pub fn load_merged(
         global_path: Option<&Path>,
@@ -197,6 +226,25 @@ impl McpConfig {
         }
         if let Some(path) = project_path
             && let Some(project) = Self::load_optional_file(path)?
+        {
+            config.merge(project);
+        }
+        Ok(config)
+    }
+
+    /// Async variant of `load_merged` that runs disk reads off Tokio async worker threads.
+    pub async fn load_merged_async(
+        global_path: Option<&Path>,
+        project_path: Option<&Path>,
+    ) -> CoreResult<Self> {
+        let mut config = McpConfig::new();
+        if let Some(path) = global_path
+            && let Some(global) = Self::load_optional_file_async(path).await?
+        {
+            config.merge(global);
+        }
+        if let Some(path) = project_path
+            && let Some(project) = Self::load_optional_file_async(path).await?
         {
             config.merge(project);
         }

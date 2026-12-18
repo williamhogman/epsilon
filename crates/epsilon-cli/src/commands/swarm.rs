@@ -386,6 +386,7 @@ pub(super) async fn run_swarm_command(
             swarm,
             recursive,
             force,
+            salvage,
             requester,
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
@@ -398,6 +399,9 @@ pub(super) async fn run_swarm_command(
             });
             if recursive && let Some(obj) = params.as_object_mut() {
                 obj.insert("recursive".to_owned(), json!(true));
+            }
+            if salvage && let Some(obj) = params.as_object_mut() {
+                obj.insert("salvage".to_owned(), json!(true));
             }
             let val = client.call("swarm.kill", params).await?;
             if json_out {
@@ -412,6 +416,13 @@ pub(super) async fn run_swarm_command(
                         member.name, member.session_id
                     );
                 }
+                if let Some(reports) = val.get("salvage_reports").and_then(Value::as_object) {
+                    for (member_name, report) in reports {
+                        if let Some(notes) = report.get("notes").and_then(Value::as_str) {
+                            println!("salvaged {member_name}: {notes}");
+                        }
+                    }
+                }
             } else if let Some(member) = val
                 .get("member")
                 .and_then(|v| serde_json::from_value::<SwarmMember>(v.clone()).ok())
@@ -420,6 +431,13 @@ pub(super) async fn run_swarm_command(
                     "killed worker {} (session {})",
                     member.name, member.session_id
                 );
+                if let Some(notes) = val
+                    .get("salvage_report")
+                    .and_then(|r| r.get("notes"))
+                    .and_then(Value::as_str)
+                {
+                    println!("salvaged: {notes}");
+                }
             } else {
                 print_json(&val)?;
             }

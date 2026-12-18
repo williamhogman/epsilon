@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use epsilon_core::{AgentControlHandle, CoreResult, ModelClient, WorkspaceFs};
 use epsilon_gemini::GeminiAuth;
 use epsilon_proto::{
-    AssistantPart, EntryId, EntryKind, ModelConfig, RpcRequest, SessionEntry, SessionId, TokenUsage,
+    AssistantPart, EntryId, EntryKind, ModelConfig, RpcId, RpcOutcome, RpcRequest, SessionEntry,
+    SessionId, TokenUsage,
 };
 use serde_json::json;
 
@@ -726,4 +727,1030 @@ async fn rpc_session_compact_fails_closed_when_terminating_and_closes_toctou() {
     let dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
     assert!(!dispatch.running);
     assert_eq!(dispatch.active_drivers, 0);
+}
+
+struct StubInheritWorkspace;
+
+#[async_trait::async_trait]
+impl epsilon_core::WorkspaceBackend for StubInheritWorkspace {
+    fn name(&self) -> &'static str {
+        "stub-inherit"
+    }
+
+    async fn detect(&self, _repo_path: &str) -> CoreResult<bool> {
+        Ok(true)
+    }
+
+    async fn create(
+        &self,
+        repo_path: &str,
+        name: &str,
+        mode: epsilon_proto::WorkspaceMode,
+    ) -> CoreResult<epsilon_core::WorkspaceHandle> {
+        Ok(epsilon_core::WorkspaceHandle {
+            name: name.to_owned(),
+            path: repo_path.to_owned(),
+            branch: None,
+            mode,
+            backend: self.name().to_owned(),
+        })
+    }
+
+    async fn fork(
+        &self,
+        source: &epsilon_core::WorkspaceHandle,
+        new_name: &str,
+    ) -> CoreResult<epsilon_core::WorkspaceHandle> {
+        Ok(epsilon_core::WorkspaceHandle {
+            name: new_name.to_owned(),
+            path: source.path.clone(),
+            branch: None,
+            mode: source.mode,
+            backend: self.name().to_owned(),
+        })
+    }
+
+    async fn is_dirty(
+        &self,
+        _handle: &epsilon_core::WorkspaceHandle,
+    ) -> CoreResult<epsilon_core::DirtyStatus> {
+        Ok(epsilon_core::DirtyStatus::default())
+    }
+
+    async fn remove(
+        &self,
+        _handle: &epsilon_core::WorkspaceHandle,
+        _force: bool,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn salvage(
+        &self,
+        _handle: &epsilon_core::WorkspaceHandle,
+    ) -> CoreResult<epsilon_core::SalvageReport> {
+        Ok(epsilon_core::SalvageReport::default())
+    }
+}
+
+struct StubDoneModelClient;
+
+#[async_trait::async_trait]
+impl ModelClient for StubDoneModelClient {
+    async fn stream_turn(
+        &self,
+        _req: epsilon_core::ModelRequest,
+    ) -> CoreResult<epsilon_core::ModelEventStream> {
+        Ok(Box::pin(futures::stream::iter(vec![Ok(
+            epsilon_core::ModelStreamEvent::Done {
+                usage: Some(TokenUsage::default()),
+                finish_reason: Some("STOP".to_owned()),
+            },
+        )])))
+    }
+}
+
+async fn test_rpc_ok(state: &Arc<DaemonState>, method: &str, params: Value) -> Value {
+    let resp = state
+        .handle_request(RpcRequest::new(RpcId::from(1u64), method, params))
+        .await;
+    match resp.outcome {
+        RpcOutcome::Ok(val) => val,
+        RpcOutcome::Err(err) => panic!("expected {method} ok, got error: {err:?}"),
+    }
+}
+
+#[tokio::test]
+async fn user_agent_migrate_and_epoch_fence_never_deadlock_concurrent_session_loads() {
+    use epsilon_core::sign_epoch_fence;
+    use epsilon_proto::PeerId;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_model(Arc::new(StubDoneModelClient))
+        .with_workspace(Arc::new(epsilon_workspace::CompositeWorkspaceBackend::new()));
+    let (state, _hub) = DaemonState::initialize(cfg).await.unwrap();
+
+    // 1. Initialize User Agent and load its session into memory.
+    let init_val = state
+        .rpc_user_agent_init(json!({
+            "server_id": "srv-a",
+            "model": "gemini-4-neon",
+        }))
+        .await
+        .expect("user_agent.init");
+    let ua_sid = SessionId::from(
+        init_val["user_agent"]["session_id"]
+            .as_str()
+            .expect("ua session_id"),
+    );
+    let ua_record = state
+        .ensure_session_loaded(&ua_sid)
+        .await
+        .expect("load user-agent session");
+
+    // 2. Create a second solo session on disk and evict it from `self.sessions` so
+    //    `ensure_session_loaded(&cold_sid)` MUST acquire `session_load_lock.read()`.
+    let ws = tmp.path().join("ws-cold");
+    std::fs::create_dir_all(&ws).unwrap();
+    let created = test_rpc_ok(
+        &state,
+        "session.create",
+        json!({
+            "workspace_path": ws.to_string_lossy(),
+            "workspace_mode": "inherit",
+        }),
+    )
+    .await;
+    let cold_sid = SessionId::from(created["session_id"].as_str().expect("cold session_id"));
+    state.sessions.lock().await.remove(&cold_sid);
+
+    // 3. Hold `ua_record.agent` (simulating an active User Agent turn whose `bash` child calls
+    //    back into the daemon) while `rpc_user_agent_migrate` is running concurrently.
+    let ua_agent_guard = ua_record.agent.lock().await;
+    let state_mig = Arc::clone(&state);
+    let mig_handle = tokio::spawn(async move {
+        state_mig
+            .rpc_user_agent_migrate(json!({
+                "expected_epoch": 1,
+                "server_id": "srv-b",
+            }))
+            .await
+    });
+
+    // Wait deterministically until `rpc_user_agent_migrate` holds `per_session_load_lock(ua_sid)`
+    // and is parked waiting on `ua_record.agent.lock()`.
+    let ua_load_lock = state.per_session_load_lock(&ua_sid);
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while ua_load_lock.try_lock().is_ok() {
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "timed out waiting for rpc_user_agent_migrate to park on ua_record.agent"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // 4. Child RPCs calling `ensure_session_loaded` (`session_load_lock.read()`) and
+    //    `session.create` (`session_load_lock.write()`) MUST complete promptly without deadlock!
+    let loaded_cold = tokio::time::timeout(
+        Duration::from_secs(2),
+        state.ensure_session_loaded(&cold_sid),
+    )
+    .await
+    .expect("ensure_session_loaded(cold_sid) must not AB-BA deadlock during user_agent.migrate")
+    .expect("cold session load succeeds");
+    assert_eq!(loaded_cold.session_id, cold_sid);
+
+    let loaded_ua =
+        tokio::time::timeout(Duration::from_secs(2), state.ensure_session_loaded(&ua_sid))
+            .await
+            .expect("ensure_session_loaded(ua_sid) fast path must not deadlock during migrate")
+            .expect("ua session load succeeds");
+    assert_eq!(loaded_ua.session_id, ua_sid);
+
+    let ws_new = tmp.path().join("ws-child-create");
+    std::fs::create_dir_all(&ws_new).unwrap();
+    let child_create = tokio::time::timeout(
+        Duration::from_secs(2),
+        state.handle_request(RpcRequest::new(
+            RpcId::from(2u64),
+            "session.create",
+            json!({
+                "workspace_path": ws_new.to_string_lossy(),
+                "workspace_mode": "inherit",
+            }),
+        )),
+    )
+    .await
+    .expect("session.create must not AB-BA deadlock during user_agent.migrate");
+    assert!(
+        matches!(child_create.outcome, RpcOutcome::Ok(_)),
+        "child session.create should succeed: {:?}",
+        child_create.outcome
+    );
+
+    // Release active turn -> migration finishes cleanly at epoch 2.
+    drop(ua_agent_guard);
+    let mig_val = tokio::time::timeout(Duration::from_secs(2), mig_handle)
+        .await
+        .expect("migrate completes once turn finishes")
+        .expect("join migrate task")
+        .expect("migrate ok");
+    assert_eq!(mig_val["user_agent"]["epoch"], json!(2));
+
+    // 5. Repeat exact non-deadlock proof for `apply_epoch_fence_notice` (epoch 2 -> 3).
+    state.sessions.lock().await.remove(&cold_sid);
+    let bus_kp = state
+        .load_or_generate_bus_identity_key()
+        .await
+        .expect("bus key");
+    let local_peer = bus_kp.peer_id();
+    let fence_notice = sign_epoch_fence(
+        ua_sid.clone(),
+        PeerId::from(local_peer.as_str()),
+        3,
+        2,
+        state.clock.now_ms(),
+        &bus_kp,
+    )
+    .expect("sign epoch fence");
+
+    let ua_agent_guard = ua_record.agent.lock().await;
+    let state_fence = Arc::clone(&state);
+    let fence_handle =
+        tokio::spawn(async move { state_fence.apply_epoch_fence_notice(fence_notice).await });
+
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while ua_load_lock.try_lock().is_ok() {
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "timed out waiting for apply_epoch_fence_notice to park on ua_record.agent"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let loaded_cold_again = tokio::time::timeout(
+        Duration::from_secs(2),
+        state.ensure_session_loaded(&cold_sid),
+    )
+    .await
+    .expect("ensure_session_loaded must not AB-BA deadlock during apply_epoch_fence_notice")
+    .expect("cold session load succeeds");
+    assert_eq!(loaded_cold_again.session_id, cold_sid);
+
+    drop(ua_agent_guard);
+    let fence_val = tokio::time::timeout(Duration::from_secs(2), fence_handle)
+        .await
+        .expect("epoch fence completes once turn finishes")
+        .expect("join fence task")
+        .expect("epoch fence ok");
+    assert_eq!(fence_val["user_agent"]["epoch"], json!(3));
+}
+
+#[tokio::test]
+async fn self_referential_mutating_agent_rpcs_fail_closed_during_active_turn() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_model(Arc::new(StubDoneModelClient))
+        .with_workspace(Arc::new(StubInheritWorkspace));
+    let (state, _hub) = DaemonState::initialize(cfg).await.unwrap();
+
+    // 1. Create a solo session and grab its root entry_id for `session.switch_branch`.
+    let created = test_rpc_ok(
+        &state,
+        "session.create",
+        json!({
+            "workspace_path": ws.to_string_lossy(),
+            "workspace_mode": "inherit",
+        }),
+    )
+    .await;
+    let solo_sid = SessionId::from(created["session_id"].as_str().expect("solo sid"));
+    let solo_record = state
+        .ensure_session_loaded(&solo_sid)
+        .await
+        .expect("solo record");
+    let root_entry_id = {
+        let agent = solo_record.agent.lock().await;
+        agent
+            .tree()
+            .head_id()
+            .cloned()
+            .expect("session root entry_id")
+    };
+
+    // 2. Create a swarm + worker-a and load worker-a's session.
+    let swarm_val = test_rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "base_repo_path": ws.to_string_lossy(),
+            "title": "self-deadlock-test",
+        }),
+    )
+    .await;
+    let swarm_id = swarm_val["roster"]["swarm_id"]
+        .as_str()
+        .expect("swarm_id")
+        .to_owned();
+    let add_val = test_rpc_ok(
+        &state,
+        "swarm.add",
+        json!({
+            "swarm_id": swarm_id,
+            "name": "worker-a",
+            "workspace_mode": "inherit",
+        }),
+    )
+    .await;
+    let worker_sid = SessionId::from(
+        add_val["members"][0]["session_id"]
+            .as_str()
+            .expect("worker sid"),
+    );
+    let worker_record = state
+        .ensure_session_loaded(&worker_sid)
+        .await
+        .expect("worker record");
+
+    // 3. Simulate active foreground turns holding `record.agent` on both sessions.
+    let solo_guard = solo_record.agent.lock().await;
+    {
+        let mut d = solo_record.dispatch.lock().unwrap();
+        d.in_turn = true;
+        d.running = true;
+    }
+    let worker_guard = worker_record.agent.lock().await;
+    {
+        let mut d = worker_record.dispatch.lock().unwrap();
+        d.in_turn = true;
+        d.running = true;
+    }
+
+    // All 4 mutating RPCs MUST fail closed immediately with INVALID_STATE (zero deadlock).
+    let switch_err = tokio::time::timeout(
+        Duration::from_secs(1),
+        state.rpc_session_switch_branch(json!({
+            "session_id": solo_sid,
+            "target_id": root_entry_id,
+        })),
+    )
+    .await
+    .expect("session.switch_branch must not deadlock during active turn")
+    .expect_err("session.switch_branch must fail closed during active turn");
+    assert_eq!(switch_err.code, error_codes::INVALID_STATE);
+
+    let set_model_err = tokio::time::timeout(
+        Duration::from_secs(1),
+        state.rpc_session_set_model(json!({
+            "session_id": solo_sid,
+            "model": "gemini-4-neon",
+        })),
+    )
+    .await
+    .expect("session.set_model must not deadlock during active turn")
+    .expect_err("session.set_model must fail closed during active turn");
+    assert_eq!(set_model_err.code, error_codes::INVALID_STATE);
+
+    let set_tools_err = tokio::time::timeout(
+        Duration::from_secs(1),
+        state.rpc_session_set_tools(json!({
+            "session_id": solo_sid,
+            "google_search": true,
+        })),
+    )
+    .await
+    .expect("session.set_tools must not deadlock during active turn")
+    .expect_err("session.set_tools must fail closed during active turn");
+    assert_eq!(set_tools_err.code, error_codes::INVALID_STATE);
+
+    let swarm_model_err = tokio::time::timeout(
+        Duration::from_secs(1),
+        state.rpc_swarm_model(json!({
+            "swarm_id": swarm_id,
+            "member": "worker-a",
+            "model": "gemini-4-neon",
+        })),
+    )
+    .await
+    .expect("swarm.model must not deadlock during active turn")
+    .expect_err("swarm.model must fail closed during active turn");
+    assert_eq!(swarm_model_err.code, error_codes::INVALID_STATE);
+
+    // Also verify the `try_lock()` fallback when `dispatch` flags are false but `agent` is held.
+    {
+        let mut d = solo_record.dispatch.lock().unwrap();
+        d.in_turn = false;
+        d.running = false;
+    }
+    let busy_err = tokio::time::timeout(
+        Duration::from_secs(1),
+        state.rpc_session_set_model(json!({
+            "session_id": solo_sid,
+            "model": "gemini-4-neon",
+        })),
+    )
+    .await
+    .expect("session.set_model must not block when agent mutex is held")
+    .expect_err("session.set_model must fail closed when agent mutex is held");
+    assert_eq!(busy_err.code, error_codes::INVALID_STATE);
+
+    // 4. Release active turns -> idle mutations succeed cleanly.
+    drop(solo_guard);
+    {
+        let mut d = worker_record.dispatch.lock().unwrap();
+        d.in_turn = false;
+        d.running = false;
+    }
+    drop(worker_guard);
+
+    state
+        .rpc_session_set_model(json!({
+            "session_id": solo_sid,
+            "model": "gemini-4-neon",
+        }))
+        .await
+        .expect("session.set_model succeeds once idle");
+    state
+        .rpc_session_switch_branch(json!({
+            "session_id": solo_sid,
+            "target_id": root_entry_id,
+        }))
+        .await
+        .expect("session.switch_branch succeeds once idle");
+    state
+        .rpc_swarm_model(json!({
+            "swarm_id": swarm_id,
+            "member": "worker-a",
+            "model": "gemini-4-neon",
+        }))
+        .await
+        .expect("swarm.model succeeds once idle");
+}
+
+#[tokio::test(start_paused = true)]
+async fn swarm_kill_agent_lock_wait_is_bounded_and_preserves_worktree() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_model(Arc::new(StubDoneModelClient))
+        .with_workspace(Arc::new(StubInheritWorkspace));
+    let (state, _hub) = DaemonState::initialize(cfg).await.unwrap();
+
+    let swarm_val = test_rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "base_repo_path": ws.to_string_lossy(),
+            "title": "bounded-kill-test",
+        }),
+    )
+    .await;
+    let swarm_id = swarm_val["roster"]["swarm_id"]
+        .as_str()
+        .expect("swarm_id")
+        .to_owned();
+
+    let add_val = test_rpc_ok(
+        &state,
+        "swarm.add",
+        json!({
+            "swarm_id": swarm_id,
+            "name": "wedged-worker",
+            "workspace_mode": "inherit",
+        }),
+    )
+    .await;
+    let worker_sid = SessionId::from(
+        add_val["members"][0]["session_id"]
+            .as_str()
+            .expect("worker sid"),
+    );
+    let worker_record = state
+        .ensure_session_loaded(&worker_sid)
+        .await
+        .expect("worker record");
+
+    // Hold `worker_record.agent` indefinitely (simulating a wedged turn that ignores cancel).
+    let _wedged_guard = worker_record.agent.lock().await;
+    {
+        let mut d = worker_record.dispatch.lock().unwrap();
+        d.in_turn = true;
+        d.running = true;
+    }
+
+    // Single `swarm.kill` MUST time out after `SWARM_KILL_AGENT_LOCK_TIMEOUT` instead of hanging,
+    // preserve the worker & worktree untouched, and clear `dispatch.terminating`.
+    let kill_err = state
+        .rpc_swarm_kill(json!({
+            "swarm_id": swarm_id,
+            "member": "wedged-worker",
+            "force": true,
+            "salvage": true,
+        }))
+        .await
+        .expect_err("swarm.kill must fail closed on bounded agent-lock timeout");
+    assert_eq!(kill_err.code, error_codes::INVALID_STATE);
+    assert!(
+        kill_err.message.contains("timed out") && kill_err.message.contains("preserved"),
+        "unexpected error: {}",
+        kill_err.message
+    );
+    {
+        let d = worker_record.dispatch.lock().unwrap();
+        assert!(!d.terminating, "terminating flag must roll back on timeout");
+        assert!(!d.killed, "worker must not be marked killed on timeout");
+    }
+
+    // Recursive `swarm.kill` MUST likewise time out cleanly without hanging.
+    let rec_err = state
+        .rpc_swarm_kill(json!({
+            "swarm_id": swarm_id,
+            "member": "wedged-worker",
+            "recursive": true,
+            "force": true,
+        }))
+        .await
+        .expect_err("recursive swarm.kill must fail closed on bounded agent-lock timeout");
+    assert_eq!(rec_err.code, error_codes::INVALID_STATE);
+    assert!(
+        rec_err.message.contains("timed out") && rec_err.message.contains("preserved"),
+        "unexpected recursive error: {}",
+        rec_err.message
+    );
+    {
+        let d = worker_record.dispatch.lock().unwrap();
+        assert!(
+            !d.terminating,
+            "terminating flag must roll back on recursive timeout"
+        );
+        assert!(
+            !d.killed,
+            "worker must not be marked killed on recursive timeout"
+        );
+    }
+}
+
+#[tokio::test]
+async fn inbound_dispatch_ack_offloaded_does_not_block_iroh_supervisor() {
+    use crate::mesh_dispatch::{OutboundDispatchKind, OutboundDispatchTarget};
+    use epsilon_core::{BusTransport, sign_dispatch_ack, sign_rpc_proxy_request};
+    use epsilon_proto::{
+        ALPN_DISPATCH, ALPN_RPC_PROXY, DispatchAck, DispatchAckStatus, DispatchWireFrame,
+        MemberState, NodeCapabilities, PeerId, RpcProxyRequest, RpcProxyWireFrame, SignedNodeCert,
+        SwarmId, WorkspaceMode,
+    };
+
+    let tmp_a = tempfile::TempDir::new().unwrap();
+    let tmp_b = tempfile::TempDir::new().unwrap();
+    let ws_a = tmp_a.path().join("repo");
+    std::fs::create_dir_all(&ws_a).unwrap();
+
+    let cfg_a = DaemonConfig::for_home_dir(tmp_a.path())
+        .with_model(Arc::new(StubDoneModelClient))
+        .with_workspace(Arc::new(epsilon_workspace::CompositeWorkspaceBackend::new()))
+        .with_enable_iroh_inbound_supervisor(true);
+    let cfg_b = DaemonConfig::for_home_dir(tmp_b.path())
+        .with_model(Arc::new(StubDoneModelClient))
+        .with_workspace(Arc::new(epsilon_workspace::CompositeWorkspaceBackend::new()))
+        .with_enable_iroh_inbound_supervisor(true);
+    let (state_a, _) = DaemonState::initialize(cfg_a).await.unwrap();
+    let (state_b, _) = DaemonState::initialize(cfg_b).await.unwrap();
+
+    // Pair node A (CA owner) and node B over live loopback iroh QUIC with inbound supervisors active.
+    let init_a = test_rpc_ok(
+        &state_a,
+        "mesh.init",
+        json!({
+            "label": "node-a",
+            "capabilities": NodeCapabilities::default(),
+        }),
+    )
+    .await;
+    let peer_a = PeerId::from(init_a["peer_id"].as_str().expect("peer_a"));
+    let addrs_a: Vec<String> = serde_json::from_value(init_a["bound_addrs"].clone()).unwrap();
+    let cert_a: SignedNodeCert = serde_json::from_value(init_a["node_cert"].clone()).unwrap();
+
+    let peer_b = PeerId::from(
+        test_rpc_ok(&state_b, "bus.id", json!({})).await["peer_id"]
+            .as_str()
+            .expect("peer_b"),
+    );
+
+    let inv_b = test_rpc_ok(
+        &state_a,
+        "mesh.invite",
+        json!({
+            "peer_id": peer_b,
+            "label": "node-b",
+            "trust_tier": "dev_server",
+            "ttl_ms": 3_600_000,
+        }),
+    )
+    .await;
+    let joined_b = test_rpc_ok(&state_b, "mesh.join", json!({ "token": inv_b["token"] })).await;
+    let addrs_b: Vec<String> = serde_json::from_value(joined_b["bound_addrs"].clone()).unwrap();
+    let cert_b: SignedNodeCert =
+        serde_json::from_value(inv_b["token"]["issued_cert"].clone()).unwrap();
+
+    test_rpc_ok(
+        &state_a,
+        "mesh.pair",
+        json!({ "cert": cert_b, "direct_addrs": addrs_b }),
+    )
+    .await;
+    test_rpc_ok(
+        &state_b,
+        "mesh.pair",
+        json!({ "cert": cert_a, "direct_addrs": addrs_a }),
+    )
+    .await;
+
+    // Create a swarm on node A with a remote proxy member hosted on node B, and bind an
+    // expected outbound dispatch target so `handle_inbound_dispatch_ack` MUST lock `swarm_arc`.
+    let swarm_val = test_rpc_ok(
+        &state_a,
+        "swarm.create",
+        json!({
+            "base_repo_path": ws_a.to_string_lossy(),
+            "title": "ack-offload-test",
+        }),
+    )
+    .await;
+    let swarm_id = SwarmId::from(swarm_val["roster"]["swarm_id"].as_str().unwrap());
+    let swarm_arc = state_a.get_swarm(&swarm_id).await.expect("get_swarm");
+    {
+        let mut swarm = swarm_arc.lock().await;
+        swarm
+            .register_remote_proxy_member(
+                epsilon_core::COORDINATOR_NAME,
+                "worker-remote",
+                peer_b.clone(),
+                WorkspaceMode::Worktree,
+                None,
+                MemberState::Waiting,
+                None,
+            )
+            .await
+            .expect("register remote proxy");
+    }
+
+    let dispatch_id = "disp-offload-test-1".to_owned();
+    state_a.outbound_dispatch_targets().lock().await.insert(
+        dispatch_id.clone(),
+        OutboundDispatchTarget {
+            target_peer: peer_b.clone(),
+            swarm_id: swarm_id.clone(),
+            member_name: "worker-remote".to_owned(),
+            kind: OutboundDispatchKind::Spawn,
+        },
+    );
+
+    // Hold `swarm_arc.lock()` on node A (simulating a slow `git worktree` / `hr` operation).
+    let swarm_guard = swarm_arc.lock().await;
+
+    // Send a signed `DispatchAck(Admitted)` from node B -> node A over live `ALPN_DISPATCH`.
+    let kp_b = state_b
+        .load_or_generate_bus_identity_key()
+        .await
+        .expect("node B key");
+    let transport_b = state_b.iroh_transport().await.expect("node B transport");
+    let signed_ack = sign_dispatch_ack(
+        DispatchAck {
+            dispatch_id: dispatch_id.clone(),
+            responder_peer: peer_b.clone(),
+            status: DispatchAckStatus::Admitted {
+                session_id: Some(SessionId::from("remote-sess-offload")),
+                member_name: "worker-remote".to_owned(),
+            },
+            handled_at_ms: state_b.clock.now_ms(),
+            signature_hex: String::new(),
+        },
+        &kp_b,
+    )
+    .expect("sign dispatch ack");
+    let ack_bytes = serde_json::to_vec(&DispatchWireFrame::Ack(signed_ack)).unwrap();
+    transport_b
+        .send_frame(&peer_a, ALPN_DISPATCH, ack_bytes)
+        .await
+        .expect("send dispatch ack");
+
+    // Wait deterministically until node A's offloaded ACK handler has removed the target from
+    // `outbound_dispatch_targets` and is now blocked awaiting `swarm_arc.lock()`!
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if !state_a
+            .outbound_dispatch_targets()
+            .lock()
+            .await
+            .contains_key(&dispatch_id)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "timed out waiting for offloaded handle_inbound_dispatch_ack to reach swarm_arc.lock()"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // WHILE `swarm_arc` IS STILL HELD (blocking `handle_inbound_dispatch_ack`), send a live
+    // `ALPN_RPC_PROXY` (`daemon.ping`) request from node B -> node A and prove node A's
+    // iroh inbound supervisor is NOT stalled and responds promptly!
+    let req_id = "proxy-ping-while-ack-blocked".to_owned();
+    let now_ms = state_b.clock.now_ms();
+    let signed_req = sign_rpc_proxy_request(
+        RpcProxyRequest {
+            request_id: req_id.clone(),
+            requester_peer: peer_b.clone(),
+            target_peer: peer_a.clone(),
+            method: "daemon.info".to_owned(),
+            params: json!({}),
+            hop_count: 0,
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms + 30_000,
+            signature_hex: String::new(),
+        },
+        &kp_b,
+    )
+    .expect("sign rpc proxy request");
+    state_b
+        .outbound_proxy_requests()
+        .lock()
+        .unwrap()
+        .insert(req_id.clone(), peer_a.clone());
+    let req_bytes = serde_json::to_vec(&RpcProxyWireFrame::Request(signed_req)).unwrap();
+    transport_b
+        .send_frame(&peer_a, ALPN_RPC_PROXY, req_bytes)
+        .await
+        .expect("send rpc proxy ping");
+
+    let ping_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let proxy_resp = loop {
+        if let Some(resp) = state_b
+            .received_proxy_responses()
+            .lock()
+            .await
+            .remove(&(peer_a.clone(), req_id.clone()))
+        {
+            break resp;
+        }
+        assert!(
+            tokio::time::Instant::now() < ping_deadline,
+            "iroh inbound supervisor stalled behind blocked handle_inbound_dispatch_ack!"
+        );
+        tokio::task::yield_now().await;
+    };
+    assert!(
+        proxy_resp.error.is_none(),
+        "daemon.ping over ALPN_RPC_PROXY must succeed while ACK awaits swarm_arc: {:?}",
+        proxy_resp.error
+    );
+
+    // Release `swarm_arc` -> offloaded `handle_inbound_dispatch_ack` finishes reconciling state!
+    drop(swarm_guard);
+    let ack_done_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if state_a
+            .received_dispatch_acks()
+            .lock()
+            .await
+            .contains_key(&(peer_b.clone(), dispatch_id.clone()))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < ack_done_deadline,
+            "offloaded handle_inbound_dispatch_ack did not complete after swarm_arc release"
+        );
+        tokio::task::yield_now().await;
+    }
+    let final_state = swarm_arc
+        .lock()
+        .await
+        .member("worker-remote")
+        .expect("proxy member")
+        .state;
+    assert_eq!(final_state, MemberState::Working);
+
+    state_a.shutdown().await;
+    state_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn late_spawn_dispatch_ack_never_resurrects_killed_proxy_or_overwrites_final_ack() {
+    use crate::mesh_dispatch::{OutboundDispatchKind, OutboundDispatchTarget};
+    use epsilon_core::sign_dispatch_ack;
+    use epsilon_proto::{
+        DispatchAck, DispatchAckStatus, MemberState, NodeCapabilities, PeerId, SignedNodeCert,
+        SwarmId, WorkspaceMode,
+    };
+
+    let tmp_a = tempfile::TempDir::new().unwrap();
+    let tmp_b = tempfile::TempDir::new().unwrap();
+    let ws_a = tmp_a.path().join("repo");
+    std::fs::create_dir_all(&ws_a).unwrap();
+
+    let cfg_a = DaemonConfig::for_home_dir(tmp_a.path())
+        .with_model(Arc::new(StubDoneModelClient))
+        .with_workspace(Arc::new(StubInheritWorkspace))
+        .with_enable_iroh_inbound_supervisor(false);
+    let cfg_b = DaemonConfig::for_home_dir(tmp_b.path())
+        .with_model(Arc::new(StubDoneModelClient))
+        .with_workspace(Arc::new(StubInheritWorkspace))
+        .with_enable_iroh_inbound_supervisor(false);
+    let (state_a, _) = DaemonState::initialize(cfg_a).await.unwrap();
+    let (state_b, _) = DaemonState::initialize(cfg_b).await.unwrap();
+
+    let init_a = test_rpc_ok(
+        &state_a,
+        "mesh.init",
+        json!({
+            "label": "node-a",
+            "capabilities": NodeCapabilities::default(),
+        }),
+    )
+    .await;
+    let peer_b = PeerId::from(
+        test_rpc_ok(&state_b, "bus.id", json!({})).await["peer_id"]
+            .as_str()
+            .expect("peer_b"),
+    );
+    let inv_b = test_rpc_ok(
+        &state_a,
+        "mesh.invite",
+        json!({
+            "peer_id": peer_b,
+            "label": "node-b",
+            "trust_tier": "dev_server",
+            "ttl_ms": 3_600_000,
+        }),
+    )
+    .await;
+    let cert_b: SignedNodeCert =
+        serde_json::from_value(inv_b["token"]["issued_cert"].clone()).unwrap();
+    test_rpc_ok(
+        &state_a,
+        "mesh.pair",
+        json!({
+            "cert": cert_b,
+            "direct_addrs": init_a["bound_addrs"],
+        }),
+    )
+    .await;
+
+    let swarm_val = test_rpc_ok(
+        &state_a,
+        "swarm.create",
+        json!({
+            "base_repo_path": ws_a.to_string_lossy(),
+            "title": "killed-proxy-ack-guard-test",
+        }),
+    )
+    .await;
+    let swarm_id = SwarmId::from(swarm_val["roster"]["swarm_id"].as_str().unwrap());
+    let swarm_arc = state_a.get_swarm(&swarm_id).await.expect("get_swarm");
+    {
+        let mut swarm = swarm_arc.lock().await;
+        swarm
+            .register_remote_proxy_member(
+                epsilon_core::COORDINATOR_NAME,
+                "worker-killed",
+                peer_b.clone(),
+                WorkspaceMode::Worktree,
+                None,
+                MemberState::Waiting,
+                None,
+            )
+            .await
+            .expect("register remote proxy");
+        swarm
+            .mark_remote_member_killed(epsilon_core::COORDINATOR_NAME, "worker-killed")
+            .await
+            .expect("mark remote proxy killed");
+    }
+
+    let kp_b = state_b
+        .load_or_generate_bus_identity_key()
+        .await
+        .expect("node B key");
+
+    // 1. Late `Spawn` ACKs (`Admitted`, `Denied`, `Expired`, `PendingApproval`) arriving AFTER
+    //    `worker-killed` reached `MemberState::Killed` MUST NOT resurrect the proxy member.
+    for (idx, status) in [
+        DispatchAckStatus::Admitted {
+            session_id: Some(SessionId::from("remote-sess-late-admit")),
+            member_name: "worker-killed".to_owned(),
+        },
+        DispatchAckStatus::Denied {
+            reason: "late deny".to_owned(),
+        },
+        DispatchAckStatus::Expired {
+            reason: "late expire".to_owned(),
+        },
+        DispatchAckStatus::PendingApproval {
+            approval_id: "appr-late".to_owned(),
+            expires_at_ms: state_b.clock.now_ms() + 60_000,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let disp_id = format!("disp-late-spawn-{idx}");
+        state_a.outbound_dispatch_targets().lock().await.insert(
+            disp_id.clone(),
+            OutboundDispatchTarget {
+                target_peer: peer_b.clone(),
+                swarm_id: swarm_id.clone(),
+                member_name: "worker-killed".to_owned(),
+                kind: OutboundDispatchKind::Spawn,
+            },
+        );
+        let ack = sign_dispatch_ack(
+            DispatchAck {
+                dispatch_id: disp_id,
+                responder_peer: peer_b.clone(),
+                status,
+                handled_at_ms: state_b.clock.now_ms(),
+                signature_hex: String::new(),
+            },
+            &kp_b,
+        )
+        .expect("sign late spawn ack");
+        state_a
+            .handle_inbound_dispatch_ack(&peer_b, ack)
+            .await
+            .expect("handle late spawn ack");
+
+        let state_after = swarm_arc
+            .lock()
+            .await
+            .member("worker-killed")
+            .expect("member present")
+            .state;
+        assert_eq!(
+            state_after,
+            MemberState::Killed,
+            "late Spawn ACK #{idx} must never resurrect Killed remote proxy member"
+        );
+    }
+
+    // 2. Once a final ACK is cached for `(peer_b, dispatch_id)`, neither a late non-final ACK nor
+    //    a conflicting second final ACK may overwrite the finalized `received_dispatch_acks` entry.
+    let final_disp_id = "disp-final-immutable".to_owned();
+    let first_final = sign_dispatch_ack(
+        DispatchAck {
+            dispatch_id: final_disp_id.clone(),
+            responder_peer: peer_b.clone(),
+            status: DispatchAckStatus::Admitted {
+                session_id: Some(SessionId::from("remote-sess-first")),
+                member_name: "worker-killed".to_owned(),
+            },
+            handled_at_ms: state_b.clock.now_ms(),
+            signature_hex: String::new(),
+        },
+        &kp_b,
+    )
+    .expect("sign first final ack");
+    state_a
+        .handle_inbound_dispatch_ack(&peer_b, first_final.clone())
+        .await
+        .expect("cache first final ack");
+
+    let late_non_final = sign_dispatch_ack(
+        DispatchAck {
+            dispatch_id: final_disp_id.clone(),
+            responder_peer: peer_b.clone(),
+            status: DispatchAckStatus::PendingApproval {
+                approval_id: "appr-overwrite".to_owned(),
+                expires_at_ms: state_b.clock.now_ms() + 60_000,
+            },
+            handled_at_ms: state_b.clock.now_ms() + 1,
+            signature_hex: String::new(),
+        },
+        &kp_b,
+    )
+    .expect("sign late non-final ack");
+    state_a
+        .handle_inbound_dispatch_ack(&peer_b, late_non_final)
+        .await
+        .expect("ignore late non-final overwrite");
+
+    let second_final = sign_dispatch_ack(
+        DispatchAck {
+            dispatch_id: final_disp_id.clone(),
+            responder_peer: peer_b.clone(),
+            status: DispatchAckStatus::Denied {
+                reason: "conflicting late final ack".to_owned(),
+            },
+            handled_at_ms: state_b.clock.now_ms() + 2,
+            signature_hex: String::new(),
+        },
+        &kp_b,
+    )
+    .expect("sign second final ack");
+    state_a
+        .handle_inbound_dispatch_ack(&peer_b, second_final)
+        .await
+        .expect("ignore conflicting second final overwrite");
+
+    let cached = state_a
+        .received_dispatch_acks()
+        .lock()
+        .await
+        .get(&(peer_b.clone(), final_disp_id))
+        .cloned()
+        .expect("final ack cached");
+    assert_eq!(
+        cached.status, first_final.status,
+        "finalized cached DispatchAck must never be overwritten"
+    );
+
+    state_a.shutdown().await;
+    state_b.shutdown().await;
 }

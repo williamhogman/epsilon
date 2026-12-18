@@ -653,6 +653,8 @@ pub(super) struct SwarmKillParams {
     #[serde(default)]
     pub(super) recursive: Option<bool>,
     #[serde(default)]
+    pub(super) salvage: Option<bool>,
+    #[serde(default)]
     pub(super) dispatch_ttl_ms: Option<u64>,
     #[serde(default)]
     pub(super) await_ack_ms: Option<u64>,

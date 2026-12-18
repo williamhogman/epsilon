@@ -297,13 +297,13 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let params: UserAgentMigrateParams = parse_params(params)?;
 
-        // Hold `session_load_lock` across checking `self.sessions` and migrating `user_agent_store`
-        // so a concurrent `ensure_user_agent_session_loaded` can never load a stale pre-migration
-        // epoch system prompt. Lock hierarchy: `session_load_lock` -> `record.agent` -> `user_agent_store`.
-        let _load_guard = self.session_load_lock.write().await;
-
-        // Check if the User Agent session is currently loaded so we can serialize with any active
-        // turn and refresh its system instruction atomically on migration.
+        // Serialize only against cold loads of the User Agent session via its per-session load
+        // mutex (`per_session_load_lock`) rather than holding global `session_load_lock.write()`
+        // across `rec.agent.lock().await`. Holding global `session_load_lock.write()` across an
+        // active User Agent turn AB-BA deadlocks whenever the User Agent's own `bash` child invokes
+        // any CLI command calling `ensure_session_loaded` (`session_load_lock.read()`) or
+        // `session.create` (`session_load_lock.write()`).
+        // Strict lock hierarchy: `per_session_load_lock(ua_sid)` -> `record.agent` -> `user_agent_store`.
         let current_sid = self
             .user_agent_store
             .lock()
@@ -312,6 +312,14 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?
             .map(|r| r.session_id);
+
+        let per_session_lock = current_sid
+            .as_ref()
+            .map(|sid| self.per_session_load_lock(sid));
+        let _load_guard = match per_session_lock.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
 
         let existing_record = match current_sid {
             Some(ref sid) => self.sessions.lock().await.get(sid).cloned(),
@@ -536,7 +544,21 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
 
-        let _load_guard = self.session_load_lock.write().await;
+        // Serialize via the User Agent's `per_session_load_lock` (never global
+        // `session_load_lock.write()` across `rec.agent.lock().await`) to eliminate AB-BA
+        // deadlocks with child RPCs while preventing cold loads from observing stale epochs.
+        let initial_record = self
+            .user_agent_store
+            .lock()
+            .await
+            .require_record()
+            .await
+            .map_err(map_core_err)?;
+
+        let per_session_lock = self.per_session_load_lock(&initial_record.session_id);
+        let _load_guard = per_session_lock.lock().await;
+
+        // Re-read under `per_session_lock` in case a concurrent migration/fence updated the record.
         let current_record = self
             .user_agent_store
             .lock()
@@ -601,6 +623,7 @@ impl DaemonState {
             **agent = reloaded;
         }
         drop(agent_guard);
+        drop(_load_guard);
         self.mirror_user_agent_to_scope_store(&updated)
             .await
             .map_err(map_core_err)?;
