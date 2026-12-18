@@ -279,6 +279,8 @@ pub struct DaemonState {
     iroh_inbound_supervisor: StdMutex<Option<JoinHandle<()>>>,
     iroh_inbound_supervisor_active_gen: Arc<AtomicU64>,
     iroh_inbound_supervisor_next_gen: AtomicU64,
+    iroh_rpc_supervisor: StdMutex<Option<JoinHandle<()>>>,
+    live_mesh_authorizer: StdMutex<Option<epsilon_bus::MeshNodeAuthorizer>>,
     swarm_syncs: AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>>,
     inbound_bus_demux: AsyncMutex<InboundBusDemux>,
     received_dispatch_acks: AsyncMutex<BTreeMap<(PeerId, String), DispatchAck>>,
@@ -290,8 +292,8 @@ pub struct DaemonState {
     proxy_response_notify: Arc<Notify>,
     remote_budget_reports: AsyncMutex<BTreeMap<(PeerId, ProjectSlug), ProjectSpendReport>>,
     remote_gateway_snapshots: AsyncMutex<BTreeMap<PeerId, GatewayNodeSnapshot>>,
-    mobile_bridge_lock: AsyncMutex<()>,
-    mobile_bridge: StdMutex<crate::mobile_bridge::MobileBridgeController>,
+    rendezvous_lock: AsyncMutex<()>,
+    rendezvous_service: StdMutex<crate::rendezvous_service::RendezvousServiceController>,
     legacy_shim_counters: LegacyShimCounters,
 }
 
@@ -442,6 +444,8 @@ impl DaemonState {
             iroh_inbound_supervisor: StdMutex::new(None),
             iroh_inbound_supervisor_active_gen: Arc::new(AtomicU64::new(0)),
             iroh_inbound_supervisor_next_gen: AtomicU64::new(1),
+            iroh_rpc_supervisor: StdMutex::new(None),
+            live_mesh_authorizer: StdMutex::new(None),
             swarm_syncs: AsyncMutex::new(BTreeMap::new()),
             inbound_bus_demux: AsyncMutex::new(InboundBusDemux::default()),
             received_dispatch_acks: AsyncMutex::new(BTreeMap::new()),
@@ -453,8 +457,10 @@ impl DaemonState {
             proxy_response_notify: Arc::new(Notify::new()),
             remote_budget_reports: AsyncMutex::new(BTreeMap::new()),
             remote_gateway_snapshots: AsyncMutex::new(BTreeMap::new()),
-            mobile_bridge_lock: AsyncMutex::new(()),
-            mobile_bridge: StdMutex::new(crate::mobile_bridge::MobileBridgeController::default()),
+            rendezvous_lock: AsyncMutex::new(()),
+            rendezvous_service: StdMutex::new(
+                crate::rendezvous_service::RendezvousServiceController::default(),
+            ),
             legacy_shim_counters: LegacyShimCounters::new(),
         });
 
@@ -462,7 +468,7 @@ impl DaemonState {
         state.hydrate_scope_store().await?;
         state.reload_persisted_swarms().await?;
         state.reload_persisted_mesh().await?;
-        state.autostart_mobile_bridge_if_configured().await;
+        state.autostart_rendezvous_service_if_configured().await;
         state.revive_from_drain_manifest().await;
         Ok((state, task_exit_rx))
     }
@@ -564,7 +570,7 @@ impl DaemonState {
                         break;
                     }
                 }
-                state.shutdown_mobile_bridge().await;
+                state.shutdown_rendezvous_service().await;
             }));
         }
 
@@ -622,14 +628,127 @@ impl DaemonState {
         &self.dispatch_lock
     }
 
-    pub(crate) fn mobile_bridge_lock(&self) -> &AsyncMutex<()> {
-        &self.mobile_bridge_lock
+    pub(crate) fn rendezvous_lock(&self) -> &AsyncMutex<()> {
+        &self.rendezvous_lock
     }
 
-    pub(crate) fn mobile_bridge_controller(
+    pub(crate) fn rendezvous_controller(
         &self,
-    ) -> &StdMutex<crate::mobile_bridge::MobileBridgeController> {
-        &self.mobile_bridge
+    ) -> &StdMutex<crate::rendezvous_service::RendezvousServiceController> {
+        &self.rendezvous_service
+    }
+
+    pub(crate) fn iroh_rpc_supervisor_slot(&self) -> &StdMutex<Option<JoinHandle<()>>> {
+        &self.iroh_rpc_supervisor
+    }
+
+    pub(crate) fn live_mesh_authorizer_slot(
+        &self,
+    ) -> &StdMutex<Option<epsilon_bus::MeshNodeAuthorizer>> {
+        &self.live_mesh_authorizer
+    }
+
+    pub(crate) async fn user_agent_session_id(&self) -> Option<SessionId> {
+        self.user_agent_store
+            .lock()
+            .await
+            .status()
+            .await
+            .ok()
+            .flatten()
+            .map(|rec| rec.session_id)
+    }
+
+    pub(crate) async fn is_user_agent_session(&self, session_id: &SessionId) -> bool {
+        self.user_agent_session_id().await.as_ref() == Some(session_id)
+    }
+
+    pub(crate) async fn project_slug_for_path(&self, raw_path: &str) -> Option<ProjectSlug> {
+        let norm = raw_path.trim().trim_end_matches('/');
+        if norm.is_empty() {
+            return None;
+        }
+        let projects = self.project_store.lock().await.list().await.ok()?;
+        let mut best: Option<(usize, ProjectSlug)> = None;
+        for proj in projects {
+            let repo = proj.repo_path.trim().trim_end_matches('/');
+            if repo.is_empty() {
+                continue;
+            }
+            if norm == repo
+                || (norm.starts_with(repo) && norm.as_bytes().get(repo.len()) == Some(&b'/'))
+            {
+                let len = repo.len();
+                if best.as_ref().is_none_or(|(b_len, _)| len > *b_len) {
+                    best = Some((len, proj.slug));
+                }
+            }
+        }
+        best.map(|(_, slug)| slug)
+    }
+
+    pub(crate) async fn session_project_slug(&self, session_id: &SessionId) -> Option<ProjectSlug> {
+        let record = self.sessions.lock().await.get(session_id).cloned();
+        if let Some(rec) = record {
+            if let Some(ref sw_id) = rec.swarm_id
+                && let Some(slug) = self.swarm_project_slug(sw_id).await
+            {
+                return Some(slug);
+            }
+            let workspace = rec.summary().workspace_path;
+            return self.project_slug_for_path(&workspace).await;
+        }
+        if let Some(sw_id) = self.find_swarm_id_for_session(session_id).await {
+            return self.swarm_project_slug(&sw_id).await;
+        }
+        None
+    }
+
+    pub(crate) async fn agent_project_slug(&self, agent_id: &str) -> Option<ProjectSlug> {
+        let scope_id = {
+            let store = self.scope_store.lock().await;
+            store.agent_scope(agent_id).cloned()
+        }?;
+        let sw_id = SwarmId::from(scope_id.as_str());
+        if let Some(slug) = self.swarm_project_slug(&sw_id).await {
+            return Some(slug);
+        }
+        if let Ok(slug) = ProjectSlug::parse(scope_id.as_str()) {
+            return Some(slug);
+        }
+        None
+    }
+
+    pub(crate) async fn transfer_project_slug(&self, transfer_id: &str) -> Option<ProjectSlug> {
+        let transfer = self
+            .active_transfers
+            .lock()
+            .await
+            .get(transfer_id)
+            .map(|t| t.canon_workspace.to_string_lossy().into_owned())?;
+        self.project_slug_for_path(&transfer).await
+    }
+
+    pub(crate) async fn find_swarm_id_for_card_id(&self, card_id: &str) -> Option<SwarmId> {
+        let now_ms = self.clock.now_ms();
+        let entries: Vec<_> = self
+            .swarms
+            .lock()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (sw_id, swarm_arc) in entries {
+            let swarm = swarm_arc.lock().await;
+            if swarm.project_card(card_id, now_ms).is_some() {
+                return Some(sw_id);
+            }
+        }
+        None
+    }
+
+    pub(crate) async fn swarm_project_slug_pub(&self, swarm_id: &SwarmId) -> Option<ProjectSlug> {
+        self.swarm_project_slug(swarm_id).await
     }
 
     pub(crate) fn telemetry_lock(&self) -> &AsyncMutex<()> {
@@ -916,56 +1035,6 @@ impl DaemonState {
                 Box::pin(self.rpc_inbox_list_local(Value::Object(map))).await
             }
             ReadOnlyProxyMethod::TelemetryStatus => self.rpc_telemetry_status(params).await,
-        }
-    }
-
-    /// Execute one strictly allowlisted Mobile-RPC Rendezvous Bridge call (`#267`, `[D70]`,
-    /// `PR-08`).
-    ///
-    /// Matches every [`crate::mobile_bridge::MobileBridgeMethod`] variant exhaustively at compile
-    /// time with zero catch-all arms. Unsigned `inbox.approve` / `inbox.deny`, `swarm.kill`,
-    /// `policy.set`, `session.prompt`, `daemon.drain`, and `inbox.mobile_bridge.*` are structurally
-    /// excluded from [`crate::mobile_bridge::MobileBridgeMethod`].
-    pub(crate) async fn dispatch_mobile_bridge_rpc(
-        self: &Arc<Self>,
-        method: crate::mobile_bridge::MobileBridgeMethod,
-        params: Value,
-    ) -> Result<Value, RpcError> {
-        use crate::mobile_bridge::MobileBridgeMethod;
-        self.enforce_mobile_bridge_action_guards(method, &params)
-            .await?;
-        match method {
-            MobileBridgeMethod::InboxList => Box::pin(self.rpc_inbox_list_rpc(params)).await,
-            MobileBridgeMethod::MeshGatewaySnapshot => {
-                Box::pin(self.rpc_mesh_gateway_snapshot(params)).await
-            }
-            MobileBridgeMethod::UserAgentStatus => self.rpc_user_agent_status(params).await,
-            MobileBridgeMethod::SessionOpen => Box::pin(self.rpc_session_open(params)).await,
-            MobileBridgeMethod::CardList => self.rpc_card_list(params).await,
-            MobileBridgeMethod::CardShow => self.rpc_card_show(params).await,
-            MobileBridgeMethod::BoardTail => self.rpc_board_tail(params).await,
-            MobileBridgeMethod::SwarmList => self.rpc_swarm_list(params).await,
-            MobileBridgeMethod::SwarmStatus => self.rpc_swarm_status(params).await,
-            MobileBridgeMethod::SwarmTree => self.rpc_swarm_tree(params).await,
-            MobileBridgeMethod::AgentList => self.rpc_agent_list(params).await,
-            MobileBridgeMethod::AgentGet => self.rpc_agent_get(params).await,
-            MobileBridgeMethod::AgentTree => self.rpc_agent_tree(params).await,
-            MobileBridgeMethod::ProjectList => self.rpc_project_list(params).await,
-            MobileBridgeMethod::ProjectGet => self.rpc_project_get(params).await,
-            MobileBridgeMethod::DaemonInfo => self.rpc_daemon_info_with_shims(params).await,
-            MobileBridgeMethod::InboxRespond => Box::pin(self.rpc_inbox_respond(params)).await,
-            MobileBridgeMethod::InboxTriage => Box::pin(self.rpc_inbox_triage(params)).await,
-            MobileBridgeMethod::CardRespond => Box::pin(self.rpc_card_respond(params)).await,
-            MobileBridgeMethod::CardTriage => {
-                if params.get("swarm_id").and_then(Value::as_str).is_some() {
-                    Box::pin(self.rpc_card_triage(params)).await
-                } else {
-                    Box::pin(self.rpc_inbox_triage(params)).await
-                }
-            }
-            MobileBridgeMethod::UserAgentPrompt => {
-                Box::pin(self.rpc_user_agent_prompt(params)).await
-            }
         }
     }
 
@@ -1745,6 +1814,16 @@ impl DaemonState {
             // Tracked deprecated shim pending Wave 2C removal of `epsilon bus rendezvous poll`
             // (`crates/epsilon-cli/src/bus.rs:947`, `crates/epsilon-cli/tests/bus_cli_e2e.rs:1022`).
             "mesh.rendezvous.poll" => self.rpc_mesh_rendezvous_poll(params).await,
+            "mesh.rendezvous.configure" => {
+                Box::pin(self.rpc_mesh_rendezvous_configure(params)).await
+            }
+            "mesh.rendezvous.status" => self.rpc_mesh_rendezvous_status(params).await,
+            "mesh.rendezvous.resolve_contact" => {
+                Box::pin(self.rpc_mesh_rendezvous_resolve_contact(params)).await
+            }
+            "mesh.rendezvous.drain_notes" => {
+                Box::pin(self.rpc_mesh_rendezvous_drain_notes(params)).await
+            }
             "mesh.init" => self.rpc_mesh_init(params).await,
             "mesh.status" => self.rpc_mesh_status(params).await,
             "mesh.invite" => self.rpc_mesh_invite(params).await,
@@ -1778,11 +1857,6 @@ impl DaemonState {
             "inbox.approve_signed" => Box::pin(self.rpc_inbox_approve_signed(params)).await,
             "inbox.pairing_uri" => self.rpc_inbox_pairing_uri(params).await,
             "inbox.deny" => Box::pin(self.rpc_inbox_deny(params)).await,
-            "inbox.mobile_bridge.start" => {
-                Box::pin(self.rpc_inbox_mobile_bridge_start(params)).await
-            }
-            "inbox.mobile_bridge.status" => self.rpc_inbox_mobile_bridge_status(params).await,
-            "inbox.mobile_bridge.stop" => Box::pin(self.rpc_inbox_mobile_bridge_stop(params)).await,
             other => Err(RpcError::new(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),
@@ -1808,7 +1882,8 @@ impl DaemonState {
         for pool in pools {
             pool.shutdown().await;
         }
-        self.shutdown_mobile_bridge().await;
+        self.shutdown_rendezvous_service().await;
+        self.shutdown_iroh_rpc_supervisor().await;
         self.shutdown_iroh_inbound_supervisor().await;
         self.shutdown_sync_supervisors().await;
         let transport = self.iroh_transport.lock().await.take();

@@ -2502,7 +2502,7 @@ impl DaemonState {
                         .await?;
                     self.tighten_private_jsonl_mode(&self.approvals_jsonl_path())
                         .await?;
-                    self.notify_mobile_bridge_pending_approval(rec.clone());
+                    self.notify_rendezvous_pending_approval(rec.clone());
                     sign_dispatch_ack(
                         DispatchAck {
                             dispatch_id: req.dispatch_id.clone(),

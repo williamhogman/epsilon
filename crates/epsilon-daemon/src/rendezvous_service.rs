@@ -1,0 +1,1444 @@
+//! Lean Layer-1 Rendezvous `/v2` service: zero-knowledge `ContactCard` beacons and
+//! `OfflineNote` store-and-forward draining (`[D70]`, `PR-08`, ADR 0024).
+//!
+//! Strictly ZERO live RPC proxying or chat relay over HTTP. All live RPC and streaming
+//! runs directly over mutually authenticated `/epsilon/rpc/1` `iroh` QUIC streams.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use epsilon_bus::{
+    ChaCha20Poly1305Cipher, ED25519_KEY_LEN, Ed25519KeyPair, Ed25519Verifier, MeshNodeAuthorizer,
+    MeshRendezvousKey, RendezvousClient, derive_contact_slot_id, derive_contact_slot_writer_seed,
+    derive_note_mailbox_id, open_and_verify_contact_card, open_and_verify_offline_note,
+    seal_contact_card, seal_offline_note, sign_contact_card, sign_offline_note,
+    validate_http_relay_url,
+};
+use epsilon_core::{CoreError, CoreResult};
+use epsilon_proto::{
+    ApprovalRecord, ApprovalWakeupHint, CardKind, ContactCard, MAX_CONTACT_CARD_TTL_MS,
+    MAX_OFFLINE_NOTE_TTL_MS, NodeTrustTier, OfflineNote, OfflineNotePayload, PeerId,
+    PendingIntentKind, PendingIntentNote, RENDEZVOUS_V2_VERSION, RpcError, RpcId, RpcOutcome,
+    RpcRequest, SwarmId, SyncWakeupNote, SyncWakeupReason,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+use crate::mesh_rpc::{ensure_private_dir_created, read_private_json, write_private_json_atomic};
+use crate::state::params::{parse_optional_params, parse_params};
+use crate::state::{DaemonState, error_codes, map_core_err};
+
+pub const RENDEZVOUS_CONFIG_FILENAME: &str = "rendezvous.json";
+pub const RENDEZVOUS_CURSOR_FILENAME: &str = "rendezvous_cursor.json";
+pub const RENDEZVOUS_KEY_FILENAME: &str = "rendezvous.key";
+pub const DEFAULT_CONTACT_KEEPALIVE_INTERVAL_MS: u64 = 15 * 60 * 1000;
+pub const DEFAULT_CONTACT_CARD_TTL_MS: u64 = 60 * 60 * 1000;
+pub const DEFAULT_OFFLINE_NOTE_POLL_INTERVAL_MS: u64 = 30 * 1000;
+pub const DEFAULT_WAKEUP_NOTE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+pub const MAX_PROCESSED_NOTE_IDS: usize = 1024;
+const MAX_RENDEZVOUS_JSON_BYTES: u64 = 256 * 1024;
+const MAX_KEY_FILE_BYTES: usize = 256;
+const MAX_REDACTED_ERROR_LEN: usize = 256;
+
+// -----------------------------------------------------------------------------
+// Zeroizing Secret Wrappers & Redaction Helpers
+// -----------------------------------------------------------------------------
+
+struct ZeroizingBytes(Vec<u8>);
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.0);
+    }
+}
+
+struct ZeroizingString(String);
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        // SAFETY: overwriting every byte with 0 leaves valid UTF-8.
+        zeroize_slice(unsafe { self.0.as_bytes_mut() });
+    }
+}
+
+struct ZeroizingKey([u8; ED25519_KEY_LEN]);
+impl Drop for ZeroizingKey {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.0);
+    }
+}
+
+fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable byte reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Extract ONLY `scheme://host[:port]` from a rendezvous URL, stripping any capability path,
+/// query string, fragment, or userinfo so secrets never leak into logs, errors, or RPC status.
+pub fn redact_rendezvous_url_origin(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "<redacted>".to_owned();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if host_port.is_empty() {
+        return "<redacted>".to_owned();
+    }
+    format!("{scheme}://{host_port}")
+}
+
+fn redact_error_message(err_msg: &str, raw_url: &str, origin: &str) -> String {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    let mut s = if !trimmed.is_empty() {
+        let mut replaced = err_msg.replace(trimmed, origin);
+        if let Some((_, rest)) = trimmed.split_once("://")
+            && let Some(slash) = rest.find('/')
+            && rest[slash..].len() > 1
+        {
+            replaced = replaced.replace(&rest[slash..], "/<redacted>");
+        }
+        replaced
+    } else {
+        err_msg.to_owned()
+    };
+    if s.len() > MAX_REDACTED_ERROR_LEN {
+        let mut cut = MAX_REDACTED_ERROR_LEN;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push_str("...");
+    }
+    s
+}
+
+// -----------------------------------------------------------------------------
+// Persisted Config, Cursor & Redacted Status Types
+// -----------------------------------------------------------------------------
+
+fn default_keepalive_ms() -> u64 {
+    DEFAULT_CONTACT_KEEPALIVE_INTERVAL_MS
+}
+fn default_poll_ms() -> u64 {
+    DEFAULT_OFFLINE_NOTE_POLL_INTERVAL_MS
+}
+fn default_contact_ttl_ms() -> u64 {
+    DEFAULT_CONTACT_CARD_TTL_MS
+}
+
+/// Persisted `0600` Rendezvous `/v2` configuration stored at `<home>/mesh/rendezvous.json`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RendezvousServiceConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub key_file: String,
+    #[serde(default = "default_keepalive_ms")]
+    pub keepalive_interval_ms: u64,
+    #[serde(default = "default_poll_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_contact_ttl_ms")]
+    pub contact_ttl_ms: u64,
+}
+
+impl fmt::Debug for RendezvousServiceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RendezvousServiceConfig")
+            .field("enabled", &self.enabled)
+            .field("url_origin", &redact_rendezvous_url_origin(&self.url))
+            .field("key_file", &self.key_file)
+            .field("keepalive_interval_ms", &self.keepalive_interval_ms)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("contact_ttl_ms", &self.contact_ttl_ms)
+            .finish()
+    }
+}
+
+impl Drop for RendezvousServiceConfig {
+    fn drop(&mut self) {
+        // SAFETY: overwriting bytes with 0 leaves valid UTF-8.
+        zeroize_slice(unsafe { self.url.as_bytes_mut() });
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RendezvousCursorFile {
+    #[serde(default)]
+    last_seq: u64,
+    #[serde(default)]
+    processed_note_ids: VecDeque<String>,
+    #[serde(default)]
+    contact_epochs: BTreeMap<PeerId, u64>,
+}
+
+impl RendezvousCursorFile {
+    fn contains_note_id(&self, note_id: &str) -> bool {
+        self.processed_note_ids.iter().any(|id| id == note_id)
+    }
+
+    fn record_note_id(&mut self, note_id: String) {
+        if !self.contains_note_id(&note_id) {
+            if self.processed_note_ids.len() >= MAX_PROCESSED_NOTE_IDS {
+                self.processed_note_ids.pop_front();
+            }
+            self.processed_note_ids.push_back(note_id);
+        }
+    }
+}
+
+/// Strictly redacted status returned by `mesh.rendezvous.{configure,status}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RendezvousServiceStatus {
+    pub configured: bool,
+    pub enabled: bool,
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url_origin_redacted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_contact_publish_ms: Option<u64>,
+    pub last_note_seq: u64,
+    pub contacts_published: u64,
+    pub contacts_resolved: u64,
+    pub notes_applied: u64,
+    pub notes_rejected: u64,
+    pub wakeups_sent: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error_redacted: Option<String>,
+}
+
+/// Summary returned by [`DaemonState::drain_offline_notes`] and `mesh.rendezvous.drain_notes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainNotesReport {
+    pub polled: usize,
+    pub applied: usize,
+    pub duplicates: usize,
+    pub rejected: usize,
+    pub last_seq: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RendezvousConfigureParams {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    key_hex: Option<String>,
+    #[serde(default)]
+    key_file: Option<String>,
+    #[serde(default)]
+    keepalive_interval_ms: Option<u64>,
+    #[serde(default)]
+    poll_interval_ms: Option<u64>,
+    #[serde(default)]
+    contact_ttl_ms: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Drop for RendezvousConfigureParams {
+    fn drop(&mut self) {
+        if let Some(ref mut k) = self.key_hex {
+            zeroize_slice(unsafe { k.as_bytes_mut() });
+        }
+        if let Some(ref mut u) = self.url {
+            zeroize_slice(unsafe { u.as_bytes_mut() });
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyRendezvousParams {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveContactParams {
+    peer_id: PeerId,
+}
+
+// -----------------------------------------------------------------------------
+// Runtime Controller & Metrics
+// -----------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RendezvousMetrics {
+    last_contact_publish_ms: AtomicU64,
+    last_note_seq: AtomicU64,
+    contacts_published: AtomicU64,
+    contacts_resolved: AtomicU64,
+    notes_applied: AtomicU64,
+    notes_rejected: AtomicU64,
+    wakeups_sent: AtomicU64,
+    last_error_redacted: StdMutex<Option<String>>,
+}
+
+impl RendezvousMetrics {
+    fn set_error(&self, err: Option<String>) {
+        *self
+            .last_error_redacted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = err;
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error_redacted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RendezvousServiceController {
+    config: Option<RendezvousServiceConfig>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    task: Option<JoinHandle<()>>,
+    metrics: Arc<RendezvousMetrics>,
+}
+
+// -----------------------------------------------------------------------------
+// Symlink-Guarded `0600` Key File I/O (`O_NOFOLLOW`)
+// -----------------------------------------------------------------------------
+
+fn read_private_key_file(path: &Path) -> CoreResult<MeshRendezvousKey> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path).map_err(|err| {
+        CoreError::Io(format!(
+            "failed to open rendezvous key file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| CoreError::Io(format!("stat '{}': {err}", path.display())))?;
+    if !meta.is_file() {
+        return Err(CoreError::InvalidState(format!(
+            "rendezvous key path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(CoreError::InvalidState(format!(
+                "rendezvous key file '{}' has insecure mode {:04o}; expected 0600/0400",
+                path.display(),
+                mode
+            )));
+        }
+    }
+    let mut buf = ZeroizingBytes(Vec::new());
+    Read::by_ref(&mut file)
+        .take((MAX_KEY_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf.0)
+        .map_err(|err| CoreError::Io(format!("read '{}': {err}", path.display())))?;
+    if buf.0.len() > MAX_KEY_FILE_BYTES {
+        return Err(CoreError::InvalidEntry(format!(
+            "rendezvous key file '{}' exceeds maximum size",
+            path.display()
+        )));
+    }
+    let text = ZeroizingString(
+        String::from_utf8(std::mem::take(&mut buf.0))
+            .map_err(|err| CoreError::InvalidEntry(format!("invalid UTF-8 in key file: {err}")))?,
+    );
+    MeshRendezvousKey::from_hex(text.0.trim()).map_err(CoreError::from)
+}
+
+fn write_private_key_atomic(dir: &Path, path: &Path, key_hex: &str) -> CoreResult<()> {
+    ensure_private_dir_created(dir)?;
+    let tmp = path.with_extension(format!("key.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|err| CoreError::Io(format!("create temp key '{}': {err}", tmp.display())))?;
+    let mut bytes = ZeroizingBytes(format!("{}\n", key_hex.trim()).into_bytes());
+    let write_res = file.write_all(&bytes.0).and_then(|()| file.sync_all());
+    zeroize_slice(&mut bytes.0);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(CoreError::Io(format!(
+            "write temp key '{}': {err}",
+            tmp.display()
+        )));
+    }
+    fs::rename(&tmp, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        CoreError::Io(format!("rename key to '{}': {err}", path.display()))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|err| CoreError::Io(format!("chmod '{}': {err}", path.display())))?;
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// DaemonState Rendezvous `/v2` Service Implementation
+// -----------------------------------------------------------------------------
+
+impl DaemonState {
+    fn rendezvous_config_path(&self) -> PathBuf {
+        self.mesh_dir().join(RENDEZVOUS_CONFIG_FILENAME)
+    }
+
+    fn rendezvous_cursor_path(&self) -> PathBuf {
+        self.mesh_dir().join(RENDEZVOUS_CURSOR_FILENAME)
+    }
+
+    fn rendezvous_default_key_path(&self) -> PathBuf {
+        self.mesh_dir().join(RENDEZVOUS_KEY_FILENAME)
+    }
+
+    async fn load_rendezvous_config(&self) -> CoreResult<Option<RendezvousServiceConfig>> {
+        let dir = self.mesh_dir();
+        let path = self.rendezvous_config_path();
+        tokio::task::spawn_blocking(move || {
+            read_private_json::<RendezvousServiceConfig>(&dir, &path, MAX_RENDEZVOUS_JSON_BYTES)
+        })
+        .await
+        .map_err(|err| CoreError::Io(format!("rendezvous config read panicked: {err}")))?
+    }
+
+    async fn save_rendezvous_config(&self, cfg: &RendezvousServiceConfig) -> CoreResult<()> {
+        let dir = self.mesh_dir();
+        let path = self.rendezvous_config_path();
+        let cfg = cfg.clone();
+        tokio::task::spawn_blocking(move || write_private_json_atomic(&dir, &path, &cfg))
+            .await
+            .map_err(|err| CoreError::Io(format!("rendezvous config write panicked: {err}")))?
+    }
+
+    async fn load_rendezvous_cursor(&self) -> CoreResult<RendezvousCursorFile> {
+        let dir = self.mesh_dir();
+        let path = self.rendezvous_cursor_path();
+        Ok(tokio::task::spawn_blocking(move || {
+            read_private_json::<RendezvousCursorFile>(&dir, &path, MAX_RENDEZVOUS_JSON_BYTES)
+        })
+        .await
+        .map_err(|err| CoreError::Io(format!("rendezvous cursor read panicked: {err}")))??
+        .unwrap_or_default())
+    }
+
+    async fn save_rendezvous_cursor(&self, cursor: &RendezvousCursorFile) -> CoreResult<()> {
+        let dir = self.mesh_dir();
+        let path = self.rendezvous_cursor_path();
+        let cursor = cursor.clone();
+        tokio::task::spawn_blocking(move || write_private_json_atomic(&dir, &path, &cursor))
+            .await
+            .map_err(|err| CoreError::Io(format!("rendezvous cursor write panicked: {err}")))?
+    }
+
+    async fn active_rendezvous_runtime(
+        &self,
+    ) -> Result<
+        (
+            RendezvousServiceConfig,
+            MeshRendezvousKey,
+            RendezvousClient,
+            String,
+        ),
+        String,
+    > {
+        let cfg = {
+            let guard = self
+                .rendezvous_controller()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.config.clone()
+        };
+        let cfg = match cfg {
+            Some(c) => c,
+            None => self
+                .load_rendezvous_config()
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "rendezvous /v2 service is not configured".to_owned())?,
+        };
+        if !cfg.enabled {
+            return Err("rendezvous /v2 service is disabled".to_owned());
+        }
+        let key_path = PathBuf::from(&cfg.key_file);
+        let mesh_key = tokio::task::spawn_blocking(move || read_private_key_file(&key_path))
+            .await
+            .map_err(|e| format!("rendezvous key read panicked: {e}"))?
+            .map_err(|e| e.to_string())?;
+        let client = RendezvousClient::new(&cfg.url).map_err(|e| e.to_string())?;
+        let ca_pubkey = self
+            .load_mesh_ca_public_key_hex()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "personal mesh is not initialized (missing CA public key)".to_owned())?;
+        Ok((cfg, mesh_key, client, ca_pubkey))
+    }
+
+    /// Auto-start the background Rendezvous `/v2` supervisor if persisted as `enabled: true`.
+    pub(crate) async fn autostart_rendezvous_service_if_configured(self: &Arc<Self>) {
+        match self.load_rendezvous_config().await {
+            Ok(Some(cfg)) => {
+                let enabled = cfg.enabled;
+                let cursor_seq = self
+                    .load_rendezvous_cursor()
+                    .await
+                    .map(|c| c.last_seq)
+                    .unwrap_or(0);
+                {
+                    let mut guard = self
+                        .rendezvous_controller()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    guard
+                        .metrics
+                        .last_note_seq
+                        .store(cursor_seq, Ordering::SeqCst);
+                    guard.config = Some(cfg);
+                }
+                if enabled {
+                    self.spawn_rendezvous_supervisor();
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warn!("failed to load persisted rendezvous /v2 config: {err}"),
+        }
+    }
+
+    fn spawn_rendezvous_supervisor(self: &Arc<Self>) {
+        let mut guard = self
+            .rendezvous_controller()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(tx) = guard.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(handle) = guard.task.take() {
+            handle.abort();
+        }
+        let Some(cfg) = guard.config.clone().filter(|c| c.enabled) else {
+            return;
+        };
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let weak = Arc::downgrade(self);
+        let keepalive_ms = cfg.keepalive_interval_ms.max(500);
+        let poll_ms = cfg.poll_interval_ms.max(250);
+        let addr_check_ms = keepalive_ms.min(5_000);
+
+        let handle = tokio::spawn(async move {
+            let mut last_addrs: Option<(Vec<String>, Option<String>)> = None;
+            let mut last_publish = tokio::time::Instant::now()
+                .checked_sub(Duration::from_millis(keepalive_ms))
+                .unwrap_or_else(tokio::time::Instant::now);
+            let mut last_poll = tokio::time::Instant::now()
+                .checked_sub(Duration::from_millis(poll_ms))
+                .unwrap_or_else(tokio::time::Instant::now);
+
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let Some(state) = weak.upgrade() else {
+                    break;
+                };
+                if !state.is_draining() {
+                    let current_addrs = state.iroh_transport().await.map(|t| {
+                        let mut addrs = t.current_direct_addrs();
+                        addrs.sort();
+                        (addrs, t.current_relay_url())
+                    });
+                    let addr_changed = current_addrs.is_some() && current_addrs != last_addrs;
+                    let keepalive_due =
+                        last_publish.elapsed() >= Duration::from_millis(keepalive_ms);
+                    if (addr_changed || keepalive_due) && current_addrs.is_some() {
+                        match state.publish_local_contact_card().await {
+                            Ok(_) => {
+                                last_addrs = current_addrs;
+                                last_publish = tokio::time::Instant::now();
+                            }
+                            Err(err) => debug!("rendezvous /v2 contact publish deferred: {err}"),
+                        }
+                    }
+                    if last_poll.elapsed() >= Duration::from_millis(poll_ms) {
+                        if let Err(err) = state.drain_offline_notes().await {
+                            debug!("rendezvous /v2 note drain deferred: {err}");
+                        }
+                        last_poll = tokio::time::Instant::now();
+                    }
+                }
+                drop(state);
+
+                let sleep_ms = poll_ms.min(addr_check_ms);
+                tokio::select! {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                }
+            }
+        });
+
+        guard.shutdown_tx = Some(shutdown_tx);
+        guard.task = Some(handle);
+    }
+
+    /// Gracefully stop the background Rendezvous `/v2` supervisor task.
+    pub(crate) async fn shutdown_rendezvous_service(&self) {
+        let handle = {
+            let mut guard = self
+                .rendezvous_controller()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(tx) = guard.shutdown_tx.take() {
+                let _ = tx.send(true);
+            }
+            guard.task.take()
+        };
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    /// Job 1: Publish a signed, AEAD-sealed `/v2` [`ContactCard`] for this node.
+    pub async fn publish_local_contact_card(self: &Arc<Self>) -> Result<ContactCard, String> {
+        let (cfg, mesh_key, client, ca_pubkey) = self.active_rendezvous_runtime().await?;
+        let origin = redact_rendezvous_url_origin(&cfg.url);
+        let metrics = self.rendezvous_metrics();
+
+        let transport = self
+            .iroh_transport()
+            .await
+            .ok_or_else(|| "live iroh transport is not started".to_owned())?;
+        let local_key = self
+            .load_or_generate_bus_identity_key()
+            .await
+            .map_err(|e| e.message)?;
+        let prev_ts = metrics.last_contact_publish_ms.load(Ordering::SeqCst);
+        let ts_ms = self.clock().now_ms().max(prev_ts.saturating_add(1)).max(1);
+        let ttl_ms = cfg.contact_ttl_ms.clamp(1_000, MAX_CONTACT_CARD_TTL_MS);
+
+        let card = ContactCard {
+            version: RENDEZVOUS_V2_VERSION,
+            peer_id: local_key.peer_id(),
+            direct_addrs: transport.current_direct_addrs(),
+            relay_url: transport.current_relay_url(),
+            ts_ms,
+            expires_at_ms: ts_ms.saturating_add(ttl_ms),
+            signature_hex: String::new(),
+        };
+        let signed = sign_contact_card(card, &local_key).map_err(|e| e.to_string())?;
+        let local_secret = ZeroizingKey(local_key.secret_bytes());
+        let writer_seed = ZeroizingKey(derive_contact_slot_writer_seed(&local_secret.0));
+        let writer_key = Ed25519KeyPair::from_secret_bytes(&writer_seed.0);
+        let nonce = ChaCha20Poly1305Cipher::try_generate_nonce().map_err(|e| e.to_string())?;
+
+        let sealed = seal_contact_card(
+            &mesh_key,
+            &ca_pubkey,
+            &signed,
+            &writer_key.public_key_hex(),
+            &writer_key,
+            ts_ms,
+            ttl_ms,
+            nonce,
+        )
+        .map_err(|e| e.to_string())?;
+
+        if let Err(err) = client.publish_contact_card(&sealed).await {
+            let redacted = redact_error_message(&err.to_string(), &cfg.url, &origin);
+            metrics.set_error(Some(redacted.clone()));
+            return Err(redacted);
+        }
+
+        metrics
+            .last_contact_publish_ms
+            .store(ts_ms, Ordering::SeqCst);
+        metrics.contacts_published.fetch_add(1, Ordering::SeqCst);
+        metrics.set_error(None);
+        Ok(signed)
+    }
+
+    /// Job 1: Fetch, open, verify, check monotonic epoch, and register a peer's `/v2` [`ContactCard`].
+    pub async fn resolve_peer_contact_card(
+        self: &Arc<Self>,
+        peer_id: &PeerId,
+    ) -> Result<Option<ContactCard>, String> {
+        PeerId::parse(peer_id.as_str())?;
+        let (cfg, mesh_key, client, ca_pubkey) = self.active_rendezvous_runtime().await?;
+        let origin = redact_rendezvous_url_origin(&cfg.url);
+        let metrics = self.rendezvous_metrics();
+        let now_ms = self.clock().now_ms();
+
+        // Fail-closed: peer must exist and be active + non-revoked in PeerStore.
+        let peer_store = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "mesh PeerStore is not initialized".to_owned())?;
+        let peer_rec = peer_store
+            .get_peer(peer_id)
+            .ok_or_else(|| format!("peer '{peer_id}' is not enrolled in PeerStore"))?;
+        if peer_store.is_peer_revoked(peer_id)
+            || peer_store.is_cert_revoked(&peer_rec.cert.claims.cert_id)
+        {
+            return Err(format!("peer '{peer_id}' is revoked"));
+        }
+        let mut authz = MeshNodeAuthorizer::new(ca_pubkey.clone());
+        authz.revoke_certs(peer_store.revoked_cert_ids().iter().cloned());
+        authz.revoke_peers(peer_store.revoked_peers().iter().cloned());
+        authz
+            .authorize(&peer_rec.cert, peer_id, now_ms, &Ed25519Verifier)
+            .map_err(|e| format!("peer '{peer_id}' certificate is not active: {e}"))?;
+
+        let slot_id =
+            derive_contact_slot_id(&mesh_key, &ca_pubkey, peer_id).map_err(|e| e.to_string())?;
+        let sealed_opt = client.fetch_contact_card(&slot_id).await.map_err(|err| {
+            let redacted = redact_error_message(&err.to_string(), &cfg.url, &origin);
+            metrics.set_error(Some(redacted.clone()));
+            redacted
+        })?;
+        let Some(sealed) = sealed_opt else {
+            return Ok(None);
+        };
+
+        let card = open_and_verify_contact_card(
+            &mesh_key,
+            &ca_pubkey,
+            peer_id,
+            &sealed,
+            now_ms,
+            &Ed25519Verifier,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Enforce strictly monotonic ts_ms > cached_epoch and persist durably.
+        {
+            let _guard = self.rendezvous_lock().lock().await;
+            let mut cursor = self
+                .load_rendezvous_cursor()
+                .await
+                .map_err(|e| e.to_string())?;
+            let cached_epoch = cursor.contact_epochs.get(peer_id).copied().unwrap_or(0);
+            if card.ts_ms <= cached_epoch {
+                return Err(format!(
+                    "stale or rolled-back ContactCard for '{peer_id}': ts_ms {} <= cached {}",
+                    card.ts_ms, cached_epoch
+                ));
+            }
+            cursor.contact_epochs.insert(peer_id.clone(), card.ts_ms);
+            self.save_rendezvous_cursor(&cursor)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Refresh live IrohBusTransport endpoints for this verified peer.
+        if let Some(transport) = self.iroh_transport().await {
+            let relay_for_transport = if matches!(
+                self.config().iroh_relay_config,
+                epsilon_bus::RelayConfig::DisabledLocalOnly
+            ) {
+                None
+            } else {
+                card.relay_url.as_deref()
+            };
+            transport
+                .register_peer_endpoints(peer_id, &card.direct_addrs, relay_for_transport)
+                .map_err(|e| e.to_string())?;
+        }
+
+        metrics.contacts_resolved.fetch_add(1, Ordering::SeqCst);
+        metrics.set_error(None);
+        Ok(Some(card))
+    }
+
+    /// Job 2: Poll local peer's `/v2` mailbox, verify each note independently (per-note fail-closed
+    /// isolation), persist crash-safe at-most-once cursor BEFORE executing intents, and dispatch
+    /// strictly the 3 `OfflineNotePayload` variants.
+    pub async fn drain_offline_notes(self: &Arc<Self>) -> Result<DrainNotesReport, String> {
+        let _drain_guard = self.rendezvous_lock().lock().await;
+        let (cfg, mesh_key, client, ca_pubkey) = self.active_rendezvous_runtime().await?;
+        let origin = redact_rendezvous_url_origin(&cfg.url);
+        let metrics = self.rendezvous_metrics();
+
+        let local_key = self
+            .load_or_generate_bus_identity_key()
+            .await
+            .map_err(|e| e.message)?;
+        let local_peer_id = local_key.peer_id();
+        let peer_store = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "mesh PeerStore is not initialized".to_owned())?;
+        let mut cursor = self
+            .load_rendezvous_cursor()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mailbox_id = derive_note_mailbox_id(&mesh_key, &ca_pubkey, &local_peer_id)
+            .map_err(|e| e.to_string())?;
+        let notes = client
+            .drain_offline_notes(&mailbox_id, cursor.last_seq)
+            .await
+            .map_err(|err| {
+                let redacted = redact_error_message(&err.to_string(), &cfg.url, &origin);
+                metrics.set_error(Some(redacted.clone()));
+                redacted
+            })?;
+
+        let mut report = DrainNotesReport {
+            polled: notes.len(),
+            last_seq: cursor.last_seq,
+            ..DrainNotesReport::default()
+        };
+
+        let mut authz = MeshNodeAuthorizer::new(ca_pubkey.clone());
+        authz.revoke_certs(peer_store.revoked_cert_ids().iter().cloned());
+        authz.revoke_peers(peer_store.revoked_peers().iter().cloned());
+
+        for item in notes {
+            let now_ms = self.clock().now_ms();
+            cursor.last_seq = cursor.last_seq.max(item.seq);
+            report.last_seq = cursor.last_seq;
+
+            let note = match open_and_verify_offline_note(
+                &mesh_key,
+                &ca_pubkey,
+                &local_peer_id,
+                &item.envelope,
+                now_ms,
+                &Ed25519Verifier,
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    warn!(
+                        "rejecting poisoned/unverified offline note seq={}: {err}",
+                        item.seq
+                    );
+                    report.rejected += 1;
+                    metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                    self.save_rendezvous_cursor(&cursor)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                }
+            };
+
+            if now_ms >= note.expires_at_ms {
+                report.rejected += 1;
+                metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                self.save_rendezvous_cursor(&cursor)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
+
+            if cursor.contains_note_id(&note.note_id) {
+                report.duplicates += 1;
+                self.save_rendezvous_cursor(&cursor)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
+
+            match note.payload {
+                OfflineNotePayload::SyncWakeup(wakeup) => {
+                    cursor.record_note_id(note.note_id);
+                    self.save_rendezvous_cursor(&cursor)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    debug!(
+                        "received rendezvous /v2 SyncWakeup {:?} from '{}'",
+                        wakeup.reason, note.sender_peer
+                    );
+                    report.applied += 1;
+                    metrics.notes_applied.fetch_add(1, Ordering::SeqCst);
+                }
+                OfflineNotePayload::SignedApprovalDecision(decision) => {
+                    cursor.record_note_id(note.note_id);
+                    self.save_rendezvous_cursor(&cursor)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    // Strictly NEVER post an RPC response or inbox dump back to Rendezvous.
+                    match self.apply_signed_mobile_approval(&decision).await {
+                        Ok(_) => {
+                            report.applied += 1;
+                            metrics.notes_applied.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(err) => {
+                            warn!("rejecting offline SignedApprovalDecision: {}", err.message);
+                            report.rejected += 1;
+                            metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+                OfflineNotePayload::PendingIntent(intent) => {
+                    // Fail-closed authz: sender MUST hold an active non-revoked OwnerDevice cert!
+                    let sender_authorized =
+                        peer_store
+                            .get_peer(&note.sender_peer)
+                            .is_some_and(|peer_rec| {
+                                !peer_store.is_peer_revoked(&note.sender_peer)
+                                    && !peer_store.is_cert_revoked(&peer_rec.cert.claims.cert_id)
+                                    && authz
+                                        .authorize(
+                                            &peer_rec.cert,
+                                            &note.sender_peer,
+                                            now_ms,
+                                            &Ed25519Verifier,
+                                        )
+                                        .is_ok_and(|auth| {
+                                            auth.trust_tier == NodeTrustTier::OwnerDevice
+                                        })
+                            });
+                    if !sender_authorized {
+                        warn!(
+                            "rejecting PendingIntent '{}' from non-OwnerDevice/revoked peer '{}'",
+                            intent.intent_id, note.sender_peer
+                        );
+                        report.rejected += 1;
+                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                        self.save_rendezvous_cursor(&cursor)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        continue;
+                    }
+
+                    if let Err(reason) = self.validate_pending_intent_guards(&intent).await {
+                        warn!(
+                            "rejecting PendingIntent '{}' by action guard: {reason}",
+                            intent.intent_id
+                        );
+                        report.rejected += 1;
+                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                        self.save_rendezvous_cursor(&cursor)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        continue;
+                    }
+
+                    // Crash-safe at-most-once: persist note_id + seq BEFORE executing intent!
+                    cursor.record_note_id(note.note_id);
+                    self.save_rendezvous_cursor(&cursor)
+                        .await
+                        .map_err(|e| e.to_string())?;
+
+                    match self.execute_pending_intent(intent).await {
+                        Ok(()) => {
+                            report.applied += 1;
+                            metrics.notes_applied.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(err) => {
+                            warn!("PendingIntent execution failed: {}", err.message);
+                            report.rejected += 1;
+                            metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+        }
+
+        metrics
+            .last_note_seq
+            .store(cursor.last_seq, Ordering::SeqCst);
+        metrics.set_error(None);
+        Ok(report)
+    }
+
+    async fn validate_pending_intent_guards(
+        &self,
+        intent: &PendingIntentNote,
+    ) -> Result<(), String> {
+        if let PendingIntentKind::CardRespond {
+            card_id,
+            swarm_id,
+            action,
+            ..
+        } = &intent.action
+        {
+            let lower = action.trim().to_ascii_lowercase();
+            if lower.starts_with("approve") || lower == "deny" || lower.starts_with("deny_") {
+                return Err(
+                    "approval actions are forbidden in PendingIntent::CardRespond; use SignedApprovalDecision"
+                        .to_owned(),
+                );
+            }
+            let trimmed = card_id.trim();
+            if trimmed.starts_with("approval:") {
+                return Err(
+                    "approval items cannot be responded to via PendingIntent::CardRespond"
+                        .to_owned(),
+                );
+            }
+            let now_ms = self.clock().now_ms();
+            let swarms: Vec<_> = {
+                let map = self.swarms_map().lock().await;
+                if let Some(sw) = swarm_id {
+                    map.get(sw).cloned().into_iter().collect()
+                } else {
+                    map.values().cloned().collect()
+                }
+            };
+            for swarm_arc in swarms {
+                let swarm = swarm_arc.lock().await;
+                if let Some(card) = swarm.project_card(trimmed, now_ms)
+                    && matches!(card.kind, CardKind::Approval { .. })
+                {
+                    return Err(format!(
+                        "approval card '{}' cannot be decided via PendingIntent::CardRespond",
+                        card.card_id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_pending_intent(
+        self: &Arc<Self>,
+        intent: PendingIntentNote,
+    ) -> Result<(), RpcError> {
+        let (method, params) = match intent.action {
+            PendingIntentKind::UserAgentPrompt { prompt } => (
+                "user_agent.prompt",
+                json!({ "prompt": prompt, "wait": false }),
+            ),
+            PendingIntentKind::AgentPrompt {
+                swarm_id,
+                member_name,
+                session_id,
+                prompt,
+            } => {
+                let resolved_sid = if let Some(sid) = session_id {
+                    sid
+                } else {
+                    let swarm_arc = self
+                        .swarms_map()
+                        .lock()
+                        .await
+                        .get(&swarm_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                error_codes::NOT_FOUND,
+                                format!("swarm '{swarm_id}' not found"),
+                            )
+                        })?;
+                    let swarm = swarm_arc.lock().await;
+                    let target_name = member_name.as_deref().unwrap_or("coordinator");
+                    swarm
+                        .roster()
+                        .members
+                        .get(target_name)
+                        .map(|m| m.session_id.clone())
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                error_codes::NOT_FOUND,
+                                format!("member '{target_name}' not found in swarm '{swarm_id}'"),
+                            )
+                        })?
+                };
+                (
+                    "session.prompt",
+                    json!({ "session_id": resolved_sid, "text": prompt, "wait": false }),
+                )
+            }
+            PendingIntentKind::CardRespond {
+                card_id,
+                swarm_id,
+                action,
+                body,
+            } => {
+                let resolved_swarm = match swarm_id {
+                    Some(sw) => sw,
+                    None => self.find_swarm_for_card(&card_id).await.ok_or_else(|| {
+                        RpcError::new(
+                            error_codes::NOT_FOUND,
+                            format!("card '{card_id}' not found in any local swarm"),
+                        )
+                    })?,
+                };
+                (
+                    "card.respond",
+                    json!({
+                        "swarm_id": resolved_swarm,
+                        "card_id": card_id,
+                        "from": "user",
+                        "action": action,
+                        "text": body,
+                    }),
+                )
+            }
+            PendingIntentKind::BoardPost {
+                swarm_id,
+                mentions,
+                body,
+            } => {
+                let to = if mentions.is_empty() {
+                    Value::Null
+                } else {
+                    json!(mentions)
+                };
+                (
+                    "board.post",
+                    json!({
+                        "swarm_id": swarm_id,
+                        "from": "user",
+                        "body": body,
+                        "to": to,
+                    }),
+                )
+            }
+        };
+
+        let resp = self
+            .handle_request(RpcRequest::new(
+                RpcId::String(format!("offline-intent:{}", intent.intent_id)),
+                method,
+                params,
+            ))
+            .await;
+        match resp.outcome {
+            RpcOutcome::Ok(_) => Ok(()),
+            RpcOutcome::Err(err) => Err(err),
+        }
+    }
+
+    async fn find_swarm_for_card(&self, card_id: &str) -> Option<SwarmId> {
+        let now_ms = self.clock().now_ms();
+        let entries: Vec<_> = self
+            .swarms_map()
+            .lock()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (sw_id, swarm_arc) in entries {
+            let swarm = swarm_arc.lock().await;
+            if swarm.project_card(card_id, now_ms).is_some() {
+                return Some(sw_id);
+            }
+        }
+        None
+    }
+
+    /// Best-effort hook called when a pending `Ask` approval is enqueued: posts a compact
+    /// `SyncWakeup { reason: ApprovalPending, approval_hint: Some(...) }` note to every paired
+    /// `OwnerDevice` peer's `/v2` mailbox if Rendezvous service is configured and enabled.
+    pub(crate) fn notify_rendezvous_pending_approval(self: &Arc<Self>, rec: ApprovalRecord) {
+        let enabled = {
+            let guard = self
+                .rendezvous_controller()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.config.as_ref().is_some_and(|c| c.enabled)
+        };
+        if !enabled {
+            return;
+        }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(err) = state.send_pending_approval_wakeups(&rec).await {
+                debug!("rendezvous /v2 approval wakeup deferred: {err}");
+            }
+        });
+    }
+
+    async fn send_pending_approval_wakeups(&self, rec: &ApprovalRecord) -> Result<(), String> {
+        let (_cfg, mesh_key, client, ca_pubkey) = self.active_rendezvous_runtime().await?;
+        let local_key = self
+            .load_or_generate_bus_identity_key()
+            .await
+            .map_err(|e| e.message)?;
+        let local_peer_id = local_key.peer_id();
+        let peer_store = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "mesh PeerStore is not initialized".to_owned())?;
+
+        let now_ms = self.clock().now_ms().max(1);
+        let ttl_ms = DEFAULT_WAKEUP_NOTE_TTL_MS.min(MAX_OFFLINE_NOTE_TTL_MS);
+        let metrics = self.rendezvous_metrics();
+
+        for (peer_id, peer_rec) in peer_store.peers() {
+            if *peer_id == local_peer_id
+                || peer_rec.trust_tier != NodeTrustTier::OwnerDevice
+                || peer_store.is_peer_revoked(peer_id)
+                || peer_store.is_cert_revoked(&peer_rec.cert.claims.cert_id)
+            {
+                continue;
+            }
+            let note = OfflineNote {
+                version: RENDEZVOUS_V2_VERSION,
+                note_id: self.rng().next_id("wakeup"),
+                sender_peer: local_peer_id.clone(),
+                recipient_peer: peer_id.clone(),
+                created_at_ms: now_ms,
+                expires_at_ms: now_ms.saturating_add(ttl_ms),
+                payload: OfflineNotePayload::SyncWakeup(SyncWakeupNote {
+                    reason: SyncWakeupReason::ApprovalPending,
+                    swarm_id: Some(rec.request.swarm_id.clone()),
+                    project: Some(rec.request.project.clone()),
+                    cursor_hint: None,
+                    approval_hint: Some(ApprovalWakeupHint {
+                        approval_id: rec.approval_id.clone(),
+                        dispatch_id: rec.request.dispatch_id.clone(),
+                        payload_sha256_hex: rec.payload_sha256_hex.clone(),
+                        target_peer_id: local_peer_id.clone(),
+                        requester_label: rec.requester_label.clone(),
+                        op_summary: rec.op_summary.clone(),
+                        expires_at_ms: rec.expires_at_ms,
+                    }),
+                }),
+                signature_hex: String::new(),
+            };
+            let signed = sign_offline_note(note, &local_key).map_err(|e| e.to_string())?;
+            let nonce = ChaCha20Poly1305Cipher::try_generate_nonce().map_err(|e| e.to_string())?;
+            let sealed = seal_offline_note(&mesh_key, &ca_pubkey, &signed, ttl_ms, nonce)
+                .map_err(|e| e.to_string())?;
+            if let Err(err) = client.leave_offline_note(&sealed).await {
+                warn!("failed posting approval wakeup to '{}': {err}", peer_id);
+            } else {
+                metrics.wakeups_sent.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    }
+
+    fn rendezvous_metrics(&self) -> Arc<RendezvousMetrics> {
+        Arc::clone(
+            &self
+                .rendezvous_controller()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .metrics,
+        )
+    }
+
+    fn snapshot_rendezvous_status(&self) -> RendezvousServiceStatus {
+        let guard = self
+            .rendezvous_controller()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let running = guard.task.as_ref().is_some_and(|h| !h.is_finished());
+        let last_pub = guard.metrics.last_contact_publish_ms.load(Ordering::SeqCst);
+        RendezvousServiceStatus {
+            configured: guard.config.is_some(),
+            enabled: guard.config.as_ref().is_some_and(|c| c.enabled),
+            running,
+            url_origin_redacted: guard
+                .config
+                .as_ref()
+                .map(|c| redact_rendezvous_url_origin(&c.url)),
+            last_contact_publish_ms: (last_pub > 0).then_some(last_pub),
+            last_note_seq: guard.metrics.last_note_seq.load(Ordering::SeqCst),
+            contacts_published: guard.metrics.contacts_published.load(Ordering::SeqCst),
+            contacts_resolved: guard.metrics.contacts_resolved.load(Ordering::SeqCst),
+            notes_applied: guard.metrics.notes_applied.load(Ordering::SeqCst),
+            notes_rejected: guard.metrics.notes_rejected.load(Ordering::SeqCst),
+            wakeups_sent: guard.metrics.wakeups_sent.load(Ordering::SeqCst),
+            last_error_redacted: guard.metrics.last_error(),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // LocalOnly RPC Handlers (`mesh.rendezvous.{configure,status,resolve_contact,drain_notes}`)
+    // -------------------------------------------------------------------------
+
+    pub(crate) async fn rpc_mesh_rendezvous_configure(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: RendezvousConfigureParams = parse_params(params)?;
+        let existing = self.load_rendezvous_config().await.map_err(map_core_err)?;
+
+        let url = params
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| existing.as_ref().map(|c| c.url.clone()))
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "mesh.rendezvous.configure requires 'url'",
+                )
+            })?;
+        validate_http_relay_url(&url).map_err(|e| {
+            RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("invalid rendezvous url: {e}"),
+            )
+        })?;
+
+        let key_file = if let Some(ref key_hex) = params.key_hex {
+            let trimmed = key_hex.trim();
+            MeshRendezvousKey::from_hex(trimmed).map_err(|e| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!("invalid rendezvous key_hex: {e}"),
+                )
+            })?;
+            let target_path = params
+                .key_file
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.rendezvous_default_key_path());
+            let dir = target_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.mesh_dir());
+            let target_write = target_path.clone();
+            let key_copy = ZeroizingString(trimmed.to_owned());
+            tokio::task::spawn_blocking(move || {
+                write_private_key_atomic(&dir, &target_write, &key_copy.0)
+            })
+            .await
+            .map_err(|e| {
+                RpcError::new(RpcError::INTERNAL_ERROR, format!("key write panicked: {e}"))
+            })?
+            .map_err(map_core_err)?;
+            target_path.to_string_lossy().into_owned()
+        } else if let Some(ref kf) = params.key_file {
+            let p = PathBuf::from(kf);
+            let p_check = p.clone();
+            tokio::task::spawn_blocking(move || read_private_key_file(&p_check))
+                .await
+                .map_err(|e| {
+                    RpcError::new(RpcError::INTERNAL_ERROR, format!("key read panicked: {e}"))
+                })?
+                .map_err(map_core_err)?;
+            kf.clone()
+        } else if let Some(ref prev) = existing {
+            prev.key_file.clone()
+        } else {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "mesh.rendezvous.configure requires 'key_hex' or 'key_file'",
+            ));
+        };
+
+        let contact_ttl_ms = params
+            .contact_ttl_ms
+            .or_else(|| existing.as_ref().map(|c| c.contact_ttl_ms))
+            .unwrap_or(DEFAULT_CONTACT_CARD_TTL_MS);
+        if contact_ttl_ms == 0 || contact_ttl_ms > MAX_CONTACT_CARD_TTL_MS {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("contact_ttl_ms must be 1..={MAX_CONTACT_CARD_TTL_MS}"),
+            ));
+        }
+
+        let cfg = RendezvousServiceConfig {
+            enabled: params.enabled,
+            url,
+            key_file,
+            keepalive_interval_ms: params
+                .keepalive_interval_ms
+                .or_else(|| existing.as_ref().map(|c| c.keepalive_interval_ms))
+                .unwrap_or(DEFAULT_CONTACT_KEEPALIVE_INTERVAL_MS),
+            poll_interval_ms: params
+                .poll_interval_ms
+                .or_else(|| existing.as_ref().map(|c| c.poll_interval_ms))
+                .unwrap_or(DEFAULT_OFFLINE_NOTE_POLL_INTERVAL_MS),
+            contact_ttl_ms,
+        };
+        self.save_rendezvous_config(&cfg)
+            .await
+            .map_err(map_core_err)?;
+
+        {
+            let mut guard = self
+                .rendezvous_controller()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.config = Some(cfg.clone());
+        }
+
+        if cfg.enabled {
+            self.spawn_rendezvous_supervisor();
+            if self.iroh_transport().await.is_some()
+                && let Err(err) = self.publish_local_contact_card().await
+            {
+                debug!("initial contact card publish after configure deferred: {err}");
+            }
+        } else {
+            self.shutdown_rendezvous_service().await;
+        }
+
+        serde_json::to_value(self.snapshot_rendezvous_status())
+            .map_err(|e| RpcError::new(RpcError::INTERNAL_ERROR, e.to_string()))
+    }
+
+    pub(crate) async fn rpc_mesh_rendezvous_status(
+        &self,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let _: EmptyRendezvousParams = parse_optional_params(params)?;
+        serde_json::to_value(self.snapshot_rendezvous_status())
+            .map_err(|e| RpcError::new(RpcError::INTERNAL_ERROR, e.to_string()))
+    }
+
+    pub(crate) async fn rpc_mesh_rendezvous_resolve_contact(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: ResolveContactParams = parse_params(params)?;
+        let card = self
+            .resolve_peer_contact_card(&params.peer_id)
+            .await
+            .map_err(|msg| RpcError::new(error_codes::INVALID_STATE, msg))?;
+        Ok(json!({
+            "found": card.is_some(),
+            "contact_card": card,
+        }))
+    }
+
+    pub(crate) async fn rpc_mesh_rendezvous_drain_notes(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let _: EmptyRendezvousParams = parse_optional_params(params)?;
+        let report = self
+            .drain_offline_notes()
+            .await
+            .map_err(|msg| RpcError::new(error_codes::INVALID_STATE, msg))?;
+        serde_json::to_value(report)
+            .map_err(|e| RpcError::new(RpcError::INTERNAL_ERROR, e.to_string()))
+    }
+}
