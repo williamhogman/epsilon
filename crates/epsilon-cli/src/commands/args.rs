@@ -1720,9 +1720,21 @@ Examples:
     }
     >>>>>>> REPLACE
     PATCH
-    (Repeat blocks for multi-edit/multi-file patches; optional `replace_all: true` header before a block.)
+    (Repeat blocks for multi-edit/multi-file patches; optional `LINES: A-B`, `STRICT: true`, and `replace_all: true` headers apply to the next block.)
 
-  Flag mode (single exact edit):
+  Hashline anchor stdin mode (zero transcription, matching `epsilon read --hashline`):
+    epsilon patch --stdin <<'PATCH'
+    FILE: src/lib.rs
+    REPLACE 10:a4..12:f0
+    replacement lines
+    END
+    INSERT_AFTER 20:3b
+    inserted line
+    END
+    DELETE 30:7c
+    PATCH
+
+  Flag mode (single edit):
     epsilon patch --file src/lib.rs --old 'old text' --new 'new text'
     epsilon patch --file src/lib.rs --old-file old.txt --new-file new.txt --replace-all
 
@@ -1766,6 +1778,12 @@ pub struct PatchArgs {
     /// Read raw SEARCH/REPLACE blocks (recommended for multi-line edits) or JSON from stdin.
     #[arg(long)]
     pub stdin: bool,
+    /// Restrict matching strictly to Tier 1 byte-exact matching (disable Tiers 2-5 normalization).
+    #[arg(long)]
+    pub strict: bool,
+    /// Validate all hunks and print the patch report without modifying any files on disk.
+    #[arg(long)]
+    pub dry_run: bool,
     /// Emit machine-readable JSON report.
     #[arg(long)]
     pub json: bool,
