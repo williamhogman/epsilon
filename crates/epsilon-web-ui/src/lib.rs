@@ -1221,9 +1221,19 @@ mod tests {
                 | "open_branches_modal"
                 | "open_tasks_modal"
                 | "refresh_agents"
-                | "load_older_entries" => {
+                | "load_older_entries"
+                | "load_more_board"
+                | "toggle_reflections"
+                | "toggle_agents_retired"
+                | "dismiss_completed_tasks" => {
                     json!({ "type": tag })
                 }
+                "set_agents_filter" => json!({ "type": tag, "query": "coord" }),
+                "set_agents_status_filter" => json!({ "type": tag, "status": "active" }),
+                "set_board_urgent" => json!({ "type": tag, "urgent": true }),
+                "set_model_popover_open" => json!({ "type": tag, "open": true }),
+                "set_tasks_filter" => json!({ "type": tag, "filter": "failed" }),
+                "toggle_task_log" => json!({ "type": tag, "task_id": "task-1" }),
                 "prefetch_session" => json!({ "type": tag, "session_id": "sess-1" }),
                 "switch_swarm_tab" => json!({ "type": tag, "tab": "board" }),
                 "fork_branch" => json!({ "type": tag, "target_id": "e1" }),
