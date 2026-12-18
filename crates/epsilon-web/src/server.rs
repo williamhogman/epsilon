@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use bytes::Bytes;
 use http::header::{
     CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
-    REFERRER_POLICY, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
-    WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    REFERRER_POLICY, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, SET_COOKIE,
+    UPGRADE, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
@@ -23,7 +23,9 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tracing::{debug, warn};
 
-use crate::auth::{CapabilityToken, validate_ws_origin, verify_request_token};
+use crate::auth::{
+    CapabilityToken, session_set_cookie_value, validate_ws_origin, verify_request_token,
+};
 use crate::bridge::{bridge_ws_to_daemon, bridge_ws_to_daemon_io};
 use crate::config::{
     BoxedDaemonStream, WASM_MAGIC, WasmAssetSource, WebServerConfig, WebServerError,
@@ -41,6 +43,30 @@ const STYLE_CSS: &str = concat!(
     include_str!("../assets/styles/swarm_inbox.css"),
     "\n",
     include_str!("../assets/styles/diagnostics.css"),
+);
+
+/// Minimal valid ICO container wrapping a 16x16 RGBA PNG epsilon mark (`WUI-P1-20`).
+const FAVICON_ICO: &[u8] = &[
+    0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10, 0x00, 0x00, 0x01, 0x00, 0x20, 0x00, 0x8c, 0x00,
+    0x00, 0x00, 0x16, 0x00, 0x00, 0x00, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00,
+    0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x08, 0x06,
+    0x00, 0x00, 0x00, 0x1f, 0xf3, 0xff, 0x61, 0x00, 0x00, 0x00, 0x53, 0x49, 0x44, 0x41, 0x54, 0x78,
+    0xda, 0x63, 0x60, 0x80, 0x02, 0x13, 0x6b, 0xaf, 0xff, 0xa4, 0x60, 0x06, 0x64, 0x00, 0x12, 0x10,
+    0x14, 0x96, 0x20, 0x09, 0xc3, 0x0d, 0x21, 0x47, 0x33, 0x8a, 0x21, 0xb8, 0x0c, 0x78, 0xfa, 0xfc,
+    0x35, 0x56, 0x4c, 0x94, 0x01, 0xb8, 0x34, 0xa3, 0x1b, 0x82, 0xd5, 0x00, 0x5c, 0xb6, 0x11, 0xed,
+    0x05, 0x62, 0x35, 0x93, 0xe5, 0x05, 0xfa, 0x18, 0x40, 0xb1, 0x17, 0x28, 0x0e, 0x44, 0x8a, 0xa3,
+    0x91, 0x2a, 0x09, 0x89, 0x2e, 0xf9, 0x01, 0x6b, 0x8e, 0x24, 0x27, 0x3b, 0x03, 0x00, 0x79, 0xf9,
+    0xc1, 0xb6, 0x35, 0x81, 0x33, 0xc6, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
+    0x60, 0x82,
+];
+
+/// Inline SVG epsilon favicon matching the boot mark in `index.html` (`WUI-P1-20`).
+const FAVICON_SVG: &str = concat!(
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\" fill=\"none\" ",
+    "stroke=\"#e5e7eb\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\">",
+    "<rect x=\"2.2\" y=\"2.2\" width=\"15.6\" height=\"15.6\" rx=\"4.5\" fill=\"#111318\"/>",
+    "<path d=\"M13.4 5.8H8.5a2.1 2.1 0 0 0 0 4.2h3.4M8.5 10a2.1 2.1 0 0 0 0 4.2h4.9\"/>",
+    "</svg>"
 );
 
 const WASM_MISSING_DIAGNOSTIC: &str = concat!(
@@ -65,6 +91,8 @@ struct SharedState {
     wasm_cache: StdMutex<Option<CachedWasm>>,
     app_js_etag: String,
     style_css_etag: String,
+    favicon_ico_etag: String,
+    favicon_svg_etag: String,
 }
 
 fn fnv1a_etag(bytes: &[u8]) -> String {
@@ -177,6 +205,8 @@ impl WebServer {
             wasm_cache: StdMutex::new(initial_wasm),
             app_js_etag: fnv1a_etag(APP_JS.as_bytes()),
             style_css_etag: fnv1a_etag(STYLE_CSS.as_bytes()),
+            favicon_ico_etag: fnv1a_etag(FAVICON_ICO),
+            favicon_svg_etag: fnv1a_etag(FAVICON_SVG.as_bytes()),
         });
 
         let task_state = Arc::clone(&state);
@@ -238,18 +268,41 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
                 debug!(error = %err, "rejected unauthenticated GET /");
                 return unauthorized_response(port);
             }
-            static_response(
+            let is_https = request_is_https(&req);
+            let mut resp = static_response(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
                 Bytes::from_static(INDEX_HTML.as_bytes()),
                 port,
-            )
+            );
+            let cookie = session_set_cookie_value(&state.config.token, is_https);
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(SET_COOKIE, val);
+            }
+            resp
         }
+        "/favicon.ico" => cacheable_static_response(
+            req.headers(),
+            "image/x-icon",
+            Bytes::from_static(FAVICON_ICO),
+            &state.favicon_ico_etag,
+            "public, max-age=86400",
+            port,
+        ),
+        "/favicon.svg" => cacheable_static_response(
+            req.headers(),
+            "image/svg+xml",
+            Bytes::from_static(FAVICON_SVG.as_bytes()),
+            &state.favicon_svg_etag,
+            "public, max-age=86400",
+            port,
+        ),
         "/app.js" => cacheable_static_response(
             req.headers(),
             "application/javascript; charset=utf-8",
             Bytes::from_static(APP_JS.as_bytes()),
             &state.app_js_etag,
+            "no-cache",
             port,
         ),
         "/style.css" => cacheable_static_response(
@@ -257,6 +310,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
             "text/css; charset=utf-8",
             Bytes::from_static(STYLE_CSS.as_bytes()),
             &state.style_css_etag,
+            "no-cache",
             port,
         ),
         "/epsilon_web_ui.wasm" => handle_wasm_asset(req.headers(), &state, port).await,
@@ -265,17 +319,42 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
     }
 }
 
+fn request_is_https(req: &Request<Incoming>) -> bool {
+    if req
+        .uri()
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    req.headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+}
+
+fn if_none_match_matches(req_headers: &http::HeaderMap, etag: &str) -> bool {
+    req_headers
+        .get_all(IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|candidate| {
+            candidate == "*" || candidate == etag || candidate.strip_prefix("W/") == Some(etag)
+        })
+}
+
 fn cacheable_static_response(
     req_headers: &http::HeaderMap,
     content_type: &'static str,
     body: Bytes,
     etag: &str,
+    cache_control: &'static str,
     port: u16,
 ) -> Response<Full<Bytes>> {
-    let not_modified = req_headers
-        .get(IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim() == etag);
+    let not_modified = if_none_match_matches(req_headers, etag);
     let mut resp = if not_modified {
         let mut r = Response::new(Full::new(Bytes::new()));
         *r.status_mut() = StatusCode::NOT_MODIFIED;
@@ -289,10 +368,7 @@ fn cacheable_static_response(
     };
     let headers = resp.headers_mut();
     apply_security_headers(headers, port);
-    headers.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=0, must-revalidate"),
-    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
     if let Ok(val) = HeaderValue::from_str(etag) {
         headers.insert(ETAG, val);
     }
@@ -361,6 +437,7 @@ async fn handle_wasm_asset(
             "application/wasm",
             entry.bytes,
             &entry.etag,
+            "no-cache",
             port,
         ),
         None => text_response(
@@ -377,13 +454,16 @@ async fn handle_ws_upgrade(
 ) -> Response<Full<Bytes>> {
     let port = state.bound_addr.port();
 
-    // 1. Fail-closed capability token check BEFORE origin/upgrade/daemon connect!
+    // 1. Fail-closed capability token check (Bearer, ?token=, or HttpOnly session cookie)
+    //    BEFORE upgrade or daemon connect!
     if let Err(err) = verify_request_token(req.headers(), req.uri(), &state.config.token) {
         debug!(error = %err, "rejected unauthenticated WS upgrade");
         return unauthorized_response(port);
     }
 
     // 2. Strict CSWSH Origin validation BEFORE upgrade or daemon connect!
+    //    Mandatory even when authenticated via `epsilon_session` cookie because browsers
+    //    attach cookies automatically on WebSocket upgrades.
     if let Err(err) = validate_ws_origin(req.headers(), port) {
         warn!(error = %err, "rejected WebSocket upgrade due to Origin policy");
         return text_response(StatusCode::FORBIDDEN, "forbidden origin", port);
