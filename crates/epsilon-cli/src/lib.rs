@@ -13,3 +13,4 @@ pub mod policy_inbox;
 pub mod ssh;
 pub mod status;
 pub mod telemetry;
+pub mod transport;

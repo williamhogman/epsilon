@@ -249,29 +249,31 @@ async fn web_subcommand_serves_bridge_enforces_security_and_exits_cleanly_on_sig
 }
 
 #[tokio::test]
-async fn web_subcommand_fails_closed_on_ssh_and_invalid_wasm() {
+async fn web_subcommand_fails_closed_on_conflicting_transport_and_invalid_wasm() {
     let tmp = TempDir::new().expect("temp dir");
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).expect("create home dir");
 
-    // 1. `--ssh` rejected fail-closed.
-    let mut ssh_cmd = TokioCommand::new(epsilon_bin());
-    strip_hermetic_env(&mut ssh_cmd);
-    let ssh_out = tokio::time::timeout(
+    // 1. Conflicting `--ssh` + `--node` (and injected SSH host) fail closed on `web`.
+    let mut conflict_cmd = TokioCommand::new(epsilon_bin());
+    strip_hermetic_env(&mut conflict_cmd);
+    let conflict_out = tokio::time::timeout(
         READINESS_TIMEOUT,
-        ssh_cmd.args(["--ssh", "remote-host", "web"]).output(),
+        conflict_cmd
+            .args(["--ssh", "remote-host", "--node", "orcrist", "web"])
+            .output(),
     )
     .await
-    .expect("ssh web timeout")
-    .expect("run ssh web");
+    .expect("conflict web timeout")
+    .expect("run conflict web");
     assert!(
-        !ssh_out.status.success(),
-        "--ssh web must fail closed with non-zero exit"
+        !conflict_out.status.success(),
+        "--ssh + --node web must fail closed with non-zero exit"
     );
-    let ssh_stderr = String::from_utf8_lossy(&ssh_out.stderr);
+    let conflict_stderr = String::from_utf8_lossy(&conflict_out.stderr);
     assert!(
-        ssh_stderr.contains("--ssh") && ssh_stderr.contains("web"),
-        "unexpected stderr: {ssh_stderr}"
+        conflict_stderr.contains("--node") && conflict_stderr.contains("--ssh"),
+        "unexpected stderr: {conflict_stderr}"
     );
 
     // 2. Missing `--wasm` fails closed with usage error.

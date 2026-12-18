@@ -167,8 +167,7 @@ pub(super) async fn run_task_command(
             }
             if is_remote && tail.is_some() {
                 return Err(CliError::Usage(
-                    "`epsilon --ssh <host> task status --tail` is not supported for remote log paths"
-                        .to_owned(),
+                    "`task status --tail` is not supported for remote log paths".to_owned(),
                 ));
             }
             let mut val = client.call("task.status", json!({ "task_id": id })).await?;

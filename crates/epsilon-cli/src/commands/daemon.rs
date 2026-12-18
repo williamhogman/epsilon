@@ -20,10 +20,35 @@ use super::{
     resolve_upgrade_iroh_relay_from,
 };
 use crate::connect::{
-    DETACHED_CHILD_STRIP_ENV_VARS, DaemonEndpoints, ENV_EPSILON_HOME, ENV_EPSILON_IROH_RELAY,
-    ENV_EPSILON_SESSION, ENV_EPSILON_SOCK, connect_local_daemon, connect_local_daemon_with_options,
-    open_private_log_file, spawn_detached_helper,
+    DETACHED_CHILD_STRIP_ENV_VARS, DaemonEndpoints, ENV_EPSILON_HOME, ENV_EPSILON_IROH_PORT,
+    ENV_EPSILON_IROH_RELAY, ENV_EPSILON_SESSION, ENV_EPSILON_SOCK, connect_local_daemon,
+    connect_local_daemon_with_options, open_private_log_file, spawn_detached_helper,
 };
+
+pub(crate) fn resolve_daemon_iroh_port(explicit: Option<u16>) -> CliResult<Option<u16>> {
+    if let Some(port) = explicit {
+        if port == 0 {
+            return Err(CliError::Usage(
+                "`--iroh-port` must be a non-zero UDP port (1..=65535)".to_owned(),
+            ));
+        }
+        return Ok(Some(port));
+    }
+    if let Some(raw) = non_empty_env_string(ENV_EPSILON_IROH_PORT) {
+        let port: u16 = raw.parse().map_err(|_| {
+            CliError::Usage(format!(
+                "invalid `{ENV_EPSILON_IROH_PORT}` value '{raw}' (expected UDP port 1..=65535)"
+            ))
+        })?;
+        if port == 0 {
+            return Err(CliError::Usage(format!(
+                "`{ENV_EPSILON_IROH_PORT}` must be a non-zero UDP port (1..=65535)"
+            )));
+        }
+        return Ok(Some(port));
+    }
+    Ok(None)
+}
 
 pub(super) async fn run_daemon_command(
     endpoints: &DaemonEndpoints,
@@ -41,6 +66,11 @@ pub(super) async fn run_daemon_command(
                     "`--iroh-relay` cannot be combined with `epsilon daemon status`".to_owned(),
                 ));
             }
+            if args.iroh_port.is_some() {
+                return Err(CliError::Usage(
+                    "`--iroh-port` cannot be combined with `epsilon daemon status`".to_owned(),
+                ));
+            }
             return run_daemon_status(endpoints, status_args).await;
         }
         Some(DaemonAction::Stop(stop_args)) => {
@@ -54,9 +84,20 @@ pub(super) async fn run_daemon_command(
                     "`--iroh-relay` cannot be combined with `epsilon daemon stop`".to_owned(),
                 ));
             }
+            if args.iroh_port.is_some() {
+                return Err(CliError::Usage(
+                    "`--iroh-port` cannot be combined with `epsilon daemon stop`".to_owned(),
+                ));
+            }
             return run_daemon_stop(endpoints, stop_args).await;
         }
         Some(DaemonAction::Upgrade(mut upgrade_args)) => {
+            if args.iroh_port.is_some() {
+                return Err(CliError::Usage(
+                    "`--iroh-port` cannot be combined with `epsilon daemon upgrade`; set `$EPSILON_IROH_PORT` or restart daemon explicitly"
+                        .to_owned(),
+                ));
+            }
             if let Some(top_model) = args.model {
                 if upgrade_args.model.is_some() {
                     return Err(CliError::Usage(
@@ -86,12 +127,18 @@ pub(super) async fn run_daemon_command(
                     "`--iroh-relay` cannot be passed before `upgrade-worker`".to_owned(),
                 ));
             }
+            if args.iroh_port.is_some() {
+                return Err(CliError::Usage(
+                    "`--iroh-port` cannot be passed before `upgrade-worker`".to_owned(),
+                ));
+            }
             return run_daemon_upgrade_worker(endpoints, worker_args).await;
         }
         None => {}
     }
 
     let relay_cfg = resolve_daemon_iroh_relay(args.iroh_relay.as_deref())?;
+    let iroh_bind_port = resolve_daemon_iroh_port(args.iroh_port)?;
     let enable_listener = matches!(
         relay_cfg,
         RelayConfig::PublicDefault | RelayConfig::Custom(_)
@@ -113,6 +160,9 @@ pub(super) async fn run_daemon_command(
         .with_iroh_relay_config(relay_cfg)
         .with_enable_iroh_listener(enable_listener)
         .with_enable_auto_reflection(auto_reflect);
+    if let Some(port) = iroh_bind_port {
+        cfg = cfg.with_iroh_bind_port(Some(port), true);
+    }
     if let Some(model) = resolve_daemon_model(args.model) {
         cfg = cfg.with_default_model(ModelConfig::new(model));
     }

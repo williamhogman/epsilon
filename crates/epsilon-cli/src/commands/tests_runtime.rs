@@ -761,14 +761,27 @@ fn resolve_web_wasm_source_discovers_fhs_share_path_and_rejects_invalid_magic() 
     assert!(matches!(src, WasmAssetSource::FilePath(p) if p == share_wasm));
 }
 #[tokio::test]
-async fn web_command_rejects_ssh_fail_closed() {
-    let cli = parse_cli_from(["epsilon", "--ssh", "remote-box", "web"]).unwrap();
-    let err = run_cli(cli)
+async fn web_command_rejects_conflicting_transport_and_ssh_injection_fail_closed() {
+    let conflict_cli =
+        parse_cli_from(["epsilon", "--ssh", "remote-box", "--node", "orcrist", "web"]).unwrap();
+    let conflict_err = run_cli(conflict_cli)
         .await
-        .expect_err("--ssh must fail closed for web");
+        .expect_err("--ssh + --node must fail closed for web");
     assert!(
-        matches!(err, CliError::Usage(ref msg) if msg.contains("--ssh") && msg.contains("web")),
-        "unexpected error: {err:?}"
+        matches!(conflict_err, CliError::Usage(ref msg) if msg.contains("--node") && msg.contains("--ssh")),
+        "unexpected conflict error: {conflict_err:?}"
+    );
+
+    let injected_cli = parse_cli_from(["epsilon", "--ssh", "-oProxyCommand=id", "web"]).unwrap();
+    let injected_err = run_cli(injected_cli)
+        .await
+        .expect_err("injected SSH host must fail closed for web");
+    assert!(
+        matches!(
+            injected_err,
+            CliError::Ssh(crate::ssh::SshError::InvalidHost { .. })
+        ),
+        "unexpected injection error: {injected_err:?}"
     );
 }
 #[test]

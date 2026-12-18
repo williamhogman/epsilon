@@ -641,7 +641,7 @@ pub fn format_card_detail_with_node(
 
 pub async fn run_card_command(
     client: &RpcClient,
-    node_target: Option<&str>,
+    remote_label: Option<&str>,
     args: CardArgs,
 ) -> CliResult<()> {
     let json_out = args.json;
@@ -1066,14 +1066,7 @@ pub async fn run_card_command(
             if open {
                 params.insert("open_only".to_owned(), json!(true));
             }
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                resolved_swarm.as_deref(),
-                "card.list",
-                Value::Object(params),
-            )
-            .await?;
+            let val = client.call("card.list", Value::Object(params)).await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -1085,7 +1078,7 @@ pub async fn run_card_command(
                 let label = val
                     .get("node_label")
                     .and_then(Value::as_str)
-                    .or(node_target);
+                    .or(remote_label);
                 println!("{}", format_card_list_with_node(&cards, label));
             }
         }
@@ -1097,14 +1090,7 @@ pub async fn run_card_command(
             {
                 obj.insert("swarm_id".to_owned(), json!(sw));
             }
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                resolved_swarm.as_deref(),
-                "card.show",
-                params,
-            )
-            .await?;
+            let val = client.call("card.show", params).await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -1121,7 +1107,7 @@ pub async fn run_card_command(
                 let label = val
                     .get("node_label")
                     .and_then(Value::as_str)
-                    .or(node_target);
+                    .or(remote_label);
                 println!("{}", format_card_detail_with_node(&card, &children, label));
             }
         }

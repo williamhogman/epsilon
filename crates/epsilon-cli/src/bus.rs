@@ -28,11 +28,8 @@ use rand::rngs::OsRng;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::commands::{
-    CliError, CliResult, connect_rpc, parse_duration_ms, print_json, reject_ssh_for_local_command,
-    resolve_swarm_id,
-};
-use crate::connect::DaemonEndpoints;
+use crate::commands::{CliError, CliResult, parse_duration_ms, print_json, resolve_swarm_id};
+use crate::transport::DaemonTransport;
 
 /// Default join certificate validity window when `--ttl` is omitted (`1h`).
 const DEFAULT_JOIN_CERT_TTL_MS: u64 = 60 * 60 * 1000;
@@ -492,43 +489,29 @@ struct BusRendezvousPollResponse {
 // Top-Level Dispatcher
 // -----------------------------------------------------------------------------
 
-pub async fn run_bus(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
-    args: BusArgs,
-) -> CliResult<()> {
+pub async fn run_bus(transport: &DaemonTransport, args: BusArgs) -> CliResult<()> {
     match args.command {
-        BusCommands::Id(sub) => run_bus_id(ssh_host, ssh_key, endpoints, autostart, sub).await,
+        BusCommands::Id(sub) => run_bus_id(transport, sub).await,
         BusCommands::Keygen(sub) => {
-            reject_ssh_for_local_command(ssh_host, "bus keygen")?;
+            transport.require_local("bus keygen")?;
             run_bus_keygen(sub)
         }
         BusCommands::Cert(cert) => match cert.command {
-            BusCertCommands::Issue(sub) => {
-                run_bus_cert_issue(ssh_host, ssh_key, endpoints, autostart, sub).await
-            }
-            BusCertCommands::Verify(sub) => {
-                run_bus_cert_verify(ssh_host, ssh_key, endpoints, autostart, sub).await
-            }
+            BusCertCommands::Issue(sub) => run_bus_cert_issue(transport, sub).await,
+            BusCertCommands::Verify(sub) => run_bus_cert_verify(transport, sub).await,
         },
         BusCommands::Rendezvous(rv) => match rv.command {
             BusRendezvousCommands::Announce(sub) => {
-                run_bus_rendezvous_announce(ssh_host, ssh_key, endpoints, autostart, sub).await
+                run_bus_rendezvous_announce(transport, sub).await
             }
             BusRendezvousCommands::Discover(sub) => {
-                run_bus_rendezvous_discover(ssh_host, ssh_key, endpoints, autostart, sub).await
+                run_bus_rendezvous_discover(transport, sub).await
             }
-            BusRendezvousCommands::Post(sub) => {
-                run_bus_rendezvous_post(ssh_host, ssh_key, endpoints, autostart, sub).await
-            }
-            BusRendezvousCommands::Poll(sub) => {
-                run_bus_rendezvous_poll(ssh_host, ssh_key, endpoints, autostart, sub).await
-            }
+            BusRendezvousCommands::Post(sub) => run_bus_rendezvous_post(transport, sub).await,
+            BusRendezvousCommands::Poll(sub) => run_bus_rendezvous_poll(transport, sub).await,
         },
         BusCommands::ServeRendezvous(sub) => {
-            reject_ssh_for_local_command(ssh_host, "bus serve-rendezvous")?;
+            transport.require_local("bus serve-rendezvous")?;
             run_bus_serve_rendezvous(sub).await
         }
     }
@@ -538,14 +521,8 @@ pub async fn run_bus(
 // Subcommand Implementations
 // -----------------------------------------------------------------------------
 
-async fn run_bus_id(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
-    args: BusIdArgs,
-) -> CliResult<()> {
-    let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
+async fn run_bus_id(transport: &DaemonTransport, args: BusIdArgs) -> CliResult<()> {
+    let conn = transport.connect().await?;
     let val = conn.client().call("mesh.bus.id", json!({})).await?;
     if args.json {
         return print_json(&val);
@@ -601,13 +578,7 @@ fn run_bus_keygen(args: BusKeygenArgs) -> CliResult<()> {
     Ok(())
 }
 
-async fn run_bus_cert_issue(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
-    args: BusCertIssueArgs,
-) -> CliResult<()> {
+async fn run_bus_cert_issue(transport: &DaemonTransport, args: BusCertIssueArgs) -> CliResult<()> {
     let swarm_id = resolve_swarm_id(args.swarm)?;
     let peer_id = PeerId::parse(args.peer).map_err(CliError::Usage)?;
     let project = match args.project {
@@ -637,7 +608,7 @@ async fn run_bus_cert_issue(
         params.insert("project".to_owned(), json!(proj));
     }
 
-    let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
+    let conn = transport.connect().await?;
     let val = conn
         .client()
         .call("mesh.cert.issue", Value::Object(params))
@@ -673,10 +644,7 @@ async fn run_bus_cert_issue(
 }
 
 async fn run_bus_cert_verify(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
+    transport: &DaemonTransport,
     args: BusCertVerifyArgs,
 ) -> CliResult<()> {
     let swarm_id = resolve_swarm_id(args.swarm)?;
@@ -733,7 +701,7 @@ async fn run_bus_cert_verify(
         params.insert("ca_public_key_hex".to_owned(), json!(ca_pk));
     }
 
-    let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
+    let conn = transport.connect().await?;
     let val = conn
         .client()
         .call("mesh.cert.verify", Value::Object(params))
@@ -761,10 +729,7 @@ async fn run_bus_cert_verify(
 }
 
 async fn run_bus_rendezvous_announce(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
+    transport: &DaemonTransport,
     args: BusRendezvousAnnounceArgs,
 ) -> CliResult<()> {
     let swarm_id = resolve_swarm_id(args.swarm)?;
@@ -794,7 +759,7 @@ async fn run_bus_rendezvous_announce(
         params.insert("ttl_ms".to_owned(), json!(ms));
     }
 
-    let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
+    let conn = transport.connect().await?;
     let val = conn
         .client()
         .call("mesh.rendezvous.announce", Value::Object(params))
@@ -819,14 +784,11 @@ async fn run_bus_rendezvous_announce(
 }
 
 async fn run_bus_rendezvous_discover(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
+    transport: &DaemonTransport,
     args: BusRendezvousDiscoverArgs,
 ) -> CliResult<()> {
     let swarm_id = resolve_swarm_id(args.swarm)?;
-    let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
+    let conn = transport.connect().await?;
     let val = conn
         .client()
         .call(
@@ -864,10 +826,7 @@ async fn run_bus_rendezvous_discover(
 }
 
 async fn run_bus_rendezvous_post(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
+    transport: &DaemonTransport,
     mut args: BusRendezvousPostArgs,
 ) -> CliResult<()> {
     let swarm_id = resolve_swarm_id(args.swarm.take())?;
@@ -889,7 +848,7 @@ async fn run_bus_rendezvous_post(
     let payload_b64 =
         load_post_payload_b64(args.text.take(), args.payload_b64.take(), args.file.take())?;
 
-    let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
+    let conn = transport.connect().await?;
     let mut params = Map::new();
     params.insert("url".to_owned(), Value::String(url));
     params.insert("swarm_id".to_owned(), json!(swarm_id));
@@ -916,10 +875,7 @@ async fn run_bus_rendezvous_post(
 }
 
 async fn run_bus_rendezvous_poll(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
+    transport: &DaemonTransport,
     mut args: BusRendezvousPollArgs,
 ) -> CliResult<()> {
     let swarm_id = resolve_swarm_id(args.swarm.take())?;
@@ -934,7 +890,7 @@ async fn run_bus_rendezvous_poll(
         args.key_env.take(),
     )?;
 
-    let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
+    let conn = transport.connect().await?;
     let mut params = Map::new();
     params.insert("url".to_owned(), Value::String(url));
     params.insert("swarm_id".to_owned(), json!(swarm_id));
