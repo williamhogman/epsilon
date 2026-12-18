@@ -51,9 +51,11 @@ pub const DEFAULT_WAKEUP_NOTE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// so an attacker cannot flood the cursor to evict unexpired note IDs and trigger replays (`PR-08`).
 pub const MAX_PROCESSED_NOTE_IDS: usize = 16_384;
 const MAX_RENDEZVOUS_JSON_BYTES: u64 = 256 * 1024;
-/// Maximum persisted cursor JSON size (4 MiB), sized to hold `MAX_PROCESSED_NOTE_IDS` active
-/// unexpired `note_id -> retain_until_ms` entries plus `contact_epochs`.
-const MAX_RENDEZVOUS_CURSOR_JSON_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum persisted cursor JSON size (8 MiB), sized safely above the worst-case pretty JSON
+/// encoding of `MAX_PROCESSED_NOTE_IDS` (16,384) 128-byte `"`/`\`-escaped `note_id`s (~4.5 MiB)
+/// plus `contact_epochs`, and enforced on both write and read so `save_rendezvous_cursor` can
+/// never commit a cursor that `load_rendezvous_cursor` would refuse to load (`PR-08`).
+const MAX_RENDEZVOUS_CURSOR_JSON_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_KEY_FILE_BYTES: usize = 256;
 const MAX_REDACTED_ERROR_LEN: usize = 256;
 
@@ -523,6 +525,26 @@ fn write_private_key_atomic(dir: &Path, path: &Path, key_hex: &str) -> CoreResul
     Ok(())
 }
 
+/// Atomically persist [`RendezvousCursorFile`] while enforcing that the serialized JSON never
+/// exceeds [`MAX_RENDEZVOUS_CURSOR_JSON_BYTES`] (preventing write-succeed / reload-fail lockouts).
+fn write_rendezvous_cursor_atomic(
+    dir: &Path,
+    path: &Path,
+    cursor: &RendezvousCursorFile,
+) -> CoreResult<()> {
+    let serialized = serde_json::to_vec_pretty(cursor).map_err(|err| {
+        CoreError::InvalidEntry(format!("serialize rendezvous cursor JSON failed: {err}"))
+    })?;
+    if serialized.len() as u64 > MAX_RENDEZVOUS_CURSOR_JSON_BYTES {
+        return Err(CoreError::InvalidState(format!(
+            "refusing to write oversized rendezvous cursor '{}' ({} bytes > max {MAX_RENDEZVOUS_CURSOR_JSON_BYTES} bytes)",
+            path.display(),
+            serialized.len()
+        )));
+    }
+    write_private_json_atomic(dir, path, cursor)
+}
+
 // -----------------------------------------------------------------------------
 // DaemonState Rendezvous `/v2` Service Implementation
 // -----------------------------------------------------------------------------
@@ -576,7 +598,7 @@ impl DaemonState {
         let dir = self.mesh_dir();
         let path = self.rendezvous_cursor_path();
         let cursor = cursor.clone();
-        tokio::task::spawn_blocking(move || write_private_json_atomic(&dir, &path, &cursor))
+        tokio::task::spawn_blocking(move || write_rendezvous_cursor_atomic(&dir, &path, &cursor))
             .await
             .map_err(|err| CoreError::Io(format!("rendezvous cursor write panicked: {err}")))?
     }
@@ -964,8 +986,6 @@ impl DaemonState {
             let now_ms = self.clock().now_ms();
             cursor.migrate_legacy_note_ids(now_ms);
             cursor.prune_expired_note_ids(now_ms);
-            cursor.last_seq = cursor.last_seq.max(item.seq);
-            report.last_seq = cursor.last_seq;
 
             let note = match open_and_verify_offline_note(
                 &mesh_key,
@@ -981,6 +1001,8 @@ impl DaemonState {
                         "rejecting poisoned/unverified offline note seq={}: {err}",
                         item.seq
                     );
+                    cursor.last_seq = cursor.last_seq.max(item.seq);
+                    report.last_seq = cursor.last_seq;
                     report.rejected += 1;
                     metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
                     self.save_rendezvous_cursor(&cursor)
@@ -997,6 +1019,8 @@ impl DaemonState {
                         "rejecting offline note seq={} failing freshness/TTL checks: {reason}",
                         item.seq
                     );
+                    cursor.last_seq = cursor.last_seq.max(item.seq);
+                    report.last_seq = cursor.last_seq;
                     report.rejected += 1;
                     metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
                     self.save_rendezvous_cursor(&cursor)
@@ -1006,7 +1030,39 @@ impl DaemonState {
                 }
             };
 
+            // Fail-closed sender authz BEFORE consuming replay-table capacity: every OfflineNote
+            // sender (SyncWakeup, SignedApprovalDecision, PendingIntent) must be an active,
+            // non-revoked enrolled mesh peer in PeerStore (`PR-08`).
+            let sender_trust_tier = peer_store
+                .get_peer(&note.sender_peer)
+                .filter(|peer_rec| {
+                    !peer_store.is_peer_revoked(&note.sender_peer)
+                        && !peer_store.is_cert_revoked(&peer_rec.cert.claims.cert_id)
+                })
+                .and_then(|peer_rec| {
+                    authz
+                        .authorize(&peer_rec.cert, &note.sender_peer, now_ms, &Ed25519Verifier)
+                        .ok()
+                        .map(|auth| auth.trust_tier)
+                });
+            let Some(sender_tier) = sender_trust_tier else {
+                warn!(
+                    "rejecting OfflineNote '{}' seq={} from unenrolled/revoked/expired peer '{}'",
+                    note.note_id, item.seq, note.sender_peer
+                );
+                cursor.last_seq = cursor.last_seq.max(item.seq);
+                report.last_seq = cursor.last_seq;
+                report.rejected += 1;
+                metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                self.save_rendezvous_cursor(&cursor)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                continue;
+            };
+
             if cursor.contains_note_id(&note.note_id) {
+                cursor.last_seq = cursor.last_seq.max(item.seq);
+                report.last_seq = cursor.last_seq;
                 report.duplicates += 1;
                 self.save_rendezvous_cursor(&cursor)
                     .await
@@ -1020,16 +1076,15 @@ impl DaemonState {
                         cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms)
                     {
                         warn!(
-                            "rejecting SyncWakeup note seq={} fail-closed: {err}",
+                            "halting drain before SyncWakeup note seq={} on local hard cap: {err}",
                             item.seq
                         );
                         report.rejected += 1;
                         metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
-                        self.save_rendezvous_cursor(&cursor)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        continue;
+                        break;
                     }
+                    cursor.last_seq = cursor.last_seq.max(item.seq);
+                    report.last_seq = cursor.last_seq;
                     self.save_rendezvous_cursor(&cursor)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -1045,16 +1100,15 @@ impl DaemonState {
                         cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms)
                     {
                         warn!(
-                            "rejecting SignedApprovalDecision note seq={} fail-closed: {err}",
+                            "halting drain before SignedApprovalDecision note seq={} on local hard cap: {err}",
                             item.seq
                         );
                         report.rejected += 1;
                         metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
-                        self.save_rendezvous_cursor(&cursor)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        continue;
+                        break;
                     }
+                    cursor.last_seq = cursor.last_seq.max(item.seq);
+                    report.last_seq = cursor.last_seq;
                     self.save_rendezvous_cursor(&cursor)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -1073,28 +1127,13 @@ impl DaemonState {
                 }
                 OfflineNotePayload::PendingIntent(intent) => {
                     // Fail-closed authz: sender MUST hold an active non-revoked OwnerDevice cert!
-                    let sender_authorized =
-                        peer_store
-                            .get_peer(&note.sender_peer)
-                            .is_some_and(|peer_rec| {
-                                !peer_store.is_peer_revoked(&note.sender_peer)
-                                    && !peer_store.is_cert_revoked(&peer_rec.cert.claims.cert_id)
-                                    && authz
-                                        .authorize(
-                                            &peer_rec.cert,
-                                            &note.sender_peer,
-                                            now_ms,
-                                            &Ed25519Verifier,
-                                        )
-                                        .is_ok_and(|auth| {
-                                            auth.trust_tier == NodeTrustTier::OwnerDevice
-                                        })
-                            });
-                    if !sender_authorized {
+                    if sender_tier != NodeTrustTier::OwnerDevice {
                         warn!(
-                            "rejecting PendingIntent '{}' from non-OwnerDevice/revoked peer '{}'",
+                            "rejecting PendingIntent '{}' from non-OwnerDevice peer '{}'",
                             intent.intent_id, note.sender_peer
                         );
+                        cursor.last_seq = cursor.last_seq.max(item.seq);
+                        report.last_seq = cursor.last_seq;
                         report.rejected += 1;
                         metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
                         self.save_rendezvous_cursor(&cursor)
@@ -1108,6 +1147,8 @@ impl DaemonState {
                             "rejecting PendingIntent '{}' by action guard: {reason}",
                             intent.intent_id
                         );
+                        cursor.last_seq = cursor.last_seq.max(item.seq);
+                        report.last_seq = cursor.last_seq;
                         report.rejected += 1;
                         metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
                         self.save_rendezvous_cursor(&cursor)
@@ -1117,20 +1158,21 @@ impl DaemonState {
                     }
 
                     // Crash-safe at-most-once: persist note_id + seq BEFORE executing intent!
+                    // On local hard-cap saturation, halt without advancing `last_seq` so valid
+                    // notes can be retried cleanly once expired replay entries prune.
                     if let Err(err) =
                         cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms)
                     {
                         warn!(
-                            "rejecting PendingIntent '{}' seq={} fail-closed: {err}",
+                            "halting drain before PendingIntent '{}' seq={} on local hard cap: {err}",
                             intent.intent_id, item.seq
                         );
                         report.rejected += 1;
                         metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
-                        self.save_rendezvous_cursor(&cursor)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        continue;
+                        break;
                     }
+                    cursor.last_seq = cursor.last_seq.max(item.seq);
+                    report.last_seq = cursor.last_seq;
                     self.save_rendezvous_cursor(&cursor)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -1868,5 +1910,49 @@ mod tests {
         );
         assert_eq!(cursor.processed_notes.len(), 1);
         assert!(cursor.contains_note_id("post-expiry-note"));
+    }
+
+    #[test]
+    fn rendezvous_cursor_worst_case_escaped_128_byte_note_ids_round_trip_within_read_cap() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("mesh");
+        let path = dir.join(RENDEZVOUS_CURSOR_FILENAME);
+        let now_ms = 1_700_000_000_000u64;
+        let retain_ms = now_ms + MAX_OFFLINE_NOTE_TTL_MS + MAX_CONTACT_CLOCK_SKEW_MS;
+
+        let mut cursor = RendezvousCursorFile {
+            last_seq: MAX_PROCESSED_NOTE_IDS as u64,
+            ..RendezvousCursorFile::default()
+        };
+        // Fill to 100% hard cap with worst-case 128-byte `"`-filled note_ids (each `"` escapes to `\"` in JSON).
+        let quote_pad = "\"".repeat(123);
+        for i in 0..MAX_PROCESSED_NOTE_IDS {
+            let note_id = format!("{i:05}{quote_pad}");
+            assert_eq!(note_id.len(), 128);
+            assert!(
+                cursor
+                    .try_record_note_id(note_id, retain_ms, now_ms)
+                    .expect("record worst-case 128-byte note_id")
+            );
+        }
+        assert_eq!(cursor.processed_notes.len(), MAX_PROCESSED_NOTE_IDS);
+
+        write_rendezvous_cursor_atomic(&dir, &path, &cursor)
+            .expect("write full worst-case cursor within byte cap");
+        let file_len = fs::metadata(&path).expect("stat cursor file").len();
+        assert!(
+            file_len <= MAX_RENDEZVOUS_CURSOR_JSON_BYTES,
+            "worst-case full cursor ({file_len} bytes) must fit inside MAX_RENDEZVOUS_CURSOR_JSON_BYTES ({MAX_RENDEZVOUS_CURSOR_JSON_BYTES})"
+        );
+
+        let reloaded: RendezvousCursorFile =
+            read_private_json(&dir, &path, MAX_RENDEZVOUS_CURSOR_JSON_BYTES)
+                .expect("reload full worst-case cursor")
+                .expect("cursor file exists");
+        assert_eq!(reloaded.processed_notes.len(), MAX_PROCESSED_NOTE_IDS);
+        assert!(reloaded.contains_note_id(&format!("00000{quote_pad}")));
+        assert!(
+            reloaded.contains_note_id(&format!("{:05}{quote_pad}", MAX_PROCESSED_NOTE_IDS - 1))
+        );
     }
 }

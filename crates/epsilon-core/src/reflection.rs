@@ -1816,6 +1816,23 @@ impl SubscriptionDeliveryCursor {
         }
         self.delivered_op_meta
             .retain(|op, _| self.delivered_op_ids.contains(op));
+
+        // Prune active entries already covered by `origin_watermarks[meta.origin_peer]` so
+        // redundant persisted entries never waste exact-window capacity.
+        let mut covered_ops = BTreeSet::new();
+        for (op_id, meta) in &self.delivered_op_meta {
+            if self.is_covered_by_watermark(&meta.origin_peer, meta.lamport_ts, op_id) {
+                covered_ops.insert(op_id.clone());
+            }
+        }
+        if !covered_ops.is_empty() {
+            for op_id in &covered_ops {
+                self.delivered_op_ids.remove(op_id);
+                self.delivered_op_meta.remove(op_id);
+            }
+            self.delivered_order.retain(|op| !covered_ops.contains(op));
+        }
+
         for wm in self.origin_watermarks.values() {
             self.max_lamport_ts = self.max_lamport_ts.max(wm.lamport_ts);
         }
@@ -1922,17 +1939,57 @@ impl SubscriptionDeliveryCursor {
         while self.delivered_op_ids.len() > MAX_DELIVERED_EVENT_CURSORS {
             let overflow = self.delivered_op_ids.len() - MAX_DELIVERED_EVENT_CURSORS;
 
-            // Group active metadata-bearing entries by `origin_peer` in ascending `(lamport_ts, op_id)`
-            // order so compaction advances each origin's monotonic watermark strictly in order.
+            // Count active metadata-bearing entries vs legacy metadata-less entries.
             let mut by_origin: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+            let mut meta_active_count = 0usize;
             for (op_id, meta) in &self.delivered_op_meta {
                 if self.delivered_op_ids.contains(op_id) {
+                    meta_active_count += 1;
                     by_origin
                         .entry(meta.origin_peer.clone())
                         .or_default()
                         .push((meta.lamport_ts, op_id.clone()));
                 }
             }
+            let legacy_count = self
+                .delivered_op_ids
+                .len()
+                .saturating_sub(meta_active_count);
+
+            // Drain oldest metadata-less legacy entries FIRST before compacting any origin with
+            // metadata so upgrading a full 4,096-entry pre-watermark cursor never pins legacy IDs
+            // forever or starves newly arriving origins down to a 0-entry exact out-of-order window.
+            if legacy_count > 0 {
+                let mut to_evict = BTreeSet::new();
+                for op_id in &self.delivered_order {
+                    if to_evict.len() >= overflow {
+                        break;
+                    }
+                    if !self.delivered_op_meta.contains_key(op_id)
+                        && self.delivered_op_ids.contains(op_id)
+                    {
+                        to_evict.insert(op_id.clone());
+                    }
+                }
+                if to_evict.len() < overflow {
+                    for op_id in &self.delivered_op_ids {
+                        if to_evict.len() >= overflow {
+                            break;
+                        }
+                        if !self.delivered_op_meta.contains_key(op_id) {
+                            to_evict.insert(op_id.clone());
+                        }
+                    }
+                }
+                if !to_evict.is_empty() {
+                    for op_id in &to_evict {
+                        self.delivered_op_ids.remove(op_id);
+                    }
+                    self.delivered_order.retain(|id| !to_evict.contains(id));
+                    continue;
+                }
+            }
+
             for entries in by_origin.values_mut() {
                 entries.sort();
             }
@@ -1965,14 +2022,7 @@ impl SubscriptionDeliveryCursor {
                 }
                 self.delivered_order.retain(|id| !evicted.contains(id));
             } else {
-                // Fallback only when no metadata-bearing entries exist (legacy pre-watermark data).
-                let remove_count = overflow.min(self.delivered_order.len());
-                if remove_count == 0 {
-                    break;
-                }
-                for oldest in self.delivered_order.drain(..remove_count) {
-                    self.delivered_op_ids.remove(&oldest);
-                }
+                break;
             }
         }
     }
@@ -3664,6 +3714,75 @@ mod tests {
                 op_id: "legacy-op-1".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn subscription_cursor_upgrading_full_legacy_4096_preserves_new_origin_out_of_order_window() {
+        let sub = BoardEventSubscription::builtin_self_reflect();
+
+        // Simulate a pre-upgrade cursor at the full 4,096-entry legacy cap (`delivered_op_meta` empty).
+        let mut cursor = SubscriptionDeliveryCursor::new(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
+        for i in 1..=MAX_DELIVERED_EVENT_CURSORS {
+            assert!(cursor.mark_delivered(format!("legacy-op-{i:04}"), i as u64));
+        }
+        assert_eq!(cursor.delivered_op_ids.len(), MAX_DELIVERED_EVENT_CURSORS);
+        assert!(cursor.delivered_op_meta.is_empty());
+        assert!(cursor.origin_watermarks.is_empty());
+
+        // Deliver peer-b ts=10, then out-of-order peer-b ts=5.
+        // Legacy metadata-less entries must drain FIRST so peer-b's exact window is NEVER starved!
+        let b_10 = make_reflection_event("op-b-10", "peer-b", 10, BoardEventKind::AnomalyDetected);
+        let b_5 = make_reflection_event("op-b-05", "peer-b", 5, BoardEventKind::AnomalyDetected);
+
+        assert!(matches!(
+            match_and_advance_subscription(&sub, &mut cursor, &b_10),
+            SubscriptionMatchOutcome::Deliver { .. }
+        ));
+        assert!(
+            cursor.origin_watermarks.is_empty(),
+            "delivering 1 new event onto a full legacy cursor must evict legacy entry, not compact the new origin"
+        );
+        assert!(!cursor.contains("legacy-op-0001"));
+        assert!(cursor.contains("op-b-10"));
+
+        assert!(
+            matches!(
+                match_and_advance_subscription(&sub, &mut cursor, &b_5),
+                SubscriptionMatchOutcome::Deliver { .. }
+            ),
+            "out-of-order peer-b event at ts=5 must deliver cleanly and NOT be falsely suppressed"
+        );
+        assert!(cursor.origin_watermarks.is_empty());
+        assert!(!cursor.contains("legacy-op-0002"));
+        assert!(cursor.contains("op-b-05"));
+
+        // Replaying either returns AlreadyDelivered.
+        assert_eq!(
+            match_and_advance_subscription(&sub, &mut cursor, &b_10),
+            SubscriptionMatchOutcome::AlreadyDelivered {
+                op_id: "op-b-10".to_owned()
+            }
+        );
+        assert_eq!(
+            match_and_advance_subscription(&sub, &mut cursor, &b_5),
+            SubscriptionMatchOutcome::AlreadyDelivered {
+                op_id: "op-b-05".to_owned()
+            }
+        );
+
+        // Also verify `normalize()` prunes redundant active entries already covered by `origin_watermarks`.
+        cursor.origin_watermarks.insert(
+            "peer-b".to_owned(),
+            OriginWatermark {
+                lamport_ts: 10,
+                op_id: "op-b-10".to_owned(),
+            },
+        );
+        cursor.normalize();
+        assert!(!cursor.contains("op-b-10"));
+        assert!(!cursor.contains("op-b-05"));
+        assert!(cursor.contains_event(&b_10));
+        assert!(cursor.contains_event(&b_5));
     }
 
     #[test]
