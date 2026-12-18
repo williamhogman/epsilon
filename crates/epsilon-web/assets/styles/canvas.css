@@ -2190,11 +2190,15 @@
     display: none;
   }
 
+  .eps-diag-quick-btn > span:not(.eps-dot) {
+    display: none;
+  }
+
   .eps-tasks-pill,
   .eps-pill-tasks {
-    max-width: 116px;
+    max-width: 148px;
     overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .eps-reconcile-pill {
