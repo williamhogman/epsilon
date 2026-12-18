@@ -8,3 +8,4 @@ result-*
 *.swo
 .env
 .env.*
+.direnv/

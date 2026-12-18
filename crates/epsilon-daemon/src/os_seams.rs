@@ -15,7 +15,9 @@ use epsilon_core::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, CoreError, CoreResult,
     DEFAULT_BASH_TAIL_MAX_BYTES, ProcessRunner, RngSource, WorkspaceFs, truncate_tail_utf8,
 };
-use epsilon_proto::{EntryId, SessionId, StreamChannel, TaskId, TaskInfo, TaskState};
+use epsilon_proto::{DirenvMode, EntryId, SessionId, StreamChannel, TaskId, TaskInfo, TaskState};
+
+use crate::direnv::{DirenvConfig, DirenvDelta, DirenvResolution, OsDirenvResolver};
 use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
 use tokio::fs::{self, File, OpenOptions};
@@ -636,7 +638,7 @@ impl OutputCapture {
 }
 
 struct ForegroundHandle {
-    pgid: i32,
+    pgid: Option<i32>,
     cancel_notify: Arc<Notify>,
     cancelled: Arc<AtomicBool>,
     exited_rx: watch::Receiver<bool>,
@@ -661,6 +663,8 @@ pub struct OsProcessRunner {
     tail_max_bytes: usize,
     kill_grace_ms: u64,
     exe_dir: Option<PathBuf>,
+    default_direnv_mode: DirenvMode,
+    direnv_resolver: Arc<OsDirenvResolver>,
     foreground: Arc<StdMutex<BTreeMap<SessionId, ForegroundHandle>>>,
     tasks: Arc<StdMutex<BTreeMap<TaskId, BackgroundTaskHandle>>>,
     exit_subscribers: Arc<StdMutex<Vec<mpsc::UnboundedSender<TaskInfo>>>>,
@@ -673,6 +677,10 @@ impl OsProcessRunner {
         clock: Arc<dyn Clock>,
         rng: Arc<dyn RngSource>,
     ) -> Self {
+        let direnv_resolver = Arc::new(OsDirenvResolver::new(
+            DirenvConfig::default(),
+            Arc::clone(&clock),
+        ));
         Self {
             log_dir: log_dir.into(),
             clock,
@@ -681,6 +689,8 @@ impl OsProcessRunner {
             tail_max_bytes: DEFAULT_BASH_TAIL_MAX_BYTES,
             kill_grace_ms: DEFAULT_KILL_GRACE_MS,
             exe_dir: default_exe_dir(),
+            default_direnv_mode: DirenvMode::Auto,
+            direnv_resolver,
             foreground: Arc::new(StdMutex::new(BTreeMap::new())),
             tasks: Arc::new(StdMutex::new(BTreeMap::new())),
             exit_subscribers: Arc::new(StdMutex::new(Vec::new())),
@@ -710,6 +720,28 @@ impl OsProcessRunner {
     pub fn with_exe_dir(mut self, exe_dir: Option<PathBuf>) -> Self {
         self.exe_dir = exe_dir.filter(|p| !p.as_os_str().is_empty());
         self
+    }
+
+    /// Configure the default `direnv` integration mode used when `BashRunRequest.direnv_mode` is `None`.
+    pub fn with_direnv_mode(mut self, mode: DirenvMode) -> Self {
+        self.default_direnv_mode = mode;
+        self
+    }
+
+    /// Inject a custom [`OsDirenvResolver`] (primarily for isolated deterministic tests).
+    pub fn with_direnv_resolver(mut self, resolver: Arc<OsDirenvResolver>) -> Self {
+        self.direnv_resolver = resolver;
+        self
+    }
+
+    /// Return `true` iff the configured `direnv` binary is currently available.
+    pub fn direnv_available(&self) -> bool {
+        self.direnv_resolver.is_available()
+    }
+
+    /// Access the underlying [`OsDirenvResolver`].
+    pub fn direnv_resolver(&self) -> &Arc<OsDirenvResolver> {
+        &self.direnv_resolver
     }
 
     /// Subscribe to lossless reactive notifications emitted whenever a background `bash` task
@@ -783,31 +815,68 @@ impl OsProcessRunner {
             .into_owned()
     }
 
-    fn spawn_bash_child(&self, req: &BashRunRequest) -> CoreResult<(Child, i32)> {
+    fn spawn_bash_child(
+        &self,
+        req: &BashRunRequest,
+        effective_mode: DirenvMode,
+        direnv_delta: Option<&DirenvDelta>,
+    ) -> CoreResult<(Child, i32)> {
         let mut cmd = Command::new("bash");
         cmd.arg("-c")
             .arg(&req.command)
             .current_dir(&req.cwd)
-            .envs(&req.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
 
+        // Exact env merge order:
+        // 1. Base daemon env (strip inherited `DIRENV_*` when mode != `Off`).
+        if effective_mode != DirenvMode::Off {
+            for (k, _) in std::env::vars_os() {
+                if k.to_str().is_some_and(|s| s.starts_with("DIRENV_")) {
+                    cmd.env_remove(&k);
+                }
+            }
+        }
+
+        // 2. Apply `DirenvDelta` (`Some(v)` -> `env`, `None` -> `env_remove`).
+        if let Some(delta) = direnv_delta {
+            for (k, v) in &delta.vars {
+                match v {
+                    Some(val) => {
+                        cmd.env(k, val);
+                    }
+                    None => {
+                        cmd.env_remove(k);
+                    }
+                }
+            }
+        }
+
+        // 3. Apply `req.env` LAST so `.envrc` can NEVER clobber `EPSILON_SOCK`, `EPSILON_AGENT`,
+        //    `EPSILON_SESSION`, `EPSILON_SWARM`.
+        cmd.envs(&req.env);
+
+        // 4. `PATH`: `exe_dir` ALWAYS first ahead of `req_env_path.or(direnv_path)`.
         let req_path = req.env.get("PATH").map(String::as_str);
-        let inherited_path = if req_path.is_none() {
+        let direnv_path_entry = direnv_delta.and_then(|d| d.vars.get("PATH"));
+        let direnv_path = direnv_path_entry.and_then(|opt| opt.as_deref());
+        let direnv_unset_path = matches!(direnv_path_entry, Some(None));
+        let explicit_path = req_path.or(direnv_path);
+        let inherited_path = if explicit_path.is_none() && !direnv_unset_path {
             std::env::var_os("PATH")
         } else {
             None
         };
-        let default_path = if req_path.is_none() && inherited_path.is_none() {
+        let default_path = if explicit_path.is_none() && inherited_path.is_none() {
             default_system_path()
         } else {
             None
         };
         if let Some(effective_path) = compute_effective_path(
             self.exe_dir.as_deref(),
-            req_path,
+            explicit_path,
             inherited_path.as_deref(),
             default_path.as_deref(),
         ) {
@@ -827,6 +896,83 @@ impl OsProcessRunner {
             CoreError::Process(format!("spawned child pid {pid} does not fit into i32"))
         })?;
         Ok((child, pgid))
+    }
+
+    async fn spawn_background_with_direnv(
+        &self,
+        req: BashRunRequest,
+    ) -> CoreResult<(TaskInfo, Option<String>)> {
+        let effective_mode = req.direnv_mode.unwrap_or(self.default_direnv_mode);
+        let resolution = self
+            .direnv_resolver
+            .resolve(Path::new(&req.cwd), effective_mode)
+            .await?;
+        let (direnv_delta, direnv_notice) = match resolution {
+            DirenvResolution::Applied { delta } => (Some(delta), None),
+            DirenvResolution::Skipped { notice } => (None, notice),
+        };
+
+        let started_at_ms = self.clock.now_ms();
+        let task_id = TaskId::from(self.rng.next_id("task"));
+        let log_path = self.log_path_for(task_id.as_str());
+        ensure_parent_dir(Path::new(&log_path)).await?;
+
+        let log_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .await
+            .map_err(|err| CoreError::Io(format!("open task log '{log_path}': {err}")))?;
+
+        let (mut child, pgid) =
+            self.spawn_bash_child(&req, effective_mode, direnv_delta.as_ref())?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let capture = Arc::new(AsyncMutex::new(OutputCapture::new(
+            self.tail_max_bytes,
+            Some(log_path.clone()),
+            Some(log_file),
+        )));
+        let live_tx = Arc::new(StdMutex::new(None));
+
+        let stdout_task = match stdout {
+            Some(out) => spawn_stream_reader(
+                out,
+                StreamChannel::Stdout,
+                Arc::clone(&capture),
+                Arc::clone(&live_tx),
+            ),
+            None => tokio::spawn(async {}),
+        };
+        let stderr_task = match stderr {
+            Some(err) => spawn_stream_reader(
+                err,
+                StreamChannel::Stderr,
+                Arc::clone(&capture),
+                Arc::clone(&live_tx),
+            ),
+            None => tokio::spawn(async {}),
+        };
+
+        let (exited_tx, exited_rx) = watch::channel(false);
+        let task_info = self.promote_to_background(
+            task_id,
+            &req,
+            started_at_ms,
+            Some(log_path),
+            pgid,
+            child,
+            stdin,
+            stdout_task,
+            stderr_task,
+            exited_tx,
+            exited_rx,
+        );
+
+        Ok((task_info, direnv_notice))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1061,7 +1207,7 @@ fn sanitize_filename(raw: &str) -> String {
 /// Send `SIGTERM` to the entire Unix process group `-pgid`, wait up to `grace_ms` for every
 /// process in the group to exit, then escalate to `SIGKILL` to guarantee zero leaked grandchildren.
 #[cfg(unix)]
-async fn terminate_process_group(pgid: i32, grace_ms: u64) {
+pub(crate) async fn terminate_process_group(pgid: i32, grace_ms: u64) {
     if pgid <= 0 {
         return;
     }
@@ -1089,7 +1235,7 @@ async fn terminate_process_group(pgid: i32, grace_ms: u64) {
 }
 
 #[cfg(not(unix))]
-async fn terminate_process_group(_pgid: i32, _grace_ms: u64) {}
+pub(crate) async fn terminate_process_group(_pgid: i32, _grace_ms: u64) {}
 
 #[async_trait]
 impl ProcessRunner for OsProcessRunner {
@@ -1100,7 +1246,7 @@ impl ProcessRunner for OsProcessRunner {
     ) -> CoreResult<BashRunResult> {
         if req.background {
             drop(output_tx);
-            let task = self.spawn_background(req).await?;
+            let (task, direnv_notice) = self.spawn_background_with_direnv(req).await?;
             return Ok(BashRunResult {
                 exit_code: None,
                 tail_output: String::new(),
@@ -1108,6 +1254,141 @@ impl ProcessRunner for OsProcessRunner {
                 spilled_log_path: task.log_path.clone(),
                 backgrounded_task: Some(task),
                 cancelled: false,
+                direnv_notice,
+            });
+        }
+
+        let effective_mode = req.direnv_mode.unwrap_or(self.default_direnv_mode);
+        let cancel_notify = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (exited_tx, exited_rx) = watch::channel(false);
+
+        {
+            let mut fg = self
+                .foreground
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            fg.insert(
+                req.session_id.clone(),
+                ForegroundHandle {
+                    pgid: None,
+                    cancel_notify: Arc::clone(&cancel_notify),
+                    cancelled: Arc::clone(&cancelled),
+                    exited_rx: exited_rx.clone(),
+                },
+            );
+        }
+
+        // Register cancellation waiter BEFORE checking `cancelled` (lost-wakeup-free pattern).
+        let resolve_cancel = cancel_notify.notified();
+        tokio::pin!(resolve_cancel);
+        resolve_cancel.as_mut().enable();
+        if cancelled.load(Ordering::SeqCst) {
+            {
+                let mut fg = self
+                    .foreground
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                fg.remove(&req.session_id);
+            }
+            let _ = exited_tx.send(true);
+            drop(output_tx);
+            return Ok(BashRunResult {
+                exit_code: None,
+                tail_output: String::new(),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: true,
+                direnv_notice: None,
+            });
+        }
+
+        // Resolve `direnv` in a detached spawned task so `tokio::select!` cancellation returns
+        // promptly for this session without aborting shared single-flight work for other workers.
+        let (direnv_delta, direnv_notice) = if effective_mode == DirenvMode::Off {
+            (None, None)
+        } else {
+            let resolver = Arc::clone(&self.direnv_resolver);
+            let cwd_path = PathBuf::from(&req.cwd);
+            let resolve_handle =
+                tokio::spawn(async move { resolver.resolve(&cwd_path, effective_mode).await });
+            let resolved = tokio::select! {
+                biased;
+                () = &mut resolve_cancel => None,
+                join_res = resolve_handle => Some(join_res),
+            };
+            match resolved {
+                None => {
+                    {
+                        let mut fg = self
+                            .foreground
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        fg.remove(&req.session_id);
+                    }
+                    let _ = exited_tx.send(true);
+                    drop(output_tx);
+                    return Ok(BashRunResult {
+                        exit_code: None,
+                        tail_output: String::new(),
+                        truncated: false,
+                        spilled_log_path: None,
+                        backgrounded_task: None,
+                        cancelled: true,
+                        direnv_notice: None,
+                    });
+                }
+                Some(Ok(Ok(DirenvResolution::Applied { delta }))) => (Some(delta), None),
+                Some(Ok(Ok(DirenvResolution::Skipped { notice }))) => (None, notice),
+                Some(Ok(Err(err))) => {
+                    {
+                        let mut fg = self
+                            .foreground
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        fg.remove(&req.session_id);
+                    }
+                    let _ = exited_tx.send(true);
+                    drop(output_tx);
+                    return Err(err);
+                }
+                Some(Err(join_err)) => {
+                    {
+                        let mut fg = self
+                            .foreground
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        fg.remove(&req.session_id);
+                    }
+                    let _ = exited_tx.send(true);
+                    drop(output_tx);
+                    return Err(CoreError::Process(format!(
+                        "direnv resolver task failed: {join_err}"
+                    )));
+                }
+            }
+        };
+
+        // Re-check cancellation before spawning `bash` so a concurrent cancel never launches a child.
+        if cancelled.load(Ordering::SeqCst) {
+            {
+                let mut fg = self
+                    .foreground
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                fg.remove(&req.session_id);
+            }
+            let _ = exited_tx.send(true);
+            drop(output_tx);
+            return Ok(BashRunResult {
+                exit_code: None,
+                tail_output: String::new(),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: true,
+                direnv_notice,
             });
         }
 
@@ -1115,7 +1396,66 @@ impl ProcessRunner for OsProcessRunner {
         let spill_id = format!("{}-{}", req.session_id.as_str(), req.call_id);
         let spill_log_path = self.log_path_for(&spill_id);
 
-        let (mut child, pgid) = self.spawn_bash_child(&req)?;
+        let (mut child, pgid) =
+            match self.spawn_bash_child(&req, effective_mode, direnv_delta.as_ref()) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    {
+                        let mut fg = self
+                            .foreground
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        fg.remove(&req.session_id);
+                    }
+                    let _ = exited_tx.send(true);
+                    drop(output_tx);
+                    return Err(err);
+                }
+            };
+
+        // Atomically record `pgid` and check `cancelled` under the same `self.foreground` lock.
+        // Because `cancel_foreground` also sets `cancelled` under this lock before reading `pgid`,
+        // either we observe `cancelled == true` here and terminate `pgid` immediately, or
+        // `cancel_foreground` is guaranteed to observe `Some(pgid)`.
+        let cancelled_during_spawn = {
+            let mut fg = self
+                .foreground
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let already_cancelled = fg
+                .get(&req.session_id)
+                .is_none_or(|h| h.cancelled.load(Ordering::SeqCst))
+                || cancelled.load(Ordering::SeqCst);
+            if already_cancelled {
+                fg.remove(&req.session_id);
+                true
+            } else {
+                if let Some(handle) = fg.get_mut(&req.session_id) {
+                    handle.pgid = Some(pgid);
+                }
+                false
+            }
+        };
+
+        if cancelled_during_spawn {
+            drop(child.stdin.take());
+            drop(child.stdout.take());
+            drop(child.stderr.take());
+            terminate_process_group(pgid, self.kill_grace_ms).await;
+            let _ = tokio::time::timeout(Duration::from_millis(1_000), child.wait()).await;
+            let _ = exited_tx.send(true);
+            drop(output_tx);
+            return Ok(BashRunResult {
+                exit_code: None,
+                tail_output: String::new(),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: true,
+                direnv_notice,
+            });
+        }
+
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -1146,29 +1486,15 @@ impl ProcessRunner for OsProcessRunner {
             None => tokio::spawn(async {}),
         };
 
-        let cancel_notify = Arc::new(Notify::new());
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let (exited_tx, exited_rx) = watch::channel(false);
-
-        {
-            let mut fg = self
-                .foreground
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            fg.insert(
-                req.session_id.clone(),
-                ForegroundHandle {
-                    pgid,
-                    cancel_notify: Arc::clone(&cancel_notify),
-                    cancelled: Arc::clone(&cancelled),
-                    exited_rx: exited_rx.clone(),
-                },
-            );
-        }
-
         let wait_ms = req.wait_ms.unwrap_or(self.default_wait_ms);
         let sleep_fut = tokio::time::sleep(Duration::from_millis(wait_ms));
         tokio::pin!(sleep_fut);
+
+        // Pin and enable a fresh cancellation waiter BEFORE re-checking `cancelled` so no wakeup
+        // from `cancel_foreground` can ever be lost before `tokio::select!`.
+        let wait_cancel = cancel_notify.notified();
+        tokio::pin!(wait_cancel);
+        wait_cancel.as_mut().enable();
 
         enum Outcome {
             Exited(std::io::Result<std::process::ExitStatus>),
@@ -1176,10 +1502,15 @@ impl ProcessRunner for OsProcessRunner {
             Backgrounded,
         }
 
-        let outcome = tokio::select! {
-            status = child.wait() => Outcome::Exited(status),
-            () = cancel_notify.notified() => Outcome::Cancelled,
-            () = &mut sleep_fut => Outcome::Backgrounded,
+        let outcome = if cancelled.load(Ordering::SeqCst) {
+            Outcome::Cancelled
+        } else {
+            tokio::select! {
+                biased;
+                () = &mut wait_cancel => Outcome::Cancelled,
+                status = child.wait() => Outcome::Exited(status),
+                () = &mut sleep_fut => Outcome::Backgrounded,
+            }
         };
 
         // Remove foreground registration immediately before handling the outcome.
@@ -1222,6 +1553,7 @@ impl ProcessRunner for OsProcessRunner {
                     spilled_log_path,
                     backgrounded_task: None,
                     cancelled: was_cancelled,
+                    direnv_notice,
                 })
             }
             Outcome::Cancelled => {
@@ -1251,6 +1583,7 @@ impl ProcessRunner for OsProcessRunner {
                     spilled_log_path,
                     backgrounded_task: None,
                     cancelled: true,
+                    direnv_notice,
                 })
             }
             Outcome::Backgrounded => {
@@ -1305,72 +1638,15 @@ impl ProcessRunner for OsProcessRunner {
                     spilled_log_path: active_log_path,
                     backgrounded_task: Some(task_info),
                     cancelled: false,
+                    direnv_notice,
                 })
             }
         }
     }
 
     async fn spawn_background(&self, req: BashRunRequest) -> CoreResult<TaskInfo> {
-        let started_at_ms = self.clock.now_ms();
-        let task_id = TaskId::from(self.rng.next_id("task"));
-        let log_path = self.log_path_for(task_id.as_str());
-        ensure_parent_dir(Path::new(&log_path)).await?;
-
-        let log_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&log_path)
-            .await
-            .map_err(|err| CoreError::Io(format!("open task log '{log_path}': {err}")))?;
-
-        let (mut child, pgid) = self.spawn_bash_child(&req)?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        let capture = Arc::new(AsyncMutex::new(OutputCapture::new(
-            self.tail_max_bytes,
-            Some(log_path.clone()),
-            Some(log_file),
-        )));
-        let live_tx = Arc::new(StdMutex::new(None));
-
-        let stdout_task = match stdout {
-            Some(out) => spawn_stream_reader(
-                out,
-                StreamChannel::Stdout,
-                Arc::clone(&capture),
-                Arc::clone(&live_tx),
-            ),
-            None => tokio::spawn(async {}),
-        };
-        let stderr_task = match stderr {
-            Some(err) => spawn_stream_reader(
-                err,
-                StreamChannel::Stderr,
-                Arc::clone(&capture),
-                Arc::clone(&live_tx),
-            ),
-            None => tokio::spawn(async {}),
-        };
-
-        let (exited_tx, exited_rx) = watch::channel(false);
-        let task_info = self.promote_to_background(
-            task_id,
-            &req,
-            started_at_ms,
-            Some(log_path),
-            pgid,
-            child,
-            stdin,
-            stdout_task,
-            stderr_task,
-            exited_tx,
-            exited_rx,
-        );
-
-        Ok(task_info)
+        let (task, _) = self.spawn_background_with_direnv(req).await?;
+        Ok(task)
     }
 
     async fn task_status(&self, task_id: &TaskId) -> CoreResult<TaskInfo> {
@@ -1468,22 +1744,21 @@ impl ProcessRunner for OsProcessRunner {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             fg.get(session_id).map(|h| {
-                (
-                    h.pgid,
-                    Arc::clone(&h.cancel_notify),
-                    Arc::clone(&h.cancelled),
-                    h.exited_rx.clone(),
-                )
+                // Set `cancelled` while holding `self.foreground` so `run_bash` cannot race
+                // between spawning a child and storing `handle.pgid = Some(pgid)`.
+                h.cancelled.store(true, Ordering::SeqCst);
+                (h.pgid, Arc::clone(&h.cancel_notify), h.exited_rx.clone())
             })
         };
 
-        let Some((pgid, notify, cancelled, mut exited_rx)) = active else {
+        let Some((pgid, notify, mut exited_rx)) = active else {
             return Ok(false);
         };
 
-        cancelled.store(true, Ordering::SeqCst);
         notify.notify_waiters();
-        terminate_process_group(pgid, self.kill_grace_ms).await;
+        if let Some(pgid) = pgid {
+            terminate_process_group(pgid, self.kill_grace_ms).await;
+        }
         let _ = tokio::time::timeout(
             Duration::from_millis(self.kill_grace_ms.saturating_add(1_000)),
             exited_rx.wait_for(|done| *done),

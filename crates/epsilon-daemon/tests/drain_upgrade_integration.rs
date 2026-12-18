@@ -1332,6 +1332,7 @@ async fn daemon_drain_and_shutdown_never_drop_fast_background_task_exits() {
                 env: BTreeMap::new(),
                 wait_ms: None,
                 background: true,
+                direnv_mode: None,
             })
             .await
             .expect("spawn background task");
@@ -1373,6 +1374,7 @@ async fn daemon_drain_and_shutdown_never_drop_fast_background_task_exits() {
             env: BTreeMap::new(),
             wait_ms: None,
             background: true,
+            direnv_mode: None,
         })
         .await
         .expect("spawn final task");

@@ -285,6 +285,24 @@ impl DaemonState {
             || validated_provenance
                 .as_ref()
                 .is_some_and(|p| p.no_recurse_inherited);
+        let swarm_direnv = if let Some(ref sid) = params.swarm_id {
+            if let Some(swarm_arc) = self.swarms.lock().await.get(sid).cloned() {
+                swarm_arc.lock().await.direnv_mode()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        loop_cfg.direnv_mode = self
+            .resolve_effective_direnv_mode(
+                params.direnv_mode,
+                swarm_direnv,
+                params.project.as_ref(),
+                &norm_ws,
+                loop_cfg.is_reflector,
+            )
+            .await;
 
         let agent = AgentLoop::create(
             self.agent_deps(),
@@ -1769,6 +1787,14 @@ impl DaemonState {
             .build_session_system_prompt(workspace_path, Some(swarm_id), member_name, None)
             .await;
 
+        let (swarm_direnv, swarm_project) =
+            if let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() {
+                let swarm = swarm_arc.lock().await;
+                (swarm.direnv_mode(), swarm.roster().project.clone())
+            } else {
+                (None, None)
+            };
+
         let mut loop_cfg = AgentLoopConfig::new(
             session_path,
             workspace_path,
@@ -1778,6 +1804,15 @@ impl DaemonState {
         loop_cfg.agent_name = member_name.to_owned();
         loop_cfg.swarm_id = Some(swarm_id.clone());
         loop_cfg.system_instruction = Some(system_instruction);
+        loop_cfg.direnv_mode = self
+            .resolve_effective_direnv_mode(
+                None,
+                swarm_direnv,
+                swarm_project.as_ref(),
+                workspace_path,
+                false,
+            )
+            .await;
 
         let agent = AgentLoop::load(self.agent_deps(), loop_cfg).await?;
         let sid = agent.session_id().clone();
@@ -1975,6 +2010,15 @@ impl DaemonState {
         loop_cfg.swarm_id = meta.swarm_id;
         loop_cfg.system_instruction = None;
         loop_cfg.is_reflector = meta.is_reflector;
+        loop_cfg.direnv_mode = self
+            .resolve_effective_direnv_mode(
+                meta.direnv_mode,
+                None,
+                None,
+                &meta.workspace_path,
+                meta.is_reflector,
+            )
+            .await;
 
         let agent = AgentLoop::load_from_raw_bytes(self.agent_deps(), loop_cfg, &raw_bytes).await?;
         Ok(self.register_agent_loop(agent).await)
@@ -2094,6 +2138,7 @@ impl DaemonState {
                         swarm_id: meta.swarm_id.clone(),
                         agent_name: meta.agent_name.clone(),
                         is_reflector: meta.is_reflector,
+                        direnv_mode: meta.direnv_mode,
                         created_at_ms: meta.created_at_ms,
                         entries_count: tree.len(),
                     };
@@ -2177,6 +2222,10 @@ pub(super) fn build_summary_from_agent(agent: &AgentLoop) -> SessionSummary {
         swarm_id: agent.config().swarm_id.clone(),
         agent_name: Some(agent.config().agent_name.clone()),
         is_reflector: meta.is_some_and(|m| m.is_reflector),
+        direnv_mode: agent
+            .config()
+            .direnv_mode
+            .or_else(|| meta.and_then(|m| m.direnv_mode)),
         created_at_ms: meta.map(|m| m.created_at_ms).unwrap_or(0),
         entries_count: agent.tree().len(),
     }

@@ -31,7 +31,7 @@ use epsilon_core::{
 use epsilon_proto::reflection::{FlywheelHealthStatus, is_valid_commit_ref, is_valid_defect_key};
 use epsilon_proto::{
     AlertSeverity, BoardEventKind, CardChoice, CardKind, CardLifecycleState, CausalProvenance,
-    DEFAULT_TELEMETRY_QUERY_LIMIT, MAX_TELEMETRY_QUERY_LIMIT, ModelConfig, ProjectSlug,
+    DEFAULT_TELEMETRY_QUERY_LIMIT, DirenvMode, MAX_TELEMETRY_QUERY_LIMIT, ModelConfig, ProjectSlug,
     ReflectionFinding, ReflectionPolicy, ReflectionRecord, ReflectionStatus, ReflectionTarget,
     RpcError, ScheduleId, ScheduleKind, SessionEntry, SessionId, SessionMeta, SessionMetrics,
     SessionOutcome, SwarmId, SystemNoticeKind,
@@ -1184,6 +1184,7 @@ impl DaemonState {
         loop_cfg.max_turn_iterations = DEFAULT_REFLECTOR_MAX_TURN_ITERATIONS;
         // PR-02 wire projection of `child_provenance.no_recurse_inherited` onto `SessionMeta`.
         loop_cfg.is_reflector = child_provenance.no_recurse_inherited;
+        loop_cfg.direnv_mode = Some(DirenvMode::Off);
 
         let title = Some(format!("self-reflect: {}", source_meta.session_id));
         let agent = AgentLoop::create(
@@ -1521,6 +1522,7 @@ impl DaemonState {
         loop_cfg.max_turn_iterations = DEFAULT_REFLECTOR_MAX_TURN_ITERATIONS;
         // PR-02 wire projection of `child_provenance.no_recurse_inherited` onto `SessionMeta`.
         loop_cfg.is_reflector = child_provenance.no_recurse_inherited;
+        loop_cfg.direnv_mode = Some(DirenvMode::Off);
 
         let title = Some(format!("self-reflect-synthesis: {schedule_id}"));
         let agent = AgentLoop::create(
@@ -3672,6 +3674,7 @@ mod tests {
                 mcp_config_path: None,
                 skills_paths: Vec::new(),
                 reflection_policy: Some(ReflectionPolicy::OnAnomaly),
+                direnv_mode: None,
             })
             .await
             .expect("create project");

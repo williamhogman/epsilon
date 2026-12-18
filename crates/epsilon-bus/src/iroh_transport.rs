@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,7 @@ use epsilon_proto::{
     ALPN_SWARM_SYNC, PeerId, SignedJoinCert, SignedNodeCert, StreamScope, SwarmId, TransportLayer,
 };
 use iroh::endpoint::{
-    Connection, NetReportConfig, PortmapperConfig, ReadError, ReadExactError, RecvStream,
+    BindOpts, Connection, NetReportConfig, PortmapperConfig, ReadError, ReadExactError, RecvStream,
     SendStream, VarInt, WriteError, presets,
 };
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
@@ -160,6 +160,8 @@ pub fn validate_http_relay_url(raw: &str) -> BusResult<()> {
 pub struct IrohBusConfig {
     pub key_source: KeySource,
     pub relay: RelayConfig,
+    /// Optional fixed UDP bind port (`1..=65535`). `Some(0)` fails closed (`PR-08`).
+    pub bind_port: Option<u16>,
     pub authorizer: Option<JoinCertAuthorizer>,
     pub multi_scope_authorizer: Option<MultiScopeAuthorizer>,
     pub local_join_cert: Option<SignedJoinCert>,
@@ -177,6 +179,7 @@ impl fmt::Debug for IrohBusConfig {
         f.debug_struct("IrohBusConfig")
             .field("key_source", &self.key_source)
             .field("relay", &self.relay)
+            .field("bind_port", &self.bind_port)
             .field("authorizer", &self.authorizer)
             .field("multi_scope_authorizer", &self.multi_scope_authorizer)
             .field("local_join_cert", &self.local_join_cert)
@@ -197,6 +200,7 @@ impl IrohBusConfig {
         Self {
             key_source,
             relay: RelayConfig::DisabledLocalOnly,
+            bind_port: None,
             authorizer: None,
             multi_scope_authorizer: None,
             local_join_cert: None,
@@ -215,6 +219,7 @@ impl IrohBusConfig {
         Self {
             key_source,
             relay,
+            bind_port: None,
             authorizer: None,
             multi_scope_authorizer: None,
             local_join_cert: None,
@@ -226,6 +231,12 @@ impl IrohBusConfig {
             max_inbox_frames: DEFAULT_MAX_INBOX_FRAMES,
             max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
         }
+    }
+
+    /// Configure an optional fixed UDP bind port (`1..=65535`). Passing `Some(0)` fails closed on bind.
+    pub fn with_bind_port(mut self, port: Option<u16>) -> Self {
+        self.bind_port = port;
+        self
     }
 
     /// Attach a fail-closed single-swarm [`JoinCertAuthorizer`] enforced on stream handshakes
@@ -928,6 +939,11 @@ impl IrohBusTransport {
                 "max_concurrent_streams must be greater than 0".to_owned(),
             ));
         }
+        if config.bind_port == Some(0) {
+            return Err(BusError::InvalidEntry(
+                "iroh bind_port must be in 1..=65535 (0 is not allowed)".to_owned(),
+            ));
+        }
 
         let mut effective_authorizer = config.multi_scope_authorizer.unwrap_or_default();
         if let Some(swarm_authz) = config.authorizer {
@@ -972,7 +988,7 @@ impl IrohBusTransport {
                 .secret_key(iroh_secret)
                 .alpns(vec![EPSILON_BUS_ALPN.to_vec()])
                 .clear_ip_transports()
-                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .bind_addr((Ipv4Addr::LOCALHOST, config.bind_port.unwrap_or(0)))
                 .map_err(|err| BusError::Io(format!("failed to configure local bind addr: {err}")))?
                 .relay_mode(RelayMode::Disabled)
                 .portmapper_config(PortmapperConfig::Disabled)
@@ -984,25 +1000,59 @@ impl IrohBusTransport {
                 })?,
             RelayConfig::Custom(url) => {
                 let relay_url = RelayUrl::from(url);
-                Endpoint::builder(presets::Minimal)
+                let mut builder = Endpoint::builder(presets::Minimal)
                     .secret_key(iroh_secret)
                     .alpns(vec![EPSILON_BUS_ALPN.to_vec()])
-                    .relay_mode(RelayMode::custom([relay_url]))
-                    .bind()
-                    .await
-                    .map_err(|err| {
-                        BusError::Io(format!("failed to bind custom-relay iroh endpoint: {err}"))
-                    })?
+                    .relay_mode(RelayMode::custom([relay_url]));
+                if let Some(port) = config.bind_port {
+                    builder = builder
+                        .bind_addr((Ipv4Addr::UNSPECIFIED, port))
+                        .map_err(|err| {
+                            BusError::Io(format!(
+                                "failed to configure custom-relay IPv4 bind addr on port {port}: {err}"
+                            ))
+                        })?
+                        .bind_addr_with_opts(
+                            (Ipv6Addr::UNSPECIFIED, port),
+                            BindOpts::default().set_is_required(false),
+                        )
+                        .map_err(|err| {
+                            BusError::Io(format!(
+                                "failed to configure custom-relay IPv6 bind addr on port {port}: {err}"
+                            ))
+                        })?;
+                }
+                builder.bind().await.map_err(|err| {
+                    BusError::Io(format!("failed to bind custom-relay iroh endpoint: {err}"))
+                })?
             }
-            RelayConfig::PublicDefault => Endpoint::builder(presets::N0)
-                .secret_key(iroh_secret)
-                .alpns(vec![EPSILON_BUS_ALPN.to_vec()])
-                .relay_mode(RelayMode::Default)
-                .bind()
-                .await
-                .map_err(|err| {
+            RelayConfig::PublicDefault => {
+                let mut builder = Endpoint::builder(presets::N0)
+                    .secret_key(iroh_secret)
+                    .alpns(vec![EPSILON_BUS_ALPN.to_vec()])
+                    .relay_mode(RelayMode::Default);
+                if let Some(port) = config.bind_port {
+                    builder = builder
+                        .bind_addr((Ipv4Addr::UNSPECIFIED, port))
+                        .map_err(|err| {
+                            BusError::Io(format!(
+                                "failed to configure public-relay IPv4 bind addr on port {port}: {err}"
+                            ))
+                        })?
+                        .bind_addr_with_opts(
+                            (Ipv6Addr::UNSPECIFIED, port),
+                            BindOpts::default().set_is_required(false),
+                        )
+                        .map_err(|err| {
+                            BusError::Io(format!(
+                                "failed to configure public-relay IPv6 bind addr on port {port}: {err}"
+                            ))
+                        })?;
+                }
+                builder.bind().await.map_err(|err| {
                     BusError::Io(format!("failed to bind public-relay iroh endpoint: {err}"))
-                })?,
+                })?
+            }
         };
 
         let mut swarm_certs = config.local_swarm_certs;
@@ -2205,5 +2255,60 @@ mod tests {
                 "expected '{bad}' to be rejected fail-closed"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn iroh_bind_port_zero_fails_closed_and_valid_port_binds_cleanly() {
+        let zero_cfg = IrohBusConfig::local_only(KeySource::Ephemeral).with_bind_port(Some(0));
+        let err = IrohBusTransport::bind(zero_cfg)
+            .await
+            .expect_err("bind_port Some(0) must fail closed");
+        assert!(
+            matches!(err, BusError::InvalidEntry(ref msg) if msg.contains("bind_port")),
+            "unexpected error for bind_port Some(0): {err}"
+        );
+
+        // Probe an unused local UDP port and verify explicit bind_port configures and binds cleanly.
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe free port");
+        let port = probe.local_addr().expect("probe local addr").port();
+        drop(probe);
+
+        let cfg = IrohBusConfig::local_only(KeySource::Ephemeral).with_bind_port(Some(port));
+        assert_eq!(cfg.bind_port, Some(port));
+        let transport = IrohBusTransport::bind(cfg)
+            .await
+            .expect("bind with explicit valid port");
+        let bound_addrs = transport.bound_sockets();
+        assert!(
+            !bound_addrs.is_empty() && bound_addrs.iter().all(|addr| addr.port() == port),
+            "expected EVERY bound socket on local_only to use requested port {port}, got {bound_addrs:?}"
+        );
+        let _ = transport.shutdown().await;
+
+        // Also verify `RelayConfig::Custom` binds BOTH IPv4 and optional IPv6 strictly on `port`
+        // (never leaving a stray ephemeral `[::]:<random>` socket on dual-stack hosts).
+        let probe_v4 =
+            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("probe free port");
+        let custom_port = probe_v4.local_addr().expect("probe v4 local addr").port();
+        drop(probe_v4);
+
+        let ca = Ed25519KeyPair::try_generate().expect("ca key");
+        let authz = MultiScopeAuthorizer::new()
+            .with_mesh_authorizer(MeshNodeAuthorizer::new(ca.peer_id().as_str()));
+        let custom_cfg = IrohBusConfig::new(
+            KeySource::Ephemeral,
+            RelayConfig::Custom(Url::parse("https://127.0.0.1:1/").expect("relay url")),
+        )
+        .with_multi_scope_authorizer(authz)
+        .with_bind_port(Some(custom_port));
+        let custom_transport = IrohBusTransport::bind(custom_cfg)
+            .await
+            .expect("bind custom relay endpoint with explicit valid port");
+        let custom_addrs = custom_transport.bound_sockets();
+        assert!(
+            !custom_addrs.is_empty() && custom_addrs.iter().all(|addr| addr.port() == custom_port),
+            "expected EVERY bound socket (IPv4 + IPv6) on Custom relay to use requested port {custom_port}, got {custom_addrs:?}"
+        );
+        let _ = custom_transport.shutdown().await;
     }
 }

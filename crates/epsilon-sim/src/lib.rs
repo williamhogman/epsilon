@@ -62,6 +62,7 @@ mod tests {
                 swarm_id: None,
                 agent_name: None,
                 is_reflector: false,
+                direnv_mode: None,
             }),
         })
         .expect("append root meta");
@@ -355,6 +356,7 @@ mod tests {
                 spilled_log_path: None,
                 backgrounded_task: None,
                 cancelled: false,
+                direnv_notice: None,
             },
         });
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
@@ -368,6 +370,7 @@ mod tests {
                     env: BTreeMap::new(),
                     wait_ms: None,
                     background: false,
+                    direnv_mode: None,
                 },
                 Some(tx),
             )
@@ -488,6 +491,7 @@ mod tests {
                 swarm_id: None,
                 agent_name: None,
                 is_reflector: false,
+                direnv_mode: None,
             }),
         })
         .expect("append root");
@@ -617,6 +621,7 @@ mod tests {
                 swarm_id: None,
                 agent_name: None,
                 is_reflector: false,
+                direnv_mode: None,
             }),
         }
     }

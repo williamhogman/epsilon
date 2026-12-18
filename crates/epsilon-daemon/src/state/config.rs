@@ -11,7 +11,7 @@ use epsilon_core::{
 };
 use epsilon_gemini::GeminiClient;
 use epsilon_openai::OpenAiClient;
-use epsilon_proto::ModelConfig;
+use epsilon_proto::{DirenvMode, ModelConfig};
 
 use crate::events::DEFAULT_EVENT_RING_CAPACITY;
 use crate::os_seams::OsProcessRunner;
@@ -52,6 +52,8 @@ pub struct DaemonConfig {
     pub enable_iroh_inbound_supervisor: bool,
     pub enable_auto_reflection: bool,
     pub iroh_relay_config: RelayConfig,
+    pub iroh_bind_port: Option<u16>,
+    pub direnv_mode: DirenvMode,
     pub model: Option<Arc<dyn ModelClient>>,
     pub gemini_client: Option<Arc<GeminiClient>>,
     pub openai_client: Option<Arc<OpenAiClient>>,
@@ -98,6 +100,8 @@ impl fmt::Debug for DaemonConfig {
             )
             .field("enable_auto_reflection", &self.enable_auto_reflection)
             .field("iroh_relay_config", &self.iroh_relay_config)
+            .field("iroh_bind_port", &self.iroh_bind_port)
+            .field("direnv_mode", &self.direnv_mode)
             .finish_non_exhaustive()
     }
 }
@@ -145,6 +149,8 @@ impl DaemonConfig {
             enable_iroh_inbound_supervisor: true,
             enable_auto_reflection: false,
             iroh_relay_config: RelayConfig::DisabledLocalOnly,
+            iroh_bind_port: None,
+            direnv_mode: DirenvMode::Auto,
             model: None,
             gemini_client: None,
             openai_client: None,
@@ -220,6 +226,16 @@ impl DaemonConfig {
 
     pub fn with_iroh_relay_config(mut self, relay: RelayConfig) -> Self {
         self.iroh_relay_config = relay;
+        self
+    }
+
+    pub fn with_iroh_bind_port(mut self, port: Option<u16>) -> Self {
+        self.iroh_bind_port = port;
+        self
+    }
+
+    pub fn with_direnv_mode(mut self, mode: DirenvMode) -> Self {
+        self.direnv_mode = mode;
         self
     }
 
@@ -338,6 +354,11 @@ impl DaemonConfig {
         if self.transfer_idle_timeout_ms == 0 {
             return Err(CoreError::InvalidState(
                 "daemon transfer_idle_timeout_ms must be >= 1".to_owned(),
+            ));
+        }
+        if self.iroh_bind_port == Some(0) {
+            return Err(CoreError::InvalidState(
+                "daemon iroh_bind_port must be in 1..=65535 (0 is not allowed)".to_owned(),
             ));
         }
         Ok(())

@@ -2272,6 +2272,7 @@ fn status_report_formats_canonical_inbox_projection_and_local_remote_flywheel() 
                     mcp_config_path: None,
                     skills_paths: vec![],
                     reflection_policy: ReflectionPolicy::OnAnomaly,
+                    direnv_mode: None,
                     created_at_ms: 1,
                     updated_at_ms: 1,
                 }],
