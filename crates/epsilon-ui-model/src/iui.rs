@@ -547,20 +547,25 @@ impl IuiManager {
             .ok_or_else(|| format!("unknown IUI block '{block_id}'"))?;
         inst.last_touch_seq = touch;
 
-        let actions = inst
-            .runtime
-            .dispatch_event(&inst.internal_block_id, handler_name, iui_arg)
-            .map_err(|e| format!("IUI handler '{handler_name}' failed: {e}"))?;
+        let dispatch_res =
+            inst.runtime
+                .dispatch_event(&inst.internal_block_id, handler_name, iui_arg);
+
+        // Always refresh `inst.rendered` & fallback markdown so reactive state updates
+        // stay consistent even if a handler fails or a host action is subsequently rejected.
+        let mut rendered = inst.runtime.render(&inst.tree);
+        apply_html_sandbox_gate(&mut rendered, inst.html_sandbox_opted_in);
+        inst.fallback_markdown = generate_fallback_markdown(&inst.tree, Some(&rendered));
+        inst.rendered = rendered;
+
+        let actions =
+            dispatch_res.map_err(|e| format!("IUI handler '{handler_name}' failed: {e}"))?;
 
         for action in &actions {
             HostBridgeValidator::validate_action(action)
                 .map_err(|e| format!("blocked IUI host action: {e}"))?;
         }
 
-        let mut rendered = inst.runtime.render(&inst.tree);
-        apply_html_sandbox_gate(&mut rendered, inst.html_sandbox_opted_in);
-        inst.fallback_markdown = generate_fallback_markdown(&inst.tree, Some(&rendered));
-        inst.rendered = rendered;
         Ok(actions)
     }
 
@@ -607,9 +612,15 @@ impl IuiManager {
                     continue;
                 }
                 if turn.streaming {
-                    let prefix = format!("stream:{sid}:b");
-                    for key in self.instances.keys() {
-                        if key.starts_with(&prefix) && !ordered_ids.contains(key) {
+                    let mut stream_matches: Vec<(usize, &String)> = self
+                        .instances
+                        .iter()
+                        .filter(|(_, inst)| inst.session_id == sid && inst.streaming)
+                        .map(|(k, inst)| (inst.block_index, k))
+                        .collect();
+                    stream_matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+                    for (_, key) in stream_matches {
+                        if !ordered_ids.contains(key) {
                             ordered_ids.push(key.clone());
                         }
                     }
@@ -619,9 +630,19 @@ impl IuiManager {
                         .as_ref()
                         .map(|id| id.as_str().to_owned())
                         .unwrap_or_else(|| format!("turn-{idx}"));
-                    let prefix = format!("msg:{msg_id}:b");
-                    for key in self.instances.keys() {
-                        if key.starts_with(&prefix) && !ordered_ids.contains(key) {
+                    let mut msg_matches: Vec<(usize, &String)> = self
+                        .instances
+                        .iter()
+                        .filter(|(_, inst)| {
+                            inst.session_id == sid
+                                && !inst.streaming
+                                && inst.message_id.as_deref() == Some(msg_id.as_str())
+                        })
+                        .map(|(k, inst)| (inst.block_index, k))
+                        .collect();
+                    msg_matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+                    for (_, key) in msg_matches {
+                        if !ordered_ids.contains(key) {
                             ordered_ids.push(key.clone());
                         }
                     }
@@ -629,11 +650,22 @@ impl IuiManager {
             }
         }
 
-        // Also include any blocks registered for `sid` not matched via transcript order (deterministic BTreeMap order).
-        for (key, inst) in &self.instances {
-            if inst.session_id == sid && !ordered_ids.contains(key) {
-                ordered_ids.push(key.clone());
-            }
+        // Include active streaming blocks (`message_id == None`) sorted numerically by `block_index`,
+        // while strictly excluding stale finalized instances whose `message_id` is no longer in `transcript`.
+        let mut trailing_stream: Vec<(usize, &String)> = self
+            .instances
+            .iter()
+            .filter(|(k, inst)| {
+                inst.session_id == sid
+                    && inst.streaming
+                    && inst.message_id.is_none()
+                    && !ordered_ids.contains(k)
+            })
+            .map(|(k, inst)| (inst.block_index, k))
+            .collect();
+        trailing_stream.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        for (_, key) in trailing_stream {
+            ordered_ids.push(key.clone());
         }
 
         let blocks = ordered_ids
@@ -783,9 +815,22 @@ fn fingerprint_tree(tree: &IuiTree) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use epsilon_proto::EntryId;
     use serde_json::json;
 
     use super::*;
+    use crate::state::AssistantTurnView;
+
+    fn finalized_turn(id: &str, text: &str) -> WebTranscriptItem {
+        WebTranscriptItem::AssistantTurn(AssistantTurnView {
+            id: Some(EntryId::from(id)),
+            thought: None,
+            text: text.to_owned(),
+            streaming: false,
+            usage: None,
+            finish_reason: Some("stop".to_owned()),
+        })
+    }
 
     #[test]
     fn split_iui_segments_strips_raw_fences_and_respects_code_blocks() {
@@ -830,7 +875,8 @@ mod tests {
         // Finalize turn -> stream:sess-1:b0 migrates to msg:e-99:b0 preserving 42!
         let full = format!("{chunk1}{chunk2}");
         assert!(mgr.finalize_streaming_turn("sess-1", "e-99", &full));
-        let view_final = mgr.view_for_session(Some("sess-1"), &[]);
+        let transcript = vec![finalized_turn("e-99", &full)];
+        let view_final = mgr.view_for_session(Some("sess-1"), &transcript);
         assert_eq!(view_final.blocks.len(), 1);
         assert_eq!(view_final.blocks[0].block_id, "msg:e-99:b0");
         assert!(!view_final.blocks[0].streaming);
@@ -846,7 +892,8 @@ mod tests {
         let html_msg = ":::ui html title=\"Demo\"\n<div>hi</div>\n:::";
         assert!(mgr.sync_finalized_message("sess-1", "m-html", html_msg));
         let bid = "msg:m-html:b0";
-        let v0 = mgr.view_for_session(Some("sess-1"), &[]);
+        let transcript = vec![finalized_turn("m-html", html_msg)];
+        let v0 = mgr.view_for_session(Some("sess-1"), &transcript);
         assert_eq!(v0.blocks[0].tier, 3);
         assert!(!v0.blocks[0].html_sandbox_opted_in);
         if let RenderedIuiBlock::HtmlSandbox(sb) = &v0.blocks[0].rendered.blocks[0] {
@@ -857,7 +904,7 @@ mod tests {
         }
 
         mgr.set_html_sandbox_opt_in(bid, true).expect("opt in");
-        let v1 = mgr.view_for_session(Some("sess-1"), &[]);
+        let v1 = mgr.view_for_session(Some("sess-1"), &transcript);
         assert!(v1.blocks[0].html_sandbox_opted_in);
         if let RenderedIuiBlock::HtmlSandbox(sb) = &v1.blocks[0].rendered.blocks[0] {
             assert!(sb.interactive_enabled);
@@ -872,5 +919,75 @@ mod tests {
             mgr.sync_finalized_message("sess-1", &format!("m-{i}"), &src);
         }
         assert_eq!(mgr.instance_count(), MAX_IUI_INSTANCES);
+    }
+
+    #[test]
+    fn view_for_session_sorts_blocks_numerically_and_excludes_stale_messages() {
+        let mut mgr = IuiManager::new();
+        let mut many_blocks = String::new();
+        for i in 0..12 {
+            many_blocks.push_str(&format!(
+                ":::ui id=\"blk-{i}\"\n<Text value=\"block {i}\" />\n:::\n"
+            ));
+        }
+        let stale_msg = ":::ui id=\"old\"\n<Text value=\"stale\" />\n:::";
+        assert!(mgr.sync_finalized_message("sess-1", "m-stale", stale_msg));
+        assert!(mgr.sync_finalized_message("sess-1", "m-many", &many_blocks));
+
+        // Active transcript contains ONLY `m-many`, NOT `m-stale`.
+        let active_transcript = vec![finalized_turn("m-many", &many_blocks)];
+        let view = mgr.view_for_session(Some("sess-1"), &active_transcript);
+
+        let indices: Vec<usize> = view.blocks.iter().map(|b| b.block_index).collect();
+        assert_eq!(indices, (0..12).collect::<Vec<_>>());
+        assert!(
+            view.blocks
+                .iter()
+                .all(|b| b.message_id.as_deref() == Some("m-many")),
+            "stale finalized message blocks must be excluded when absent from transcript"
+        );
+    }
+
+    #[test]
+    fn dispatch_event_keeps_rendered_synced_when_host_action_rejected() {
+        let mut mgr = IuiManager::new();
+        let src = ":::ui id=\"rej\" title=\"Test\"\n---js\nconst [count, setCount] = useState(1);\nfunction bad() { setCount(count + 1); openFile(\"https://evil.example/secret\"); }\nfunction bumpAndRespond() { setCount(count + 1); respondToCard(\"unknown-card\", \"confirm\"); }\n---\n<Card title=\"Test\">\n  <Metric label=\"Count\" value={count} />\n  <Button label=\"Bad\" onClick={bad} />\n  <Button label=\"Respond\" onClick={bumpAndRespond} />\n</Card>\n:::";
+        assert!(mgr.sync_finalized_message("sess-1", "m-rej", src));
+
+        // 1. Disallowed URI is rejected cleanly and rendered stays in sync with runtime state.
+        let err = mgr
+            .dispatch_event("msg:m-rej:b0", "bad", None)
+            .expect_err("non-epsilon URI must be rejected");
+        assert!(
+            err.contains("blocked IUI host action") || err.contains("IUI handler 'bad' failed"),
+            "unexpected err: {err}"
+        );
+        let transcript = vec![finalized_turn("m-rej", src)];
+        let view0 = mgr.view_for_session(Some("sess-1"), &transcript);
+        let expected0 = view0.blocks[0].state_snapshot.get("count").cloned();
+        assert_eq!(expected0, Some(IuiValue::number(1.0).unwrap()));
+
+        // 2. State mutation alongside a host action that `UiModel` later rejects still refreshes rendered.
+        let actions = mgr
+            .dispatch_event("msg:m-rej:b0", "bumpAndRespond", None)
+            .expect("syntactically valid host action returns to model for fail-closed check");
+        assert!(actions.iter().any(
+            |a| matches!(a, HostAction::RespondToCard { card_id, .. } if card_id == "unknown-card")
+        ));
+        let view1 = mgr.view_for_session(Some("sess-1"), &transcript);
+        assert_eq!(
+            view1.blocks[0].state_snapshot.get("count"),
+            Some(&IuiValue::number(2.0).unwrap())
+        );
+        let rendered_json = serde_json::to_string(&view1.blocks[0].rendered).unwrap();
+        assert!(
+            rendered_json.contains("2"),
+            "rendered tree must reflect updated state: {rendered_json}"
+        );
+        assert!(
+            view1.blocks[0].fallback_markdown.contains("2"),
+            "fallback markdown must reflect updated state: {}",
+            view1.blocks[0].fallback_markdown
+        );
     }
 }

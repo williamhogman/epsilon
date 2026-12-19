@@ -13,10 +13,10 @@ use epsilon_proto::artifact::{EpsilonUri, parse_epsilon_uri};
 use epsilon_proto::card::CardKind;
 use epsilon_proto::{
     ApprovalDecisionKind, BoardMessage, CrossNodeBudgetSummary, DaemonEvent, EventScope,
-    InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts, ModelConfig, PeerId,
-    ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest, ServerFrame, SessionId,
-    SessionState, SwarmId, SwarmMember, SwarmRoster, TaskInfo, TokenUsage, TransportPath,
-    UserAgentRecord,
+    InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts,
+    ModelConfig, PeerId, ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest,
+    ServerFrame, SessionId, SessionState, SwarmId, SwarmMember, SwarmRoster, TaskInfo, TokenUsage,
+    TransportPath, UserAgentRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -688,9 +688,16 @@ enum PendingModelRpc {
     ReloadDaemonConfig,
     RegisterFirstProject,
     StartMobilePairingV3,
-    PollMobilePairingV3 { session_id: String },
-    CancelMobilePairingV3 { session_id: String },
-    RespondToCard { card_id: String },
+    PollMobilePairingV3 {
+        session_id: String,
+    },
+    CancelMobilePairingV3 {
+        session_id: String,
+    },
+    RespondToCard {
+        card_id: String,
+        target_peer: Option<PeerId>,
+    },
 }
 
 /// Single authoritative cross-client logical UI model (`ADR 0025`).
@@ -1339,21 +1346,24 @@ impl UiModel {
                     }
                 } else {
                     if let Some(prompt) = prompt_opt {
-                        self.state.pending_cos_prompt = Some((prompt, PromptMode::Normal));
+                        self.state
+                            .enqueue_pending_cos_prompt(prompt, PromptMode::Normal);
                     }
-                    let server_id = self
-                        .state
-                        .local_peer_id
-                        .as_ref()
-                        .map(|p| p.as_str().to_owned())
-                        .unwrap_or_else(|| "local".to_owned());
-                    let _ = self.state.dispatch_action(
-                        WebAction::UserAgentInit {
-                            server_id,
-                            model: None,
-                        },
-                        &mut transport,
-                    );
+                    if !self.state.has_in_flight_user_agent_init() {
+                        let server_id = self
+                            .state
+                            .local_peer_id
+                            .as_ref()
+                            .map(|p| p.as_str().to_owned())
+                            .unwrap_or_else(|| "local".to_owned());
+                        let _ = self.state.dispatch_action(
+                            WebAction::UserAgentInit {
+                                server_id,
+                                model: None,
+                            },
+                            &mut transport,
+                        );
+                    }
                 }
                 let effects = drain_transport_effects(&mut transport, None);
                 let raw_dirty = self.state.take_dirty_mask();
@@ -1544,7 +1554,21 @@ impl UiModel {
                 if peer_id.is_none() {
                     let prev = self.state.connection.clone();
                     self.state.connection = status.clone();
-                    if status == ConnectionStatus::Connected && prev != ConnectionStatus::Connected
+                    if matches!(status, ConnectionStatus::Disconnected { .. }) {
+                        self.state.on_local_disconnect();
+                        self.onboarding.reload_in_flight = false;
+                        self.onboarding.pairing.in_flight = false;
+                        self.pending_model_rpcs.retain(|_, rpc| {
+                            matches!(
+                                rpc,
+                                PendingModelRpc::RespondToCard {
+                                    target_peer: Some(_),
+                                    ..
+                                }
+                            )
+                        });
+                    } else if status == ConnectionStatus::Connected
+                        && prev != ConnectionStatus::Connected
                     {
                         let mut transport =
                             QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
@@ -2416,23 +2440,65 @@ impl UiModel {
                     return;
                 }
 
-                // 2. Mechanically forbid `CardKind::Approval` via `HostBridgeValidator::validate_respond_to_card`.
-                let is_approval = self
+                // 2. Resolve `card_id` strictly against local state (`inbox_cards`, `board_cards`,
+                //    `inbox_projection.items`, and `inbox_approvals`). Fail closed on unknown cards.
+                let matching_cards: Vec<&WebCardView> = self
+                    .state
+                    .inbox_cards
+                    .iter()
+                    .chain(self.state.board_cards.iter())
+                    .filter(|c| {
+                        c.card_id == *card_id
+                            || matches!(
+                                &c.kind,
+                                WebCardKind::Approval { approval_id, .. } if approval_id == card_id
+                            )
+                    })
+                    .collect();
+                let matching_proj: Vec<&InboxProjectionItem> = self
                     .state
                     .inbox_projection
                     .items
                     .iter()
-                    .any(|it| it.id == *card_id && it.tier == InboxTier::NeedsApproval)
-                    || self
-                        .state
-                        .inbox_approvals
-                        .iter()
-                        .any(|a| a.approval_id == *card_id)
-                    || self.state.inbox_cards.iter().any(|c| {
-                        c.card_id == *card_id && matches!(c.kind, WebCardKind::Approval { .. })
+                    .filter(|it| {
+                        it.id == *card_id
+                            || it.card_id.as_deref() == Some(card_id.as_str())
+                            || it.approval_id.as_deref() == Some(card_id.as_str())
                     })
-                    || self.state.board_cards.iter().any(|c| {
-                        c.card_id == *card_id && matches!(c.kind, WebCardKind::Approval { .. })
+                    .collect();
+                let matched_approval_record = self
+                    .state
+                    .inbox_approvals
+                    .iter()
+                    .any(|a| a.approval_id == *card_id);
+
+                if matching_cards.is_empty() && matching_proj.is_empty() && !matched_approval_record
+                {
+                    let msg = format!(
+                        "Blocked IUI card response: unknown card_id '{card_id}' in local state"
+                    );
+                    self.state.set_error_banner(msg.clone());
+                    self.state.record_diagnostic_error("iui", None, msg);
+                    *dirty = dirty
+                        .union(DirtySections::TOASTS)
+                        .union(DirtySections::DIAGNOSTICS);
+                    return;
+                }
+
+                // 3. Mechanically forbid ANY approval (`CardKind::Approval`) via
+                //    `HostBridgeValidator::validate_respond_to_card`.
+                let is_approval = matched_approval_record
+                    || matching_cards
+                        .iter()
+                        .any(|c| matches!(c.kind, WebCardKind::Approval { .. }))
+                    || matching_proj.iter().any(|it| {
+                        it.tier == InboxTier::NeedsApproval
+                            || it.item_kind == Some(InboxItemKind::Approval)
+                            || it
+                                .card_kind
+                                .as_deref()
+                                .is_some_and(|k| k.eq_ignore_ascii_case("approval"))
+                            || it.approval_id.is_some()
                     });
 
                 let target_kind = if is_approval {
@@ -2463,14 +2529,63 @@ impl UiModel {
                     },
                     &target_kind,
                 ) {
-                    self.state
-                        .set_error_banner(format!("Blocked IUI card response: {err}"));
-                    *dirty = dirty.union(DirtySections::TOASTS);
+                    let msg = format!("Blocked IUI card response: {err}");
+                    self.state.set_error_banner(msg.clone());
+                    self.state.record_diagnostic_error("iui", None, msg);
+                    *dirty = dirty
+                        .union(DirtySections::TOASTS)
+                        .union(DirtySections::DIAGNOSTICS);
                     return;
                 }
 
+                // 4. Resolve canonical card_id and `swarm_id`/`scope_id`; fail closed with zero RPC
+                //    if neither scope nor swarm can be resolved.
+                let resolved_swarm_id = matching_cards
+                    .iter()
+                    .find_map(|c| c.swarm_id.as_ref())
+                    .or_else(|| matching_proj.iter().find_map(|it| it.swarm_id.as_ref()))
+                    .map(|s| s.as_str().trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let resolved_scope_id = matching_proj
+                    .iter()
+                    .find_map(|it| it.scope_id.as_ref())
+                    .map(|s| s.as_str().trim().to_owned())
+                    .filter(|s| !s.is_empty());
+
+                if resolved_swarm_id.is_none() && resolved_scope_id.is_none() {
+                    let msg = format!(
+                        "Blocked IUI card response: missing swarm_id/scope_id for card '{card_id}'"
+                    );
+                    self.state.set_error_banner(msg.clone());
+                    self.state.record_diagnostic_error("iui", None, msg);
+                    *dirty = dirty
+                        .union(DirtySections::TOASTS)
+                        .union(DirtySections::DIAGNOSTICS);
+                    return;
+                }
+
+                let canonical_card_id = matching_cards
+                    .first()
+                    .map(|c| c.card_id.clone())
+                    .or_else(|| {
+                        matching_proj
+                            .iter()
+                            .find_map(|it| it.card_id.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| card_id.clone());
+
                 let mut params = serde_json::Map::new();
-                params.insert("card_id".to_owned(), Value::String(card_id.clone()));
+                params.insert(
+                    "card_id".to_owned(),
+                    Value::String(canonical_card_id.clone()),
+                );
+                params.insert("from".to_owned(), Value::String("user".to_owned()));
+                if let Some(sw) = resolved_swarm_id {
+                    params.insert("swarm_id".to_owned(), Value::String(sw));
+                } else if let Some(sc) = resolved_scope_id {
+                    params.insert("scope_id".to_owned(), Value::String(sc));
+                }
                 if let Some(a) = action {
                     params.insert("action".to_owned(), Value::String(a.clone()));
                 }
@@ -2484,15 +2599,17 @@ impl UiModel {
                     params.insert("data_json".to_owned(), dj.clone());
                 }
                 let id = self.state.alloc_ui_model_rpc_id();
+                let target_peer = target_node.peer_id().cloned();
                 self.pending_model_rpcs.insert(
                     id,
                     PendingModelRpc::RespondToCard {
-                        card_id: card_id.clone(),
+                        card_id: canonical_card_id,
+                        target_peer: target_peer.clone(),
                     },
                 );
                 effects.push(UiEffect::RpcCall {
                     id,
-                    target_peer: target_node.peer_id().cloned(),
+                    target_peer,
                     method: "card.respond".to_owned(),
                     params: Value::Object(params),
                     timeout_ms: None,
@@ -2612,10 +2729,15 @@ impl UiModel {
                     if let Some(exp) = val.get("expires_at_ms").and_then(Value::as_u64) {
                         self.onboarding.pairing.expires_at_ms = Some(exp);
                     }
-                    if state_str.as_deref() == Some("completed") {
+                    if matches!(
+                        state_str.as_deref(),
+                        Some("completed" | "expired" | "cancelled" | "rejected")
+                    ) {
                         self.onboarding.pairing.pairing_uri = None;
                         self.onboarding.pairing.qr_svg = None;
                         self.onboarding.pairing.qr_utf8 = None;
+                    }
+                    if state_str.as_deref() == Some("completed") {
                         let _ = self
                             .state
                             .dispatch_action(WebAction::ListMeshPeers, &mut transport);
@@ -3381,5 +3503,485 @@ mod tests {
             NodeCapabilities::default(),
             RpcResponse::ok(RpcId::from(1), json!({})),
         );
+    }
+
+    fn seed_iui_respond_block(model: &mut UiModel, sid: &str, msg_id: &str, card_id: &str) {
+        let src = format!(
+            ":::ui id=\"card-ui\" title=\"Card\"\n---js\nfunction send() {{ respondToCard(\"{card_id}\", \"confirm\"); }}\n---\n<Button label=\"Confirm\" onClick={{send}} />\n:::"
+        );
+        model.state_mut().active_session_id = Some(SessionId::from(sid));
+        model
+            .state_mut()
+            .transcript
+            .push(WebTranscriptItem::AssistantTurn(AssistantTurnView {
+                id: Some(EntryId::from(msg_id)),
+                thought: None,
+                text: src.clone(),
+                streaming: false,
+                usage: None,
+                finish_reason: Some("stop".to_owned()),
+            }));
+        assert!(model.iui.sync_finalized_message(sid, msg_id, &src));
+    }
+
+    #[test]
+    fn iui_respond_to_card_fails_closed_for_unknown_and_approval_and_emits_valid_rpc() {
+        use crate::state::WebCardStatus;
+        use epsilon_proto::ScopeId;
+
+        // (a) Unknown card_id MUST fail closed with zero RPC, error toast, and diagnostic error.
+        let mut model = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        model.state_mut().connection = ConnectionStatus::Connected;
+        seed_iui_respond_block(&mut model, "sess-1", "m-unk", "card-does-not-exist");
+
+        let upd = model.dispatch(UiIntent::IuiDispatchEvent {
+            block_id: "msg:m-unk:b0".to_owned(),
+            handler_name: "send".to_owned(),
+            arg: None,
+        });
+        assert!(
+            !upd.effects.iter().any(|e| matches!(
+                e,
+                UiEffect::RpcCall { method, .. } if method == "card.respond"
+            )),
+            "unknown card_id must emit ZERO card.respond RPC"
+        );
+        assert!(upd.dirty.contains(DirtySections::TOASTS));
+        assert!(upd.dirty.contains(DirtySections::DIAGNOSTICS));
+        assert!(
+            model
+                .toasts_view()
+                .active
+                .as_ref()
+                .is_some_and(|t| t.is_error && t.message.contains("unknown card_id")),
+            "unknown card_id must emit error toast"
+        );
+
+        // (b) Approvals matched via `card_id`, `approval_id`, `item_kind`, or `card_kind`
+        //     MUST ALL fail closed with zero RPC!
+        let approval_cases: Vec<(&str, InboxProjectionItem)> = vec![
+            (
+                "card-via-card-id",
+                InboxProjectionItem {
+                    id: "proj-1".to_owned(),
+                    card_id: Some("card-via-card-id".to_owned()),
+                    tier: InboxTier::Questions,
+                    card_kind: Some("approval".to_owned()),
+                    swarm_id: Some(SwarmId::from("sw-1")),
+                    ..InboxProjectionItem::default()
+                },
+            ),
+            (
+                "appr-via-approval-id",
+                InboxProjectionItem {
+                    id: "proj-2".to_owned(),
+                    approval_id: Some("appr-via-approval-id".to_owned()),
+                    tier: InboxTier::Questions,
+                    swarm_id: Some(SwarmId::from("sw-1")),
+                    ..InboxProjectionItem::default()
+                },
+            ),
+            (
+                "card-via-item-kind",
+                InboxProjectionItem {
+                    id: "card-via-item-kind".to_owned(),
+                    tier: InboxTier::Questions,
+                    item_kind: Some(InboxItemKind::Approval),
+                    swarm_id: Some(SwarmId::from("sw-1")),
+                    ..InboxProjectionItem::default()
+                },
+            ),
+        ];
+        for (idx, (cid, item)) in approval_cases.into_iter().enumerate() {
+            let mut m = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+            m.state_mut().connection = ConnectionStatus::Connected;
+            m.state_mut().inbox_projection.items.push(item);
+            let mid = format!("m-appr-{idx}");
+            seed_iui_respond_block(&mut m, "sess-1", &mid, cid);
+            let u = m.dispatch(UiIntent::IuiDispatchEvent {
+                block_id: format!("msg:{mid}:b0"),
+                handler_name: "send".to_owned(),
+                arg: None,
+            });
+            assert!(
+                !u.effects.iter().any(|e| matches!(
+                    e,
+                    UiEffect::RpcCall { method, .. } if method == "card.respond"
+                )),
+                "approval '{cid}' must fail closed with zero RPC"
+            );
+            assert!(
+                m.toasts_view()
+                    .active
+                    .as_ref()
+                    .is_some_and(|t| t.is_error && t.message.contains("approval")),
+                "approval '{cid}' must report approval-forbidden error toast"
+            );
+        }
+
+        // (c1) Known non-approval card with `swarm_id` emits valid `card.respond` with `from: "user"` + `swarm_id`.
+        let mut m_swarm = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        m_swarm.state_mut().connection = ConnectionStatus::Connected;
+        m_swarm.state_mut().inbox_cards.push(WebCardView {
+            card_id: "q-card-1".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from("sw-alpha")),
+            peer_id: None,
+            node_label: None,
+            author: "worker-1".to_owned(),
+            delegated_by: None,
+            title: "Pick target".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: "Proceed?".to_owned(),
+                choices: Vec::new(),
+                multi_select: false,
+                allow_freeform: true,
+            },
+            response_summary: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+        seed_iui_respond_block(&mut m_swarm, "sess-1", "m-q1", "q-card-1");
+        let u_swarm = m_swarm.dispatch(UiIntent::IuiDispatchEvent {
+            block_id: "msg:m-q1:b0".to_owned(),
+            handler_name: "send".to_owned(),
+            arg: None,
+        });
+        let rpc_params = u_swarm
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                UiEffect::RpcCall { method, params, .. } if method == "card.respond" => {
+                    Some(params)
+                }
+                _ => None,
+            })
+            .expect("known non-approval card with swarm_id must emit card.respond RPC");
+        assert_eq!(rpc_params.get("card_id"), Some(&json!("q-card-1")));
+        assert_eq!(rpc_params.get("from"), Some(&json!("user")));
+        assert_eq!(rpc_params.get("swarm_id"), Some(&json!("sw-alpha")));
+        assert_eq!(rpc_params.get("action"), Some(&json!("confirm")));
+
+        // (c2) Known non-approval projection item with `scope_id` (no `swarm_id`) emits `from: "user"` + `scope_id`.
+        let mut m_scope = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        m_scope.state_mut().connection = ConnectionStatus::Connected;
+        m_scope
+            .state_mut()
+            .inbox_projection
+            .items
+            .push(InboxProjectionItem {
+                id: "proj-q2".to_owned(),
+                card_id: Some("q-card-2".to_owned()),
+                tier: InboxTier::Questions,
+                item_kind: Some(InboxItemKind::Card),
+                card_kind: Some("question".to_owned()),
+                scope_id: Some(ScopeId::new("sess-scope-2").expect("valid scope")),
+                swarm_id: None,
+                ..InboxProjectionItem::default()
+            });
+        seed_iui_respond_block(&mut m_scope, "sess-1", "m-q2", "q-card-2");
+        let u_scope = m_scope.dispatch(UiIntent::IuiDispatchEvent {
+            block_id: "msg:m-q2:b0".to_owned(),
+            handler_name: "send".to_owned(),
+            arg: None,
+        });
+        let scope_params = u_scope
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                UiEffect::RpcCall { method, params, .. } if method == "card.respond" => {
+                    Some(params)
+                }
+                _ => None,
+            })
+            .expect("known non-approval card with scope_id must emit card.respond RPC");
+        assert_eq!(scope_params.get("card_id"), Some(&json!("q-card-2")));
+        assert_eq!(scope_params.get("from"), Some(&json!("user")));
+        assert_eq!(scope_params.get("scope_id"), Some(&json!("sess-scope-2")));
+        assert!(scope_params.get("swarm_id").is_none());
+
+        // (c3) Known non-approval card missing BOTH `swarm_id` and `scope_id` fails closed with zero RPC.
+        let mut m_noscope = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        m_noscope.state_mut().connection = ConnectionStatus::Connected;
+        m_noscope
+            .state_mut()
+            .inbox_projection
+            .items
+            .push(InboxProjectionItem {
+                id: "q-no-scope".to_owned(),
+                card_id: Some("q-no-scope".to_owned()),
+                tier: InboxTier::Questions,
+                item_kind: Some(InboxItemKind::Card),
+                scope_id: None,
+                swarm_id: None,
+                ..InboxProjectionItem::default()
+            });
+        seed_iui_respond_block(&mut m_noscope, "sess-1", "m-q3", "q-no-scope");
+        let u_noscope = m_noscope.dispatch(UiIntent::IuiDispatchEvent {
+            block_id: "msg:m-q3:b0".to_owned(),
+            handler_name: "send".to_owned(),
+            arg: None,
+        });
+        assert!(
+            !u_noscope.effects.iter().any(|e| matches!(
+                e,
+                UiEffect::RpcCall { method, .. } if method == "card.respond"
+            )),
+            "card without swarm_id or scope_id must fail closed with zero RPC"
+        );
+    }
+
+    #[test]
+    fn day1_cos_prompt_queue_dedupes_init_clears_on_error_and_resets_on_disconnect() {
+        // (a) 2 rapid Day-1 prompts queue both in FIFO order & emit only 1 `user_agent.init`.
+        let mut model = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        model.state_mut().connection = ConnectionStatus::Connected;
+
+        let u1 = model.dispatch(UiIntent::Ui(UiEvent::SubmitPrompt {
+            text: "First Day-1 prompt".to_owned(),
+            mode: PromptMode::Normal,
+        }));
+        let init_id = u1
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                UiEffect::RpcCall { id, method, .. } if method == "user_agent.init" => Some(*id),
+                _ => None,
+            })
+            .expect("first Day-1 prompt must emit user_agent.init");
+
+        let u2 = model.dispatch(UiIntent::Ui(UiEvent::SubmitPrompt {
+            text: "Second Day-1 prompt".to_owned(),
+            mode: PromptMode::Normal,
+        }));
+        assert!(
+            !u2.effects.iter().any(|e| matches!(
+                e,
+                UiEffect::RpcCall { method, .. } if method == "user_agent.init"
+            )),
+            "second Day-1 prompt while user_agent.init is in-flight must NOT emit duplicate init"
+        );
+        assert_eq!(model.state().pending_cos_prompts.len(), 2);
+
+        // Responding to `user_agent.init` drains BOTH prompts in FIFO order!
+        let ua_rec = UserAgentRecord {
+            session_id: SessionId::from("ua-sess-1"),
+            placement: epsilon_proto::UserAgentPlacement::Pinned {
+                server_id: "local".to_owned(),
+            },
+            epoch: 1,
+            home_dir: "/tmp/ua".to_owned(),
+            model: ModelConfig::new("gemini-2.5-pro"),
+            created_at_ms: 1_700_000_000_001,
+            updated_at_ms: 1_700_000_000_001,
+        };
+        let ua_resp = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Response(RpcResponse::ok(
+                RpcId::from(init_id),
+                json!({ "user_agent": ua_rec }),
+            )),
+        });
+        let sent_prompts: Vec<&str> = ua_resp
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                UiEffect::RpcCall { method, params, .. } if method == "session.prompt" => {
+                    params.get("text").and_then(Value::as_str)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent_prompts,
+            vec!["First Day-1 prompt", "Second Day-1 prompt"],
+            "queued Day-1 prompts must drain in exact FIFO order"
+        );
+        assert!(model.state().pending_cos_prompts.is_empty());
+
+        // (b1) `user_agent.init` RPC error clears `pending_cos_prompts`.
+        let mut m_err = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        m_err.state_mut().connection = ConnectionStatus::Connected;
+        let ue = m_err.dispatch(UiIntent::Ui(UiEvent::SubmitPrompt {
+            text: "Will fail init".to_owned(),
+            mode: PromptMode::Normal,
+        }));
+        let err_init_id = ue
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                UiEffect::RpcCall { id, method, .. } if method == "user_agent.init" => Some(*id),
+                _ => None,
+            })
+            .expect("user_agent.init id");
+        assert_eq!(m_err.state().pending_cos_prompts.len(), 1);
+        let _ = m_err.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Response(RpcResponse::err(
+                RpcId::from(err_init_id),
+                epsilon_proto::RpcError::new(-32000, "provider unconfigured"),
+            )),
+        });
+        assert!(
+            m_err.state().pending_cos_prompts.is_empty(),
+            "user_agent.init RPC error must clear pending_cos_prompts"
+        );
+
+        // (b2) `user_agent.init` returning `user_agent: null` (`rec == None`) clears `pending_cos_prompts`.
+        let mut m_none = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        m_none.state_mut().connection = ConnectionStatus::Connected;
+        let un = m_none.dispatch(UiIntent::LaunchChiefOfStaff {
+            initial_prompt: Some("Stale prompt".to_owned()),
+        });
+        let none_init_id = un
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                UiEffect::RpcCall { id, method, .. } if method == "user_agent.init" => Some(*id),
+                _ => None,
+            })
+            .expect("user_agent.init id");
+        assert_eq!(m_none.state().pending_cos_prompts.len(), 1);
+        let _ = m_none.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Response(RpcResponse::ok(
+                RpcId::from(none_init_id),
+                json!({ "user_agent": null }),
+            )),
+        });
+        assert!(
+            m_none.state().pending_cos_prompts.is_empty(),
+            "rec == None in apply_user_agent_payload must clear pending_cos_prompts"
+        );
+
+        // (c) Local disconnect clears `pending_cos_prompts`, `reload_in_flight`, `pairing.in_flight`,
+        //     and stale local `pending_model_rpcs`, and lets reconnect dispatch a fresh init.
+        let mut m_disc = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        m_disc.state_mut().connection = ConnectionStatus::Connected;
+        let _ = m_disc.dispatch(UiIntent::Ui(UiEvent::SubmitPrompt {
+            text: "Before disconnect".to_owned(),
+            mode: PromptMode::Normal,
+        }));
+        let _ = m_disc.dispatch(UiIntent::ReloadDaemonConfig);
+        let _ = m_disc.dispatch(UiIntent::StartMobilePairingV3 {
+            label: Some("iPhone".to_owned()),
+            include_qr_svg: true,
+            include_qr_utf8: true,
+        });
+        assert_eq!(m_disc.state().pending_cos_prompts.len(), 1);
+        assert!(m_disc.onboarding_view().readiness.reload_in_flight);
+        assert!(m_disc.onboarding_view().pairing.in_flight);
+        assert!(!m_disc.pending_model_rpcs.is_empty());
+
+        let _ = m_disc.apply_wire(UiWireInput::ConnectionChanged {
+            peer_id: None,
+            status: ConnectionStatus::Disconnected {
+                reason: "daemon restarted".to_owned(),
+            },
+        });
+        assert!(m_disc.state().pending_cos_prompts.is_empty());
+        assert!(!m_disc.onboarding_view().readiness.reload_in_flight);
+        assert!(!m_disc.onboarding_view().pairing.in_flight);
+        assert!(m_disc.pending_model_rpcs.is_empty());
+
+        // After reconnect, a new Day-1 prompt can emit a fresh `user_agent.init`!
+        let _ = m_disc.apply_wire(UiWireInput::ConnectionChanged {
+            peer_id: None,
+            status: ConnectionStatus::Connected,
+        });
+        let after_reconn = m_disc.dispatch(UiIntent::Ui(UiEvent::SubmitPrompt {
+            text: "After reconnect".to_owned(),
+            mode: PromptMode::Normal,
+        }));
+        assert!(
+            after_reconn.effects.iter().any(|e| matches!(
+                e,
+                UiEffect::RpcCall { method, .. } if method == "user_agent.init"
+            )),
+            "fresh Day-1 prompt after reconnect must emit user_agent.init"
+        );
+    }
+
+    #[test]
+    fn poll_mobile_pairing_v3_clears_sensitive_uri_and_qr_on_all_terminal_states() {
+        for terminal_state in ["completed", "expired", "cancelled", "rejected"] {
+            let mut model = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+            model.state_mut().connection = ConnectionStatus::Connected;
+            let start = model.dispatch(UiIntent::StartMobilePairingV3 {
+                label: Some("iPhone".to_owned()),
+                include_qr_svg: true,
+                include_qr_utf8: true,
+            });
+            let start_id = start
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    UiEffect::RpcCall { id, method, .. } if method == "mesh.pair.start" => {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .expect("mesh.pair.start id");
+            let _ = model.apply_wire(UiWireInput::ServerFrame {
+                peer_id: None,
+                frame: ServerFrame::Response(RpcResponse::ok(
+                    RpcId::from(start_id),
+                    json!({
+                        "session_id": "pair-term-1",
+                        "pairing_uri": "epsilon-pair://v3#secret-payload",
+                        "qr_svg": "<svg>qr</svg>",
+                        "qr_utf8": "██",
+                        "host_peer_id": "peer-host",
+                        "expires_at_ms": 1_700_000_300_000u64,
+                        "state": "waiting",
+                        "sas_code": "123456"
+                    }),
+                )),
+            });
+            assert!(model.onboarding_view().pairing.pairing_uri.is_some());
+            assert!(model.onboarding_view().pairing.qr_svg.is_some());
+            assert!(model.onboarding_view().pairing.qr_utf8.is_some());
+
+            let poll = model.dispatch(UiIntent::PollMobilePairingV3 {
+                session_id: "pair-term-1".to_owned(),
+            });
+            let poll_id = poll
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    UiEffect::RpcCall { id, method, .. } if method == "mesh.pair.status" => {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .expect("mesh.pair.status id");
+            let _ = model.apply_wire(UiWireInput::ServerFrame {
+                peer_id: None,
+                frame: ServerFrame::Response(RpcResponse::ok(
+                    RpcId::from(poll_id),
+                    json!({
+                        "session_id": "pair-term-1",
+                        "state": terminal_state,
+                        "sas_code": "123456"
+                    }),
+                )),
+            });
+            let p = model.onboarding_view().pairing;
+            assert_eq!(p.state.as_deref(), Some(terminal_state));
+            assert!(
+                p.pairing_uri.is_none(),
+                "pairing_uri must be cleared on terminal state '{terminal_state}'"
+            );
+            assert!(
+                p.qr_svg.is_none(),
+                "qr_svg must be cleared on terminal state '{terminal_state}'"
+            );
+            assert!(
+                p.qr_utf8.is_none(),
+                "qr_utf8 must be cleared on terminal state '{terminal_state}'"
+            );
+        }
     }
 }

@@ -5,8 +5,8 @@
 //! - `#![forbid(unsafe_code)]`
 //! - ADR 0011 compile-time determinism lints (`clippy.toml` banning `HashMap`, `HashSet`,
 //!   wall clocks, and ambient RNG)
-//! - Dependencies strictly `epsilon-proto`, `serde`, and `serde_json` (zero I/O, zero async,
-//!   zero DOM/HTML/SwiftUI/ratatui, zero secret crypto material).
+//! - Dependencies strictly `epsilon-proto`, `epsilon-iui`, `serde`, and `serde_json` (zero I/O,
+//!   zero async, zero DOM/HTML/SwiftUI/ratatui, zero secret crypto material).
 
 #![forbid(unsafe_code)]
 

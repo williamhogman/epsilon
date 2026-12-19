@@ -283,7 +283,7 @@ pub fn derive_onboarding_view(
         }
     };
 
-    let onboarding_complete = ob.dismissed || stage3_done;
+    let onboarding_complete = stage3_done;
     let visible =
         state.active_modal == ActiveModal::Onboarding || (!ob.dismissed && !onboarding_complete);
 
@@ -783,5 +783,28 @@ mod tests {
         assert_eq!(s3.stage, OnboardingStage::Stage3PairAndLaunch);
         assert_eq!(s3.empty_state.kind, EmptyStateKind::InboxAllClear);
         assert_eq!(s3.empty_state.title, "All clear");
+    }
+
+    #[test]
+    fn dismissing_in_early_stage_hides_panel_without_claiming_onboarding_complete() {
+        let mut state = WebUiState::new();
+        state.connection = ConnectionStatus::Connected;
+        state.daemon_info = Some(DaemonInfoSnapshot {
+            default_model: "gemini-2.5-pro".to_owned(),
+            model_configured: false,
+            ..DaemonInfoSnapshot::default()
+        });
+        let ob = OnboardingState {
+            dismissed: true,
+            ..OnboardingState::default()
+        };
+        let view = derive_onboarding_view(&state, SurfaceCapabilities::macos(), &ob);
+        assert_eq!(view.stage, OnboardingStage::Stage1ProviderSetup);
+        assert!(view.dismissed);
+        assert!(!view.visible);
+        assert!(
+            !view.onboarding_complete,
+            "dismissing in Stage 1 must NOT falsely claim onboarding_complete == true"
+        );
     }
 }

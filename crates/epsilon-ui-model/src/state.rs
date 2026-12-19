@@ -531,6 +531,8 @@ pub const SESSION_OPEN_TAIL_LIMIT: usize = 32;
 const SESSION_CACHE_CAPACITY: usize = 24;
 /// Maximum concurrent hover/idle prefetches in flight (`NET-3`).
 const MAX_CONCURRENT_PREFETCHES: usize = 2;
+/// Hard bound on Day-1 Chief-of-Staff prompts queued while `user_agent.init` is in flight.
+pub(crate) const MAX_PENDING_COS_PROMPTS: usize = 16;
 
 /// Cached per-session transcript state for `<16ms` instant Frame-0 warm switches (`NET-2`).
 #[derive(Debug, Clone)]
@@ -1183,8 +1185,8 @@ pub struct WebUiState {
     next_rpc_id: u64,
     pending_requests: BTreeMap<RpcId, PendingRequest>,
     pending_followups: Vec<WebAction>,
-    /// Prompt queued on Day-1 (when `active_session_id` is None) while Chief of Staff initializes.
-    pub(crate) pending_cos_prompt: Option<(String, PromptMode)>,
+    /// Bounded FIFO queue of prompts submitted on Day-1 while Chief of Staff initializes.
+    pub(crate) pending_cos_prompts: VecDeque<(String, PromptMode)>,
     rendered_entry_ids: BTreeSet<EntryId>,
     initial_remote_gateway_refreshed: bool,
     /// Total entries reported by the daemon for the active session (even when tail-paginated).
@@ -1360,7 +1362,7 @@ impl WebUiState {
             next_rpc_id: 1,
             pending_requests: BTreeMap::new(),
             pending_followups: Vec::new(),
-            pending_cos_prompt: None,
+            pending_cos_prompts: VecDeque::new(),
             rendered_entry_ids: BTreeSet::new(),
             initial_remote_gateway_refreshed: false,
             session_total_entries: 0,
@@ -2783,20 +2785,22 @@ impl WebUiState {
                             transport,
                         );
                     } else {
-                        self.pending_cos_prompt = Some((trimmed.to_owned(), mode));
+                        self.enqueue_pending_cos_prompt(trimmed.to_owned(), mode);
                         self.active_view = WebView::Transcript;
-                        let server_id = self
-                            .local_peer_id
-                            .as_ref()
-                            .map(|p| p.as_str().to_owned())
-                            .unwrap_or_else(|| "local".to_owned());
-                        let _ = self.dispatch_action(
-                            WebAction::UserAgentInit {
-                                server_id,
-                                model: None,
-                            },
-                            transport,
-                        );
+                        if !self.has_in_flight_user_agent_init() {
+                            let server_id = self
+                                .local_peer_id
+                                .as_ref()
+                                .map(|p| p.as_str().to_owned())
+                                .unwrap_or_else(|| "local".to_owned());
+                            let _ = self.dispatch_action(
+                                WebAction::UserAgentInit {
+                                    server_id,
+                                    model: None,
+                                },
+                                transport,
+                            );
+                        }
                     }
                 }
             }
@@ -4017,6 +4021,9 @@ impl WebUiState {
                     self.needs_resubscribe = true;
                     self.subscribed_scopes.clear();
                 }
+                if matches!(status, ConnectionStatus::Disconnected { .. }) {
+                    self.on_local_disconnect();
+                }
                 if matches!(status, ConnectionStatus::Connected)
                     && (was_reconnecting || self.needs_resubscribe)
                 {
@@ -4250,6 +4257,9 @@ impl WebUiState {
                 transport.enqueue_request(req)?;
             }
             WebAction::UserAgentInit { server_id, model } => {
+                if self.has_in_flight_user_agent_init() {
+                    return Ok(());
+                }
                 let mut params = json!({ "server_id": server_id });
                 if let Some(m) = model
                     && let Some(obj) = params.as_object_mut()
@@ -6111,6 +6121,7 @@ impl WebUiState {
                         }
                     }
                     Some(PendingRequest::UserAgentInit) => {
+                        self.pending_cos_prompts.clear();
                         self.session_loading = false;
                         self.pending_session_title = None;
                         err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
@@ -7208,7 +7219,10 @@ impl WebUiState {
         if let Some(div) = parse_divergent_branch_notice(val) {
             self.divergent_branch = Some(div);
         }
-        let should_focus = focus_session || self.pending_cos_prompt.is_some();
+        if rec.is_none() {
+            self.pending_cos_prompts.clear();
+        }
+        let should_focus = focus_session || !self.pending_cos_prompts.is_empty();
         if should_focus && let Some(ref ua) = rec {
             let meta = SessionMeta {
                 session_id: ua.session_id.clone(),
@@ -7228,7 +7242,7 @@ impl WebUiState {
             self.pending_followups.push(WebAction::OpenSession {
                 session_id: ua.session_id.clone(),
             });
-            if let Some((text, mode)) = self.pending_cos_prompt.take() {
+            while let Some((text, mode)) = self.pending_cos_prompts.pop_front() {
                 self.pending_followups.push(WebAction::SendPrompt {
                     session_id: ua.session_id.clone(),
                     text,
@@ -7237,6 +7251,29 @@ impl WebUiState {
             }
         }
         self.user_agent = rec;
+    }
+
+    pub(crate) fn enqueue_pending_cos_prompt(&mut self, text: String, mode: PromptMode) -> bool {
+        if self.pending_cos_prompts.len() >= MAX_PENDING_COS_PROMPTS {
+            self.set_error_banner(format!(
+                "Too many queued Chief of Staff prompts (limit {MAX_PENDING_COS_PROMPTS})."
+            ));
+            return false;
+        }
+        self.pending_cos_prompts.push_back((text, mode));
+        true
+    }
+
+    pub(crate) fn has_in_flight_user_agent_init(&self) -> bool {
+        self.pending_requests
+            .values()
+            .any(|req| matches!(req, PendingRequest::UserAgentInit))
+    }
+
+    pub(crate) fn on_local_disconnect(&mut self) {
+        self.pending_cos_prompts.clear();
+        self.pending_requests
+            .retain(|_, req| !matches!(req, PendingRequest::UserAgentInit));
     }
 
     fn apply_models_list_payload(&mut self, val: &Value) {

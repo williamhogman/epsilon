@@ -522,6 +522,71 @@ struct UiModelLiveFFITests {
         #expect(tail.turn?.text == "Hello world!")
     }
 
+    @Test("HotPatchKind rawValue 6 maps to .iuiPatch and live streaming drains IUI patches")
+    func hotPatchKindIuiPatchDiscriminantAndLiveDrain() throws {
+        #expect(HotPatchKind(rawValue: 1) == .assistantText)
+        #expect(HotPatchKind(rawValue: 2) == .assistantThought)
+        #expect(HotPatchKind(rawValue: 3) == .bashStdout)
+        #expect(HotPatchKind(rawValue: 4) == .bashStderr)
+        #expect(HotPatchKind(rawValue: 5) == .resetDraft)
+        #expect(HotPatchKind(rawValue: 6) == .iuiPatch)
+        #expect(HotPatchKind.iuiPatch.rawValue == 6)
+
+        let model = try UiModelFFIBridge(capabilities: .macOS(), nowMs: 1_700_000_000_000)
+        let openUpdate = try model.dispatchUiEvent(.object([
+            "type": .string("open_session"),
+            "session_id": .string("sess-iui"),
+        ]))
+        guard let openReqId = openUpdate.effects.first(where: { $0.method == "session.open" })?.id else {
+            Issue.record("Expected session.open effect")
+            return
+        }
+        _ = try model.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("response"),
+                "id": .uint(openReqId),
+                "result": .object([
+                    "session": .object([
+                        "session_id": .string("sess-iui"),
+                        "title": .string("IUI Hot Patch Test"),
+                        "workspace_path": .string("/tmp"),
+                        "state": .string("idle"),
+                    ]),
+                    "entries": .array([]),
+                ]),
+            ]),
+        ]))
+        _ = try model.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("event"),
+                "seq": .uint(1),
+                "scope": .object(["kind": .string("session"), "id": .string("sess-iui")]),
+                "event": .object([
+                    "type": .string("turn_started"),
+                    "session_id": .string("sess-iui"),
+                ]),
+            ]),
+        ]))
+        let iuiUpdate = try model.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("event"),
+                "seq": .uint(2),
+                "scope": .object(["kind": .string("session"), "id": .string("sess-iui")]),
+                "event": .object([
+                    "type": .string("turn_text_delta"),
+                    "session_id": .string("sess-iui"),
+                    "delta": .string(":::ui id=\"live\" title=\"Live\"\n<Metric label=\"CPU\" value=\"42%\" />\n:::"),
+                ]),
+            ]),
+        ]))
+        #expect(iuiUpdate.dirty.contains(.iui))
+        let drained = model.drainHotPatches()
+        #expect(drained.contains(where: { $0.kind == .iuiPatch && $0.targetId == "stream:sess-iui:b0" }))
+    }
+
     @Test("Full-duplex Voice state machine transitions through live Rust C-ABI")
     func duplexVoiceStateTransitions() throws {
         let model = try UiModelFFIBridge(capabilities: .iOS(), nowMs: 1_700_000_000_000)

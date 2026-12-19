@@ -714,6 +714,9 @@ final class ChatThreadState {
                 streaming.appendBashOutput(callId: patch.targetId, channel: "stderr", chunk: patch.chunk)
             case .resetDraft:
                 streaming.resetToIdle()
+            case .iuiPatch:
+                // Rendered IUI trees are pulled authoritatively via `DirtySections.iui` (`readIui()`).
+                break
             }
         }
     }

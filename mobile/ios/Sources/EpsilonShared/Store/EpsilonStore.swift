@@ -1144,6 +1144,9 @@ public final class EpsilonStore {
             case .resetDraft:
                 streamingAssistantText = ""
                 streamingThoughtText = ""
+            case .iuiPatch:
+                // Rendered IUI trees are pulled authoritatively via `DirtySections.iui` (`readIui()`).
+                isSessionStreaming = true
             }
         }
         return true

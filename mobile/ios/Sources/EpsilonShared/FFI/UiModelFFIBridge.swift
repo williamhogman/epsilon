@@ -43,6 +43,7 @@ public enum HotPatchKind: UInt32, Sendable, Equatable, Hashable {
     case bashStdout = 3
     case bashStderr = 4
     case resetDraft = 5
+    case iuiPatch = 6
 }
 
 /// Copied, Swift-owned 60fps streaming delta chunk drained from Rust's zero-JSON binary arena.
