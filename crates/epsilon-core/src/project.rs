@@ -546,7 +546,7 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
             skills_paths: req
                 .skills_paths
                 .into_iter()
-                .map(|p| normalize_posix_path(p.trim()))
+                .map(|p| normalize_project_skill_path(&p))
                 .filter(|p| !p.is_empty())
                 .collect(),
             reflection_policy: req.reflection_policy.unwrap_or_default(),
@@ -652,7 +652,7 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
         if let Some(skills) = req.skills_paths {
             record.skills_paths = skills
                 .into_iter()
-                .map(|p| normalize_posix_path(p.trim()))
+                .map(|p| normalize_project_skill_path(&p))
                 .filter(|p| !p.is_empty())
                 .collect();
         }
@@ -708,6 +708,18 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
         let json = serde_json::to_string_pretty(record)
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
         self.fs.write_bytes(path, json.as_bytes()).await
+    }
+}
+
+fn normalize_project_skill_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('/') {
+        normalize_posix_path(trimmed)
+    } else {
+        trimmed.trim_end_matches('/').to_owned()
     }
 }
 

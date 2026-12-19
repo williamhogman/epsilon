@@ -250,6 +250,9 @@ pub(super) async fn run_swarm_command(
                     Some(resolved)
                 }
             };
+            if workspace == CliWorkspaceMode::Inherit && !is_remote {
+                warn_if_inherit_git_tree_dirty(resolved_workspace_dir.as_deref());
+            }
             let mut params = json!({
                 "swarm_id": swarm_id,
                 "requester": requester_name,
@@ -1025,6 +1028,35 @@ pub fn format_swarm_tree(root: &SwarmTreeNode) -> String {
 // Project commands (ADR 0014, [D58], [D62])
 // -----------------------------------------------------------------------------
 
+/// Inspect a local workspace directory via `git status --porcelain` and warn on stderr when
+/// spawning a worker with `--workspace inherit` against a dirty git working tree.
+pub(super) fn warn_if_inherit_git_tree_dirty(workspace_dir: Option<&str>) {
+    let target = match workspace_dir {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(_) => return,
+        },
+    };
+    if is_git_working_tree_dirty(&target) {
+        eprintln!(
+            "warning: git working tree at '{}' has uncommitted changes; `--workspace inherit` shares this checkout with the worker. Pass `--workspace worktree` for an isolated worktree.",
+            target.display()
+        );
+    }
+}
+
+pub(super) fn is_git_working_tree_dirty(dir: &std::path::Path) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| !String::from_utf8_lossy(&out.stdout).trim().is_empty())
+}
+
 pub(super) async fn run_project_command(
     client: &RpcClient,
     is_remote: bool,
@@ -1032,6 +1064,106 @@ pub(super) async fn run_project_command(
 ) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
+        ProjectCommands::Add {
+            path,
+            slug,
+            remote,
+            title,
+            model,
+            max_tokens,
+            mcp_config,
+            skills_paths,
+            reflect,
+            direnv,
+        } => {
+            if is_remote {
+                return Err(CliError::Usage(
+                    "`epsilon project add` auto-detects a local repository; for remote nodes use `epsilon project create <slug> --repo <remote-path>`"
+                        .to_owned(),
+                ));
+            }
+            let parsed_reflect = reflect
+                .as_deref()
+                .map(|r| ReflectionPolicy::from_str(r).map_err(CliError::Usage))
+                .transpose()?;
+            let repo_info = super::setup::detect_repo_info(path.as_deref())?;
+            let cfg_path = std::path::Path::new(&repo_info.repo_root)
+                .join(epsilon_core::PROJECT_CONFIG_FILENAME);
+            let parsed_cfg = if cfg_path.is_file() {
+                let raw = std::fs::read_to_string(&cfg_path)?;
+                Some(epsilon_core::parse_project_config(&raw)?)
+            } else {
+                None
+            };
+
+            let effective_slug = slug
+                .or_else(|| parsed_cfg.as_ref().and_then(|c| c.project.slug.clone()))
+                .unwrap_or(repo_info.derived_slug);
+            let effective_title = title
+                .or_else(|| parsed_cfg.as_ref().and_then(|c| c.project.name.clone()))
+                .unwrap_or(repo_info.derived_title);
+            let effective_remote = remote.or(repo_info.origin_remote);
+            let effective_model = model.or_else(|| {
+                parsed_cfg
+                    .as_ref()
+                    .and_then(|c| c.project.default_model.clone())
+            });
+            let effective_max_tokens =
+                max_tokens.or_else(|| parsed_cfg.as_ref().and_then(|c| c.budget.max_tokens));
+            let effective_mcp =
+                mcp_config.or_else(|| parsed_cfg.as_ref().and_then(|c| c.mcp.config_path.clone()));
+            let effective_skills = if !skills_paths.is_empty() {
+                skills_paths
+            } else {
+                parsed_cfg
+                    .as_ref()
+                    .map(|c| c.skills.paths.clone())
+                    .unwrap_or_default()
+            };
+
+            let mut params = json!({
+                "slug": effective_slug,
+                "repo_path": repo_info.repo_root,
+                "title": effective_title,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(r) = effective_remote {
+                    obj.insert("canonical_git_remote".to_owned(), Value::String(r));
+                }
+                if let Some(m) = effective_model {
+                    obj.insert("default_model".to_owned(), Value::String(m));
+                }
+                if let Some(v) = effective_max_tokens {
+                    obj.insert("max_total_tokens".to_owned(), json!(v));
+                }
+                if let Some(mcp) = effective_mcp {
+                    obj.insert("mcp_config_path".to_owned(), Value::String(mcp));
+                }
+                if !effective_skills.is_empty() {
+                    obj.insert("skills_paths".to_owned(), json!(effective_skills));
+                }
+                if let Some(policy) = parsed_reflect {
+                    obj.insert("reflection_policy".to_owned(), json!(policy));
+                }
+                if let Some(mode) = direnv {
+                    obj.insert("direnv_mode".to_owned(), json!(mode));
+                }
+            }
+            let val = client.call("project.create", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(proj) = val
+                .get("project")
+                .and_then(|v| serde_json::from_value::<ProjectRecord>(v.clone()).ok())
+            {
+                println!(
+                    "added project {} ({}) repo={}",
+                    proj.slug, proj.title, proj.repo_path
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
         ProjectCommands::Create {
             slug,
             repo,
@@ -1112,6 +1244,12 @@ pub(super) async fn run_project_command(
             remote,
             title,
             model,
+            max_tokens,
+            clear_budget,
+            mcp_config,
+            clear_mcp_config,
+            skills_paths,
+            clear_skills_paths,
             reflect,
             direnv,
             clear_direnv,
@@ -1138,6 +1276,21 @@ pub(super) async fn run_project_command(
                 }
                 if let Some(m) = model {
                     obj.insert("default_model".to_owned(), Value::String(m));
+                }
+                if clear_budget {
+                    obj.insert("clear_budget".to_owned(), json!(true));
+                } else if let Some(max_tok) = max_tokens {
+                    obj.insert("max_total_tokens".to_owned(), json!(max_tok));
+                }
+                if clear_mcp_config {
+                    obj.insert("mcp_config_path".to_owned(), Value::Null);
+                } else if let Some(mcp) = mcp_config {
+                    obj.insert("mcp_config_path".to_owned(), Value::String(mcp));
+                }
+                if clear_skills_paths {
+                    obj.insert("skills_paths".to_owned(), json!([]));
+                } else if !skills_paths.is_empty() {
+                    obj.insert("skills_paths".to_owned(), json!(skills_paths));
                 }
                 if let Some(policy) = parsed_reflect {
                     obj.insert("reflection_policy".to_owned(), json!(policy));

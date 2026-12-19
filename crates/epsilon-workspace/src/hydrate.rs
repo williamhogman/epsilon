@@ -343,6 +343,15 @@ async fn read_repo_config_file(
 async fn load_worktree_config(
     canonical_main: &Path,
 ) -> CoreResult<Option<WorktreeHydrationConfig>> {
+    let project_toml_path = canonical_main.join(epsilon_core::PROJECT_CONFIG_FILENAME);
+    if let Some(raw) = read_repo_config_file(canonical_main, &project_toml_path).await? {
+        let cfg = epsilon_core::parse_project_config(&raw)?;
+        return Ok(Some(WorktreeHydrationConfig {
+            copy: cfg.workspace.copy,
+            symlink: cfg.workspace.symlink,
+            setup: cfg.workspace.setup,
+        }));
+    }
     let toml_path = canonical_main.join(WORKTREE_TOML_REL_PATH);
     if let Some(raw) = read_repo_config_file(canonical_main, &toml_path).await? {
         return parse_worktree_toml(&raw).map(Some);

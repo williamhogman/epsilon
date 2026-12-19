@@ -467,6 +467,14 @@ pub(super) struct ProjectUpdateParams {
     pub(super) default_model: Option<Option<ModelInput>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub(super) token_budget: Option<Option<TokenBudget>>,
+    #[serde(default)]
+    pub(super) max_total_tokens: Option<u64>,
+    #[serde(default)]
+    pub(super) max_prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub(super) max_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub(super) clear_budget: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub(super) mcp_config_path: Option<Option<String>>,
     #[serde(default)]

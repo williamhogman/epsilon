@@ -430,3 +430,235 @@ async fn wave2_cli_project_swarm_tree_recursive_kill_and_user_agent_e2e() {
     let _ = daemon_child.wait().await;
     let _ = stop_mock.send(());
 }
+
+#[tokio::test]
+async fn onboarding_init_doctor_non_tty_cos_and_project_add_update_e2e() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home-fresh");
+    let sock = home.join("daemon.sock");
+    let repo = dir.path().join("my-service");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+
+    // Initialize a local git repo with an origin remote.
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .expect("git init")
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "git@example.com:acme/my-service.git"
+            ])
+            .status()
+            .expect("git remote add")
+            .success()
+    );
+
+    // 1. Bare `epsilon` in a non-TTY subprocess MUST fail fast without auto-starting daemon!
+    let bare = TokioCommand::new(epsilon_bin())
+        .arg("--home")
+        .arg(&home)
+        .arg("--sock")
+        .arg(&sock)
+        .env_remove("EPSILON_SOCK")
+        .env_remove("EPSILON_HOME")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run bare epsilon");
+    assert!(!bare.status.success(), "bare epsilon in non-TTY must fail");
+    assert!(
+        !sock.exists(),
+        "non-TTY bare epsilon must NOT auto-start daemon"
+    );
+    let bare_err = String::from_utf8_lossy(&bare.stderr);
+    assert!(
+        bare_err.contains("epsilon doctor") && bare_err.contains("epsilon cos"),
+        "expected actionable non-TTY hint, got: {bare_err}"
+    );
+
+    // 2. `epsilon doctor --json` when daemon is stopped MUST remain strictly read-only!
+    let mut doc_cmd = TokioCommand::new(epsilon_bin());
+    for var in HERMETIC_STRIP_ENV_VARS {
+        doc_cmd.env_remove(var);
+    }
+    let doc = doc_cmd
+        .arg("--home")
+        .arg(&home)
+        .arg("--sock")
+        .arg(&sock)
+        .args(["doctor", "--json"])
+        .output()
+        .await
+        .expect("run doctor");
+    assert!(
+        !sock.exists(),
+        "epsilon doctor must NEVER auto-start daemon"
+    );
+    assert!(
+        !home.exists(),
+        "epsilon doctor must NEVER create home directory"
+    );
+    let doc_json: Value =
+        serde_json::from_slice(&doc.stdout).expect("doctor --json must emit valid JSON");
+    assert!(doc_json["checks"].as_array().unwrap().len() >= 6);
+
+    // 3. `epsilon init` scaffolds valid `epsilon.toml` with NO starter budget.
+    let init_out = TokioCommand::new(epsilon_bin())
+        .args(["init", repo.to_str().unwrap(), "--json"])
+        .output()
+        .await
+        .expect("run init");
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let toml_path = repo.join("epsilon.toml");
+    let raw_toml = std::fs::read_to_string(&toml_path).expect("read epsilon.toml");
+    assert!(raw_toml.contains("schema_version = 1"));
+    assert!(raw_toml.contains("default_mode = \"worktree\""));
+    assert!(!raw_toml.contains("[budget]"));
+
+    // Add explicit [mcp] and [skills] sections to verify `project add` auto-wires them.
+    std::fs::write(
+        &toml_path,
+        format!(
+            "{raw_toml}\n[mcp]\nconfig_path = \".epsilon/mcp.json\"\n\n[skills]\npaths = [\"skills\"]\n"
+        )
+        .replace(
+            "[mcp]\n# config_path = \".epsilon/mcp.json\"\n\n[skills]\n# paths = [\"skills\"]\n",
+            "",
+        ),
+    )
+    .expect("update epsilon.toml");
+
+    // Start a real daemon to test `project add`, `project update`, `cos`, and `daemon status`.
+    let (mock_url, stop_mock) = start_loopback_gemini_sse_mock("ok").await;
+    let mut daemon_cmd = TokioCommand::new(epsilon_bin());
+    for var in HERMETIC_STRIP_ENV_VARS {
+        daemon_cmd.env_remove(var);
+    }
+    daemon_cmd.env("EPSILON_IROH_RELAY", "local");
+    daemon_cmd
+        .env("GEMINI_API_KEY", "test-fake-key-no-live-calls")
+        .env("GEMINI_API_BASE_URL", &mock_url)
+        .arg("--home")
+        .arg(&home)
+        .arg("--sock")
+        .arg(&sock)
+        .arg("daemon")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut daemon_child = daemon_cmd.spawn().expect("spawn daemon");
+    let stdout = daemon_child.stdout.take().expect("daemon stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    tokio::time::timeout(DAEMON_READINESS_TIMEOUT, reader.read_line(&mut ready_line))
+        .await
+        .expect("daemon readiness timeout")
+        .expect("read readiness line");
+    assert!(
+        ready_line.contains("listening"),
+        "unexpected readiness line: {ready_line}"
+    );
+
+    // 4. `epsilon daemon status` must print the real default_model (never `-`).
+    let dstatus = run_epsilon(&home, &sock, &["daemon", "status"]).await;
+    assert!(dstatus.status.success());
+    let dstatus_txt = String::from_utf8_lossy(&dstatus.stdout);
+    assert!(
+        !dstatus_txt.contains("default_model:   -"),
+        "daemon status printed placeholder '-':\n{dstatus_txt}"
+    );
+    assert!(
+        dstatus_txt.contains("model_configured:"),
+        "expected model_configured line:\n{dstatus_txt}"
+    );
+
+    // 5. `epsilon project add <repo>` auto-detects git root, slug, origin remote, and epsilon.toml!
+    let padd = run_epsilon(
+        &home,
+        &sock,
+        &["project", "add", repo.to_str().unwrap(), "--json"],
+    )
+    .await;
+    assert!(
+        padd.status.success(),
+        "project add failed: {}",
+        String::from_utf8_lossy(&padd.stderr)
+    );
+    let padd_json: Value = serde_json::from_slice(&padd.stdout).expect("project add json");
+    assert_eq!(padd_json["project"]["slug"], "my-service");
+    assert_eq!(
+        padd_json["project"]["canonical_git_remote"],
+        "example.com/acme/my-service"
+    );
+    assert_eq!(padd_json["project"]["mcp_config_path"], ".epsilon/mcp.json");
+    assert_eq!(padd_json["project"]["skills_paths"], json!(["skills"]));
+    assert!(
+        padd_json["project"]["token_budget"].is_null(),
+        "project add must NOT set a default starter budget"
+    );
+
+    // 6. `epsilon project update` wires `--max-tokens`, `--mcp-config`, and `--skills-path`!
+    let pupd = run_epsilon(
+        &home,
+        &sock,
+        &[
+            "project",
+            "update",
+            "my-service",
+            "--max-tokens",
+            "123456",
+            "--mcp-config",
+            ".epsilon/custom-mcp.json",
+            "--skills-path",
+            "skills",
+            "--skills-path",
+            "ops/skills",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        pupd.status.success(),
+        "project update failed: {}",
+        String::from_utf8_lossy(&pupd.stderr)
+    );
+    let pupd_json: Value = serde_json::from_slice(&pupd.stdout).expect("project update json");
+    assert_eq!(
+        pupd_json["project"]["token_budget"]["max_total_tokens"],
+        123_456
+    );
+    assert_eq!(
+        pupd_json["project"]["mcp_config_path"],
+        ".epsilon/custom-mcp.json"
+    );
+    assert_eq!(
+        pupd_json["project"]["skills_paths"],
+        json!(["skills", "ops/skills"])
+    );
+
+    // 7. `epsilon cos` primary command and `epsilon user-agent` alias both work identically!
+    let cos_status = run_epsilon(&home, &sock, &["cos", "status", "--json"]).await;
+    let ua_status = run_epsilon(&home, &sock, &["user-agent", "status", "--json"]).await;
+    assert!(cos_status.status.success());
+    assert!(ua_status.status.success());
+    assert_eq!(cos_status.stdout, ua_status.stdout);
+
+    let _ = daemon_child.kill().await;
+    let _ = daemon_child.wait().await;
+    let _ = stop_mock.send(());
+}

@@ -60,10 +60,17 @@ pub struct Cli {
 #[command(
     name = "epsilon",
     version,
-    about = "epsilon: deterministic coding-agent harness"
+    about = "epsilon: deterministic coding-agent harness",
+    after_help = "\
+Command Groups:
+  Core:               setup, doctor, init, cos (alias: user-agent), status, tui, web, attach, ssh, run
+  Projects & Swarms:  project, swarm, board, card, inbox, agent, session, task, schedule
+  Mesh & Pairing:     mesh, bus, policy, cp, git-sync
+  Daemon & Models:    daemon, models, cache, file, mcp
+  Agent Plumbing:     patch, read, show, artifact, telemetry"
 )]
 struct RawCli {
-    /// Target a Personal Mesh node over iroh QUIC by label or `PeerId` (Primary Personal Mesh transport; [env: EPSILON_NODE]).
+    /// Target a Personal Mesh node over iroh QUIC by label or `PeerId` (also reads `EPSILON_NODE`).
     #[arg(long, global = true, value_name = "LABEL|PEER")]
     node: Option<String>,
 
@@ -616,14 +623,23 @@ where
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Bird's-eye overview of local daemon, mesh nodes, swarms, attention inbox, and reflection health (`[D83]`).
+    // --- Core ---
+    /// Configure model credentials, hot-reload the daemon, and verify connectivity.
+    #[command(next_help_heading = "Core")]
+    Setup(SetupArgs),
+    /// Run read-only diagnostics across daemon, credentials, git worktrees, mesh, and WebUI.
+    Doctor(DoctorArgs),
+    /// Create a canonical checked-in `epsilon.toml` in the target repository.
+    Init(InitArgs),
+    /// Manage and converse with the persistent Chief of Staff agent (alias: `user-agent`).
+    #[command(name = "cos", alias = "user-agent")]
+    UserAgent(UserAgentArgs),
+    /// Bird's-eye overview of local daemon, mesh nodes, swarms, attention inbox, and reflection health.
     Status(crate::status::StatusArgs),
     /// Launch the interactive TUI attached to the local (or `--ssh`) daemon.
     Tui(TuiArgs),
-    /// Serve the fail-closed Rust/WASM WebUI thin RPC client on `127.0.0.1` (`[D55]`, ADR 0017).
+    /// Serve the local Rust/WASM WebUI thin RPC client on `127.0.0.1`.
     Web(WebArgs),
-    /// Run the per-user persistent `epsilon` daemon in the foreground until SIGINT/SIGTERM.
-    Daemon(DaemonArgs),
     /// Bridge stdio JSON-RPC frames to the local per-user daemon (`epsilon attach --stdio`).
     Attach(AttachArgs),
     /// Attach the interactive TUI to a remote VM over SSH with auto-reconnect.
@@ -631,69 +647,131 @@ pub enum Commands {
     /// Run a headless prompt against a session, streaming output to stdout.
     #[command(alias = "prompt")]
     Run(RunArgs),
-    /// Inspect unified Layer-2 agents across solo sessions, swarm members, and User Agent (`[D73]`, ADR 0020).
-    Agent(crate::agent::AgentArgs),
-    /// Inspect or configure sessions (list, open, tree, tools, compact, promote).
-    Session(SessionCliArgs),
-    /// Create, inspect, and manage first-class `Project` boundaries (ADR 0014, `[D58]`).
+
+    // --- Projects & Swarms ---
+    /// Create, register, inspect, and manage project boundaries.
+    #[command(next_help_heading = "Projects & Swarms")]
     Project(ProjectArgs),
     /// Create, inspect, and manage multi-agent swarms.
     Swarm(SwarmArgs),
-    /// Manage and converse with the pinned persistent User Agent (ADR 0014, `[D56]`, `[D57]`).
-    UserAgent(UserAgentArgs),
     /// Post to or tail a swarm's durable message board.
     Board(BoardArgs),
-    /// Submit, respond to, list, show, or await first-class causal Board Cards (`[D10]`, `[D78]`, ADR 0020).
+    /// Submit, respond to, list, show, or await causal Board Cards.
     Card(crate::card::CardArgs),
+    /// Inspect, approve, or deny items in the unified 5-tier Attention Inbox.
+    Inbox(crate::policy_inbox::InboxArgs),
+    /// Inspect unified agents across solo sessions, swarm members, and Chief of Staff.
+    Agent(crate::agent::AgentArgs),
+    /// Inspect or configure sessions (list, open, tree, tools, compact, promote).
+    Session(SessionCliArgs),
     /// Inspect or control daemon-supervised background bash tasks.
     Task(TaskArgs),
     /// Manage reactive one-shot and cron schedules.
     Schedule(ScheduleArgs),
+
+    // --- Mesh & Pairing ---
+    /// Manage Personal Mesh Root CA, delegated enrollment, peer pairing, and cascading revocation.
+    #[command(next_help_heading = "Mesh & Pairing")]
+    Mesh(crate::mesh::MeshArgs),
+    /// Manage zero-trust `epsilon-bus` identities, swarm CA certs, and rendezvous.
+    Bus(crate::bus::BusArgs),
+    /// Inspect or configure local-only receiver-side inbound execution policy.
+    Policy(crate::policy_inbox::PolicyArgs),
+    /// Copy files to or from a daemon workspace via verified chunked transfer.
+    Cp(CpArgs),
+    /// Sync git commits to or from a daemon workspace via verified git bundles.
+    GitSync(GitSyncArgs),
+
+    // --- Daemon & Models ---
+    /// Run, inspect, upgrade, or install the per-user persistent `epsilon` daemon.
+    #[command(next_help_heading = "Daemon & Models")]
+    Daemon(DaemonArgs),
+    /// Discover available models from the configured provider endpoint.
+    Models(ModelsArgs),
+    /// Manage explicit Gemini `CachedContent` prefix caches.
+    Cache(CacheArgs),
+    /// Upload and manage multimodal files via the Gemini File API.
+    File(FileArgs),
     /// Inspect or invoke daemon-managed MCP servers and tools.
     Mcp(McpArgs),
-    /// Manage explicit Gemini `CachedContent` prefix caches (`[D29]`).
-    Cache(CacheArgs),
-    /// Upload and manage multimodal files via the Gemini File API (`[D29]`).
-    File(FileArgs),
-    /// Discover available Gemini models from the configured endpoint (`[D29]`).
-    Models(ModelsArgs),
+
+    // --- Agent Plumbing ---
     /// Apply deterministic atomic search/replace edits cleanly from `bash`.
+    #[command(next_help_heading = "Agent Plumbing")]
     Patch(PatchArgs),
     /// Inspect code and text files with line ranges, hashlines, structural outlines, and enclosing blocks.
     Read(crate::read::ReadArgs),
     /// Present deliverables (reports, images, code ranges, stdin streams) as CAS-backed artifact cards.
     Show(crate::commands::show::ShowArgs),
-    /// Manage L1 SHA-256 Content-Addressed Storage artifacts (`publish`, `stat`, `get`, `list`, `pin`, `unpin`, `gc`).
+    /// Manage SHA-256 Content-Addressed Storage artifacts (`publish`, `stat`, `get`, `list`, `pin`, `unpin`, `gc`).
     Artifact(crate::commands::show::ArtifactArgs),
-    /// Copy files to or from a daemon workspace via verified chunked transfer (`[D61]`, ADR 0016).
-    Cp(CpArgs),
-    /// Sync git commits to or from a daemon workspace via verified git bundles (`[D61]`, ADR 0016).
-    GitSync(GitSyncArgs),
-    /// Manage layered zero-trust `epsilon-bus` identities, swarm CA certs, and rendezvous (`[D39]` `[D50]` `[D52]`, ADR 0016).
-    Bus(crate::bus::BusArgs),
-    /// Manage Personal Mesh Root CA, delegated enrollment, peer pairing, and cascading revocation (`[D66]` `[D67]`, ADR 0019).
-    Mesh(crate::mesh::MeshArgs),
-    /// Inspect or configure local-only receiver-side inbound execution policy (`[D68]`, ADR 0019).
-    Policy(crate::policy_inbox::PolicyArgs),
-    /// Inspect, approve, or deny pending remote dispatch requests in the local Attention Inbox (`[D70]`, ADR 0019).
-    Inbox(crate::policy_inbox::InboxArgs),
-    /// Inspect zero-token session telemetry, record post-session reflections, and run synthesis (`[D79]`).
+    /// Inspect zero-token session telemetry, record post-session reflections, and run synthesis.
     Telemetry(crate::telemetry::TelemetryArgs),
 }
 
-/// Native Gemini server-side tool and explicit prefix-cache flags (`[D29]`).
+/// Provider choice for `epsilon setup --provider`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SetupProvider {
+    Gemini,
+    Openai,
+    Vertex,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct SetupArgs {
+    /// Never prompt on stdin; use detected credentials/flags or exit with actionable instructions.
+    #[arg(long)]
+    pub non_interactive: bool,
+    /// Model provider to configure (`gemini`, `openai`, or `vertex`).
+    #[arg(long, value_enum)]
+    pub provider: Option<SetupProvider>,
+    /// Default model identifier to save in `~/.epsilon/daemon.env`.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Skip registering the current git repository as an epsilon project.
+    #[arg(long)]
+    pub no_register_project: bool,
+    /// Skip live `models.list` verification after configuring credentials.
+    #[arg(long)]
+    pub skip_verify: bool,
+    /// Emit machine-readable JSON output (never prints secret values).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct DoctorArgs {
+    /// Emit machine-readable JSON diagnostics report.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct InitArgs {
+    /// Target repository directory (defaults to current working directory).
+    #[arg(value_name = "PATH")]
+    pub path: Option<PathBuf>,
+    /// Overwrite an existing `epsilon.toml`.
+    #[arg(long)]
+    pub force: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Native Gemini server-side tool and explicit prefix-cache flags.
 #[derive(Debug, Args, Default, Clone)]
 pub struct GeminiToolFlags {
-    /// Enable native Gemini Google Search grounding (`[D29]`).
+    /// Enable native Gemini Google Search grounding.
     #[arg(long)]
     pub google_search: bool,
-    /// Enable native Gemini URL Context server-side tool (`[D29]`).
+    /// Enable native Gemini URL Context server-side tool.
     #[arg(long)]
     pub url_context: bool,
-    /// Enable native Gemini Code Execution server-side tool (`[D29]`).
+    /// Enable native Gemini Code Execution server-side tool.
     #[arg(long)]
     pub code_execution: bool,
-    /// Explicit Gemini `CachedContent` resource name (e.g. `cachedContents/...`) (`[D29]`).
+    /// Explicit Gemini `CachedContent` resource name (e.g. `cachedContents/...`).
     #[arg(long, value_name = "NAME")]
     pub cached_content: Option<String>,
 }
@@ -771,11 +849,11 @@ pub struct DaemonArgs {
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
 
-    /// `iroh` relay mode for the live peer bus (`public`, `local`, or `http(s)://...`; overrides `$EPSILON_IROH_RELAY`, default: `public`, `[D39]`).
+    /// `iroh` relay mode for the live peer bus (`public`, `local`, or `http(s)://...`; overrides `$EPSILON_IROH_RELAY`, default: `public`).
     #[arg(long, value_name = "public|local|URL")]
     pub iroh_relay: Option<String>,
 
-    /// Explicit strict local UDP bind port (`1..=65535`) for the `iroh` QUIC endpoint (overrides `$EPSILON_IROH_PORT`, ADR 0024).
+    /// Explicit strict local UDP bind port (`1..=65535`) for the `iroh` QUIC endpoint (overrides `$EPSILON_IROH_PORT`).
     #[arg(long = "iroh-port", value_name = "PORT", value_parser = parse_nonzero_port_arg)]
     pub iroh_port: Option<u16>,
 
@@ -794,14 +872,14 @@ pub enum DaemonAction {
     Status(DaemonStatusArgs),
     /// Stop the running local per-user daemon gracefully via SIGTERM.
     Stop(DaemonStopArgs),
-    /// Gracefully drain, stop, and restart the local daemon with a replacement binary (`[D63]`).
+    /// Gracefully drain, stop, and restart the local daemon with a replacement binary.
     Upgrade(DaemonUpgradeArgs),
     /// Internal detached worker spawned by `epsilon daemon upgrade --detached`.
     #[command(hide = true)]
     UpgradeWorker(DaemonUpgradeWorkerArgs),
-    /// Install, enable, and start a persistent systemd service for the local epsilon daemon.
+    /// Install, enable, and start a persistent background service (`systemd` on Linux, `launchd` on macOS).
     Install(DaemonInstallArgs),
-    /// Stop, disable, and remove the systemd service for the local epsilon daemon.
+    /// Stop, disable, and remove the persistent background service (`systemd` on Linux, `launchd` on macOS).
     Uninstall(DaemonUninstallArgs),
 }
 
@@ -824,7 +902,7 @@ impl DaemonServiceScope {
 
 #[derive(Debug, Args)]
 pub struct DaemonInstallArgs {
-    /// Systemd service scope (`user` installs `~/.config/systemd/user/epsilon.service`, `system` installs `/etc/systemd/system/epsilon.service`).
+    /// Service scope (`user` installs user service / LaunchAgent, `system` installs system service / LaunchDaemon).
     #[arg(long, value_enum, default_value_t = DaemonServiceScope::User)]
     pub service: DaemonServiceScope,
 
@@ -917,7 +995,7 @@ pub struct DaemonStatusArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct DaemonStopArgs {
-    /// Gracefully drain in-flight turns and background tasks before stopping (`[D63]`).
+    /// Gracefully drain in-flight turns and background tasks before stopping.
     #[arg(long)]
     pub drain: bool,
     /// Maximum duration to wait for graceful drain (e.g. `30s`, `2m`, `5000ms`).
@@ -1112,7 +1190,7 @@ pub enum SessionCliCommands {
         /// Target session ID (defaults to `$EPSILON_SESSION`).
         session_id: Option<String>,
     },
-    /// Inspect or toggle Gemini server-side tools and explicit prefix caching on a session (`[D29]`).
+    /// Inspect or toggle Gemini server-side tools and explicit prefix caching on a session.
     Tools {
         /// Target session ID (defaults to `$EPSILON_SESSION`).
         #[arg(long, value_name = "ID")]
@@ -1163,7 +1241,7 @@ pub enum SessionCliCommands {
         #[arg(long, value_name = "TEXT")]
         focus: Option<String>,
     },
-    /// Losslessly promote a solo session into a new swarm's `coordinator` (`[D71]`, `PR-02`).
+    /// Losslessly promote a solo session into a new swarm's `coordinator`.
     Promote {
         /// Solo session ID to promote into the new swarm's coordinator.
         #[arg(value_name = "SESSION_ID")]
@@ -1192,7 +1270,7 @@ pub struct SessionArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum SessionCommands {
-    /// Inspect or toggle Gemini server-side tools and explicit prefix caching on a session (`[D29]`).
+    /// Inspect or toggle Gemini server-side tools and explicit prefix caching on a session.
     Tools {
         /// Target session ID (defaults to `$EPSILON_SESSION`).
         #[arg(long, value_name = "ID")]
@@ -1243,7 +1321,7 @@ pub enum SessionCommands {
         #[arg(long, value_name = "TEXT")]
         focus: Option<String>,
     },
-    /// Losslessly promote a solo session into a new swarm's `coordinator` (`[D71]`, `PR-02`).
+    /// Losslessly promote a solo session into a new swarm's `coordinator`.
     Promote {
         /// Solo session ID to promote into the new swarm's coordinator.
         #[arg(value_name = "SESSION_ID")]
@@ -1300,7 +1378,7 @@ pub enum SwarmCommands {
         /// Base repository path (defaults to current working directory).
         #[arg(long, value_name = "PATH")]
         repo: Option<PathBuf>,
-        /// Optional owning Project slug (`[D58]`, ADR 0014).
+        /// Optional owning Project slug.
         #[arg(long, value_name = "SLUG")]
         project: Option<String>,
         /// Optional explicit swarm ID slug.
@@ -1336,7 +1414,7 @@ pub enum SwarmCommands {
         #[arg(long, value_name = "ID")]
         swarm: Option<String>,
     },
-    /// Render the hierarchical parent-child agent tree for a swarm (`[D45]`, ADR 0014).
+    /// Render the hierarchical parent-child agent tree for a swarm.
     Tree {
         /// Target swarm ID (defaults to `$EPSILON_SWARM`).
         #[arg(long, value_name = "ID")]
@@ -1370,7 +1448,7 @@ pub enum SwarmCommands {
         /// Enable persistent mode on the spawned worker session(s).
         #[arg(long)]
         persistent: bool,
-        /// Auto-retire (`force = false`) after completing a clean turn (`PR-09` preserves dirty worktrees).
+        /// Auto-retire (`force = false`) after completing a clean turn (preserves dirty worktrees).
         #[arg(long, conflicts_with = "persistent")]
         ephemeral: bool,
         /// Spawn `<name>-1` .. `<name>-<n>` sharded workers.
@@ -1388,7 +1466,7 @@ pub enum SwarmCommands {
         /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
         #[arg(long, value_name = "NAME")]
         requester: Option<String>,
-        /// Dispatch worker to a remote Personal Mesh peer by label or `PeerId` (`[D68]`, ADR 0019, ADR 0024; legacy `--node` after `swarm add` also accepted).
+        /// Dispatch worker to a remote Personal Mesh peer by label or `PeerId` (legacy `--node` after `swarm add` also accepted).
         #[arg(
             id = "worker_node",
             long = "on",
@@ -1397,7 +1475,7 @@ pub enum SwarmCommands {
             conflicts_with = "node_selector"
         )]
         node: Option<String>,
-        /// Dispatch worker to a remote Personal Mesh peer matching a tag/capability/tier selector (`[D68]`, ADR 0019).
+        /// Dispatch worker to a remote Personal Mesh peer matching a tag/capability/tier selector.
         #[arg(long, value_name = "TAG", conflicts_with = "worker_node")]
         node_selector: Option<String>,
     },
@@ -1452,20 +1530,20 @@ pub enum SwarmCommands {
         /// Target swarm ID (defaults to `$EPSILON_SWARM`).
         #[arg(long, value_name = "ID")]
         swarm: Option<String>,
-        /// Recursively kill the target worker and all its non-killed descendants atomically (`PR-09`).
+        /// Recursively kill the target worker and all its non-killed descendants atomically.
         #[arg(long, short = 'r')]
         recursive: bool,
-        /// Force-remove dirty isolated worktrees (`PR-09`).
+        /// Force-remove dirty isolated worktrees.
         #[arg(long)]
         force: bool,
-        /// Salvage uncommitted worktree changes before removing (`[D35]`/`PR-09`).
+        /// Salvage uncommitted worktree changes before removing.
         #[arg(long)]
         salvage: bool,
         /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
         #[arg(long, value_name = "NAME")]
         requester: Option<String>,
     },
-    /// Archive (or unarchive) a swarm without deleting worktrees or session logs (`PR-09`).
+    /// Archive (or unarchive) a swarm without deleting worktrees or session logs.
     Archive {
         /// Target swarm ID to archive or unarchive.
         #[arg(value_name = "SWARM_ID")]
@@ -1506,14 +1584,47 @@ pub struct ProjectArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ProjectCommands {
-    /// Create a new first-class Project boundary (`<home>/projects/<slug>/project.json`).
+    /// Register a local repository (defaults to `.`), auto-detecting git root, slug, remote, and `epsilon.toml`.
+    Add {
+        /// Path inside the repository to register (defaults to current working directory).
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Explicit lowercase ASCII project slug (defaults to `epsilon.toml` slug or directory name).
+        #[arg(long, value_name = "SLUG")]
+        slug: Option<String>,
+        /// Optional git remote URL override (defaults to `origin` remote when present).
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        /// Optional human-readable project title.
+        #[arg(long, value_name = "TITLE")]
+        title: Option<String>,
+        /// Optional default model identifier for this project.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Optional fail-closed total token budget cap (unlimited when omitted).
+        #[arg(long, value_name = "N")]
+        max_tokens: Option<u64>,
+        /// Optional project-scoped MCP configuration path.
+        #[arg(long, value_name = "PATH")]
+        mcp_config: Option<String>,
+        /// Optional project-scoped skills search path(s).
+        #[arg(long = "skills-path", value_name = "PATH")]
+        skills_paths: Vec<String>,
+        /// Post-session self-reflection policy (`off`, `on-anomaly`, or `always`).
+        #[arg(long, value_name = "POLICY")]
+        reflect: Option<String>,
+        /// Project-scoped automatic `direnv` mode (`auto`, `on`, or `off`).
+        #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
+        direnv: Option<DirenvMode>,
+    },
+    /// Create a new Project boundary (`<home>/projects/<slug>/project.json`).
     Create {
         /// Lowercase ASCII project slug (`^[a-z0-9][a-z0-9_-]{0,63}$`).
         slug: String,
         /// Repository root path for this project.
         #[arg(long, value_name = "PATH")]
         repo: PathBuf,
-        /// Optional git remote URL (normalized for cross-node auto-linking, `[D69]`).
+        /// Optional git remote URL (normalized for cross-node auto-linking).
         #[arg(long, value_name = "URL")]
         remote: Option<String>,
         /// Optional human-readable project title (defaults to `<slug>`).
@@ -1522,13 +1633,13 @@ pub enum ProjectCommands {
         /// Optional default model identifier inherited by swarms created in this project.
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
-        /// Fail-closed total token budget cap (`[D62]`).
+        /// Fail-closed total token budget cap.
         #[arg(long, value_name = "N")]
         max_tokens: Option<u64>,
-        /// Fail-closed prompt token budget cap (`[D62]`).
+        /// Fail-closed prompt token budget cap.
         #[arg(long, value_name = "N")]
         max_prompt_tokens: Option<u64>,
-        /// Fail-closed output token budget cap (`[D62]`).
+        /// Fail-closed output token budget cap.
         #[arg(long, value_name = "N")]
         max_output_tokens: Option<u64>,
         /// Optional project-scoped MCP configuration path.
@@ -1537,14 +1648,14 @@ pub enum ProjectCommands {
         /// Optional project-scoped skills search path(s).
         #[arg(long = "skills-path", value_name = "PATH")]
         skills_paths: Vec<String>,
-        /// Post-session self-reflection policy (`off`, `on-anomaly`, or `always`; default `on-anomaly`, `[D79]`).
+        /// Post-session self-reflection policy (`off`, `on-anomaly`, or `always`; default `on-anomaly`).
         #[arg(long, value_name = "POLICY")]
         reflect: Option<String>,
         /// Project-scoped automatic `direnv` mode (`auto`, `on`, or `off`).
         #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
         direnv: Option<DirenvMode>,
     },
-    /// Update fields (including `--reflect` and `--direnv`) on an existing Project record (`[D58]`, `[D79]`).
+    /// Update fields on an existing Project record.
     Update {
         /// Lowercase ASCII project slug.
         slug: String,
@@ -1560,7 +1671,29 @@ pub enum ProjectCommands {
         /// Updated default model identifier.
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
-        /// Post-session self-reflection policy (`off`, `on-anomaly`, or `always`, `[D79]`).
+        /// Updated fail-closed total token budget cap.
+        #[arg(long, value_name = "N", conflicts_with = "clear_budget")]
+        max_tokens: Option<u64>,
+        /// Clear the project's token budget cap (unlimited).
+        #[arg(long, conflicts_with = "max_tokens")]
+        clear_budget: bool,
+        /// Updated project-scoped MCP configuration path.
+        #[arg(long, value_name = "PATH", conflicts_with = "clear_mcp_config")]
+        mcp_config: Option<String>,
+        /// Clear the project's explicit MCP configuration path.
+        #[arg(long, conflicts_with = "mcp_config")]
+        clear_mcp_config: bool,
+        /// Updated project-scoped skills search path(s) (repeatable).
+        #[arg(
+            long = "skills-path",
+            value_name = "PATH",
+            conflicts_with = "clear_skills_paths"
+        )]
+        skills_paths: Vec<String>,
+        /// Clear all project-scoped skills search paths.
+        #[arg(long, conflicts_with = "skills_paths")]
+        clear_skills_paths: bool,
+        /// Post-session self-reflection policy (`off`, `on-anomaly`, or `always`).
         #[arg(long, value_name = "POLICY")]
         reflect: Option<String>,
         /// Project-scoped automatic `direnv` mode (`auto`, `on`, or `off`).
@@ -1588,7 +1721,7 @@ pub enum ProjectCommands {
         /// Project slug.
         slug: String,
     },
-    /// Resolve a cross-node `ProjectSlug` via normalized git remote auto-linking & collision check (`[D69]`).
+    /// Resolve a cross-node `ProjectSlug` via normalized git remote auto-linking & collision check.
     ResolveSlug {
         /// Local repository path.
         #[arg(long, value_name = "PATH")]
@@ -1614,18 +1747,18 @@ pub struct UserAgentArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum UserAgentCommands {
-    /// Initialize the persistent User Agent pinned to a chosen home server (`[D56]`).
+    /// Initialize the persistent Chief of Staff agent pinned to a chosen home server.
     Init {
-        /// Home server identifier to pin the User Agent to.
+        /// Home server identifier to pin Chief of Staff to.
         #[arg(long, value_name = "ID")]
         server: String,
-        /// Optional model identifier for the User Agent.
+        /// Optional model identifier for Chief of Staff.
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
     },
-    /// Show the current User Agent placement, monotonic epoch, and session ID.
+    /// Show the current Chief of Staff placement, monotonic epoch, and session ID.
     Status,
-    /// Migrate the User Agent to a new pinned home server, bumping `epoch += 1` (`[D56]`).
+    /// Migrate Chief of Staff to a new pinned home server, bumping `epoch += 1`.
     Migrate {
         /// New home server identifier.
         #[arg(long, value_name = "ID")]
@@ -1634,7 +1767,7 @@ pub enum UserAgentCommands {
         #[arg(long, value_name = "N")]
         expected_epoch: u64,
     },
-    /// Ask the persistent User Agent a question or coordinate across projects/swarms (`[D57]`).
+    /// Ask Chief of Staff a question or coordinate across projects and swarms.
     Ask {
         /// Optional expected epoch fence.
         #[arg(long, value_name = "N")]
@@ -1665,7 +1798,7 @@ pub enum BoardCommands {
         /// Sender name (defaults to `$EPSILON_AGENT`, else `user`).
         #[arg(long, value_name = "NAME")]
         from: Option<String>,
-        /// Honest non-impersonating delegator provenance (e.g. `--from chief-of-staff --delegated-by user`, `PR-08`).
+        /// Honest non-impersonating delegator provenance (e.g. `--from chief-of-staff --delegated-by user`).
         #[arg(long, value_name = "NAME")]
         delegated_by: Option<String>,
         /// Explicit recipient(s) (e.g. `--to @worker` or `--to all`); repeatable.
@@ -1714,7 +1847,7 @@ pub enum BoardCommands {
         #[arg(long)]
         open_only: bool,
     },
-    /// Append a causal `Resolve` operation for a prior Board v2 entry (`[D75]`).
+    /// Append a causal `Resolve` operation for a prior Board v2 entry.
     Resolve {
         /// Target op_id of the Board v2 entry to resolve.
         op_id: String,
@@ -1734,7 +1867,7 @@ pub enum BoardCommands {
         #[arg(long, value_name = "TEXT")]
         rationale: Option<String>,
     },
-    /// List threaded Board v2 conversations on a swarm board (`[D75]`).
+    /// List threaded Board v2 conversations on a swarm board.
     Threads {
         /// Target swarm ID (defaults to `$EPSILON_SWARM`).
         #[arg(long, value_name = "ID")]
@@ -1743,7 +1876,7 @@ pub enum BoardCommands {
         #[arg(long)]
         open_only: bool,
     },
-    /// List unresolved Board v2 `decision_request` entries (`[D75]`).
+    /// List unresolved Board v2 `decision_request` entries.
     Open {
         /// Target swarm ID (defaults to `$EPSILON_SWARM`).
         #[arg(long, value_name = "ID")]
@@ -1875,7 +2008,7 @@ pub enum McpCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Invoke a tool on a persistent daemon-managed MCP server (`PR-04`).
+    /// Invoke a tool on a persistent daemon-managed MCP server.
     Call {
         /// Configured MCP server name.
         server: String,
@@ -1907,7 +2040,7 @@ pub struct CacheArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum CacheCommands {
-    /// Create a new explicit Gemini `CachedContent` prefix cache (`[D29]`).
+    /// Create a new explicit Gemini `CachedContent` prefix cache.
     Create {
         /// Target Gemini model identifier (defaults to the daemon's default model).
         #[arg(long, value_name = "MODEL")]
@@ -1974,7 +2107,7 @@ pub struct FileArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum FileCommands {
-    /// Upload a local multimodal file via Gemini's resumable File API (`[D29]`).
+    /// Upload a local multimodal file via Gemini's resumable File API.
     Upload {
         /// Local path to upload (or remote path when invoked with `--ssh`).
         path: PathBuf,

@@ -2677,6 +2677,49 @@ impl DaemonState {
         )
     }
 
+    async fn resolve_workspace_mcp_config_path(&self, norm_workspace: &str) -> std::path::PathBuf {
+        // 1. Check registered ProjectRecord matching this workspace (or ancestor repo_path).
+        if let Ok(projects) = self.project_store.lock().await.list().await {
+            let matched = projects
+                .into_iter()
+                .filter(|p| {
+                    let repo = normalize_posix_path(&p.repo_path);
+                    norm_workspace == repo
+                        || norm_workspace
+                            .strip_prefix(&repo)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .max_by_key(|p| p.repo_path.len());
+            if let Some(proj) = matched
+                && let Some(raw_mcp) = proj.mcp_config_path.as_deref()
+            {
+                let trimmed = raw_mcp.trim();
+                if !trimmed.is_empty() {
+                    let p = std::path::Path::new(trimmed);
+                    if p.is_absolute() {
+                        return p.to_path_buf();
+                    }
+                    if let Ok(rel) =
+                        epsilon_core::validate_repo_rel_path(trimmed, "mcp_config_path")
+                    {
+                        return std::path::Path::new(&proj.repo_path).join(rel);
+                    }
+                }
+            }
+        }
+
+        // 2. Check `<workspace>/epsilon.toml` `[mcp].config_path` (validated relative path).
+        if let Ok(eff) =
+            epsilon_core::load_effective_project_config(self.fs.as_ref(), norm_workspace).await
+            && let Some(rel) = eff.mcp_config_path
+        {
+            return std::path::Path::new(norm_workspace).join(rel);
+        }
+
+        // 3. Default `.epsilon/mcp.json` fallback.
+        McpConfig::project_path(norm_workspace)
+    }
+
     async fn mcp_client_for(&self, workspace_path: Option<&str>) -> CoreResult<Arc<dyn McpClient>> {
         if let Some(client) = &self.injected_mcp {
             return Ok(Arc::clone(client));
@@ -2684,20 +2727,22 @@ impl DaemonState {
 
         if let Some(ws) = workspace_path.map(str::trim).filter(|s| !s.is_empty()) {
             let norm = normalize_posix_path(ws);
-            let mut pools = self.workspace_mcp_pools.lock().await;
-            if let Some(existing) = pools.get(&norm) {
-                let dyn_client: Arc<dyn McpClient> = existing.clone();
+            if let Some(existing) = self.workspace_mcp_pools.lock().await.get(&norm).cloned() {
+                let dyn_client: Arc<dyn McpClient> = existing;
                 return Ok(dyn_client);
             }
             let global_path = self.config.global_config_dir.join("mcp.json");
-            let project_path = McpConfig::project_path(&norm);
+            let project_path = self.resolve_workspace_mcp_config_path(&norm).await;
             let cfg = McpConfig::load_merged_async(
                 Some(global_path.as_path()),
                 Some(project_path.as_path()),
             )
             .await?;
             let pool = Arc::new(McpPool::from_config(cfg));
-            pools.insert(norm, Arc::clone(&pool));
+            self.workspace_mcp_pools
+                .lock()
+                .await
+                .insert(norm, Arc::clone(&pool));
             let dyn_client: Arc<dyn McpClient> = pool;
             return Ok(dyn_client);
         }
