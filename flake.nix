@@ -612,8 +612,10 @@
     in {
       overlays =
         let
-          epsilonOverlay = final: _prev: {
+          epsilonOverlay = final: prev: {
             epsilon = self.packages.${final.stdenv.hostPlatform.system}.epsilon;
+          } // lib.optionalAttrs ((self.packages.${prev.stdenv.hostPlatform.system} or { }) ? epsilon-macos) {
+            epsilon-macos = self.packages.${final.stdenv.hostPlatform.system}.epsilon-macos;
           };
         in {
           default = epsilonOverlay;
@@ -669,9 +671,364 @@
               platforms = systems;
             };
           };
+
+          epsilon-macos = pkgs.stdenv.mkDerivation {
+            pname = "epsilon-macos";
+            version = "0.1.0";
+
+            src = lib.fileset.toSource {
+              root = ./mobile/ios;
+              fileset = lib.fileset.unions [
+                ./mobile/ios/Package.swift
+                ./mobile/ios/Sources/EpsilonShared
+                ./mobile/ios/Sources/EpsilonMac
+                ./mobile/ios/Tests/EpsilonSharedTests
+              ];
+            };
+
+            nativeBuildInputs = [
+              pkgs.rcodesign
+              pkgs.swift
+              pkgs.swiftpm
+            ];
+
+            buildInputs = [
+              pkgs.apple-sdk_15
+            ];
+
+            # Bundle signing is performed in postFixup with rcodesign after
+            # rpath fixup and stripping so Info.plist and CodeResources are sealed.
+            darwinDontCodeSign = true;
+
+            swiftpmFlags = [
+              "--product"
+              "EpsilonMac"
+            ];
+
+            # Swift 6.4.0 in nixpkgs propagates apple-sdk_27 where SwiftUI @State
+            # requires Apple's closed-source SwiftUIMacros plugin. Pin SDKROOT to
+            # apple-sdk_15 (macOS 15.5 SDK) where SwiftUI.State is a standard
+            # property wrapper so pure offline Nix sandbox builds succeed.
+            preBuild = ''
+              export DEVELOPER_DIR="${pkgs.apple-sdk_15}"
+              export SDKROOT="${pkgs.apple-sdk_15}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+              export NIX_APPLE_SDK_VERSION=150500
+            '';
+
+            # Render the macOS Retina AppIcon.icns purely inside the sandbox via
+            # headless CoreGraphics + ImageIO (no WindowServer or /usr/bin/iconutil).
+            postBuild = ''
+              cat > gen_icon.swift <<'SWIFT'
+import CoreGraphics
+import Foundation
+import ImageIO
+
+let specs: [(osType: String, pixels: Int)] = [
+    ("icp4", 16),
+    ("ic11", 32),
+    ("icp5", 32),
+    ("ic12", 64),
+    ("ic07", 128),
+    ("ic13", 256),
+    ("ic08", 256),
+    ("ic14", 512),
+    ("ic09", 512),
+    ("ic10", 1024),
+]
+
+let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+func cgColor(_ hex: UInt32, alpha: CGFloat = 1.0) -> CGColor {
+    let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+    let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+    let b = CGFloat(hex & 0xFF) / 255.0
+    return CGColor(colorSpace: colorSpace, components: [r, g, b, alpha])!
+}
+
+func renderIcon(pixels: Int) -> Data {
+    let size = CGFloat(pixels)
+    guard let ctx = CGContext(
+        data: nil,
+        width: pixels,
+        height: pixels,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        fputs("error: failed to allocate CGContext for \(pixels)px\n", stderr)
+        exit(1)
+    }
+
+    ctx.setAllowsAntialiasing(true)
+    ctx.setShouldAntialias(true)
+    ctx.interpolationQuality = .high
+
+    let inset = size * 0.088
+    let tileRect = CGRect(x: inset, y: inset, width: size - inset * 2.0, height: size - inset * 2.0)
+    let u = tileRect.width
+    let cx = tileRect.midX
+    let cy = tileRect.midY
+    let cornerRadius = u * 0.225
+    let squircle = CGPath(
+        roundedRect: tileRect,
+        cornerWidth: cornerRadius,
+        cornerHeight: cornerRadius,
+        transform: nil
+    )
+
+    if pixels >= 64 {
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -size * 0.018),
+            blur: size * 0.036,
+            color: cgColor(0x000000, alpha: 0.38)
+        )
+        ctx.setFillColor(cgColor(0x0E0F16, alpha: 1.0))
+        ctx.addPath(squircle)
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    ctx.saveGState()
+    ctx.addPath(squircle)
+    ctx.clip()
+
+    if let bgGradient = CGGradient(
+        colorsSpace: colorSpace,
+        colors: [
+            cgColor(0x0E0F16, alpha: 1.0),
+            cgColor(0x141A33, alpha: 1.0),
+            cgColor(0x1C254A, alpha: 1.0),
+        ] as CFArray,
+        locations: [0.0, 0.55, 1.0]
+    ) {
+        ctx.drawLinearGradient(
+            bgGradient,
+            start: CGPoint(x: cx, y: tileRect.minY),
+            end: CGPoint(x: cx, y: tileRect.maxY),
+            options: []
+        )
+    }
+
+    if let radialGlow = CGGradient(
+        colorsSpace: colorSpace,
+        colors: [
+            cgColor(0x6C9CFF, alpha: 0.20),
+            cgColor(0x6C9CFF, alpha: 0.0),
+        ] as CFArray,
+        locations: [0.0, 1.0]
+    ) {
+        let glowCenter = CGPoint(x: cx, y: cy + u * 0.22)
+        ctx.drawRadialGradient(
+            radialGlow,
+            startCenter: glowCenter,
+            startRadius: 0,
+            endCenter: glowCenter,
+            endRadius: u * 0.62,
+            options: []
+        )
+    }
+
+    let borderWidth = max(1.0, size * 0.014)
+    let innerRect = tileRect.insetBy(dx: borderWidth * 0.5, dy: borderWidth * 0.5)
+    let innerSquircle = CGPath(
+        roundedRect: innerRect,
+        cornerWidth: max(1.0, cornerRadius - borderWidth * 0.5),
+        cornerHeight: max(1.0, cornerRadius - borderWidth * 0.5),
+        transform: nil
+    )
+    ctx.addPath(innerSquircle)
+    ctx.setStrokeColor(cgColor(0x6C9CFF, alpha: 0.28))
+    ctx.setLineWidth(borderWidth)
+    ctx.strokePath()
+
+    let glyphPath = CGMutablePath()
+    let gx = cx + u * 0.012
+
+    glyphPath.move(to: CGPoint(x: gx + u * 0.155, y: cy + u * 0.185))
+    glyphPath.addCurve(
+        to: CGPoint(x: gx - u * 0.162, y: cy + u * 0.125),
+        control1: CGPoint(x: gx + u * 0.075, y: cy + u * 0.278),
+        control2: CGPoint(x: gx - u * 0.166, y: cy + u * 0.268)
+    )
+    glyphPath.addCurve(
+        to: CGPoint(x: gx + u * 0.012, y: cy + u * 0.002),
+        control1: CGPoint(x: gx - u * 0.160, y: cy + u * 0.036),
+        control2: CGPoint(x: gx - u * 0.088, y: cy + u * 0.002)
+    )
+
+    glyphPath.move(to: CGPoint(x: gx - u * 0.078, y: cy + u * 0.002))
+    glyphPath.addLine(to: CGPoint(x: gx + u * 0.105, y: cy + u * 0.002))
+
+    glyphPath.move(to: CGPoint(x: gx + u * 0.012, y: cy + u * 0.002))
+    glyphPath.addCurve(
+        to: CGPoint(x: gx - u * 0.178, y: cy - u * 0.135),
+        control1: CGPoint(x: gx - u * 0.095, y: cy + u * 0.002),
+        control2: CGPoint(x: gx - u * 0.182, y: cy - u * 0.040)
+    )
+    glyphPath.addCurve(
+        to: CGPoint(x: gx + u * 0.172, y: cy - u * 0.178),
+        control1: CGPoint(x: gx - u * 0.174, y: cy - u * 0.278),
+        control2: CGPoint(x: gx + u * 0.090, y: cy - u * 0.282)
+    )
+
+    let strokeWidth = max(1.6, u * 0.094)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+
+    if pixels >= 32 {
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: .zero,
+            blur: u * 0.075,
+            color: cgColor(0x6C9CFF, alpha: 0.55)
+        )
+        ctx.addPath(glyphPath)
+        ctx.setStrokeColor(cgColor(0xA8C5FF, alpha: 0.45))
+        ctx.setLineWidth(strokeWidth * 1.12)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    ctx.addPath(glyphPath)
+    ctx.setStrokeColor(cgColor(0xF3F6FF, alpha: 1.0))
+    ctx.setLineWidth(strokeWidth)
+    ctx.strokePath()
+
+    ctx.restoreGState()
+
+    guard let image = ctx.makeImage(),
+          let destData = CFDataCreateMutable(nil, 0),
+          let dest = CGImageDestinationCreateWithData(destData, "public.png" as CFString, 1, nil) else {
+        fputs("error: failed to encode PNG for \(pixels)px\n", stderr)
+        exit(1)
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else {
+        fputs("error: failed to finalize PNG for \(pixels)px\n", stderr)
+        exit(1)
+    }
+    return destData as Data
+}
+
+func appendUInt32BE(_ data: inout Data, _ value: UInt32) {
+    var be = value.bigEndian
+    withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+}
+
+guard CommandLine.arguments.count >= 2 else {
+    fputs("error: missing AppIcon.icns output path\n", stderr)
+    exit(1)
+}
+
+var body = Data()
+for spec in specs {
+    let png = renderIcon(pixels: spec.pixels)
+    let typeBytes = Array(spec.osType.utf8)
+    precondition(typeBytes.count == 4)
+    body.append(contentsOf: typeBytes)
+    appendUInt32BE(&body, UInt32(8 + png.count))
+    body.append(png)
+}
+
+var icns = Data("icns".utf8)
+appendUInt32BE(&icns, UInt32(8 + body.count))
+icns.append(body)
+
+try icns.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+SWIFT
+              swiftc -O -target arm64-apple-macos14.0 gen_icon.swift -o gen_icon
+              ./gen_icon AppIcon.icns
+              test -s AppIcon.icns
+            '';
+
+            dontUseSwiftpmInstall = true;
+
+            installPhase = ''
+              runHook preInstall
+
+              bin_dir="$(swiftpmBinPath)"
+              binary_path="$bin_dir/EpsilonMac"
+              if [ ! -f "$binary_path" ]; then
+                echo "error: compiled EpsilonMac binary not found at $binary_path" >&2
+                exit 1
+              fi
+
+              app_bundle="$out/Applications/Epsilon.app"
+              mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources" "$out/bin"
+
+              install -Dm0755 "$binary_path" "$app_bundle/Contents/MacOS/EpsilonMac"
+              install -Dm0644 AppIcon.icns "$app_bundle/Contents/Resources/AppIcon.icns"
+
+              shopt -s nullglob
+              for resource_bundle in "$bin_dir"/*.bundle; do
+                cp -R "$resource_bundle" "$app_bundle/Contents/Resources/"
+              done
+              shopt -u nullglob
+
+              cat > "$app_bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Epsilon</string>
+	<key>CFBundleExecutable</key>
+	<string>EpsilonMac</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.epsilon.macos</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Epsilon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSSupportsAutomaticTermination</key>
+	<true/>
+</dict>
+</plist>
+PLIST
+
+              cat > "$out/bin/epsilon-macos" <<SH
+#!/bin/sh
+exec "$out/Applications/Epsilon.app/Contents/MacOS/EpsilonMac" "\$@"
+SH
+              chmod 0755 "$out/bin/epsilon-macos"
+
+              runHook postInstall
+            '';
+
+            postFixup = ''
+              rcodesign sign "$out/Applications/Epsilon.app"
+            '';
+
+            meta = {
+              description = "Native macOS SwiftUI client for epsilon (Epsilon.app)";
+              license = with pkgs.lib.licenses; [ mit asl20 ];
+              mainProgram = "epsilon-macos";
+              platforms = [ "aarch64-darwin" ];
+            };
+          };
         in {
           inherit epsilon;
           default = epsilon;
+        } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          inherit epsilon-macos;
         });
 
       apps = forAll (pkgs:
@@ -691,6 +1048,14 @@
             program = "${bootstrapApp}/bin/epsilon-bootstrap";
             meta = {
               description = "Install epsilon into the Nix profile and bootstrap the local systemd daemon";
+            };
+          };
+        } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          epsilon-macos = {
+            type = "app";
+            program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.epsilon-macos}/bin/epsilon-macos";
+            meta = {
+              description = "Launch the native macOS Epsilon.app client";
             };
           };
         });
@@ -933,6 +1298,19 @@
                   default = null;
                   description = "Optional group for launchd.daemons.epsilon when launchdMode = \"daemon\".";
                 };
+
+                installMacApp = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = "Whether to install the native macOS Epsilon.app bundle (epsilon-macos) into environment.systemPackages.";
+                };
+
+                macAppPackage = lib.mkOption {
+                  type = lib.types.nullOr lib.types.package;
+                  default = pkgs.epsilon-macos or (self.packages.${pkgs.stdenv.hostPlatform.system}.epsilon-macos or null);
+                  defaultText = lib.literalExpression "pkgs.epsilon-macos or (self.packages.\${pkgs.stdenv.hostPlatform.system}.epsilon-macos or null)";
+                  description = "Package providing Epsilon.app when services.epsilon.installMacApp is true.";
+                };
               };
 
               config = lib.mkIf cfg.enable {
@@ -945,14 +1323,21 @@
                     assertion = cfg.launchdMode != "daemon" || (cfg.user != null && cfg.homeDir != null);
                     message = "services.epsilon.launchdMode = \"daemon\" requires both services.epsilon.user and services.epsilon.homeDir to be set.";
                   }
+                  {
+                    assertion = !cfg.installMacApp || cfg.macAppPackage != null;
+                    message = "services.epsilon.macAppPackage must be set (non-null) when services.epsilon.installMacApp is true.";
+                  }
                 ] ++ mkCommonAssertions {
                   inherit cfg;
                   requireSystemdSafeEnvFile = false;
                 };
 
-                environment.systemPackages = lib.mkIf cfg.installPackage (
-                  [ cfg.package ]
-                  ++ lib.optionals (cfg.hyperrepo.enable && cfg.hyperrepo.package != null) [ cfg.hyperrepo.package ]
+                environment.systemPackages = lib.mkIf (cfg.installPackage || cfg.installMacApp) (
+                  lib.optionals cfg.installPackage (
+                    [ cfg.package ]
+                    ++ lib.optionals (cfg.hyperrepo.enable && cfg.hyperrepo.package != null) [ cfg.hyperrepo.package ]
+                  )
+                  ++ lib.optionals (cfg.installMacApp && cfg.macAppPackage != null) [ cfg.macAppPackage ]
                 );
 
                 launchd.user.agents = lib.mkIf (cfg.launchdMode == "user-agent") ({
@@ -1413,7 +1798,7 @@
               ];
             };
 
-          # Overlay evaluation check (pure eval, never builds Rust).
+          # Overlay evaluation check (pure eval, never builds Rust or Swift).
           overlayOk =
             let
               overlaidDefault = import nixpkgs {
@@ -1425,13 +1810,27 @@
                 overlays = [ self.overlays.epsilon ];
               };
               expectedDrv = builtins.unsafeDiscardStringContext self.packages.${system}.epsilon.drvPath;
+              macAppOverlayOk =
+                if pkgs.stdenv.hostPlatform.isDarwin then
+                  let
+                    expectedMacDrv = builtins.unsafeDiscardStringContext self.packages.${system}.epsilon-macos.drvPath;
+                  in
+                  overlaidDefault ? epsilon-macos
+                  && overlaidNamed ? epsilon-macos
+                  && overlaidDefault.epsilon-macos.pname == "epsilon-macos"
+                  && overlaidDefault.epsilon-macos.meta.mainProgram == "epsilon-macos"
+                  && builtins.unsafeDiscardStringContext overlaidDefault.epsilon-macos.drvPath == expectedMacDrv
+                  && builtins.unsafeDiscardStringContext overlaidNamed.epsilon-macos.drvPath == expectedMacDrv
+                else
+                  !(overlaidDefault ? epsilon-macos) && !(overlaidNamed ? epsilon-macos);
             in
             overlaidDefault ? epsilon
             && overlaidNamed ? epsilon
             && overlaidDefault.epsilon.pname == "epsilon"
             && overlaidDefault.epsilon.meta.mainProgram == "epsilon"
             && builtins.unsafeDiscardStringContext overlaidDefault.epsilon.drvPath == expectedDrv
-            && builtins.unsafeDiscardStringContext overlaidNamed.epsilon.drvPath == expectedDrv;
+            && builtins.unsafeDiscardStringContext overlaidNamed.epsilon.drvPath == expectedDrv
+            && macAppOverlayOk;
 
           # NixOS module evaluation check (Linux only).
           nixosOk =
@@ -1547,6 +1946,9 @@
           # nix-darwin module evaluation check (all systems).
           darwinOk =
             let
+              fakeMacApp = pkgs.writeShellScriptBin "epsilon-macos" ''
+                exit 0
+              '';
               userAgentEval = evalDarwin {
                 launchdMode = "user-agent";
                 web.enable = true;
@@ -1564,7 +1966,14 @@
                   enable = true;
                   package = fakeHyperrepo;
                 };
+                installMacApp = true;
+                macAppPackage = fakeMacApp;
                 web.enable = true;
+              };
+              macAppOnlyEval = evalDarwin {
+                installPackage = false;
+                installMacApp = true;
+                macAppPackage = fakeMacApp;
               };
               negCases = [
                 (evalDarwin { launchdMode = "daemon"; user = null; homeDir = "/var/lib/epsilon"; })
@@ -1576,6 +1985,7 @@
                 (evalDarwin { iroh.relayMode = "invalid"; })
                 (evalDarwin { iroh.port = 0; })
                 (evalDarwin { hyperrepo = { enable = true; package = null; }; })
+                (evalDarwin { installMacApp = true; macAppPackage = null; })
                 (evalDarwin { model = "-bad"; })
               ];
               uaCfg = userAgentEval.config.launchd.user.agents.epsilon.serviceConfig;
@@ -1586,6 +1996,8 @@
             && userAgentEval.config.launchd.user.agents ? epsilon
             && userAgentEval.config.launchd.user.agents ? epsilon-web
             && !(userAgentEval.config.launchd.daemons ? epsilon)
+            && builtins.elem fakeEpsilon userAgentEval.config.environment.systemPackages
+            && !(builtins.elem fakeMacApp userAgentEval.config.environment.systemPackages)
             && uaCfg.Umask == 63
             && uaCfg.RunAtLoad == true
             && uaCfg.KeepAlive == { SuccessfulExit = false; }
@@ -1596,6 +2008,11 @@
             && daemonEval.config.launchd.daemons ? epsilon
             && daemonEval.config.launchd.daemons ? epsilon-web
             && !(daemonEval.config.launchd.user.agents ? epsilon)
+            && builtins.elem fakeEpsilon daemonEval.config.environment.systemPackages
+            && builtins.elem fakeMacApp daemonEval.config.environment.systemPackages
+            && failedAssertions macAppOnlyEval == [ ]
+            && !(builtins.elem fakeEpsilon macAppOnlyEval.config.environment.systemPackages)
+            && builtins.elem fakeMacApp macAppOnlyEval.config.environment.systemPackages
             && dmCfg.Umask == 63
             && dmCfg.UserName == "_epsilon"
             && dmCfg.GroupName == "_epsilon"
