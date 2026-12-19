@@ -677,7 +677,8 @@ fn project_card(card: &Card, input: &InboxProjectionInput) -> Option<InboxProjec
             | CardKind::Handoff { .. }
             | CardKind::Review { .. }
             | CardKind::Artifact { .. }
-            | CardKind::Custom { .. } => InboxTier::AlertsAndUpdates,
+            | CardKind::Custom { .. }
+            | CardKind::Interactive { .. } => InboxTier::AlertsAndUpdates,
         }
     };
 
@@ -809,6 +810,15 @@ fn project_card(card: &Card, input: &InboxProjectionInput) -> Option<InboxProjec
             {
                 metadata.insert("actions_json".to_owned(), json_str);
             }
+            (InboxItemKind::Card, None)
+        }
+        CardKind::Interactive {
+            interactive_tier,
+            fallback_md,
+            ..
+        } => {
+            metadata.insert("interactive_tier".to_owned(), interactive_tier.to_string());
+            metadata.insert("fallback_md".to_owned(), fallback_md.clone());
             (InboxItemKind::Card, None)
         }
     };

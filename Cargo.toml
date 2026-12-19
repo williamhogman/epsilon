@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/epsilon-proto",
+    "crates/epsilon-iui",
     "crates/epsilon-crypto",
     "crates/epsilon-core",
     "crates/epsilon-bus",
@@ -25,6 +26,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 epsilon-proto = { path = "crates/epsilon-proto" }
+epsilon-iui = { path = "crates/epsilon-iui" }
 epsilon-crypto = { path = "crates/epsilon-crypto" }
 epsilon-core = { path = "crates/epsilon-core" }
 epsilon-bus = { path = "crates/epsilon-bus" }
