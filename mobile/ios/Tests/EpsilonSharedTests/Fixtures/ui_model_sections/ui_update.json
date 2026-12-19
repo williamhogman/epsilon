@@ -1,0 +1,17 @@
+{
+  "dirty": 32768,
+  "effects": [
+    {
+      "command": {
+        "effect": "open_duplex_session",
+        "provider_hint": "openai-realtime",
+        "session_context_id": "sess-golden",
+        "target": {
+          "kind": "chief_of_staff"
+        }
+      },
+      "effect": "voice"
+    }
+  ],
+  "patches": []
+}

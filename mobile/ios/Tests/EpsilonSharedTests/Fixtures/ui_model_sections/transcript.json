@@ -1,0 +1,26 @@
+{
+  "has_older_entries": false,
+  "items": [
+    {
+      "id": "e-1",
+      "item": "user_message",
+      "mode": "follow_up",
+      "text": "Summarize the unified UI model status."
+    },
+    {
+      "finish_reason": null,
+      "id": null,
+      "item": "assistant_turn",
+      "streaming": true,
+      "text": "Unified UI model is active.\n\nStreaming tail...",
+      "thought": null,
+      "usage": null
+    }
+  ],
+  "loading_older_entries": false,
+  "session_id": "sess-golden",
+  "session_loading": false,
+  "show_trace": false,
+  "transcript_version": 4,
+  "turn_artifacts": []
+}

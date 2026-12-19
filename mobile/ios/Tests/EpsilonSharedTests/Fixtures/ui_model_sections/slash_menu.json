@@ -1,0 +1,18 @@
+{
+  "items": [
+    {
+      "description": "Set reasoning thinking level",
+      "name": "/thinking",
+      "takes_arg": true,
+      "usage": "/thinking <off|minimal|low|medium|high|xhigh|max>"
+    },
+    {
+      "description": "Open the Attention Inbox for pending approvals",
+      "name": "/inbox",
+      "takes_arg": false,
+      "usage": "/inbox"
+    }
+  ],
+  "selected_index": 0,
+  "visible": true
+}

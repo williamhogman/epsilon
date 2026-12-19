@@ -1,0 +1,11 @@
+{
+  "artifact_filter": "all",
+  "cards": [],
+  "loading": false,
+  "message_views": {},
+  "messages": [],
+  "visible_limit": 40,
+  "writability": {
+    "status": "writable"
+  }
+}

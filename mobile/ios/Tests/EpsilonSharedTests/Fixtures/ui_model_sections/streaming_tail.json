@@ -1,0 +1,20 @@
+{
+  "markdown_split": {
+    "active_tail": "Streaming tail...",
+    "active_tail_is_oversized": false,
+    "frozen_blocks": [
+      "Unified UI model is active.\n"
+    ]
+  },
+  "session_id": "sess-golden",
+  "streaming": true,
+  "transcript_version": 4,
+  "turn": {
+    "finish_reason": null,
+    "id": null,
+    "streaming": true,
+    "text": "Unified UI model is active.\n\nStreaming tail...",
+    "thought": null,
+    "usage": null
+  }
+}
