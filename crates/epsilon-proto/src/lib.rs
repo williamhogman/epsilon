@@ -15,7 +15,9 @@ pub mod inbox;
 pub mod mcp;
 pub mod mesh;
 pub mod model;
+pub mod pairing;
 pub mod project;
+pub mod qr;
 pub mod reflection;
 pub mod rendezvous_v2;
 pub mod rpc;
@@ -51,8 +53,8 @@ pub use artifact::{
 };
 pub use bus::{
     ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,
-    ALPN_RPC_STREAM, ALPN_SWARM_SYNC, CausalClock, EPSILON_RPC_ALPN, FileTransferChunk,
-    FileTransferHeader, JoinCertClaims, MAX_PEER_ID_LEN, PeerId, PeerRole,
+    ALPN_RPC_STREAM, ALPN_SWARM_SYNC, CausalClock, EPSILON_PAIR_ALPN, EPSILON_RPC_ALPN,
+    FileTransferChunk, FileTransferHeader, JoinCertClaims, MAX_PEER_ID_LEN, PeerId, PeerRole,
     RPC_PROTOCOL_VERSION_CURRENT, RPC_PROTOCOL_VERSION_MIN, RendezvousEnvelope, SignedJoinCert,
     SyncEnvelope, SyncOpKind, TransportLayer,
 };
@@ -92,10 +94,21 @@ pub use mesh::{
 pub use model::{
     ModelConfig, PromptMode, ProviderErrorMeta, StreamWatchdogPhase, ThinkingLevel, TokenUsage,
 };
+pub use pairing::{
+    DEFAULT_PAIR_V3_TTL_MS, MAX_PAIR_V3_FRAME_BYTES, MAX_PAIR_V3_HINT_LEN,
+    MAX_PAIR_V3_PENDING_SESSIONS, MAX_PAIR_V3_TTL_MS, MAX_PAIR_V3_URI_BYTES, PAIR_V3_MAC_BYTES,
+    PAIR_V3_NONCE_BYTES, PAIR_V3_SECRET_BYTES, PAIR_V3_SESSION_ID_BYTES, PAIRING_URI_V1_PREFIX,
+    PAIRING_URI_V2_PREFIX, PAIRING_URI_V3_PREFIX, PAIRING_V3_VERSION, PairV3Completion,
+    PairV3HostChallengeAck, PairV3IssuedBundle, PairV3JoinRequest, PairV3Payload,
+    PairV3SessionState, PairV3SessionStatus, RedactedPairingUri, is_strict_lower_hex,
+    reject_if_pairing_uri_v1, validate_pair_direct_addr, validate_pair_node_label,
+    validate_pair_relay_hint,
+};
 pub use project::{
     DirenvMode, MAX_PROJECT_SLUG_LEN, ProjectRecord, ProjectSlug, ProjectSlugResolution,
     RemoteProjectSummary, TokenBudget,
 };
+pub use qr::{DEFAULT_QR_QUIET_ZONE, EcLevel, MAX_QR_VERSION, MIN_QR_VERSION, QrCode, QrError};
 pub use reflection::{
     DEFAULT_TELEMETRY_QUERY_LIMIT, MAX_FINDING_CATEGORY_LEN, MAX_FINDING_EVIDENCE_BYTES,
     MAX_FINDING_FIX_BYTES, MAX_FINDING_SUMMARY_BYTES, MAX_REFLECTION_FINDINGS,

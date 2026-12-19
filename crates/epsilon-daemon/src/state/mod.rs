@@ -389,6 +389,7 @@ pub struct DaemonState {
     iroh_inbound_supervisor_active_gen: Arc<AtomicU64>,
     iroh_inbound_supervisor_next_gen: AtomicU64,
     iroh_rpc_stream_acceptor: StdMutex<Option<JoinHandle<()>>>,
+    iroh_pair_stream_acceptor: StdMutex<Option<JoinHandle<()>>>,
     iroh_endpoint_tasks: StdMutex<Vec<JoinHandle<()>>>,
     /// Idempotent guard ensuring `cancel_drain` / bind NEVER double-spawns iroh supervisors (`LB-5`).
     iroh_supervisors_active: AtomicBool,
@@ -418,6 +419,7 @@ pub struct DaemonState {
     remote_gateway_snapshots: AsyncMutex<BTreeMap<PeerId, GatewayNodeSnapshot>>,
     rendezvous_lock: AsyncMutex<()>,
     rendezvous_service: StdMutex<crate::rendezvous_service::RendezvousServiceController>,
+    pairing_service: Arc<crate::pairing_service::PairingServiceController>,
     legacy_shim_counters: LegacyShimCounters,
     /// Server-side `SHA-256(token) -> CallerIdentity` registry (`#7 §3.2`, `F2-C4`).
     caller_tokens: StdMutex<BTreeMap<String, CallerIdentity>>,
@@ -689,6 +691,7 @@ impl DaemonState {
             iroh_inbound_supervisor_active_gen: Arc::new(AtomicU64::new(0)),
             iroh_inbound_supervisor_next_gen: AtomicU64::new(1),
             iroh_rpc_stream_acceptor: StdMutex::new(None),
+            iroh_pair_stream_acceptor: StdMutex::new(None),
             iroh_endpoint_tasks: StdMutex::new(Vec::new()),
             iroh_supervisors_active: AtomicBool::new(false),
             iroh_supervisors_lock: StdMutex::new(()),
@@ -715,6 +718,7 @@ impl DaemonState {
             rendezvous_service: StdMutex::new(
                 crate::rendezvous_service::RendezvousServiceController::default(),
             ),
+            pairing_service: Arc::new(crate::pairing_service::PairingServiceController::new()),
             legacy_shim_counters: LegacyShimCounters::new(),
             caller_tokens: StdMutex::new(BTreeMap::new()),
             scope_recovery_budgets: StdMutex::new(BTreeMap::new()),
@@ -943,6 +947,12 @@ impl DaemonState {
         &self,
     ) -> &StdMutex<crate::rendezvous_service::RendezvousServiceController> {
         &self.rendezvous_service
+    }
+
+    pub(crate) fn pairing_controller(
+        &self,
+    ) -> &Arc<crate::pairing_service::PairingServiceController> {
+        &self.pairing_service
     }
 
     pub(crate) fn telemetry_lock(&self) -> &AsyncMutex<()> {
@@ -1185,6 +1195,12 @@ impl DaemonState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .is_some_and(|h| !h.is_finished());
+        let pair_acceptor_running = self
+            .iroh_pair_stream_acceptor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|h| !h.is_finished());
         let endpoints_running = {
             let mut slot = self
                 .iroh_endpoint_tasks
@@ -1196,6 +1212,7 @@ impl DaemonState {
         if self.iroh_supervisors_active.load(Ordering::SeqCst)
             && inbound_running
             && acceptor_running
+            && pair_acceptor_running
             && endpoints_running
         {
             return;
@@ -1207,6 +1224,10 @@ impl DaemonState {
         }
         if !acceptor_running {
             self.spawn_iroh_rpc_stream_acceptor(Arc::clone(&transport));
+            spawned_any = true;
+        }
+        if !pair_acceptor_running {
+            self.spawn_iroh_pair_stream_acceptor(Arc::clone(&transport));
             spawned_any = true;
         }
         if !endpoints_running {
@@ -1267,11 +1288,15 @@ impl DaemonState {
         &self.iroh_rpc_stream_acceptor
     }
 
+    pub(crate) fn iroh_pair_stream_acceptor_slot(&self) -> &StdMutex<Option<JoinHandle<()>>> {
+        &self.iroh_pair_stream_acceptor
+    }
+
     pub(crate) fn iroh_endpoint_tasks_slot(&self) -> &StdMutex<Vec<JoinHandle<()>>> {
         &self.iroh_endpoint_tasks
     }
 
-    /// Abort and await the `/epsilon/rpc/1` stream acceptor and Layer A/C endpoint refresh tasks.
+    /// Abort and await the `/epsilon/rpc/1` + `/epsilon/pair/1` stream acceptors and Layer A/C endpoint refresh tasks.
     pub(crate) async fn shutdown_iroh_aux_tasks(&self) {
         let rpc_handle = self
             .iroh_rpc_stream_acceptor
@@ -1279,6 +1304,15 @@ impl DaemonState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(h) = rpc_handle {
+            h.abort();
+            let _ = h.await;
+        }
+        let pair_handle = self
+            .iroh_pair_stream_acceptor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(h) = pair_handle {
             h.abort();
             let _ = h.await;
         }
@@ -2519,6 +2553,11 @@ impl DaemonState {
                 | DaemonRpcMethod::MeshInvite
                 | DaemonRpcMethod::MeshJoin
                 | DaemonRpcMethod::MeshPair
+                | DaemonRpcMethod::MeshPairStart
+                | DaemonRpcMethod::MeshPairStatus
+                | DaemonRpcMethod::MeshPairConfirm
+                | DaemonRpcMethod::MeshPairCancel
+                | DaemonRpcMethod::MeshPairJoin
                 | DaemonRpcMethod::MeshList
                 | DaemonRpcMethod::MeshRevoke
                 | DaemonRpcMethod::MeshCaExport
@@ -2755,6 +2794,11 @@ impl DaemonState {
             "mesh.invite" => self.rpc_mesh_invite(params).await,
             "mesh.join" => self.rpc_mesh_join(params).await,
             "mesh.pair" => Box::pin(self.rpc_mesh_pair(params)).await,
+            "mesh.pair.start" => Box::pin(self.rpc_mesh_pair_start(params)).await,
+            "mesh.pair.status" => self.rpc_mesh_pair_status(params).await,
+            "mesh.pair.confirm" => Box::pin(self.rpc_mesh_pair_confirm(params)).await,
+            "mesh.pair.cancel" => self.rpc_mesh_pair_cancel(params).await,
+            "mesh.pair.join" => Box::pin(self.rpc_mesh_pair_join(params)).await,
             "mesh.list" => self.rpc_mesh_list(params).await,
             "mesh.revoke" => self.rpc_mesh_revoke(params).await,
             "mesh.ca.export" => self.rpc_mesh_ca_export(params).await,

@@ -20,7 +20,7 @@ use crate::{
 use async_trait::async_trait;
 use epsilon_proto::{
     ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,
-    ALPN_SWARM_SYNC, EPSILON_RPC_ALPN, PeerId, RPC_PROTOCOL_VERSION_CURRENT,
+    ALPN_SWARM_SYNC, EPSILON_PAIR_ALPN, EPSILON_RPC_ALPN, PeerId, RPC_PROTOCOL_VERSION_CURRENT,
     RPC_PROTOCOL_VERSION_MIN, SignedJoinCert, SignedNodeCert, StreamScope, SwarmId, TransportLayer,
     TransportPath,
 };
@@ -2764,6 +2764,142 @@ impl ProtocolHandler for RpcProtocolHandler {
     }
 }
 
+/// Maximum concurrent inbound unenrolled `/epsilon/pair/1` QUIC connections accepted by a host.
+pub const MAX_CONCURRENT_PAIR_CONNECTIONS: usize = 8;
+
+/// Re-exported `iroh` QUIC send stream type for `/epsilon/pair/1` framing.
+pub type PairSendStream = SendStream;
+
+/// Re-exported `iroh` QUIC receive stream type for `/epsilon/pair/1` framing.
+pub type PairRecvStream = RecvStream;
+
+/// Inbound QUIC bi-stream on [`EPSILON_PAIR_ALPN`] (`/epsilon/pair/1`) from an unenrolled joiner
+/// whose Ed25519 identity has been authenticated at the QUIC TLS layer (`peer_id`).
+pub struct InboundPairStream {
+    pub peer_id: PeerId,
+    pub send: SendStream,
+    pub recv: RecvStream,
+    connection: Connection,
+}
+
+impl InboundPairStream {
+    /// Close the underlying pairing QUIC connection with an application error code and reason.
+    pub fn close(self, code: u32, reason: &[u8]) {
+        self.connection.close(VarInt::from_u32(code), reason);
+    }
+}
+
+impl fmt::Debug for InboundPairStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InboundPairStream")
+            .field("peer_id", &self.peer_id)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+struct PairProtocolHandler {
+    pair_stream_tx: Arc<StdMutex<Option<mpsc::Sender<InboundPairStream>>>>,
+    shutdown_tx: watch::Sender<bool>,
+    conn_permits: Arc<Semaphore>,
+    handshake_timeout: Duration,
+}
+
+impl fmt::Debug for PairProtocolHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairProtocolHandler")
+            .field("handshake_timeout", &self.handshake_timeout)
+            .finish()
+    }
+}
+
+impl ProtocolHandler for PairProtocolHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let Ok(_permit) = self.conn_permits.try_acquire() else {
+            connection.close(ERR_PROTOCOL, b"pair connection limit reached");
+            return Ok(());
+        };
+        if connection.alpn() != EPSILON_PAIR_ALPN {
+            connection.close(ERR_PROTOCOL, b"unexpected alpn");
+            return Ok(());
+        }
+        let Ok(remote_peer_id) = PeerId::parse(connection.remote_id().to_string()) else {
+            connection.close(ERR_UNAUTHORIZED, b"invalid remote peer id");
+            return Ok(());
+        };
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        if *shutdown_rx.borrow() {
+            connection.close(ERR_SHUTDOWN, b"shutdown");
+            return Ok(());
+        }
+        let tx = self
+            .pair_stream_tx
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let Some(tx) = tx else {
+            connection.close(ERR_UNAUTHORIZED, b"pairing disabled");
+            return Ok(());
+        };
+
+        let bi = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                connection.close(ERR_SHUTDOWN, b"shutdown");
+                return Ok(());
+            }
+            res = tokio::time::timeout(self.handshake_timeout, connection.accept_bi()) => res,
+        };
+        let (send, recv) = match bi {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) => {
+                connection.close(ERR_PROTOCOL, b"failed accepting pair stream");
+                return Ok(());
+            }
+            Err(_) => {
+                connection.close(ERR_PROTOCOL, b"pair stream open timeout");
+                return Ok(());
+            }
+        };
+
+        let stream = InboundPairStream {
+            peer_id: remote_peer_id,
+            send,
+            recv,
+            connection: connection.clone(),
+        };
+        let send_res = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                connection.close(ERR_SHUTDOWN, b"shutdown");
+                return Ok(());
+            }
+            res = tokio::time::timeout(self.handshake_timeout, tx.send(stream)) => res,
+        };
+        if !matches!(send_res, Ok(Ok(()))) {
+            connection.close(ERR_UNAUTHORIZED, b"pairing handler unavailable");
+            return Ok(());
+        }
+
+        // Keep `accept` alive until the pairing stream handler finishes and closes the connection.
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                connection.close(ERR_SHUTDOWN, b"shutdown");
+            }
+            _ = connection.closed() => {}
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut guard) = self.pair_stream_tx.lock() {
+            guard.take();
+        }
+    }
+}
+
 /// Real `iroh 1.7.0` QUIC [`BusTransport`] and full-duplex `/epsilon/rpc/1` stream transport
 /// supporting single-identity multi-scope multiplexing, live inbound+outbound cascading revocation,
 /// 3-layer self-healing peer address discovery, and native path/RTT telemetry
@@ -2778,6 +2914,8 @@ pub struct IrohBusTransport {
     inbox_rx: AsyncMutex<mpsc::Receiver<AuthenticatedInboundFrame>>,
     rpc_stream_tx: Arc<StdMutex<Option<mpsc::Sender<AuthenticatedRpcStream>>>>,
     rpc_stream_rx: AsyncMutex<Option<mpsc::Receiver<AuthenticatedRpcStream>>>,
+    pair_stream_tx: Arc<StdMutex<Option<mpsc::Sender<InboundPairStream>>>>,
+    pair_stream_rx: AsyncMutex<Option<mpsc::Receiver<InboundPairStream>>>,
     endpoint_obs_rx: AsyncMutex<Option<mpsc::Receiver<PeerEndpointObserved>>>,
     local_addr_tx: watch::Sender<LocalEndpointSnapshot>,
     is_shutdown: Arc<AtomicBool>,
@@ -2868,7 +3006,11 @@ impl IrohBusTransport {
             ));
         }
 
-        let alpns = vec![EPSILON_BUS_ALPN.to_vec(), EPSILON_RPC_ALPN.to_vec()];
+        let alpns = vec![
+            EPSILON_BUS_ALPN.to_vec(),
+            EPSILON_RPC_ALPN.to_vec(),
+            EPSILON_PAIR_ALPN.to_vec(),
+        ];
         let requested_port = config.bind_port.unwrap_or(0);
         let endpoint = match bind_iroh_endpoint(
             &config.relay,
@@ -2921,6 +3063,8 @@ impl IrohBusTransport {
         let inbox_tx = Arc::new(StdMutex::new(Some(inbox_tx_raw)));
         let (rpc_tx_raw, rpc_rx_raw) = mpsc::channel(config.max_rpc_streams);
         let rpc_stream_tx = Arc::new(StdMutex::new(Some(rpc_tx_raw)));
+        let (pair_tx_raw, pair_rx_raw) = mpsc::channel(MAX_CONCURRENT_PAIR_CONNECTIONS);
+        let pair_stream_tx = Arc::new(StdMutex::new(Some(pair_tx_raw)));
         let (obs_tx_raw, obs_rx_raw) = mpsc::channel(config.max_endpoint_observations);
         let endpoint_obs_tx = Arc::new(StdMutex::new(Some(obs_tx_raw)));
         let (revocation_tx, _revocation_rx) = watch::channel(0u64);
@@ -2994,9 +3138,17 @@ impl IrohBusTransport {
             handshake_timeout: config.handshake_timeout,
         };
 
+        let pair_handler = PairProtocolHandler {
+            pair_stream_tx: Arc::clone(&pair_stream_tx),
+            shutdown_tx: shared.shutdown_tx.clone(),
+            conn_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PAIR_CONNECTIONS)),
+            handshake_timeout: config.handshake_timeout,
+        };
+
         let router = Router::builder(endpoint)
             .accept(EPSILON_BUS_ALPN, bus_handler)
             .accept(EPSILON_RPC_ALPN, rpc_handler)
+            .accept(EPSILON_PAIR_ALPN, pair_handler)
             .spawn();
 
         Ok(Self {
@@ -3007,6 +3159,8 @@ impl IrohBusTransport {
             inbox_rx: AsyncMutex::new(inbox_rx_raw),
             rpc_stream_tx,
             rpc_stream_rx: AsyncMutex::new(Some(rpc_rx_raw)),
+            pair_stream_tx,
+            pair_stream_rx: AsyncMutex::new(Some(pair_rx_raw)),
             endpoint_obs_rx: AsyncMutex::new(Some(obs_rx_raw)),
             local_addr_tx,
             is_shutdown: Arc::new(AtomicBool::new(false)),
@@ -3118,6 +3272,33 @@ impl IrohBusTransport {
     pub async fn take_rpc_stream_rx(&self) -> Option<mpsc::Receiver<AuthenticatedRpcStream>> {
         let mut guard = self.rpc_stream_rx.lock().await;
         guard.take()
+    }
+
+    /// Take direct ownership of the bounded inbound `/epsilon/pair/1` stream receiver.
+    pub async fn take_pair_stream_rx(&self) -> Option<mpsc::Receiver<InboundPairStream>> {
+        let mut guard = self.pair_stream_rx.lock().await;
+        guard.take()
+    }
+
+    /// Open a dedicated outbound `/epsilon/pair/1` bi-stream to a host peer for v3 pairing.
+    pub async fn open_pair_stream(
+        &self,
+        target_peer_id: &PeerId,
+        direct_addrs: &[SocketAddr],
+        relay_url: Option<&str>,
+    ) -> BusResult<(SendStream, RecvStream, Connection)> {
+        let addr = build_pair_endpoint_addr(target_peer_id, direct_addrs, relay_url)?;
+        let conn = self
+            .router
+            .endpoint()
+            .connect(addr, EPSILON_PAIR_ALPN)
+            .await
+            .map_err(|err| BusError::Transport(format!("failed dialing /epsilon/pair/1: {err}")))?;
+        let (send, recv) = conn.open_bi().await.map_err(|err| {
+            conn.close(ERR_PROTOCOL, b"open_bi failed");
+            BusError::Transport(format!("failed opening /epsilon/pair/1 bi-stream: {err}"))
+        })?;
+        Ok((send, recv, conn))
     }
 
     /// Take direct ownership of the bounded post-auth [`PeerEndpointObserved`] notification receiver.
@@ -3845,6 +4026,9 @@ impl IrohBusTransport {
             guard.take();
         }
         if let Ok(mut guard) = self.rpc_stream_tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.pair_stream_tx.lock() {
             guard.take();
         }
         if let Ok(mut guard) = self.shared.endpoint_obs_tx.lock() {
@@ -4627,6 +4811,9 @@ impl Drop for IrohBusTransport {
         if let Ok(mut guard) = self.rpc_stream_tx.lock() {
             guard.take();
         }
+        if let Ok(mut guard) = self.pair_stream_tx.lock() {
+            guard.take();
+        }
         if let Ok(mut guard) = self.shared.endpoint_obs_tx.lock() {
             guard.take();
         }
@@ -4660,6 +4847,74 @@ impl BusTransport for IrohBusTransport {
             .await
             .map(|frame| (frame.from, frame.alpn, frame.payload)))
     }
+}
+
+fn build_pair_endpoint_addr(
+    target_peer_id: &PeerId,
+    direct_addrs: &[SocketAddr],
+    relay_url: Option<&str>,
+) -> BusResult<EndpointAddr> {
+    let endpoint_id = EndpointId::from_str(target_peer_id.as_str()).map_err(|err| {
+        BusError::InvalidEntry(format!(
+            "invalid target host_peer_id '{}': {err}",
+            target_peer_id
+        ))
+    })?;
+    let mut addr = EndpointAddr::new(endpoint_id);
+    for sock in direct_addrs {
+        if !sock.ip().is_unspecified() && sock.port() != 0 {
+            addr = addr.with_ip_addr(*sock);
+        }
+    }
+    if let Some(raw_relay) = relay_url {
+        validate_http_relay_url(raw_relay)?;
+        let parsed = Url::parse(raw_relay).map_err(|err| {
+            BusError::InvalidEntry(format!("invalid relay_url '{raw_relay}': {err}"))
+        })?;
+        addr = addr.with_relay_url(RelayUrl::from(parsed));
+    }
+    Ok(addr)
+}
+
+/// Bind a short-lived client-only `iroh` endpoint under `local_keypair` and open a single
+/// `/epsilon/pair/1` QUIC bi-stream to `target_peer_id` for unenrolled v3 joiners.
+pub async fn dial_pair_stream_ephemeral(
+    local_keypair: &Ed25519KeyPair,
+    target_peer_id: &PeerId,
+    direct_addrs: &[SocketAddr],
+    relay_url: Option<&str>,
+    relay_config: &RelayConfig,
+) -> BusResult<(Endpoint, Connection, SendStream, RecvStream)> {
+    let addr = build_pair_endpoint_addr(target_peer_id, direct_addrs, relay_url)?;
+    let iroh_secret = local_keypair.to_iroh_secret_key();
+    let endpoint = bind_iroh_endpoint(relay_config, iroh_secret, Vec::new(), 0)
+        .await
+        .map_err(|err| {
+            BusError::Io(format!(
+                "failed binding ephemeral /epsilon/pair/1 client endpoint: {err}"
+            ))
+        })?;
+    let conn = match endpoint.connect(addr, EPSILON_PAIR_ALPN).await {
+        Ok(c) => c,
+        Err(err) => {
+            endpoint.close().await;
+            return Err(BusError::Transport(format!(
+                "failed connecting /epsilon/pair/1 to '{}': {err}",
+                target_peer_id
+            )));
+        }
+    };
+    let (send, recv) = match conn.open_bi().await {
+        Ok(pair) => pair,
+        Err(err) => {
+            conn.close(ERR_PROTOCOL, b"open_bi failed");
+            endpoint.close().await;
+            return Err(BusError::Transport(format!(
+                "failed opening /epsilon/pair/1 bi-stream: {err}"
+            )));
+        }
+    };
+    Ok((endpoint, conn, send, recv))
 }
 
 async fn bind_iroh_endpoint(
