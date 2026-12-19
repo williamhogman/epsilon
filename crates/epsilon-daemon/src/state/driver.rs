@@ -415,17 +415,18 @@ impl DaemonState {
             // Refresh Chief of Staff deterministic workspace ground truth before each turn so
             // newly registered/removed projects are reflected immediately (while remaining
             // byte-identical when projects are unchanged to keep implicit prompt caching warm).
-            let is_user_agent_turn = !was_consume_cancel
+            let mut refreshed_user_agent = false;
+            if !was_consume_cancel
                 && record.agent_name.as_deref() == Some("user-agent")
-                && record.swarm_id.is_none();
-            if is_user_agent_turn {
-                if let Ok(Some(ua_record)) = self.user_agent_store.lock().await.status().await
-                    && ua_record.session_id == record.session_id
-                {
-                    let prompt = self.build_live_user_agent_system_prompt(&ua_record).await;
-                    agent.set_system_instruction(Some(prompt));
-                }
-            } else if !was_consume_cancel && !agent.has_system_instruction() {
+                && record.swarm_id.is_none()
+                && let Ok(Some(ua_record)) = self.user_agent_store.lock().await.status().await
+                && ua_record.session_id == record.session_id
+            {
+                let prompt = self.build_live_user_agent_system_prompt(&ua_record).await;
+                agent.set_system_instruction(Some(prompt));
+                refreshed_user_agent = true;
+            }
+            if !refreshed_user_agent && !was_consume_cancel && !agent.has_system_instruction() {
                 // Lazily build workspace/MCP system prompt right before running a turn if deferred at cold open (`BE-4`).
                 let summary = record.summary();
                 let agent_name = summary.agent_name.as_deref().unwrap_or("solo");

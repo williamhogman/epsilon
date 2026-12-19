@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 /// Canonical filename for the per-user daemon environment file under `home_dir`.
 pub const DAEMON_ENV_FILENAME: &str = "daemon.env";
@@ -95,6 +95,7 @@ pub fn check_daemon_env_permissions(path: &Path) -> Result<DaemonEnvStatus, Stri
 
     #[cfg(unix)]
     {
+        check_unix_owner_uid(path, &meta)?;
         let mode = meta.permissions().mode() & 0o7777;
         if (mode & 0o077) != 0 {
             return Err(format!(
@@ -117,6 +118,25 @@ pub fn check_daemon_env_permissions(path: &Path) -> Result<DaemonEnvStatus, Stri
             bytes: meta.len(),
         })
     }
+}
+
+#[cfg(unix)]
+fn check_unix_owner_uid(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+    // SAFETY: `geteuid(2)` takes no pointers, has no preconditions, and cannot fail.
+    let own_uid = unsafe { libc::geteuid() };
+    validate_unix_owner_uid(path, meta.uid(), own_uid)
+}
+
+#[cfg(unix)]
+fn validate_unix_owner_uid(path: &Path, file_uid: u32, own_uid: u32) -> Result<(), String> {
+    if file_uid != own_uid {
+        return Err(format!(
+            "refusing to read '{}': owned by uid {file_uid}, expected current user uid {own_uid}; fix ownership with `chown {own_uid} {}`",
+            path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a POSIX-style environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
@@ -192,13 +212,14 @@ pub fn parse_daemon_env_str(content: &str) -> Result<BTreeMap<String, String>, S
         let key = raw_key.trim();
         validate_env_key(key).map_err(|err| format!("line {line_no}: {err}"))?;
 
+        let had_leading_ws = raw_val.starts_with([' ', '\t']);
         let val_start = raw_val.trim_start_matches([' ', '\t']);
         let value = if let Some(after_open) = val_start.strip_prefix('\'') {
             parse_single_quoted(after_open, line_no, key)?
         } else if let Some(after_open) = val_start.strip_prefix('"') {
             parse_double_quoted(after_open, line_no, key)?
         } else {
-            parse_unquoted(val_start, line_no, key)?
+            parse_unquoted(val_start, had_leading_ws, line_no, key)?
         };
 
         out.insert(key.to_owned(), value);
@@ -213,6 +234,11 @@ fn parse_single_quoted(rest: &str, line_no: usize, key: &str) -> Result<String, 
             "line {line_no}: unclosed single-quoted value for '{key}'"
         ));
     };
+    if value.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(format!(
+            "line {line_no}: control character not allowed in single-quoted value for '{key}'"
+        ));
+    }
     validate_trailing_after_quote(trailing, line_no, key)?;
     Ok(value.to_owned())
 }
@@ -260,9 +286,17 @@ fn parse_double_quoted(rest: &str, line_no: usize, key: &str) -> Result<String, 
     ))
 }
 
-fn parse_unquoted(raw: &str, line_no: usize, key: &str) -> Result<String, String> {
-    // Strip an inline comment `#...` only when preceded by ASCII whitespace so values like
-    // `foo#bar` are preserved verbatim.
+fn parse_unquoted(
+    raw: &str,
+    had_leading_ws: bool,
+    line_no: usize,
+    key: &str,
+) -> Result<String, String> {
+    // Strip an inline comment `#...` only when preceded by ASCII whitespace (including `KEY= # ...`)
+    // so values like `KEY=#notacomment` or `KEY=foo#bar` are preserved verbatim.
+    if had_leading_ws && raw.starts_with('#') {
+        return Ok(String::new());
+    }
     let mut end = raw.len();
     let bytes = raw.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
@@ -304,7 +338,7 @@ pub fn load_daemon_env_file(path: &Path) -> Result<Option<BTreeMap<String, Strin
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
 
     let file = match opts.open(path) {
         Ok(file) => file,
@@ -347,6 +381,7 @@ pub fn load_daemon_env_file(path: &Path) -> Result<Option<BTreeMap<String, Strin
     }
     #[cfg(unix)]
     {
+        check_unix_owner_uid(path, &fmeta)?;
         let mode = fmeta.permissions().mode() & 0o7777;
         if (mode & 0o077) != 0 {
             return Err(format!(
@@ -693,5 +728,52 @@ ESCAPED="line1\nline2\t\\end"
         let link_write_err =
             write_daemon_env_file_atomic(&link_path, &entries).expect_err("symlink write fail");
         assert!(link_write_err.contains("symlink"), "{link_write_err}");
+    }
+
+    #[test]
+    fn parse_distinguishes_empty_value_with_inline_comment_from_hash_prefixed_value() {
+        let input = "\
+OPENAI_BASE_URL= # default endpoint
+TAB_COMMENT=\t# tabbed comment
+HASH_PREFIX=#notacomment
+HASH_WITH_TRAILING=#kept # trailing comment
+";
+        let map = parse_daemon_env_str(input).expect("parse comment edge cases");
+        assert_eq!(map["OPENAI_BASE_URL"], "");
+        assert_eq!(map["TAB_COMMENT"], "");
+        assert_eq!(map["HASH_PREFIX"], "#notacomment");
+        assert_eq!(map["HASH_WITH_TRAILING"], "#kept");
+
+        // Control chars inside single-quoted values fail closed too.
+        assert!(parse_daemon_env_str("BAD='ctrl\x07bell'").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_uid_mismatch_and_fifo_fail_closed_without_blocking() {
+        let fake_path = Path::new("/tmp/daemon.env");
+        assert!(validate_unix_owner_uid(fake_path, 1000, 1000).is_ok());
+        let uid_err =
+            validate_unix_owner_uid(fake_path, 0, 1000).expect_err("uid mismatch must fail closed");
+        assert!(
+            uid_err.contains("owned by uid 0")
+                && uid_err.contains("expected current user uid 1000")
+                && uid_err.contains("chown 1000"),
+            "unexpected uid error: {uid_err}"
+        );
+
+        // FIFO must fail closed immediately without blocking open(2).
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fifo_path = tmp.path().join("daemon.env");
+        let c_path =
+            std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).expect("valid cstr");
+        // SAFETY: `c_path` is a valid NUL-terminated path and mode 0o600 is valid for `mkfifo(3)`.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        let fifo_err = load_daemon_env_file(&fifo_path).expect_err("FIFO must fail closed");
+        assert!(
+            fifo_err.contains("regular file"),
+            "unexpected FIFO error: {fifo_err}"
+        );
     }
 }
