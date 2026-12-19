@@ -19,7 +19,7 @@
   "session_state": "streaming",
   "show_trace": false,
   "stream_phase": {
-    "last_seen_seq": 1,
+    "last_seen_seq": 0,
     "phase": "live",
     "transport_path": "local"
   },

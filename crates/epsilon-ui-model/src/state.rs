@@ -5898,6 +5898,14 @@ impl WebUiState {
     ) -> RpcRequest {
         let id = RpcId::Number(self.next_rpc_id);
         self.next_rpc_id = self.next_rpc_id.saturating_add(1);
+        // Keep PendingRequest::Subscribe bounded to at most 1 entry per EventScope so
+        // repeated reconnects over UiEffect::SubscribeEvents never leak pending_requests,
+        // while preserving latest_seq updates when an explicit subscribe RPC response arrives.
+        if let PendingRequest::Subscribe(ref scope) = pending {
+            self.pending_requests.retain(
+                |_, existing| !matches!(existing, PendingRequest::Subscribe(s) if s == scope),
+            );
+        }
         self.pending_requests.insert(id.clone(), pending);
         RpcRequest::new(id, method, params)
     }
