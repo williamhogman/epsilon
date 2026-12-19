@@ -49,11 +49,14 @@ use tracing::warn;
 use url::Url;
 use zeroize::Zeroize;
 
+use epsilon_ui_model::{ConnectionStatus as UiConnectionStatus, UiWireInput};
+
 use crate::crypto::{SignApprovalResponse, sign_approval_with_key};
 use crate::ffi_util::{
     FfiError, decode_strict_64_lower_hex, extract_url_host, is_strict_64_lower_hex,
     short_fingerprint, volatile_zeroize_bytes, volatile_zeroize_string,
 };
+use crate::ui_model_ffi::{EpsilonUiModel, EpsilonUiUpdateCallback, UiModelAttachment};
 
 /// Current schema version for Keychain-backed owner mesh credentials.
 pub const MESH_CREDENTIALS_V2_VERSION: u32 = 2;
@@ -521,10 +524,46 @@ struct MeshInner {
     dial_locks: StdMutex<BTreeMap<PeerId, Arc<AsyncMutex<()>>>>,
     next_req_id: AtomicU64,
     cb_tx: StdMutex<Option<std_mpsc::SyncSender<MeshCallbackEvent>>>,
+    ui_attachment: StdMutex<Option<Arc<UiModelAttachment>>>,
+}
+
+fn map_mesh_state_to_connection_status(state: &str, error: Option<&str>) -> UiConnectionStatus {
+    match state {
+        "connected" => UiConnectionStatus::Connected,
+        "connecting" => UiConnectionStatus::Connecting,
+        "reconnecting" => UiConnectionStatus::Reconnecting { attempt: 1 },
+        "revoked" => UiConnectionStatus::Disconnected {
+            reason: error.unwrap_or("peer revoked").to_owned(),
+        },
+        _ => UiConnectionStatus::Disconnected {
+            reason: error.unwrap_or(state).to_owned(),
+        },
+    }
 }
 
 impl MeshInner {
+    fn current_ui_attachment(&self) -> Option<Arc<UiModelAttachment>> {
+        self.ui_attachment
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone))
+    }
+
     fn emit_event(&self, event: MeshCallbackEvent) {
+        if let MeshCallbackEvent::ConnectionState {
+            peer_id,
+            state,
+            error,
+            ..
+        } = &event
+            && let Some(att) = self.current_ui_attachment()
+        {
+            let status = map_mesh_state_to_connection_status(state, error.as_deref());
+            att.apply_wire(UiWireInput::ConnectionChanged {
+                peer_id: Some(PeerId::from(peer_id.as_str())),
+                status,
+            });
+        }
         let guard = match self.cb_tx.lock() {
             Ok(g) => g,
             Err(_) => return,
@@ -692,6 +731,7 @@ impl MobileMeshClient {
             dial_locks: StdMutex::new(BTreeMap::new()),
             next_req_id: AtomicU64::new(1),
             cb_tx: StdMutex::new(Some(cb_tx)),
+            ui_attachment: StdMutex::new(None),
         });
 
         let client = Self {
@@ -1105,6 +1145,64 @@ impl MobileMeshClient {
         sign_approval_with_key(&self.inner.owner_key, request_json)
     }
 
+    /// Attach (or detach when `ui_model` is `None`) an [`EpsilonUiModel`] so inbound mesh
+    /// `EventEnvelope`s and peer `ConnectionChanged` transitions feed directly into the shared
+    /// `UiModel` using the exact same [`EpsilonUiUpdateCallback`] contract as
+    /// `EpsilonLocalDaemonClient`.
+    pub fn attach_ui_model(
+        &self,
+        ui_model: Option<&EpsilonUiModel>,
+        callback: EpsilonUiUpdateCallback,
+        user_ctx: *mut c_void,
+    ) -> Result<(), FfiError> {
+        let new_att = match ui_model {
+            Some(model) => Some(Arc::new(UiModelAttachment::new(
+                model,
+                "epsilon-mesh-ui-cb",
+                callback,
+                user_ctx,
+            )?)),
+            None => None,
+        };
+
+        let old_att = {
+            let mut guard = self.inner.ui_attachment.lock().map_err(|_| {
+                FfiError::InternalState("mesh ui_attachment lock poisoned".to_owned())
+            })?;
+            std::mem::replace(&mut *guard, new_att.clone())
+        };
+
+        if let Some(old) = old_att {
+            old.shutdown();
+        }
+
+        if let Some(att) = new_att {
+            let peer_statuses: Vec<(PeerId, UiConnectionStatus)> = {
+                if let Ok(state) = self.inner.state.lock() {
+                    state
+                        .peers
+                        .iter()
+                        .map(|(pid, peer)| {
+                            let status =
+                                map_mesh_state_to_connection_status(peer.status.as_str(), None);
+                            (pid.clone(), status)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            for (pid, status) in peer_statuses {
+                att.apply_wire(UiWireInput::ConnectionChanged {
+                    peer_id: Some(pid),
+                    status,
+                });
+            }
+        }
+
+        Ok(())
+    }
+
     fn runtime_ref(&self) -> Result<&tokio::runtime::Runtime, FfiError> {
         self.runtime
             .as_ref()
@@ -1118,19 +1216,30 @@ impl Drop for MobileMeshClient {
         self.tearing_down.store(true, Ordering::SeqCst);
 
         // 2. Suspend active connections & endpoint and shut down Tokio runtime so zero tasks
-        //    can produce events or touch callback channels.
+        //    can produce events or touch callback channels or UI attachments.
         if let Some(rt) = self.runtime.take() {
             let _ = rt.block_on(suspend_inner(Arc::clone(&self.inner)));
             rt.shutdown_timeout(Duration::from_secs(2));
         }
 
-        // 3. Close the callback channel and join the dispatcher thread so no callback can ever
-        //    fire after `epsilon_mobile_mesh_handle_free` returns.
+        // 3. Close the legacy mesh callback channel and join its dispatcher thread.
         if let Ok(mut tx_slot) = self.inner.cb_tx.lock() {
             tx_slot.take();
         }
         if let Some(handle) = self.cb_thread.take() {
             let _ = handle.join();
+        }
+
+        // 4. Detach and join the attached UI model callback thread BEFORE returning so zero
+        //    callbacks can ever fire on `user_ctx` after `epsilon_mobile_mesh_handle_free`.
+        let old_att = self
+            .inner
+            .ui_attachment
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(att) = old_att {
+            att.shutdown();
         }
     }
 }
@@ -2216,6 +2325,12 @@ async fn run_rpc_reader(
                                 seq: env.seq,
                                 event_type,
                                 event_json,
+                            });
+                        }
+                        if let Some(att) = inner.current_ui_attachment() {
+                            att.apply_wire(UiWireInput::ServerFrame {
+                                peer_id: Some(peer_id.clone()),
+                                frame: ServerFrame::Event(env),
                             });
                         }
                     }

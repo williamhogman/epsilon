@@ -1,0 +1,19 @@
+{
+  "drawer": {
+    "active_tab": 0,
+    "card_id": null,
+    "content_data_uri": null,
+    "content_text": "#![forbid(unsafe_code)]\npub mod model;\n",
+    "drift_status": null,
+    "error": null,
+    "loading": false,
+    "mode": "rendered",
+    "open": true,
+    "scope_id": null,
+    "tabs": [],
+    "title": "",
+    "total_lines": 2,
+    "truncated": false,
+    "uri": "workspace://epsilon/crates/epsilon-ui-model/src/lib.rs"
+  }
+}

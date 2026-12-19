@@ -1,0 +1,11 @@
+{
+  "board_urgent": false,
+  "busy": true,
+  "mode": "normal",
+  "queued_prompts": [],
+  "text": "/in",
+  "text_version": 1,
+  "writability": {
+    "status": "writable"
+  }
+}

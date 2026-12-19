@@ -1,0 +1,53 @@
+{
+  "badge_count": 2,
+  "card_errors": {},
+  "counts": {
+    "alerts_and_updates": 0,
+    "needs_approval": 1,
+    "questions": 1,
+    "resolved": 1,
+    "snoozed": 0
+  },
+  "expanded_ids": [],
+  "filter": "all_open",
+  "filter_counts": {
+    "all_open": 2,
+    "approvals": 1,
+    "questions": 1,
+    "resolved": 1,
+    "snoozed": 0
+  },
+  "loading": false,
+  "remote_nodes": [],
+  "revision": 7,
+  "selected_index": 0,
+  "snoozed_items": [],
+  "visible_items": [
+    {
+      "approval_id": "appr-1",
+      "created_at_ms": 1700000000100,
+      "expires_at_ms": 1700000600000,
+      "id": "appr-1",
+      "project_slug": "epsilon",
+      "status": "",
+      "summary": "Deploy release 0.1.0 to cluster",
+      "tier": "needs_approval",
+      "title": "Approve production deploy",
+      "updated_at_ms": 1700000000100,
+      "wake_on_activity": false
+    },
+    {
+      "card_id": "q-1",
+      "card_kind": "question",
+      "created_at_ms": 1700000000200,
+      "id": "q-1",
+      "project_slug": "epsilon",
+      "status": "",
+      "summary": "Option A vs Option B",
+      "tier": "questions",
+      "title": "Choose migration strategy",
+      "updated_at_ms": 1700000000200,
+      "wake_on_activity": false
+    }
+  ]
+}

@@ -540,12 +540,239 @@ char *epsilon_mobile_mesh_sign_approval(
     const char *request_json
 );
 
+/* --------------------------------------------------------------------------
+ * Unified Pure-Rust Logical UI Model (`epsilon-ui-model`, ADR 0025)
+ * -------------------------------------------------------------------------- */
+
 /**
- * Safely tear down and destroy an `EpsilonMeshClient` handle, joining the
- * callback dispatcher thread before returning so zero callbacks can ever fire
- * after free. NULL-safe.
+ * Opaque handle for the unified pure-Rust logical UI state machine shared
+ * across Web, macOS, iOS, and TUI (`crates/epsilon-ui-model`).
+ *
+ * Ownership & lifecycle:
+ * - Created by `epsilon_ui_create`.
+ * - Destroyed exactly once with `epsilon_ui_free` (NULL-safe).
+ * - Internally guarded by `Arc<Mutex<...>>`, so sharing it between the UI
+ *   thread and attached background transports (`EpsilonLocalDaemonClient` /
+ *   `EpsilonMeshClient`) is memory-safe regardless of free order.
+ * - All `char *` return values follow the uniform JSON envelope contract
+ *   (`{"ok":true,"data":...}` / `{"ok":false,"error":...}`) and MUST be freed
+ *   with `epsilon_mobile_string_free`.
+ */
+typedef struct EpsilonUiModel EpsilonUiModel;
+
+/**
+ * Flat binary header describing one coalesced 60fps streaming delta chunk
+ * inside `EpsilonHotPatchSlice`.
+ *
+ * `kind` discriminant values:
+ *   1 = AssistantText
+ *   2 = AssistantThought
+ *   3 = BashStdout
+ *   4 = BashStderr
+ *   5 = ResetDraft
+ *
+ * `target_off`/`target_len` and `chunk_off`/`chunk_len` are UTF-8 byte ranges
+ * inside `EpsilonHotPatchSlice::utf8_arena`.
+ */
+typedef struct {
+    uint32_t kind;
+    uint32_t target_off;
+    uint32_t target_len;
+    uint32_t chunk_off;
+    uint32_t chunk_len;
+    uint64_t seq;
+} EpsilonHotPatchHeader;
+
+/**
+ * Zero-JSON flat binary slice returned by `epsilon_ui_drain_hot_patches`.
+ *
+ * Lifetime:
+ * - `headers` and `utf8_arena` borrow buffers owned by `handle` and remain
+ *   valid until the next `epsilon_ui_drain_hot_patches(handle)` call or
+ *   `epsilon_ui_free(handle)`.
+ * - Background transport `apply_wire` calls never mutate these drained buffers.
+ * - When `header_count == 0`, `headers` is NULL; when `utf8_arena_len == 0`,
+ *   `utf8_arena` is NULL.
+ */
+typedef struct {
+    const EpsilonHotPatchHeader *headers;
+    size_t                       header_count;
+    const uint8_t               *utf8_arena;
+    size_t                       utf8_arena_len;
+} EpsilonHotPatchSlice;
+
+/**
+ * Serial UI update callback invoked whenever an attached transport feeds
+ * inbound `ServerFrame`s or `ConnectionChanged` events into an `EpsilonUiModel`.
+ *
+ * - `dirty_mask`: Bitwise OR of coalesced `DirtySections` bits modified since
+ *   the previous callback invocation.
+ * - `effects_json`: Temporary NUL-terminated UTF-8 JSON array of `UiEffect`
+ *   objects valid ONLY for the duration of the callback (`"[]"` when empty).
+ * - `user_ctx`: Opaque caller context pointer registered at attach time.
+ *
+ * Thread safety:
+ * - Invoked serially on a dedicated background dispatcher thread without
+ *   holding the `EpsilonUiModel` mutex (safe to call `epsilon_ui_*` inside
+ *   the callback; never call the owning transport's `*_free` from inside its
+ *   own callback thread).
+ */
+typedef void (*EpsilonUiUpdateCallback)(
+    uint32_t dirty_mask,
+    const char *effects_json,
+    void *user_ctx
+);
+
+/**
+ * Create a new `EpsilonUiModel` from a `SurfaceCapabilities` JSON payload and
+ * initial logical clock timestamp `now_ms`.
+ *
+ * Returns NULL on NULL pointer, invalid UTF-8, oversized input, invalid JSON,
+ * or caught internal panic.
+ */
+EpsilonUiModel *epsilon_ui_create(const char *surface_caps_json, uint64_t now_ms);
+
+/**
+ * Destroy an `EpsilonUiModel` handle. NULL-safe no-op.
+ */
+void epsilon_ui_free(EpsilonUiModel *handle);
+
+/**
+ * Emit initial bootstrap RPC effects and dirty section mask as a `UiUpdate`
+ * JSON envelope. Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_ui_bootstrap(EpsilonUiModel *handle);
+
+/**
+ * Dispatch a serialized `UiIntent` JSON object into `handle`, returning a
+ * `UiUpdate` JSON envelope. Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_ui_dispatch_intent(EpsilonUiModel *handle, const char *intent_json);
+
+/**
+ * Apply one serialized `UiWireInput` JSON object into `handle`, returning a
+ * `UiUpdate` JSON envelope. Streaming hot patches are buffered internally for
+ * zero-JSON draining via `epsilon_ui_drain_hot_patches`.
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_ui_apply_wire(EpsilonUiModel *handle, const char *wire_input_json);
+
+/**
+ * Apply a JSON array of `UiWireInput` objects inside one mutex acquisition,
+ * returning one coalesced `UiUpdate` JSON envelope.
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_ui_apply_wire_batch(
+    EpsilonUiModel *handle,
+    const char *wire_inputs_json_array
+);
+
+/**
+ * Update `SurfaceCapabilities` (e.g. on window resize or device rotation) and
+ * return the resulting `UiUpdate` JSON envelope.
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_ui_set_capabilities(
+    EpsilonUiModel *handle,
+    const char *surface_caps_json
+);
+
+/**
+ * Serialize one sectional view identified by a single `DirtySections` bit into
+ * `{"ok":true,"data":<SectionView>}`.
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_ui_read_section(const EpsilonUiModel *handle, uint32_t section_bit);
+
+/**
+ * Drain all buffered coalesced 60fps streaming hot patches into a zero-JSON
+ * flat binary slice backed by `handle` until the next drain or free.
+ * Returns an empty slice (NULL pointers, 0 counts) on NULL handle or empty queue.
+ */
+EpsilonHotPatchSlice epsilon_ui_drain_hot_patches(EpsilonUiModel *handle);
+
+/**
+ * Attach (or detach when `ui_model == NULL`) an `EpsilonUiModel` to an
+ * `EpsilonMeshClient` so inbound `/epsilon/rpc/1` `EventEnvelope`s and peer
+ * `ConnectionChanged` transitions feed directly into `ui_model` with serial
+ * coalesced callbacks via `callback(dirty_mask, effects_json, user_ctx)`.
+ *
+ * Returns `0` on success, `-1` if `handle` is NULL, or `-2` on error.
+ */
+int32_t epsilon_mobile_mesh_attach_ui_model(
+    EpsilonMeshClient *handle,
+    EpsilonUiModel *ui_model,
+    EpsilonUiUpdateCallback callback,
+    void *user_ctx
+);
+
+/**
+ * Safely tear down and destroy an `EpsilonMeshClient` handle, joining both
+ * the mesh event callback thread and any attached UI update callback thread
+ * before returning so zero callbacks can ever fire after free. NULL-safe.
  */
 void epsilon_mobile_mesh_handle_free(EpsilonMeshClient *handle);
+
+/* --------------------------------------------------------------------------
+ * Local Unix Domain Socket Daemon Client (`~/.epsilon/daemon.sock`)
+ * -------------------------------------------------------------------------- */
+
+/**
+ * Opaque handle for the multiplexed local Unix domain socket JSON-RPC and
+ * live `EventEnvelope` streaming client (`~/.epsilon/daemon.sock`).
+ *
+ * Ownership & lifecycle:
+ * - Created by `epsilon_local_daemon_connect`.
+ * - Must be destroyed exactly once with `epsilon_local_daemon_free` (NULL-safe).
+ * - `epsilon_local_daemon_free` cancels reader/writer tasks, shuts down the
+ *   owned Tokio runtime, and joins the serial UI callback thread BEFORE
+ *   returning — guaranteeing zero callbacks can fire on `user_ctx` after free.
+ */
+typedef struct EpsilonLocalDaemonClient EpsilonLocalDaemonClient;
+
+/**
+ * Connect to a local per-user `epsilon-daemon` Unix domain socket.
+ *
+ * Returns NULL on NULL pointer, invalid path, connection error, timeout, or
+ * unsupported platform.
+ */
+EpsilonLocalDaemonClient *epsilon_local_daemon_connect(const char *socket_path);
+
+/**
+ * Safely tear down and destroy an `EpsilonLocalDaemonClient` handle, joining
+ * any attached UI update callback thread before returning. NULL-safe.
+ */
+void epsilon_local_daemon_free(EpsilonLocalDaemonClient *handle);
+
+/**
+ * Execute a correlated JSON-RPC call over the local daemon Unix domain socket
+ * (`timeout_ms == 0` uses default 30000ms).
+ *
+ * Returns `{"ok":true,"data":<result>}` or structured error envelope
+ * `{"ok":false,"error":{"code":"...","message":"...","rpc_code":...,"data":...}}`.
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_local_daemon_rpc_call(
+    EpsilonLocalDaemonClient *handle,
+    const char *method,
+    const char *params_json,
+    uint64_t timeout_ms
+);
+
+/**
+ * Attach (or detach when `ui_model == NULL`) an `EpsilonUiModel` to this local
+ * daemon client so inbound `ServerFrame`s and `ConnectionChanged` lifecycle
+ * transitions stream directly into `ui_model` with serial coalesced callbacks
+ * via `callback(dirty_mask, effects_json, user_ctx)`.
+ *
+ * Returns `0` on success, `-1` if `handle` is NULL, or `-2` on error.
+ */
+int32_t epsilon_local_daemon_attach_ui_model(
+    EpsilonLocalDaemonClient *handle,
+    EpsilonUiModel *ui_model,
+    EpsilonUiUpdateCallback callback,
+    void *user_ctx
+);
 
 #ifdef __cplusplus
 }

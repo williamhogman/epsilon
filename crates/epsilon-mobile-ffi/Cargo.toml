@@ -13,6 +13,7 @@ base64 = { workspace = true }
 epsilon-bus = { workspace = true, default-features = false }
 epsilon-crypto = { workspace = true }
 epsilon-proto = { workspace = true }
+epsilon-ui-model = { workspace = true }
 hex = "0.4"
 iroh = "1.7"
 serde = { workspace = true }
