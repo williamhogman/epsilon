@@ -279,6 +279,16 @@
             pkgs.gnugrep
           ];
           text = ''
+            ${lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+              # Ensure macOS system directories (for /bin/launchctl) are appended after
+              # runtimeInputs and user PATH without shadowing anything.
+              for sys_dir in /bin /usr/bin; do
+                case ":''${PATH:-}:" in
+                  *":$sys_dir:"*) ;;
+                  *) export PATH="''${PATH:+$PATH:}$sys_dir" ;;
+                esac
+              done
+            ''}
             store_pkg=${lib.escapeShellArg "${epsilonPkg}"}
             install_profile=1
             skip_profile_mutation=0
@@ -396,15 +406,63 @@
               fi
             fi
 
+            # Lexically validate & normalize a user profile base directory without
+            # dereferencing symlinks (preserving upgrade-stable Nix profile paths).
+            # Mirrors `service.rs:validate_binary_abs_path` (`PR-08`): rejects empty,
+            # relative, root `/`, `//`, `.`/`..` segments, and ASCII control/DEL bytes;
+            # strips a single trailing `/` so joining `/nix/...` never produces `//`.
+            canonical_dir=""
+            canonicalize_profile_base_dir() {
+              local p="$1"
+              canonical_dir=""
+              case "$p" in
+                /*) ;;
+                *) return 1 ;;
+              esac
+              case "$p" in
+                *[$'\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f']*) return 1 ;;
+              esac
+              case "$p" in
+                *//*) return 1 ;;
+              esac
+              p="''${p%/}"
+              if [ -z "$p" ]; then
+                return 1
+              fi
+              case "$p" in
+                */./*|*/../*|*/.|*/..) return 1 ;;
+              esac
+              canonical_dir="$p"
+            }
+
+            safe_home=""
+            if canonicalize_profile_base_dir "''${HOME:-}"; then
+              safe_home="$canonical_dir"
+            fi
+
+            xdg_profile_bin=""
+            if [ -n "''${XDG_STATE_HOME:-}" ]; then
+              if canonicalize_profile_base_dir "$XDG_STATE_HOME"; then
+                xdg_profile_bin="$canonical_dir/nix/profiles/profile/bin/epsilon"
+              elif [ -n "$safe_home" ]; then
+                xdg_profile_bin="$safe_home/.local/state/nix/profiles/profile/bin/epsilon"
+              fi
+            elif [ -n "$safe_home" ]; then
+              xdg_profile_bin="$safe_home/.local/state/nix/profiles/profile/bin/epsilon"
+            fi
+
             if [ "$service_scope" = "system" ]; then
-              # Never select $HOME/.nix-profile in system mode (often under 0700 /root or user $HOME).
+              # Never select user-scoped profiles ($HOME/.nix-profile or XDG state profile)
+              # in system mode (often under 0700 /root or user $HOME).
               if [ "$profile_installed" -eq 1 ] && [ -x "/nix/var/nix/profiles/default/bin/epsilon" ]; then
                 epsilon_bin="/nix/var/nix/profiles/default/bin/epsilon"
               else
                 epsilon_bin="$store_pkg/bin/epsilon"
               fi
-            elif [ "$profile_installed" -eq 1 ] && [ -n "''${HOME:-}" ] && [ -x "$HOME/.nix-profile/bin/epsilon" ]; then
-              epsilon_bin="$HOME/.nix-profile/bin/epsilon"
+            elif [ "$profile_installed" -eq 1 ] && [ -n "$safe_home" ] && [ -x "$safe_home/.nix-profile/bin/epsilon" ]; then
+              epsilon_bin="$safe_home/.nix-profile/bin/epsilon"
+            elif [ "$profile_installed" -eq 1 ] && [ -n "$xdg_profile_bin" ] && [ -x "$xdg_profile_bin" ]; then
+              epsilon_bin="$xdg_profile_bin"
             elif [ "$profile_installed" -eq 1 ] && [ -x "/nix/var/nix/profiles/default/bin/epsilon" ]; then
               epsilon_bin="/nix/var/nix/profiles/default/bin/epsilon"
             else
@@ -672,48 +730,149 @@
             };
           };
 
-          epsilon-macos = pkgs.stdenv.mkDerivation {
-            pname = "epsilon-macos";
-            version = "0.1.0";
+          darwinPackages = lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin (
+            let
+              epsilon-mobile-ffi = pkgs.rustPlatform.buildRustPackage {
+                pname = "epsilon-mobile-ffi";
+                version = "0.1.0";
+                src = ./.;
 
-            src = lib.fileset.toSource {
-              root = ./mobile/ios;
-              fileset = lib.fileset.unions [
-                ./mobile/ios/Package.swift
-                ./mobile/ios/Sources/EpsilonShared
-                ./mobile/ios/Sources/EpsilonMac
-                ./mobile/ios/Tests/EpsilonSharedTests
-              ];
-            };
+                cargoLock = {
+                  lockFile = ./Cargo.lock;
+                };
 
-            nativeBuildInputs = [
-              pkgs.rcodesign
-              pkgs.swift
-              pkgs.swiftpm
-            ];
+                nativeBuildInputs = [
+                  pkgs.pkg-config
+                  pkgs.lld
+                ];
 
-            buildInputs = [
-              pkgs.apple-sdk_15
-            ];
+                buildInputs = [
+                  pkgs.libiconv
+                ];
 
-            # Bundle signing is performed in postFixup with rcodesign after
-            # rpath fixup and stripping so Info.plist and CodeResources are sealed.
-            darwinDontCodeSign = true;
+                MACOSX_DEPLOYMENT_TARGET = "14.0";
 
-            swiftpmFlags = [
-              "--product"
-              "EpsilonMac"
-            ];
+                cargoBuildFlags = [ "-p" "epsilon-mobile-ffi" "--lib" ];
 
-            # Swift 6.4.0 in nixpkgs propagates apple-sdk_27 where SwiftUI @State
-            # requires Apple's closed-source SwiftUIMacros plugin. Pin SDKROOT to
-            # apple-sdk_15 (macOS 15.5 SDK) where SwiftUI.State is a standard
-            # property wrapper so pure offline Nix sandbox builds succeed.
-            preBuild = ''
-              export DEVELOPER_DIR="${pkgs.apple-sdk_15}"
-              export SDKROOT="${pkgs.apple-sdk_15}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
-              export NIX_APPLE_SDK_VERSION=150500
-            '';
+                # Verified outside the Nix sandbox via `tools/verify full`.
+                doCheck = false;
+
+                installPhase = ''
+                  runHook preInstall
+
+                  target_dir="''${CARGO_TARGET_DIR:-target}/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release"
+                  static_lib="$target_dir/libepsilon_mobile_ffi.a"
+                  if [ ! -f "$static_lib" ]; then
+                    echo "error: compiled static library not found at $static_lib" >&2
+                    exit 1
+                  fi
+
+                  xcf="$out/Frameworks/EpsilonMobileFFI.xcframework"
+                  slice="$xcf/macos-arm64"
+                  mkdir -p "$slice/Headers"
+
+                  install -Dm0644 "$static_lib" "$slice/libepsilon_mobile_ffi.a"
+                  install -Dm0644 crates/epsilon-mobile-ffi/include/epsilon_mobile_ffi.h "$slice/Headers/epsilon_mobile_ffi.h"
+                  install -Dm0644 crates/epsilon-mobile-ffi/include/module.modulemap "$slice/Headers/module.modulemap"
+
+                  cat > "$xcf/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AvailableLibraries</key>
+	<array>
+		<dict>
+			<key>BinaryPath</key>
+			<string>libepsilon_mobile_ffi.a</string>
+			<key>HeadersPath</key>
+			<string>Headers</string>
+			<key>LibraryIdentifier</key>
+			<string>macos-arm64</string>
+			<key>LibraryPath</key>
+			<string>libepsilon_mobile_ffi.a</string>
+			<key>SupportedArchitectures</key>
+			<array>
+				<string>arm64</string>
+			</array>
+			<key>SupportedPlatform</key>
+			<string>macos</string>
+		</dict>
+	</array>
+	<key>CFBundlePackageType</key>
+	<string>XFWK</string>
+	<key>XCFrameworkFormatVersion</key>
+	<string>1.0</string>
+</dict>
+</plist>
+PLIST
+
+                  runHook postInstall
+                '';
+
+                meta = {
+                  description = "Rust C-ABI XCFramework for epsilon Apple native surfaces";
+                  license = with pkgs.lib.licenses; [ mit asl20 ];
+                  platforms = [ "aarch64-darwin" ];
+                };
+              };
+
+              epsilon-macos = pkgs.stdenv.mkDerivation {
+                pname = "epsilon-macos";
+                version = "0.1.0";
+
+                src = lib.fileset.toSource {
+                  root = ./mobile/ios;
+                  fileset = lib.fileset.unions [
+                    ./mobile/ios/Package.swift
+                    ./mobile/ios/Sources/EpsilonShared
+                    ./mobile/ios/Sources/EpsilonMac
+                    ./mobile/ios/Sources/EpsilonCompanion
+                    ./mobile/ios/Tests/EpsilonSharedTests
+                  ];
+                };
+
+                nativeBuildInputs = [
+                  pkgs.rcodesign
+                  pkgs.swift
+                  pkgs.swiftpm
+                ];
+
+                buildInputs = [
+                  pkgs.apple-sdk_15
+                ];
+
+                # Bundle signing is performed in postFixup with rcodesign after
+                # rpath fixup and stripping so Info.plist and CodeResources are sealed.
+                darwinDontCodeSign = true;
+
+                # Use SwiftPM's native build system because Swift 6.4's default
+                # swiftbuild engine invokes nixpkgs' sigtool `codesign` to verify
+                # XCFramework signatures, and sigtool only implements signing.
+                swiftpmFlags = [
+                  "--build-system"
+                  "native"
+                  "--product"
+                  "EpsilonMac"
+                ];
+
+                # Stage the pure offline Rust XCFramework before SwiftPM configures
+                # Package.swift so hasXCFramework evaluates true and links real FFI.
+                postPatch = ''
+                  mkdir -p Frameworks
+                  cp -R "${epsilon-mobile-ffi}/Frameworks/EpsilonMobileFFI.xcframework" Frameworks/
+                  chmod -R u+w Frameworks
+                '';
+
+                # Swift 6.4.0 in nixpkgs propagates apple-sdk_27 where SwiftUI @State
+                # requires Apple's closed-source SwiftUIMacros plugin. Pin SDKROOT to
+                # apple-sdk_15 (macOS 15.5 SDK) where SwiftUI.State is a standard
+                # property wrapper so pure offline Nix sandbox builds succeed.
+                preBuild = ''
+                  export DEVELOPER_DIR="${pkgs.apple-sdk_15}"
+                  export SDKROOT="${pkgs.apple-sdk_15}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+                  export NIX_APPLE_SDK_VERSION=150500
+                '';
 
             # Render the macOS Retina AppIcon.icns purely inside the sandbox via
             # headless CoreGraphics + ImageIO (no WindowServer or /usr/bin/iconutil).
@@ -1017,19 +1176,21 @@ SH
               rcodesign sign "$out/Applications/Epsilon.app"
             '';
 
-            meta = {
-              description = "Native macOS SwiftUI client for epsilon (Epsilon.app)";
-              license = with pkgs.lib.licenses; [ mit asl20 ];
-              mainProgram = "epsilon-macos";
-              platforms = [ "aarch64-darwin" ];
-            };
-          };
+                meta = {
+                  description = "Native macOS SwiftUI client for epsilon (Epsilon.app)";
+                  license = with pkgs.lib.licenses; [ mit asl20 ];
+                  mainProgram = "epsilon-macos";
+                  platforms = [ "aarch64-darwin" ];
+                };
+              };
+            in {
+              inherit epsilon-macos;
+            }
+          );
         in {
           inherit epsilon;
           default = epsilon;
-        } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
-          inherit epsilon-macos;
-        });
+        } // darwinPackages);
 
       apps = forAll (pkgs:
         let
@@ -1047,7 +1208,11 @@ SH
             type = "app";
             program = "${bootstrapApp}/bin/epsilon-bootstrap";
             meta = {
-              description = "Install epsilon into the Nix profile and bootstrap the local systemd daemon";
+              description =
+                if pkgs.stdenv.hostPlatform.isDarwin then
+                  "Install epsilon into the Nix profile and bootstrap the local launchd daemon"
+                else
+                  "Install epsilon into the Nix profile and bootstrap the local systemd daemon";
             };
           };
         } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
@@ -2296,16 +2461,37 @@ SH
           '';
 
           # Runtime bash test covering apps.<sys>.bootstrap argument parsing, --service system,
-          # duplicate --binary/--local suppression, -- terminator, and non-destructive profile add.
+          # duplicate --binary/--local suppression, -- terminator, XDG profile fallback,
+          # Darwin launchctl PATH handling, and non-destructive profile add.
+          expectedBootstrapDesc =
+            if pkgs.stdenv.hostPlatform.isDarwin then
+              "Install epsilon into the Nix profile and bootstrap the local launchd daemon"
+            else
+              "Install epsilon into the Nix profile and bootstrap the local systemd daemon";
+          bootstrapMetaOk =
+            self.apps.${system}.bootstrap.meta.description == expectedBootstrapDesc
+            && (
+              if pkgs.stdenv.hostPlatform.isDarwin then
+                lib.hasInfix "launchd" self.apps.${system}.bootstrap.meta.description
+                && !(lib.hasInfix "systemd" self.apps.${system}.bootstrap.meta.description)
+              else
+                lib.hasInfix "systemd" self.apps.${system}.bootstrap.meta.description
+                && !(lib.hasInfix "launchd" self.apps.${system}.bootstrap.meta.description)
+            );
           fakeBootstrapEpsilon = pkgs.writeShellScriptBin "epsilon" ''
             printf 'BIN=%s\n' "$0"
+            printf 'PATH=%s\n' "$PATH"
             printf 'ARGC=%s\n' "$#"
             for a in "$@"; do
               printf 'ARG=%s\n' "$a"
             done
           '';
           testBootstrapApp = mkBootstrapApp pkgs fakeBootstrapEpsilon;
-          bootstrapWrapperTest = pkgs.runCommand "check-bootstrap-wrapper" { } ''
+          bootstrapWrapperTest =
+            if !bootstrapMetaOk then
+              throw "flake check bootstrap-wrapper-test failed: unexpected apps.${system}.bootstrap.meta.description"
+            else
+              pkgs.runCommand "check-bootstrap-wrapper" { } ''
             set -euo pipefail
             workdir="$(mktemp -d)"
             trap 'rm -rf "$workdir"' EXIT
@@ -2433,6 +2619,159 @@ SH
             out_eoo="$("$bootstrap_bin" --no-profile -- --no-profile --local)"
             printf '%s\n' "$out_eoo" | ${pkgs.gnugrep}/bin/grep -Fq "ARG=--"
             printf '%s\n' "$out_eoo" | ${pkgs.gnugrep}/bin/grep -Fq "ARG=--no-profile"
+
+            # 7. XDG profile fallback in user mode (default ~/.local/state and explicit XDG_STATE_HOME),
+            #    and --service system NEVER leaks either XDG profile path.
+            make_fake_nix "ok"
+            xdg_home="$workdir/xdg-home"
+            mkdir -p "$xdg_home/.local/state/nix/profiles/profile/bin"
+            cat > "$xdg_home/.local/state/nix/profiles/profile/bin/epsilon" <<'SH'
+#!/bin/sh
+printf 'BIN=%s\n' "$0"
+for a in "$@"; do
+  printf 'ARG=%s\n' "$a"
+done
+SH
+            chmod +x "$xdg_home/.local/state/nix/profiles/profile/bin/epsilon"
+
+            out_xdg_default="$(env -u XDG_STATE_HOME HOME="$xdg_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin")"
+            printf '%s\n' "$out_xdg_default" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$xdg_home/.local/state/nix/profiles/profile/bin/epsilon"
+
+            out_xdg_sys="$(env -u XDG_STATE_HOME HOME="$xdg_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin" --service system)"
+            printf '%s\n' "$out_xdg_sys" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$store_bin"
+            if printf '%s\n' "$out_xdg_sys" | ${pkgs.gnugrep}/bin/grep -Fq ".local/state"; then
+              echo "FAIL: --service system leaked default XDG profile path" >&2
+              exit 1
+            fi
+
+            custom_xdg="$workdir/custom-xdg-state"
+            mkdir -p "$custom_xdg/nix/profiles/profile/bin"
+            cat > "$custom_xdg/nix/profiles/profile/bin/epsilon" <<'SH'
+#!/bin/sh
+printf 'BIN=%s\n' "$0"
+for a in "$@"; do
+  printf 'ARG=%s\n' "$a"
+done
+SH
+            chmod +x "$custom_xdg/nix/profiles/profile/bin/epsilon"
+
+            out_xdg_custom="$(XDG_STATE_HOME="$custom_xdg" HOME="$xdg_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin")"
+            printf '%s\n' "$out_xdg_custom" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$custom_xdg/nix/profiles/profile/bin/epsilon"
+
+            out_xdg_custom_sys="$(XDG_STATE_HOME="$custom_xdg" HOME="$xdg_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin" --service=system)"
+            printf '%s\n' "$out_xdg_custom_sys" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$store_bin"
+            if printf '%s\n' "$out_xdg_custom_sys" | ${pkgs.gnugrep}/bin/grep -Fq "custom-xdg-state"; then
+              echo "FAIL: --service=system leaked XDG_STATE_HOME profile path" >&2
+              exit 1
+            fi
+
+            # Priority: $HOME/.nix-profile wins over XDG profile when both exist.
+            out_prio="$(XDG_STATE_HOME="$custom_xdg" HOME="$fake_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin")"
+            printf '%s\n' "$out_prio" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$fake_home/.nix-profile/bin/epsilon"
+
+            # 7b. Canonicalization & PR-08 fail-closed validation of XDG_STATE_HOME and HOME:
+            # Trailing slash (including paths with spaces) is normalized cleanly with zero `//`.
+            spaced_xdg="$workdir/state with spaces"
+            mkdir -p "$spaced_xdg/nix/profiles/profile/bin"
+            cp "$custom_xdg/nix/profiles/profile/bin/epsilon" "$spaced_xdg/nix/profiles/profile/bin/epsilon"
+
+            out_xdg_trail="$(XDG_STATE_HOME="$spaced_xdg/" HOME="$workdir/empty-home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin")"
+            printf '%s\n' "$out_xdg_trail" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$spaced_xdg/nix/profiles/profile/bin/epsilon"
+            printf '%s\n' "$out_xdg_trail" | ${pkgs.gnugrep}/bin/grep -Fq "ARG=$spaced_xdg/nix/profiles/profile/bin/epsilon"
+            if printf '%s\n' "$out_xdg_trail" | ${pkgs.gnugrep}/bin/grep -Fq "//"; then
+              echo "FAIL: trailing-slash XDG_STATE_HOME produced '//' in binary path" >&2
+              exit 1
+            fi
+
+            out_home_trail="$(env -u XDG_STATE_HOME HOME="$fake_home/" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin")"
+            printf '%s\n' "$out_home_trail" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$fake_home/.nix-profile/bin/epsilon"
+            if printf '%s\n' "$out_home_trail" | ${pkgs.gnugrep}/bin/grep -Fq "//"; then
+              echo "FAIL: trailing-slash HOME produced '//' in binary path" >&2
+              exit 1
+            fi
+
+            # Symlinks in profile base are preserved lexically (not dereferenced via realpath).
+            ln -s "$custom_xdg" "$workdir/xdg-symlink"
+            out_xdg_sym="$(XDG_STATE_HOME="$workdir/xdg-symlink/" HOME="$workdir/empty-home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin")"
+            printf '%s\n' "$out_xdg_sym" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$workdir/xdg-symlink/nix/profiles/profile/bin/epsilon"
+
+            # Traversal (`..`), dot segments (`.`), empty segments (`//`), relative paths,
+            # root `/`, and control/newline characters fail closed and fall back cleanly.
+            for bad_xdg in \
+              "$spaced_xdg/../state with spaces" \
+              "$custom_xdg/./" \
+              "$custom_xdg//" \
+              "relative/xdg" \
+              "/" \
+              "$custom_xdg"$'\n'"x" \
+              "$custom_xdg"$'\t'"x" \
+              "$custom_xdg"$'\x7f'"x"; do
+              out_bad_xdg="$(XDG_STATE_HOME="$bad_xdg" HOME="$workdir/empty-home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin")"
+              printf '%s\n' "$out_bad_xdg" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$store_bin"
+              printf '%s\n' "$out_bad_xdg" | ${pkgs.gnugrep}/bin/grep -Fq "ARG=$store_bin"
+            done
+
+            # Invalid XDG_STATE_HOME falls back to valid $HOME/.local/state profile when present.
+            out_bad_xdg_home_fb="$(XDG_STATE_HOME="$custom_xdg/../custom-xdg-state" HOME="$xdg_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin")"
+            printf '%s\n' "$out_bad_xdg_home_fb" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$xdg_home/.local/state/nix/profiles/profile/bin/epsilon"
+
+            # Invalid HOME (traversal, `//`, `/`, control char) never leaks non-canonical path.
+            for bad_home in \
+              "$fake_home/../home" \
+              "$fake_home//" \
+              "/" \
+              "relative/home" \
+              "$(printf '%s\tx' "$fake_home")"; do
+              out_bad_home="$(env -u XDG_STATE_HOME HOME="$bad_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin")"
+              printf '%s\n' "$out_bad_home" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$store_bin"
+              printf '%s\n' "$out_bad_home" | ${pkgs.gnugrep}/bin/grep -Fq "ARG=$store_bin"
+            done
+
+            ${lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+              # 8. Darwin: appends /bin and /usr/bin (for /bin/launchctl) AFTER user PATH without shadowing.
+              mkdir -p "$workdir/userbin"
+              out_darwin_path="$(HOME="$fake_home" PATH="$workdir/userbin:$workdir/fakebin" "$bootstrap_bin" --no-profile --dry-run)"
+              darwin_path_line="$(printf '%s\n' "$out_darwin_path" | ${pkgs.gnugrep}/bin/grep '^PATH=' | head -n 1)"
+              darwin_path="''${darwin_path_line#PATH=}"
+              case ":$darwin_path:" in
+                *":/bin:"*) ;;
+                *)
+                  echo "FAIL: Darwin PATH missing /bin: $darwin_path" >&2
+                  exit 1
+                  ;;
+              esac
+              case ":$darwin_path:" in
+                *":/usr/bin:"*) ;;
+                *)
+                  echo "FAIL: Darwin PATH missing /usr/bin: $darwin_path" >&2
+                  exit 1
+                  ;;
+              esac
+              case ":$darwin_path:" in
+                *":$workdir/userbin:"*":/bin:/usr/bin:") ;;
+                *)
+                  echo "FAIL: Darwin PATH shadowed user PATH order: $darwin_path" >&2
+                  exit 1
+                  ;;
+              esac
+
+              # Verify existing /bin in user PATH is not duplicated or reordered ahead of userbin.
+              out_darwin_existing="$(HOME="$fake_home" PATH="$workdir/userbin:/bin:$workdir/fakebin" "$bootstrap_bin" --no-profile --dry-run)"
+              darwin_existing_line="$(printf '%s\n' "$out_darwin_existing" | ${pkgs.gnugrep}/bin/grep '^PATH=' | head -n 1)"
+              darwin_existing="''${darwin_existing_line#PATH=}"
+              bin_count="$(printf '%s\n' "$darwin_existing" | tr ':' '\n' | ${pkgs.gnugrep}/bin/grep -cx '/bin')"
+              if [ "$bin_count" -ne 1 ]; then
+                echo "FAIL: Darwin PATH duplicated /bin ($bin_count times): $darwin_existing" >&2
+                exit 1
+              fi
+              case ":$darwin_existing:" in
+                *":$workdir/userbin:/bin:$workdir/fakebin:/usr/bin:"*) ;;
+                *)
+                  echo "FAIL: Darwin PATH unexpectedly reordered existing /bin: $darwin_existing" >&2
+                  exit 1
+                  ;;
+              esac
+            ''}
 
             echo "PASS: bootstrap-wrapper-test" > "$out"
           '';
