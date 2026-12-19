@@ -1,0 +1,85 @@
+//! Unified pure-Rust logical UI state machine shared by Web (WASM), macOS (SwiftUI),
+//! iOS (SwiftUI), and TUI (`ratatui`) (`[D4]`, ADR 0011, ADR 0025).
+//!
+//! Strictly positioned at Layer 5 Pure ViewModel:
+//! - `#![forbid(unsafe_code)]`
+//! - ADR 0011 compile-time determinism lints (`clippy.toml` banning `HashMap`, `HashSet`,
+//!   wall clocks, and ambient RNG)
+//! - Dependencies strictly `epsilon-proto`, `serde`, and `serde_json` (zero I/O, zero async,
+//!   zero DOM/HTML/SwiftUI/ratatui, zero secret crypto material).
+
+#![forbid(unsafe_code)]
+
+pub mod artifact_state;
+pub mod calm_mode;
+pub mod capabilities;
+pub mod commands;
+pub mod diagnostics;
+pub mod markdown_split;
+pub mod model;
+pub mod remote_stream;
+pub mod sanitize;
+pub mod state;
+pub mod transport;
+pub mod voice;
+
+pub use artifact_state::{
+    ArtifactBoardFilter, ArtifactDrawerState, ArtifactFormatKind, ArtifactPreviewMode,
+    ArtifactSource, ArtifactTabItem, FilePreviewContent, MAX_DRAWER_TABS, MAX_IMAGE_PREVIEW_BYTES,
+    MAX_TEXT_PREVIEW_BYTES, TurnArtifactItem, WebArtifactFileSummary, detect_preview_kind,
+    validate_artifact_rel_path,
+};
+pub use calm_mode::{
+    ActivityPillView, ActivitySummary, UserPromptKind, build_turn_artifact_map,
+    classify_user_prompt, has_trace_items, is_internal_wakeup_prompt, item_entry_id,
+};
+pub use capabilities::{CompactTab, LayoutMode, SurfaceCapabilities, SurfaceKind};
+pub use commands::{
+    PALETTE_MAX_ITEMS, PaletteAction, PaletteItem, SLASH_COMMANDS, SlashCommandSpec,
+    build_palette_items, filter_slash_commands, is_reflection_session, parse_thinking_level,
+    parse_toggle_arg,
+};
+pub use diagnostics::{
+    JoinedPeer, JoinedPeerSummary, budget_bar_bucket, collect_joined_peers,
+    extract_projection_actions, extract_projection_choices, find_peer_record, join_node_and_peer,
+    resolve_local_node_label,
+};
+pub use markdown_split::{MAX_RICH_TAIL_BYTES, MarkdownSplit, StreamingMarkdownSplitter};
+pub use model::{
+    AgentsRosterView, BoardView, ComposerView, ConversationHeaderView, DiagnosticsView,
+    DirtySections, FileDrawerView, InboxView, InspectorView, ModalView, PaletteItemView,
+    PaletteView, ShellChromeView, SidebarProjectGroup, SidebarSwarmNode, SidebarTreeView,
+    SlashCommandItemView, SlashMenuView, StreamingTailView, ToastItem, ToastsView,
+    TranscriptSnapshot, TranscriptView, UiEffect, UiHotPatch, UiHotPatchKind, UiIntent, UiModel,
+    UiRoute, UiUpdate, UiWireInput, find_swarm_member, sort_inbox_snapshot,
+};
+pub use remote_stream::{
+    PeerStreamPhase, PeerSubscriptionKey, PeerSubscriptionRecord, ReadOnlyReason, RpcAccessClass,
+    TargetNode, WritabilityCheck,
+};
+pub use sanitize::{
+    MAX_INLINE_IMAGE_BASE64_BYTES, allowlisted_raster_mime, build_safe_image_data_uri,
+    civil_from_days, format_duration_ms, format_timestamp_ms, is_bidi_control, is_raw_hex_id,
+    is_safe_href, sanitize_human_label, sanitize_inline_image_base64,
+};
+pub use state::{
+    ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, BoardMessageView, BudgetSummarySnapshot,
+    DEFAULT_MODEL_NAME, DIRTY_AGENTS_ROSTER, DIRTY_ALL, DIRTY_ALL_SECTIONS, DIRTY_COMPOSER,
+    DIRTY_DIAGNOSTICS, DIRTY_FILE_DRAWER, DIRTY_HEADER, DIRTY_INBOX, DIRTY_INSPECTOR, DIRTY_MODAL,
+    DIRTY_NONE, DIRTY_PALETTE_LIST, DIRTY_SHELL, DIRTY_SIDEBAR, DIRTY_SLASH_MENU,
+    DIRTY_STREAM_TAIL, DIRTY_TOASTS, DIRTY_TRANSCRIPT, DIRTY_VOICE_BAR, DIRTY_WORKSPACE,
+    DaemonInfoSnapshot, DiagnosticErrorEntry, DivergentBranchNotice, FALLBACK_MODELS,
+    ImageMarkerView, InboundPolicySnapshot, InboxFilterCounts, MAX_DIAGNOSTIC_ERRORS,
+    MeshStatusSnapshot, QueuedPromptChip, RemoteInboxNodeStatus, RemoteSessionContext,
+    RendezvousPairingView, SwarmKey, SwarmTreeRow, ThoughtBlockState, TreeNodeRow, WebCardChoice,
+    WebCardKind, WebCardStatus, WebCardView, WebSessionSummary, WebSwarmSummary, WebTranscriptItem,
+    WebUiState, extract_mentions, model_badges, thinking_level_label, truncate_single_line,
+};
+pub use transport::{
+    ActiveModal, ConnectionStatus, EnvelopeCodec, InboxFilter, InspectorTab, PlaintextJsonCodec,
+    QueueTransport, SwarmTab, ThemeMode, TransportError, TransportKind, UiEvent, WebAction,
+    WebTransport, WebView,
+};
+pub use voice::{
+    VoiceBarState, VoiceBarView, VoiceEffect, VoiceHostEvent, VoiceSessionPhase, VoiceTarget,
+};

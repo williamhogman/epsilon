@@ -1,0 +1,22 @@
+{
+  "active": true,
+  "phase": {
+    "input_level": 0,
+    "mic_muted": false,
+    "model_speaking": false,
+    "output_level": 0,
+    "partial_model_transcript": "",
+    "partial_user_transcript": "Check inbox",
+    "phase": "live",
+    "provider": "openai-realtime",
+    "sample_rate_hz": 24000,
+    "session_id": "voice-1",
+    "started_at_ms": 1700000000000,
+    "target": {
+      "kind": "chief_of_staff"
+    },
+    "turn_count": 0,
+    "user_speaking": false
+  },
+  "visible": true
+}

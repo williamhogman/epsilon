@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use epsilon_proto::{MemberState, SessionId, SessionState, ThinkingLevel};
 
-use crate::state::{SwarmKey, WebUiState};
+use crate::state::{SwarmKey, WebSessionSummary, WebUiState};
 use crate::transport::{ActiveModal, InspectorTab};
 
 /// Maximum number of rows returned by [`build_palette_items`] (`WUI-P0-08`).
@@ -232,9 +232,15 @@ fn session_state_rank(state: SessionState) -> u8 {
     }
 }
 
-fn is_reflection_session(session_id: &SessionId, title: Option<&str>) -> bool {
-    session_id.as_str().starts_with("refl_")
-        || title.is_some_and(|t| t.starts_with("self-reflect:"))
+/// Unified reflection-session classifier shared across Sidebar and Command Palette (`ADR 0025`).
+pub fn is_reflection_session(s: &WebSessionSummary) -> bool {
+    s.session_id.as_str().starts_with("refl_")
+        || s.title
+            .as_deref()
+            .is_some_and(|t| t.starts_with("self-reflect:"))
+        || s.agent_name
+            .as_deref()
+            .is_some_and(|a| a.starts_with("self-reflect"))
 }
 
 fn collect_palette_candidates(state: &WebUiState, query: &str) -> Vec<PaletteItem> {
@@ -479,7 +485,7 @@ fn collect_palette_candidates(state: &WebUiState, query: &str) -> Vec<PaletteIte
         if worker_session_ids.contains(s.session_id.as_str()) {
             continue;
         }
-        let refl_rank = u8::from(is_reflection_session(&s.session_id, s.title.as_deref()));
+        let refl_rank = u8::from(is_reflection_session(s));
         let title = s
             .title
             .clone()

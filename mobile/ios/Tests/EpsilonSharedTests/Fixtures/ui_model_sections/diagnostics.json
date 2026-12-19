@@ -1,0 +1,11 @@
+{
+  "connection": {
+    "state": "connected"
+  },
+  "loading": false,
+  "open": false,
+  "peers": [],
+  "recent_errors": [],
+  "refresh_count": 0,
+  "snapshot_json": "{\n  \"budgets\": [],\n  \"connection\": {\n    \"state\": \"connected\"\n  },\n  \"daemon\": null,\n  \"inbound_policy\": null,\n  \"local_peer_id\": null,\n  \"mesh_status\": null,\n  \"nodes\": [],\n  \"peers\": [],\n  \"recent_rpc_errors\": []\n}"
+}

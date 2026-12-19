@@ -1,0 +1,41 @@
+{
+  "available_models": [
+    "gemini-4-neon",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash"
+  ],
+  "model_config": {
+    "code_execution": false,
+    "google_search": false,
+    "model": "gemini-4-neon",
+    "persistent_mode": false,
+    "thinking_level": "high",
+    "url_context": false
+  },
+  "rtt_ms": 0,
+  "session_id": "sess-golden",
+  "session_loading": false,
+  "session_state": "streaming",
+  "show_trace": false,
+  "stream_phase": {
+    "last_seen_seq": 0,
+    "phase": "live",
+    "transport_path": "local"
+  },
+  "target_node": {
+    "kind": "local"
+  },
+  "title": "sess-golden",
+  "total_usage": {
+    "cached_tokens": 0,
+    "output_tokens": 0,
+    "prompt_tokens": 0,
+    "thought_tokens": 0,
+    "total_tokens": 0
+  },
+  "transport_path": "local",
+  "writability": {
+    "status": "writable"
+  }
+}

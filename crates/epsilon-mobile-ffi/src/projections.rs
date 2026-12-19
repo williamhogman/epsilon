@@ -10,8 +10,10 @@ use epsilon_proto::{
     ApprovalRecord, ApprovalStatus, AssistantPart, Card, CardChoice, CardKind, CardLifecycleState,
     CardResponsePayload, CardTriageOp, EntryKind, InboxItem, InboxItemKind, InboxProjectionItem,
     InboxProjectionSnapshot, InboxTier, InboxTierCounts, MAX_DISPATCH_ID_LEN,
-    MobileRendezvousMessage, RpcId, RpcRequest, SessionEntry,
+    MobileRendezvousMessage, PeerId, RpcId, RpcRequest, SessionEntry, SwarmId,
+    cmp_inbox_projection_items,
 };
+use epsilon_ui_model::{SwarmKey, sort_inbox_snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -336,44 +338,23 @@ fn evaluate_triage_snooze(
 /// - Tier 2 (`alerts_and_updates`): oldest `created_at_ms`, then `id`.
 /// - Tier 3 (`snoozed`): earliest `snoozed_until_ms` first, then oldest `created_at_ms`, then `id`.
 /// - Tier 4 (`resolved`): newest `updated_at_ms` DESC, then newest `created_at_ms` DESC, then `id`.
+fn inbox_sort_proxy(item: &MobileInboxItem) -> InboxProjectionItem {
+    InboxProjectionItem {
+        id: item.id.clone(),
+        tier: item.tier_name,
+        created_at_ms: item.created_at_ms,
+        updated_at_ms: item.updated_at_ms,
+        expires_at_ms: item.expires_at_ms,
+        snoozed_until_ms: item.snoozed_until_ms,
+        wake_on_activity: item.wake_on_activity,
+        ..InboxProjectionItem::default()
+    }
+}
+
+/// Delegate canonical 5-tier Attention Inbox ordering strictly to L0
+/// `epsilon_proto::cmp_inbox_projection_items` (ADR 0021, ADR 0025).
 fn cmp_canonical_inbox_item(a: &MobileInboxItem, b: &MobileInboxItem) -> Ordering {
-    a.tier_name
-        .cmp(&b.tier_name)
-        .then_with(|| match a.tier_name {
-            InboxTier::NeedsApproval => (
-                a.expires_at_ms.unwrap_or(u64::MAX),
-                a.created_at_ms,
-                a.id.as_str(),
-            )
-                .cmp(&(
-                    b.expires_at_ms.unwrap_or(u64::MAX),
-                    b.created_at_ms,
-                    b.id.as_str(),
-                )),
-            InboxTier::Questions | InboxTier::AlertsAndUpdates => {
-                (a.created_at_ms, a.id.as_str()).cmp(&(b.created_at_ms, b.id.as_str()))
-            }
-            InboxTier::Snoozed => (
-                a.snoozed_until_ms.unwrap_or(u64::MAX),
-                a.created_at_ms,
-                a.id.as_str(),
-            )
-                .cmp(&(
-                    b.snoozed_until_ms.unwrap_or(u64::MAX),
-                    b.created_at_ms,
-                    b.id.as_str(),
-                )),
-            InboxTier::Resolved => (
-                Reverse(a.updated_at_ms),
-                Reverse(a.created_at_ms),
-                a.id.as_str(),
-            )
-                .cmp(&(
-                    Reverse(b.updated_at_ms),
-                    Reverse(b.created_at_ms),
-                    b.id.as_str(),
-                )),
-        })
+    cmp_inbox_projection_items(&inbox_sort_proxy(a), &inbox_sort_proxy(b))
 }
 
 fn active_tier_for_kind(item_kind: Option<InboxItemKind>, card_kind: Option<&str>) -> InboxTier {
@@ -562,7 +543,7 @@ fn is_canonical_projection_item_value(val: &Value) -> bool {
 }
 
 fn project_canonical_snapshot(
-    snapshot: InboxProjectionSnapshot,
+    mut snapshot: InboxProjectionSnapshot,
     cards_by_id: &BTreeMap<String, RawInboxCardInput>,
     approvals_by_id: &BTreeMap<String, RawInboxApprovalInput>,
     triage_by_card: &BTreeMap<String, CardTriageOp>,
@@ -570,6 +551,7 @@ fn project_canonical_snapshot(
     default_peer_id: Option<&str>,
     now_ms: u64,
 ) -> MobileInboxProjection {
+    sort_inbox_snapshot(&mut snapshot);
     let mut items = Vec::with_capacity(snapshot.items.len());
     for item in snapshot.items {
         let matched_approval = item
@@ -2116,14 +2098,29 @@ fn project_raw_swarm(sw: RawPulseSwarm, owning_node_peer_id: Option<&str>) -> Pu
     }
 }
 
-fn merge_swarm_view(by_id: &mut BTreeMap<String, PulseSwarmView>, incoming: PulseSwarmView) {
-    match by_id.get_mut(&incoming.swarm_id) {
+/// Key swarms by composite `(host_peer, swarm_id)` via `epsilon_ui_model::SwarmKey` so
+/// cross-node swarms sharing a name NEVER silently collide (Bug #6 fix, ADR 0025).
+fn swarm_view_key(view: &PulseSwarmView) -> SwarmKey {
+    SwarmKey {
+        host_peer: view
+            .node_peer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PeerId::from),
+        swarm_id: SwarmId::from(view.swarm_id.as_str()),
+    }
+}
+
+fn merge_swarm_view(by_key: &mut BTreeMap<SwarmKey, PulseSwarmView>, incoming: PulseSwarmView) {
+    let key = swarm_view_key(&incoming);
+    match by_key.get_mut(&key) {
         None => {
-            by_id.insert(incoming.swarm_id.clone(), incoming);
+            by_key.insert(key, incoming);
         }
         Some(existing) => {
             // Compute ranks strictly BEFORE mutating `active_workers` / `stalled_count`
-            // so status promotion is deterministic and independent of node order.
+            // so status promotion is deterministic and independent of input order.
             let existing_rank = swarm_status_rank(
                 &existing.status,
                 existing.active_workers,
@@ -2146,20 +2143,10 @@ fn merge_swarm_view(by_id: &mut BTreeMap<String, PulseSwarmView>, incoming: Puls
             existing.stalled_count = existing.stalled_count.max(incoming.stalled_count);
             if incoming_rank < existing_rank {
                 existing.status = incoming.status;
-                if incoming.node_peer_id.is_some() {
-                    existing.node_peer_id = incoming.node_peer_id;
-                }
                 if incoming.coordinator_session_id.is_some() {
                     existing.coordinator_session_id = incoming.coordinator_session_id;
                 }
             } else if incoming_rank == existing_rank {
-                existing.node_peer_id = match (existing.node_peer_id.take(), incoming.node_peer_id)
-                {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
                 existing.coordinator_session_id = match (
                     existing.coordinator_session_id.take(),
                     incoming.coordinator_session_id,
@@ -2169,13 +2156,8 @@ fn merge_swarm_view(by_id: &mut BTreeMap<String, PulseSwarmView>, incoming: Puls
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
                 };
-            } else {
-                if existing.node_peer_id.is_none() {
-                    existing.node_peer_id = incoming.node_peer_id;
-                }
-                if existing.coordinator_session_id.is_none() {
-                    existing.coordinator_session_id = incoming.coordinator_session_id;
-                }
+            } else if existing.coordinator_session_id.is_none() {
+                existing.coordinator_session_id = incoming.coordinator_session_id;
             }
         }
     }
@@ -2279,9 +2261,9 @@ pub fn parse_swarm_pulse_snapshot(raw_json: &str) -> Result<SwarmPulseProjection
         merge_project_record(&mut projects_by_slug, proj);
     }
 
-    let mut swarms_by_id: BTreeMap<String, PulseSwarmView> = BTreeMap::new();
+    let mut swarms_by_key: BTreeMap<SwarmKey, PulseSwarmView> = BTreeMap::new();
     for sw in input.swarms {
-        merge_swarm_view(&mut swarms_by_id, project_raw_swarm(sw, None));
+        merge_swarm_view(&mut swarms_by_key, project_raw_swarm(sw, None));
     }
 
     let mut nodes: Vec<PulseNodeView> = Vec::with_capacity(input.nodes.len());
@@ -2310,7 +2292,7 @@ pub fn parse_swarm_pulse_snapshot(raw_json: &str) -> Result<SwarmPulseProjection
             .map(|s| s.active_workers)
             .fold(0usize, usize::saturating_add);
         for sw in node_swarms {
-            merge_swarm_view(&mut swarms_by_id, sw);
+            merge_swarm_view(&mut swarms_by_key, sw);
         }
 
         let role = node
@@ -2366,11 +2348,15 @@ pub fn parse_swarm_pulse_snapshot(raw_json: &str) -> Result<SwarmPulseProjection
         ))
     });
 
-    let mut swarms: Vec<PulseSwarmView> = swarms_by_id.into_values().collect();
+    let mut swarms: Vec<PulseSwarmView> = swarms_by_key.into_values().collect();
     swarms.sort_by(|a, b| {
         let a_rank = swarm_status_rank(&a.status, a.active_workers, a.stalled_count);
         let b_rank = swarm_status_rank(&b.status, b.active_workers, b.stalled_count);
-        (a_rank, a.swarm_id.as_str()).cmp(&(b_rank, b.swarm_id.as_str()))
+        (a_rank, a.swarm_id.as_str(), a.node_peer_id.as_deref()).cmp(&(
+            b_rank,
+            b.swarm_id.as_str(),
+            b.node_peer_id.as_deref(),
+        ))
     });
 
     let mut active_swarms_by_project: BTreeMap<&str, usize> = BTreeMap::new();
@@ -3184,46 +3170,95 @@ mod tests {
     }
 
     #[test]
-    fn merge_swarm_view_promotes_status_deterministically_regardless_of_node_order() {
-        let make_snapshot = |first_active: bool| {
-            let idle_node = serde_json::json!({
-                "peer_id": "node-idle",
-                "label": "Node Idle",
-                "swarms": [{
-                    "swarm_id": "sw-shared",
-                    "label": "Shared Swarm",
-                    "status": "idle",
-                    "member_count": 2,
-                    "active_workers": 0,
-                    "open_cards": 0,
-                    "stalled_count": 0
-                }]
+    fn merge_swarm_view_preserves_distinct_cross_node_swarms_and_merges_same_host_deterministically()
+     {
+        // Bug #6 regression: two distinct nodes hosting the same `swarm_id` MUST NOT collide!
+        let cross_node_raw = serde_json::json!({
+            "nodes": [
+                {
+                    "peer_id": "node-idle",
+                    "label": "Node Idle",
+                    "swarms": [{
+                        "swarm_id": "sw-shared",
+                        "label": "Idle Swarm",
+                        "status": "idle",
+                        "member_count": 2,
+                        "active_workers": 0,
+                        "open_cards": 0,
+                        "stalled_count": 0
+                    }]
+                },
+                {
+                    "peer_id": "node-active",
+                    "label": "Node Active",
+                    "swarms": [{
+                        "swarm_id": "sw-shared",
+                        "label": "Active Swarm",
+                        "status": "active",
+                        "member_count": 3,
+                        "active_workers": 2,
+                        "open_cards": 1,
+                        "stalled_count": 0
+                    }]
+                }
+            ]
+        })
+        .to_string();
+
+        let cross_node =
+            parse_swarm_pulse_snapshot(&cross_node_raw).expect("parse cross-node same swarm_id");
+        assert_eq!(cross_node.swarms.len(), 2);
+        assert_eq!(
+            cross_node.swarms[0].node_peer_id.as_deref(),
+            Some("node-active")
+        );
+        assert_eq!(cross_node.swarms[0].status, "active");
+        assert_eq!(
+            cross_node.swarms[1].node_peer_id.as_deref(),
+            Some("node-idle")
+        );
+        assert_eq!(cross_node.swarms[1].status, "idle");
+
+        // Duplicate entries for the SAME composite `(host_peer, swarm_id)` key still merge
+        // deterministically regardless of input order.
+        let make_same_host = |first_active: bool| {
+            let idle = serde_json::json!({
+                "swarm_id": "sw-shared",
+                "label": "Shared Swarm",
+                "status": "idle",
+                "member_count": 2,
+                "active_workers": 0,
+                "open_cards": 0,
+                "stalled_count": 0
             });
-            let active_node = serde_json::json!({
-                "peer_id": "node-active",
-                "label": "Node Active",
-                "swarms": [{
-                    "swarm_id": "sw-shared",
-                    "label": "Shared Swarm",
-                    "status": "active",
-                    "member_count": 3,
-                    "active_workers": 2,
-                    "open_cards": 1,
-                    "stalled_count": 0
-                }]
+            let active = serde_json::json!({
+                "swarm_id": "sw-shared",
+                "label": "Shared Swarm",
+                "status": "active",
+                "member_count": 3,
+                "active_workers": 2,
+                "open_cards": 1,
+                "stalled_count": 0
             });
-            let nodes = if first_active {
-                vec![active_node, idle_node]
+            let swarms = if first_active {
+                vec![active, idle]
             } else {
-                vec![idle_node, active_node]
+                vec![idle, active]
             };
-            serde_json::json!({ "nodes": nodes }).to_string()
+            serde_json::json!({
+                "nodes": [{
+                    "peer_id": "node-same",
+                    "label": "Node Same",
+                    "swarms": swarms
+                }]
+            })
+            .to_string()
         };
 
         let idle_then_active =
-            parse_swarm_pulse_snapshot(&make_snapshot(false)).expect("parse [idle/0, active/2]");
+            parse_swarm_pulse_snapshot(&make_same_host(false)).expect("parse [idle, active]");
         let active_then_idle =
-            parse_swarm_pulse_snapshot(&make_snapshot(true)).expect("parse [active/2, idle/0]");
+            parse_swarm_pulse_snapshot(&make_same_host(true)).expect("parse [active, idle]");
 
         for projected in [&idle_then_active, &active_then_idle] {
             assert_eq!(projected.swarms.len(), 1);

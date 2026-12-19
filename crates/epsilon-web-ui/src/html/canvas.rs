@@ -124,9 +124,10 @@ pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
     out.push_str("</div>");
 }
 
-fn is_raw_hex_id(s: &str) -> bool {
-    s.len() >= 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
+use epsilon_ui_model::{
+    UserPromptKind, build_turn_artifact_map, civil_from_days, classify_user_prompt,
+    has_trace_items, is_internal_wakeup_prompt, is_raw_hex_id, item_entry_id,
+};
 
 fn resolve_swarm_title<'a>(state: &'a WebUiState, swarm_id: &'a str) -> &'a str {
     let target_peer = state.remote_session_view.as_ref().map(|r| &r.peer_id);
@@ -686,26 +687,6 @@ fn render_banners(state: &WebUiState, out: &mut String) {
     }
 }
 
-fn is_internal_wakeup_prompt(text: &str) -> bool {
-    let trimmed = text.trim_start();
-    trimmed.starts_with("[System Notice (") || trimmed.starts_with("[SwarmMention]")
-}
-
-fn has_trace_items(state: &WebUiState) -> bool {
-    state.transcript.iter().any(|item| match item {
-        WebTranscriptItem::BashBlock(_)
-        | WebTranscriptItem::SystemNotice { .. }
-        | WebTranscriptItem::Compaction { .. }
-        | WebTranscriptItem::BranchSummary { .. }
-        | WebTranscriptItem::ModelChange { .. } => true,
-        WebTranscriptItem::UserMessage { text, .. } => is_internal_wakeup_prompt(text),
-        WebTranscriptItem::AssistantTurn(turn) => turn.thought.is_some() || turn.usage.is_some(),
-        WebTranscriptItem::ImageAttachment(_)
-        | WebTranscriptItem::TurnError { .. }
-        | WebTranscriptItem::Cancelled { .. } => false,
-    })
-}
-
 #[derive(Default)]
 struct ActivitySummary {
     steps: usize,
@@ -822,36 +803,6 @@ impl ActivitySummary {
     }
 }
 
-fn item_entry_id(item: &WebTranscriptItem) -> Option<&str> {
-    match item {
-        WebTranscriptItem::UserMessage { id, .. }
-        | WebTranscriptItem::SystemNotice { id, .. }
-        | WebTranscriptItem::Compaction { id, .. }
-        | WebTranscriptItem::BranchSummary { id, .. }
-        | WebTranscriptItem::ModelChange { id, .. }
-        | WebTranscriptItem::Cancelled { id, .. } => id.as_ref().map(|e| e.as_str()),
-        WebTranscriptItem::AssistantTurn(turn) => turn.id.as_ref().map(|e| e.as_str()),
-        WebTranscriptItem::BashBlock(_)
-        | WebTranscriptItem::ImageAttachment(_)
-        | WebTranscriptItem::TurnError { .. } => None,
-    }
-}
-
-/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> `(Y, M, D)`).
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
-}
-
 /// Format a millisecond timestamp into a semantic `<time class="eps-ts">` element (`WUI-P1-15`).
 fn render_time_el(ts_ms: u64, out: &mut String) {
     const Y2K_MS: u64 = 946_684_800_000;
@@ -876,43 +827,6 @@ fn render_time_el(ts_ms: u64, out: &mut String) {
         out,
         r#"<time class="eps-ts" datetime="{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z" title="{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC">{month:02}-{day:02} {hour:02}:{min:02}</time>"#
     );
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UserPromptKind {
-    Human,
-    Daemon,
-    SystemNotice,
-    SwarmMention,
-    DelegatedBrief,
-}
-
-fn classify_user_prompt(text: &str) -> UserPromptKind {
-    let trimmed = text.trim_start();
-    if trimmed.starts_with("[daemon ") || trimmed.starts_with("[daemon]") {
-        return UserPromptKind::Daemon;
-    }
-    if trimmed.starts_with("[System Notice") {
-        return UserPromptKind::SystemNotice;
-    }
-    if trimmed.starts_with("[SwarmMention]") {
-        return UserPromptKind::SwarmMention;
-    }
-    let first_line = trimmed.lines().next().unwrap_or("");
-    if trimmed.starts_with("[Delegated")
-        || trimmed.starts_with("Delegated by ")
-        || trimmed.starts_with("Task brief:")
-        || trimmed.starts_with("Swarm task:")
-        || trimmed.starts_with("You are Maker ")
-        || trimmed.starts_with("You are Reviewer ")
-        || trimmed.starts_with("You are Coordinator ")
-        || trimmed.starts_with("You are Worker ")
-        || trimmed.starts_with("You are an agent in swarm ")
-        || (trimmed.starts_with("You are ") && first_line.contains(" in swarm "))
-    {
-        return UserPromptKind::DelegatedBrief;
-    }
-    UserPromptKind::Human
 }
 
 fn render_loading_skeleton(state: &WebUiState, out: &mut String) {
@@ -1119,46 +1033,6 @@ fn render_empty_transcript(out: &mut String) {
     out.push_str("</div></div>");
 }
 
-fn build_turn_artifact_map(state: &WebUiState) -> BTreeMap<usize, Vec<TurnArtifactItem>> {
-    let mut by_turn: BTreeMap<usize, Vec<TurnArtifactItem>> = BTreeMap::new();
-    if state.turn_artifacts.is_empty() {
-        return by_turn;
-    }
-
-    let mut by_entry_id: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut latest_completed_idx: Option<usize> = None;
-
-    for (idx, item) in state.transcript.iter().enumerate() {
-        if let WebTranscriptItem::AssistantTurn(turn) = item {
-            let rendered = state.show_trace || !turn.text.is_empty();
-            if !rendered {
-                continue;
-            }
-            if let Some(eid) = &turn.id {
-                by_entry_id.insert(eid.as_str(), idx);
-            }
-            if !turn.streaming {
-                latest_completed_idx = Some(idx);
-            }
-        }
-    }
-
-    for art in &state.turn_artifacts {
-        let matched = art
-            .entry_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|eid| by_entry_id.get(eid).copied())
-            .or(latest_completed_idx);
-        if let Some(target_idx) = matched {
-            by_turn.entry(target_idx).or_default().push(art.clone());
-        }
-    }
-
-    by_turn
-}
-
 fn render_transcript_item(
     idx: usize,
     item: &WebTranscriptItem,
@@ -1304,11 +1178,7 @@ fn render_transcript_item(
                     out.push_str("</div>");
                 }
                 out.push_str(r#"<div class="eps-prose">"#);
-                if let Some(cached) = &turn.rendered_prose_html {
-                    out.push_str(cached);
-                } else {
-                    out.push_str(&render_markdown(&turn.text));
-                }
+                out.push_str(&render_markdown(&turn.text));
                 out.push_str("</div>");
                 if !turn.streaming {
                     let copy_attr = escape_html_attr(&turn.text);
@@ -1984,7 +1854,6 @@ mod tests {
                 id: Some(EntryId::from("e-a1")),
                 thought: None,
                 text: "First paragraph\n\n```rust\nfn main() {}\n```".to_owned(),
-                rendered_prose_html: None,
                 streaming: false,
                 usage: None,
                 finish_reason: None,
@@ -2212,7 +2081,6 @@ mod tests {
                 id: Some(EntryId::from("e-turn-1")),
                 thought: None,
                 text: "First reply".to_owned(),
-                rendered_prose_html: None,
                 streaming: false,
                 usage: None,
                 finish_reason: None,
@@ -2221,7 +2089,6 @@ mod tests {
                 id: Some(EntryId::from("e-turn-2")),
                 thought: None,
                 text: "Second reply".to_owned(),
-                rendered_prose_html: None,
                 streaming: false,
                 usage: None,
                 finish_reason: None,

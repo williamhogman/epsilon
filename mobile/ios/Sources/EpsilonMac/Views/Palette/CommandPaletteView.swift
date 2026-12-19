@@ -137,8 +137,9 @@ struct CommandPaletteView: View {
                 CommandPaletteOverlayState.isOpen = false
             }
         }
-        .onChange(of: query) { _, _ in
+        .onChange(of: query) { _, newQuery in
             selectedIndex = 0
+            store.updatePaletteQuery(newQuery)
         }
         .onExitCommand {
             dismissPalette()

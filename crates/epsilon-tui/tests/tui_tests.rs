@@ -1113,7 +1113,9 @@ async fn runner_loop_dispatches_rpc_streams_events_and_resubscribes_on_reconnect
         })
         .expect("send delta");
 
-    // 3. Simulate SSH drop -> Reconnecting -> Connected; runner must auto-resubscribe with after_seq = 1.
+    // 3. Simulate SSH drop -> Reconnecting -> Connected; runner must auto-resubscribe Session
+    //    with after_seq = 1, reload `session.open` because session is busy (#242), AND subscribe
+    //    `EventScope::Global` (Bug #10 / ADR 0025).
     handle.set_status(ConnectionStatus::reconnecting(target.clone(), 1, None));
     handle.set_status(ConnectionStatus::connected(target));
 
@@ -1121,10 +1123,42 @@ async fn runner_loop_dispatches_rpc_streams_events_and_resubscribes_on_reconnect
         .rpc_rx
         .recv()
         .await
-        .expect("receive events.subscribe after reconnect");
+        .expect("receive session events.subscribe after reconnect");
     assert_eq!(sub_call.method, "events.subscribe");
     assert_eq!(sub_call.params["after_seq"], 1);
     let _ = sub_call.reply.send(Ok(json!({ "ok": true })));
+
+    let open_call = handle
+        .rpc_rx
+        .recv()
+        .await
+        .expect("receive busy session.open reload after reconnect (#242)");
+    assert_eq!(open_call.method, "session.open");
+    assert_eq!(open_call.params["session_id"], "sess-run");
+    let _ = open_call
+        .reply
+        .send(Ok(serde_json::to_value(SessionSnapshot {
+            meta: sample_meta("sess-run", None, None),
+            state: SessionState::Streaming,
+            entries: vec![],
+            tree_entries: vec![],
+            running_tasks: vec![],
+            last_seq: 1,
+            prompt_templates: vec![],
+        })
+        .unwrap()));
+
+    let global_sub_call = handle
+        .rpc_rx
+        .recv()
+        .await
+        .expect("receive EventScope::Global subscribe after reconnect");
+    assert_eq!(global_sub_call.method, "events.subscribe");
+    assert_eq!(
+        global_sub_call.params["scope"],
+        serde_json::to_value(EventScope::Global).unwrap()
+    );
+    let _ = global_sub_call.reply.send(Ok(json!({ "ok": true })));
 
     // 4. Quit via Ctrl+Q.
     input_tx.send(Event::Key(ctrl('q'))).expect("send ctrl+q");
@@ -2539,7 +2573,8 @@ fn swarm_hierarchical_tree_ordering_collapse_expand_and_visible_row_jump() {
         last_seq: 1,
     });
 
-    // Deterministic tree order: coordinator -> lead-a -> sub-1, sub-2 -> leaf-x -> worker-z.
+    // Canonical epsilon-ui-model tree order (`coordinator` pinned first -> active-first -> name ASC):
+    // coordinator -> lead-a (Working) -> sub-2 (Working) -> leaf-x (Stopped) -> sub-1 (Waiting) -> worker-z (Working).
     let rows = state.swarm_tree_rows();
     let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(
@@ -2547,9 +2582,9 @@ fn swarm_hierarchical_tree_ordering_collapse_expand_and_visible_row_jump() {
         vec![
             "coordinator",
             "lead-a",
-            "sub-1",
             "sub-2",
             "leaf-x",
+            "sub-1",
             "worker-z"
         ]
     );
@@ -2559,9 +2594,9 @@ fn swarm_hierarchical_tree_ordering_collapse_expand_and_visible_row_jump() {
     assert_eq!(rows[0].descendant_count, 5);
     assert_eq!(rows[1].prefix, "├─ ");
     assert_eq!(rows[1].descendant_count, 3);
-    assert_eq!(rows[2].prefix, "│ ├─ ");
-    assert_eq!(rows[3].prefix, "│ └─ ");
-    assert_eq!(rows[4].prefix, "│   └─ ");
+    assert_eq!(rows[2].prefix, "│  ├─ ");
+    assert_eq!(rows[3].prefix, "│  │  └─ ");
+    assert_eq!(rows[4].prefix, "│  └─ ");
     assert_eq!(rows[5].prefix, "└─ ");
 
     // Open Swarm overlay and verify rendered tree connectors and expanded chevrons.
@@ -2570,9 +2605,9 @@ fn swarm_hierarchical_tree_ordering_collapse_expand_and_visible_row_jump() {
     let expanded_screen = render_to_string(&state, 110, 26);
     assert!(expanded_screen.contains("*▾ coordinator"));
     assert!(expanded_screen.contains("├─ ▾ lead-a"));
-    assert!(expanded_screen.contains("│ ├─ sub-1"));
-    assert!(expanded_screen.contains("│ └─ ▾ sub-2"));
-    assert!(expanded_screen.contains("│   └─ leaf-x"));
+    assert!(expanded_screen.contains("│  ├─ ▾ sub-2"));
+    assert!(expanded_screen.contains("│  │  └─ leaf-x"));
+    assert!(expanded_screen.contains("│  └─ sub-1"));
     assert!(expanded_screen.contains("└─ worker-z"));
 
     // Move Down to `lead-a` (index 1) and collapse it via Space.
@@ -3419,6 +3454,37 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
         prompt_templates: vec![],
     });
     state.apply_swarm_snapshot(sample_swarm_snapshot());
+    // Hydrate gateway snapshot with `peer-dev-box` as an online writable `DevServer` peer so
+    // ADR 0024 fail-closed peer checks permit remote inbox actions on `peer-dev-box`.
+    state.apply_gateway_snapshot(MeshGatewaySnapshot {
+        local_peer_id: PeerId::from("peer-local"),
+        nodes: vec![GatewayNodeSnapshot {
+            peer_id: PeerId::from("peer-dev-box"),
+            label: "dev-box".to_owned(),
+            trust_tier: NodeTrustTier::DevServer,
+            is_local: false,
+            online: true,
+            capabilities: NodeCapabilities::default(),
+            projects: vec![],
+            swarms: vec![],
+            sessions: vec![],
+            last_refreshed_ms: Some(1_000),
+            health_state: Some(epsilon_proto::NodeHealthState::Online),
+            transport_path: TransportPath::DirectQuic,
+            rtt_ms: Some(4),
+            active_addr: None,
+            daemon_version: None,
+            protocol_version: None,
+            cert_expires_at_ms: None,
+            last_error_code: None,
+            last_error: None,
+        }],
+        budgets: vec![],
+        pending_approvals_count: 0,
+    });
+    // Inject logical clock `now_ms = 50_000` (distinct from stale `snapshot.generated_at_ms = 1_000`)
+    // to verify Bug #8 snooze fix uses `ui_model`'s logical clock rather than stale snapshot timestamps.
+    state.tick(50_000);
 
     // 1. Calm empty state when InboxOverlay opens with 0 items.
     let open_actions = state.handle_key(alt(KeyCode::Char('i')));
@@ -3577,8 +3643,9 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
         assert!(!dispatch_action(&transport, &mut state, act).await);
     }
 
-    // 5. Move down 3 rows to the snoozed item and press 's' to unsnooze (snoozed_until_ms = null).
-    state.handle_key(key(KeyCode::Char('j')));
+    // 5. Because `ui_model` optimistically moved `card-appr-1` into Snoozed (after `card-snz-1`
+    //    which has earlier `snoozed_until_ms = 9_000`), index 0 is now `card-q-1`, index 1 is
+    //    `card-alert-1`, and index 2 is `card-snz-1`. Move down 2 rows and unsnooze `card-snz-1`.
     state.handle_key(key(KeyCode::Char('j')));
     state.handle_key(key(KeyCode::Char('j')));
     let unsnooze_acts = state.handle_key(key(KeyCode::Char('s')));
@@ -3586,7 +3653,7 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
         assert!(!dispatch_action(&transport, &mut state, act).await);
     }
 
-    // 6. Move up to Questions card and reply inline via 'r' + text + Enter -> inbox.respond.
+    // 6. Move up to Questions card (index 0) and reply inline via 'r' + text + Enter -> inbox.respond.
     state.handle_key(key(KeyCode::Char('k')));
     state.handle_key(key(KeyCode::Char('k')));
     assert!(state.handle_key(key(KeyCode::Char('r'))).is_empty());
@@ -3610,7 +3677,7 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
     assert_eq!(seen[2].1["card_id"], "card-appr-1");
     assert_eq!(
         seen[2].1["snoozed_until_ms"],
-        json!(1_000 + DEFAULT_SNOOZE_DURATION_MS)
+        json!(50_000 + DEFAULT_SNOOZE_DURATION_MS)
     );
     assert_eq!(seen[2].1["wake_on_activity"], json!(true));
     assert_eq!(seen[2].1["actor"], "user");
@@ -3941,5 +4008,596 @@ fn connection_target_mesh_label_display_status_bar_and_writability() {
             mode: PromptMode::Normal,
             text: "run mesh deploy".to_owned(),
         }]
+    );
+}
+
+#[test]
+fn inbox_5_tier_sorting_delegates_to_l0_comparator_and_snooze_uses_logical_clock_bugs_4_and_8() {
+    use epsilon_proto::{InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier};
+    use epsilon_tui::{ActiveView, DEFAULT_SNOOZE_DURATION_MS};
+
+    let mut state = AppState::new(ConnectionTarget::Local);
+    // Out-of-order items across all 5 tiers specifically exercising:
+    // - NeedsApproval: expires_at_ms ASC (Some before None), then created_at_ms ASC
+    // - Snoozed: snoozed_until_ms ASC (Some before None)
+    // - Resolved: updated_at_ms DESC (newest-first, NOT inverted oldest-first!)
+    let items = vec![
+        InboxProjectionItem {
+            id: "appr-no-exp".to_owned(),
+            card_id: Some("appr-no-exp".to_owned()),
+            tier: InboxTier::NeedsApproval,
+            item_kind: Some(InboxItemKind::Approval),
+            title: "No expiry approval".to_owned(),
+            created_at_ms: 10,
+            updated_at_ms: 10,
+            expires_at_ms: None,
+            ..InboxProjectionItem::default()
+        },
+        InboxProjectionItem {
+            id: "appr-exp-late".to_owned(),
+            card_id: Some("appr-exp-late".to_owned()),
+            tier: InboxTier::NeedsApproval,
+            item_kind: Some(InboxItemKind::Approval),
+            title: "Late expiry".to_owned(),
+            created_at_ms: 20,
+            updated_at_ms: 20,
+            expires_at_ms: Some(9_000),
+            ..InboxProjectionItem::default()
+        },
+        InboxProjectionItem {
+            id: "appr-exp-soon".to_owned(),
+            card_id: Some("appr-exp-soon".to_owned()),
+            tier: InboxTier::NeedsApproval,
+            item_kind: Some(InboxItemKind::Approval),
+            title: "Soon expiry".to_owned(),
+            created_at_ms: 30,
+            updated_at_ms: 30,
+            expires_at_ms: Some(2_000),
+            ..InboxProjectionItem::default()
+        },
+        InboxProjectionItem {
+            id: "snz-late".to_owned(),
+            card_id: Some("snz-late".to_owned()),
+            tier: InboxTier::Snoozed,
+            title: "Snoozed late".to_owned(),
+            created_at_ms: 10,
+            updated_at_ms: 10,
+            snoozed_until_ms: Some(80_000),
+            ..InboxProjectionItem::default()
+        },
+        InboxProjectionItem {
+            id: "snz-soon".to_owned(),
+            card_id: Some("snz-soon".to_owned()),
+            tier: InboxTier::Snoozed,
+            title: "Snoozed soon".to_owned(),
+            created_at_ms: 50,
+            updated_at_ms: 50,
+            snoozed_until_ms: Some(20_000),
+            ..InboxProjectionItem::default()
+        },
+        InboxProjectionItem {
+            id: "res-old".to_owned(),
+            card_id: Some("res-old".to_owned()),
+            tier: InboxTier::Resolved,
+            title: "Resolved old".to_owned(),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            ..InboxProjectionItem::default()
+        },
+        InboxProjectionItem {
+            id: "res-new".to_owned(),
+            card_id: Some("res-new".to_owned()),
+            tier: InboxTier::Resolved,
+            title: "Resolved new".to_owned(),
+            created_at_ms: 200,
+            updated_at_ms: 5_000,
+            ..InboxProjectionItem::default()
+        },
+    ];
+    // Stale generated_at_ms = 1_000; logical clock injected at 9_000_000 (Bug #8!).
+    let snap = InboxProjectionSnapshot::from_items(items, 1_000, 1, None);
+    state.apply_inbox_projection(snap, vec![], vec![], 0);
+    state.tick(9_000_000);
+
+    let ordered_ids: Vec<&str> = state
+        .inbox_overlay
+        .visible_items()
+        .iter()
+        .map(|it| it.id.as_str())
+        .collect();
+    assert_eq!(
+        ordered_ids,
+        vec![
+            "appr-exp-soon",
+            "appr-exp-late",
+            "appr-no-exp",
+            "snz-soon",
+            "snz-late",
+            "res-new",
+            "res-old",
+        ],
+        "Bug #4: TUI Inbox must strictly follow L0 cmp_inbox_projection_items across all 5 tiers"
+    );
+
+    // Snoozing first item uses injected logical clock (9_000_000), NOT stale generated_at_ms (1_000).
+    state.active_view = ActiveView::InboxOverlay;
+    let actions = state.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(
+        actions,
+        vec![TuiAction::TriageInbox {
+            card_id: "appr-exp-soon".to_owned(),
+            snoozed_until_ms: Some(9_000_000 + DEFAULT_SNOOZE_DURATION_MS),
+            wake_on_activity: true,
+            peer_id: None,
+        }]
+    );
+
+    // Attempting to snooze a Resolved item is refused cleanly.
+    state.inbox_overlay.selected = 5; // "res-new"
+    let resolved_actions = state.handle_key(key(KeyCode::Char('s')));
+    assert!(resolved_actions.is_empty());
+}
+
+#[tokio::test]
+async fn writable_peer_enforcement_fails_closed_for_ephemeral_offline_revoked_and_unknown_bug_2() {
+    use epsilon_proto::{
+        InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier, NodeHealthState,
+    };
+    use epsilon_tui::{ActiveView, RpcAccessClass};
+
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(ConnectionTarget::Local));
+    let mut state = AppState::new(ConnectionTarget::Local);
+    state.tick(100_000);
+
+    let make_node = |id: &str, tier: NodeTrustTier, online: bool, hs: Option<NodeHealthState>| {
+        GatewayNodeSnapshot {
+            peer_id: PeerId::from(id),
+            label: id.to_owned(),
+            trust_tier: tier,
+            is_local: false,
+            online,
+            capabilities: NodeCapabilities::default(),
+            projects: vec![],
+            swarms: vec![],
+            sessions: vec![],
+            last_refreshed_ms: Some(1_000),
+            health_state: hs,
+            transport_path: TransportPath::DirectQuic,
+            rtt_ms: Some(5),
+            active_addr: None,
+            daemon_version: None,
+            protocol_version: None,
+            cert_expires_at_ms: None,
+            last_error_code: None,
+            last_error: None,
+        }
+    };
+
+    state.apply_gateway_snapshot(MeshGatewaySnapshot {
+        local_peer_id: PeerId::from("peer-local"),
+        nodes: vec![
+            make_node(
+                "peer-ephemeral",
+                NodeTrustTier::EphemeralVm,
+                true,
+                Some(NodeHealthState::Online),
+            ),
+            make_node(
+                "peer-offline",
+                NodeTrustTier::DevServer,
+                false,
+                Some(NodeHealthState::Offline),
+            ),
+            make_node(
+                "peer-revoked",
+                NodeTrustTier::OwnerDevice,
+                true,
+                Some(NodeHealthState::Revoked),
+            ),
+            make_node(
+                "peer-writable",
+                NodeTrustTier::DevServer,
+                true,
+                Some(NodeHealthState::Online),
+            ),
+        ],
+        budgets: vec![],
+        pending_approvals_count: 0,
+    });
+
+    assert!(!state.is_peer_writable(&PeerId::from("peer-ephemeral")));
+    assert!(!state.is_peer_writable(&PeerId::from("peer-offline")));
+    assert!(!state.is_peer_writable(&PeerId::from("peer-revoked")));
+    assert!(!state.is_peer_writable(&PeerId::from("peer-unknown")));
+    assert!(state.is_peer_writable(&PeerId::from("peer-writable")));
+    assert!(
+        state
+            .check_peer_writability(None, RpcAccessClass::LocalOrWritablePeer)
+            .is_writable()
+    );
+
+    let items: Vec<InboxProjectionItem> = [
+        ("c-eph", "peer-ephemeral"),
+        ("c-off", "peer-offline"),
+        ("c-rev", "peer-revoked"),
+        ("c-unk", "peer-unknown"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (cid, pid))| InboxProjectionItem {
+        id: cid.to_owned(),
+        card_id: Some(cid.to_owned()),
+        approval_id: Some(format!("appr-{i}")),
+        tier: InboxTier::NeedsApproval,
+        item_kind: Some(InboxItemKind::Approval),
+        peer_id: Some(PeerId::from(pid)),
+        title: format!("Blocked op on {pid}"),
+        created_at_ms: (i as u64 + 1) * 100,
+        updated_at_ms: (i as u64 + 1) * 100,
+        ..InboxProjectionItem::default()
+    })
+    .collect();
+    state.apply_inbox_projection(
+        InboxProjectionSnapshot::from_items(items, 1_000, 1, None),
+        vec![],
+        vec![],
+        0,
+    );
+    state.active_view = ActiveView::InboxOverlay;
+
+    for idx in 0..4 {
+        state.inbox_overlay.selected = idx;
+        assert!(state.handle_key(key(KeyCode::Char('a'))).is_empty());
+        assert!(state.handle_key(key(KeyCode::Char('d'))).is_empty());
+        assert!(state.handle_key(key(KeyCode::Char('s'))).is_empty());
+        assert!(state.handle_key(key(KeyCode::Char('r'))).is_empty());
+        assert!(!state.inbox_overlay.replying);
+        assert!(state.status_message.is_some());
+    }
+
+    // Defense-in-depth in runner::dispatch_action blocks read-only peer RPCs without hitting transport.
+    assert!(
+        !dispatch_action(
+            &transport,
+            &mut state,
+            TuiAction::ApproveInbox {
+                approval_id: "appr-0".to_owned(),
+                for_swarm: false,
+                peer_id: Some(PeerId::from("peer-ephemeral")),
+            },
+        )
+        .await
+    );
+    assert!(
+        handle.rpc_rx.try_recv().is_err(),
+        "fail-closed runner must emit zero RPCs for read-only EphemeralVm peer"
+    );
+}
+
+#[test]
+fn unified_active_agents_count_deduplicates_across_rosters_and_solo_sessions_bug_11() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    state.apply_swarm_snapshot(sample_swarm_snapshot()); // 2 active (sess-coord, sess-a), 1 stopped (sess-b)
+
+    // Gateway snapshot duplicates sw-42 AND adds a remote swarm with 1 active worker.
+    let mut remote_members = BTreeMap::new();
+    remote_members.insert(
+        "gpu-1".to_owned(),
+        sample_member("gpu-1", "sess-gpu-1", MemberState::Working, None, None, 0),
+    );
+    state.apply_gateway_snapshot(MeshGatewaySnapshot {
+        local_peer_id: PeerId::from("peer-local"),
+        nodes: vec![GatewayNodeSnapshot {
+            peer_id: PeerId::from("peer-remote"),
+            label: "remote".to_owned(),
+            trust_tier: NodeTrustTier::DevServer,
+            is_local: false,
+            online: true,
+            capabilities: NodeCapabilities::default(),
+            projects: vec![],
+            swarms: vec![
+                sample_swarm_snapshot().roster,
+                SwarmRoster {
+                    swarm_id: SwarmId::from("sw-remote"),
+                    title: "Remote".to_owned(),
+                    base_repo_path: "/remote".to_owned(),
+                    project: None,
+                    members: remote_members,
+                    stall_timeout_ms: None,
+                    created_at_ms: 1_000,
+                    archived: false,
+                    archived_at_ms: None,
+                },
+            ],
+            sessions: vec![],
+            last_refreshed_ms: Some(1_000),
+            health_state: None,
+            transport_path: TransportPath::DirectQuic,
+            rtt_ms: None,
+            active_addr: None,
+            daemon_version: None,
+            protocol_version: None,
+            cert_expires_at_ms: None,
+            last_error_code: None,
+            last_error: None,
+        }],
+        budgets: vec![],
+        pending_approvals_count: 0,
+    });
+
+    // Add 1 active solo session + 1 idle solo session.
+    state.apply_sessions_list(vec![
+        SessionSummary {
+            meta: sample_meta("sess-solo-busy", None, None),
+            state: SessionState::Streaming,
+        },
+        SessionSummary {
+            meta: sample_meta("sess-solo-idle", None, None),
+            state: SessionState::Idle,
+        },
+    ]);
+
+    // Expected deduplicated active set: {sess-coord, sess-a, sess-gpu-1, sess-solo-busy} = 4.
+    assert_eq!(state.active_agents_count(), 4);
+    assert_eq!(
+        state.active_agents_count(),
+        state.ui_model.state().total_active_agents_count()
+    );
+}
+
+#[tokio::test]
+async fn busy_reconnect_session_open_reload_clears_stuck_spinner_issue_242_bug_10() {
+    let target = ConnectionTarget::Ssh("remote-box".to_owned());
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(target.clone()));
+
+    let mut initial = AppState::new(target.clone());
+    initial.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-242", Some("e1"), None),
+        state: SessionState::Streaming,
+        entries: vec![SessionEntry {
+            id: EntryId::from("e1"),
+            parent_id: None,
+            ts_ms: 10,
+            kind: EntryKind::UserMessage {
+                text: "run build".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            idempotency_key: None,
+        }],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 4,
+        prompt_templates: vec![],
+    });
+
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("test backend");
+    let loop_task =
+        tokio::spawn(
+            async move { run_tui_loop(&mut terminal, transport, initial, input_rx).await },
+        );
+
+    // Drop and reconnect while session was busy; daemon completed the turn during disconnect.
+    handle.set_status(ConnectionStatus::reconnecting(target.clone(), 1, None));
+    handle.set_status(ConnectionStatus::connected(target));
+
+    let sub = handle.rpc_rx.recv().await.expect("session subscribe");
+    assert_eq!(sub.method, "events.subscribe");
+    assert_eq!(sub.params["after_seq"], 4);
+    let _ = sub.reply.send(Ok(json!({ "ok": true })));
+
+    let open = handle
+        .rpc_rx
+        .recv()
+        .await
+        .expect("busy session.open reload");
+    assert_eq!(open.method, "session.open");
+    let completed_entries = vec![
+        SessionEntry {
+            id: EntryId::from("e1"),
+            parent_id: None,
+            ts_ms: 10,
+            kind: EntryKind::UserMessage {
+                text: "run build".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            idempotency_key: None,
+        },
+        SessionEntry {
+            id: EntryId::from("e2"),
+            parent_id: Some(EntryId::from("e1")),
+            ts_ms: 20,
+            kind: EntryKind::AssistantTurn {
+                parts: vec![AssistantPart::Text {
+                    text: "Build finished while disconnected!".to_owned(),
+                    thought_signature: None,
+                }],
+                usage: None,
+                finish_reason: None,
+            },
+            idempotency_key: None,
+        },
+    ];
+    let _ = open.reply.send(Ok(serde_json::to_value(SessionSnapshot {
+        meta: sample_meta("sess-242", Some("e2"), None),
+        state: SessionState::Idle,
+        entries: completed_entries.clone(),
+        tree_entries: completed_entries,
+        running_tasks: vec![],
+        last_seq: 5,
+        prompt_templates: vec![],
+    })
+    .unwrap()));
+
+    let global_sub = handle.rpc_rx.recv().await.expect("global subscribe");
+    assert_eq!(global_sub.method, "events.subscribe");
+    assert_eq!(
+        global_sub.params["scope"],
+        serde_json::to_value(EventScope::Global).unwrap()
+    );
+    let _ = global_sub.reply.send(Ok(json!({ "ok": true })));
+
+    input_tx.send(Event::Key(ctrl('q'))).expect("quit");
+    let final_state = loop_task.await.expect("join").expect("loop ok");
+    assert_eq!(final_state.session_state, SessionState::Idle);
+    assert!(!final_state.is_busy());
+    assert!(final_state.transcript.iter().any(|item| matches!(
+        item,
+        TranscriptItem::AssistantTurn(turn) if turn.text.contains("Build finished while disconnected!")
+    )));
+}
+
+#[tokio::test]
+async fn multi_drop_reconnect_resubscribes_session_swarm_and_global_every_time_pr05() {
+    let target = ConnectionTarget::Ssh("multi-drop-vm".to_owned());
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(target.clone()));
+
+    let mut initial = AppState::new(target.clone());
+    initial.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-multi", None, Some("sw-42")),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 3,
+        prompt_templates: vec![],
+    });
+    initial.apply_swarm_snapshot(sample_swarm_snapshot()); // last_seq = 10
+
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("test backend");
+    let loop_task =
+        tokio::spawn(
+            async move { run_tui_loop(&mut terminal, transport, initial, input_rx).await },
+        );
+
+    // Perform TWO full disconnect -> reconnect cycles and verify Session + Swarm + Global
+    // are ALL resubscribed on BOTH reconnect #1 and reconnect #2!
+    for cycle in 1..=2u32 {
+        handle.set_status(ConnectionStatus::reconnecting(target.clone(), cycle, None));
+        handle.set_status(ConnectionStatus::connected(target.clone()));
+
+        let sess_sub = handle
+            .rpc_rx
+            .recv()
+            .await
+            .expect("session subscribe on reconnect");
+        assert_eq!(sess_sub.method, "events.subscribe");
+        assert_eq!(
+            sess_sub.params["scope"],
+            serde_json::to_value(EventScope::Session(SessionId::from("sess-multi"))).unwrap()
+        );
+        assert_eq!(sess_sub.params["after_seq"], 3);
+        let _ = sess_sub.reply.send(Ok(json!({ "ok": true })));
+
+        let swarm_sub = handle
+            .rpc_rx
+            .recv()
+            .await
+            .expect("swarm subscribe on reconnect");
+        assert_eq!(swarm_sub.method, "events.subscribe");
+        assert_eq!(
+            swarm_sub.params["scope"],
+            serde_json::to_value(EventScope::Swarm(SwarmId::from("sw-42"))).unwrap()
+        );
+        assert_eq!(swarm_sub.params["after_seq"], 10);
+        let _ = swarm_sub.reply.send(Ok(json!({ "ok": true })));
+
+        let global_sub = handle
+            .rpc_rx
+            .recv()
+            .await
+            .expect("global subscribe on reconnect");
+        assert_eq!(global_sub.method, "events.subscribe");
+        assert_eq!(
+            global_sub.params["scope"],
+            serde_json::to_value(EventScope::Global).unwrap()
+        );
+        let _ = global_sub.reply.send(Ok(json!({ "ok": true })));
+    }
+
+    input_tx.send(Event::Key(ctrl('q'))).expect("quit");
+    let final_state = loop_task.await.expect("join").expect("loop ok");
+    assert!(final_state.connection_status.is_connected());
+    assert!(
+        final_state.ui_model.state().status_banner.is_none(),
+        "synthetic internal reconnect RPC retirements must never pollute status_banner"
+    );
+}
+
+#[test]
+fn resolved_snooze_refusal_message_is_never_masked_after_reconnect_or_prior_snooze() {
+    use epsilon_proto::{InboxProjectionItem, InboxProjectionSnapshot, InboxTier};
+    use epsilon_tui::ActiveView;
+
+    let mut state = AppState::new(ConnectionTarget::Ssh("box".to_owned()));
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-res", None, None),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 1,
+        prompt_templates: vec![],
+    });
+    // Trigger reconnect catch-up (which retires unexecuted `swarm.list` quietly).
+    state.set_connection_status(ConnectionStatus::reconnecting(
+        ConnectionTarget::Ssh("box".to_owned()),
+        1,
+        None,
+    ));
+    state.set_connection_status(ConnectionStatus::connected(ConnectionTarget::Ssh(
+        "box".to_owned(),
+    )));
+    let _ = state.reconnect_catch_up_effects();
+
+    state.apply_inbox_projection(
+        InboxProjectionSnapshot::from_items(
+            vec![
+                InboxProjectionItem {
+                    id: "q-1".to_owned(),
+                    card_id: Some("q-1".to_owned()),
+                    tier: InboxTier::Questions,
+                    title: "Open question".to_owned(),
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    ..InboxProjectionItem::default()
+                },
+                InboxProjectionItem {
+                    id: "res-1".to_owned(),
+                    card_id: Some("res-1".to_owned()),
+                    tier: InboxTier::Resolved,
+                    title: "Resolved item".to_owned(),
+                    created_at_ms: 200,
+                    updated_at_ms: 200,
+                    ..InboxProjectionItem::default()
+                },
+            ],
+            1_000,
+            1,
+            None,
+        ),
+        vec![],
+        vec![],
+        0,
+    );
+    state.tick(50_000);
+    state.active_view = ActiveView::InboxOverlay;
+
+    // Snooze q-1 and simulate ok response (sets prior ui_model status_banner).
+    let acts = state.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(acts.len(), 1);
+    state.apply_inbox_triage_response(Ok(json!({ "ok": true, "snoozed": true })));
+
+    // Now attempt to snooze the Resolved item -> must show exact refusal message, never masked!
+    state.inbox_overlay.selected = 1; // "res-1"
+    let resolved_acts = state.handle_key(key(KeyCode::Char('s')));
+    assert!(resolved_acts.is_empty());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Cannot snooze a resolved inbox item.")
     );
 }

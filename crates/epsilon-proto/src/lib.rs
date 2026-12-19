@@ -81,7 +81,10 @@ pub use health::{
     SubprocessStuckReport, UnavailableReason, WatchdogMode, WorktreeHoldKind,
     WorktreeLivenessCheck,
 };
-pub use inbox::{InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts};
+pub use inbox::{
+    InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts,
+    cmp_inbox_projection_items,
+};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
 pub use mesh::{
     CrossNodeBudgetSummary, DaemonRpcMethod, GatewayNodeSnapshot, MAX_NODE_LABEL_LEN,

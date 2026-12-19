@@ -27,11 +27,27 @@ targets:
       macOS: "14.0"
     sources:
       - path: Sources/EpsilonShared
+    dependencies:
+      - framework: Frameworks/EpsilonMobileFFI.xcframework
+        embed: false
     settings:
       base:
         SWIFT_VERSION: "6.0"
         PRODUCT_BUNDLE_IDENTIFIER: dev.epsilon.shared
         GENERATE_INFOPLIST_FILE: YES
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "SystemConfiguration"
+          - "-framework"
+          - "CFNetwork"
+          - "-framework"
+          - "Network"
+          - "-lresolv"
 
   EpsilonCompanion:
     type: application
@@ -86,6 +102,8 @@ targets:
       - path: Sources/EpsilonMac
     dependencies:
       - target: EpsilonShared_macOS
+      - framework: Frameworks/EpsilonMobileFFI.xcframework
+        embed: false
     settings:
       base:
         SWIFT_VERSION: "6.0"
@@ -94,3 +112,16 @@ targets:
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         GENERATE_INFOPLIST_FILE: YES
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "SystemConfiguration"
+          - "-framework"
+          - "CFNetwork"
+          - "-framework"
+          - "Network"
+          - "-lresolv"

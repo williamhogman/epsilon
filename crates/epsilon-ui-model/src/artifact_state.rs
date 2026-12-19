@@ -1,7 +1,195 @@
 //! Shared pure-Rust UI state structs for the File & Artifact Presentation drawer,
-//! Turn Artifact Strip, and Swarm Board `CardKind::Artifact` summaries (ADR 0011).
+//! Turn Artifact Strip, and Swarm Board `CardKind::Artifact` summaries (ADR 0011, ADR 0025).
 
+use epsilon_proto::ProjectSlug;
 use serde::{Deserialize, Serialize};
+
+/// Maximum open LRU tabs retained in the File/Artifact Drawer (`PR-08`).
+pub const MAX_DRAWER_TABS: usize = 12;
+
+/// Maximum UTF-8 text preview payload retained in memory (256 KiB, `PR-08`).
+pub const MAX_TEXT_PREVIEW_BYTES: usize = 256 * 1024;
+
+/// Maximum raster image preview payload retained in memory (4 MiB, `PR-08`).
+pub const MAX_IMAGE_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+
+/// Fail-closed validation for workspace-relative artifact paths (`PR-08`):
+/// rejects empty paths, NUL bytes, absolute roots, backslashes, or any `..` traversal segment.
+pub fn validate_artifact_rel_path(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty artifact path");
+    }
+    if trimmed.bytes().any(|b| b == 0 || b < 0x20) {
+        return Err("control or NUL byte in artifact path");
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') {
+        return Err("absolute or backslash path rejected");
+    }
+    for seg in trimmed.split('/') {
+        if seg == ".." {
+            return Err("path traversal segment '..' rejected");
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Classified preview format driving the viewer toolbar and renderer dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactFormatKind {
+    Markdown,
+    Org,
+    Diff,
+    Csv,
+    Image,
+    Html,
+    Code,
+    PlainText,
+    Binary,
+}
+
+/// Classify a file into an [`ArtifactFormatKind`] from its MIME type and filename.
+pub fn detect_preview_kind(media_type: &str, filename: &str) -> ArtifactFormatKind {
+    let mime = media_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if mime == "text/html"
+        || mime == "application/xhtml+xml"
+        || matches!(ext.as_str(), "html" | "htm")
+    {
+        return ArtifactFormatKind::Html;
+    }
+    if matches!(
+        mime.as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+    ) || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
+    {
+        return ArtifactFormatKind::Image;
+    }
+    if mime == "text/markdown"
+        || mime == "text/x-markdown"
+        || matches!(ext.as_str(), "md" | "markdown")
+    {
+        return ArtifactFormatKind::Markdown;
+    }
+    if mime == "text/org" || mime == "text/x-org" || ext == "org" {
+        return ArtifactFormatKind::Org;
+    }
+    if mime == "text/x-diff" || mime == "text/x-patch" || matches!(ext.as_str(), "diff" | "patch") {
+        return ArtifactFormatKind::Diff;
+    }
+    if mime == "text/csv"
+        || mime == "text/tab-separated-values"
+        || matches!(ext.as_str(), "csv" | "tsv")
+    {
+        return ArtifactFormatKind::Csv;
+    }
+    if matches!(
+        ext.as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "py"
+            | "go"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "java"
+            | "swift"
+            | "kt"
+            | "rb"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "nix"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "json"
+            | "sql"
+            | "css"
+            | "xml"
+            | "dockerfile"
+            | "makefile"
+    ) || mime == "application/json"
+        || mime == "application/toml"
+        || mime == "application/xml"
+    {
+        return ArtifactFormatKind::Code;
+    }
+    if mime.starts_with("text/") || ext == "txt" || ext == "log" {
+        return ArtifactFormatKind::PlainText;
+    }
+    ArtifactFormatKind::Binary
+}
+
+/// Logical source descriptor for opening an artifact or workspace file in the unified File Drawer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ArtifactSource {
+    WorkspaceFile {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSlug>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_anchor: Option<u32>,
+    },
+    BoardArtifactCard {
+        card_id: String,
+        title: String,
+        media_type: String,
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_preview: Option<String>,
+    },
+    SpilledLog {
+        call_id: String,
+        path: String,
+    },
+    GitDiff {
+        workspace_path: String,
+        commit_or_ref: String,
+    },
+}
+
+/// Typed preview content delivered by platform file-fetch executors into `UiModel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FilePreviewContent {
+    Loading,
+    Text {
+        language_hint: String,
+        text: String,
+        total_bytes: u64,
+        truncated: bool,
+        line_offset: u32,
+    },
+    Image {
+        mime_type: String,
+        base64_data: String,
+    },
+    BinaryMeta {
+        mime_type: String,
+        byte_len: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256_prefix: Option<String>,
+    },
+    Error {
+        message: String,
+    },
+}
 
 /// Preview mode active inside the Slide-Over Split-Pane Artifact Viewer Drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -163,6 +351,18 @@ impl ArtifactDrawerState {
     pub fn close(&mut self) {
         self.open = false;
         self.loading = false;
+    }
+
+    /// Enforce bounded LRU tab cap (`MAX_DRAWER_TABS = 12`).
+    pub fn enforce_tab_bound(&mut self) {
+        if self.tabs.len() > MAX_DRAWER_TABS {
+            let overflow = self.tabs.len() - MAX_DRAWER_TABS;
+            self.tabs.drain(..overflow);
+            self.active_tab = self.active_tab.saturating_sub(overflow);
+        }
+        if !self.tabs.is_empty() && self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
     }
 }
 

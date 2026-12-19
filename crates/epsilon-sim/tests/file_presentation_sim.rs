@@ -1031,7 +1031,6 @@ fn web_ui_end_to_end_strip_chronological_board_and_sandboxed_drawer_light_and_da
                 id: Some(EntryId::from("e-turn-1")),
                 thought: None,
                 text: "Generated dashboard and migration audit.".to_owned(),
-                rendered_prose_html: None,
                 streaming: false,
                 usage: None,
                 finish_reason: Some("stop".to_owned()),

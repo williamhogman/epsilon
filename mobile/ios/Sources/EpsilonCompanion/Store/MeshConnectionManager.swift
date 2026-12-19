@@ -193,6 +193,8 @@ final class MeshConnectionManager {
     // MARK: - Internal State
 
     private let keychain: KeychainStore
+    private var attachedUiModel: UiModelFFIBridge?
+    private var attachedUiUpdateHandler: (@Sendable (DirtySections, [UiEffectDTO]) -> Void)?
     private let isPreviewMode: Bool
     private var mesh: EpsilonMeshFFI?
     private let taskBox = MeshTaskBox()
@@ -237,6 +239,9 @@ final class MeshConnectionManager {
             let client = try await EpsilonMeshFFI.create(seedHex: seedHex, relayMode: "public")
             self.mesh = client
             self.ownerIdentity = client.ownerIdentity
+            if let attachedUiModel, let attachedUiUpdateHandler {
+                await client.attachUiModel(attachedUiModel, onUpdate: attachedUiUpdateHandler)
+            }
             startEventConsumer(for: client)
             startNetworkMonitor()
 
@@ -311,6 +316,19 @@ final class MeshConnectionManager {
             }
         }
         isRunning = false
+    }
+
+    /// Attach (or detach when `uiModel == nil`) a unified Rust `UiModelFFIBridge` so inbound
+    /// `/epsilon/rpc/1` events and peer connection transitions feed directly into `EpsilonUiModel`.
+    func attachUiModel(
+        _ uiModel: UiModelFFIBridge?,
+        onUpdate: (@Sendable (DirtySections, [UiEffectDTO]) -> Void)? = nil
+    ) async {
+        attachedUiModel = uiModel
+        attachedUiUpdateHandler = onUpdate
+        if let client = mesh {
+            await client.attachUiModel(uiModel, onUpdate: onUpdate)
+        }
     }
 
     /// Explicitly shuts down the native `EpsilonMeshClient` handle.

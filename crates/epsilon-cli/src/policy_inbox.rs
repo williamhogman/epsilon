@@ -539,7 +539,7 @@ pub(crate) fn format_attention_inbox_human(
         return "attention inbox is empty".to_owned();
     }
 
-    items.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
+    items.sort_by(InboxProjectionItem::canonical_cmp);
 
     let mut lines = Vec::with_capacity(items.len());
     for item in &items {

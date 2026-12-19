@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 epsilon-crypto = { workspace = true }
 epsilon-proto = { workspace = true }
+epsilon-ui-model = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

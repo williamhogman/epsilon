@@ -13,8 +13,10 @@
 
 pub mod crypto;
 pub mod ffi_util;
+pub mod local_daemon_client;
 pub mod mesh_client;
 pub mod projections;
+pub mod ui_model_ffi;
 
 use std::ffi::{CString, c_char, c_void};
 use std::panic::{self, AssertUnwindSafe};
@@ -28,6 +30,10 @@ use ffi_util::{
     MAX_PAIRING_URI_V2_BYTES, MAX_SHORT_TOKEN_BYTES, catch_ffi, catch_ffi_raw, encode_error_json,
     free_secret_c_string_in_place, read_c_str_bounded,
 };
+pub use local_daemon_client::{
+    EpsilonLocalDaemonClient, epsilon_local_daemon_attach_ui_model, epsilon_local_daemon_connect,
+    epsilon_local_daemon_free, epsilon_local_daemon_rpc_call,
+};
 pub use mesh_client::{
     DisconnectPeerResponse, DrainOfflineNotesResponse, DrainedOfflineNote,
     EpsilonMeshEventCallback, MAX_KNOWN_PEERS, MESH_CREDENTIALS_V2_VERSION, MeshCallbackEvent,
@@ -36,6 +42,13 @@ pub use mesh_client::{
     MobileMeshClient, NetworkChangeResponse, PairedPeerEntry, PeerConnectionInfo,
     PeerTelemetrySnapshot, RefreshContactCardResponse, SendOfflineNoteResponse,
     UnsubscribeEventsResponse, parse_mesh_pairing_uri_v2,
+};
+pub use ui_model_ffi::{
+    EpsilonHotPatchHeader, EpsilonHotPatchSlice, EpsilonUiModel, EpsilonUiUpdateCallback,
+    MAX_WIRE_BATCH_ITEMS, MAX_WIRE_BATCH_JSON_BYTES, epsilon_ui_apply_wire,
+    epsilon_ui_apply_wire_batch, epsilon_ui_bootstrap, epsilon_ui_create,
+    epsilon_ui_dispatch_intent, epsilon_ui_drain_hot_patches, epsilon_ui_free,
+    epsilon_ui_read_section, epsilon_ui_set_capabilities,
 };
 
 /// Opaque C-ABI handle type alias for [`MobileMeshClient`].
@@ -846,6 +859,45 @@ pub unsafe extern "C" fn epsilon_mobile_mesh_sign_approval(
             unsafe { read_c_str_bounded(request_json, MAX_JSON_INPUT_BYTES, "request_json") }?;
         client.sign_approval(req_str)
     })
+}
+
+/// Attach (or detach when `ui_model == NULL`) an [`EpsilonUiModel`] to this `EpsilonMeshClient`
+/// so inbound `/epsilon/rpc/1` `EventEnvelope`s and peer `ConnectionChanged` transitions feed
+/// directly into `ui_model` with serial coalesced callback notifications via
+/// `callback(dirty_mask, effects_json, user_ctx)`.
+///
+/// Returns `0` on success, `-1` if `handle` is NULL, or `-2` on internal error/panic.
+///
+/// # Safety
+/// - `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+/// - `ui_model` must be NULL (to detach) or a live pointer returned by `epsilon_ui_create`.
+/// - If `callback` is non-NULL, `user_ctx` must remain valid and safe for serial background
+///   callback invocations until detached or `epsilon_mobile_mesh_handle_free(handle)` completes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_attach_ui_model(
+    handle: *mut EpsilonMeshClient,
+    ui_model: *mut EpsilonUiModel,
+    callback: EpsilonUiUpdateCallback,
+    user_ctx: *mut c_void,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `handle` checked non-NULL and caller guarantees live handle.
+        let client = unsafe { &*handle };
+        let model_opt = if ui_model.is_null() {
+            None
+        } else {
+            // SAFETY: `ui_model` checked non-NULL and caller guarantees live handle.
+            Some(unsafe { &*ui_model })
+        };
+        client.attach_ui_model(model_opt, callback, user_ctx)
+    }));
+    match result {
+        Ok(Ok(())) => 0,
+        _ => -2,
+    }
 }
 
 /// Safely tear down and free an [`EpsilonMeshClient`] handle.

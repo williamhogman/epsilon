@@ -10,7 +10,7 @@ public enum WorkspaceDestination: Sendable, Hashable {
     case project(slug: String)
 }
 
-/// Pair of a mesh node and one of its swarms, sorted active-first.
+/// Pair of a mesh node and one of its swarms.
 public struct NodeSwarmPair: Sendable, Hashable, Identifiable {
     public var id: String { "\(node.peerId):\(swarm.swarmId)" }
     public let node: MeshGatewayNode
@@ -22,15 +22,42 @@ public struct NodeSwarmPair: Sendable, Hashable, Identifiable {
     }
 }
 
-/// Canonical multiplatform `@MainActor @Observable` store powering Epsilon across Apple platforms.
+/// Thin `@MainActor @Observable` facade over Rust's `EpsilonUiModel` (`UiModelFFIBridge`) and
+/// `EpsilonTransport` (`RustLocalDaemonTransport` on macOS, mock transports in tests).
+///
+/// Architectural guarantees (ADR 0025):
+/// - Zero 20s polling timer (pure push + sequence-watermarked catch-up via Rust `UiModel`).
+/// - Zero Swift inbox re-sorting (Inbox order comes strictly from Rust L0 `cmp_inbox_projection_items`).
+/// - Zero Swift `active_agents_count` or Agent Tree sorting divergence (reads Rust `SidebarTreeView` / `AgentsRosterView`).
+/// - Node-scoped `SwarmKey(hostPeer, swarmId)` event routing (local `board_posted` never leaks into remote swarms).
+/// - CoS handoff (`discussWithChiefOfStaff`) prefills `composerDraft` — NEVER auto-sends without confirmation.
 @MainActor
 @Observable
 public final class EpsilonStore {
+    // MARK: - Unified Rust UiModel Sectional Projections
+
+    public var shellChrome: ShellChromeViewDTO?
+    public var sidebarTree: SidebarTreeViewDTO?
+    public var inboxView: InboxViewDTO?
+    public var conversationHeader: ConversationHeaderViewDTO?
+    public var transcriptSnapshot: TranscriptSnapshotDTO?
+    public var streamingTail: StreamingTailViewDTO?
+    public var composerView: ComposerViewDTO?
+    public var boardView: BoardViewDTO?
+    public var agentsRoster: AgentsRosterViewDTO?
+    public var paletteView: PaletteViewDTO?
+    public var diagnosticsView: DiagnosticsViewDTO?
+    public var voiceBar: VoiceBarViewDTO?
+    public var fileDrawer: FileDrawerViewDTO?
+    public var toastsView: ToastsViewDTO?
+
     // MARK: - Navigation & UI State
 
     public var selection: WorkspaceDestination = .inbox
     public var sidebarSearchText: String = ""
     public var isInspectorVisible: Bool = false
+    /// Editable composer draft prefilled by CoS handoff (`discussWithChiefOfStaff`) or synced from Rust `ComposerView`.
+    public var composerDraft: String = ""
 
     // MARK: - Connection & Diagnostics
 
@@ -54,7 +81,12 @@ public final class EpsilonStore {
     public var inboxItems: [InboxProjectionItem] = []
     public var inboxCounts: InboxTierCounts = .empty
     public var inboxRemoteNodes: [InboxRemoteNodeStatus] = []
-    public var selectedInboxTab: InboxFilterTab = .allOpen
+    public var selectedInboxTab: InboxFilterTab = .allOpen {
+        didSet {
+            guard selectedInboxTab != oldValue else { return }
+            syncInboxFilterToUiModel(selectedInboxTab)
+        }
+    }
     public var inboxCardErrors: [String: String] = [:]
     public var inboxBusyCardIds: Set<String> = []
     public var onNewUrgentInboxItems: (([InboxProjectionItem]) -> Void)?
@@ -80,43 +112,44 @@ public final class EpsilonStore {
     public var isPostingBoard: Bool = false
     public var boardError: String?
 
-    // MARK: - Transport & Configuration
+    // MARK: - Transport & Rust UiModel Bridge
 
     public let transport: any EpsilonTransport
-    @ObservationIgnored public var periodicRefreshIntervalSeconds: Double
+    public let uiModel: UiModelFFIBridge?
 
-    // MARK: - Private Lifecycle & Bookkeeping
+    // MARK: - Private Lifecycle & Coalescing Bookkeeping
 
     @ObservationIgnored private var isStarted: Bool = false
     @ObservationIgnored private var isRunningInitialStart: Bool = false
     @ObservationIgnored private var lastConnectionWasConnected: Bool = false
     @ObservationIgnored private var connectionTask: Task<Void, Never>?
     @ObservationIgnored private var eventTask: Task<Void, Never>?
-    @ObservationIgnored private var periodicRefreshTask: Task<Void, Never>?
-    @ObservationIgnored private var backgroundInboxTask: Task<Void, Never>?
+    @ObservationIgnored private var flushTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingDirtyMask: DirtySections = .none
     @ObservationIgnored private var hasCompletedInitialInboxLoad: Bool = false
     @ObservationIgnored private var seenUrgentInboxIds: Set<String> = []
+    @ObservationIgnored private var lastComposerTextVersion: UInt64 = 0
+    @ObservationIgnored private var lastSeenSeqByScope: [EventScope: UInt64] = [:]
 
     private static let maxLiveBashOutputBytes = 128 * 1024
 
     public init(
-        transport: any EpsilonTransport = UnixSocketRpcClient(),
-        periodicRefreshIntervalSeconds: Double = 20.0
+        transport: any EpsilonTransport = RustLocalDaemonTransport(),
+        capabilities: SurfaceCapabilities = .macOS()
     ) {
         self.transport = transport
-        self.periodicRefreshIntervalSeconds = periodicRefreshIntervalSeconds
+        self.uiModel = try? UiModelFFIBridge(capabilities: capabilities)
     }
 
-    // MARK: - Derived Properties
+    // MARK: - Derived Properties (Delegated to Rust UiModel)
 
     public var unreadInboxCount: Int {
-        inboxCounts.allOpen
+        shellChrome?.inboxBadgeCount ?? inboxView?.badgeCount ?? inboxCounts.allOpen
     }
 
+    /// Canonical deduplicated active agents count from Rust `UiModel` (Bug #11).
     public var activeAgentsCount: Int {
-        meshNodes.reduce(0) { acc, node in
-            acc + node.swarms.reduce(0) { $0 + $1.activeMemberCount }
-        }
+        shellChrome?.activeAgentsCount ?? sidebarTree?.activeAgentsCount ?? 0
     }
 
     public var projects: [ProjectRecord] {
@@ -159,18 +192,19 @@ public final class EpsilonStore {
         return true
     }
 
-    /// Canonical writable-peer check matching `crates/epsilon-web-ui/src/state.rs::is_peer_writable`.
+    /// Fail-closed writable-peer check aligned with Rust `epsilon-ui-model` (ADR 0024).
     public func isPeerWritable(_ peerId: String) -> Bool {
         if !isRemotePeer(peerId) {
             return true
         }
+        // Always enforce revocation fail-closed first even before diagnostics syncs.
         if meshPeers.contains(where: { $0.peerId == peerId && $0.revoked }) {
             return false
         }
-        guard let node = node(for: peerId) else {
-            return false
+        if let joinedPeer = diagnosticsView?.peers.first(where: { $0.peerId == peerId }) {
+            return joinedPeer.writable && !joinedPeer.revoked
         }
-        guard node.online else {
+        guard let node = node(for: peerId), node.online else {
             return false
         }
         if let health = node.healthState?.lowercased(),
@@ -181,20 +215,94 @@ public final class EpsilonStore {
         return tier == "owner_device" || tier == "dev_server"
     }
 
+    /// Assemble hierarchical `AgentTreeNode`s strictly from Rust `UiModel`'s `SidebarTreeView`
+    /// / `AgentsRosterView` row ordering with node-scoped `peerId:swarmId:name` IDs (Bug #12).
     public func agentTree(for swarm: SwarmRoster, peerId: String, nodeLabel: String) -> [AgentTreeNode] {
-        AgentTreeBuilder.buildTree(roster: swarm, peerId: peerId, nodeLabel: nodeLabel)
+        let hostPeer: String? = isRemotePeer(peerId) ? peerId : nil
+
+        if let roster = agentsRoster,
+           roster.swarmKey?.swarmId == swarm.swarmId,
+           roster.swarmKey?.hostPeer == hostPeer,
+           !roster.rows.isEmpty {
+            return AgentTreeNode.fromRustRows(
+                swarmId: swarm.swarmId,
+                peerId: peerId,
+                nodeLabel: nodeLabel,
+                rows: roster.rows,
+                roster: swarm
+            )
+        }
+
+        if let sidebar = sidebarTree {
+            let allSidebarSwarms = sidebar.standaloneSwarms + sidebar.projects.flatMap(\.swarms)
+            if let match = allSidebarSwarms.first(where: { $0.swarmId == swarm.swarmId && $0.hostPeer == hostPeer }),
+               !match.visibleRows.isEmpty {
+                return AgentTreeNode.fromRustRows(
+                    swarmId: swarm.swarmId,
+                    peerId: peerId,
+                    nodeLabel: nodeLabel,
+                    rows: match.visibleRows,
+                    roster: swarm
+                )
+            }
+        }
+
+        // Structural fallback when Rust sidebar rows have not hydrated yet (coordinator first, alphabetical).
+        let fallbackRows: [SwarmTreeRowDTO] = swarm.members.values
+            .sorted { lhs, rhs in
+                let lc = lhs.name == "coordinator"
+                let rc = rhs.name == "coordinator"
+                if lc != rc { return lc }
+                if lhs.depth != rhs.depth { return lhs.depth < rhs.depth }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+            .map { m in
+                SwarmTreeRowDTO(
+                    name: m.name,
+                    sessionId: m.sessionId,
+                    state: m.state,
+                    model: m.model,
+                    workspaceMode: m.workspaceMode,
+                    branch: m.branch,
+                    parent: m.parent,
+                    spawnedBy: m.spawnedBy,
+                    hostPeer: m.hostPeer ?? hostPeer,
+                    depth: Int(m.depth),
+                    prefix: "",
+                    isSelected: false
+                )
+            }
+        return AgentTreeNode.fromRustRows(
+            swarmId: swarm.swarmId,
+            peerId: peerId,
+            nodeLabel: nodeLabel,
+            rows: fallbackRows,
+            roster: swarm
+        )
     }
 
+    /// Returns items in Rust's exact L0 `cmp_inbox_projection_items` order (Bug #3).
     public func filteredInboxItems(for tab: InboxFilterTab) -> [InboxProjectionItem] {
-        inboxItems.filter { tab.matches($0) }
+        if let view = inboxView, tab.rustFilterName == view.filter {
+            return tab == .snoozed ? view.snoozedItems : view.visibleItems
+        }
+        return inboxItems.filter { tab.matches($0) }
     }
 
     public var isActiveSwarmWritable: Bool {
+        if let bw = boardView, let peerId = activeSwarmPeerId,
+           bw.swarmKey?.swarmId == activeSwarmId,
+           bw.swarmKey?.hostPeer == (isRemotePeer(peerId) ? peerId : nil) {
+            return bw.writability.isWritable
+        }
         guard let peerId = activeSwarmPeerId else { return true }
         return isPeerWritable(peerId)
     }
 
     public var isActiveSessionWritable: Bool {
+        if let header = conversationHeader, header.sessionId == activeSessionId {
+            return header.writability.isWritable
+        }
         guard let peerId = activeSessionPeerId else { return true }
         return isPeerWritable(peerId)
     }
@@ -205,7 +313,16 @@ public final class EpsilonStore {
         guard !isStarted else { return }
         isStarted = true
 
-        // Attach stream observers BEFORE connecting so initial transitions and early events are never missed.
+        // Attach Rust `UiModel` directly to `RustLocalDaemonTransport` for zero-double-subscribe
+        // Rust-to-Rust live push + coalesced dirty notifications.
+        if let rustTransport = transport as? RustLocalDaemonTransport, let uiModel {
+            await rustTransport.attachUiModel(uiModel) { [weak self] dirty, effects in
+                Task { @MainActor [weak self] in
+                    self?.handleAttachedUiModelCallback(dirty: dirty, effects: effects)
+                }
+            }
+        }
+
         let stateStream = await transport.connectionStateStream()
         let evStream = await transport.eventStream()
 
@@ -230,10 +347,8 @@ public final class EpsilonStore {
                 isRunningInitialStart = false
                 return
             }
-            lastError = nil
             lastConnectionWasConnected = true
-            _ = try? await transport.subscribe(scope: .global, afterSeq: nil)
-            await refreshAll(refreshRemote: true)
+            await bootstrapViaUiModel()
         } catch {
             if !(error is CancellationError) {
                 lastError = error.localizedDescription
@@ -241,22 +356,6 @@ public final class EpsilonStore {
             lastConnectionWasConnected = false
         }
         isRunningInitialStart = false
-
-        guard isStarted else { return }
-
-        let interval = periodicRefreshIntervalSeconds
-        if interval > 0 {
-            periodicRefreshTask = Task { [weak self] in
-                let nanos = UInt64(max(0.05, interval) * 1_000_000_000)
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: nanos)
-                    guard let self, !Task.isCancelled else { break }
-                    if self.connectionState.isConnected && !self.isRefreshing {
-                        await self.refreshAll(refreshRemote: true)
-                    }
-                }
-            }
-        }
     }
 
     public func stop() async {
@@ -267,12 +366,32 @@ public final class EpsilonStore {
         connectionTask = nil
         eventTask?.cancel()
         eventTask = nil
-        periodicRefreshTask?.cancel()
-        periodicRefreshTask = nil
-        backgroundInboxTask?.cancel()
-        backgroundInboxTask = nil
+        flushTask?.cancel()
+        flushTask = nil
+        pendingDirtyMask = .none
+        lastSeenSeqByScope.removeAll()
+        if let rustTransport = transport as? RustLocalDaemonTransport {
+            await rustTransport.attachUiModel(nil, onUpdate: nil)
+        }
         connectionState = .disconnected
         await transport.disconnect()
+    }
+
+    /// Bootstrap initial snapshots and single global event subscription cleanly.
+    private func bootstrapViaUiModel() async {
+        if let uiModel, let update = try? uiModel.bootstrap() {
+            // Subscribe once via Rust UiModel's canonical Global watermark effect.
+            for effect in update.effects where effect.effect == "subscribe_events" {
+                if let scope = effect.scope, effect.targetPeer == nil {
+                    let afterSeq = (effect.afterSeq ?? 0) > 0 ? effect.afterSeq : nil
+                    _ = try? await transport.subscribe(scope: scope, afterSeq: afterSeq)
+                }
+            }
+            pullDirtySections(update.dirty)
+        } else {
+            _ = try? await transport.subscribe(scope: .global, afterSeq: nil)
+        }
+        await refreshAll(refreshRemote: true)
     }
 
     public func refreshAll(refreshRemote: Bool = true) async {
@@ -319,84 +438,47 @@ public final class EpsilonStore {
             }
         }
 
-        switch dRes {
-        case .success(let info):
-            daemonInfo = info
-        case .failure(let err):
-            recordFailure(err)
-        }
-
-        switch pRes {
-        case .success(let resp):
-            localProjects = resp.projects
-        case .failure(let err):
-            recordFailure(err)
-        }
-
-        switch uaRes {
-        case .success(let status):
+        if case .success(let info) = dRes { daemonInfo = info } else if case .failure(let e) = dRes { recordFailure(e) }
+        if case .success(let resp) = pRes { localProjects = resp.projects } else if case .failure(let e) = pRes { recordFailure(e) }
+        if case .success(let status) = uaRes {
             userAgent = status.initialized ? status.userAgent : nil
-        case .failure(let err):
-            recordFailure(err)
-        }
-
-        switch mlRes {
-        case .success(let resp):
-            meshPeers = resp.peers
-        case .failure(let err):
-            recordFailure(err)
-        }
-
-        switch msRes {
-        case .success(let status):
+        } else if case .failure(let e) = uaRes { recordFailure(e) }
+        if case .success(let resp) = mlRes { meshPeers = resp.peers } else if case .failure(let e) = mlRes { recordFailure(e) }
+        if case .success(let status) = msRes {
             meshStatus = status
-            if localPeerId == nil, let pid = status.peerId, !pid.isEmpty {
-                localPeerId = pid
-            }
-        case .failure(let err):
-            recordFailure(err)
-        }
-
-        switch gwRes {
-        case .success(let snapshot):
+            if localPeerId == nil, let pid = status.peerId, !pid.isEmpty { localPeerId = pid }
+        } else if case .failure(let e) = msRes { recordFailure(e) }
+        if case .success(let snapshot) = gwRes {
             meshNodes = snapshot.nodes
             if let pid = snapshot.localPeerId, !pid.isEmpty {
                 localPeerId = pid
             } else if localPeerId == nil, let fallback = meshStatus?.peerId, !fallback.isEmpty {
                 localPeerId = fallback
             }
-            if let snapshotBudgets = snapshot.budgets {
-                budgets = snapshotBudgets
-            }
-        case .failure(let err):
-            recordFailure(err)
-        }
-
-        switch bRes {
-        case .success(let resp):
-            budgets = resp.budgets
-        case .failure(let err):
-            recordFailure(err)
-        }
-
-        switch inRes {
-        case .success(let resp):
+            if let snapshotBudgets = snapshot.budgets { budgets = snapshotBudgets }
+        } else if case .failure(let e) = gwRes { recordFailure(e) }
+        if case .success(let resp) = bRes { budgets = resp.budgets } else if case .failure(let e) = bRes { recordFailure(e) }
+        if case .success(let resp) = inRes {
             applyInboxListResponse(resp)
-        case .failure(let err):
-            recordFailure(err)
-        }
+        } else if case .failure(let e) = inRes { recordFailure(e) }
 
-        if let firstError {
-            lastError = firstError.localizedDescription
-        } else {
-            lastError = nil
-        }
+        // Synchronize Rust UiModel snapshots cleanly so Diagnostics, Palette, Sidebar, and Inbox stay canonical.
+        await syncBootstrapDataIntoUiModel(
+            gateway: try? gwRes.get(),
+            meshList: try? mlRes.get(),
+            inbox: try? inRes.get(),
+            projects: try? pRes.get(),
+            userAgent: try? uaRes.get()
+        )
+
+        lastError = firstError?.localizedDescription
     }
 
     public func navigate(to destination: WorkspaceDestination) async {
         selection = destination
         switch destination {
         case .inbox:
+            _ = try? uiModel?.dispatchUiEvent(.object(["type": .string("open_inbox")]))
             await refreshInbox()
         case .chiefOfStaff:
             await openChiefOfStaff()
@@ -409,12 +491,28 @@ public final class EpsilonStore {
         }
     }
 
+    // MARK: - Command Palette Delegation to Rust UiModel
+
+    public func updatePaletteQuery(_ query: String) {
+        guard let uiModel,
+              let update = try? uiModel.dispatchUiEvent(.object([
+                  "type": .string("update_palette_query"),
+                  "query": .string(query),
+              ])) else { return }
+        pullDirtySections(update.dirty.union(.palette))
+    }
+
     // MARK: - Attention Inbox Actions
 
     public func refreshInbox() async {
         do {
             let response = try await fetchInboxList()
             applyInboxListResponse(response)
+            await feedRpcResultIntoUiModel(
+                triggerEvent: .object(["type": .string("refresh_inbox")]),
+                expectedMethod: "inbox.list",
+                rawResult: try? JSONValue.from(response)
+            )
         } catch {
             if !(error is CancellationError) {
                 lastError = error.localizedDescription
@@ -478,7 +576,6 @@ public final class EpsilonStore {
         defer { inboxBusyCardIds.remove(key) }
         inboxCardErrors[key] = nil
 
-        // Strict field set matching daemon `InboxRespondParams` (`#[serde(deny_unknown_fields)]`).
         var params: [String: JSONValue] = [
             "card_id": .string(item.cardId ?? item.actionTargetId),
             "from": .string("user"),
@@ -515,6 +612,9 @@ public final class EpsilonStore {
         await triageInbox(item: item, snoozedUntilMs: nil)
     }
 
+    /// Bug #13 fix: Opens Chief of Staff and prefills `composerDraft` with editable discussion
+    /// context (matching WebUI's canonical `DiscussCardWithCos`). NEVER auto-sends without user
+    /// confirmation!
     public func discussWithChiefOfStaff(item: InboxProjectionItem) async {
         selection = .chiefOfStaff
         await openChiefOfStaff()
@@ -525,18 +625,27 @@ public final class EpsilonStore {
             return
         }
 
+        if let uiModel,
+           let update = try? uiModel.dispatchUiEvent(.object([
+               "type": .string("discuss_card_with_cos"),
+               "card_id": .string(item.cardId ?? item.approvalId ?? item.id),
+               "is_approval": .bool(item.isApproval),
+           ])) {
+            pullDirtySections(update.dirty.union(.composer))
+            if let rustDraft = composerView?.text, !rustDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                composerDraft = rustDraft
+                return
+            }
+        }
+
         var lines: [String] = [
             "Let's discuss this Attention Inbox item:",
             "- Title: \(item.displayTitle)",
             "- Tier: \(item.tier.displayTitle) (\(item.tier.rawValue))",
             "- Item ID: \(item.id)",
         ]
-        if let cardId = item.cardId, !cardId.isEmpty {
-            lines.append("- Card ID: \(cardId)")
-        }
-        if let approvalId = item.approvalId, !approvalId.isEmpty {
-            lines.append("- Approval ID: \(approvalId)")
-        }
+        if let cardId = item.cardId, !cardId.isEmpty { lines.append("- Card ID: \(cardId)") }
+        if let approvalId = item.approvalId, !approvalId.isEmpty { lines.append("- Approval ID: \(approvalId)") }
         if let nodeLabel = item.nodeLabel, !nodeLabel.isEmpty {
             if let pid = item.peerId, !pid.isEmpty {
                 lines.append("- Node: \(nodeLabel) (\(pid))")
@@ -546,16 +655,13 @@ public final class EpsilonStore {
         } else if let pid = item.peerId, !pid.isEmpty {
             lines.append("- Node Peer ID: \(pid)")
         }
-        if let swarmId = item.swarmId, !swarmId.isEmpty {
-            lines.append("- Swarm: \(swarmId)")
-        }
+        if let swarmId = item.swarmId, !swarmId.isEmpty { lines.append("- Swarm: \(swarmId)") }
         if !item.summary.isEmpty {
             lines.append("")
             lines.append("Summary:")
             lines.append(item.summary)
         }
-
-        await sendPrompt(text: lines.joined(separator: "\n"), mode: "follow_up")
+        composerDraft = lines.joined(separator: "\n")
     }
 
     // MARK: - Chat & Chief of Staff Actions
@@ -627,7 +733,17 @@ public final class EpsilonStore {
                 isSessionStreaming = Self.isStreamingSessionState(state)
             }
             if !isRemotePeer(peerId) {
-                _ = try? await transport.subscribe(scope: .session(sessionId), afterSeq: nil)
+                let scope = EventScope.session(sessionId)
+                let afterSeq = lastSeenSeqByScope[scope]
+                _ = try? await transport.subscribe(scope: scope, afterSeq: afterSeq)
+                await feedRpcResultIntoUiModel(
+                    triggerEvent: .object([
+                        "type": .string("open_session"),
+                        "session_id": .string(sessionId),
+                    ]),
+                    expectedMethod: "session.open",
+                    rawResult: try? JSONValue.from(resp)
+                )
             }
         } catch {
             guard activeSessionId == sessionId && activeSessionPeerId == peerId else { return }
@@ -697,7 +813,21 @@ public final class EpsilonStore {
         activeSwarmId = swarmId
         boardError = nil
         if !isRemotePeer(peerId) {
-            _ = try? await transport.subscribe(scope: .swarm(swarmId), afterSeq: nil)
+            let scope = EventScope.swarm(swarmId)
+            let afterSeq = lastSeenSeqByScope[scope]
+            _ = try? await transport.subscribe(scope: scope, afterSeq: afterSeq)
+        }
+        if let uiModel {
+            var ev: [String: JSONValue] = [
+                "type": .string("open_swarm"),
+                "swarm_id": .string(swarmId),
+            ]
+            if isRemotePeer(peerId) {
+                ev["host_peer"] = .string(peerId)
+            }
+            if let update = try? uiModel.dispatchUiEvent(.object(ev)) {
+                pullDirtySections(update.dirty)
+            }
         }
         await refreshActiveSwarm()
     }
@@ -747,9 +877,7 @@ public final class EpsilonStore {
             if let cached = node(for: peerId)?.swarms.first(where: { $0.swarmId == swarmId }) {
                 activeSwarmRoster = cached
             }
-            if !(err is CancellationError) {
-                firstError = firstError ?? err
-            }
+            if !(err is CancellationError) { firstError = firstError ?? err }
         }
 
         switch bRes {
@@ -759,16 +887,10 @@ public final class EpsilonStore {
                 return lhs.id < rhs.id
             }
         case .failure(let err):
-            if !(err is CancellationError) {
-                firstError = firstError ?? err
-            }
+            if !(err is CancellationError) { firstError = firstError ?? err }
         }
 
-        if let firstError {
-            boardError = firstError.localizedDescription
-        } else {
-            boardError = nil
-        }
+        boardError = firstError?.localizedDescription
     }
 
     public func postBoardMessage(body: String, to: [String] = [], urgent: Bool = false) async {
@@ -808,16 +930,44 @@ public final class EpsilonStore {
         }
     }
 
-    // MARK: - Live Event Handling
+    // MARK: - Live Event Handling (Node-Scoped + Sequence Dedupe + Hot-Patch Draining)
 
-    /// Handle a single inbound daemon event envelope (matching `crates/epsilon-proto/src/event.rs`).
+    /// Handle one inbound local-daemon `EventEnvelope` (deduplicated per scope, routed through
+    /// Rust `UiModel`, and strictly node-scoped for `SwarmKey(hostPeer, swarmId)` — Bug #7 & #9).
     public func handleEvent(_ envelope: EventEnvelope) async {
+        // Strict per-scope sequence deduplication (Bug #9).
+        if envelope.seq > 0 {
+            let prev = lastSeenSeqByScope[envelope.scope] ?? 0
+            if envelope.seq <= prev {
+                return
+            }
+            lastSeenSeqByScope[envelope.scope] = envelope.seq
+        }
+
+        // Feed into Rust UiModel for authoritative dirty tracking & zero-JSON hot-patch deltas.
+        var didApplyHotPatch = false
+        if let uiModel,
+           let scopeVal = try? JSONValue.from(envelope.scope),
+           let update = try? uiModel.applyWire(.object([
+               "input": .string("server_frame"),
+               "frame": .object([
+                   "frame": .string("event"),
+                   "seq": .uint(envelope.seq),
+                   "scope": scopeVal,
+                   "event": envelope.event,
+               ]),
+           ])) {
+            didApplyHotPatch = drainAndApplyHotPatches(from: uiModel)
+            pullDirtySections(update.dirty)
+        }
+
         let event = envelope.event
         let type = envelope.eventType
+        let isActiveSessionLocal = !isRemotePeer(activeSessionPeerId ?? "local")
 
         switch type {
         case "turn_started":
-            guard event["session_id"]?.stringValue == activeSessionId else { return }
+            guard isActiveSessionLocal, event["session_id"]?.stringValue == activeSessionId else { return }
             isSessionStreaming = true
             streamingAssistantText = ""
             streamingThoughtText = ""
@@ -825,41 +975,42 @@ public final class EpsilonStore {
             sessionError = nil
 
         case "turn_text_delta":
-            guard event["session_id"]?.stringValue == activeSessionId else { return }
+            guard isActiveSessionLocal, event["session_id"]?.stringValue == activeSessionId else { return }
             isSessionStreaming = true
-            if let delta = event["delta"]?.stringValue {
+            if !didApplyHotPatch, let delta = event["delta"]?.stringValue {
                 streamingAssistantText += delta
             }
 
         case "thought_delta":
-            guard event["session_id"]?.stringValue == activeSessionId else { return }
+            guard isActiveSessionLocal, event["session_id"]?.stringValue == activeSessionId else { return }
             isSessionStreaming = true
-            if let delta = event["delta"]?.stringValue {
+            if !didApplyHotPatch, let delta = event["delta"]?.stringValue {
                 streamingThoughtText += delta
             }
 
         case "tool_started":
-            guard event["session_id"]?.stringValue == activeSessionId else { return }
+            guard isActiveSessionLocal, event["session_id"]?.stringValue == activeSessionId else { return }
             isSessionStreaming = true
             if let callId = event["call"]?["id"]?.stringValue, liveBashOutputs[callId] == nil {
                 liveBashOutputs[callId] = ""
             }
 
         case "bash_output_chunk":
-            guard event["session_id"]?.stringValue == activeSessionId else { return }
+            guard isActiveSessionLocal, event["session_id"]?.stringValue == activeSessionId else { return }
             if let callId = event["call_id"]?.stringValue,
                let chunk = event["chunk"]?.stringValue {
                 isSessionStreaming = true
-                let existing = liveBashOutputs[callId] ?? ""
-                liveBashOutputs[callId] = Self.appendCapped(existing, chunk: chunk)
+                if !didApplyHotPatch {
+                    liveBashOutputs[callId] = Self.appendCapped(liveBashOutputs[callId] ?? "", chunk: chunk)
+                }
             }
 
         case "tool_completed":
-            guard event["session_id"]?.stringValue == activeSessionId else { return }
+            guard isActiveSessionLocal, event["session_id"]?.stringValue == activeSessionId else { return }
             isSessionStreaming = true
 
         case "turn_completed":
-            guard event["session_id"]?.stringValue == activeSessionId else { return }
+            guard isActiveSessionLocal, event["session_id"]?.stringValue == activeSessionId else { return }
             isSessionStreaming = false
             streamingAssistantText = ""
             streamingThoughtText = ""
@@ -870,12 +1021,12 @@ public final class EpsilonStore {
             }
 
         case "turn_error":
-            guard event["session_id"]?.stringValue == activeSessionId else { return }
+            guard isActiveSessionLocal, event["session_id"]?.stringValue == activeSessionId else { return }
             isSessionStreaming = false
             sessionError = event["message"]?.stringValue ?? "Turn failed"
 
         case "session_entry_appended":
-            guard event["session_id"]?.stringValue == activeSessionId else { return }
+            guard isActiveSessionLocal, event["session_id"]?.stringValue == activeSessionId else { return }
             if let entryVal = event["entry"], let entry = try? entryVal.decode(SessionEntry.self) {
                 if let idx = sessionEntries.firstIndex(where: { $0.id == entry.id }) {
                     sessionEntries[idx] = entry
@@ -885,15 +1036,18 @@ public final class EpsilonStore {
             }
 
         case "session_state_changed":
-            guard event["session_id"]?.stringValue == activeSessionId else { return }
+            guard isActiveSessionLocal, event["session_id"]?.stringValue == activeSessionId else { return }
             if let state = event["state"]?.stringValue {
                 isSessionStreaming = Self.isStreamingSessionState(state.lowercased())
                 activeSessionSummary = activeSessionSummary?.withState(state)
             }
 
         case "board_posted":
+            // Bug #7 fix: strictly node-scoped SwarmKey(local, swarmId) — never leak local board
+            // events into a same-named remote swarm!
             if let msgVal = event["message"], let message = try? msgVal.decode(BoardMessage.self) {
-                if message.swarmId == activeSwarmId {
+                let isActiveSwarmLocal = !isRemotePeer(activeSwarmPeerId ?? "local")
+                if isActiveSwarmLocal && message.swarmId == activeSwarmId {
                     if let idx = boardMessages.firstIndex(where: { $0.seq == message.seq }) {
                         boardMessages[idx] = message
                     } else {
@@ -909,8 +1063,7 @@ public final class EpsilonStore {
                     || msgVal["card_id"] != nil
                     || msgVal["card_kind"] != nil
                 if isInboxRelevant && isStarted {
-                    backgroundInboxTask?.cancel()
-                    backgroundInboxTask = Task { [weak self] in
+                    Task { [weak self] in
                         await self?.refreshInboxSilently()
                     }
                 }
@@ -945,7 +1098,333 @@ public final class EpsilonStore {
         }
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Rust UiModel Callback & Section Synchronization
+
+    private func handleAttachedUiModelCallback(dirty: DirtySections, effects: [UiEffectDTO]) {
+        if let uiModel {
+            drainAndApplyHotPatches(from: uiModel)
+        }
+        pendingDirtyMask.formUnion(dirty)
+        if flushTask == nil {
+            // 16ms 60fps coalesced MainActor flush for sectional JSON pulls.
+            flushTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 16_000_000)
+                guard let self else { return }
+                let mask = self.pendingDirtyMask
+                self.pendingDirtyMask = .none
+                self.flushTask = nil
+                self.pullDirtySections(mask)
+            }
+        }
+        if !effects.isEmpty {
+            Task { @MainActor [weak self] in
+                await self?.executeUiEffects(effects)
+            }
+        }
+    }
+
+    @discardableResult
+    private func drainAndApplyHotPatches(from uiModel: UiModelFFIBridge) -> Bool {
+        let patches = uiModel.drainHotPatches()
+        guard !patches.isEmpty else { return false }
+        for patch in patches {
+            switch patch.kind {
+            case .assistantText:
+                isSessionStreaming = true
+                streamingAssistantText += patch.chunk
+            case .assistantThought:
+                isSessionStreaming = true
+                streamingThoughtText += patch.chunk
+            case .bashStdout, .bashStderr:
+                isSessionStreaming = true
+                liveBashOutputs[patch.targetId] = Self.appendCapped(
+                    liveBashOutputs[patch.targetId] ?? "",
+                    chunk: patch.chunk
+                )
+            case .resetDraft:
+                streamingAssistantText = ""
+                streamingThoughtText = ""
+            }
+        }
+        return true
+    }
+
+    private func pullDirtySections(_ mask: DirtySections) {
+        guard let uiModel, !mask.isEmpty else { return }
+        if mask.contains(.shellChrome), let v = try? uiModel.readShellChrome() {
+            shellChrome = v
+        }
+        if mask.contains(.sidebarTree), let v = try? uiModel.readSidebarTree() {
+            sidebarTree = v
+            if let ua = v.userAgent { userAgent = ua }
+        }
+        if mask.contains(.inbox), let v = try? uiModel.readInbox() {
+            inboxView = v
+            inboxCounts = v.counts
+            inboxRemoteNodes = v.remoteNodes
+            for (k, err) in v.cardErrors {
+                inboxCardErrors[k] = err
+            }
+        }
+        if mask.contains(.conversationHeader), let v = try? uiModel.readConversationHeader() {
+            conversationHeader = v
+        }
+        if mask.contains(.transcriptFull), let v = try? uiModel.readTranscript() {
+            transcriptSnapshot = v
+            if v.sessionId == activeSessionId {
+                let projected = Self.projectSessionEntries(from: v)
+                if !projected.isEmpty {
+                    sessionEntries = projected
+                }
+            }
+        }
+        if mask.contains(.streamingTail), let v = try? uiModel.readStreamingTail() {
+            streamingTail = v
+            if v.sessionId == activeSessionId {
+                isSessionStreaming = v.streaming
+                if let turn = v.turn {
+                    streamingAssistantText = turn.text
+                    streamingThoughtText = turn.thought?.text ?? ""
+                } else {
+                    streamingAssistantText = ""
+                    streamingThoughtText = ""
+                    liveBashOutputs = [:]
+                }
+            }
+        }
+        if mask.contains(.composer), let v = try? uiModel.readComposer() {
+            composerView = v
+            if v.textVersion != lastComposerTextVersion {
+                lastComposerTextVersion = v.textVersion
+                composerDraft = v.text
+            }
+        }
+        if mask.contains(.board), let v = try? uiModel.readBoard() {
+            boardView = v
+            let activeHostPeer: String? = activeSwarmPeerId.flatMap { isRemotePeer($0) ? $0 : nil }
+            if v.swarmKey?.swarmId == activeSwarmId && v.swarmKey?.hostPeer == activeHostPeer {
+                boardMessages = v.messages.sorted { lhs, rhs in
+                    if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
+                    return lhs.id < rhs.id
+                }
+            }
+        }
+        if mask.contains(.agentsRoster), let v = try? uiModel.readAgentsRoster() {
+            agentsRoster = v
+        }
+        if mask.contains(.palette), let v = try? uiModel.readPalette() {
+            paletteView = v
+        }
+        if mask.contains(.diagnostics), let v = try? uiModel.readDiagnostics() {
+            diagnosticsView = v
+        }
+        if mask.contains(.voiceBar), let v = try? uiModel.readVoiceBar() {
+            voiceBar = v
+        }
+        if mask.contains(.fileDrawer), let v = try? uiModel.readFileDrawer() {
+            fileDrawer = v
+        }
+        if mask.contains(.toasts), let v = try? uiModel.readToasts() {
+            toastsView = v
+        }
+    }
+
+    private func executeUiEffects(_ effects: [UiEffectDTO]) async {
+        for effect in effects {
+            switch effect.effect {
+            case "subscribe_events":
+                if let scope = effect.scope, effect.targetPeer == nil {
+                    let afterSeq = (effect.afterSeq ?? 0) > 0 ? effect.afterSeq : nil
+                    _ = try? await transport.subscribe(scope: scope, afterSeq: afterSeq)
+                }
+            case "rpc_call":
+                guard let reqId = effect.id, let method = effect.method else { continue }
+                let params = effect.params ?? .object([:])
+                let timeoutSec = Double(effect.timeoutMs ?? 15_000) / 1000.0
+                do {
+                    let result: JSONValue
+                    if let targetPeer = effect.targetPeer {
+                        result = try await callPeer(peerId: targetPeer, method: method, params: params, timeoutSeconds: timeoutSec)
+                    } else {
+                        result = try await transport.call(method: method, params: params, timeoutSeconds: timeoutSec)
+                    }
+                    if let uiModel,
+                       let upd = try? uiModel.applyWire(.object([
+                           "input": .string("server_frame"),
+                           "frame": .object([
+                               "frame": .string("response"),
+                               "id": .uint(reqId),
+                               "result": result,
+                           ]),
+                       ])) {
+                        pullDirtySections(upd.dirty)
+                    }
+                } catch {
+                    if let uiModel,
+                       let upd = try? uiModel.applyWire(.object([
+                           "input": .string("rpc_transport_error"),
+                           "id": .uint(reqId),
+                           "code": .int(-32000),
+                           "message": .string(error.localizedDescription),
+                       ])) {
+                        pullDirtySections(upd.dirty)
+                    }
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func syncInboxFilterToUiModel(_ tab: InboxFilterTab) {
+        guard let uiModel,
+              let update = try? uiModel.dispatchUiEvent(.object([
+                  "type": .string("set_inbox_filter"),
+                  "filter": .string(tab.rustFilterName),
+              ])) else { return }
+        pullDirtySections(update.dirty.union(.inbox))
+    }
+
+    private func feedRpcResultIntoUiModel(
+        triggerEvent: JSONValue,
+        expectedMethod: String,
+        rawResult: JSONValue?
+    ) async {
+        guard let uiModel, let rawResult,
+              let update = try? uiModel.dispatchUiEvent(triggerEvent),
+              let matching = update.effects.first(where: { $0.effect == "rpc_call" && $0.method == expectedMethod }),
+              let reqId = matching.id
+        else { return }
+        if let applied = try? uiModel.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("response"),
+                "id": .uint(reqId),
+                "result": rawResult,
+            ]),
+        ])) {
+            pullDirtySections(applied.dirty)
+        }
+    }
+
+    private func syncBootstrapDataIntoUiModel(
+        gateway: MeshGatewaySnapshot?,
+        meshList: MeshListResponse?,
+        inbox: InboxListResponse?,
+        projects: ProjectListResponse?,
+        userAgent: UserAgentStatusResponse?
+    ) async {
+        guard let uiModel, let boot = try? uiModel.bootstrap() else { return }
+        let reqIdByMethod: [String: UInt64] = Dictionary(
+            boot.effects.compactMap { eff -> (String, UInt64)? in
+                guard eff.effect == "rpc_call", let m = eff.method, let id = eff.id else { return nil }
+                return (m, id)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var frames: [JSONValue] = []
+        func enqueue(_ method: String, _ val: JSONValue?) {
+            guard let val, let reqId = reqIdByMethod[method] else { return }
+            frames.append(.object([
+                "input": .string("server_frame"),
+                "frame": .object([
+                    "frame": .string("response"),
+                    "id": .uint(reqId),
+                    "result": val,
+                ]),
+            ]))
+        }
+
+        // Feed mesh.list BEFORE / alongside mesh.gateway.snapshot so Rust UiModel's DiagnosticsView
+        // and ConversationHeaderView/BoardView writability checks always observe peer revocations.
+        if let meshList { enqueue("mesh.list", try? JSONValue.from(meshList)) }
+        if let gateway { enqueue("mesh.gateway.snapshot", try? JSONValue.from(gateway)) }
+        if let inbox { enqueue("inbox.list", try? JSONValue.from(inbox)) }
+        if let projects { enqueue("project.list", try? JSONValue.from(projects)) }
+        if let userAgent { enqueue("user_agent.status", try? JSONValue.from(userAgent)) }
+
+        if !frames.isEmpty {
+            _ = try? uiModel.applyWireBatch(frames)
+        }
+        pullDirtySections([.shellChrome, .sidebarTree, .inbox, .diagnostics, .conversationHeader, .board])
+    }
+
+    /// Project Rust `UiModel`'s canonical `TranscriptSnapshotDTO` into `SessionEntry` rows so
+    /// `ChatView` stays live under `RustLocalDaemonTransport` without 20s polling.
+    private static func projectSessionEntries(from snapshot: TranscriptSnapshotDTO) -> [SessionEntry] {
+        var entries: [SessionEntry] = []
+        entries.reserveCapacity(snapshot.items.count)
+        for (idx, item) in snapshot.items.enumerated() {
+            switch item {
+            case .userMessage(let id, let text, let mode):
+                entries.append(SessionEntry(
+                    id: id ?? "u-\(idx)",
+                    tsMs: 0,
+                    kind: EntryKindPayload(type: "user_message", text: text, mode: mode)
+                ))
+            case .assistantTurn(let turn):
+                if turn.streaming { continue }
+                var parts: [AssistantPart] = []
+                if let thought = turn.thought?.text, !thought.isEmpty {
+                    parts.append(AssistantPart(kind: "thought", text: thought))
+                }
+                if !turn.text.isEmpty {
+                    parts.append(AssistantPart(kind: "text", text: turn.text))
+                }
+                entries.append(SessionEntry(
+                    id: turn.id ?? "a-\(idx)",
+                    tsMs: 0,
+                    kind: EntryKindPayload(
+                        type: "assistant_turn",
+                        parts: parts,
+                        usage: turn.usage,
+                        finishReason: turn.finishReason
+                    )
+                ))
+            case .bashBlock(let block):
+                let combinedOutput = block.stderr.isEmpty
+                    ? block.stdout
+                    : (block.stdout.isEmpty ? block.stderr : "\(block.stdout)\n\(block.stderr)")
+                entries.append(SessionEntry(
+                    id: "tool-\(block.callId)",
+                    tsMs: 0,
+                    kind: EntryKindPayload(
+                        type: "tool_result",
+                        callId: block.callId,
+                        tool: "bash",
+                        output: combinedOutput.isEmpty ? block.outputSummary : combinedOutput,
+                        exitCode: block.exitCode,
+                        isError: block.isError,
+                        skipped: block.skipped
+                    )
+                ))
+            case .systemNotice(let id, let kind, let source, let body):
+                entries.append(SessionEntry(
+                    id: id ?? "notice-\(idx)",
+                    tsMs: 0,
+                    kind: EntryKindPayload(type: "system_notice", kind: kind, source: source, body: body)
+                ))
+            case .compaction(let id, let summary, _):
+                entries.append(SessionEntry(
+                    id: id ?? "compact-\(idx)",
+                    tsMs: 0,
+                    kind: EntryKindPayload(type: "compaction", summary: summary)
+                ))
+            case .cancelled(let id, let reason):
+                entries.append(SessionEntry(
+                    id: id ?? "cancel-\(idx)",
+                    tsMs: 0,
+                    kind: EntryKindPayload(type: "cancelled", reason: reason)
+                ))
+            case .branchSummary, .modelChange, .imageAttachment, .turnError, .unknown:
+                break
+            }
+        }
+        return entries
+    }
+
+    // MARK: - Reconnect Recovery (Bugs #9 & #10: Single Watermarked Catch-Up + #242 Busy Reload)
 
     private func handleConnectionStateChange(_ state: ConnectionState) async {
         connectionState = state
@@ -953,12 +1432,38 @@ public final class EpsilonStore {
             let shouldRecover = !isRunningInitialStart && !lastConnectionWasConnected
             lastConnectionWasConnected = true
             if shouldRecover {
-                _ = try? await transport.subscribe(scope: .global, afterSeq: nil)
+                // Bug #9 & #10: Drive reconnect strictly through Rust `UiModel.ReconnectCatchUp`
+                // (watermark-resumed single subscription + #242 busy session reload), never double-subscribing.
+                var subscribedScopes = Set<EventScope>()
+                if let uiModel,
+                   let update = try? uiModel.dispatchIntent(.object(["intent": .string("reconnect_catch_up")])) {
+                    pullDirtySections(update.dirty)
+                    for eff in update.effects where eff.effect == "subscribe_events" && eff.targetPeer == nil {
+                        if let scope = eff.scope {
+                            subscribedScopes.insert(scope)
+                        }
+                    }
+                    await executeUiEffects(update.effects)
+                }
+                if !subscribedScopes.contains(.global) {
+                    _ = try? await transport.subscribe(scope: .global, afterSeq: lastSeenSeqByScope[.global])
+                }
                 if let sid = activeSessionId, !isRemotePeer(activeSessionPeerId ?? "local") {
-                    _ = try? await transport.subscribe(scope: .session(sid), afterSeq: nil)
+                    let scope = EventScope.session(sid)
+                    if !subscribedScopes.contains(scope) {
+                        _ = try? await transport.subscribe(scope: scope, afterSeq: lastSeenSeqByScope[scope])
+                    }
                 }
                 if let swid = activeSwarmId, !isRemotePeer(activeSwarmPeerId ?? "local") {
-                    _ = try? await transport.subscribe(scope: .swarm(swid), afterSeq: nil)
+                    let scope = EventScope.swarm(swid)
+                    if !subscribedScopes.contains(scope) {
+                        _ = try? await transport.subscribe(scope: scope, afterSeq: lastSeenSeqByScope[scope])
+                    }
+                }
+                // #242 busy session reload: if a session turn was streaming when connection dropped,
+                // reload `session.open` so stale spinners never persist across reconnect.
+                if isSessionStreaming && activeSessionId != nil {
+                    await reloadActiveSessionEntries()
                 }
                 await refreshAll(refreshRemote: true)
             }
@@ -969,6 +1474,8 @@ public final class EpsilonStore {
             }
         }
     }
+
+    // MARK: - Private RPC Helpers
 
     private func fetchInboxList() async throws -> InboxListResponse {
         try await transport.callDecoded(
@@ -993,17 +1500,15 @@ public final class EpsilonStore {
         if localPeerId == nil, let pid = response.localPeerId, !pid.isEmpty {
             localPeerId = pid
         }
-        if let remoteNodes = response.remoteNodes {
-            inboxRemoteNodes = remoteNodes
-        } else {
-            inboxRemoteNodes = []
-        }
+        inboxRemoteNodes = response.remoteNodes ?? []
 
-        let sortedItems = (response.projection?.items ?? []).sorted(by: InboxProjectionItem.canonicalSort)
-        inboxItems = sortedItems
-        inboxCounts = response.projection?.counts ?? InboxTierCounts.compute(from: sortedItems)
+        // Bug #3 fix: preserve daemon / Rust L0 `cmp_inbox_projection_items` order verbatim!
+        // Never re-sort in Swift.
+        let orderedItems = response.projection?.items ?? []
+        inboxItems = orderedItems
+        inboxCounts = response.projection?.counts ?? InboxTierCounts.compute(from: orderedItems)
 
-        let urgentItems = sortedItems.filter(\.isUrgent)
+        let urgentItems = orderedItems.filter(\.isUrgent)
         if !hasCompletedInitialInboxLoad {
             hasCompletedInitialInboxLoad = true
             seenUrgentInboxIds.formUnion(urgentItems.map(\.id))
@@ -1017,9 +1522,7 @@ public final class EpsilonStore {
     }
 
     private func remotePeerId(for item: InboxProjectionItem) -> String? {
-        guard let pid = item.peerId, !pid.isEmpty, isRemotePeer(pid) else {
-            return nil
-        }
+        guard let pid = item.peerId, !pid.isEmpty, isRemotePeer(pid) else { return nil }
         return pid
     }
 
@@ -1058,14 +1561,13 @@ public final class EpsilonStore {
         if !isRemotePeer(peerId) {
             return try await transport.call(method: method, params: params, timeoutSeconds: timeoutSeconds)
         }
-        let proxyParams: JSONValue = .object([
-            "peer_id": .string(peerId),
-            "method": .string(method),
-            "params": params,
-        ])
         let response = try await transport.call(
             method: "mesh.gateway.proxy",
-            params: proxyParams,
+            params: .object([
+                "peer_id": .string(peerId),
+                "method": .string(method),
+                "params": params,
+            ]),
             timeoutSeconds: timeoutSeconds
         )
         return response["result"] ?? response
@@ -1078,12 +1580,7 @@ public final class EpsilonStore {
         params: JSONValue = .object([:]),
         timeoutSeconds: Double = 15.0
     ) async throws -> T {
-        let raw = try await callPeer(
-            peerId: peerId,
-            method: method,
-            params: params,
-            timeoutSeconds: timeoutSeconds
-        )
+        let raw = try await callPeer(peerId: peerId, method: method, params: params, timeoutSeconds: timeoutSeconds)
         return try raw.decode(type)
     }
 
@@ -1105,6 +1602,9 @@ public final class EpsilonStore {
         guard activeSessionId == sid && (activeSessionPeerId ?? "local") == peerId else { return }
         if let summary = resp.session {
             activeSessionSummary = summary
+            if let state = summary.state?.lowercased() {
+                isSessionStreaming = Self.isStreamingSessionState(state)
+            }
         }
         sessionEntries = resp.displayEntries
     }
@@ -1138,5 +1638,17 @@ public final class EpsilonStore {
             startIdx = utf8.index(after: startIdx)
         }
         return String(combined[startIdx...])
+    }
+}
+
+private extension InboxFilterTab {
+    var rustFilterName: String {
+        switch self {
+        case .allOpen: return "all_open"
+        case .approvals: return "approvals"
+        case .questions: return "questions"
+        case .snoozed: return "snoozed"
+        case .resolved: return "resolved"
+        }
     }
 }

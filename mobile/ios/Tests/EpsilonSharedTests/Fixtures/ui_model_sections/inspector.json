@@ -1,0 +1,19 @@
+{
+  "open": false,
+  "tab": "board",
+  "tasks": [],
+  "tree_rows": [
+    {
+      "depth": 0,
+      "entry_id": "e-1",
+      "is_active_branch": false,
+      "is_fork_point": false,
+      "is_head": false,
+      "is_selected": false,
+      "kind_badge": "user",
+      "label": "Summarize the unified UI model status.",
+      "parent_id": null,
+      "prefix": ""
+    }
+  ]
+}

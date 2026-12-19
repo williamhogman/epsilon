@@ -10,7 +10,7 @@ use std::process::{Command, ExitStatus};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{self, Event};
 use crossterm::execute;
@@ -19,10 +19,11 @@ use crossterm::terminal::{
 };
 use epsilon_proto::{
     AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, BoardMessage, BoardThreadSummary,
-    Card, EventScope, InboxItem, InboxProjectionSnapshot, MeshGatewaySnapshot, ModelConfig,
-    ProjectRecord, ProjectSlug, ResolvedBoardEntry, ServerFrame, SessionEntry, SessionId,
-    SwarmRoster, UserAgentRecord, validate_artifact_filename,
+    Card, EventScope, MeshGatewaySnapshot, ModelConfig, ProjectRecord, ProjectSlug,
+    ResolvedBoardEntry, ServerFrame, SessionEntry, SessionId, SwarmRoster, UserAgentRecord,
+    validate_artifact_filename,
 };
+use epsilon_ui_model::UiEffect;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use serde_json::{Value, json};
@@ -32,8 +33,8 @@ use tracing::{debug, warn};
 
 use crate::render::render;
 use crate::state::{
-    AppState, DiscoveredModel, ExternalArtifactTool, RemoteInboxNodeStatus, SessionSnapshot,
-    SessionSummary, SwarmSnapshot, TuiAction, TuiArtifactItem, project_legacy_inbox_snapshot,
+    AppState, DiscoveredModel, ExternalArtifactTool, SessionSnapshot, SessionSummary,
+    SwarmSnapshot, TuiAction, TuiArtifactItem,
 };
 use crate::transport::{ConnectionStatus, TransportError, TransportEvent, TuiTransport};
 
@@ -460,8 +461,11 @@ impl Drop for InputThreadGuard {
 /// or panic, always joining the stdin reader thread before restoring terminal state.
 pub async fn run_tui<T: TuiTransport>(
     transport: T,
-    initial_state: AppState,
+    mut initial_state: AppState,
 ) -> Result<AppState, RunnerError> {
+    initial_state.enable_wall_clock();
+    initial_state.tick(current_epoch_ms());
+
     let mut terminal_guard = TerminalGuard::enter()?;
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let mut input_guard = InputThreadGuard::spawn(input_tx)?;
@@ -638,6 +642,9 @@ async fn handle_terminal_event<T: TuiTransport>(
     detached_tx: &mpsc::UnboundedSender<DetachedRpcResult>,
     detached_gens: &mut DetachedRequestGens,
 ) -> bool {
+    if state.wall_clock_enabled() {
+        state.tick(current_epoch_ms());
+    }
     match ev {
         Event::Key(key) => {
             let actions = state.handle_key(key);
@@ -911,50 +918,60 @@ pub async fn dispatch_action<T: TuiTransport>(
             approval_id,
             for_swarm,
             peer_id,
-        } => match transport
-            .inbox_approve(&approval_id, for_swarm, peer_id.as_ref())
-            .await
-        {
-            Ok(val) => {
-                if let Some(rec) = val
-                    .get("approval")
-                    .and_then(|v| serde_json::from_value::<ApprovalRecord>(v.clone()).ok())
-                {
-                    let status = rec.status;
-                    state.apply_inbox_decision(rec);
-                    state.set_status_message(format!("Approval '{approval_id}' -> {status}"));
-                } else {
-                    state.set_status_message(format!("Approved '{approval_id}'"));
+        } => {
+            if !state.guard_peer_write(peer_id.as_ref()) {
+                return false;
+            }
+            match transport
+                .inbox_approve(&approval_id, for_swarm, peer_id.as_ref())
+                .await
+            {
+                Ok(val) => {
+                    if let Some(rec) = val
+                        .get("approval")
+                        .and_then(|v| serde_json::from_value::<ApprovalRecord>(v.clone()).ok())
+                    {
+                        let status = rec.status;
+                        state.apply_inbox_decision(rec);
+                        state.set_status_message(format!("Approval '{approval_id}' -> {status}"));
+                    } else {
+                        state.set_status_message(format!("Approved '{approval_id}'"));
+                    }
+                }
+                Err(err) => {
+                    state.set_status_message(format!("inbox.approve failed: {err}"));
                 }
             }
-            Err(err) => {
-                state.set_status_message(format!("inbox.approve failed: {err}"));
-            }
-        },
+        }
         TuiAction::DenyInbox {
             approval_id,
             reason,
             peer_id,
-        } => match transport
-            .inbox_deny(&approval_id, reason.as_deref(), peer_id.as_ref())
-            .await
-        {
-            Ok(val) => {
-                if let Some(rec) = val
-                    .get("approval")
-                    .and_then(|v| serde_json::from_value::<ApprovalRecord>(v.clone()).ok())
-                {
-                    let status = rec.status;
-                    state.apply_inbox_decision(rec);
-                    state.set_status_message(format!("Approval '{approval_id}' -> {status}"));
-                } else {
-                    state.set_status_message(format!("Denied '{approval_id}'"));
+        } => {
+            if !state.guard_peer_write(peer_id.as_ref()) {
+                return false;
+            }
+            match transport
+                .inbox_deny(&approval_id, reason.as_deref(), peer_id.as_ref())
+                .await
+            {
+                Ok(val) => {
+                    if let Some(rec) = val
+                        .get("approval")
+                        .and_then(|v| serde_json::from_value::<ApprovalRecord>(v.clone()).ok())
+                    {
+                        let status = rec.status;
+                        state.apply_inbox_decision(rec);
+                        state.set_status_message(format!("Approval '{approval_id}' -> {status}"));
+                    } else {
+                        state.set_status_message(format!("Denied '{approval_id}'"));
+                    }
+                }
+                Err(err) => {
+                    state.set_status_message(format!("inbox.deny failed: {err}"));
                 }
             }
-            Err(err) => {
-                state.set_status_message(format!("inbox.deny failed: {err}"));
-            }
-        },
+        }
         TuiAction::PromoteSession {
             session_id,
             swarm_id,
@@ -1220,6 +1237,9 @@ pub async fn dispatch_action<T: TuiTransport>(
             from,
             delegated_by,
         } => {
+            if !state.guard_peer_write(peer_id.as_ref()) {
+                return false;
+            }
             let mut params = json!({ "card_id": card_id });
             if let Some(obj) = params.as_object_mut() {
                 if let Some(sw) = swarm_id {
@@ -1265,6 +1285,9 @@ pub async fn dispatch_action<T: TuiTransport>(
             wake_on_activity,
             peer_id,
         } => {
+            if !state.guard_peer_write(peer_id.as_ref()) {
+                return false;
+            }
             match transport
                 .inbox_triage(
                     &card_id,
@@ -1274,7 +1297,8 @@ pub async fn dispatch_action<T: TuiTransport>(
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(val) => {
+                    state.apply_inbox_triage_response(Ok(val));
                     if let Some(ts) = snoozed_until_ms {
                         state.set_status_message(format!("Snoozed card '{card_id}' until {ts}"));
                     } else {
@@ -1282,7 +1306,9 @@ pub async fn dispatch_action<T: TuiTransport>(
                     }
                 }
                 Err(err) => {
-                    state.set_status_message(format!("inbox.triage failed: {err}"));
+                    let msg = err.to_string();
+                    state.apply_inbox_triage_response(Err(msg.clone()));
+                    state.set_status_message(format!("inbox.triage failed: {msg}"));
                 }
             }
         }
@@ -1348,29 +1374,63 @@ pub async fn dispatch_action<T: TuiTransport>(
     false
 }
 
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 async fn resubscribe_after_reconnect<T: TuiTransport>(transport: &T, state: &mut AppState) {
-    if let Some(session_id) = state.active_session_id.clone() {
-        let scope = EventScope::Session(session_id);
-        let after_seq = state.last_seq(&scope);
-        if let Err(err) = transport
-            .call(
-                "events.subscribe",
-                json!({ "scope": scope, "after_seq": after_seq }),
-            )
-            .await
-        {
-            state.set_status_message(format!("reconnect subscribe failed: {err}"));
+    let effects = state.reconnect_catch_up_effects();
+    for eff in effects {
+        match eff {
+            UiEffect::SubscribeEvents {
+                scope, after_seq, ..
+            } => {
+                let is_session = matches!(scope, EventScope::Session(_));
+                if let Err(err) = transport
+                    .call(
+                        "events.subscribe",
+                        json!({ "scope": scope, "after_seq": after_seq }),
+                    )
+                    .await
+                    && is_session
+                {
+                    state.set_status_message(format!("reconnect subscribe failed: {err}"));
+                }
+            }
+            UiEffect::RpcCall {
+                id, method, params, ..
+            } if method == "session.open" => {
+                let Some(session_id) = params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(SessionId::from)
+                else {
+                    state.cancel_model_rpc(id, "missing session_id on reconnect reload");
+                    continue;
+                };
+                match transport
+                    .call("session.open", json!({ "session_id": session_id }))
+                    .await
+                {
+                    Ok(val) => match serde_json::from_value::<SessionSnapshot>(val) {
+                        Ok(snap) => state.apply_reconnect_session_reload(id, snap),
+                        Err(err) => {
+                            state.cancel_model_rpc(
+                                id,
+                                format!("malformed reconnect snapshot: {err}"),
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        state.cancel_model_rpc(id, err.to_string());
+                    }
+                }
+            }
+            _ => {}
         }
-    }
-    if let Some(swarm_id) = state.active_swarm_id() {
-        let scope = EventScope::Swarm(swarm_id);
-        let after_seq = state.last_seq(&scope);
-        let _ = transport
-            .call(
-                "events.subscribe",
-                json!({ "scope": scope, "after_seq": after_seq }),
-            )
-            .await;
     }
 }
 
@@ -1382,9 +1442,7 @@ fn apply_tree_response(state: &mut AppState, val: Value) {
                 .and_then(|v| serde_json::from_value(v).ok())
         });
     if let Some(entries) = entries {
-        state.tree_entries = entries;
-        let head = state.session_meta.as_ref().and_then(|m| m.head_id.as_ref());
-        state.tree_overlay.rebuild(&state.tree_entries, head);
+        state.apply_tree_entries(entries);
     }
 }
 
@@ -1419,51 +1477,14 @@ fn apply_board_tail_response(state: &mut AppState, val: Value) {
 }
 
 fn apply_inbox_list_response(state: &mut AppState, val: Value) {
-    let canonical_projection: Option<InboxProjectionSnapshot> = val
-        .get("projection")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok());
-    let remote_nodes: Vec<RemoteInboxNodeStatus> = val
-        .get("remote_nodes")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    let approvals_opt: Option<Vec<ApprovalRecord>> = val
-        .get("approvals")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .or_else(|| serde_json::from_value(val.clone()).ok());
-
-    if canonical_projection.is_none() && approvals_opt.is_none() {
+    if !state.apply_inbox_list_value(val) {
         state.set_status_message("inbox.list returned malformed payload");
         return;
     }
 
-    let approvals = approvals_opt.unwrap_or_default();
-    let open_cards: Vec<Card> = val
-        .get("open_cards")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    let legacy_items: Vec<InboxItem> = val
-        .get("items")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-
-    let projection = canonical_projection
-        .unwrap_or_else(|| project_legacy_inbox_snapshot(&approvals, &open_cards, &legacy_items));
-
-    let derived_pending = approvals
-        .iter()
-        .filter(|a| a.status == ApprovalStatus::Pending)
-        .count();
-    let pending_count = val
-        .get("pending_count")
-        .and_then(Value::as_u64)
-        .map_or(derived_pending, |n| n as usize);
-
-    let approval_summary: Vec<String> = approvals
+    let pending_count = state.pending_approvals_count;
+    let approval_summary: Vec<String> = state
+        .inbox_approvals
         .iter()
         .filter(|a| a.status == ApprovalStatus::Pending)
         .take(4)
@@ -1474,8 +1495,7 @@ fn apply_inbox_list_response(state: &mut AppState, val: Value) {
             )
         })
         .collect();
-    let counts = projection.counts;
-    state.apply_inbox_projection(projection, remote_nodes, approvals, pending_count);
+    let counts = state.inbox_overlay.snapshot.counts;
 
     if !approval_summary.is_empty() {
         state.set_status_message(format!(

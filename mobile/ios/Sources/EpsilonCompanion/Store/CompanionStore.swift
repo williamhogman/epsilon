@@ -26,6 +26,16 @@ final class CompanionStore {
     var activeNodePeerId: String?
     var activeChatTarget: ChatTarget?
 
+    // MARK: - Unified Rust UiModel Sectional Views (ADR 0025)
+
+    let uiModel: UiModelFFIBridge?
+    private(set) var shellChrome: ShellChromeViewDTO?
+    private(set) var sidebarTree: SidebarTreeViewDTO?
+    private(set) var conversationHeader: ConversationHeaderViewDTO?
+    private(set) var composerView: ComposerViewDTO?
+    private(set) var diagnosticsView: DiagnosticsViewDTO?
+    private(set) var voiceBar: VoiceBarViewDTO?
+
     // MARK: - Projected Views & Swarm Tree Cache
 
     private(set) var inbox: MobileInboxProjection = .empty
@@ -147,7 +157,74 @@ final class CompanionStore {
     }
 
     var activeAgentsCount: Int {
-        pulse.swarms.reduce(0) { $0 + $1.activeWorkers }
+        shellChrome?.activeAgentsCount
+            ?? sidebarTree?.activeAgentsCount
+            ?? pulse.swarms.reduce(0) { $0 + $1.activeWorkers }
+    }
+
+    // MARK: - ADR 0024 Fail-Closed Peer Writability (Bug #2 Fix)
+
+    /// Authoritative ADR 0024 fail-closed writability check for `peerId`, consulting Rust
+    /// `UiModel`'s `ConversationHeaderView.writability` / `ComposerView.writability` /
+    /// `DiagnosticsView.peers` and paired peer trust tiers (`ephemeral_vm` & revoked are strictly read-only).
+    func writability(for peerId: String?, allowOfflineSleepQueue: Bool = false) -> WritabilityCheckDTO {
+        guard let peerId, !peerId.isEmpty else {
+            return WritabilityCheckDTO(status: "read_only", reason: ReadOnlyReasonDTO(reason: "peer_unknown"))
+        }
+        if connectionManager.status(for: peerId).isRevoked {
+            return WritabilityCheckDTO(status: "read_only", reason: ReadOnlyReasonDTO(reason: "peer_revoked"))
+        }
+        if let header = conversationHeader, header.targetNode.peerId == peerId, !header.writability.isWritable {
+            if !(allowOfflineSleepQueue && header.writability.reason?.reason == "peer_offline") {
+                return header.writability
+            }
+        }
+        if let composer = composerView, !composer.writability.isWritable,
+           conversationHeader?.targetNode.peerId == peerId {
+            if !(allowOfflineSleepQueue && composer.writability.reason?.reason == "peer_offline") {
+                return composer.writability
+            }
+        }
+        if let joined = diagnosticsView?.peers.first(where: { $0.peerId == peerId }) {
+            if joined.revoked {
+                return WritabilityCheckDTO(status: "read_only", reason: ReadOnlyReasonDTO(reason: "peer_revoked"))
+            }
+            if joined.trustTier.lowercased() == "ephemeral_vm" {
+                return WritabilityCheckDTO(status: "read_only", reason: ReadOnlyReasonDTO(reason: "ephemeral_vm_read_only"))
+            }
+            if !joined.writable && !allowOfflineSleepQueue {
+                return WritabilityCheckDTO(status: "read_only", reason: ReadOnlyReasonDTO(reason: "peer_offline"))
+            }
+        }
+        if let known = connectionManager.knownPeers.first(where: { $0.peerId == peerId }) {
+            let tier = known.trustTier.lowercased()
+            if tier == "ephemeral_vm" {
+                return WritabilityCheckDTO(status: "read_only", reason: ReadOnlyReasonDTO(reason: "ephemeral_vm_read_only"))
+            }
+            if tier == "owner_device" || tier == "owner_node" || tier == "dev_server" {
+                return WritabilityCheckDTO(status: "writable")
+            }
+            return WritabilityCheckDTO(status: "read_only", reason: ReadOnlyReasonDTO(reason: "peer_unknown"))
+        }
+        if let pulseNode = pulse.nodes.first(where: { $0.peerId == peerId }) {
+            let role = pulseNode.role.lowercased()
+            if role == "ephemeral_vm" {
+                return WritabilityCheckDTO(status: "read_only", reason: ReadOnlyReasonDTO(reason: "ephemeral_vm_read_only"))
+            }
+            if role == "owner_device" || role == "owner_node" || role == "dev_server" {
+                return WritabilityCheckDTO(status: "writable")
+            }
+        }
+        // Fail-closed on unknown peers (ADR 0024).
+        return WritabilityCheckDTO(status: "read_only", reason: ReadOnlyReasonDTO(reason: "peer_unknown"))
+    }
+
+    func isPeerWritable(_ peerId: String?, allowOfflineSleepQueue: Bool = false) -> Bool {
+        writability(for: peerId, allowOfflineSleepQueue: allowOfflineSleepQueue).isWritable
+    }
+
+    func readOnlyBannerMessage(for peerId: String?, allowOfflineSleepQueue: Bool = false) -> String? {
+        writability(for: peerId, allowOfflineSleepQueue: allowOfflineSleepQueue).readOnlyMessage
     }
 
     func isItemBusy(_ itemId: String) -> Bool {
@@ -177,6 +254,7 @@ final class CompanionStore {
         isPreviewMode: Bool = false
     ) {
         self.isPreviewMode = isPreviewMode
+        self.uiModel = try? UiModelFFIBridge(capabilities: .iOS())
         self.connectionManager = MeshConnectionManager(keychain: keychain, isPreviewMode: isPreviewMode)
         self.chatThreads = ChatThreadStore()
         bindConnectionCallbacks()
@@ -200,6 +278,13 @@ final class CompanionStore {
         guard !isPreviewMode, !hasStarted else { return }
         hasStarted = true
         Task { @MainActor in
+            if let uiModel {
+                await connectionManager.attachUiModel(uiModel) { [weak self] dirty, _ in
+                    Task { @MainActor [weak self] in
+                        self?.handleAttachedUiModelDirty(dirty)
+                    }
+                }
+            }
             await connectionManager.bootstrap()
             if activeNodePeerId == nil {
                 activeNodePeerId = connectionManager.knownPeers.first?.peerId
@@ -210,6 +295,53 @@ final class CompanionStore {
             if isPaired {
                 await resumeAndHydrateActiveNode()
             }
+        }
+    }
+
+    private func handleAttachedUiModelDirty(_ dirty: DirtySections) {
+        guard let uiModel else { return }
+        // Drain Rust's hot-patch queue and route deltas ONLY to the thread matching UiModel's
+        // active session (suppressing duplicate ingest in `handleMeshCallbackEvent` so tokens
+        // are NEVER double-appended).
+        let patches = uiModel.drainHotPatches()
+        pullUiModelSections(dirty)
+        if !patches.isEmpty,
+           let activeSid = conversationHeader?.sessionId,
+           targetMatchesSession(effectiveChatTarget, sessionId: activeSid) {
+            chatThreads.thread(for: effectiveChatTarget).applyHotPatches(patches)
+        }
+    }
+
+    private func targetMatchesSession(_ target: ChatTarget, sessionId: String) -> Bool {
+        switch target {
+        case .agentSession(_, _, _, let sid):
+            return sid == sessionId
+        case .chiefOfStaff(let peerId):
+            return chatThreads.chiefOfStaffSessionId(for: peerId) == sessionId
+        case .swarmBoard:
+            return false
+        }
+    }
+
+    private func pullUiModelSections(_ dirty: DirtySections) {
+        guard let uiModel, !dirty.isEmpty else { return }
+        if dirty.contains(.shellChrome), let v = try? uiModel.readShellChrome() {
+            shellChrome = v
+        }
+        if dirty.contains(.sidebarTree), let v = try? uiModel.readSidebarTree() {
+            sidebarTree = v
+        }
+        if dirty.contains(.conversationHeader), let v = try? uiModel.readConversationHeader() {
+            conversationHeader = v
+        }
+        if dirty.contains(.composer), let v = try? uiModel.readComposer() {
+            composerView = v
+        }
+        if dirty.contains(.diagnostics), let v = try? uiModel.readDiagnostics() {
+            diagnosticsView = v
+        }
+        if dirty.contains(.voiceBar), let v = try? uiModel.readVoiceBar() {
+            voiceBar = v
         }
     }
 
@@ -311,15 +443,36 @@ final class CompanionStore {
         }
     }
 
+    /// Bug #5 fix: Drive node hydration via Rust `UiModel.bootstrap()` with canonical `inbox.list`
+    /// params, `user_agent.status` (`user_agent.session_id`), `mesh.gateway.snapshot`, and `project.list`.
     private func hydrateNodeSnapshots(peerId: String) async {
+        let bootstrapEffects = (try? uiModel?.bootstrap().effects) ?? []
+        let bootstrapReqIdByMethod: [String: UInt64] = Dictionary(
+            bootstrapEffects.compactMap { eff -> (String, UInt64)? in
+                guard eff.effect == "rpc_call", let m = eff.method, let id = eff.id else { return nil }
+                return (m, id)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
         async let inboxResult: JSONValue? = try? connectionManager.rpcCall(
             peerId: peerId,
             method: "inbox.list",
-            params: .object([:])
+            params: .object([
+                "pending_only": .bool(false),
+                "include_remote": .bool(true),
+                "include_snoozed": .bool(true),
+                "include_resolved": .bool(true)
+            ])
         )
-        async let meshResult: JSONValue? = try? connectionManager.rpcCall(
+        async let gatewayResult: JSONValue? = try? connectionManager.rpcCall(
             peerId: peerId,
-            method: "mesh.status",
+            method: "mesh.gateway.snapshot",
+            params: .object(["refresh_remote": .bool(true)])
+        )
+        async let projectResult: JSONValue? = try? connectionManager.rpcCall(
+            peerId: peerId,
+            method: "project.list",
             params: .object([:])
         )
         async let swarmsResult: JSONValue? = try? connectionManager.rpcCall(
@@ -333,24 +486,54 @@ final class CompanionStore {
             params: .object([:])
         )
 
-        let (rawInbox, rawMesh, rawSwarms, rawUA) = await (inboxResult, meshResult, swarmsResult, uaResult)
+        let (rawInbox, rawGateway, rawProjects, rawSwarms, rawUA) = await (
+            inboxResult, gatewayResult, projectResult, swarmsResult, uaResult
+        )
+
+        // Feed bootstrap RPC responses into Rust `UiModel` so Sidebar, Inbox, and Diagnostics stay canonical.
+        func feedBootstrap(_ method: String, _ payload: JSONValue?) {
+            guard let uiModel, let payload, let reqId = bootstrapReqIdByMethod[method] else { return }
+            if let upd = try? uiModel.applyWire(.object([
+                "input": .string("server_frame"),
+                "frame": .object([
+                    "frame": .string("response"),
+                    "id": .uint(reqId),
+                    "result": payload
+                ])
+            ])) {
+                pullUiModelSections(upd.dirty)
+            }
+        }
+        feedBootstrap("inbox.list", rawInbox)
+        feedBootstrap("mesh.gateway.snapshot", rawGateway)
+        feedBootstrap("project.list", rawProjects)
+        feedBootstrap("swarm.list", rawSwarms)
+        feedBootstrap("user_agent.status", rawUA)
 
         if let rawInbox {
             reprojectInbox(from: rawInbox)
         }
 
-        if let rawUA, let sid = rawUA.objectValue?["session_id"]?.stringValue {
-            chatThreads.registerChiefOfStaffSession(nodePeerId: peerId, sessionId: sid)
+        // Canonical `user_agent.status` shape: `{"initialized":true,"user_agent":{"session_id":"..."}}`.
+        if let rawUA {
+            let sid = rawUA.objectValue?["user_agent"]?.objectValue?["session_id"]?.stringValue
+                ?? rawUA.objectValue?["session_id"]?.stringValue
+            if let sid, !sid.isEmpty {
+                chatThreads.registerChiefOfStaffSession(nodePeerId: peerId, sessionId: sid)
+            }
         }
 
         var combinedPulse: [String: JSONValue] = [:]
-        if let rawMesh {
-            if let nodes = rawMesh.objectValue?["nodes"] ?? rawMesh.objectValue?["peers"] {
+        if let rawGateway {
+            if let nodes = rawGateway.objectValue?["nodes"] {
                 combinedPulse["nodes"] = nodes
             }
-            if let projects = rawMesh.objectValue?["projects"] {
-                combinedPulse["projects"] = projects
+            if let budgets = rawGateway.objectValue?["budgets"] {
+                combinedPulse["budgets"] = budgets
             }
+        }
+        if let rawProjects, let projects = rawProjects.objectValue?["projects"] {
+            combinedPulse["projects"] = projects
         }
         if let rawSwarms {
             if let swarms = rawSwarms.objectValue?["swarms"] {
@@ -471,6 +654,8 @@ final class CompanionStore {
         }
     }
 
+    /// Bug #1 (P0) fix: Hydrate session history strictly through Rust `UiModel`'s canonical
+    /// `TranscriptSnapshotDTO` (preserving all user messages, assistant turns, and tool cards!).
     private func hydrateSessionEntries(
         peerId: String,
         sessionId: String,
@@ -480,35 +665,61 @@ final class CompanionStore {
         guard let raw = try? await connectionManager.rpcCall(
             peerId: peerId,
             method: "session.open",
-            params: .object(["session_id": .string(sessionId)])
+            params: .object([
+                "session_id": .string(sessionId),
+                "tail_limit": .uint(120),
+                "include_active_branch": .bool(false)
+            ])
         ) else {
             return
         }
-        let entries = raw.objectValue?["entries"]?.arrayValue
-            ?? raw.objectValue?["messages"]?.arrayValue
-            ?? []
-        for entry in entries {
-            guard let obj = entry.objectValue else { continue }
-            let id = obj["id"]?.stringValue ?? UUID().uuidString
-            let tsMs = obj["ts_ms"]?.uint64Value ?? 0
-            let roleStr = (obj["role"]?.stringValue ?? obj["kind"]?.objectValue?["role"]?.stringValue ?? "").lowercased()
-            let text = obj["text"]?.stringValue
-                ?? obj["content"]?.stringValue
-                ?? obj["kind"]?.objectValue?["text"]?.stringValue
-                ?? ""
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            let role: ChatMessageRole = roleStr == "user" ? .user : .assistant
-            thread.appendCommittedMessage(
-                ChatMessage(
-                    id: id,
-                    role: role,
-                    senderLabel: role == .user ? nil : senderLabel,
-                    rawText: text,
-                    tsMs: tsMs
-                )
-            )
+
+        if let uiModel,
+           let openUpdate = try? uiModel.dispatchUiEvent(.object([
+               "type": .string("open_session"),
+               "session_id": .string(sessionId)
+           ])),
+           let rpcEffect = openUpdate.effects.first(where: { $0.effect == "rpc_call" && $0.method == "session.open" }),
+           let reqId = rpcEffect.id,
+           let applied = try? uiModel.applyWire(.object([
+               "input": .string("server_frame"),
+               "frame": .object([
+                   "frame": .string("response"),
+                   "id": .uint(reqId),
+                   "result": raw
+               ])
+           ])) {
+            pullUiModelSections(applied.dirty)
+            if let snapshot = try? uiModel.readTranscript() {
+                thread.applyTranscriptSnapshot(snapshot, senderLabel: senderLabel)
+                return
+            }
         }
-        thread.hasLoadedHistory = true
+
+        // Canonical typed SessionOpenResponse decode fallback (still preserves all user + assistant turns).
+        if let decoded = try? raw.decode(SessionOpenResponse.self) {
+            for entry in decoded.displayEntries {
+                switch entry.kind.type {
+                case "user_message":
+                    let text = entry.kind.text ?? ""
+                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                    thread.appendCommittedMessage(
+                        ChatMessage(id: entry.id, role: .user, senderLabel: nil, rawText: text, tsMs: entry.tsMs)
+                    )
+                case "assistant_turn":
+                    let text = (entry.kind.parts ?? [])
+                        .compactMap { $0.kind == "text" ? $0.text : nil }
+                        .joined(separator: "\n")
+                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                    thread.appendCommittedMessage(
+                        ChatMessage(id: entry.id, role: .assistant, senderLabel: senderLabel, rawText: text, tsMs: entry.tsMs)
+                    )
+                default:
+                    break
+                }
+            }
+            thread.hasLoadedHistory = true
+        }
     }
 
     /// Sends a message to `target` over `/epsilon/rpc/1` when connected, or falls back seamlessly
@@ -519,6 +730,15 @@ final class CompanionStore {
         let handoff = thread.activeHandoffCard
         guard !trimmed.isEmpty || handoff != nil else { return }
         guard !thread.isSending else { return }
+
+        // Bug #2 (P0): Fail-closed ADR 0024 writable-peer enforcement (blocks EphemeralVm & revoked peers).
+        let check = writability(for: target.nodePeerId, allowOfflineSleepQueue: true)
+        guard check.isWritable else {
+            thread.threadError = check.readOnlyMessage ?? "Target peer is read-only"
+            errorBanner = thread.threadError
+            errorTick += 1
+            return
+        }
 
         let composedText: String
         if let handoff, case .chiefOfStaff = target {
@@ -663,7 +883,7 @@ final class CompanionStore {
         case .swarmBoard(let peerId, let swarmId, _):
             var paramsObj: [String: JSONValue] = [
                 "swarm_id": .string(swarmId),
-                "from": .string("owner"),
+                "from": .string("user"),
                 "body": .string(text)
             ]
             if !mentions.isEmpty {
@@ -765,6 +985,12 @@ final class CompanionStore {
 
     func cancelActiveTurn(for target: ChatTarget) async {
         let thread = chatThreads.thread(for: target)
+        let check = writability(for: target.nodePeerId)
+        guard check.isWritable else {
+            thread.threadError = check.readOnlyMessage ?? "Target peer is read-only"
+            errorTick += 1
+            return
+        }
         thread.streaming.markCancelling()
 
         guard !isPreviewMode else {
@@ -789,7 +1015,7 @@ final class CompanionStore {
                 method: "session.cancel",
                 params: .object([
                     "session_id": .string(sessionId),
-                    "reason": .string("cancelled by owner on iOS")
+                    "reason": .string("cancelled by user on iOS")
                 ])
             )
             selectionTick += 1
@@ -829,6 +1055,12 @@ final class CompanionStore {
         let targetPeerId = approval.targetPeerId ?? item.peerId ?? effectiveActiveNodePeerId ?? ""
         guard !targetPeerId.isEmpty else {
             errorBanner = "Missing target node for approval."
+            errorTick += 1
+            return false
+        }
+        let writeCheck = writability(for: targetPeerId, allowOfflineSleepQueue: true)
+        guard writeCheck.isWritable else {
+            errorBanner = writeCheck.readOnlyMessage ?? "Target peer is fail-closed read-only."
             errorTick += 1
             return false
         }
@@ -909,6 +1141,12 @@ final class CompanionStore {
             errorTick += 1
             return false
         }
+        let writeCheck = writability(for: peerId, allowOfflineSleepQueue: true)
+        guard writeCheck.isWritable else {
+            errorBanner = writeCheck.readOnlyMessage ?? "Target peer is fail-closed read-only."
+            errorTick += 1
+            return false
+        }
 
         do {
             let built = try EpsilonFFI.buildCardResponsePayload(
@@ -917,7 +1155,7 @@ final class CompanionStore {
                     swarmId: item.swarmId.isEmpty ? nil : item.swarmId,
                     peerId: item.peerId,
                     cardId: item.card?.cardId ?? item.id,
-                    actor: "owner",
+                    actor: "user",
                     delegatedBy: nil,
                     choiceIds: choiceIds.isEmpty ? nil : choiceIds,
                     text: text,
@@ -984,6 +1222,12 @@ final class CompanionStore {
             errorTick += 1
             return false
         }
+        let writeCheck = writability(for: peerId)
+        guard writeCheck.isWritable else {
+            errorBanner = writeCheck.readOnlyMessage ?? "Target peer is fail-closed read-only."
+            errorTick += 1
+            return false
+        }
 
         do {
             let built = try EpsilonFFI.buildInboxTriageRequest(
@@ -992,7 +1236,7 @@ final class CompanionStore {
                     cardId: item.card?.cardId ?? item.id,
                     snoozedUntilMs: snoozedUntilMs,
                     wakeOnActivity: wakeOnActivity,
-                    actor: "owner",
+                    actor: "user",
                     peerId: item.peerId,
                     updatedAtMs: UInt64(Date().timeIntervalSince1970 * 1000)
                 )
@@ -1064,8 +1308,22 @@ final class CompanionStore {
             }
 
         case .daemonEvent(let peerId, _, _, _, let parsed):
-            // 1. Route directly to ChatThreadStore (isolated 30Hz streaming buffer).
-            chatThreads.ingestDaemonEvent(peerId: peerId, event: parsed, activeTarget: activeChatTarget)
+            // 1. Avoid double-appending streaming chunks already drained via Rust UiModel hot patches
+            //    for the active session (since `mesh_client.rs` forwards to both callbacks).
+            let handledByUiModelHotPatch: Bool = {
+                guard uiModel != nil, let activeSid = conversationHeader?.sessionId else { return false }
+                switch parsed {
+                case .turnTextDelta(let sid, _),
+                     .thoughtDelta(let sid, _),
+                     .bashOutputChunk(let sid, _, _, _):
+                    return sid == activeSid && targetMatchesSession(effectiveChatTarget, sessionId: activeSid)
+                default:
+                    return false
+                }
+            }()
+            if !handledByUiModelHotPatch {
+                chatThreads.ingestDaemonEvent(peerId: peerId, event: parsed, activeTarget: activeChatTarget)
+            }
 
             // 2. Update Inbox / Pulse / SwarmTree state on Global & Swarm events.
             switch parsed {
