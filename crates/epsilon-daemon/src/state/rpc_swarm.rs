@@ -111,7 +111,7 @@ impl DaemonState {
                     .as_ref()
                     .and_then(|proj| proj.default_model.clone())
             })
-            .unwrap_or_else(|| self.config.default_model.clone());
+            .unwrap_or_else(|| self.default_model());
         apply_model_tool_overrides(
             &mut coordinator_model,
             params.google_search,

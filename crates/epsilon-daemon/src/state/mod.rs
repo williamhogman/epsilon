@@ -16,7 +16,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
 use epsilon_bus::IrohBusTransport;
@@ -31,7 +31,7 @@ use epsilon_core::{
     chief_of_staff_boot_snapshot, join_posix_path, normalize_posix_path, sha256_hex,
     user_agent_to_agent_record, user_agent_to_scope_node,
 };
-use epsilon_gemini::GeminiClient;
+
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
     AgentDisposition, BoardMessage, CardRefRole, CausalProvenance, DEFAULT_MAX_ARTIFACT_BYTES,
@@ -50,13 +50,17 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::blob_store::BlobStore;
+use crate::env_file::{daemon_env_path, load_daemon_env_file};
 use crate::events::{EventHub, EventSubscription};
 use crate::layers_rpc::LegacyShimCounters;
 use crate::mesh_authz::{RemoteSubscriptionTracker, RpcCallerContext};
 use crate::mesh_dispatch::OutboundDispatchTarget;
 use crate::mesh_sync::{InboundBusDemux, SwarmSyncRuntime};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
-use crate::provider::MultiProviderModelClient;
+use crate::provider::{
+    EnvOverlay, ModelProvider, MultiProviderModelClient, ProviderRuntimeState,
+    ReloadableModelClient, provider_for_model, resolve_provider_readiness,
+};
 use crate::transfer::ActiveTransfer;
 use crate::workspace_file::OsSafeFileReader;
 
@@ -344,9 +348,7 @@ pub struct DaemonState {
     process: Arc<dyn ProcessRunner>,
     os_process: Option<Arc<OsProcessRunner>>,
     model: Arc<dyn ModelClient>,
-    gemini_client: Option<Arc<GeminiClient>>,
-    gemini_auth_error: Option<String>,
-    model_auth_error: Option<String>,
+    provider_runtime: Arc<StdRwLock<ProviderRuntimeState>>,
     workspace: Arc<dyn WorkspaceBackend>,
     injected_mcp: Option<Arc<dyn McpClient>>,
     global_mcp_pool: Option<Arc<McpPool>>,
@@ -479,29 +481,116 @@ impl DaemonState {
             (dyn_runner, Some(runner), Some(rx))
         };
 
-        let (model, gemini_client, gemini_auth_error, model_auth_error) = match (
+        let initial_runtime = match (
             config.model.clone(),
             config.gemini_client.clone(),
             config.openai_client.clone(),
         ) {
-            (Some(m), g, _o) => (m, g, None, None),
-            (None, None, None) => {
-                let init = MultiProviderModelClient::from_env_with_home_dir(&config.home_dir);
-                let combined_err = init.combined_auth_error();
-                if let Some(ref reason) = combined_err {
-                    warn!("No model provider clients are configured: {reason}");
+            (Some(m), g, o) => {
+                let default_provider = provider_for_model(&config.default_model.model);
+                ProviderRuntimeState {
+                    model: m,
+                    gemini_configured: g.is_some() || default_provider == ModelProvider::Gemini,
+                    openai_configured: o.is_some() || default_provider == ModelProvider::OpenAi,
+                    gemini_client: g,
+                    openai_client: o,
+                    gemini_error: None,
+                    openai_error: None,
+                    default_model: config.default_model.clone(),
+                    model_auth_error: None,
+                    env_file_loaded: false,
                 }
-                let model: Arc<dyn ModelClient> = Arc::new(init.router);
-                (model, init.gemini_client, init.gemini_error, combined_err)
+            }
+            (None, None, None) => {
+                let env_path = daemon_env_path(&config.home_dir);
+                let loaded_env = load_daemon_env_file(&env_path).map_err(|err| {
+                    CoreError::InvalidState(format!(
+                        "failed to load daemon environment file '{}': {err}",
+                        env_path.display()
+                    ))
+                })?;
+                let env_file_loaded = loaded_env.is_some();
+                let file_env = loaded_env.unwrap_or_default();
+                let init = MultiProviderModelClient::from_env_with_overlay(
+                    &file_env,
+                    false,
+                    Some(&config.home_dir),
+                );
+                let env_model_override = EnvOverlay::new(&file_env, false).model_override();
+                let readiness = resolve_provider_readiness(
+                    &config.default_model,
+                    config.default_model_explicit,
+                    env_model_override.as_deref(),
+                    init.gemini_client.is_some(),
+                    init.gemini_error.as_deref(),
+                    init.openai_client.is_some(),
+                    init.openai_error.as_deref(),
+                );
+                if let Some(ref reason) = readiness.model_auth_error {
+                    warn!("Model provider readiness warning: {reason}");
+                }
+                let gemini_configured = init.gemini_client.is_some();
+                let openai_configured = init.openai_client.is_some();
+                ProviderRuntimeState {
+                    model: Arc::new(init.router),
+                    gemini_client: init.gemini_client,
+                    openai_client: init.openai_client,
+                    gemini_configured,
+                    openai_configured,
+                    gemini_error: init.gemini_error,
+                    openai_error: init.openai_error,
+                    default_model: readiness.default_model,
+                    model_auth_error: readiness.model_auth_error,
+                    env_file_loaded,
+                }
             }
             (None, g, o) => {
+                let gemini_configured = g.is_some();
+                let openai_configured = o.is_some();
+                let gemini_error = if gemini_configured {
+                    None
+                } else {
+                    Some("set GEMINI_API_KEY or GOOGLE_API_KEY, or configure gcloud ADC".to_owned())
+                };
+                let openai_error = if openai_configured {
+                    None
+                } else {
+                    Some("set OPENAI_API_KEY".to_owned())
+                };
+                let readiness = resolve_provider_readiness(
+                    &config.default_model,
+                    config.default_model_explicit,
+                    None,
+                    gemini_configured,
+                    gemini_error.as_deref(),
+                    openai_configured,
+                    openai_error.as_deref(),
+                );
                 let gemini_dyn = g.as_ref().map(|c| Arc::clone(c) as Arc<dyn ModelClient>);
                 let openai_dyn = o.as_ref().map(|c| Arc::clone(c) as Arc<dyn ModelClient>);
-                let model: Arc<dyn ModelClient> =
-                    Arc::new(MultiProviderModelClient::new(gemini_dyn, openai_dyn));
-                (model, g, None, None)
+                let router = MultiProviderModelClient::with_errors(
+                    gemini_dyn,
+                    gemini_error.clone(),
+                    openai_dyn,
+                    openai_error.clone(),
+                );
+                ProviderRuntimeState {
+                    model: Arc::new(router),
+                    gemini_client: g,
+                    openai_client: o,
+                    gemini_configured,
+                    openai_configured,
+                    gemini_error,
+                    openai_error,
+                    default_model: readiness.default_model,
+                    model_auth_error: readiness.model_auth_error,
+                    env_file_loaded: false,
+                }
             }
         };
+        let provider_runtime = Arc::new(StdRwLock::new(initial_runtime));
+        let model: Arc<dyn ModelClient> =
+            Arc::new(ReloadableModelClient::new(Arc::clone(&provider_runtime)));
 
         let workspace: Arc<dyn WorkspaceBackend> = config
             .workspace
@@ -560,9 +649,7 @@ impl DaemonState {
             process,
             os_process,
             model,
-            gemini_client,
-            gemini_auth_error,
-            model_auth_error,
+            provider_runtime,
             workspace,
             injected_mcp,
             global_mcp_pool,
@@ -1686,8 +1773,107 @@ impl DaemonState {
         &self.events
     }
 
-    pub fn model_auth_error(&self) -> Option<&str> {
-        self.model_auth_error.as_deref()
+    /// Return a cloned snapshot of the hot-reloadable provider & default-model runtime.
+    pub fn provider_runtime_snapshot(&self) -> ProviderRuntimeState {
+        self.provider_runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Return the currently active effective default model (reflecting OpenAI fallback and any
+    /// `daemon.reload_config` updates).
+    pub fn default_model(&self) -> ModelConfig {
+        self.provider_runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .default_model
+            .clone()
+    }
+
+    /// Return the current default-model readiness error, if `default_model`'s provider is not ready.
+    pub fn model_auth_error(&self) -> Option<String> {
+        self.provider_runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .model_auth_error
+            .clone()
+    }
+
+    /// Validate and hot-reload `<home_dir>/daemon.env`, rebuilding native Gemini/OpenAI clients
+    /// and recomputing effective `default_model` & readiness atomically.
+    ///
+    /// Fails closed on bad permissions, symlinks, or parse errors WITHOUT modifying the previous
+    /// working runtime.
+    pub(crate) fn reload_provider_runtime(&self) -> Result<ProviderRuntimeState, String> {
+        self.reload_provider_runtime_with_lookup(|k| std::env::var(k).ok(), true)
+    }
+
+    pub(crate) fn reload_provider_runtime_with_lookup<F>(
+        &self,
+        process_lookup: F,
+        use_default_gcloud_dir: bool,
+    ) -> Result<ProviderRuntimeState, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let env_path = daemon_env_path(&self.config.home_dir);
+        let loaded_env = load_daemon_env_file(&env_path)?;
+        let env_file_loaded = loaded_env.is_some();
+        let file_env = loaded_env.unwrap_or_default();
+
+        let overlay = EnvOverlay::new(&file_env, false);
+        let default_gcloud_dir = if use_default_gcloud_dir {
+            overlay.lookup_with("HOME", &process_lookup).map(|home| {
+                std::path::PathBuf::from(home)
+                    .join(".config")
+                    .join("gcloud")
+            })
+        } else {
+            None
+        };
+        let pending_responses_path = Some(
+            self.config
+                .home_dir
+                .join("openai_background_responses.json"),
+        );
+        let init = MultiProviderModelClient::from_lookup_for_daemon(
+            |k| overlay.lookup_with(k, &process_lookup),
+            default_gcloud_dir.as_deref(),
+            pending_responses_path,
+        );
+        let env_model_override = overlay.model_override_with(&process_lookup);
+        let gemini_configured = init.gemini_client.is_some();
+        let openai_configured = init.openai_client.is_some();
+        let readiness = resolve_provider_readiness(
+            &self.config.default_model,
+            self.config.default_model_explicit,
+            env_model_override.as_deref(),
+            gemini_configured,
+            init.gemini_error.as_deref(),
+            openai_configured,
+            init.openai_error.as_deref(),
+        );
+
+        let new_state = ProviderRuntimeState {
+            model: Arc::new(init.router),
+            gemini_client: init.gemini_client,
+            openai_client: init.openai_client,
+            gemini_configured,
+            openai_configured,
+            gemini_error: init.gemini_error,
+            openai_error: init.openai_error,
+            default_model: readiness.default_model,
+            model_auth_error: readiness.model_auth_error,
+            env_file_loaded,
+        };
+
+        let mut guard = self
+            .provider_runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = new_state.clone();
+        Ok(new_state)
     }
 
     pub fn subscribe_events(&self, scope: EventScope, after_seq: Option<u64>) -> EventSubscription {
@@ -2120,6 +2306,7 @@ impl DaemonState {
         params: Value,
     ) -> Option<Result<Value, RpcError>> {
         match method {
+            "daemon.reload_config" => Some(self.rpc_daemon_reload_config(params).await),
             "wait.arm" => Some(Box::pin(self.rpc_wait_arm(params)).await),
             "wait.resume" => Some(Box::pin(self.rpc_wait_resume_rpc(params)).await),
             "wait.cancel" => Some(Box::pin(self.rpc_wait_cancel_rpc(params)).await),
@@ -2378,6 +2565,7 @@ impl DaemonState {
         match method {
             "daemon.ping" => self.rpc_daemon_ping(params).await,
             "daemon.info" => self.rpc_daemon_info_with_shims(params).await,
+            "daemon.reload_config" => self.rpc_daemon_reload_config(params).await,
             "daemon.drain" => self.rpc_daemon_drain(params).await,
             "layers.info" => self.rpc_layers_info(params).await,
             other => Err(RpcError::new(

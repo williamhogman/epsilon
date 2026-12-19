@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use epsilon_proto::{
     BootSkillSnapshot, McpServerInfo, ScopeKind, ScopePolicy, SkillNamespace, SkillRef, SwarmId,
@@ -56,19 +57,10 @@ pub struct BuiltinSkill {
     pub prompt_text: &'static str,
 }
 
-const BUILTIN_CHIEF_OF_STAFF_PROMPT: &str = "You are the persistent Chief of Staff agent for epsilon (Mesh scope).\n\
-\n\
-## Operating Rules\n\
-- You have ONLY the strict two-tool core: `bash` and `view_image`.\n\
-- Use the `epsilon` CLI inside `bash` to inspect and coordinate across Projects and Swarms:\n\
-  - `epsilon project list --json` / `epsilon project show <slug> --json`\n\
-  - `epsilon swarm list --json` / `epsilon swarm tree --swarm <id>` / `epsilon swarm status --swarm <id>`\n\
-  - `epsilon board tail --swarm <id>` / `epsilon board post --swarm <id> --from chief-of-staff --delegated-by user --to @coordinator \"...\"`\n\
-  - `epsilon task list --json`\n\
-- Maintain durable cross-compaction notes in `memory/MEMORY.md` inside your isolated workspace.\n\
-- Answer owner questions directly and concisely with verified command evidence.\n\
-- When meta-discussing with other agents, communicate over the durable swarm board rather than modifying project workspaces directly.\n\
-- Respect Project boundaries and never fabricate results or claim unverified state.";
+/// Real Chief of Staff skill embedded directly from `skills/chief-of-staff/SKILL.md` so there is
+/// a single source of truth between the shipped skill doc and the compiled-in `builtin:chief-of-staff`
+/// runtime prompt (`[D83]`, ADR 0006, ADR 0021).
+const BUILTIN_CHIEF_OF_STAFF_RAW: &str = include_str!("../../../skills/chief-of-staff/SKILL.md");
 
 const BUILTIN_SELF_REFLECT_PROMPT: &str = "You are the self-reflection auditor for epsilon (`builtin:self-reflect`).\n\
 \n\
@@ -78,22 +70,43 @@ const BUILTIN_SELF_REFLECT_PROMPT: &str = "You are the self-reflection auditor f
 - Report concrete, evidence-backed findings on the owning Scope Board or reflection synthesis log.\n\
 - Respect causal `no_recurse` provenance: never trigger recursive self-reflection runs on reflection sessions.";
 
-const BUILTIN_SKILLS: &[BuiltinSkill] = &[
-    BuiltinSkill {
-        name: "chief-of-staff",
-        description: "Persistent Mesh-scoped Chief of Staff coordinating across Projects and Swarms via CLI.",
-        prompt_text: BUILTIN_CHIEF_OF_STAFF_PROMPT,
-    },
-    BuiltinSkill {
-        name: "self-reflect",
-        description: "Post-session defect and anomaly auditor with causal no-recurse provenance.",
-        prompt_text: BUILTIN_SELF_REFLECT_PROMPT,
-    },
-];
+fn strip_leading_yaml_frontmatter(raw: &'static str) -> &'static str {
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let after_open = if let Some(rest) = trimmed.strip_prefix("---\n") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("---\r\n") {
+        rest
+    } else {
+        return trimmed.trim();
+    };
+    let mut offset = 0usize;
+    for line in after_open.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return after_open[offset..].trim();
+        }
+    }
+    trimmed.trim()
+}
+
+static BUILTIN_SKILLS: LazyLock<[BuiltinSkill; 2]> = LazyLock::new(|| {
+    [
+        BuiltinSkill {
+            name: "chief-of-staff",
+            description: "Personal Chief of Staff meta-agent that inspects cross-project and cross-node state, synthesizes concise briefings, ideates before dispatching work, and coordinates with swarm coordinators using honest delegated provenance.",
+            prompt_text: strip_leading_yaml_frontmatter(BUILTIN_CHIEF_OF_STAFF_RAW),
+        },
+        BuiltinSkill {
+            name: "self-reflect",
+            description: "Post-session defect and anomaly auditor with causal no-recurse provenance.",
+            prompt_text: BUILTIN_SELF_REFLECT_PROMPT,
+        },
+    ]
+});
 
 /// Return all compiled-in `builtin:` skills (`OPP-10`, ADR 0021).
 pub fn builtin_skills() -> &'static [BuiltinSkill] {
-    BUILTIN_SKILLS
+    BUILTIN_SKILLS.as_slice()
 }
 
 /// Look up a compiled-in `builtin:` skill by bare slug (`"chief-of-staff"`, `"self-reflect"`).
@@ -445,7 +458,7 @@ async fn discover_skills(
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-    for b in BUILTIN_SKILLS {
+    for b in builtin_skills() {
         trusted_bare_names.insert(b.name.to_owned());
     }
 
@@ -1474,5 +1487,32 @@ mod tests {
             assert!(bounded.len() <= DEFAULT_MAX_MEMORY_MD_BYTES);
             assert!(bounded.contains("memory/MEMORY.md truncated"));
         });
+    }
+
+    #[test]
+    fn builtin_chief_of_staff_embeds_real_skill_md_without_yaml_frontmatter() {
+        let skill = get_builtin_skill("chief-of-staff").expect("builtin chief-of-staff");
+        assert!(
+            !skill.prompt_text.starts_with("---"),
+            "YAML frontmatter must be stripped from runtime prompt"
+        );
+        assert!(skill.prompt_text.contains("# Chief of Staff Meta-Agent"));
+        assert!(
+            skill
+                .prompt_text
+                .contains("## 1. Hard Operating Boundaries")
+        );
+        assert!(
+            skill
+                .prompt_text
+                .contains("## 4. Honest Delegated Coordination Protocol")
+        );
+        assert!(
+            skill
+                .prompt_text
+                .contains("--from chief-of-staff --delegated-by user")
+        );
+        assert!(skill.prompt_text.contains("memory/MEMORY.md"));
+        assert!(skill.prompt_text.len() <= MAX_SKILL_BODY_BYTES);
     }
 }

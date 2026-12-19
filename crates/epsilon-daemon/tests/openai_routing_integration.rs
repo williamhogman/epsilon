@@ -861,17 +861,56 @@ async fn multi_provider_fails_closed_when_openai_or_gemini_unconfigured() {
             "OpenAI SSE reply from gpt-6.3-astra"
         );
 
-        // Default Gemini session fails closed naming GEMINI_API_KEY / GOOGLE_API_KEY / gcloud ADC.
+        // daemon.info reports OpenAI fallback default model and accurate per-provider readiness.
+        let info = client
+            .call("daemon.info", json!({}))
+            .await
+            .expect("daemon.info");
+        assert_eq!(
+            info["default_model"]["model"],
+            json!(epsilon_daemon::DEFAULT_OPENAI_FALLBACK_MODEL)
+        );
+        assert_eq!(info["default_provider"], json!("openai"));
+        assert_eq!(info["model_configured"], json!(true));
+        assert_eq!(info["providers"]["openai"]["configured"], json!(true));
+        assert_eq!(info["providers"]["gemini"]["configured"], json!(false));
+
+        // Default session (omitting model) on OpenAI-only daemon succeeds on Turn 1 via fallback!
+        client
+            .call(
+                "session.create",
+                json!({
+                    "session_id": "sess-openai-default",
+                    "workspace_path": ws.to_string_lossy(),
+                }),
+            )
+            .await
+            .expect("create default session on openai-only daemon");
+        let default_turn = client
+            .call(
+                "session.prompt",
+                json!({
+                    "session_id": "sess-openai-default",
+                    "text": "hello default openai fallback",
+                    "wait": true,
+                }),
+            )
+            .await
+            .expect("default turn on openai-only daemon must succeed");
+        assert_eq!(default_turn["summary"]["model_turns"], json!(1));
+
+        // Explicit Gemini session fails closed naming GEMINI_API_KEY / GOOGLE_API_KEY / gcloud ADC.
         client
             .call(
                 "session.create",
                 json!({
                     "session_id": "sess-fail-gemini",
                     "workspace_path": ws.to_string_lossy(),
+                    "model": "gemini-4-neon",
                 }),
             )
             .await
-            .expect("create gemini session");
+            .expect("create explicit gemini session");
         let err = client
             .call(
                 "session.prompt",
@@ -897,11 +936,21 @@ async fn multi_provider_fails_closed_when_openai_or_gemini_unconfigured() {
             other => panic!("expected Rpc MODEL_ERROR, got {other:?}"),
         }
 
-        // Native Gemini REST RPC also fails closed cleanly.
-        let rest_err = client
+        // models.list succeeds on OpenAI-only daemon (falling back to curated OpenAI models
+        // when the loopback mock does not serve /v1/models) and tags entries with provider=openai.
+        let models_val = client
             .call("models.list", json!({}))
             .await
-            .expect_err("models.list without gemini must fail closed");
+            .expect("models.list must succeed on openai-only daemon");
+        let models_arr = models_val["models"].as_array().expect("models array");
+        assert!(!models_arr.is_empty());
+        assert!(models_arr.iter().all(|m| m["provider"] == json!("openai")));
+
+        // Native Gemini-specific REST RPCs still fail closed cleanly.
+        let rest_err = client
+            .call("gemini.file.list", json!({}))
+            .await
+            .expect_err("gemini.file.list without gemini must fail closed");
         match rest_err {
             RpcClientError::Rpc { code, message, .. } => {
                 assert_eq!(code, error_codes::MODEL_ERROR);

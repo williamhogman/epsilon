@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use epsilon_proto::{
     AgentKind, AgentLifecycleState, AgentRecord, BootSkillSnapshot, EntryId, EntryKind,
-    EpochFenceNotice, ModelConfig, PeerId, ScopeId, ScopeKind, ScopeNode, ScopePolicy,
-    SessionEntry, SessionId, SessionMeta, SkillNamespace, SkillRef, UserAgentBackupSnapshot,
-    UserAgentPlacement, UserAgentRecord, WorkspaceMode,
+    EpochFenceNotice, ModelConfig, PeerId, ProjectRecord, ScopeId, ScopeKind, ScopeNode,
+    ScopePolicy, SessionEntry, SessionId, SessionMeta, SkillNamespace, SkillRef,
+    UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
 
 use crate::bus::{SignatureSigner, SignatureVerifier, constant_time_eq, sha256_hex};
@@ -405,6 +405,55 @@ pub fn build_user_agent_system_prompt(record: &UserAgentRecord) -> String {
          {skill_body}",
         record.epoch, record.home_dir
     )
+}
+
+/// Format a deterministic workspace ground-truth summary for Chief of Staff context.
+///
+/// When 0 projects are registered (Day-1 onboarding), explicitly guides the owner to real
+/// `epsilon` commands (`epsilon project add <path>`, `epsilon init`, `epsilon setup`,
+/// `epsilon doctor`) and forbids inventing nonexistent CLI flags. When projects are registered,
+/// lists their canonical slugs and paths in deterministic sorted order.
+pub fn format_user_agent_workspace_context(projects: &[ProjectRecord]) -> String {
+    if projects.is_empty() {
+        return "## Current Workspace Ground Truth\n\
+                \n\
+                - Registered projects: **0** (no projects are registered on this daemon yet).\n\
+                - Day-1 onboarding guidance for the owner:\n\
+                  - Register a local repository: `epsilon project add <path>` (or run `epsilon init` inside a git repo).\n\
+                  - Configure or verify model credentials and daemon health: `epsilon setup` and `epsilon doctor`.\n\
+                - Never invent or improvise nonexistent `epsilon` subcommands or CLI flags; check `epsilon <subcommand> --help` before citing flags."
+            .to_owned();
+    }
+
+    let mut sorted: Vec<&ProjectRecord> = projects.iter().collect();
+    sorted.sort_by(|a, b| a.slug.as_str().cmp(b.slug.as_str()));
+
+    let mut out = format!(
+        "## Current Workspace Ground Truth\n\n- Registered projects: **{}**\n",
+        sorted.len()
+    );
+    for proj in sorted {
+        out.push_str(&format!("  - `{}` — `{}`", proj.slug, proj.repo_path));
+        if let Some(ref model) = proj.default_model {
+            out.push_str(&format!(" (default model: `{}`)", model.model));
+        }
+        out.push('\n');
+    }
+    out.push_str(
+        "- Verify live swarm, board, and task status with read-only `epsilon` CLI commands before reporting state; never invent nonexistent CLI flags.",
+    );
+    out
+}
+
+/// Build the full Chief of Staff system prompt with live deterministic workspace ground truth
+/// (`projects` registered on the daemon).
+pub fn build_user_agent_system_prompt_with_projects(
+    record: &UserAgentRecord,
+    projects: &[ProjectRecord],
+) -> String {
+    let base = build_user_agent_system_prompt(record);
+    let workspace_ctx = format_user_agent_workspace_context(projects);
+    format!("{base}\n\n{workspace_ctx}")
 }
 
 /// Pure deterministic manager and persistence store for the singleton persistent User Agent
@@ -1499,5 +1548,77 @@ mod tests {
                 "err={err}"
             );
         });
+    }
+
+    #[test]
+    fn user_agent_workspace_context_handles_zero_and_registered_projects_deterministically() {
+        let record = UserAgentRecord {
+            session_id: SessionId::from("sess-ua-ctx"),
+            placement: UserAgentPlacement::Pinned {
+                server_id: "home-server".to_owned(),
+            },
+            epoch: 1,
+            home_dir: "/tmp/ua".to_owned(),
+            model: ModelConfig::new("gpt-5"),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+
+        // 0 registered projects -> explicit Day-1 onboarding guidance with real CLI commands.
+        let zero_prompt = build_user_agent_system_prompt_with_projects(&record, &[]);
+        assert!(zero_prompt.contains("# Chief of Staff Meta-Agent"));
+        assert!(zero_prompt.contains("Registered projects: **0**"));
+        assert!(zero_prompt.contains("epsilon project add <path>"));
+        assert!(zero_prompt.contains("epsilon init"));
+        assert!(zero_prompt.contains("epsilon setup"));
+        assert!(zero_prompt.contains("epsilon doctor"));
+        assert!(zero_prompt.contains("Never invent or improvise nonexistent"));
+
+        // Non-empty projects -> deterministic sorted output by slug.
+        let proj_b = ProjectRecord {
+            slug: epsilon_proto::ProjectSlug::parse("zeta-service").unwrap(),
+            title: "Zeta".to_owned(),
+            repo_path: "/srv/zeta".to_owned(),
+            canonical_git_remote: None,
+            default_model: Some(ModelConfig::new("gpt-5")),
+            token_budget: None,
+            mcp_config_path: None,
+            skills_paths: Vec::new(),
+            reflection_policy: Default::default(),
+            direnv_mode: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let proj_a = ProjectRecord {
+            slug: epsilon_proto::ProjectSlug::parse("alpha-core").unwrap(),
+            title: "Alpha".to_owned(),
+            repo_path: "/srv/alpha".to_owned(),
+            canonical_git_remote: None,
+            default_model: None,
+            token_budget: None,
+            mcp_config_path: None,
+            skills_paths: Vec::new(),
+            reflection_policy: Default::default(),
+            direnv_mode: None,
+            created_at_ms: 2,
+            updated_at_ms: 2,
+        };
+        let prompt_1 = build_user_agent_system_prompt_with_projects(
+            &record,
+            &[proj_b.clone(), proj_a.clone()],
+        );
+        let prompt_2 = build_user_agent_system_prompt_with_projects(&record, &[proj_a, proj_b]);
+        assert_eq!(
+            prompt_1, prompt_2,
+            "project summary ordering must be deterministic"
+        );
+        assert!(prompt_1.contains("Registered projects: **2**"));
+        let idx_alpha = prompt_1
+            .find("`alpha-core` — `/srv/alpha`")
+            .expect("alpha listed");
+        let idx_zeta = prompt_1
+            .find("`zeta-service` — `/srv/zeta` (default model: `gpt-5`)")
+            .expect("zeta listed");
+        assert!(idx_alpha < idx_zeta);
     }
 }

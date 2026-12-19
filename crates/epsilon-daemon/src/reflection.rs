@@ -1169,7 +1169,7 @@ impl DaemonState {
     /// Gemini 4 implicit cache writes (`cacheControl: {"mode": "off"}`) to avoid the 1.25x
     /// cache-write surcharge on non-repeating turns.
     fn reflector_model_config(&self) -> ModelConfig {
-        let mut model_config = self.config().default_model.clone();
+        let mut model_config = self.default_model();
         model_config.disable_implicit_cache = true;
         model_config
     }

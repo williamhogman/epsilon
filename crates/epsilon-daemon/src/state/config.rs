@@ -39,6 +39,10 @@ pub struct DaemonConfig {
     pub scheduler_path: PathBuf,
     pub global_config_dir: PathBuf,
     pub default_model: ModelConfig,
+    /// `true` when the caller explicitly pinned `default_model` (e.g. via `--model` or
+    /// [`Self::with_default_model`]), suppressing automatic OpenAI fallback or `EPSILON_MODEL`
+    /// overrides from `daemon.env`.
+    pub default_model_explicit: bool,
     pub event_ring_capacity: usize,
     pub scheduler_tick_ms: u64,
     pub transient_retry_base_backoff_ms: u64,
@@ -79,6 +83,7 @@ impl fmt::Debug for DaemonConfig {
             .field("scheduler_path", &self.scheduler_path)
             .field("global_config_dir", &self.global_config_dir)
             .field("default_model", &self.default_model)
+            .field("default_model_explicit", &self.default_model_explicit)
             .field("event_ring_capacity", &self.event_ring_capacity)
             .field("scheduler_tick_ms", &self.scheduler_tick_ms)
             .field(
@@ -138,6 +143,7 @@ impl DaemonConfig {
             scheduler_path,
             global_config_dir,
             default_model: ModelConfig::new(DEFAULT_MODEL_NAME),
+            default_model_explicit: false,
             event_ring_capacity: DEFAULT_EVENT_RING_CAPACITY,
             scheduler_tick_ms: DEFAULT_SCHEDULER_TICK_MS,
             transient_retry_base_backoff_ms: DEFAULT_TRANSIENT_RETRY_BASE_BACKOFF_MS,
@@ -184,6 +190,7 @@ impl DaemonConfig {
 
     pub fn with_default_model(mut self, model: ModelConfig) -> Self {
         self.default_model = model;
+        self.default_model_explicit = true;
         self
     }
 

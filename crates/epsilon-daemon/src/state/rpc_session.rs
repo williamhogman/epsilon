@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, COORDINATOR_NAME, CoreError, CoreResult, CreateSwarmConfig,
     DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, DiscoveryConfig, SessionTree, SwarmManager,
-    SwarmPromptContext, SystemPromptInput, build_system_prompt, build_user_agent_system_prompt,
-    discover_context, format_boot_skills_prompt, join_posix_path, normalize_posix_path,
-    resolve_boot_skills, validate_project_slug, validate_spawn_provenance,
+    SwarmPromptContext, SystemPromptInput, build_system_prompt, discover_context,
+    format_boot_skills_prompt, join_posix_path, normalize_posix_path, resolve_boot_skills,
+    validate_project_slug, validate_spawn_provenance,
 };
 use epsilon_proto::{
     AgentKind, AgentLifecycleState, AgentRecord, AssistantPart, BootSkillSnapshot,
@@ -214,7 +214,7 @@ impl DaemonState {
             .model
             .map(ModelInput::into_config)
             .or_else(|| effective_policy.default_model.clone())
-            .unwrap_or_else(|| self.config.default_model.clone());
+            .unwrap_or_else(|| self.default_model());
         apply_model_tool_overrides(
             &mut model,
             params.google_search,
@@ -2056,7 +2056,8 @@ impl DaemonState {
         );
         loop_cfg.agent_name = "user-agent".to_owned();
         loop_cfg.swarm_id = None;
-        loop_cfg.system_instruction = Some(build_user_agent_system_prompt(ua_record));
+        loop_cfg.system_instruction =
+            Some(self.build_live_user_agent_system_prompt(ua_record).await);
         let agent = AgentLoop::load(self.agent_deps(), loop_cfg).await?;
         let sid = agent.session_id().clone();
         if let Some(existing) = self.sessions.lock().await.get(&sid).cloned() {
