@@ -1510,6 +1510,7 @@ fn default_card_title(kind: &CardKind, calm_from: &str) -> String {
             }
         }
         CardKind::Custom { type_tag, .. } => format!("Card: {type_tag}"),
+        CardKind::Interactive { title, .. } => calm_title(Some(title.as_str()), "Interactive Card"),
     }
 }
 

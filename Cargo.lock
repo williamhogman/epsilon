@@ -1051,6 +1051,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "epsilon-iui"
+version = "0.1.0"
+dependencies = [
+ "epsilon-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "epsilon-mcp"
 version = "0.1.0"
 dependencies = [
@@ -1115,6 +1124,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "epsilon-core",
+ "epsilon-iui",
  "epsilon-proto",
  "epsilon-web-ui",
  "futures",

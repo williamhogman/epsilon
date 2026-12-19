@@ -33,6 +33,17 @@ pub const MAX_CARD_ACTIONS: usize = 32;
 /// Maximum ASCII slug length for `CardKind::Custom::type_tag` (`PR-08`).
 pub const MAX_CARD_TYPE_TAG_LEN: usize = 64;
 
+/// Maximum UTF-8 byte length for `CardKind::Interactive::source_iui` (`PR-08`, ADR 0026).
+pub const MAX_CARD_INTERACTIVE_SOURCE_BYTES: usize = 64 * 1024;
+
+/// Maximum interactive rendering tier for `CardKind::Interactive::interactive_tier` (`1..=3`:
+/// Tier 1 pure-Rust deterministic reactive, Tier 2 Web/Desktop rich placeholder on TUI,
+/// Tier 3 static-default HTML sandbox; ADR 0026).
+pub const MAX_CARD_INTERACTIVE_TIER: u8 = 3;
+
+/// Maximum UTF-8 byte length for `CardKind::Interactive::title` (`PR-08`, ADR 0026).
+pub const MAX_CARD_INTERACTIVE_TITLE_BYTES: usize = 512;
+
 /// Append-only causal lifecycle state of a Board [`Card`] (`[D78]`, ADR 0020).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -116,6 +127,10 @@ impl CardChoice {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_interactive_tier() -> u8 {
+    1
 }
 
 /// Extensible typed hierarchy for first-class Board [`Card`] entries (`[D78]`, ADR 0020).
@@ -203,6 +218,21 @@ pub enum CardKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data_json: Option<Value>,
     },
+    /// First-class Interactive UI (`:::ui`) card carrying bounded declarative source,
+    /// deterministic state snapshot, and `PR-02` Markdown fallback for older/text clients (ADR 0026).
+    Interactive {
+        title: String,
+        source_iui: String,
+        fallback_md: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_snapshot: Option<Value>,
+        #[serde(default = "default_interactive_tier")]
+        interactive_tier: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_session_id: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_entry_id: Option<EntryId>,
+    },
 }
 
 impl CardKind {
@@ -215,6 +245,7 @@ impl CardKind {
             Self::Artifact { .. } => "artifact",
             Self::Alert { .. } => "alert",
             Self::Custom { .. } => "custom",
+            Self::Interactive { .. } => "interactive",
         }
     }
 
@@ -228,6 +259,15 @@ impl CardKind {
             Self::Artifact { title, .. } => title.as_str(),
             Self::Alert { summary, .. } => summary.as_str(),
             Self::Custom { body_md, .. } => body_md.as_str(),
+            Self::Interactive {
+                title, fallback_md, ..
+            } => {
+                if !title.trim().is_empty() {
+                    title.as_str()
+                } else {
+                    fallback_md.as_str()
+                }
+            }
         }
     }
 
@@ -414,6 +454,50 @@ impl CardKind {
                 }
                 Ok(())
             }
+            Self::Interactive {
+                title,
+                source_iui,
+                fallback_md,
+                state_snapshot,
+                interactive_tier,
+                ..
+            } => {
+                if title.trim().is_empty() || title.len() > MAX_CARD_INTERACTIVE_TITLE_BYTES {
+                    return Err(format!(
+                        "interactive card 'title' must be non-empty and at most {MAX_CARD_INTERACTIVE_TITLE_BYTES} bytes"
+                    ));
+                }
+                if source_iui.trim().is_empty() {
+                    return Err("interactive card 'source_iui' must not be empty".to_owned());
+                }
+                if source_iui.len() > MAX_CARD_INTERACTIVE_SOURCE_BYTES {
+                    return Err(format!(
+                        "interactive card 'source_iui' exceeds max {MAX_CARD_INTERACTIVE_SOURCE_BYTES} bytes"
+                    ));
+                }
+                if fallback_md.trim().is_empty() {
+                    return Err("interactive card 'fallback_md' must not be empty".to_owned());
+                }
+                if fallback_md.len() > MAX_CARD_BODY_BYTES {
+                    return Err(format!(
+                        "interactive card 'fallback_md' exceeds max {MAX_CARD_BODY_BYTES} bytes"
+                    ));
+                }
+                if !(1..=MAX_CARD_INTERACTIVE_TIER).contains(interactive_tier) {
+                    return Err(format!(
+                        "interactive card 'interactive_tier' must be in 1..={MAX_CARD_INTERACTIVE_TIER}"
+                    ));
+                }
+                if let Some(val) = state_snapshot {
+                    let encoded = canonical_json_bytes(val);
+                    if encoded.len() > MAX_CARD_DATA_JSON_BYTES {
+                        return Err(format!(
+                            "interactive card 'state_snapshot' exceeds max {MAX_CARD_DATA_JSON_BYTES} bytes"
+                        ));
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -550,6 +634,24 @@ impl CardKind {
                 write_len_prefixed_str(buf, body_md);
                 write_str_vec(buf, actions);
                 write_opt_json(buf, data_json.as_ref());
+            }
+            Self::Interactive {
+                title,
+                source_iui,
+                fallback_md,
+                state_snapshot,
+                interactive_tier,
+                source_session_id,
+                source_entry_id,
+            } => {
+                buf.push(9);
+                write_len_prefixed_str(buf, title);
+                write_len_prefixed_str(buf, source_iui);
+                write_len_prefixed_str(buf, fallback_md);
+                write_opt_json(buf, state_snapshot.as_ref());
+                buf.push(*interactive_tier);
+                write_opt_str(buf, source_session_id.as_ref().map(SessionId::as_str));
+                write_opt_str(buf, source_entry_id.as_ref().map(EntryId::as_str));
             }
         }
     }
@@ -1134,5 +1236,415 @@ mod tests {
             r#"{"card_kind":"artifact","title":"Old","media_type":"text/plain","path":"a/b.txt"}"#;
         let parsed: CardKind = serde_json::from_str(legacy_json).expect("legacy v1 artifact json");
         assert!(parsed.validate().is_ok());
+    }
+
+    fn sample_interactive_card() -> CardKind {
+        CardKind::Interactive {
+            title: "Deployment Estimator".to_owned(),
+            source_iui: ":::ui\nstate:\n  replicas: 2\n:::\n".to_owned(),
+            fallback_md: "**Deployment Estimator**: 2 replicas configured.".to_owned(),
+            state_snapshot: Some(json!({"replicas": 2, "region": "us-east"})),
+            interactive_tier: 1,
+            source_session_id: Some(SessionId::from("sess-iui-1")),
+            source_entry_id: Some(EntryId::from("entry-iui-42")),
+        }
+    }
+
+    #[test]
+    fn card_kind_interactive_roundtrip_defaults_and_accessors() {
+        let card = sample_interactive_card();
+        assert!(card.validate().is_ok());
+        assert_eq!(card.kind_name(), "interactive");
+        assert_eq!(card.summary_text(), "Deployment Estimator");
+
+        let json_str = serde_json::to_string(&card).expect("serialize Interactive");
+        assert!(json_str.contains("\"card_kind\":\"interactive\""));
+        let back: CardKind = serde_json::from_str(&json_str).expect("deserialize Interactive");
+        assert_eq!(back, card);
+
+        // PR-02: omitting interactive_tier defaults to 1, optional fields default to None.
+        let minimal_json = r#"{
+            "card_kind": "interactive",
+            "title": "Budget Slider",
+            "source_iui": "slider budget 0..100",
+            "fallback_md": "Budget: 50"
+        }"#;
+        let parsed: CardKind =
+            serde_json::from_str(minimal_json).expect("deserialize minimal Interactive");
+        assert!(parsed.validate().is_ok());
+        match parsed {
+            CardKind::Interactive {
+                title,
+                source_iui,
+                fallback_md,
+                state_snapshot,
+                interactive_tier,
+                source_session_id,
+                source_entry_id,
+            } => {
+                assert_eq!(title, "Budget Slider");
+                assert_eq!(source_iui, "slider budget 0..100");
+                assert_eq!(fallback_md, "Budget: 50");
+                assert!(state_snapshot.is_none());
+                assert_eq!(interactive_tier, 1);
+                assert!(source_session_id.is_none());
+                assert!(source_entry_id.is_none());
+            }
+            other => panic!("expected CardKind::Interactive, got {other:?}"),
+        }
+
+        // summary_text falls back to fallback_md when title is whitespace-only.
+        let blank_title = CardKind::Interactive {
+            title: "   ".to_owned(),
+            source_iui: "text hi".to_owned(),
+            fallback_md: "Fallback summary".to_owned(),
+            state_snapshot: None,
+            interactive_tier: 1,
+            source_session_id: None,
+            source_entry_id: None,
+        };
+        assert_eq!(blank_title.summary_text(), "Fallback summary");
+    }
+
+    #[test]
+    fn card_kind_interactive_canonical_tag_key_order_and_field_sensitivity() {
+        let base = sample_interactive_card();
+        let mut base_bytes = Vec::new();
+        base.write_canonical_into(&mut base_bytes);
+        assert_eq!(
+            base_bytes[0], 9,
+            "Interactive card MUST emit prefix-free canonical tag 0x09"
+        );
+
+        // Key-order independence for nested state_snapshot JSON (PR-01).
+        let snap_a = CardKind::Interactive {
+            title: "Calc".to_owned(),
+            source_iui: "calc".to_owned(),
+            fallback_md: "Result".to_owned(),
+            state_snapshot: Some(json!({"z": 1, "a": {"k2": "v2", "k1": "v1"}})),
+            interactive_tier: 2,
+            source_session_id: None,
+            source_entry_id: None,
+        };
+        let snap_b = CardKind::Interactive {
+            title: "Calc".to_owned(),
+            source_iui: "calc".to_owned(),
+            fallback_md: "Result".to_owned(),
+            state_snapshot: Some(json!({"a": {"k1": "v1", "k2": "v2"}, "z": 1})),
+            interactive_tier: 2,
+            source_session_id: None,
+            source_entry_id: None,
+        };
+        let mut bytes_a = Vec::new();
+        let mut bytes_b = Vec::new();
+        snap_a.write_canonical_into(&mut bytes_a);
+        snap_b.write_canonical_into(&mut bytes_b);
+        assert_eq!(bytes_a, bytes_b);
+
+        // Mutating every single field individually MUST change canonical bytes.
+        let mutations: Vec<(&str, CardKind)> = vec![
+            (
+                "title",
+                CardKind::Interactive {
+                    title: "Deployment Estimator v2".to_owned(),
+                    source_iui: ":::ui\nstate:\n  replicas: 2\n:::\n".to_owned(),
+                    fallback_md: "**Deployment Estimator**: 2 replicas configured.".to_owned(),
+                    state_snapshot: Some(json!({"replicas": 2, "region": "us-east"})),
+                    interactive_tier: 1,
+                    source_session_id: Some(SessionId::from("sess-iui-1")),
+                    source_entry_id: Some(EntryId::from("entry-iui-42")),
+                },
+            ),
+            (
+                "source_iui",
+                CardKind::Interactive {
+                    title: "Deployment Estimator".to_owned(),
+                    source_iui: ":::ui\nstate:\n  replicas: 3\n:::\n".to_owned(),
+                    fallback_md: "**Deployment Estimator**: 2 replicas configured.".to_owned(),
+                    state_snapshot: Some(json!({"replicas": 2, "region": "us-east"})),
+                    interactive_tier: 1,
+                    source_session_id: Some(SessionId::from("sess-iui-1")),
+                    source_entry_id: Some(EntryId::from("entry-iui-42")),
+                },
+            ),
+            (
+                "fallback_md",
+                CardKind::Interactive {
+                    title: "Deployment Estimator".to_owned(),
+                    source_iui: ":::ui\nstate:\n  replicas: 2\n:::\n".to_owned(),
+                    fallback_md: "**Deployment Estimator**: 3 replicas configured.".to_owned(),
+                    state_snapshot: Some(json!({"replicas": 2, "region": "us-east"})),
+                    interactive_tier: 1,
+                    source_session_id: Some(SessionId::from("sess-iui-1")),
+                    source_entry_id: Some(EntryId::from("entry-iui-42")),
+                },
+            ),
+            (
+                "state_snapshot",
+                CardKind::Interactive {
+                    title: "Deployment Estimator".to_owned(),
+                    source_iui: ":::ui\nstate:\n  replicas: 2\n:::\n".to_owned(),
+                    fallback_md: "**Deployment Estimator**: 2 replicas configured.".to_owned(),
+                    state_snapshot: None,
+                    interactive_tier: 1,
+                    source_session_id: Some(SessionId::from("sess-iui-1")),
+                    source_entry_id: Some(EntryId::from("entry-iui-42")),
+                },
+            ),
+            (
+                "interactive_tier",
+                CardKind::Interactive {
+                    title: "Deployment Estimator".to_owned(),
+                    source_iui: ":::ui\nstate:\n  replicas: 2\n:::\n".to_owned(),
+                    fallback_md: "**Deployment Estimator**: 2 replicas configured.".to_owned(),
+                    state_snapshot: Some(json!({"replicas": 2, "region": "us-east"})),
+                    interactive_tier: 2,
+                    source_session_id: Some(SessionId::from("sess-iui-1")),
+                    source_entry_id: Some(EntryId::from("entry-iui-42")),
+                },
+            ),
+            (
+                "source_session_id",
+                CardKind::Interactive {
+                    title: "Deployment Estimator".to_owned(),
+                    source_iui: ":::ui\nstate:\n  replicas: 2\n:::\n".to_owned(),
+                    fallback_md: "**Deployment Estimator**: 2 replicas configured.".to_owned(),
+                    state_snapshot: Some(json!({"replicas": 2, "region": "us-east"})),
+                    interactive_tier: 1,
+                    source_session_id: Some(SessionId::from("sess-iui-2")),
+                    source_entry_id: Some(EntryId::from("entry-iui-42")),
+                },
+            ),
+            (
+                "source_entry_id",
+                CardKind::Interactive {
+                    title: "Deployment Estimator".to_owned(),
+                    source_iui: ":::ui\nstate:\n  replicas: 2\n:::\n".to_owned(),
+                    fallback_md: "**Deployment Estimator**: 2 replicas configured.".to_owned(),
+                    state_snapshot: Some(json!({"replicas": 2, "region": "us-east"})),
+                    interactive_tier: 1,
+                    source_session_id: Some(SessionId::from("sess-iui-1")),
+                    source_entry_id: None,
+                },
+            ),
+        ];
+
+        for (field, mutated) in mutations {
+            let mut mutated_bytes = Vec::new();
+            mutated.write_canonical_into(&mut mutated_bytes);
+            assert_ne!(
+                base_bytes, mutated_bytes,
+                "mutating Interactive.{field} MUST change canonical signing bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn card_kind_interactive_validate_fails_closed() {
+        // Valid tiers 1..=3 and exact source_iui boundary (64 KiB) succeed.
+        for tier in 1..=MAX_CARD_INTERACTIVE_TIER {
+            let ok = CardKind::Interactive {
+                title: "T".repeat(MAX_CARD_INTERACTIVE_TITLE_BYTES),
+                source_iui: "s".repeat(MAX_CARD_INTERACTIVE_SOURCE_BYTES),
+                fallback_md: "f".repeat(MAX_CARD_BODY_BYTES),
+                state_snapshot: None,
+                interactive_tier: tier,
+                source_session_id: None,
+                source_entry_id: None,
+            };
+            assert!(
+                ok.validate().is_ok(),
+                "tier {tier} at max bounds should pass"
+            );
+        }
+
+        // Empty / whitespace title.
+        for bad_title in [
+            "",
+            "   \n\t  ",
+            &"t".repeat(MAX_CARD_INTERACTIVE_TITLE_BYTES + 1),
+        ] {
+            let card = CardKind::Interactive {
+                title: bad_title.to_owned(),
+                source_iui: "text ok".to_owned(),
+                fallback_md: "ok".to_owned(),
+                state_snapshot: None,
+                interactive_tier: 1,
+                source_session_id: None,
+                source_entry_id: None,
+            };
+            assert!(card.validate().is_err(), "invalid title must fail closed");
+        }
+
+        // Empty / whitespace / oversized source_iui.
+        for bad_src in [
+            "",
+            "  \n ",
+            &"s".repeat(MAX_CARD_INTERACTIVE_SOURCE_BYTES + 1),
+        ] {
+            let card = CardKind::Interactive {
+                title: "Valid".to_owned(),
+                source_iui: bad_src.to_owned(),
+                fallback_md: "ok".to_owned(),
+                state_snapshot: None,
+                interactive_tier: 1,
+                source_session_id: None,
+                source_entry_id: None,
+            };
+            assert!(
+                card.validate().is_err(),
+                "invalid source_iui must fail closed"
+            );
+        }
+
+        // Empty / whitespace / oversized fallback_md.
+        for bad_md in ["", "   ", &"m".repeat(MAX_CARD_BODY_BYTES + 1)] {
+            let card = CardKind::Interactive {
+                title: "Valid".to_owned(),
+                source_iui: "text ok".to_owned(),
+                fallback_md: bad_md.to_owned(),
+                state_snapshot: None,
+                interactive_tier: 1,
+                source_session_id: None,
+                source_entry_id: None,
+            };
+            assert!(
+                card.validate().is_err(),
+                "invalid fallback_md must fail closed"
+            );
+        }
+
+        // Invalid tiers: 0, 4, 255.
+        for bad_tier in [0u8, 4, 255] {
+            let card = CardKind::Interactive {
+                title: "Valid".to_owned(),
+                source_iui: "text ok".to_owned(),
+                fallback_md: "ok".to_owned(),
+                state_snapshot: None,
+                interactive_tier: bad_tier,
+                source_session_id: None,
+                source_entry_id: None,
+            };
+            assert!(
+                card.validate().is_err(),
+                "interactive_tier={bad_tier} must fail closed"
+            );
+        }
+
+        // Oversized state_snapshot (> MAX_CARD_DATA_JSON_BYTES).
+        let oversized_snap = CardKind::Interactive {
+            title: "Valid".to_owned(),
+            source_iui: "text ok".to_owned(),
+            fallback_md: "ok".to_owned(),
+            state_snapshot: Some(json!({"blob": "x".repeat(MAX_CARD_DATA_JSON_BYTES + 1)})),
+            interactive_tier: 1,
+            source_session_id: None,
+            source_entry_id: None,
+        };
+        assert!(oversized_snap.validate().is_err());
+    }
+
+    #[test]
+    fn card_kind_existing_canonical_tags_0x01_through_0x08_preserved() {
+        let cases: Vec<(u8, CardKind)> = vec![
+            (
+                1,
+                CardKind::Question {
+                    prompt: "P?".to_owned(),
+                    choices: vec![],
+                    multi_select: false,
+                    allow_freeform: true,
+                },
+            ),
+            (
+                2,
+                CardKind::Approval {
+                    approval_id: "appr-1".to_owned(),
+                    dispatch_id: "disp-1".to_owned(),
+                    payload_sha256: "a".repeat(64),
+                    target_peer_id: None,
+                    expires_at_ms: 1_000,
+                    summary: "Approve?".to_owned(),
+                },
+            ),
+            (
+                3,
+                CardKind::Handoff {
+                    branch: None,
+                    commit: None,
+                    tree: None,
+                    checks: vec![],
+                    summary: "Done".to_owned(),
+                },
+            ),
+            (
+                4,
+                CardKind::Review {
+                    target_card_id: "card-1".to_owned(),
+                    verdict: ReviewOutcome::Approve,
+                    findings: vec![],
+                },
+            ),
+            (
+                5,
+                CardKind::Artifact {
+                    title: "Doc".to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    path: None,
+                    preview: None,
+                    reference: None,
+                    files: vec![],
+                    source_session_id: None,
+                    source_entry_id: None,
+                    pinned: false,
+                },
+            ),
+            (
+                6,
+                CardKind::Alert {
+                    severity: AlertSeverity::Info,
+                    code: "INFO_1".to_owned(),
+                    summary: "Notice".to_owned(),
+                    details: BTreeMap::new(),
+                },
+            ),
+            (
+                7,
+                CardKind::Custom {
+                    type_tag: "demo.v1".to_owned(),
+                    schema_version: 1,
+                    body_md: "hi".to_owned(),
+                    actions: vec![],
+                    data_json: None,
+                },
+            ),
+            (
+                8,
+                CardKind::Artifact {
+                    title: "Doc".to_owned(),
+                    media_type: "text/plain".to_owned(),
+                    path: None,
+                    preview: None,
+                    reference: None,
+                    files: vec![],
+                    source_session_id: None,
+                    source_entry_id: None,
+                    pinned: true,
+                },
+            ),
+            (9, sample_interactive_card()),
+        ];
+
+        for (expected_tag, kind) in cases {
+            assert!(kind.validate().is_ok());
+            let mut buf = Vec::new();
+            kind.write_canonical_into(&mut buf);
+            assert_eq!(
+                buf[0],
+                expected_tag,
+                "canonical tag mismatch for {}",
+                kind.kind_name()
+            );
+        }
     }
 }
