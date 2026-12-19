@@ -300,11 +300,27 @@ final class CompanionStore {
 
     private func handleAttachedUiModelDirty(_ dirty: DirtySections) {
         guard let uiModel else { return }
+        // Drain Rust's hot-patch queue and route deltas ONLY to the thread matching UiModel's
+        // active session (suppressing duplicate ingest in `handleMeshCallbackEvent` so tokens
+        // are NEVER double-appended).
         let patches = uiModel.drainHotPatches()
-        if !patches.isEmpty {
+        pullUiModelSections(dirty)
+        if !patches.isEmpty,
+           let activeSid = conversationHeader?.sessionId,
+           targetMatchesSession(effectiveChatTarget, sessionId: activeSid) {
             chatThreads.thread(for: effectiveChatTarget).applyHotPatches(patches)
         }
-        pullUiModelSections(dirty)
+    }
+
+    private func targetMatchesSession(_ target: ChatTarget, sessionId: String) -> Bool {
+        switch target {
+        case .agentSession(_, _, _, let sid):
+            return sid == sessionId
+        case .chiefOfStaff(let peerId):
+            return chatThreads.chiefOfStaffSessionId(for: peerId) == sessionId
+        case .swarmBoard:
+            return false
+        }
     }
 
     private func pullUiModelSections(_ dirty: DirtySections) {
@@ -688,13 +704,15 @@ final class CompanionStore {
                     let text = entry.kind.text ?? ""
                     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
                     thread.appendCommittedMessage(
-                        ChatMessage(id: entry.id, role: .user, senderLabel: nil, rawText: text, tsMs: entry.tsMs ?? 0)
+                        ChatMessage(id: entry.id, role: .user, senderLabel: nil, rawText: text, tsMs: entry.tsMs)
                     )
                 case "assistant_turn":
-                    let text = entry.kind.assistantText
+                    let text = (entry.kind.parts ?? [])
+                        .compactMap { $0.kind == "text" ? $0.text : nil }
+                        .joined(separator: "\n")
                     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
                     thread.appendCommittedMessage(
-                        ChatMessage(id: entry.id, role: .assistant, senderLabel: senderLabel, rawText: text, tsMs: entry.tsMs ?? 0)
+                        ChatMessage(id: entry.id, role: .assistant, senderLabel: senderLabel, rawText: text, tsMs: entry.tsMs)
                     )
                 default:
                     break
@@ -1290,8 +1308,22 @@ final class CompanionStore {
             }
 
         case .daemonEvent(let peerId, _, _, _, let parsed):
-            // 1. Route directly to ChatThreadStore (isolated 30Hz streaming buffer).
-            chatThreads.ingestDaemonEvent(peerId: peerId, event: parsed, activeTarget: activeChatTarget)
+            // 1. Avoid double-appending streaming chunks already drained via Rust UiModel hot patches
+            //    for the active session (since `mesh_client.rs` forwards to both callbacks).
+            let handledByUiModelHotPatch: Bool = {
+                guard uiModel != nil, let activeSid = conversationHeader?.sessionId else { return false }
+                switch parsed {
+                case .turnTextDelta(let sid, _),
+                     .thoughtDelta(let sid, _),
+                     .bashOutputChunk(let sid, _, _, _):
+                    return sid == activeSid && targetMatchesSession(effectiveChatTarget, sessionId: activeSid)
+                default:
+                    return false
+                }
+            }()
+            if !handledByUiModelHotPatch {
+                chatThreads.ingestDaemonEvent(peerId: peerId, event: parsed, activeTarget: activeChatTarget)
+            }
 
             // 2. Update Inbox / Pulse / SwarmTree state on Global & Swarm events.
             switch parsed {

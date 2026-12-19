@@ -197,11 +197,12 @@ public final class EpsilonStore {
         if !isRemotePeer(peerId) {
             return true
         }
-        if let joinedPeer = diagnosticsView?.peers.first(where: { $0.peerId == peerId }) {
-            return joinedPeer.writable
-        }
+        // Always enforce revocation fail-closed first even before diagnostics syncs.
         if meshPeers.contains(where: { $0.peerId == peerId && $0.revoked }) {
             return false
+        }
+        if let joinedPeer = diagnosticsView?.peers.first(where: { $0.peerId == peerId }) {
+            return joinedPeer.writable && !joinedPeer.revoked
         }
         guard let node = node(for: peerId), node.online else {
             return false
@@ -1170,6 +1171,12 @@ public final class EpsilonStore {
         }
         if mask.contains(.transcriptFull), let v = try? uiModel.readTranscript() {
             transcriptSnapshot = v
+            if v.sessionId == activeSessionId {
+                let projected = Self.projectSessionEntries(from: v)
+                if !projected.isEmpty {
+                    sessionEntries = projected
+                }
+            }
         }
         if mask.contains(.streamingTail), let v = try? uiModel.readStreamingTail() {
             streamingTail = v
@@ -1177,9 +1184,11 @@ public final class EpsilonStore {
                 isSessionStreaming = v.streaming
                 if let turn = v.turn {
                     streamingAssistantText = turn.text
-                    if let thought = turn.thought {
-                        streamingThoughtText = thought.text
-                    }
+                    streamingThoughtText = turn.thought?.text ?? ""
+                } else {
+                    streamingAssistantText = ""
+                    streamingThoughtText = ""
+                    liveBashOutputs = [:]
                 }
             }
         }
@@ -1192,6 +1201,13 @@ public final class EpsilonStore {
         }
         if mask.contains(.board), let v = try? uiModel.readBoard() {
             boardView = v
+            let activeHostPeer: String? = activeSwarmPeerId.flatMap { isRemotePeer($0) ? $0 : nil }
+            if v.swarmKey?.swarmId == activeSwarmId && v.swarmKey?.hostPeer == activeHostPeer {
+                boardMessages = v.messages.sorted { lhs, rhs in
+                    if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
+                    return lhs.id < rhs.id
+                }
+            }
         }
         if mask.contains(.agentsRoster), let v = try? uiModel.readAgentsRoster() {
             agentsRoster = v
@@ -1298,31 +1314,114 @@ public final class EpsilonStore {
         projects: ProjectListResponse?,
         userAgent: UserAgentStatusResponse?
     ) async {
-        guard uiModel != nil else { return }
-        if let gw = gateway, let val = try? JSONValue.from(gw) {
-            await feedRpcResultIntoUiModel(
-                triggerEvent: .object(["type": .string("refresh_gateway"), "refresh_remote": .bool(false)]),
-                expectedMethod: "mesh.gateway.snapshot",
-                rawResult: val
-            )
+        guard let uiModel, let boot = try? uiModel.bootstrap() else { return }
+        let reqIdByMethod: [String: UInt64] = Dictionary(
+            boot.effects.compactMap { eff -> (String, UInt64)? in
+                guard eff.effect == "rpc_call", let m = eff.method, let id = eff.id else { return nil }
+                return (m, id)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var frames: [JSONValue] = []
+        func enqueue(_ method: String, _ val: JSONValue?) {
+            guard let val, let reqId = reqIdByMethod[method] else { return }
+            frames.append(.object([
+                "input": .string("server_frame"),
+                "frame": .object([
+                    "frame": .string("response"),
+                    "id": .uint(reqId),
+                    "result": val,
+                ]),
+            ]))
         }
-        if let inbox, let val = try? JSONValue.from(inbox) {
-            await feedRpcResultIntoUiModel(
-                triggerEvent: .object(["type": .string("refresh_inbox")]),
-                expectedMethod: "inbox.list",
-                rawResult: val
-            )
+
+        // Feed mesh.list BEFORE / alongside mesh.gateway.snapshot so Rust UiModel's DiagnosticsView
+        // and ConversationHeaderView/BoardView writability checks always observe peer revocations.
+        if let meshList { enqueue("mesh.list", try? JSONValue.from(meshList)) }
+        if let gateway { enqueue("mesh.gateway.snapshot", try? JSONValue.from(gateway)) }
+        if let inbox { enqueue("inbox.list", try? JSONValue.from(inbox)) }
+        if let projects { enqueue("project.list", try? JSONValue.from(projects)) }
+        if let userAgent { enqueue("user_agent.status", try? JSONValue.from(userAgent)) }
+
+        if !frames.isEmpty {
+            _ = try? uiModel.applyWireBatch(frames)
         }
-        if let projects, let val = try? JSONValue.from(projects) {
-            await feedRpcResultIntoUiModel(
-                triggerEvent: .object(["type": .string("refresh_projects")]),
-                expectedMethod: "project.list",
-                rawResult: val
-            )
+        pullDirtySections([.shellChrome, .sidebarTree, .inbox, .diagnostics, .conversationHeader, .board])
+    }
+
+    /// Project Rust `UiModel`'s canonical `TranscriptSnapshotDTO` into `SessionEntry` rows so
+    /// `ChatView` stays live under `RustLocalDaemonTransport` without 20s polling.
+    private static func projectSessionEntries(from snapshot: TranscriptSnapshotDTO) -> [SessionEntry] {
+        var entries: [SessionEntry] = []
+        entries.reserveCapacity(snapshot.items.count)
+        for (idx, item) in snapshot.items.enumerated() {
+            switch item {
+            case .userMessage(let id, let text, let mode):
+                entries.append(SessionEntry(
+                    id: id ?? "u-\(idx)",
+                    tsMs: 0,
+                    kind: EntryKindPayload(type: "user_message", text: text, mode: mode)
+                ))
+            case .assistantTurn(let turn):
+                if turn.streaming { continue }
+                var parts: [AssistantPart] = []
+                if let thought = turn.thought?.text, !thought.isEmpty {
+                    parts.append(AssistantPart(kind: "thought", text: thought))
+                }
+                if !turn.text.isEmpty {
+                    parts.append(AssistantPart(kind: "text", text: turn.text))
+                }
+                entries.append(SessionEntry(
+                    id: turn.id ?? "a-\(idx)",
+                    tsMs: 0,
+                    kind: EntryKindPayload(
+                        type: "assistant_turn",
+                        parts: parts,
+                        usage: turn.usage,
+                        finishReason: turn.finishReason
+                    )
+                ))
+            case .bashBlock(let block):
+                let combinedOutput = block.stderr.isEmpty
+                    ? block.stdout
+                    : (block.stdout.isEmpty ? block.stderr : "\(block.stdout)\n\(block.stderr)")
+                entries.append(SessionEntry(
+                    id: "tool-\(block.callId)",
+                    tsMs: 0,
+                    kind: EntryKindPayload(
+                        type: "tool_result",
+                        callId: block.callId,
+                        tool: "bash",
+                        output: combinedOutput.isEmpty ? block.outputSummary : combinedOutput,
+                        exitCode: block.exitCode,
+                        isError: block.isError,
+                        skipped: block.skipped
+                    )
+                ))
+            case .systemNotice(let id, let kind, let source, let body):
+                entries.append(SessionEntry(
+                    id: id ?? "notice-\(idx)",
+                    tsMs: 0,
+                    kind: EntryKindPayload(type: "system_notice", kind: kind, source: source, body: body)
+                ))
+            case .compaction(let id, let summary, _):
+                entries.append(SessionEntry(
+                    id: id ?? "compact-\(idx)",
+                    tsMs: 0,
+                    kind: EntryKindPayload(type: "compaction", summary: summary)
+                ))
+            case .cancelled(let id, let reason):
+                entries.append(SessionEntry(
+                    id: id ?? "cancel-\(idx)",
+                    tsMs: 0,
+                    kind: EntryKindPayload(type: "cancelled", reason: reason)
+                ))
+            case .branchSummary, .modelChange, .imageAttachment, .turnError, .unknown:
+                break
+            }
         }
-        _ = meshList
-        _ = userAgent
-        pullDirtySections([.shellChrome, .sidebarTree, .inbox, .diagnostics])
+        return entries
     }
 
     // MARK: - Reconnect Recovery (Bugs #9 & #10: Single Watermarked Catch-Up + #242 Busy Reload)

@@ -1940,6 +1940,7 @@ final class EpsilonMeshFFI: @unchecked Sendable {
     let events: AsyncStream<MeshCallbackEvent>
 
     private let lifecycleCondition = NSCondition()
+    private let uiAttachLock = NSLock()
     private var handle: OpaquePointer?
     private var callbackBoxPtr: UnsafeMutableRawPointer?
     private var uiCallbackBoxPtr: UnsafeMutableRawPointer?
@@ -2039,7 +2040,31 @@ final class EpsilonMeshFFI: @unchecked Sendable {
                     self.lifecycleCondition.unlock()
                 }
 
-                var oldUiBoxPtr: UnsafeMutableRawPointer?
+                // Serialize all attach/detach operations so overlapping calls can never race
+                // on `uiCallbackBoxPtr` (preventing UAF) and ALWAYS detach BEFORE acquiring
+                // `uiModel.lock` (`withRawHandle`) to prevent AB-BA lock inversion with the
+                // callback thread.
+                self.uiAttachLock.lock()
+                defer { self.uiAttachLock.unlock() }
+
+                self.lifecycleCondition.lock()
+                let existingUiBoxPtr = self.uiCallbackBoxPtr
+                self.lifecycleCondition.unlock()
+
+                if let existingUiBoxPtr {
+                    _ = epsilon_mobile_mesh_attach_ui_model(
+                        h,
+                        nil,
+                        epsilonMeshUiUpdateTrampoline,
+                        nil
+                    )
+                    self.lifecycleCondition.lock()
+                    self.uiCallbackBoxPtr = nil
+                    self.lifecycleCondition.unlock()
+                    // Safe: Rust joined the previous UI callback thread before returning.
+                    _ = Unmanaged<MeshUiUpdateCallbackBox>.fromOpaque(existingUiBoxPtr).takeRetainedValue()
+                }
+
                 if let uiModel, let onUpdate {
                     let newBox = Unmanaged.passRetained(MeshUiUpdateCallbackBox(onUpdate: onUpdate))
                     let newBoxPtr = newBox.toOpaque()
@@ -2053,28 +2078,11 @@ final class EpsilonMeshFFI: @unchecked Sendable {
                     }) ?? -2
                     if rc == 0 {
                         self.lifecycleCondition.lock()
-                        oldUiBoxPtr = self.uiCallbackBoxPtr
                         self.uiCallbackBoxPtr = newBoxPtr
                         self.lifecycleCondition.unlock()
                     } else {
                         newBox.release()
                     }
-                } else {
-                    _ = epsilon_mobile_mesh_attach_ui_model(
-                        h,
-                        nil,
-                        epsilonMeshUiUpdateTrampoline,
-                        nil
-                    )
-                    self.lifecycleCondition.lock()
-                    oldUiBoxPtr = self.uiCallbackBoxPtr
-                    self.uiCallbackBoxPtr = nil
-                    self.lifecycleCondition.unlock()
-                }
-
-                // Safe: Rust joined the previous UI callback thread before returning from attach.
-                if let oldUiBoxPtr {
-                    _ = Unmanaged<MeshUiUpdateCallbackBox>.fromOpaque(oldUiBoxPtr).takeRetainedValue()
                 }
                 continuation.resume()
             }

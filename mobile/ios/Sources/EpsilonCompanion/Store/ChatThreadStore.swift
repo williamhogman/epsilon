@@ -606,11 +606,11 @@ final class ChatThreadState {
                 pendingTrace.append(
                     LiveTraceStep(
                         id: block.callId,
-                        kind: block.isError ? .error : .tool,
+                        callId: block.callId,
+                        kind: block.isError ? .error : .toolCall,
                         label: "bash",
                         summary: summary,
-                        detail: block.stdout.isEmpty ? block.stderr : block.stdout,
-                        isRunning: block.running,
+                        tsMs: 0,
                         isError: block.isError
                     )
                 )
@@ -618,7 +618,9 @@ final class ChatThreadState {
             case .assistantTurn(let turn):
                 if turn.streaming {
                     if !turn.text.isEmpty {
-                        appendTextDelta(turn.text)
+                        streaming.resetToIdle()
+                        streaming.beginTurn(entryId: turn.id)
+                        streaming.appendTextDelta(turn.text)
                     }
                     continue
                 }
@@ -703,15 +705,15 @@ final class ChatThreadState {
         for patch in patches {
             switch patch.kind {
             case .assistantText:
-                appendTextDelta(patch.chunk)
+                streaming.appendTextDelta(patch.chunk)
             case .assistantThought:
-                appendThoughtDelta(patch.chunk)
+                streaming.appendThoughtDelta(patch.chunk)
             case .bashStdout:
-                appendBashOutput(callId: patch.targetId, channel: "stdout", chunk: patch.chunk)
+                streaming.appendBashOutput(callId: patch.targetId, channel: "stdout", chunk: patch.chunk)
             case .bashStderr:
-                appendBashOutput(callId: patch.targetId, channel: "stderr", chunk: patch.chunk)
+                streaming.appendBashOutput(callId: patch.targetId, channel: "stderr", chunk: patch.chunk)
             case .resetDraft:
-                resetToIdle()
+                streaming.resetToIdle()
             }
         }
     }

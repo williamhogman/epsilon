@@ -410,17 +410,19 @@ struct RpcClientTests {
         try await client.connect()
         _ = try await client.subscribe(scope: .session("sess-stream"), afterSeq: nil)
 
-        // Wait briefly for Rust reader_task -> UiModel -> serial callback
+        // Wait for BOTH Rust reader_task -> UiModel delta AND the separate serial callback thread.
         var sawDelta = false
-        for _ in 0..<60 {
-            let patches = uiModel.drainHotPatches()
-            if patches.contains(where: { $0.kind == .assistantText && $0.chunk.contains("Hello from Rust daemon!") }) {
-                sawDelta = true
-                break
+        for _ in 0..<80 {
+            if !sawDelta {
+                let patches = uiModel.drainHotPatches()
+                if patches.contains(where: { $0.kind == .assistantText && $0.chunk.contains("Hello from Rust daemon!") }) {
+                    sawDelta = true
+                } else if let tail = try? uiModel.readStreamingTail(),
+                          tail.turn?.text.contains("Hello from Rust daemon!") == true {
+                    sawDelta = true
+                }
             }
-            if let tail = try? uiModel.readStreamingTail(),
-               tail.turn?.text.contains("Hello from Rust daemon!") == true {
-                sawDelta = true
+            if sawDelta && callbackCounter.value > 0 {
                 break
             }
             try await Task.sleep(nanoseconds: 25_000_000)

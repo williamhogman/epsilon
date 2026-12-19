@@ -101,8 +101,21 @@ private final class ManagedLocalDaemonHandle: @unchecked Sendable {
         callbackLock.lock()
         defer { callbackLock.unlock() }
 
-        let oldBox = retainedCallbackBox
+        // Step 1: ALWAYS detach any existing attachment BEFORE acquiring `uiModel.lock`
+        // (`withRawHandle`). Rust's `attach_ui_model(nil)` joins the previous callback thread
+        // before returning, preventing AB-BA lock inversion if that callback reads `uiModel`.
+        if let oldBox = retainedCallbackBox {
+            _ = epsilon_local_daemon_attach_ui_model(
+                ptr,
+                nil,
+                localDaemonUiUpdateTrampoline,
+                nil
+            )
+            retainedCallbackBox = nil
+            oldBox.release()
+        }
 
+        // Step 2: Attach new UI model if requested.
         if let uiModel, let onUpdate {
             let newBox = Unmanaged.passRetained(LocalDaemonCallbackBox(onUpdate: onUpdate))
             let rc: Int32 = (try? uiModel.withRawHandle { uiPtr in
@@ -115,20 +128,9 @@ private final class ManagedLocalDaemonHandle: @unchecked Sendable {
             }) ?? -2
             if rc == 0 {
                 retainedCallbackBox = newBox
-                // Safe: Rust joined the previous callback thread before returning.
-                oldBox?.release()
             } else {
                 newBox.release()
             }
-        } else {
-            _ = epsilon_local_daemon_attach_ui_model(
-                ptr,
-                nil,
-                localDaemonUiUpdateTrampoline,
-                nil
-            )
-            retainedCallbackBox = nil
-            oldBox?.release()
         }
     }
 
@@ -250,6 +252,19 @@ public actor RustLocalDaemonTransport: EpsilonTransport {
             let err = RpcClientError.ioError("Failed to connect to local daemon socket at \(trimmed)")
             updateState(.failed(err.localizedDescription))
             throw err
+        }
+        // Re-check actor state after suspension in case `disconnect()` or another `connect()` raced.
+        if isExplicitlyDisconnected || self.managedHandle != nil {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                Self.ffiQueue.async {
+                    _ = connected
+                    cont.resume()
+                }
+            }
+            if isExplicitlyDisconnected {
+                throw RpcClientError.disconnected("Local daemon transport disconnected during connect")
+            }
+            return
         }
         self.managedHandle = connected
         updateState(.connected(socketPath: trimmed))
@@ -390,13 +405,15 @@ public actor RustLocalDaemonTransport: EpsilonTransport {
 
         let wrappedHandler: (@Sendable (DirtySections, [UiEffectDTO]) -> Void)?
         if let uiModel, let handler {
-            wrappedHandler = { [weak self] dirty, effects in
+            // Weak capture of `current` breaks `ManagedLocalDaemonHandle -> retainedCallbackBox -> wrappedHandler -> current`.
+            wrappedHandler = { [weak self, weak current] dirty, effects in
                 handler(dirty, effects)
                 if dirty.contains(.shellChrome),
                    let shell = try? uiModel.readShellChrome(),
-                   shell.connection.state == "disconnected" {
+                   shell.connection.state == "disconnected",
+                   let failingHandle = current {
                     let reason = shell.connection.reason ?? "local daemon disconnected"
-                    Task { await self?.handleUnexpectedDisconnect(reason: reason, failingHandle: current) }
+                    Task { await self?.handleUnexpectedDisconnect(reason: reason, failingHandle: failingHandle) }
                 }
             }
         } else {

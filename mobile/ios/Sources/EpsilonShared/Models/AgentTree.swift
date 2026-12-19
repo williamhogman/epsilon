@@ -55,7 +55,7 @@ public struct AgentTreeNode: Sendable, Hashable, Identifiable {
         guard !rows.isEmpty else { return [] }
 
         let memberByName: [String: SwarmMember] = Dictionary(
-            uniqueKeysWithValues: rows.map { row in
+            rows.map { row in
                 if let existing = roster?.members[row.name] {
                     return (row.name, existing)
                 }
@@ -72,7 +72,8 @@ public struct AgentTreeNode: Sendable, Hashable, Identifiable {
                     hostPeer: row.hostPeer
                 )
                 return (row.name, synthesized)
-            }
+            },
+            uniquingKeysWith: { first, _ in first }
         )
 
         let rowByName = Dictionary(rows.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
