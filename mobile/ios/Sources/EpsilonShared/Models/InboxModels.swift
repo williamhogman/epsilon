@@ -382,19 +382,6 @@ public struct InboxProjectionItem: Sendable, Codable, Hashable, Identifiable {
         return actionTargetId
     }
 
-    /// Canonical Attention Inbox ordering: `(tier.rank asc, updatedAtMs desc, createdAtMs desc, id asc)`.
-    public static func canonicalSort(_ lhs: InboxProjectionItem, _ rhs: InboxProjectionItem) -> Bool {
-        if lhs.tier.rank != rhs.tier.rank {
-            return lhs.tier.rank < rhs.tier.rank
-        }
-        if lhs.updatedAtMs != rhs.updatedAtMs {
-            return lhs.updatedAtMs > rhs.updatedAtMs
-        }
-        if lhs.createdAtMs != rhs.createdAtMs {
-            return lhs.createdAtMs > rhs.createdAtMs
-        }
-        return lhs.id < rhs.id
-    }
 }
 
 public struct InboxProjectionSnapshot: Sendable, Codable, Hashable {

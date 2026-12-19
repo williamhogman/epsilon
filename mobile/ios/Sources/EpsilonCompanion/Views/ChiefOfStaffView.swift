@@ -535,7 +535,18 @@ private struct ChatComposerView: View {
         nodeStatus.isOfflineNote || (!nodeStatus.isLiveQuic && store.isPaired)
     }
 
+    private var targetWritability: WritabilityCheckDTO {
+        store.writability(for: target.nodePeerId, allowOfflineSleepQueue: true)
+    }
+
+    private var isTargetReadOnly: Bool {
+        store.isPaired && !targetWritability.isWritable
+    }
+
     private var placeholderText: String {
+        if isTargetReadOnly {
+            return "Read-only peer — mutations disabled"
+        }
         if isOfflineMode {
             return "Leave an offline note for \(nodeLabel)…"
         }
@@ -552,6 +563,20 @@ private struct ChatComposerView: View {
     var body: some View {
         VStack(spacing: Theme.Spacing.xs) {
             HairlineDivider()
+
+            if isTargetReadOnly, let reason = targetWritability.readOnlyMessage {
+                HStack(spacing: Theme.Spacing.xs) {
+                    Image(systemName: "lock.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.statusWarn)
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, Theme.Spacing.md)
+                .padding(.top, Theme.Spacing.xs)
+            }
 
             if isTurnActive && hasDraft {
                 steerQueuePicker
@@ -572,7 +597,7 @@ private struct ChatComposerView: View {
                         cornerRadius: 20,
                         borderColor: Theme.borderDefault
                     )
-                    .disabled(!store.isPaired || nodeStatus.isRevoked)
+                    .disabled(!store.isPaired || nodeStatus.isRevoked || isTargetReadOnly)
 
                 if isTurnActive && !hasDraft {
                     Button {
@@ -622,7 +647,7 @@ private struct ChatComposerView: View {
     }
 
     private var canSend: Bool {
-        hasDraft && store.isPaired && !nodeStatus.isRevoked && !thread.isSending
+        hasDraft && store.isPaired && !nodeStatus.isRevoked && !isTargetReadOnly && !thread.isSending
     }
 
     private var steerQueuePicker: some View {

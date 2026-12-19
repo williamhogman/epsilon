@@ -4,14 +4,18 @@ set -euo pipefail
 # Build a self-contained, ad-hoc signed macOS Epsilon.app bundle from SwiftPM.
 # Works cleanly inside Nix dev shells and standard macOS Terminal.
 
+ORIG_PATH="${PATH}"
+
 # Strip Nix SDK / toolchain overrides so Apple's system Swift & Xcode SDK are used.
 unset SDKROOT DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET CC CXX LD AR RANLIB NM STRIP
-export PATH="/usr/bin:/bin:/usr/sbin:/sbin:${PATH}"
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:${ORIG_PATH}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
 DIST_DIR="${IOS_DIR}/dist"
 APP_BUNDLE="${DIST_DIR}/Epsilon.app"
+XCFRAMEWORK_LIB="${IOS_DIR}/Frameworks/EpsilonMobileFFI.xcframework/macos-arm64/libepsilon_mobile_ffi.a"
 
 CONFIG="release"
 INSTALL_APP=0
@@ -66,6 +70,28 @@ fi
 for tool in /usr/bin/swift /usr/bin/iconutil /usr/bin/codesign /usr/bin/plutil /usr/bin/ditto; do
   [[ -x "${tool}" ]] || fail "required Apple tool not found: ${tool}"
 done
+
+needs_ffi_rebuild=0
+if [[ ! -f "${XCFRAMEWORK_LIB}" ]]; then
+  needs_ffi_rebuild=1
+else
+  for watch_dir in \
+    "${REPO_ROOT}/crates/epsilon-mobile-ffi/src" \
+    "${REPO_ROOT}/crates/epsilon-mobile-ffi/include" \
+    "${REPO_ROOT}/crates/epsilon-ui-model/src" \
+    "${REPO_ROOT}/crates/epsilon-proto/src"
+  do
+    if [[ -d "${watch_dir}" ]] && [[ -n "$(find "${watch_dir}" -type f -newer "${XCFRAMEWORK_LIB}" -print -quit)" ]]; then
+      needs_ffi_rebuild=1
+      break
+    fi
+  done
+fi
+
+if [[ "${needs_ffi_rebuild}" -eq 1 ]]; then
+  echo "==> Building macOS Apple Silicon Rust FFI XCFramework (${CONFIG})..."
+  PATH="${ORIG_PATH}" "${SCRIPT_DIR}/build-apple-ffi.sh" --macos-only "--${CONFIG}"
+fi
 
 echo "==> Building EpsilonMac (${CONFIG})..."
 /usr/bin/swift build --package-path "${IOS_DIR}" --product EpsilonMac -c "${CONFIG}"

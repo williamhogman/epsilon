@@ -4,20 +4,41 @@ import PackageDescription
 
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let xcframeworkPath = packageDir.appendingPathComponent("Frameworks/EpsilonMobileFFI.xcframework").path
-let hasIOSXCFramework = FileManager.default.fileExists(atPath: xcframeworkPath)
+let hasXCFramework = FileManager.default.fileExists(atPath: xcframeworkPath)
+
+let darwinFFILinkerSettings: [LinkerSetting] = [
+    .linkedFramework("Security", .when(platforms: [.macOS, .iOS])),
+    .linkedFramework("CoreFoundation", .when(platforms: [.macOS, .iOS])),
+    .linkedFramework("SystemConfiguration", .when(platforms: [.macOS, .iOS])),
+    .linkedFramework("CFNetwork", .when(platforms: [.macOS, .iOS])),
+    .linkedFramework("Network", .when(platforms: [.macOS, .iOS])),
+    .linkedLibrary("resolv", .when(platforms: [.macOS, .iOS])),
+]
 
 var products: [Product] = [
     .library(name: "EpsilonShared", targets: ["EpsilonShared"]),
     .executable(name: "EpsilonMac", targets: ["EpsilonMac"]),
 ]
 
+var sharedDependencies: [Target.Dependency] = []
+var sharedLinkerSettings: [LinkerSetting] = []
+
+if hasXCFramework {
+    sharedDependencies.append(
+        .target(name: "EpsilonMobileFFI", condition: .when(platforms: [.macOS, .iOS]))
+    )
+    sharedLinkerSettings.append(contentsOf: darwinFFILinkerSettings)
+}
+
 var targets: [Target] = [
     .target(
         name: "EpsilonShared",
+        dependencies: sharedDependencies,
         path: "Sources/EpsilonShared",
         swiftSettings: [
             .swiftLanguageMode(.v6),
-        ]
+        ],
+        linkerSettings: sharedLinkerSettings
     ),
     .executableTarget(
         name: "EpsilonMac",
@@ -40,7 +61,7 @@ var targets: [Target] = [
     ),
 ]
 
-if hasIOSXCFramework {
+if hasXCFramework {
     products.append(
         .library(name: "EpsilonCompanion", targets: ["EpsilonCompanion"])
     )
@@ -61,16 +82,10 @@ if hasIOSXCFramework {
             swiftSettings: [
                 .swiftLanguageMode(.v5),
             ],
-            linkerSettings: [
-                .linkedFramework("Security", .when(platforms: [.iOS])),
+            linkerSettings: darwinFFILinkerSettings + [
                 .linkedFramework("AVFoundation", .when(platforms: [.iOS])),
                 .linkedFramework("CoreImage", .when(platforms: [.iOS])),
                 .linkedFramework("PhotosUI", .when(platforms: [.iOS])),
-                .linkedFramework("CoreFoundation", .when(platforms: [.iOS])),
-                .linkedFramework("SystemConfiguration", .when(platforms: [.iOS])),
-                .linkedFramework("CFNetwork", .when(platforms: [.iOS])),
-                .linkedFramework("Network", .when(platforms: [.iOS])),
-                .linkedLibrary("resolv", .when(platforms: [.iOS])),
             ]
         )
     )

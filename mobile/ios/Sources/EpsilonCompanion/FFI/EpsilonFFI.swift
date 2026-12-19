@@ -939,108 +939,7 @@ struct SwarmTreeResponse: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Chief of Staff Models (`[D77]`)
-
-struct CosTraceEntry: Codable, Sendable, Equatable, Identifiable {
-    let kind: String
-    let label: String
-    let summary: String
-    let tsMs: UInt64
-
-    var id: String { "\(tsMs)-\(kind)-\(label)-\(summary.prefix(24))" }
-
-    enum CodingKeys: String, CodingKey {
-        case kind
-        case label
-        case summary
-        case tsMs = "ts_ms"
-    }
-}
-
-struct CosChatMessage: Codable, Sendable, Equatable, Identifiable {
-    let id: String
-    let role: String
-    let text: String
-    let tsMs: UInt64
-    let stepCount: Int
-    let trace: [CosTraceEntry]
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case role
-        case text
-        case tsMs = "ts_ms"
-        case stepCount = "step_count"
-        case trace
-    }
-
-    init(
-        id: String,
-        role: String,
-        text: String,
-        tsMs: UInt64,
-        stepCount: Int = 0,
-        trace: [CosTraceEntry] = []
-    ) {
-        self.id = id
-        self.role = role
-        self.text = text
-        self.tsMs = tsMs
-        self.stepCount = stepCount
-        self.trace = trace
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(String.self, forKey: .id)
-        role = try container.decode(String.self, forKey: .role)
-        text = try container.decode(String.self, forKey: .text)
-        tsMs = try container.decodeIfPresent(UInt64.self, forKey: .tsMs) ?? 0
-        stepCount = try container.decodeIfPresent(Int.self, forKey: .stepCount) ?? 0
-        trace = try container.decodeIfPresent([CosTraceEntry].self, forKey: .trace) ?? []
-    }
-}
-
-struct CosMessagesProjection: Codable, Sendable, Equatable {
-    let messages: [CosChatMessage]
-    let activityPill: String?
-    let hiddenEventCount: Int
-    let trailingTrace: [CosTraceEntry]
-
-    enum CodingKeys: String, CodingKey {
-        case messages
-        case activityPill = "activity_pill"
-        case hiddenEventCount = "hidden_event_count"
-        case trailingTrace = "trailing_trace"
-    }
-
-    init(
-        messages: [CosChatMessage],
-        activityPill: String? = nil,
-        hiddenEventCount: Int = 0,
-        trailingTrace: [CosTraceEntry] = []
-    ) {
-        self.messages = messages
-        self.activityPill = activityPill
-        self.hiddenEventCount = hiddenEventCount
-        self.trailingTrace = trailingTrace
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        messages = try container.decodeIfPresent([CosChatMessage].self, forKey: .messages) ?? []
-        activityPill = try container.decodeIfPresent(String.self, forKey: .activityPill)
-        hiddenEventCount = try container.decodeIfPresent(Int.self, forKey: .hiddenEventCount) ?? 0
-        trailingTrace = try container.decodeIfPresent([CosTraceEntry].self, forKey: .trailingTrace) ?? []
-    }
-
-    static let empty = CosMessagesProjection(
-        messages: [],
-        activityPill: nil,
-        hiddenEventCount: 0,
-        trailingTrace: []
-    )
-}
+// MARK: - Chief of Staff Handoff Request (`[D77]`)
 
 struct BuildCosCardHandoffRequest: Encodable, Sendable, Equatable {
     let requestId: String?
@@ -2011,13 +1910,40 @@ private func epsilonMeshEventTrampoline(
 ///   guarantees zero callbacks can fire afterward), and ONLY AFTER `handle_free` returns releases
 ///   the retained `Unmanaged<MeshCallbackBox>` pointer.
 /// - Every returned C string is freed via `defer { epsilon_mobile_string_free(ptr) }`.
+private final class MeshUiUpdateCallbackBox: @unchecked Sendable {
+    let onUpdate: @Sendable (DirtySections, [UiEffectDTO]) -> Void
+
+    init(onUpdate: @escaping @Sendable (DirtySections, [UiEffectDTO]) -> Void) {
+        self.onUpdate = onUpdate
+    }
+}
+
+private func epsilonMeshUiUpdateTrampoline(
+    dirtyMask: UInt32,
+    effectsJson: UnsafePointer<CChar>?,
+    userCtx: UnsafeMutableRawPointer?
+) {
+    guard let userCtx else { return }
+    let box = Unmanaged<MeshUiUpdateCallbackBox>.fromOpaque(userCtx).takeUnretainedValue()
+    var effects: [UiEffectDTO] = []
+    if let effectsJson,
+       let raw = String(validatingCString: effectsJson),
+       let data = raw.data(using: .utf8),
+       let decoded = try? JSONDecoder().decode([UiEffectDTO].self, from: data) {
+        effects = decoded
+    }
+    box.onUpdate(DirtySections(rawValue: dirtyMask), effects)
+}
+
 final class EpsilonMeshFFI: @unchecked Sendable {
     let ownerIdentity: MeshOwnerIdentity
     let events: AsyncStream<MeshCallbackEvent>
 
     private let lifecycleCondition = NSCondition()
+    private let uiAttachLock = NSLock()
     private var handle: OpaquePointer?
     private var callbackBoxPtr: UnsafeMutableRawPointer?
+    private var uiCallbackBoxPtr: UnsafeMutableRawPointer?
     private var inFlightCount: Int = 0
     private var isClosing: Bool = false
     private let ffiQueue = DispatchQueue(
@@ -2057,6 +1983,7 @@ final class EpsilonMeshFFI: @unchecked Sendable {
     private func closeSync() {
         let takenHandle: OpaquePointer?
         let takenBoxPtr: UnsafeMutableRawPointer?
+        let takenUiBoxPtr: UnsafeMutableRawPointer?
 
         lifecycleCondition.lock()
         isClosing = true
@@ -2065,20 +1992,100 @@ final class EpsilonMeshFFI: @unchecked Sendable {
         }
         takenHandle = handle
         takenBoxPtr = callbackBoxPtr
+        takenUiBoxPtr = uiCallbackBoxPtr
         handle = nil
         callbackBoxPtr = nil
+        uiCallbackBoxPtr = nil
         lifecycleCondition.unlock()
 
-        // CRITICAL: Free Rust handle FIRST. Rust guarantees zero callbacks invoke `callbackBoxPtr`
-        // after `epsilon_mobile_mesh_handle_free` returns.
+        // CRITICAL: Free Rust handle FIRST. Rust joins BOTH the mesh event callback thread and
+        // any attached UI callback thread before returning.
         if let takenHandle {
             epsilon_mobile_mesh_handle_free(takenHandle)
         }
 
-        // ONLY AFTER `handle_free` returns, finish stream and release the retained box.
+        // ONLY AFTER `handle_free` returns, finish stream and release both retained callback boxes.
         if let takenBoxPtr {
             let box = Unmanaged<MeshCallbackBox>.fromOpaque(takenBoxPtr).takeRetainedValue()
             box.continuation.finish()
+        }
+        if let takenUiBoxPtr {
+            _ = Unmanaged<MeshUiUpdateCallbackBox>.fromOpaque(takenUiBoxPtr).takeRetainedValue()
+        }
+    }
+
+    /// Attach (or detach when `uiModel == nil`) a unified Rust `UiModelFFIBridge` to this mesh
+    /// client via `epsilon_mobile_mesh_attach_ui_model`.
+    func attachUiModel(
+        _ uiModel: UiModelFFIBridge?,
+        onUpdate: (@Sendable (DirtySections, [UiEffectDTO]) -> Void)? = nil
+    ) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            ffiQueue.async {
+                self.lifecycleCondition.lock()
+                guard !self.isClosing, let h = self.handle else {
+                    self.lifecycleCondition.unlock()
+                    continuation.resume()
+                    return
+                }
+                self.inFlightCount += 1
+                self.lifecycleCondition.unlock()
+
+                defer {
+                    self.lifecycleCondition.lock()
+                    self.inFlightCount -= 1
+                    if self.inFlightCount == 0 {
+                        self.lifecycleCondition.broadcast()
+                    }
+                    self.lifecycleCondition.unlock()
+                }
+
+                // Serialize all attach/detach operations so overlapping calls can never race
+                // on `uiCallbackBoxPtr` (preventing UAF) and ALWAYS detach BEFORE acquiring
+                // `uiModel.lock` (`withRawHandle`) to prevent AB-BA lock inversion with the
+                // callback thread.
+                self.uiAttachLock.lock()
+                defer { self.uiAttachLock.unlock() }
+
+                self.lifecycleCondition.lock()
+                let existingUiBoxPtr = self.uiCallbackBoxPtr
+                self.lifecycleCondition.unlock()
+
+                if let existingUiBoxPtr {
+                    _ = epsilon_mobile_mesh_attach_ui_model(
+                        h,
+                        nil,
+                        epsilonMeshUiUpdateTrampoline,
+                        nil
+                    )
+                    self.lifecycleCondition.lock()
+                    self.uiCallbackBoxPtr = nil
+                    self.lifecycleCondition.unlock()
+                    // Safe: Rust joined the previous UI callback thread before returning.
+                    _ = Unmanaged<MeshUiUpdateCallbackBox>.fromOpaque(existingUiBoxPtr).takeRetainedValue()
+                }
+
+                if let uiModel, let onUpdate {
+                    let newBox = Unmanaged.passRetained(MeshUiUpdateCallbackBox(onUpdate: onUpdate))
+                    let newBoxPtr = newBox.toOpaque()
+                    let rc: Int32 = (try? uiModel.withRawHandle { uiPtr in
+                        epsilon_mobile_mesh_attach_ui_model(
+                            h,
+                            uiPtr,
+                            epsilonMeshUiUpdateTrampoline,
+                            newBoxPtr
+                        )
+                    }) ?? -2
+                    if rc == 0 {
+                        self.lifecycleCondition.lock()
+                        self.uiCallbackBoxPtr = newBoxPtr
+                        self.lifecycleCondition.unlock()
+                    } else {
+                        newBox.release()
+                    }
+                }
+                continuation.resume()
+            }
         }
     }
 
@@ -2596,15 +2603,6 @@ final class EpsilonFFI: @unchecked Sendable {
         return try consumeJSON(ptr, function: "epsilon_mobile_parse_swarm_pulse_snapshot")
     }
 
-    static func parseCosMessages(
-        rawJSON: String,
-        includeTrace: Bool
-    ) throws -> CosMessagesProjection {
-        let ptr = rawJSON.withCString { cRaw in
-            epsilon_mobile_parse_cos_messages(cRaw, includeTrace)
-        }
-        return try consumeJSON(ptr, function: "epsilon_mobile_parse_cos_messages")
-    }
 
     static func buildCosCardHandoffRequest(
         _ request: BuildCosCardHandoffRequest
