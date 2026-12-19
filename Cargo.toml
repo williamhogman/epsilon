@@ -10,6 +10,7 @@ members = [
     "crates/epsilon-mcp",
     "crates/epsilon-workspace",
     "crates/epsilon-daemon",
+    "crates/epsilon-ui-model",
     "crates/epsilon-tui",
     "crates/epsilon-web-ui",
     "crates/epsilon-web",
@@ -33,6 +34,7 @@ epsilon-openai = { path = "crates/epsilon-openai" }
 epsilon-mcp = { path = "crates/epsilon-mcp" }
 epsilon-workspace = { path = "crates/epsilon-workspace" }
 epsilon-daemon = { path = "crates/epsilon-daemon" }
+epsilon-ui-model = { path = "crates/epsilon-ui-model" }
 epsilon-tui = { path = "crates/epsilon-tui" }
 epsilon-web-ui = { path = "crates/epsilon-web-ui" }
 epsilon-web = { path = "crates/epsilon-web" }

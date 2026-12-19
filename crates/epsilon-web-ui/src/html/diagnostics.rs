@@ -4,12 +4,12 @@
 //! Every untrusted string passes through `push_escaped` / `escape_html`, with
 //! zero inline `style="..."` attributes, zero inline scripts, and zero secrets.
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use epsilon_proto::{
-    CrossNodeBudgetSummary, GatewayNodeSnapshot, InboundPolicyMode, MeshErrorKind, NodeHealthState,
-    NodeTrustTier, PeerId, PeerRecord, TransportPath,
+use epsilon_proto::{CrossNodeBudgetSummary, InboundPolicyMode, NodeHealthState};
+use epsilon_ui_model::{
+    JoinedPeer, budget_bar_bucket, collect_joined_peers, format_duration_ms, format_timestamp_ms,
+    resolve_local_node_label,
 };
 
 use crate::html::{
@@ -19,30 +19,6 @@ use crate::html::{
 use crate::icons;
 use crate::markdown::push_escaped;
 use crate::state::WebUiState;
-
-/// Joined view combining live `mesh.gateway.snapshot` node state with persisted
-/// `mesh.list` peer directory metadata (`[D71]`, `[D72]`).
-struct JoinedPeer<'a> {
-    peer_id: &'a PeerId,
-    label: &'a str,
-    trust_tier: NodeTrustTier,
-    is_local: bool,
-    online: Option<bool>,
-    health_state: Option<NodeHealthState>,
-    transport_path: TransportPath,
-    rtt_ms: Option<u32>,
-    active_addr: Option<&'a str>,
-    daemon_version: Option<&'a str>,
-    protocol_version: Option<u32>,
-    last_error_code: Option<MeshErrorKind>,
-    last_error: Option<&'a str>,
-    can_enroll_ephemeral: bool,
-    revoked: bool,
-    direct_addrs: &'a [String],
-    relay_url: Option<&'a str>,
-    last_refreshed_ms: Option<u64>,
-    last_seen_ms: Option<u64>,
-}
 
 /// Render the on-demand Diagnostics drawer overlay.
 pub(crate) fn render_diagnostics_drawer(state: &WebUiState, out: &mut String) {
@@ -772,210 +748,13 @@ fn render_errors_card(state: &WebUiState, out: &mut String) {
     out.push_str("</section>");
 }
 
-fn resolve_local_node_label<'a>(
-    state: &'a WebUiState,
-    peer_id: &PeerId,
-    node_cert: Option<&'a epsilon_proto::SignedNodeCert>,
-) -> &'a str {
-    state
-        .mesh_nodes
-        .iter()
-        .find(|n| n.is_local || &n.peer_id == peer_id)
-        .map(|n| n.label.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            state
-                .peer_labels
-                .get(peer_id)
-                .map(|s| s.as_str())
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| {
-            node_cert
-                .map(|c| c.claims.label.as_str())
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or("local")
-}
-
-fn collect_joined_peers<'a>(state: &'a WebUiState) -> Vec<JoinedPeer<'a>> {
-    let mut seen: BTreeSet<&'a str> = BTreeSet::new();
-    let mut joined: Vec<JoinedPeer<'a>> =
-        Vec::with_capacity(state.mesh_nodes.len() + state.mesh_peers.len());
-
-    for node in &state.mesh_nodes {
-        seen.insert(node.peer_id.as_str());
-        let peer_rec = find_peer_record(&state.mesh_peers, &node.peer_id);
-        joined.push(join_node_and_peer(node, peer_rec));
-    }
-
-    for peer in &state.mesh_peers {
-        if seen.insert(peer.peer_id.as_str()) {
-            let is_local = state
-                .local_peer_id
-                .as_ref()
-                .is_some_and(|id| id == &peer.peer_id);
-            joined.push(JoinedPeer {
-                peer_id: &peer.peer_id,
-                label: peer.label.as_str(),
-                trust_tier: peer.trust_tier,
-                is_local,
-                online: None,
-                health_state: if peer.revoked {
-                    Some(NodeHealthState::Revoked)
-                } else {
-                    None
-                },
-                transport_path: if is_local {
-                    TransportPath::Local
-                } else {
-                    TransportPath::Unknown
-                },
-                rtt_ms: None,
-                active_addr: None,
-                daemon_version: None,
-                protocol_version: None,
-                last_error_code: None,
-                last_error: None,
-                can_enroll_ephemeral: peer.can_enroll_ephemeral,
-                revoked: peer.revoked,
-                direct_addrs: peer.direct_addrs.as_slice(),
-                relay_url: peer.relay_url.as_deref(),
-                last_refreshed_ms: None,
-                last_seen_ms: peer.last_seen_ms,
-            });
-        }
-    }
-
-    joined
-}
-
-fn find_peer_record<'a>(peers: &'a [PeerRecord], peer_id: &PeerId) -> Option<&'a PeerRecord> {
-    peers.iter().find(|p| &p.peer_id == peer_id)
-}
-
-fn join_node_and_peer<'a>(
-    node: &'a GatewayNodeSnapshot,
-    peer: Option<&'a PeerRecord>,
-) -> JoinedPeer<'a> {
-    let label = if !node.label.trim().is_empty() {
-        node.label.as_str()
-    } else if let Some(p) = peer {
-        p.label.as_str()
-    } else {
-        ""
-    };
-    JoinedPeer {
-        peer_id: &node.peer_id,
-        label,
-        trust_tier: node.trust_tier,
-        is_local: node.is_local,
-        online: Some(node.online),
-        health_state: node.health_state,
-        transport_path: node.transport_path,
-        rtt_ms: node.rtt_ms,
-        active_addr: node.active_addr.as_deref(),
-        daemon_version: node.daemon_version.as_deref(),
-        protocol_version: node.protocol_version,
-        last_error_code: node.last_error_code,
-        last_error: node.last_error.as_deref(),
-        can_enroll_ephemeral: peer.is_some_and(|p| p.can_enroll_ephemeral),
-        revoked: peer.is_some_and(|p| p.revoked)
-            || node.health_state == Some(NodeHealthState::Revoked),
-        direct_addrs: peer.map(|p| p.direct_addrs.as_slice()).unwrap_or(&[]),
-        relay_url: peer.and_then(|p| p.relay_url.as_deref()),
-        last_refreshed_ms: node.last_refreshed_ms,
-        last_seen_ms: peer.and_then(|p| p.last_seen_ms),
-    }
-}
-
-/// Quantize a `spent / cap` ratio into a discrete 5%-step CSS bucket (`0..=100`).
-///
-/// Any strictly positive spend maps to at least `5` so non-zero progress remains visible.
-fn budget_bar_bucket(spent: u64, cap: u64) -> u8 {
-    if spent == 0 || cap == 0 {
-        return 0;
-    }
-    let pct = ((spent as u128).saturating_mul(100) / (cap as u128)).min(100) as u8;
-    let rounded = ((pct + 2) / 5).saturating_mul(5).min(100);
-    rounded.max(5)
-}
-
-/// Format a millisecond duration cleanly for dispatch TTLs (e.g. `30s`, `5m`, `1m 30s`, `2h`).
-fn format_duration_ms(ms: u64) -> String {
-    if ms == 0 {
-        return "0s".to_owned();
-    }
-    if ms < 1_000 {
-        return format!("{ms}ms");
-    }
-    let total_secs = ms / 1_000;
-    let rem_ms = ms % 1_000;
-    if total_secs < 60 {
-        if rem_ms == 0 {
-            format!("{total_secs}s")
-        } else {
-            format!("{:.1}s", ms as f64 / 1_000.0)
-        }
-    } else if total_secs < 3_600 {
-        let mins = total_secs / 60;
-        let secs = total_secs % 60;
-        if secs == 0 {
-            format!("{mins}m")
-        } else {
-            format!("{mins}m {secs}s")
-        }
-    } else {
-        let hours = total_secs / 3_600;
-        let mins = (total_secs % 3_600) / 60;
-        let secs = total_secs % 60;
-        if mins == 0 && secs == 0 {
-            format!("{hours}h")
-        } else if secs == 0 {
-            format!("{hours}h {mins}m")
-        } else {
-            format!("{hours}h {mins}m {secs}s")
-        }
-    }
-}
-
-/// Deterministically format a millisecond timestamp without wall-clock dependencies.
-///
-/// Epoch timestamps (`>= 2000-01-01 UTC`) format as `YYYY-MM-DD HH:MM:SS UTC`;
-/// smaller synthetic monotonic test values render as `<ms> ms`.
-fn format_timestamp_ms(ms: u64) -> String {
-    const Y2K_MS: u64 = 946_684_800_000;
-    if ms < Y2K_MS {
-        return format!("{ms} ms");
-    }
-    let total_secs = ms / 1_000;
-    let days = (total_secs / 86_400) as i64;
-    let sec_of_day = total_secs % 86_400;
-    let hour = sec_of_day / 3_600;
-    let min = (sec_of_day % 3_600) / 60;
-    let sec = sec_of_day % 60;
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC")
-}
-
-/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> `(Y, M, D)`).
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    use epsilon_proto::{MeshErrorKind, TransportPath};
+
+    use crate::state::WebUiRenderExt;
 
     use epsilon_proto::{
         CrossNodeBudgetSummary, GatewayNodeSnapshot, InboundPolicyConfig, InboundPolicyMode,

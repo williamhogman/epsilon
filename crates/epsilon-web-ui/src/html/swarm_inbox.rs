@@ -42,10 +42,10 @@ const fn depth_class(depth: usize) -> &'static str {
     }
 }
 
-fn is_raw_hex_peer_id(s: &str) -> bool {
-    let trimmed = s.trim();
-    trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-}
+use epsilon_ui_model::{
+    civil_from_days, extract_projection_actions, extract_projection_choices,
+    is_raw_hex_id as is_raw_hex_peer_id,
+};
 
 fn human_remote_node_label<'a>(state: &'a WebUiState, peer: &PeerId) -> Option<&'a str> {
     if let Some(lbl) = state.peer_labels.get(peer) {
@@ -174,20 +174,6 @@ fn format_duration_ms(ms: u64) -> String {
     } else {
         format!("{}h {}m", secs / 3_600, (secs % 3_600) / 60)
     }
-}
-
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
 }
 
 const fn month_abbr(month: u32) -> &'static str {
@@ -2013,107 +1999,6 @@ fn render_card_error(err: Option<&str>, out: &mut String) {
             escape_html(msg)
         );
     }
-}
-
-fn extract_projection_choices(
-    metadata: &std::collections::BTreeMap<String, String>,
-) -> Vec<(String, String)> {
-    if let Some(raw_json) = metadata.get("choices_json")
-        && let Ok(serde_json::Value::Array(arr)) =
-            serde_json::from_str::<serde_json::Value>(raw_json)
-    {
-        let mut out = Vec::with_capacity(arr.len());
-        for entry in arr {
-            match entry {
-                serde_json::Value::Object(obj) => {
-                    let id = obj
-                        .get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let label = obj
-                        .get("label")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(id_val) = id.or(label) {
-                        out.push((id_val.to_owned(), label.unwrap_or(id_val).to_owned()));
-                    }
-                }
-                serde_json::Value::String(s) => {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        out.push((trimmed.to_owned(), trimmed.to_owned()));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !out.is_empty() {
-            return out;
-        }
-    }
-    if let Some(choices_raw) = metadata.get("choices")
-        && !choices_raw.trim().is_empty()
-    {
-        let sep = if choices_raw.contains('|') { '|' } else { ',' };
-        return choices_raw
-            .split(sep)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| (s.to_owned(), s.to_owned()))
-            .collect();
-    }
-    Vec::new()
-}
-
-fn extract_projection_actions(
-    metadata: &std::collections::BTreeMap<String, String>,
-) -> Vec<String> {
-    if let Some(raw_json) = metadata.get("actions_json")
-        && let Ok(serde_json::Value::Array(arr)) =
-            serde_json::from_str::<serde_json::Value>(raw_json)
-    {
-        let mut out = Vec::with_capacity(arr.len());
-        for entry in arr {
-            match entry {
-                serde_json::Value::String(s) => {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        out.push(trimmed.to_owned());
-                    }
-                }
-                serde_json::Value::Object(obj) => {
-                    let name = obj
-                        .get("id")
-                        .or_else(|| obj.get("name"))
-                        .or_else(|| obj.get("action"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(n) = name {
-                        out.push(n.to_owned());
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !out.is_empty() {
-            return out;
-        }
-    }
-    if let Some(actions_raw) = metadata.get("actions")
-        && !actions_raw.trim().is_empty()
-    {
-        let sep = if actions_raw.contains('|') { '|' } else { ',' };
-        return actions_raw
-            .split(sep)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-    }
-    Vec::new()
 }
 
 fn card_status_chip(status: WebCardStatus) -> (&'static str, &'static str) {

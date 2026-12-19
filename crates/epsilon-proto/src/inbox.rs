@@ -4,7 +4,7 @@
 //! Replaces divergent per-surface Inbox rankers with one canonical five-tier priority hierarchy
 //! preserving durable snooze metadata and non-impersonating `delegated_by` provenance.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -222,17 +222,55 @@ pub struct InboxProjectionItem {
     pub metadata: BTreeMap<String, String>,
 }
 
-impl InboxProjectionItem {
-    /// Deterministic canonical sort key `(tier, Reverse(updated_at_ms), Reverse(created_at_ms), id)`
-    /// (`PR-01`): highest-priority tier first, newest activity first within a tier, tie-broken
-    /// lexicographically by `id`.
-    pub fn canonical_sort_key(&self) -> (InboxTier, Reverse<u64>, Reverse<u64>, &str) {
-        (
-            self.tier,
-            Reverse(self.updated_at_ms),
-            Reverse(self.created_at_ms),
-            self.id.as_str(),
+/// Deterministic strict 5-tier **unblock-oldest-first** comparator for [`InboxProjectionItem`]
+/// (`OPP-07`, `[D83]`, `PR-01`, ADR 0021, ADR 0025):
+///
+/// - Tier 0 (`NeedsApproval`): earliest `expires_at_ms` first (`Some(ts)` before `None`), then
+///   oldest `created_at_ms` ASC, then `id` ASC.
+/// - Tier 1 (`Questions`): oldest `created_at_ms` ASC, then `id` ASC.
+/// - Tier 2 (`AlertsAndUpdates`): oldest `created_at_ms` ASC, then `id` ASC.
+/// - Tier 3 (`Snoozed`): earliest `snoozed_until_ms` ASC (`Some(ts)` before `None`), then oldest
+///   `created_at_ms` ASC, then `id` ASC.
+/// - Tier 4 (`Resolved`): newest `updated_at_ms` DESC, then `id` ASC.
+pub fn cmp_inbox_projection_items(a: &InboxProjectionItem, b: &InboxProjectionItem) -> Ordering {
+    a.tier.cmp(&b.tier).then_with(|| match a.tier {
+        InboxTier::NeedsApproval => (
+            a.expires_at_ms.is_none(),
+            a.expires_at_ms.unwrap_or(u64::MAX),
+            a.created_at_ms,
+            a.id.as_str(),
         )
+            .cmp(&(
+                b.expires_at_ms.is_none(),
+                b.expires_at_ms.unwrap_or(u64::MAX),
+                b.created_at_ms,
+                b.id.as_str(),
+            )),
+        InboxTier::Questions | InboxTier::AlertsAndUpdates => {
+            (a.created_at_ms, a.id.as_str()).cmp(&(b.created_at_ms, b.id.as_str()))
+        }
+        InboxTier::Snoozed => (
+            a.snoozed_until_ms.is_none(),
+            a.snoozed_until_ms.unwrap_or(u64::MAX),
+            a.created_at_ms,
+            a.id.as_str(),
+        )
+            .cmp(&(
+                b.snoozed_until_ms.is_none(),
+                b.snoozed_until_ms.unwrap_or(u64::MAX),
+                b.created_at_ms,
+                b.id.as_str(),
+            )),
+        InboxTier::Resolved => (Reverse(a.updated_at_ms), a.id.as_str())
+            .cmp(&(Reverse(b.updated_at_ms), b.id.as_str())),
+    })
+}
+
+impl InboxProjectionItem {
+    /// Deterministic canonical 5-tier comparison via [`cmp_inbox_projection_items`]
+    /// (`OPP-07`, `[D83]`, `PR-01`, ADR 0021, ADR 0025).
+    pub fn canonical_cmp(&self, other: &Self) -> Ordering {
+        cmp_inbox_projection_items(self, other)
     }
 }
 
@@ -361,7 +399,11 @@ mod tests {
         assert_eq!(snapshot.counts.snoozed, 1);
         assert_eq!(snapshot.counts.all_open(), 1);
         assert_eq!(snapshot.counts.total(), 2);
-        assert!(approval.canonical_sort_key() < snoozed.canonical_sort_key());
+        assert_eq!(
+            cmp_inbox_projection_items(&approval, &snoozed),
+            Ordering::Less
+        );
+        assert_eq!(approval.canonical_cmp(&snoozed), Ordering::Less);
 
         let json = serde_json::to_string(&snapshot).expect("serialize snapshot");
         assert!(json.contains("\"tier\":\"needs_approval\""));
@@ -392,5 +434,85 @@ mod tests {
         assert_eq!(snap.counts.total(), 0);
         assert_eq!(snap.revision, 0);
         assert!(snap.cursor.is_none());
+    }
+
+    #[test]
+    fn cmp_inbox_projection_items_all_five_tiers_unblock_oldest_first() {
+        let mk = |id: &str,
+                  tier: InboxTier,
+                  created: u64,
+                  updated: u64,
+                  exp: Option<u64>,
+                  snooze: Option<u64>| InboxProjectionItem {
+            id: id.to_owned(),
+            tier,
+            created_at_ms: created,
+            updated_at_ms: updated,
+            expires_at_ms: exp,
+            snoozed_until_ms: snooze,
+            ..InboxProjectionItem::default()
+        };
+
+        let mut items = vec![
+            mk("res-old", InboxTier::Resolved, 10, 100, None, None),
+            mk("res-new", InboxTier::Resolved, 5, 500, None, None),
+            mk("snz-none", InboxTier::Snoozed, 10, 20, None, None),
+            mk("snz-late", InboxTier::Snoozed, 1, 20, None, Some(9_000)),
+            mk("snz-early", InboxTier::Snoozed, 99, 20, None, Some(3_000)),
+            mk(
+                "alrt-new",
+                InboxTier::AlertsAndUpdates,
+                200,
+                300,
+                None,
+                None,
+            ),
+            mk(
+                "alrt-old",
+                InboxTier::AlertsAndUpdates,
+                100,
+                999,
+                None,
+                None,
+            ),
+            mk("q-new", InboxTier::Questions, 200, 300, None, None),
+            mk("q-old", InboxTier::Questions, 100, 999, None, None),
+            mk("appr-none", InboxTier::NeedsApproval, 1, 999, None, None),
+            mk(
+                "appr-late",
+                InboxTier::NeedsApproval,
+                1,
+                999,
+                Some(5_000),
+                None,
+            ),
+            mk(
+                "appr-early",
+                InboxTier::NeedsApproval,
+                99,
+                100,
+                Some(2_000),
+                None,
+            ),
+        ];
+        items.sort_by(cmp_inbox_projection_items);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "appr-early",
+                "appr-late",
+                "appr-none",
+                "q-old",
+                "q-new",
+                "alrt-old",
+                "alrt-new",
+                "snz-early",
+                "snz-late",
+                "snz-none",
+                "res-new",
+                "res-old",
+            ]
+        );
     }
 }

@@ -20,7 +20,7 @@ use serde::Deserialize;
 use crate::rendezvous_crypto::{
     AEAD_NONCE_LEN, AeadRendezvousCodec, QueuedNonceProvider, WasmOwnerKeyPair, hash_swarm_id,
 };
-use crate::state::{RendezvousPairingView, WebUiState};
+use crate::state::{RendezvousPairingView, WebUiRenderExt, WebUiState};
 use crate::transport::{ActiveModal, PlaintextJsonCodec, QueueTransport, UiEvent, WebTransport};
 
 /// Error codes returned by ABI entry points.

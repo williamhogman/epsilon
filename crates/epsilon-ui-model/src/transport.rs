@@ -191,7 +191,9 @@ pub enum WebView {
 }
 
 /// First-class center tab inside a Swarm workspace (`#235`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SwarmTab {
     Chat,

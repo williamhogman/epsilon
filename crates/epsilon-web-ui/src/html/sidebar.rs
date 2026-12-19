@@ -469,15 +469,7 @@ fn render_sidebar_swarm_group(state: &WebUiState, sw: &WebSwarmSummary, out: &mu
     out.push_str("</div>");
 }
 
-fn is_reflection_session(s: &WebSessionSummary) -> bool {
-    s.session_id.as_str().starts_with("refl_")
-        || s.title
-            .as_deref()
-            .is_some_and(|t| t.starts_with("self-reflect:"))
-        || s.agent_name
-            .as_deref()
-            .is_some_and(|a| a.starts_with("self-reflect"))
-}
+use epsilon_ui_model::{is_reflection_session, sanitize_human_label};
 
 fn session_activity_rank(state: SessionState) -> u8 {
     match state {
@@ -776,22 +768,6 @@ fn project_presence_class(state: &WebUiState, swarms: &[&WebSwarmSummary]) -> Op
     } else {
         Some("is-offline")
     }
-}
-
-/// Ensure sidebar labels stay human-readable and never leak raw 64-char hex PeerIds
-/// or Unix socket paths into the default navigation surface (`[D72]`).
-fn sanitize_human_label(raw: &str, fallback: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return fallback.to_owned();
-    }
-    if trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return fallback.to_owned();
-    }
-    if trimmed.starts_with('/') || trimmed.ends_with(".sock") {
-        return fallback.to_owned();
-    }
-    trimmed.to_owned()
 }
 
 #[cfg(test)]

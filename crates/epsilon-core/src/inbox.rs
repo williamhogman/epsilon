@@ -3,9 +3,10 @@
 //!
 //! Performs zero ambient OS or network I/O and strictly uses `BTreeMap`/`BTreeSet` (`PR-01`).
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use epsilon_proto::cmp_inbox_projection_items;
 use epsilon_proto::{
     AlertSeverity, ApprovalRecord, ApprovalStatus, BoardEntry, BoardPayload, Card, CardKind,
     CardLifecycleState, CardTriageOp, InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot,
@@ -45,50 +46,6 @@ pub struct InboxProjectionInput {
     pub revision: u64,
     /// Optional pagination/sync cursor.
     pub cursor: Option<String>,
-}
-
-/// Deterministic strict 5-tier **unblock-oldest-first** comparator for [`InboxProjectionItem`]
-/// (`OPP-07`, `[D83]`, `PR-01`, ADR 0021):
-///
-/// - Tier 0 (`NeedsApproval`): earliest `expires_at_ms` first (`Some(ts)` before `None`), then
-///   oldest `created_at_ms` ASC, then `id` ASC.
-/// - Tier 1 (`Questions`): oldest `created_at_ms` ASC, then `id` ASC.
-/// - Tier 2 (`AlertsAndUpdates`): oldest `created_at_ms` ASC, then `id` ASC.
-/// - Tier 3 (`Snoozed`): earliest `snoozed_until_ms` ASC (`Some(ts)` before `None`), then oldest
-///   `created_at_ms` ASC, then `id` ASC.
-/// - Tier 4 (`Resolved`): newest `updated_at_ms` DESC, then `id` ASC.
-pub fn cmp_inbox_projection_items(a: &InboxProjectionItem, b: &InboxProjectionItem) -> Ordering {
-    a.tier.cmp(&b.tier).then_with(|| match a.tier {
-        InboxTier::NeedsApproval => (
-            a.expires_at_ms.is_none(),
-            a.expires_at_ms.unwrap_or(u64::MAX),
-            a.created_at_ms,
-            a.id.as_str(),
-        )
-            .cmp(&(
-                b.expires_at_ms.is_none(),
-                b.expires_at_ms.unwrap_or(u64::MAX),
-                b.created_at_ms,
-                b.id.as_str(),
-            )),
-        InboxTier::Questions | InboxTier::AlertsAndUpdates => {
-            (a.created_at_ms, a.id.as_str()).cmp(&(b.created_at_ms, b.id.as_str()))
-        }
-        InboxTier::Snoozed => (
-            a.snoozed_until_ms.is_none(),
-            a.snoozed_until_ms.unwrap_or(u64::MAX),
-            a.created_at_ms,
-            a.id.as_str(),
-        )
-            .cmp(&(
-                b.snoozed_until_ms.is_none(),
-                b.snoozed_until_ms.unwrap_or(u64::MAX),
-                b.created_at_ms,
-                b.id.as_str(),
-            )),
-        InboxTier::Resolved => (Reverse(a.updated_at_ms), a.id.as_str())
-            .cmp(&(Reverse(b.updated_at_ms), b.id.as_str())),
-    })
 }
 
 /// Pure deterministic canonical Attention Inbox projection (`OPP-07`, `[D68]`, `[D70]`, `[D83]`,

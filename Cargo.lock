@@ -1140,6 +1140,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "epsilon-ui-model"
+version = "0.1.0"
+dependencies = [
+ "epsilon-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "epsilon-web"
 version = "0.1.0"
 dependencies = [
@@ -1170,6 +1179,7 @@ dependencies = [
  "epsilon-core",
  "epsilon-crypto",
  "epsilon-proto",
+ "epsilon-ui-model",
  "serde",
  "serde_json",
 ]

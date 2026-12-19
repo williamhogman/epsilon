@@ -9,8 +9,6 @@
 //! one client implementation.
 
 pub mod artifact_render;
-pub mod artifact_state;
-pub mod commands;
 pub mod csv;
 pub mod html;
 pub mod icons;
@@ -18,8 +16,10 @@ pub mod markdown;
 pub mod org;
 pub mod rendezvous_crypto;
 pub mod state;
-pub mod transport;
 pub mod wasm_abi;
+
+pub use epsilon_ui_model::{artifact_state, commands, transport};
+pub use state::WebUiRenderExt;
 
 pub use artifact_render::{ArtifactFormatKind, detect_preview_kind, render_artifact_preview_html};
 pub use artifact_state::{
@@ -1809,8 +1809,8 @@ mod tests {
             vec![
                 ("coordinator", 0, None),
                 ("lead", 1, Some("coordinator")),
-                ("worker-legacy", 2, Some("lead")),
                 ("worker-reparented", 2, Some("lead")),
+                ("worker-legacy", 2, Some("lead")),
             ]
         );
 
