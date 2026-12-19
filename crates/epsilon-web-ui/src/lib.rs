@@ -12,6 +12,7 @@ pub mod artifact_render;
 pub mod csv;
 pub mod html;
 pub mod icons;
+pub mod iui_render;
 pub mod markdown;
 pub mod org;
 pub mod rendezvous_crypto;
@@ -34,7 +35,13 @@ pub use csv::{
     CsvTable, MAX_CSV_CELL_BYTES, MAX_CSV_COLS, MAX_CSV_INPUT_BYTES, MAX_CSV_ROWS,
     is_cwe1236_formula_cell, parse_delimited, render_csv_html,
 };
-pub use html::{escape_html, render_app_html};
+pub use html::{
+    REGION_IUI, escape_html, render_app_html, render_model_app_html, render_model_region_html,
+};
+pub use iui_render::{
+    DEFAULT_HTML_SANDBOX_OPT_IN_LABEL, render_iui_block, render_iui_block_html,
+    render_iui_blocks_json,
+};
 pub use markdown::{
     MAX_INLINE_IMAGE_BASE64_BYTES, allowlisted_raster_mime, build_safe_image_data_uri,
     highlight_code, is_bidi_control, is_safe_href, render_markdown, sanitize_inline_image_base64,
@@ -2390,7 +2397,7 @@ mod tests {
             json!(EventScope::Session(SessionId::from("sess-fresh")))
         );
         assert_eq!(
-            bridge.state.active_session_id,
+            bridge.state().active_session_id,
             Some(SessionId::from("sess-fresh"))
         );
     }
@@ -3324,13 +3331,14 @@ mod tests {
         assert!(!html.contains(&key_hex));
         assert!(!html.contains("style="));
 
-        // Opening PairMobile modal renders offline SVG QR card with ZERO secret echo or inline styles.
+        // Opening PairMobile modal renders v3 Pair Mobile card with ZERO secret echo or inline styles.
         bridge
             .handle_ui_event_str(r#"{"type":"open_modal","modal":"pair_mobile"}"#)
             .expect("open pair_mobile modal");
         let modal_html = bridge.render_html_buf().to_owned();
-        assert!(modal_html.contains("Pair Mobile / Rendezvous"));
-        assert!(modal_html.contains(r#"<svg class="eps-pair-qr""#));
+        assert!(modal_html.contains("Pair Mobile Device"));
+        assert!(modal_html.contains("Zero-Knowledge Rendezvous"));
+        assert!(!modal_html.contains("SwarmKey (64 lowercase hex)"));
         assert!(!modal_html.contains(&key_hex));
         assert!(!modal_html.contains("style="));
 
@@ -3393,7 +3401,7 @@ mod tests {
             .handle_ui_event_str(r#"{"type":"disconnect_rendezvous"}"#)
             .expect("disconnect");
         assert!(bridge.rendezvous_codec().is_none());
-        assert!(bridge.state.rendezvous_pairing.is_none());
+        assert!(bridge.state().rendezvous_pairing.is_none());
     }
 
     #[test]
@@ -5033,6 +5041,14 @@ mod tests {
 
         let mut state = WebUiState::new();
         state.active_view = WebView::Inbox;
+        // Must be connected + model configured before InboxAllClear is permitted (ADR 0025).
+        state.connection = ConnectionStatus::Connected;
+        state.daemon_info = Some(DaemonInfoSnapshot {
+            default_model: "gemini-2.5-pro".to_owned(),
+            model_configured: true,
+            projects_count: 1,
+            ..DaemonInfoSnapshot::default()
+        });
         state.inbox_projection = InboxProjectionSnapshot::from_items(
             vec![InboxProjectionItem {
                 id: "snz-1".to_owned(),
@@ -6331,5 +6347,309 @@ mod tests {
         )));
         assert!(!state.inbox_card_errors.contains_key("appr-remote-3"));
         assert!(!state.status_banner_is_error);
+    }
+
+    // =========================================================================
+    // Wave 2 Web Thin Renderer Tests: Intelligent UI (:::ui) & Onboarding 0-3
+    // =========================================================================
+
+    #[test]
+    fn app_js_every_dispatched_ui_intent_deserializes_into_ui_intent() {
+        const APP_JS: &str = include_str!("../../epsilon-web/assets/app.js");
+        let mut extracted = std::collections::BTreeSet::new();
+        let mut rest = APP_JS;
+        while let Some(pos) = rest.find("intent: \"") {
+            let after = &rest[pos + "intent: \"".len()..];
+            let end = after
+                .find('"')
+                .expect("unterminated intent literal in app.js");
+            extracted.insert(after[..end].to_owned());
+            rest = &after[end + 1..];
+        }
+        assert!(
+            extracted.len() >= 10,
+            "expected all Wave 2 UiIntent tags in app.js, found {extracted:?}"
+        );
+        for tag in &extracted {
+            let sample = match tag.as_str() {
+                "iui_set_state" => json!({
+                    "intent": tag,
+                    "block_id": "msg:m1:b0",
+                    "key": "count",
+                    "value": 5
+                }),
+                "iui_dispatch_event" => json!({
+                    "intent": tag,
+                    "block_id": "msg:m1:b0",
+                    "handler_name": "bump",
+                    "arg": null
+                }),
+                "iui_set_html_sandbox_opt_in" => json!({
+                    "intent": tag,
+                    "block_id": "msg:m1:b0",
+                    "opted_in": true
+                }),
+                "configure_provider_keys" => json!({
+                    "intent": tag,
+                    "gemini_api_key": "AIzaTest",
+                    "openai_api_key": null,
+                    "default_model": "gemini-2.5-pro"
+                }),
+                "reload_daemon_config" | "dismiss_onboarding" | "reopen_onboarding" => {
+                    json!({ "intent": tag })
+                }
+                "register_first_project" => json!({
+                    "intent": tag,
+                    "slug": "epsilon",
+                    "repo_path": "/tmp/epsilon",
+                    "title": "Epsilon"
+                }),
+                "start_mobile_pairing_v3" => json!({
+                    "intent": tag,
+                    "label": "WebUI",
+                    "include_qr_svg": true,
+                    "include_qr_utf8": false
+                }),
+                "poll_mobile_pairing_v3" | "cancel_mobile_pairing_v3" => json!({
+                    "intent": tag,
+                    "session_id": "pair-1"
+                }),
+                "launch_chief_of_staff" => json!({
+                    "intent": tag,
+                    "initial_prompt": "Hello"
+                }),
+                other => panic!("unexpected intent tag in app.js: {other}"),
+            };
+            let parsed: Result<epsilon_ui_model::UiIntent, _> = serde_json::from_value(sample);
+            assert!(
+                parsed.is_ok(),
+                "app.js intent '{tag}' failed to deserialize into UiIntent: {parsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wasm_bridge_iui_streaming_interactive_intents_and_surgical_region_patch() {
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+        let _ = bridge.take_outgoing_json_buf();
+
+        let sid = SessionId::from("sess-iui-live");
+        bridge.state_mut().active_session_id = Some(sid.clone());
+        bridge.state_mut().connection = ConnectionStatus::Connected;
+
+        // 1. Stream an assistant message containing markdown prose + reactive :::ui block.
+        let delta = "Intro prose.\n\n:::ui id=\"ctr\" title=\"Counter\"\n---js\nconst [count, setCount] = useState(10);\nfunction bump() { setCount(count + 1); copyToClipboard(\"count=\" + (count + 1)); }\n---\n<Card title=\"Live Counter\">\n  <Metric label=\"Value\" value={count} />\n  <Button label=\"+1\" onClick={bump} />\n</Card>\n:::\n\nOutro prose.";
+        let turn_start = ServerFrame::Event(Box::new(EventEnvelope {
+            seq: 1,
+            scope: EventScope::Session(sid.clone()),
+            event: DaemonEvent::TurnStarted {
+                session_id: sid.clone(),
+                turn_entry_id: Some(EntryId::from("u-1")),
+            },
+        }));
+        bridge
+            .handle_server_frame_str(&serde_json::to_string(&turn_start).unwrap())
+            .unwrap();
+
+        let text_delta = ServerFrame::Event(Box::new(EventEnvelope {
+            seq: 2,
+            scope: EventScope::Session(sid.clone()),
+            event: DaemonEvent::TurnTextDelta {
+                session_id: sid.clone(),
+                delta: delta.to_owned(),
+            },
+        }));
+        bridge
+            .handle_server_frame_str(&serde_json::to_string(&text_delta).unwrap())
+            .unwrap();
+
+        // Streaming tail renders clean prose + IUI block with ZERO raw :::ui fence dump!
+        let stream_html = bridge
+            .render_region_buf(crate::html::REGION_STREAM_TAIL)
+            .to_owned();
+        assert!(stream_html.contains("Intro prose."));
+        assert!(stream_html.contains("Outro prose."));
+        assert!(stream_html.contains("Live Counter"));
+        assert!(stream_html.contains(r#"data-iui-block-root="stream:sess-iui-live:b0""#));
+        assert!(!stream_html.contains(":::ui"));
+        assert!(!stream_html.contains("style="));
+
+        // 2. Finalize turn -> promotes block ID to msg:e-iui-1:b0.
+        let turn_done = ServerFrame::Event(Box::new(EventEnvelope {
+            seq: 3,
+            scope: EventScope::Session(sid.clone()),
+            event: DaemonEvent::TurnCompleted {
+                session_id: sid,
+                entry_id: EntryId::from("e-iui-1"),
+                usage: None,
+            },
+        }));
+        bridge
+            .handle_server_frame_str(&serde_json::to_string(&turn_done).unwrap())
+            .unwrap();
+
+        let _ = bridge.take_dirty_mask();
+
+        // 3. Dispatch IuiDispatchEvent via handle_ui_intent_str -> updates reactive state + emits clipboard effect!
+        bridge
+            .handle_ui_intent_str(
+                r#"{"intent":"iui_dispatch_event","block_id":"msg:e-iui-1:b0","handler_name":"bump"}"#,
+            )
+            .expect("iui_dispatch_event");
+        let mask = bridge.take_dirty_mask();
+        assert_ne!(mask & crate::state::DIRTY_IUI, 0);
+
+        let region_iui_json = bridge.render_region_buf(crate::REGION_IUI).to_owned();
+        let blocks: BTreeMap<String, String> =
+            serde_json::from_str(&region_iui_json).expect("valid REGION_IUI JSON map");
+        let block_html = blocks.get("msg:e-iui-1:b0").expect("promoted block html");
+        assert!(
+            block_html.contains(">11<"),
+            "updated metric count: {block_html}"
+        );
+
+        let effects_json = bridge.take_host_effects_json_buf().to_owned();
+        assert!(
+            effects_json.contains("copy_to_clipboard") && effects_json.contains("count=11"),
+            "expected clipboard host effect: {effects_json}"
+        );
+
+        // 4. Direct IuiSetState updates metric cleanly.
+        bridge
+            .handle_ui_intent_str(
+                r#"{"intent":"iui_set_state","block_id":"msg:e-iui-1:b0","key":"count","value":99}"#,
+            )
+            .expect("iui_set_state");
+        let full_html = bridge.render_html_buf().to_owned();
+        assert!(full_html.contains(">99<"));
+        assert!(!full_html.contains(":::ui"));
+        assert!(!full_html.contains("style="));
+    }
+
+    #[test]
+    fn wasm_bridge_onboarding_stage0_to_3_intents_pairing_v3_and_day1_composer() {
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+        let _ = bridge.take_outgoing_json_buf();
+
+        // Stage 0: Disconnected -> Inbox MUST NOT say "All clear"!
+        bridge
+            .handle_ui_event_str(
+                r#"{"type":"connection_changed","status":{"state":"disconnected","reason":"daemon down"}}"#,
+            )
+            .unwrap();
+        bridge
+            .handle_ui_event_str(r#"{"type":"open_inbox"}"#)
+            .unwrap();
+        let offline_inbox = bridge.render_html_buf().to_owned();
+        assert!(offline_inbox.contains("Daemon offline"));
+        assert!(!offline_inbox.contains("All clear"));
+        assert!(!offline_inbox.contains("style="));
+
+        // Stage 1: Connected, unconfigured -> ConfigureProviderKeys sends daemon.configure_provider & never echoes secret!
+        bridge
+            .handle_ui_event_str(r#"{"type":"connection_changed","status":{"state":"connected"}}"#)
+            .unwrap();
+        let _ = bridge.take_outgoing_json_buf();
+        let secret = "AIzaSecretNeverEchoInWebDom";
+        bridge
+            .handle_ui_intent_str(&format!(
+                r#"{{"intent":"configure_provider_keys","gemini_api_key":"{secret}","default_model":"gemini-2.5-pro"}}"#
+            ))
+            .expect("configure_provider_keys");
+        let reqs: Vec<RpcRequest> = serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "daemon.configure_provider");
+        let html_s1 = bridge.render_html_buf().to_owned();
+        assert!(!html_s1.contains(secret));
+        assert!(!html_s1.contains("style="));
+
+        // ReloadDaemonConfig emits daemon.reload_config
+        bridge
+            .handle_ui_intent_str(r#"{"intent":"reload_daemon_config"}"#)
+            .expect("reload_daemon_config");
+        let reload_reqs: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert_eq!(reload_reqs[0].method, "daemon.reload_config");
+
+        // Stage 2: RegisterFirstProject emits project.create
+        bridge
+            .handle_ui_intent_str(
+                r#"{"intent":"register_first_project","slug":"epsilon","repo_path":"/tmp/eps","title":"Epsilon"}"#,
+            )
+            .expect("register_first_project");
+        let proj_reqs: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert_eq!(proj_reqs[0].method, "project.create");
+        assert_eq!(proj_reqs[0].params["slug"], json!("epsilon"));
+
+        // Stage 3: StartMobilePairingV3 -> mesh.pair.start -> real ISO/IEC 18004 SVG QR in PairMobile modal!
+        bridge
+            .handle_ui_event_str(r#"{"type":"open_modal","modal":"pair_mobile"}"#)
+            .unwrap();
+        bridge
+            .handle_ui_intent_str(
+                r#"{"intent":"start_mobile_pairing_v3","label":"WebUI","include_qr_svg":true,"include_qr_utf8":false}"#,
+            )
+            .expect("start_mobile_pairing_v3");
+        let pair_reqs: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert_eq!(pair_reqs[0].method, "mesh.pair.start");
+        assert_eq!(pair_reqs[0].params["include_qr_svg"], json!(true));
+
+        let real_qr = epsilon_proto::qr::QrCode::encode_auto(b"epsilon-pair://v3#s=p1&k=abc")
+            .unwrap()
+            .to_svg(2);
+        let pair_resp = ServerFrame::Response(RpcResponse::ok(
+            pair_reqs[0].id.clone(),
+            json!({
+                "session_id": "p1",
+                "pairing_uri": "epsilon-pair://v3#s=p1&k=abc",
+                "qr_svg": real_qr,
+                "expires_at_ms": 1_750_000_300_000u64,
+                "state": "pending"
+            }),
+        ));
+        bridge
+            .handle_server_frame_str(&serde_json::to_string(&pair_resp).unwrap())
+            .unwrap();
+
+        let pair_modal = bridge
+            .render_region_buf(crate::html::REGION_MODAL)
+            .to_owned();
+        assert!(pair_modal.contains(r#"<svg class="eps-pair-qr""#));
+        assert!(pair_modal.contains("Copy Pairing Link"));
+        assert!(pair_modal.contains("Launch Chief of Staff"));
+        assert!(!pair_modal.contains("SwarmKey (64 lowercase hex)"));
+        assert!(!pair_modal.contains("style="));
+
+        // Poll & Cancel Pairing V3 emit exact RPCs
+        bridge
+            .handle_ui_intent_str(r#"{"intent":"poll_mobile_pairing_v3","session_id":"p1"}"#)
+            .unwrap();
+        let poll_reqs: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert_eq!(poll_reqs[0].method, "mesh.pair.status");
+
+        bridge
+            .handle_ui_intent_str(r#"{"intent":"cancel_mobile_pairing_v3","session_id":"p1"}"#)
+            .unwrap();
+        let cancel_reqs: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert_eq!(cancel_reqs[0].method, "mesh.pair.cancel");
+
+        // Day-1 LaunchChiefOfStaff & Composer auto-CoS init (never dead-ending!)
+        bridge
+            .handle_ui_intent_str(
+                r#"{"intent":"launch_chief_of_staff","initial_prompt":"Audit my repo"}"#,
+            )
+            .unwrap();
+        let cos_reqs: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert!(
+            cos_reqs.iter().any(|r| r.method == "user_agent.init"),
+            "Day-1 LaunchChiefOfStaff must auto-init CoS: {cos_reqs:?}"
+        );
     }
 }

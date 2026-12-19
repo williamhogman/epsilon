@@ -6,42 +6,65 @@ use std::fmt::Write as _;
 
 use epsilon_proto::{MemberState, PromptMode, SessionState, TaskState};
 
+use epsilon_ui_model::{IuiBlockView, IuiTextSegment, IuiView, OnboardingView, split_iui_segments};
+#[cfg(test)]
+use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
+
 use crate::artifact_state::TurnArtifactItem;
 use crate::commands::filter_slash_commands;
 use crate::html::{
     active_member_branch, artifact_drawer, connection_pill, escape_html, format_compact_tokens,
-    format_transport_chip, format_usage, short_path, short_peer_id, swarm_inbox,
+    format_transport_chip, format_usage, onboarding, short_path, short_peer_id, swarm_inbox,
 };
 use crate::icons;
+use crate::iui_render;
 use crate::markdown::{escape_html_attr, render_markdown, strip_ansi};
 use crate::state::{
-    ALL_THINKING_LEVELS, BashBlockView, ImageMarkerView, WebTranscriptItem, WebUiState,
-    model_badges, thinking_level_label, truncate_single_line,
+    ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, ImageMarkerView, WebTranscriptItem,
+    WebUiState, model_badges, thinking_level_label, truncate_single_line,
 };
 use crate::transport::{ConnectionStatus, SwarmTab, ThemeMode, WebView};
 
 /// Minimal geometric mobile-device icon matching `icons.rs` stroke language (`WUI-P1-05`).
 const MOBILE_ICON: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="1.8" width="7" height="12.4" rx="1.6"/><line x1="7.2" y1="11.6" x2="8.8" y2="11.6"/></svg>"#;
 
-pub(crate) fn render_header_and_banners(state: &WebUiState, out: &mut String) {
+pub(crate) fn render_header_and_banners_with_onboarding(
+    state: &WebUiState,
+    ob: &OnboardingView,
+    out: &mut String,
+) {
     render_header(state, out);
-    render_banners(state, out);
+    render_banners(state, ob, out);
 }
 
-pub(crate) fn render_transcript_stream_pub(state: &WebUiState, out: &mut String) {
-    render_transcript_stream(state, out);
+pub(crate) fn render_transcript_stream_with_views(
+    state: &WebUiState,
+    iui: &IuiView,
+    ob: &OnboardingView,
+    out: &mut String,
+) {
+    render_transcript_stream_inner(state, iui, ob, out);
 }
 
-pub(crate) fn render_streaming_tail_prose(state: &WebUiState, out: &mut String) {
+pub(crate) fn render_streaming_tail_prose_with_iui(
+    state: &WebUiState,
+    iui: &IuiView,
+    out: &mut String,
+) {
     if let Some(WebTranscriptItem::AssistantTurn(turn)) = state.transcript.last()
         && turn.streaming
         && !turn.text.is_empty()
     {
-        out.push_str(&render_markdown(&turn.text));
+        let active_sid = state.active_session_id.as_ref().map(|s| s.as_str());
+        render_assistant_prose(turn, active_sid, iui, out);
     }
 }
 
-pub(crate) fn render_streaming_tail_article(state: &WebUiState, out: &mut String) {
+pub(crate) fn render_streaming_tail_article_with_iui(
+    state: &WebUiState,
+    iui: &IuiView,
+    out: &mut String,
+) {
     if let Some((idx, item)) = state.transcript.iter().enumerate().next_back()
         && matches!(item, WebTranscriptItem::AssistantTurn(t) if t.streaming)
     {
@@ -52,7 +75,141 @@ pub(crate) fn render_streaming_tail_article(state: &WebUiState, out: &mut String
                 .find(|e| e.id.as_str() == eid && e.ts_ms > 0)
                 .map(|e| e.ts_ms)
         });
-        render_transcript_item(idx, item, ts_ms, state.show_trace, &[], out);
+        let active_sid = state.active_session_id.as_ref().map(|s| s.as_str());
+        render_transcript_item(
+            idx,
+            item,
+            ts_ms,
+            state.show_trace,
+            &[],
+            active_sid,
+            iui,
+            out,
+        );
+    }
+}
+
+fn find_iui_block_for_turn<'a>(
+    iui: &'a IuiView,
+    turn: &AssistantTurnView,
+    active_session_id: Option<&str>,
+    block_index: usize,
+) -> Option<&'a IuiBlockView> {
+    if turn.streaming {
+        if let Some(sid) = active_session_id {
+            let expected = format!("stream:{sid}:b{block_index}");
+            if let Some(b) = iui.blocks.iter().find(|b| b.block_id == expected) {
+                return Some(b);
+            }
+        }
+        if let Some(b) = iui
+            .blocks
+            .iter()
+            .find(|b| b.streaming && b.block_index == block_index)
+        {
+            return Some(b);
+        }
+    }
+    if let Some(eid) = turn.id.as_ref().map(|e| e.as_str())
+        && let Some(b) = iui
+            .blocks
+            .iter()
+            .find(|b| b.message_id.as_deref() == Some(eid) && b.block_index == block_index)
+    {
+        return Some(b);
+    }
+    iui.blocks
+        .iter()
+        .find(|b| !b.streaming && b.block_index == block_index)
+}
+
+fn build_clean_assistant_copy_text(
+    turn: &AssistantTurnView,
+    active_session_id: Option<&str>,
+    iui: &IuiView,
+) -> String {
+    let segments = split_iui_segments(&turn.text);
+    let has_iui = segments
+        .iter()
+        .any(|s| matches!(s, IuiTextSegment::IuiBlock { .. }));
+    if !has_iui {
+        return turn.text.clone();
+    }
+    let mut out = String::new();
+    for seg in segments {
+        match seg {
+            IuiTextSegment::Markdown { text } => {
+                if !text.trim().is_empty() {
+                    if !out.is_empty() {
+                        out.push_str("\n\n");
+                    }
+                    out.push_str(text.trim());
+                }
+            }
+            IuiTextSegment::IuiBlock {
+                block_index, title, ..
+            } => {
+                if let Some(block) =
+                    find_iui_block_for_turn(iui, turn, active_session_id, block_index)
+                    && !block.fallback_markdown.trim().is_empty()
+                {
+                    if !out.is_empty() {
+                        out.push_str("\n\n");
+                    }
+                    out.push_str(block.fallback_markdown.trim());
+                } else if let Some(t) = title.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if !out.is_empty() {
+                        out.push_str("\n\n");
+                    }
+                    out.push_str(t.trim());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn render_assistant_prose(
+    turn: &AssistantTurnView,
+    active_session_id: Option<&str>,
+    iui: &IuiView,
+    out: &mut String,
+) {
+    let segments = split_iui_segments(&turn.text);
+    let has_iui = segments
+        .iter()
+        .any(|s| matches!(s, IuiTextSegment::IuiBlock { .. }));
+    if !has_iui {
+        out.push_str(&render_markdown(&turn.text));
+        return;
+    }
+    for seg in segments {
+        match seg {
+            IuiTextSegment::Markdown { text } => {
+                if !text.trim().is_empty() {
+                    out.push_str(&render_markdown(&text));
+                }
+            }
+            IuiTextSegment::IuiBlock {
+                block_index,
+                internal_id,
+                title,
+                is_html_sandbox,
+            } => {
+                if let Some(block) =
+                    find_iui_block_for_turn(iui, turn, active_session_id, block_index)
+                {
+                    iui_render::render_iui_block(block, out);
+                } else {
+                    iui_render::render_iui_placeholder(
+                        &internal_id,
+                        title.as_deref(),
+                        is_html_sandbox,
+                        out,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -77,17 +234,33 @@ pub(crate) fn render_slash_menu_inner(state: &WebUiState, out: &mut String) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
+    let iui = IuiView::default();
+    let ob = derive_onboarding_view(
+        state,
+        SurfaceCapabilities::web(),
+        &OnboardingState::default(),
+    );
+    render_workspace_with_views(state, &iui, &ob, out);
+}
+
+pub(crate) fn render_workspace_with_views(
+    state: &WebUiState,
+    iui: &IuiView,
+    ob: &OnboardingView,
+    out: &mut String,
+) {
     out.push_str(r#"<div class="eps-workspace-shell">"#);
     out.push_str(r#"<div class="eps-workspace" id="eps-main-content" tabindex="-1">"#);
     out.push_str(r#"<div class="eps-region-slot" data-region="header">"#);
     render_header(state, out);
-    render_banners(state, out);
+    render_banners(state, ob, out);
     out.push_str("</div>");
 
     match state.active_view {
         WebView::Inbox => {
-            swarm_inbox::render_inbox_canvas(state, out);
+            swarm_inbox::render_inbox_canvas_with_onboarding(state, ob, out);
         }
         WebView::Swarm if state.swarm_tab == SwarmTab::Board => {
             swarm_inbox::render_swarm_board_canvas(state, out);
@@ -110,11 +283,11 @@ pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
                 r#"<div class="eps-scroll-area{empty_cls}" data-scroll-key="transcript" tabindex="0">"#
             );
             out.push_str(r#"<main class="eps-stream" data-region="transcript">"#);
-            render_transcript_stream(state, out);
+            render_transcript_stream_inner(state, iui, ob, out);
             out.push_str("</main></div>");
 
             out.push_str(r#"<div data-region="composer">"#);
-            render_composer_dock(state, out);
+            render_composer_dock_with_onboarding(state, ob, out);
             out.push_str("</div>");
         }
     }
@@ -631,22 +804,27 @@ fn render_header(state: &WebUiState, out: &mut String) {
     out.push_str("</div></header>");
 }
 
-fn render_banners(state: &WebUiState, out: &mut String) {
+fn render_banners(state: &WebUiState, ob: &OnboardingView, out: &mut String) {
     match &state.connection {
         ConnectionStatus::Reconnecting { attempt } => {
             let _ = write!(
                 out,
-                r#"<div class="eps-banner eps-banner-warn" role="status"><span>Reconnecting to daemon (attempt {attempt})... replay will resume seamlessly without duplicates.</span><button type="button" class="eps-banner-link" data-action="open-diagnostics">Inspect Diagnostics</button></div>"#
+                r#"<div class="eps-banner eps-banner-warn" role="status"><span>Reconnecting to daemon (attempt {attempt})... replay will resume seamlessly without duplicates.</span><button type="button" class="eps-banner-link" data-action="onboarding-retry-connect">Retry Connection</button><button type="button" class="eps-banner-link" data-action="open-diagnostics">Inspect Diagnostics</button></div>"#
             );
         }
         ConnectionStatus::Disconnected { reason } => {
             let _ = write!(
                 out,
-                r#"<div class="eps-banner eps-banner-error" role="alert"><span>Disconnected: {}</span><button type="button" class="eps-banner-link" data-action="open-diagnostics">Inspect Diagnostics</button></div>"#,
+                r#"<div class="eps-banner eps-banner-error" role="alert"><span>Disconnected: {}</span><button type="button" class="eps-banner-link" data-action="onboarding-retry-connect">Retry Connection</button><button type="button" class="eps-banner-link" data-action="open-diagnostics">Inspect Diagnostics</button></div>"#,
                 escape_html(reason)
             );
         }
-        ConnectionStatus::Connecting | ConnectionStatus::Connected => {}
+        ConnectionStatus::Connecting => {
+            if !ob.healthy && ob.offline_recovery.is_some() && !state.transcript.is_empty() {
+                onboarding::render_stage0_offline_banner(ob, out);
+            }
+        }
+        ConnectionStatus::Connected => {}
     }
 
     if let Some(remote) = &state.remote_session_view {
@@ -844,8 +1022,25 @@ fn render_loading_skeleton(state: &WebUiState, out: &mut String) {
     );
 }
 
+#[cfg(test)]
 fn render_transcript_stream(state: &WebUiState, out: &mut String) {
+    let iui = IuiView::default();
+    let ob = derive_onboarding_view(
+        state,
+        SurfaceCapabilities::web(),
+        &OnboardingState::default(),
+    );
+    render_transcript_stream_inner(state, &iui, &ob, out);
+}
+
+fn render_transcript_stream_inner(
+    state: &WebUiState,
+    iui: &IuiView,
+    ob: &OnboardingView,
+    out: &mut String,
+) {
     let trace_attr = if state.show_trace { "1" } else { "0" };
+    let active_sid = state.active_session_id.as_ref().map(|s| s.as_str());
     let _ = write!(
         out,
         r#"<section class="eps-transcript" role="log" aria-live="polite" tabindex="0" data-trace-visible="{trace_attr}" aria-label="Conversation transcript">"#
@@ -880,7 +1075,13 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
         .collect();
     let artifacts_by_turn = build_turn_artifact_map(state);
     if state.transcript.is_empty() && !state.is_session_busy() {
-        render_empty_transcript(out);
+        let show_living_guide =
+            ob.visible && (state.active_session_id.is_none() || !ob.ready_for_turns);
+        if show_living_guide {
+            onboarding::render_onboarding_panel(state, ob, false, out);
+        } else {
+            render_empty_transcript(ob, out);
+        }
     } else if state.show_trace {
         for (idx, item) in state.transcript.iter().enumerate() {
             let ts_ms = item_entry_id(item).and_then(|eid| entry_ts.get(eid).copied());
@@ -888,7 +1089,7 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
                 .get(&idx)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            render_transcript_item(idx, item, ts_ms, true, turn_arts, out);
+            render_transcript_item(idx, item, ts_ms, true, turn_arts, active_sid, iui, out);
         }
         if state.is_session_busy()
             && !matches!(
@@ -953,7 +1154,9 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
                             .get(&idx)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
-                        render_transcript_item(idx, item, ts_ms, false, turn_arts, out);
+                        render_transcript_item(
+                            idx, item, ts_ms, false, turn_arts, active_sid, iui, out,
+                        );
                         if is_tail && turn.streaming {
                             tail_is_streaming_text = true;
                         }
@@ -966,7 +1169,7 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
                 | WebTranscriptItem::TurnError { .. }
                 | WebTranscriptItem::Cancelled { .. } => {
                     activity.flush(out, None);
-                    render_transcript_item(idx, item, ts_ms, false, &[], out);
+                    render_transcript_item(idx, item, ts_ms, false, &[], active_sid, iui, out);
                 }
             }
         }
@@ -980,7 +1183,7 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
     out.push_str("</section>");
 }
 
-fn render_empty_transcript(out: &mut String) {
+fn render_empty_transcript(ob: &OnboardingView, out: &mut String) {
     out.push_str(r#"<div class="eps-empty-hero">"#);
     let _ = write!(
         out,
@@ -989,7 +1192,7 @@ fn render_empty_transcript(out: &mut String) {
     );
     out.push_str("<h2>What would you like to build?</h2>");
     out.push_str(
-        r#"<p>Write a prompt below to get started, spin up a focused swarm, or jump anywhere with <kbd>⌘K</kbd>.</p>"#,
+        r#"<p>Write a prompt below to wake Chief of Staff, spin up a focused swarm, or jump anywhere with <kbd>⌘K</kbd>.</p>"#,
     );
     out.push_str(r#"<div class="eps-empty-starters">"#);
     for (label, prompt) in [
@@ -1022,9 +1225,16 @@ fn render_empty_transcript(out: &mut String) {
     );
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-quick-pill" data-action="open-user-agent">{}<span>Chief of Staff</span></button>"#,
+        r#"<button type="button" class="eps-quick-pill" data-action="onboarding-launch-cos">{}<span>Chief of Staff</span></button>"#,
         icons::SPARKLE
     );
+    if !ob.onboarding_complete {
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-quick-pill" data-action="onboarding-reopen">{}<span>Setup Guide</span></button>"#,
+            icons::DIAGNOSTICS
+        );
+    }
     let _ = write!(
         out,
         r#"<button type="button" class="eps-quick-pill" data-action="open-modal" data-modal="command_palette">{}<span>Command Palette</span><kbd>⌘K</kbd></button>"#,
@@ -1033,12 +1243,15 @@ fn render_empty_transcript(out: &mut String) {
     out.push_str("</div></div>");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_transcript_item(
     idx: usize,
     item: &WebTranscriptItem,
     ts_ms: Option<u64>,
     show_trace: bool,
     turn_artifacts: &[TurnArtifactItem],
+    active_session_id: Option<&str>,
+    iui: &IuiView,
     out: &mut String,
 ) {
     let item_id_attr = match item_entry_id(item) {
@@ -1178,10 +1391,11 @@ fn render_transcript_item(
                     out.push_str("</div>");
                 }
                 out.push_str(r#"<div class="eps-prose">"#);
-                out.push_str(&render_markdown(&turn.text));
+                render_assistant_prose(turn, active_session_id, iui, out);
                 out.push_str("</div>");
                 if !turn.streaming {
-                    let copy_attr = escape_html_attr(&turn.text);
+                    let copy_text = build_clean_assistant_copy_text(turn, active_session_id, iui);
+                    let copy_attr = escape_html_attr(&copy_text);
                     let _ = write!(
                         out,
                         r#"<div class="eps-msg-actions eps-assistant-actions"><button type="button" class="eps-msg-copy-btn" data-action="copy-text" data-copy-target="assistant" data-copy-text="{copy_attr}" title="Copy response">{}<span>Copy</span></button></div>"#,
@@ -1555,7 +1769,11 @@ fn render_model_popover(state: &WebUiState, out: &mut String) {
     out.push_str("</div></div></details>");
 }
 
-pub(crate) fn render_composer_dock(state: &WebUiState, out: &mut String) {
+pub(crate) fn render_composer_dock_with_onboarding(
+    state: &WebUiState,
+    ob: &OnboardingView,
+    out: &mut String,
+) {
     out.push_str(r#"<div class="eps-composer-dock"><div class="eps-composer-wrap">"#);
 
     // WUI-P0-11: Floating Jump to latest button anchored inside .eps-composer-wrap
@@ -1616,6 +1834,10 @@ pub(crate) fn render_composer_dock(state: &WebUiState, out: &mut String) {
         "Read-only remote view — controls disabled".to_owned()
     } else if is_busy {
         "Queue a follow-up, or press ⌘⏎ to steer mid-turn…".to_owned()
+    } else if !ob.healthy {
+        "Daemon offline — start epsilon daemon to send messages".to_owned()
+    } else if state.active_session_id.is_none() {
+        "Message Chief of Staff… (type / for commands)".to_owned()
     } else {
         "Ask anything… (type / for commands)".to_owned()
     };

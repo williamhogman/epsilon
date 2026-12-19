@@ -14,11 +14,15 @@ use epsilon_proto::{
     InboxProjectionItem, InboxTier, MemberState, PeerId, TaskInfo, TaskState,
 };
 
+use epsilon_ui_model::OnboardingView;
+#[cfg(test)]
+use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
+
 use crate::artifact_state::ArtifactBoardFilter;
 use crate::html::artifact_drawer::{format_bytes, format_provenance_badge};
 use crate::html::{
     approval_status_badge, escape_html, is_urgent_board_body, member_dot_class, member_state_label,
-    trust_tier_class, trust_tier_label,
+    onboarding, trust_tier_class, trust_tier_label,
 };
 use crate::icons;
 use crate::markdown::{escape_html_attr, render_markdown, strip_ansi};
@@ -325,7 +329,21 @@ fn role_badge_display(kind_badge: &str) -> (&'static str, &'static str) {
 // 1. Full-Width Center Workspace: Global Attention Inbox (Canonical Projection)
 // -----------------------------------------------------------------------------
 
+#[cfg(test)]
 pub(crate) fn render_inbox_canvas(state: &WebUiState, out: &mut String) {
+    let ob = derive_onboarding_view(
+        state,
+        SurfaceCapabilities::web(),
+        &OnboardingState::default(),
+    );
+    render_inbox_canvas_with_onboarding(state, &ob, out);
+}
+
+pub(crate) fn render_inbox_canvas_with_onboarding(
+    state: &WebUiState,
+    ob: &OnboardingView,
+    out: &mut String,
+) {
     out.push_str(
         r#"<div class="eps-scroll-area eps-center-scroll" data-scroll-key="inbox" tabindex="0"><main class="eps-center-main eps-inbox-canvas">"#,
     );
@@ -437,13 +455,18 @@ pub(crate) fn render_inbox_canvas(state: &WebUiState, out: &mut String) {
         .get(state.inbox_selected_index)
         .map(|it| it.id.as_str());
 
-    if state.inbox_loading && state.inbox_projection.items.is_empty() {
+    let is_disconnected = matches!(
+        state.connection,
+        crate::transport::ConnectionStatus::Disconnected { .. }
+            | crate::transport::ConnectionStatus::Reconnecting { .. }
+    );
+    if state.inbox_loading && !is_disconnected && state.inbox_projection.items.is_empty() {
         render_loading_skeleton("Loading attention inbox", 3, out);
     } else {
         match state.inbox_filter {
             InboxFilter::AllOpen => {
                 if visible_items.is_empty() {
-                    render_calm_inbox_empty_state(state, out);
+                    onboarding::render_canonical_inbox_empty_state(state, ob, out);
                 } else {
                     for (tier, tier_title) in [
                         (InboxTier::NeedsApproval, "Needs Approval"),
@@ -534,29 +557,6 @@ pub(crate) fn render_inbox_canvas(state: &WebUiState, out: &mut String) {
         r#"<div class="eps-inbox-shortcuts" aria-label="Inbox keyboard shortcuts">j/k navigate · ⏎ open · a approve · d deny · s snooze</div>"#,
     );
     out.push_str("</section></main></div>");
-}
-
-fn render_calm_inbox_empty_state(state: &WebUiState, out: &mut String) {
-    let active_agents = state.total_active_agents_count();
-    let title = match active_agents {
-        0 => "All clear — 0 agents active".to_owned(),
-        1 => "All clear — 1 agent active".to_owned(),
-        n => format!("All clear — {n} agents active"),
-    };
-    let snoozed = state.inbox_projection.counts.snoozed;
-    let snoozed_html = if snoozed > 0 {
-        format!(
-            r#"<p class="eps-empty-snoozed eps-tabular">{snoozed} snoozed (wake-on-activity enabled)</p>"#
-        )
-    } else {
-        String::new()
-    };
-    let _ = write!(
-        out,
-        r#"<div class="eps-empty eps-inbox-empty"><span class="eps-empty-ico">{}</span><p class="eps-empty-title">{}</p>{snoozed_html}<p class="eps-empty-desc">Approvals, blocking Questions, and Alerts across your Personal Mesh land here when human judgment is needed.</p></div>"#,
-        icons::INBOX,
-        escape_html(&title)
-    );
 }
 
 fn render_provenance_badge(from: Option<&str>, delegated_by: Option<&str>, out: &mut String) {
