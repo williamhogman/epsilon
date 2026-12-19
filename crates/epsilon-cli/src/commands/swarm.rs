@@ -1075,6 +1075,7 @@ pub(super) async fn run_project_command(
             skills_paths,
             reflect,
             direnv,
+            trust_repo_config,
         } => {
             if is_remote {
                 return Err(CliError::Usage(
@@ -1087,13 +1088,33 @@ pub(super) async fn run_project_command(
                 .map(|r| ReflectionPolicy::from_str(r).map_err(CliError::Usage))
                 .transpose()?;
             let repo_info = super::setup::detect_repo_info(path.as_deref())?;
-            let cfg_path = std::path::Path::new(&repo_info.repo_root)
-                .join(epsilon_core::PROJECT_CONFIG_FILENAME);
-            let parsed_cfg = if cfg_path.is_file() {
-                let raw = std::fs::read_to_string(&cfg_path)?;
-                Some(epsilon_core::parse_project_config(&raw)?)
-            } else {
-                None
+            let repo_root_path = std::path::Path::new(&repo_info.repo_root);
+            let cfg_path = repo_root_path.join(epsilon_core::PROJECT_CONFIG_FILENAME);
+            let parsed_cfg = match std::fs::symlink_metadata(&cfg_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CliError::Usage(format!(
+                            "refusing symlink '{}' for {}",
+                            cfg_path.display(),
+                            epsilon_core::PROJECT_CONFIG_FILENAME
+                        )));
+                    }
+                    let canon_repo = std::fs::canonicalize(repo_root_path)?;
+                    let canon_cfg = std::fs::canonicalize(&cfg_path)?;
+                    if !canon_cfg.starts_with(&canon_repo) {
+                        return Err(CliError::Usage(format!(
+                            "'{}' escapes repository root '{}'",
+                            cfg_path.display(),
+                            canon_repo.display()
+                        )));
+                    }
+                    let raw = std::fs::read_to_string(&canon_cfg)?;
+                    let cfg = epsilon_core::parse_project_config(&raw)?;
+                    cfg.validate_untrusted_hooks_and_skills(trust_repo_config)?;
+                    Some(cfg)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(CliError::Io(err)),
             };
 
             let effective_slug = slug
@@ -1148,6 +1169,9 @@ pub(super) async fn run_project_command(
                 if let Some(mode) = direnv {
                     obj.insert("direnv_mode".to_owned(), json!(mode));
                 }
+                if trust_repo_config {
+                    obj.insert("trust_repo_config".to_owned(), json!(true));
+                }
             }
             let val = client.call("project.create", params).await?;
             if json_out {
@@ -1177,6 +1201,7 @@ pub(super) async fn run_project_command(
             skills_paths,
             reflect,
             direnv,
+            trust_repo_config,
         } => {
             let parsed_reflect = reflect
                 .as_deref()
@@ -1221,6 +1246,9 @@ pub(super) async fn run_project_command(
                 }
                 if let Some(mode) = direnv {
                     obj.insert("direnv_mode".to_owned(), json!(mode));
+                }
+                if trust_repo_config {
+                    obj.insert("trust_repo_config".to_owned(), json!(true));
                 }
             }
             let val = client.call("project.create", params).await?;

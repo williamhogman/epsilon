@@ -440,6 +440,9 @@ pub(super) struct ProjectCreateParams {
     pub(super) reflection_policy: Option<ReflectionPolicy>,
     #[serde(default)]
     pub(super) direnv_mode: Option<DirenvMode>,
+    /// Explicitly trust repository-local `workspace.setup` hooks and `skills.paths` in `epsilon.toml`.
+    #[serde(default)]
+    pub(super) trust_repo_config: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

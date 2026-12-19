@@ -31,6 +31,9 @@ pub const LEGACY_MCP_JSON_REL_PATH: &str = ".epsilon/mcp.json";
 /// Maximum accepted size (256 KiB) of `epsilon.toml` or legacy `.epsilon/worktree.toml`.
 pub const MAX_PROJECT_CONFIG_BYTES: usize = 256 * 1024;
 
+/// Strict maximum array nesting depth in `parse_strict_toml` to prevent stack-overflow DoS.
+pub const MAX_TOML_ARRAY_DEPTH: usize = 16;
+
 /// Allowed `[workspace].default_mode` values in `epsilon.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -844,6 +847,7 @@ struct TomlCursor<'a> {
     src: &'a str,
     pos: usize,
     filename: &'a str,
+    array_depth: usize,
 }
 
 impl<'a> TomlCursor<'a> {
@@ -852,6 +856,7 @@ impl<'a> TomlCursor<'a> {
             src,
             pos: 0,
             filename,
+            array_depth: 0,
         }
     }
 
@@ -1068,31 +1073,43 @@ impl<'a> TomlCursor<'a> {
     }
 
     fn parse_array(&mut self) -> CoreResult<JsonValue> {
+        if self.array_depth >= MAX_TOML_ARRAY_DEPTH {
+            return Err(self.err(&format!(
+                "array nesting depth exceeds maximum of {MAX_TOML_ARRAY_DEPTH}"
+            )));
+        }
         self.expect_char('[')?;
-        let mut items = Vec::new();
-        loop {
-            self.skip_ws_and_comments();
-            if self.peek() == Some(']') {
-                self.bump();
-                return Ok(JsonValue::Array(items));
-            }
-            let item = self.parse_value()?;
-            items.push(item);
-            self.skip_ws_and_comments();
-            match self.peek() {
-                Some(',') => {
-                    self.bump();
-                }
-                Some(']') => {
+        self.array_depth += 1;
+        let res = (|| {
+            let mut items = Vec::new();
+            loop {
+                self.skip_ws_and_comments();
+                if self.peek() == Some(']') {
                     self.bump();
                     return Ok(JsonValue::Array(items));
                 }
-                Some(other) => {
-                    return Err(self.err(&format!("expected ',' or ']' in array, found '{other}'")));
+                let item = self.parse_value()?;
+                items.push(item);
+                self.skip_ws_and_comments();
+                match self.peek() {
+                    Some(',') => {
+                        self.bump();
+                    }
+                    Some(']') => {
+                        self.bump();
+                        return Ok(JsonValue::Array(items));
+                    }
+                    Some(other) => {
+                        return Err(
+                            self.err(&format!("expected ',' or ']' in array, found '{other}'"))
+                        );
+                    }
+                    None => return Err(self.err("unterminated array")),
                 }
-                None => return Err(self.err("unterminated array")),
             }
-        }
+        })();
+        self.array_depth -= 1;
+        res
     }
 }
 
@@ -1297,5 +1314,18 @@ mod tests {
         parsed
             .validate_untrusted_hooks_and_skills(false)
             .expect("default scaffold must be safe untrusted");
+    }
+
+    #[test]
+    fn deeply_nested_arrays_fail_closed_without_stack_overflow() {
+        let depth = 512;
+        let open = "[".repeat(depth);
+        let close = "]".repeat(depth);
+        let hostile = format!("schema_version = 1\n[workspace]\ncopy = {open}{close}\n");
+        let err = parse_project_config(&hostile).expect_err("deep nesting must fail closed");
+        assert!(
+            err.to_string().contains("nesting depth"),
+            "unexpected err: {err}"
+        );
     }
 }

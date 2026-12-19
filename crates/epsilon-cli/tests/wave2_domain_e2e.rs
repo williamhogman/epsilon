@@ -587,16 +587,52 @@ async fn onboarding_init_doctor_non_tty_cos_and_project_add_update_e2e() {
         "expected model_configured line:\n{dstatus_txt}"
     );
 
-    // 5. `epsilon project add <repo>` auto-detects git root, slug, origin remote, and epsilon.toml!
-    let padd = run_epsilon(
+    // 4b. `epsilon setup --non-interactive --model gpt-5` without credentials MUST fail closed!
+    let mut setup_no_auth_cmd = TokioCommand::new(epsilon_bin());
+    for var in HERMETIC_STRIP_ENV_VARS {
+        setup_no_auth_cmd.env_remove(var);
+    }
+    let setup_no_auth = setup_no_auth_cmd
+        .env("HOME", dir.path())
+        .arg("--home")
+        .arg(dir.path().join("home-no-auth"))
+        .arg("--sock")
+        .arg(dir.path().join("home-no-auth/daemon.sock"))
+        .args(["setup", "--non-interactive", "--model", "gpt-5"])
+        .output()
+        .await
+        .expect("run setup without auth");
+    assert!(
+        !setup_no_auth.status.success(),
+        "setup --non-interactive --model without credentials must fail closed"
+    );
+
+    // 5. `epsilon project add <repo>` MUST fail closed on untrusted `[skills]` until `--trust-repo-config`!
+    let padd_untrusted = run_epsilon(
         &home,
         &sock,
         &["project", "add", repo.to_str().unwrap(), "--json"],
     )
     .await;
     assert!(
+        !padd_untrusted.status.success(),
+        "untrusted epsilon.toml with skills.paths must fail closed"
+    );
+    let padd = run_epsilon(
+        &home,
+        &sock,
+        &[
+            "project",
+            "add",
+            repo.to_str().unwrap(),
+            "--trust-repo-config",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
         padd.status.success(),
-        "project add failed: {}",
+        "project add --trust-repo-config failed: {}",
         String::from_utf8_lossy(&padd.stderr)
     );
     let padd_json: Value = serde_json::from_slice(&padd.stdout).expect("project add json");

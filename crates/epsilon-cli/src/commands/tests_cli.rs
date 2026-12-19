@@ -3701,6 +3701,24 @@ fn daemon_status_human_parses_string_and_object_default_model_plus_provider_auth
         out2.contains("model_auth_error: OPENAI_API_KEY not set"),
         "out={out2}"
     );
+
+    // Track 1 `default_model_name` takes precedence over nested `default_model` object.
+    let track1_named = serde_json::json!({
+        "pid": 4242,
+        "socket_path": "/tmp/daemon.sock",
+        "home_dir": "/tmp/home",
+        "default_model_name": "gemini-2.5-flash",
+        "default_model": { "model": "older-model" }
+    });
+    assert_eq!(
+        super::daemon::extract_daemon_default_model(&track1_named).as_deref(),
+        Some("gemini-2.5-flash")
+    );
+    let out3 = super::daemon::format_daemon_status_human(&track1_named);
+    assert!(
+        out3.contains("default_model:   gemini-2.5-flash"),
+        "out={out3}"
+    );
 }
 
 #[test]

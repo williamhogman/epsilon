@@ -37,11 +37,42 @@ impl DaemonState {
         validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
 
         // Load checked-in `epsilon.toml` (with `.epsilon/worktree.toml` & `.epsilon/mcp.json`
-        // fallbacks) when `repo_path` exists. Invalid `epsilon.toml` fails closed.
+        // fallbacks) when `repo_path` exists. Symlink escapes, invalid `epsilon.toml`, and
+        // untrusted hooks/skills fail closed unless explicitly trusted.
+        let repo_root_path = std::path::Path::new(&params.repo_path);
+        let trust_repo_config = params.trust_repo_config.unwrap_or(false);
         let effective_cfg = if self.fs.exists(&params.repo_path).await.unwrap_or(false) {
-            load_effective_project_config(self.fs.as_ref(), &params.repo_path)
+            super::verify_repo_relative_path_contained(
+                repo_root_path,
+                epsilon_core::PROJECT_CONFIG_FILENAME,
+                epsilon_core::PROJECT_CONFIG_FILENAME,
+                true,
+            )
+            .map_err(map_core_err)?;
+            let eff = load_effective_project_config(self.fs.as_ref(), &params.repo_path)
                 .await
-                .map_err(map_core_err)?
+                .map_err(map_core_err)?;
+            eff.validate_untrusted_hooks_and_skills(trust_repo_config)
+                .map_err(map_core_err)?;
+            if let Some(ref rel_mcp) = eff.mcp_config_path {
+                super::verify_repo_relative_path_contained(
+                    repo_root_path,
+                    rel_mcp,
+                    "mcp.config_path",
+                    false,
+                )
+                .map_err(map_core_err)?;
+            }
+            for rel_skill in &eff.skills_paths {
+                super::verify_repo_relative_path_contained(
+                    repo_root_path,
+                    rel_skill,
+                    "skills.paths",
+                    false,
+                )
+                .map_err(map_core_err)?;
+            }
+            eff
         } else {
             EffectiveProjectConfig::default()
         };
@@ -104,8 +135,39 @@ impl DaemonState {
             }),
         };
 
-        let mcp_config_path = params.mcp_config_path.or(effective_cfg.mcp_config_path);
-        let skills_paths = params.skills_paths.unwrap_or(effective_cfg.skills_paths);
+        let validated_param_mcp = match params.mcp_config_path {
+            Some(raw) => {
+                let norm = super::validate_project_config_path_param(
+                    &raw,
+                    "mcp_config_path",
+                    Some(repo_root_path),
+                )
+                .map_err(map_core_err)?;
+                if norm.is_empty() { None } else { Some(norm) }
+            }
+            None => None,
+        };
+        let validated_param_skills = match params.skills_paths {
+            Some(paths) => {
+                let mut out = Vec::with_capacity(paths.len());
+                for raw in paths {
+                    let norm = super::validate_project_config_path_param(
+                        &raw,
+                        "skills_paths",
+                        Some(repo_root_path),
+                    )
+                    .map_err(map_core_err)?;
+                    if !norm.is_empty() {
+                        out.push(norm);
+                    }
+                }
+                Some(out)
+            }
+            None => None,
+        };
+
+        let mcp_config_path = validated_param_mcp.or(effective_cfg.mcp_config_path);
+        let skills_paths = validated_param_skills.unwrap_or(effective_cfg.skills_paths);
 
         let record = self
             .project_store
@@ -206,7 +268,46 @@ impl DaemonState {
         } else {
             None
         };
-        let mcp_changed = params.mcp_config_path.is_some();
+        let effective_repo_for_paths = match params.repo_path.as_deref() {
+            Some(rp) => Some(std::path::PathBuf::from(rp)),
+            None => store
+                .get(params.slug.as_str())
+                .await
+                .ok()
+                .map(|r| std::path::PathBuf::from(r.repo_path)),
+        };
+        let validated_mcp_update = match params.mcp_config_path {
+            Some(Some(raw)) => {
+                let norm = super::validate_project_config_path_param(
+                    &raw,
+                    "mcp_config_path",
+                    effective_repo_for_paths.as_deref(),
+                )
+                .map_err(map_core_err)?;
+                Some(if norm.is_empty() { None } else { Some(norm) })
+            }
+            Some(None) => Some(None),
+            None => None,
+        };
+        let validated_skills_update = match params.skills_paths {
+            Some(paths) => {
+                let mut out = Vec::with_capacity(paths.len());
+                for raw in paths {
+                    let norm = super::validate_project_config_path_param(
+                        &raw,
+                        "skills_paths",
+                        effective_repo_for_paths.as_deref(),
+                    )
+                    .map_err(map_core_err)?;
+                    if !norm.is_empty() {
+                        out.push(norm);
+                    }
+                }
+                Some(out)
+            }
+            None => None,
+        };
+        let mcp_changed = validated_mcp_update.is_some();
         let record = store
             .update(
                 params.slug.as_str(),
@@ -216,8 +317,8 @@ impl DaemonState {
                     canonical_git_remote: params.canonical_git_remote,
                     default_model,
                     token_budget: resolved_budget,
-                    mcp_config_path: params.mcp_config_path,
-                    skills_paths: params.skills_paths,
+                    mcp_config_path: validated_mcp_update,
+                    skills_paths: validated_skills_update,
                     reflection_policy: params.reflection_policy,
                     direnv_mode: params.direnv_mode,
                 },

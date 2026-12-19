@@ -1616,6 +1616,9 @@ pub enum ProjectCommands {
         /// Project-scoped automatic `direnv` mode (`auto`, `on`, or `off`).
         #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
         direnv: Option<DirenvMode>,
+        /// Explicitly trust repository-local `workspace.setup` hooks and `skills.paths` in `epsilon.toml`.
+        #[arg(long)]
+        trust_repo_config: bool,
     },
     /// Create a new Project boundary (`<home>/projects/<slug>/project.json`).
     Create {
@@ -1654,6 +1657,9 @@ pub enum ProjectCommands {
         /// Project-scoped automatic `direnv` mode (`auto`, `on`, or `off`).
         #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
         direnv: Option<DirenvMode>,
+        /// Explicitly trust repository-local `workspace.setup` hooks and `skills.paths` in `epsilon.toml`.
+        #[arg(long)]
+        trust_repo_config: bool,
     },
     /// Update fields on an existing Project record.
     Update {

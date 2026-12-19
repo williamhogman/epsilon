@@ -1711,11 +1711,7 @@ async fn install_launchd_service(
 }
 
 fn extract_info_default_model(info: &Value) -> Option<String> {
-    info.get("default_model").and_then(|v| {
-        v.as_str()
-            .or_else(|| v.get("model").and_then(Value::as_str))
-            .map(str::to_owned)
-    })
+    super::daemon::extract_daemon_default_model(info)
 }
 
 async fn install_systemd_service(

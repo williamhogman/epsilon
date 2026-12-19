@@ -154,10 +154,16 @@ pub fn merge_daemon_env_contents(
             if !trimmed.is_empty()
                 && !trimmed.starts_with('#')
                 && let Some((lhs, _)) = candidate.split_once('=')
-                && let Some(new_val) = remaining.remove(lhs.trim())
             {
-                out_lines.push(format!("{}={}", lhs.trim(), format_env_value(&new_val)));
-                continue;
+                let key = lhs.trim();
+                if updates.contains_key(key) {
+                    if let Some(new_val) = remaining.remove(key) {
+                        out_lines.push(format!("{key}={}", format_env_value(&new_val)));
+                    }
+                    // Drop any subsequent duplicate occurrences of an updated key so stale entries
+                    // cannot override the freshly written value.
+                    continue;
+                }
             }
             out_lines.push(line.to_owned());
         }
@@ -377,11 +383,34 @@ pub fn detect_repo_info(path: Option<&Path>) -> CliResult<DetectedRepoInfo> {
 }
 
 fn extract_default_model_str(info: &Value) -> Option<String> {
-    info.get("default_model").and_then(|v| {
-        v.as_str()
-            .or_else(|| v.get("model").and_then(Value::as_str))
-            .map(str::to_owned)
-    })
+    super::daemon::extract_daemon_default_model(info)
+}
+
+/// Strictly verify actual credential presence (never treating `EPSILON_MODEL` as auth),
+/// and require provider-specific credentials when `--provider` is explicitly specified.
+pub(crate) fn has_effective_provider_auth(
+    detected: &DetectedAuthSources,
+    env_updates: &BTreeMap<String, String>,
+    requested_provider: Option<SetupProvider>,
+) -> bool {
+    let has_key = |name: &str| {
+        env_updates.get(name).is_some_and(|v| !v.trim().is_empty())
+            || detected.daemon_env_keys.iter().any(|k| k == name)
+    };
+    let has_gemini = detected.env_gemini_api_key || has_key("GEMINI_API_KEY");
+    let has_openai = detected.env_openai_api_key || has_key("OPENAI_API_KEY");
+    let has_vertex = detected.env_vertex_adc
+        || detected.gcloud_adc_path.is_some()
+        || has_key("GOOGLE_APPLICATION_CREDENTIALS")
+        || has_key("GOOGLE_CLOUD_PROJECT")
+        || has_key("VERTEX_PROJECT");
+
+    match requested_provider {
+        Some(SetupProvider::Gemini) => has_gemini,
+        Some(SetupProvider::Openai) => has_openai,
+        Some(SetupProvider::Vertex) => has_vertex,
+        None => has_gemini || has_openai || has_vertex,
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -518,7 +547,7 @@ pub(super) async fn run_setup_command(
         }
     }
 
-    let have_auth = detected.any_configured() || !env_updates.is_empty();
+    let have_auth = has_effective_provider_auth(&detected, &env_updates, args.provider);
     if !have_auth && (args.non_interactive || !interactive) {
         let env_path = endpoints.home_dir.join("daemon.env");
         if args.json {
@@ -1244,8 +1273,9 @@ mod tests {
     }
 
     #[test]
-    fn merge_daemon_env_preserves_existing_keys_and_updates_atomically() {
-        let existing = "# comment\nEXISTING=keep\nGEMINI_API_KEY=old\n";
+    fn merge_daemon_env_preserves_existing_keys_and_deduplicates_updated_keys() {
+        let existing =
+            "# comment\nEXISTING=keep\nGEMINI_API_KEY=old1\nexport GEMINI_API_KEY=old2\n";
         let mut updates = BTreeMap::new();
         updates.insert("GEMINI_API_KEY".to_owned(), "new-value".to_owned());
         updates.insert("EPSILON_MODEL".to_owned(), "gemini-2.5-pro".to_owned());
@@ -1253,9 +1283,41 @@ mod tests {
         let merged = merge_daemon_env_contents(Some(existing), &updates).expect("merge");
         assert!(merged.contains("# comment"));
         assert!(merged.contains("EXISTING=keep"));
+        assert_eq!(merged.matches("GEMINI_API_KEY=").count(), 1);
         assert!(merged.contains("GEMINI_API_KEY=new-value"));
-        assert!(!merged.contains("GEMINI_API_KEY=old"));
+        assert!(!merged.contains("old1"));
+        assert!(!merged.contains("old2"));
         assert!(merged.contains("EPSILON_MODEL=gemini-2.5-pro"));
+    }
+
+    #[test]
+    fn setup_auth_guard_never_treats_model_flag_as_credentials_and_enforces_provider_match() {
+        let empty = DetectedAuthSources::default();
+        let mut only_model = BTreeMap::new();
+        only_model.insert("EPSILON_MODEL".to_owned(), "gpt-5".to_owned());
+        assert!(
+            !has_effective_provider_auth(&empty, &only_model, None),
+            "EPSILON_MODEL alone must never satisfy auth check"
+        );
+        assert!(
+            !has_effective_provider_auth(&empty, &only_model, Some(SetupProvider::Openai)),
+            "requested openai without OPENAI_API_KEY must fail closed"
+        );
+
+        let gemini_only = DetectedAuthSources {
+            env_gemini_api_key: true,
+            ..DetectedAuthSources::default()
+        };
+        assert!(has_effective_provider_auth(&gemini_only, &only_model, None));
+        assert!(has_effective_provider_auth(
+            &gemini_only,
+            &only_model,
+            Some(SetupProvider::Gemini)
+        ));
+        assert!(
+            !has_effective_provider_auth(&gemini_only, &only_model, Some(SetupProvider::Openai)),
+            "GEMINI_API_KEY must not satisfy explicit --provider openai"
+        );
     }
 
     #[cfg(unix)]
