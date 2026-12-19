@@ -635,5 +635,470 @@ struct UiModelLiveFFITests {
         #expect(voice.active == false)
         #expect(voice.phase.phase == "idle")
     }
+
+    @Test("Onboarding Stage 0-3 live Rust C-ABI roundtrip eliminates false-green offline/unpaired states")
+    func onboardingStage0Through3Roundtrip() throws {
+        // 1. Stage 0 macOS offline: healthy == false, emptyState.kind == "daemon_offline"
+        let macModel = try UiModelFFIBridge(capabilities: .macOS(), nowMs: 1_700_000_000_000)
+        _ = try macModel.applyWire(.object([
+            "input": .string("connection_changed"),
+            "status": .object([
+                "state": .string("disconnected"),
+                "reason": .string("daemon socket unreachable"),
+            ]),
+        ]))
+        let stage0Mac = try macModel.readOnboarding()
+        #expect(stage0Mac.healthy == false)
+        #expect(stage0Mac.daemonConnected == false)
+        #expect(stage0Mac.stage == "stage0_connection_health")
+        #expect(stage0Mac.emptyState.kind == "daemon_offline")
+        #expect(stage0Mac.offlineRecovery?.cliHint.contains("epsilon daemon") == true)
+
+        // 2. Stage 0 iOS unpaired: even if transport is connected with 0 paired peers,
+        //    devicePaired == false, healthy == false, emptyState.kind == "device_unpaired" (NEVER "All clear"!)
+        let iosModel = try UiModelFFIBridge(capabilities: .iOS(), nowMs: 1_700_000_000_000)
+        _ = try iosModel.applyWire(.object([
+            "input": .string("connection_changed"),
+            "status": .object(["state": .string("connected")]),
+        ]))
+        let stage0Ios = try iosModel.readOnboarding()
+        #expect(stage0Ios.devicePaired == false)
+        #expect(stage0Ios.healthy == false)
+        #expect(stage0Ios.emptyState.kind == "device_unpaired")
+        #expect(stage0Ios.emptyState.title != "All clear")
+
+        // 3. Stage 1 macOS provider setup: connect + daemon.info with model_configured == false
+        _ = try macModel.applyWire(.object([
+            "input": .string("connection_changed"),
+            "status": .object(["state": .string("connected")]),
+        ]))
+        let boot = try macModel.bootstrap()
+        let daemonInfoId = try #require(
+            boot.effects.first(where: { $0.effect == "rpc_call" && $0.method == "daemon.info" })?.id
+        )
+        _ = try macModel.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("response"),
+                "id": .uint(daemonInfoId),
+                "result": .object([
+                    "daemon_version": .string("0.1.0"),
+                    "protocol_version": .uint(1),
+                    "socket_path": .string("/tmp/epsilon.sock"),
+                    "home_dir": .string("/tmp/.epsilon"),
+                    "uptime_ms": .uint(1200),
+                    "projects_count": .uint(0),
+                    "swarms_count": .uint(0),
+                    "sessions_count": .uint(0),
+                    "model_configured": .bool(false),
+                    "env_file_path": .string("/tmp/.epsilon/daemon.env"),
+                    "env_file_loaded": .bool(false),
+                ]),
+            ]),
+        ]))
+        let stage1 = try macModel.readOnboarding()
+        #expect(stage1.healthy == true)
+        #expect(stage1.stage == "stage1_provider_setup")
+        #expect(stage1.emptyState.kind == "provider_not_configured")
+
+        // Dispatch configure_provider_keys -> emits daemon.configure_provider
+        let cfgUpd = try macModel.dispatchIntent(.object([
+            "intent": .string("configure_provider_keys"),
+            "gemini_api_key": .string("AIza-test-secret-never-persisted-in-view"),
+            "default_model": .string("gemini-2.5-pro"),
+        ]))
+        #expect(cfgUpd.dirty.contains(.onboarding))
+        let cfgId = try #require(
+            cfgUpd.effects.first(where: { $0.effect == "rpc_call" && $0.method == "daemon.configure_provider" })?.id
+        )
+        let cfgApplied = try macModel.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("response"),
+                "id": .uint(cfgId),
+                "result": .object([
+                    "default_model": .string("gemini-2.5-pro"),
+                    "default_provider": .string("gemini"),
+                    "model_configured": .bool(true),
+                    "gemini_configured": .bool(true),
+                    "openai_configured": .bool(false),
+                    "env_file_path": .string("/tmp/.epsilon/daemon.env"),
+                    "env_file_loaded": .bool(true),
+                ]),
+            ]),
+        ]))
+        #expect(cfgApplied.dirty.contains(.onboarding))
+        let stage2 = try macModel.readOnboarding()
+        #expect(stage2.readyForTurns == true)
+        #expect(stage2.stage == "stage2_first_workspace")
+
+        // Confirm raw API key NEVER leaks into OnboardingView JSON
+        let stage2JSON = try String(decoding: JSONEncoder().encode(stage2), as: UTF8.self)
+        #expect(!stage2JSON.contains("AIza-test-secret-never-persisted-in-view"))
+
+        // 4. Stage 2 register_first_project -> emits project.create -> advances to Stage 3
+        let regUpd = try macModel.dispatchIntent(.object([
+            "intent": .string("register_first_project"),
+            "slug": .string("demo"),
+            "repo_path": .string("/tmp/demo"),
+            "title": .string("Demo Workspace"),
+        ]))
+        let regId = try #require(
+            regUpd.effects.first(where: { $0.effect == "rpc_call" && $0.method == "project.create" })?.id
+        )
+        _ = try macModel.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("response"),
+                "id": .uint(regId),
+                "result": .object([
+                    "project": .object([
+                        "slug": .string("demo"),
+                        "title": .string("Demo Workspace"),
+                        "repo_path": .string("/tmp/demo"),
+                        "created_at_ms": .uint(1_700_000_000_000),
+                        "updated_at_ms": .uint(1_700_000_000_000),
+                    ]),
+                ]),
+            ]),
+        ]))
+        let stage3 = try macModel.readOnboarding()
+        #expect(stage3.stage == "stage3_pair_and_launch")
+
+        // 5. Stage 3 start_mobile_pairing_v3 -> poll -> cancel roundtrip
+        let startPair = try macModel.dispatchIntent(.object([
+            "intent": .string("start_mobile_pairing_v3"),
+            "label": .string("iPhone"),
+            "include_qr_svg": .bool(true),
+            "include_qr_utf8": .bool(false),
+        ]))
+        let startPairId = try #require(
+            startPair.effects.first(where: { $0.effect == "rpc_call" && $0.method == "mesh.pair.start" })?.id
+        )
+        _ = try macModel.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("response"),
+                "id": .uint(startPairId),
+                "result": .object([
+                    "session_id": .string("pair-sess-01"),
+                    "pairing_uri": .string("epsilon-pair://v3#testpayload"),
+                    "host_peer_id": .string(String(repeating: "a", count: 64)),
+                    "expires_at_ms": .uint(1_800_000_000_000),
+                    "state": .string("awaiting_join"),
+                ]),
+            ]),
+        ]))
+        let pairedView = try macModel.readOnboarding()
+        #expect(pairedView.pairing.sessionId == "pair-sess-01")
+        #expect(pairedView.pairing.pairingUri == "epsilon-pair://v3#testpayload")
+        #expect(pairedView.pairing.state == "awaiting_join")
+
+        let cancelPair = try macModel.dispatchIntent(.object([
+            "intent": .string("cancel_mobile_pairing_v3"),
+            "session_id": .string("pair-sess-01"),
+        ]))
+        #expect(cancelPair.dirty.contains(.onboarding))
+        let clearedView = try macModel.readOnboarding()
+        #expect(clearedView.pairing.sessionId == nil)
+        #expect(clearedView.pairing.pairingUri == nil)
+    }
+
+    @Test("IUI iui_set_state, iui_dispatch_event, and HTML sandbox opt-in roundtrip through live Rust C-ABI")
+    func iuiInteractiveAndHtmlSandboxRoundtrip() throws {
+        let model = try UiModelFFIBridge(capabilities: .macOS(), nowMs: 1_700_000_000_000)
+        let openUpd = try model.dispatchUiEvent(.object([
+            "type": .string("open_session"),
+            "session_id": .string("sess-iui-rt"),
+        ]))
+        let openId = try #require(
+            openUpd.effects.first(where: { $0.effect == "rpc_call" && $0.method == "session.open" })?.id
+        )
+
+        let assistantText = """
+        Here is your live dashboard:
+
+        :::ui id="counter" title="Counter"
+        ---js
+        const [count, setCount] = useState(1);
+        function bump() { setCount(count + 1); }
+        ---
+        <Card title="Counter">
+          <Metric label="Count" value={count} />
+          <Button label="+" onClick={bump} />
+        </Card>
+        :::
+
+        :::ui html title="Preview"
+        <div>Static preview</div>
+        :::
+        """
+
+        let applied = try model.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("response"),
+                "id": .uint(openId),
+                "result": .object([
+                    "session": .object([
+                        "session_id": .string("sess-iui-rt"),
+                        "title": .string("IUI Roundtrip"),
+                        "workspace_path": .string("/tmp"),
+                        "state": .string("idle"),
+                    ]),
+                    "entries": .array([
+                        .object([
+                            "id": .string("m-iui-1"),
+                            "ts_ms": .uint(1_700_000_001_000),
+                            "kind": .object([
+                                "type": .string("assistant_turn"),
+                                "parts": .array([
+                                    .object(["kind": .string("text"), "text": .string(assistantText)]),
+                                ]),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ]))
+        #expect(applied.dirty.contains(.iui))
+
+        var iui = try model.readIui()
+        #expect(iui.blocks.count == 2)
+        let counterBlock = try #require(iui.blocks.first(where: { $0.blockIndex == 0 }))
+        let htmlBlock = try #require(iui.blocks.first(where: { $0.blockIndex == 1 }))
+        #expect(counterBlock.blockId == "msg:m-iui-1:b0")
+        #expect(htmlBlock.tier == 3)
+        #expect(htmlBlock.htmlSandboxOptedIn == false)
+
+        // 1. iui_set_state -> count = 42
+        let setUpd = try model.dispatchIntent(.object([
+            "intent": .string("iui_set_state"),
+            "block_id": .string(counterBlock.blockId),
+            "key": .string("count"),
+            "value": .int(42),
+        ]))
+        #expect(setUpd.dirty.contains(.iui))
+        iui = try model.readIui()
+        let afterSet = try #require(iui.blocks.first(where: { $0.blockId == counterBlock.blockId }))
+        #expect(afterSet.fallbackMarkdown.contains("42"))
+
+        // 2. iui_dispatch_event -> bump() increments 42 -> 43
+        let evUpd = try model.dispatchIntent(.object([
+            "intent": .string("iui_dispatch_event"),
+            "block_id": .string(counterBlock.blockId),
+            "handler_name": .string("bump"),
+        ]))
+        #expect(evUpd.dirty.contains(.iui))
+        iui = try model.readIui()
+        let afterBump = try #require(iui.blocks.first(where: { $0.blockId == counterBlock.blockId }))
+        #expect(afterBump.fallbackMarkdown.contains("43"))
+
+        // 3. Explicit per-block HTML sandbox opt-in toggle
+        let optInUpd = try model.dispatchIntent(.object([
+            "intent": .string("iui_set_html_sandbox_opt_in"),
+            "block_id": .string(htmlBlock.blockId),
+            "opted_in": .bool(true),
+        ]))
+        #expect(optInUpd.dirty.contains(.iui))
+        iui = try model.readIui()
+        let afterOptIn = try #require(iui.blocks.first(where: { $0.blockId == htmlBlock.blockId }))
+        #expect(afterOptIn.htmlSandboxOptedIn == true)
+
+        // 4. Prose deduplicator strips raw :::ui fences while preserving fenced code blocks
+        let mixed = "Intro\n\n```md\n:::ui\n<Text value=\"example\" />\n:::\n```\n\n:::ui\n<Metric label=\"X\" value=\"1\" />\n:::\n\nOutro"
+        let stripped = IuiProseDeduplicator.stripIuiFences(from: mixed)
+        #expect(stripped.contains("Intro"))
+        #expect(stripped.contains("Outro"))
+        #expect(stripped.contains("<Text value=\"example\" />"))
+        #expect(!stripped.contains("<Metric label=\"X\" value=\"1\" />"))
+    }
+
+    @Test("epsilon_mobile_mesh_parse_pairing_uri_v3 validates v3 preview without secret leak and rejects v1/?query")
+    func pairingUriV3ValidationAndZeroSecretLeak() throws {
+        let hostPeerId = String(repeating: "ab", count: 32)
+        let sessionId = String(repeating: "cd", count: 16)
+        let secret = "deadbeefcafebabe0123456789abcdefdeadbeefcafebabe0123456789abcdef"
+        let expiresAtMs: UInt64 = 1_900_000_000_000
+
+        let payloadObj: [String: JSONValue] = [
+            "v": .uint(3),
+            "host_peer_id": .string(hostPeerId),
+            "direct_addrs": .array([.string("192.168.1.42:4433")]),
+            "session_id": .string(sessionId),
+            "ephemeral_secret": .string(secret),
+            "expires_at_ms": .uint(expiresAtMs),
+            "node_label": .string("Mac Studio"),
+        ]
+        let payloadJSON = try JSONValue.object(payloadObj).jsonString()
+        let b64url = Data(payloadJSON.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let validUri = "epsilon-pair://v3#\(b64url)"
+
+        // 1. Valid v3 URI parses cleanly and omits `ephemeral_secret`
+        let preview = try PairingUriV3Bridge.parse(validUri)
+        #expect(preview.hostPeerId == hostPeerId)
+        #expect(preview.nodeLabel == "Mac Studio")
+        #expect(preview.sessionId == sessionId)
+        #expect(preview.directAddrs == ["192.168.1.42:4433"])
+        #expect(preview.expiresAtMs == expiresAtMs)
+
+        let previewEncoded = try String(decoding: JSONEncoder().encode(preview), as: UTF8.self)
+        #expect(!previewEncoded.contains(secret))
+
+        // 2. Legacy epsilon-pair://v1# MUST be rejected fail-closed
+        do {
+            _ = try PairingUriV3Bridge.parse("epsilon-pair://v1#\(b64url)")
+            Issue.record("Expected v1 pairing URI to be rejected")
+        } catch let err as UiModelFFIError {
+            if case .nativeError(_, let msg) = err {
+                #expect(!msg.contains(secret))
+            } else {
+                Issue.record("Expected nativeError for v1 URI, got \(err)")
+            }
+        }
+
+        // 3. ?query parameter MUST be rejected fail-closed
+        do {
+            _ = try PairingUriV3Bridge.parse("epsilon-pair://v3?leak=1#\(b64url)")
+            Issue.record("Expected ?query pairing URI to be rejected")
+        } catch let err as UiModelFFIError {
+            if case .nativeError(_, let msg) = err {
+                #expect(!msg.contains(secret))
+            } else {
+                Issue.record("Expected nativeError for ?query URI, got \(err)")
+            }
+        }
+
+        // 4. MeshPairingV3JoinResultDTO builds valid version-2 Keychain credentials JSON
+        let joinResult = MeshPairingV3JoinResultDTO(
+            hostPeerId: hostPeerId,
+            sasCode: "482-910",
+            meshCaPublicKeyHex: String(repeating: "11", count: 32),
+            issuedCert: .object(["claims": .object(["cert_id": .string("c-owner")])]),
+            hostPeer: .object([
+                "peer_id": .string(hostPeerId),
+                "label": .string("Mac Studio"),
+                "trust_tier": .string("trusted_mesh_host"),
+                "direct_addrs": .array([.string("192.168.1.42:4433")]),
+                "cert": .object(["claims": .object(["cert_id": .string("c-host")])]),
+                "paired_at_ms": .uint(1_700_000_000_000),
+            ]),
+            rendezvousUrl: nil,
+            rendezvousKeyHex: nil
+        )
+        let credsJSON = try joinResult.buildMeshOwnerCredentialsV2JSON()
+        let parsedCreds = try JSONDecoder().decode(JSONValue.self, from: Data(credsJSON.utf8))
+        #expect(parsedCreds["version"]?.intValue == 2)
+        #expect(parsedCreds["known_peers"]?.arrayValue?.count == 1)
+    }
+
+    @Test("iOS UiModelFFIBridge transitions unpaired -> paired+disconnected -> paired+connected -> unpaired without false-green")
+    func iosOnboardingPairingAndAggregateConnectionTransitions() throws {
+        let model = try UiModelFFIBridge(capabilities: .iOS())
+        let peerId = String(repeating: "ab", count: 32)
+
+        // Helper matching CompanionStore.syncPairedPeersToUiModel
+        func feedMeshList(peers: [JSONValue], clearGateway: Bool = false) throws {
+            let reqUpd = try model.dispatchUiEvent(.object([
+                "type": .string("refresh_gateway"),
+                "refresh_remote": .bool(false),
+            ]))
+            let meshListId = try #require(
+                reqUpd.effects.first(where: { $0.effect == "rpc_call" && $0.method == "mesh.list" })?.id
+            )
+            _ = try model.applyWire(.object([
+                "input": .string("server_frame"),
+                "frame": .object([
+                    "frame": .string("response"),
+                    "id": .uint(meshListId),
+                    "result": .object(["peers": .array(peers)]),
+                ]),
+            ]))
+            if clearGateway,
+               let gwId = reqUpd.effects.first(where: { $0.effect == "rpc_call" && $0.method == "mesh.gateway.snapshot" })?.id
+            {
+                _ = try model.applyWire(.object([
+                    "input": .string("server_frame"),
+                    "frame": .object([
+                        "frame": .string("response"),
+                        "id": .uint(gwId),
+                        "result": .object([
+                            "local_peer_id": .string("local"),
+                            "nodes": .array([]),
+                        ]),
+                    ]),
+                ]))
+            }
+        }
+
+        // 1. Unpaired: devicePaired == false, healthy == false, emptyState.kind == "device_unpaired"
+        _ = try model.applyWire(.object([
+            "input": .string("connection_changed"),
+            "status": .object(["state": .string("connected")]),
+        ]))
+        let unpaired = try model.readOnboarding()
+        #expect(unpaired.devicePaired == false)
+        #expect(unpaired.healthy == false)
+        #expect(unpaired.emptyState.kind == "device_unpaired")
+        #expect(unpaired.emptyState.title != "All clear")
+
+        // 2. Paired + disconnected: feed mesh.list peer record + aggregate disconnected status
+        let peerRecord: JSONValue = .object([
+            "peer_id": .string(peerId),
+            "label": .string("Mac Studio"),
+            "trust_tier": .string("owner_device"),
+            "can_enroll_ephemeral": .bool(false),
+            "cert": .object([
+                "claims": .object([
+                    "cert_id": .string("keychain-\(peerId)"),
+                    "peer_id": .string(peerId),
+                    "label": .string("Mac Studio"),
+                    "trust_tier": .string("owner_device"),
+                    "issued_at_ms": .uint(1_700_000_000_000),
+                    "expires_at_ms": .uint(1_900_000_000_000),
+                ]),
+                "issuer_public_key_hex": .string(""),
+                "signature_hex": .string(""),
+            ]),
+            "direct_addrs": .array([.string("192.168.1.42:4433")]),
+            "revoked": .bool(false),
+            "paired_at_ms": .uint(1_700_000_000_000),
+        ])
+        try feedMeshList(peers: [peerRecord])
+        _ = try model.applyWire(.object([
+            "input": .string("connection_changed"),
+            "status": .object([
+                "state": .string("disconnected"),
+                "reason": .string("paired mesh node offline"),
+            ]),
+        ]))
+        let pairedOffline = try model.readOnboarding()
+        #expect(pairedOffline.devicePaired == true)
+        #expect(pairedOffline.healthy == false)
+        #expect(pairedOffline.emptyState.kind == "daemon_offline")
+        #expect(pairedOffline.emptyState.title != "All clear")
+
+        // 3. Paired + connected: aggregate connection_changed -> connected (peer_id omitted)
+        _ = try model.applyWire(.object([
+            "input": .string("connection_changed"),
+            "status": .object(["state": .string("connected")]),
+        ]))
+        let pairedConnected = try model.readOnboarding()
+        #expect(pairedConnected.devicePaired == true)
+        #expect(pairedConnected.healthy == true)
+        #expect(pairedConnected.emptyState.kind != "daemon_offline")
+        #expect(pairedConnected.emptyState.kind != "device_unpaired")
+
+        // 4. Unpair revert: empty mesh.list + empty gateway snapshot -> devicePaired == false, healthy == false
+        try feedMeshList(peers: [], clearGateway: true)
+        let afterUnpair = try model.readOnboarding()
+        #expect(afterUnpair.devicePaired == false)
+        #expect(afterUnpair.healthy == false)
+        #expect(afterUnpair.emptyState.kind == "device_unpaired")
+    }
 }
 #endif

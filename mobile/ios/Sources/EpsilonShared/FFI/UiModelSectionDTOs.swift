@@ -1641,3 +1641,104 @@ public struct OnboardingViewDTO: Sendable, Codable, Equatable {
         case starterActions = "starter_actions"
     }
 }
+
+// MARK: - 20. Pairing v3 Safe Preview & Join Result (`epsilon-pair://v3#...`)
+
+/// Safe non-secret preview returned by `epsilon_mobile_mesh_parse_pairing_uri_v3`.
+/// Strictly omits `ephemeral_secret` and the raw `#fragment` URI.
+public struct MeshPairingV3PreviewDTO: Sendable, Codable, Equatable {
+    public let hostPeerId: String
+    public let nodeLabel: String?
+    public let sessionId: String
+    public let directAddrs: [String]
+    public let relayUrl: String?
+    public let expiresAtMs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case hostPeerId = "host_peer_id"
+        case nodeLabel = "node_label"
+        case sessionId = "session_id"
+        case directAddrs = "direct_addrs"
+        case relayUrl = "relay_url"
+        case expiresAtMs = "expires_at_ms"
+    }
+
+    public init(
+        hostPeerId: String,
+        nodeLabel: String? = nil,
+        sessionId: String,
+        directAddrs: [String] = [],
+        relayUrl: String? = nil,
+        expiresAtMs: UInt64
+    ) {
+        self.hostPeerId = hostPeerId
+        self.nodeLabel = nodeLabel
+        self.sessionId = sessionId
+        self.directAddrs = directAddrs
+        self.relayUrl = relayUrl
+        self.expiresAtMs = expiresAtMs
+    }
+}
+
+/// Verified credential bundle returned by `epsilon_mobile_mesh_pair_v3_join`.
+public struct MeshPairingV3JoinResultDTO: Sendable, Codable, Equatable {
+    public let hostPeerId: String
+    public let sasCode: String
+    public let meshCaPublicKeyHex: String
+    public let issuedCert: JSONValue
+    public let hostPeer: JSONValue
+    public let rendezvousUrl: String?
+    public let rendezvousKeyHex: String?
+
+    enum CodingKeys: String, CodingKey {
+        case hostPeerId = "host_peer_id"
+        case sasCode = "sas_code"
+        case meshCaPublicKeyHex = "mesh_ca_public_key_hex"
+        case issuedCert = "issued_cert"
+        case hostPeer = "host_peer"
+        case rendezvousUrl = "rendezvous_url"
+        case rendezvousKeyHex = "rendezvous_key_hex"
+    }
+
+    /// Convert the verified v3 join bundle into Keychain-ready `MeshOwnerCredentialsV2` JSON
+    /// accepted by `epsilon_mobile_mesh_apply_credentials`.
+    public func buildMeshOwnerCredentialsV2JSON() throws -> String {
+        guard let hostObj = hostPeer.objectValue,
+              let peerId = hostObj["peer_id"]?.stringValue,
+              let cert = hostObj["cert"]
+        else {
+            throw UiModelFFIError.encodingFailed(context: "MeshOwnerCredentialsV2")
+        }
+
+        let label = hostObj["label"]?.stringValue ?? hostPeerId
+        let trustTier = hostObj["trust_tier"] ?? .string("trusted_mesh_host")
+        let directAddrs = hostObj["direct_addrs"] ?? .array([])
+        let endpointEpochMs = hostObj["paired_at_ms"] ?? .uint(0)
+
+        var peerEntry: [String: JSONValue] = [
+            "peer_id": .string(peerId),
+            "label": .string(label),
+            "trust_tier": trustTier,
+            "direct_addrs": directAddrs,
+            "cert": cert,
+            "endpoint_epoch_ms": endpointEpochMs,
+        ]
+        if let relay = hostObj["relay_url"], relay != .null {
+            peerEntry["relay_url"] = relay
+        }
+
+        var creds: [String: JSONValue] = [
+            "version": .uint(2),
+            "mesh_ca_public_key_hex": .string(meshCaPublicKeyHex),
+            "owner_node_cert": issuedCert,
+            "known_peers": .array([.object(peerEntry)]),
+        ]
+        if let rendezvousUrl, !rendezvousUrl.isEmpty {
+            creds["rendezvous_url"] = .string(rendezvousUrl)
+        }
+        if let rendezvousKeyHex, !rendezvousKeyHex.isEmpty {
+            creds["rendezvous_key_hex"] = .string(rendezvousKeyHex)
+        }
+        return try JSONValue.object(creds).jsonString()
+    }
+}

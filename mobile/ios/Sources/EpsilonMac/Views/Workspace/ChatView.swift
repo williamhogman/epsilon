@@ -94,6 +94,7 @@ struct ChatView: View {
             || !store.streamingThoughtText.isEmpty
             || !store.streamingAssistantText.isEmpty
             || !snapshot.unpairedLiveBashKeys.isEmpty
+            || !store.streamingIuiBlocks.isEmpty
     }
 
     var body: some View {
@@ -222,7 +223,9 @@ struct ChatView: View {
                                     liveBashOutputs: store.liveBashOutputs,
                                     isSessionStreaming: store.isSessionStreaming,
                                     isLatestAssistantTurn: item.id == snapshot.latestAssistantTurnId,
-                                    assistantLabel: assistantLabel
+                                    assistantLabel: assistantLabel,
+                                    iuiBlocks: store.iuiBlocks(forMessageId: item.id),
+                                    iuiCallbacks: store.iuiInteractionCallbacks
                                 )
                                 .id(item.id)
                             }
@@ -234,7 +237,9 @@ struct ChatView: View {
                                     assistantText: store.streamingAssistantText,
                                     unpairedLiveBashKeys: snapshot.unpairedLiveBashKeys,
                                     liveBashOutputs: store.liveBashOutputs,
-                                    isStreaming: store.isSessionStreaming
+                                    isStreaming: store.isSessionStreaming,
+                                    streamingIuiBlocks: store.streamingIuiBlocks,
+                                    iuiCallbacks: store.iuiInteractionCallbacks
                                 )
                                 .id("chat-live-draft")
                             }
@@ -375,28 +380,45 @@ struct ChatView: View {
         }
     }
 
+    @ViewBuilder
     private var emptyStateView: some View {
-        VStack(spacing: Theme.Spacing.md) {
-            Image(systemName: store.selection == .chiefOfStaff ? "sparkles" : "bubble.left.and.bubble.right")
-                .font(.system(size: 32, weight: .light))
-                .foregroundStyle(Theme.textMuted)
+        if store.selection == .chiefOfStaff,
+           let onboarding = store.onboardingView,
+           (!onboarding.healthy || onboarding.emptyState.kind == "daemon_offline" || onboarding.visible)
+        {
+            ScrollView {
+                OnboardingStageView(
+                    onboarding: onboarding,
+                    isCompactIOS: false,
+                    callbacks: store.onboardingCallbacks
+                )
+                .padding(Theme.Spacing.xl)
+                .frame(maxWidth: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: Theme.Spacing.md) {
+                Image(systemName: store.selection == .chiefOfStaff ? "sparkles" : "bubble.left.and.bubble.right")
+                    .font(.system(size: 32, weight: .light))
+                    .foregroundStyle(Theme.textMuted)
 
-            Text(store.selection == .chiefOfStaff ? "Chief of Staff" : headerTitle)
-                .font(.headline)
-                .foregroundStyle(Theme.textPrimary)
+                Text(store.selection == .chiefOfStaff ? "Chief of Staff" : headerTitle)
+                    .font(.headline)
+                    .foregroundStyle(Theme.textPrimary)
 
-            Text(
-                store.isActiveSessionWritable
-                    ? "Send a prompt below to start or continue this session."
-                    : "No messages loaded yet for this read-only session."
-            )
-            .font(.callout)
-            .foregroundStyle(Theme.textSecondary)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 360)
+                Text(
+                    store.isActiveSessionWritable
+                        ? "Send a prompt below to start or continue this session."
+                        : "No messages loaded yet for this read-only session."
+                )
+                .font(.callout)
+                .foregroundStyle(Theme.textSecondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+            }
+            .padding(Theme.Spacing.xl)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(Theme.Spacing.xl)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func jumpToLatestButton(action: @escaping () -> Void) -> some View {

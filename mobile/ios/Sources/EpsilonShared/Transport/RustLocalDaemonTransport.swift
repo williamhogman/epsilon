@@ -205,7 +205,11 @@ public actor RustLocalDaemonTransport: EpsilonTransport {
             let expanded = (epsHome as NSString).expandingTildeInPath
             return (expanded as NSString).appendingPathComponent("daemon.sock")
         }
+        #if os(macOS)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        #else
+        let home = NSHomeDirectory()
+        #endif
         return (home as NSString).appendingPathComponent(".epsilon/daemon.sock")
     }
 

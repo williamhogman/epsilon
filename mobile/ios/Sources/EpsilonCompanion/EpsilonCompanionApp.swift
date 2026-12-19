@@ -16,6 +16,9 @@ struct EpsilonCompanionApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     store.handleScenePhase(phase)
                 }
+                .onOpenURL { url in
+                    store.handleIncomingPairingURL(url)
+                }
         }
     }
 }

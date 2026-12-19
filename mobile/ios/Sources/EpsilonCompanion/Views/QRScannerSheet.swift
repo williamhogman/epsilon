@@ -85,7 +85,7 @@ struct QRScannerSheet: View {
             }
             .frame(maxWidth: .infinity, maxHeight: 380)
 
-            Text("Point your camera at the pairing QR code displayed by your Epsilon daemon.")
+            Text("Point your camera at the epsilon-pair://v3# QR code displayed by Epsilon on your Mac (offline v2# codes are also supported).")
                 .font(.subheadline)
                 .foregroundStyle(Theme.textSecondary)
                 .multilineTextAlignment(.center)

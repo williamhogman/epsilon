@@ -2179,6 +2179,45 @@ final class EpsilonMeshFFI: @unchecked Sendable {
         }
     }
 
+    /// Fail-closed validation & safe preview of `#fragment`-only `epsilon-pair://v3#<base64url>`
+    /// URIs via `epsilon_mobile_mesh_parse_pairing_uri_v3` (never echoes `ephemeral_secret`).
+    static func parsePairingUriV3(_ uri: String) async throws -> MeshPairingV3PreviewDTO {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let ptr = uri.withCString { cURI in
+                        epsilon_mobile_mesh_parse_pairing_uri_v3(cURI)
+                    }
+                    let preview: MeshPairingV3PreviewDTO = try Self.consumeJSON(
+                        ptr,
+                        function: "epsilon_mobile_mesh_parse_pairing_uri_v3"
+                    )
+                    continuation.resume(returning: preview)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Execute the 1-way ephemeral v3 pairing handshake over QUIC `/epsilon/pair/1` (`ALPN_PAIR_V1`).
+    func pairV3Join(
+        uri: String,
+        deviceLabel: String? = nil,
+        timeoutMs: UInt64 = 120_000
+    ) async throws -> MeshPairingV3JoinResultDTO {
+        try await runWithHandle("epsilon_mobile_mesh_pair_v3_join") { h in
+            uri.withCString { cURI in
+                if let label = deviceLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+                    return label.withCString { cLabel in
+                        epsilon_mobile_mesh_pair_v3_join(h, cURI, cLabel, timeoutMs)
+                    }
+                }
+                return epsilon_mobile_mesh_pair_v3_join(h, cURI, nil, timeoutMs)
+            }
+        }
+    }
+
     // MARK: - Credentials & Lifecycle
 
     func applyCredentials(_ credsJSON: String) async throws -> MeshIdentitySummary {

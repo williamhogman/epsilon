@@ -140,7 +140,40 @@ struct MenuBarContentView: View {
             .padding(.horizontal, Theme.Spacing.xs)
             .padding(.bottom, 2)
 
-            if topPendingItems.isEmpty {
+            if !(store.onboardingView?.healthy ?? store.connectionState.isConnected)
+                || store.onboardingView?.emptyState.kind == "daemon_offline"
+            {
+                HStack(spacing: Theme.Spacing.sm) {
+                    Image(systemName: "bolt.slash.circle")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(Theme.statusWarn)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(store.onboardingView?.emptyState.title ?? "Daemon offline")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text(store.onboardingView?.offlineRecovery?.cliHint ?? "Run epsilon daemon")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(Theme.textMuted)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    Button("Reconnect") {
+                        Task { await store.reconnectDaemon() }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.accent)
+                }
+                .padding(.horizontal, Theme.Spacing.sm)
+                .padding(.vertical, Theme.Spacing.sm)
+                .epsilonSurface(
+                    fill: Theme.statusWarnSoft,
+                    cornerRadius: Theme.Radius.row,
+                    borderColor: Theme.statusWarn.opacity(0.3)
+                )
+            } else if topPendingItems.isEmpty {
                 HStack(spacing: Theme.Spacing.sm) {
                     Image(systemName: "checkmark.circle")
                         .font(.callout.weight(.medium))

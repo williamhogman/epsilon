@@ -6,6 +6,14 @@ struct MainSplitView: View {
     @Binding var isCommandPalettePresented: Bool
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var isOnboardingSheetPresented: Bool = false
+
+    private var isOfflineOrUnhealthy: Bool {
+        if let onboarding = store.onboardingView {
+            return !onboarding.healthy || onboarding.emptyState.kind == "daemon_offline"
+        }
+        return !store.connectionState.isConnected
+    }
 
     private var connectionTooltip: String {
         switch store.connectionState {
@@ -60,11 +68,41 @@ struct MainSplitView: View {
         .background(Theme.bgCanvas)
         .toolbar {
             ToolbarItem(placement: .status) {
-                ConnectionStatusPill(state: store.connectionState)
-                    .help(connectionTooltip)
+                HStack(spacing: Theme.Spacing.xs) {
+                    ConnectionStatusPill(state: store.connectionState)
+                        .help(connectionTooltip)
+
+                    if isOfflineOrUnhealthy {
+                        Button {
+                            Task { await store.reconnectDaemon() }
+                        } label: {
+                            Label("Reconnect", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.statusWarn)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+                        .epsilonCapsule(fill: Theme.statusWarnSoft, borderColor: Theme.statusWarn.opacity(0.35))
+                        .help("Reconnect to local epsilon daemon")
+                    }
+                }
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
+                if store.onboardingView != nil {
+                    Button {
+                        store.reopenOnboarding()
+                        isOnboardingSheetPresented = true
+                    } label: {
+                        Image(systemName: "qrcode")
+                            .foregroundStyle(Theme.textSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Setup & Pair Mobile QR (v3)")
+                }
                 Button {
                     withAnimation(.easeOut(duration: 0.16)) {
                         isCommandPalettePresented.toggle()
@@ -126,6 +164,38 @@ struct MainSplitView: View {
             }
         }
         .animation(.easeOut(duration: 0.16), value: isCommandPalettePresented)
+        .sheet(isPresented: $isOnboardingSheetPresented) {
+            if let onboarding = store.onboardingView {
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("Setup & Mobile Pairing")
+                            .font(.headline)
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer()
+                        Button("Done") {
+                            isOnboardingSheetPresented = false
+                        }
+                        .keyboardShortcut(.cancelAction)
+                    }
+                    .padding(.horizontal, Theme.Spacing.lg)
+                    .padding(.vertical, Theme.Spacing.md)
+                    .background(Theme.bgSurface)
+
+                    HairlineDivider()
+
+                    ScrollView {
+                        OnboardingStageView(
+                            onboarding: onboarding,
+                            isCompactIOS: false,
+                            callbacks: store.onboardingCallbacks
+                        )
+                        .padding(Theme.Spacing.lg)
+                    }
+                }
+                .frame(minWidth: 580, idealWidth: 660, minHeight: 420, idealHeight: 540)
+                .background(Theme.bgCanvas)
+            }
+        }
     }
 
     private var commandPaletteOverlay: some View {

@@ -175,12 +175,17 @@ struct ChiefOfStaffView: View {
                         if thread.committedMessages.isEmpty
                             && thread.offlineNotes.isEmpty
                             && !thread.streaming.hasVisibleContent
+                            && store.streamingIuiBlocks.isEmpty
                         {
                             emptyConversationState
                         } else {
                             ForEach(thread.committedMessages) { message in
-                                CommittedMessageBubble(message: message)
-                                    .id(message.id)
+                                CommittedMessageBubble(
+                                    message: message,
+                                    iuiBlocks: store.iuiBlocks(forMessageId: message.id),
+                                    iuiCallbacks: store.iuiInteractionCallbacks
+                                )
+                                .id(message.id)
                             }
 
                             ForEach(thread.offlineNotes) { note in
@@ -190,7 +195,9 @@ struct ChiefOfStaffView: View {
 
                             StreamingBubbleView(
                                 streaming: thread.streaming,
-                                senderLabel: target.displayTitle
+                                senderLabel: target.displayTitle,
+                                streamingIuiBlocks: store.streamingIuiBlocks,
+                                iuiCallbacks: store.iuiInteractionCallbacks
                             )
                             .id("streaming-active-bubble")
 
@@ -348,6 +355,8 @@ struct ChiefOfStaffView: View {
 
 private struct CommittedMessageBubble: View {
     let message: ChatMessage
+    var iuiBlocks: [IuiBlockViewDTO] = []
+    var iuiCallbacks: IuiInteractionCallbacks = .noop
 
     private var isUser: Bool {
         message.role == .user
@@ -371,18 +380,39 @@ private struct CommittedMessageBubble: View {
                 }
             }
 
-            Text(message.renderedMarkdown)
-                .font(.body)
-                .foregroundStyle(isUser ? Theme.accentText : Theme.textPrimary)
-                .textSelection(.enabled)
-                .padding(.horizontal, Theme.Spacing.md)
-                .padding(.vertical, 10)
-                .background(isUser ? Theme.accentSolid : Theme.bgSurface)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                        .strokeBorder(isUser ? Color.clear : Theme.borderSubtle, lineWidth: 0.5)
-                )
+            if iuiBlocks.isEmpty || isUser {
+                Text(message.renderedMarkdown)
+                    .font(.body)
+                    .foregroundStyle(isUser ? Theme.accentText : Theme.textPrimary)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, Theme.Spacing.md)
+                    .padding(.vertical, 10)
+                    .background(isUser ? Theme.accentSolid : Theme.bgSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+                            .strokeBorder(isUser ? Color.clear : Theme.borderSubtle, lineWidth: 0.5)
+                    )
+            } else {
+                let prose = IuiProseDeduplicator.stripIuiFences(from: message.rawText)
+                if !prose.isEmpty {
+                    CalmFormat.markdownText(prose)
+                        .font(.body)
+                        .foregroundStyle(Theme.textPrimary)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, Theme.Spacing.md)
+                        .padding(.vertical, 10)
+                        .background(Theme.bgSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+                                .strokeBorder(Theme.borderSubtle, lineWidth: 0.5)
+                        )
+                }
+                ForEach(iuiBlocks) { block in
+                    EpsilonIuiView(block: block, callbacks: iuiCallbacks)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     }
@@ -431,29 +461,46 @@ private struct OfflineNoteBubbleView: View {
 private struct StreamingBubbleView: View {
     var streaming: StreamingTurnBuffer
     let senderLabel: String
+    var streamingIuiBlocks: [IuiBlockViewDTO] = []
+    var iuiCallbacks: IuiInteractionCallbacks = .noop
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var cursorVisible = true
 
     var body: some View {
-        if streaming.hasVisibleContent && !streaming.displayedText.isEmpty {
+        if (streaming.hasVisibleContent && !streaming.displayedText.isEmpty) || !streamingIuiBlocks.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 Text(senderLabel)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.textSecondary)
 
-                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                    if let leading = streaming.leadingMarkdown {
-                        Text(leading)
+                if streamingIuiBlocks.isEmpty {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                        if let leading = streaming.leadingMarkdown {
+                            Text(leading)
+                                .font(.body)
+                                .foregroundStyle(Theme.textPrimary)
+                        }
+
+                        trailingLine
+                    }
+                    .padding(.horizontal, Theme.Spacing.md)
+                    .padding(.vertical, 10)
+                    .companionCard(fill: Theme.bgSurface, borderColor: Theme.accent.opacity(0.28))
+                } else {
+                    let prose = IuiProseDeduplicator.stripIuiFences(from: streaming.displayedText)
+                    if !prose.isEmpty {
+                        CalmFormat.markdownText(prose)
                             .font(.body)
                             .foregroundStyle(Theme.textPrimary)
+                            .padding(.horizontal, Theme.Spacing.md)
+                            .padding(.vertical, 10)
+                            .companionCard(fill: Theme.bgSurface, borderColor: Theme.accent.opacity(0.28))
                     }
-
-                    trailingLine
+                    ForEach(streamingIuiBlocks) { block in
+                        EpsilonIuiView(block: block, callbacks: iuiCallbacks)
+                    }
                 }
-                .padding(.horizontal, Theme.Spacing.md)
-                .padding(.vertical, 10)
-                .companionCard(fill: Theme.bgSurface, borderColor: Theme.accent.opacity(0.28))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .onAppear {

@@ -401,3 +401,54 @@ public extension UiModelFFIBridge {
         try readSection(OnboardingViewDTO.self, bit: .onboarding)
     }
 }
+
+// MARK: - Shared Pairing v3 URI Validation Bridge (`epsilon_mobile_mesh_parse_pairing_uri_v3`)
+
+/// Thin Swift 6 bridge over `epsilon_mobile_mesh_parse_pairing_uri_v3` shared by both
+/// iOS (`EpsilonCompanion`) and macOS tests (`EpsilonSharedTests`).
+///
+/// Security invariant: fail-closed validation runs strictly in Rust; `ephemeral_secret` and
+/// raw `#fragment` payloads are NEVER returned or echoed in error messages.
+public enum PairingUriV3Bridge {
+    public static func parse(_ uri: String) throws -> MeshPairingV3PreviewDTO {
+        #if canImport(EpsilonMobileFFI)
+        let ptr: UnsafeMutablePointer<CChar>? = uri.withCString { cURI in
+            epsilon_mobile_mesh_parse_pairing_uri_v3(cURI)
+        }
+        guard let ptr else {
+            throw UiModelFFIError.nullPointer(function: "epsilon_mobile_mesh_parse_pairing_uri_v3")
+        }
+        defer {
+            epsilon_mobile_string_free(ptr)
+        }
+        guard let rawString = String(validatingCString: ptr),
+              let data = rawString.data(using: .utf8)
+        else {
+            throw UiModelFFIError.invalidUTF8(function: "epsilon_mobile_mesh_parse_pairing_uri_v3")
+        }
+        let envelope: UiModelEnvelope<MeshPairingV3PreviewDTO>
+        do {
+            envelope = try JSONDecoder().decode(UiModelEnvelope<MeshPairingV3PreviewDTO>.self, from: data)
+        } catch {
+            throw UiModelFFIError.decodingFailed(
+                function: "epsilon_mobile_mesh_parse_pairing_uri_v3",
+                detail: error.localizedDescription
+            )
+        }
+        if envelope.ok {
+            guard let payload = envelope.data else {
+                throw UiModelFFIError.decodingFailed(
+                    function: "epsilon_mobile_mesh_parse_pairing_uri_v3",
+                    detail: "missing data payload"
+                )
+            }
+            return payload
+        }
+        let code = envelope.error?.code ?? "invalid_pairing_uri"
+        let message = envelope.error?.message ?? "Invalid pairing v3 URI"
+        throw UiModelFFIError.nativeError(code: code, message: message)
+        #else
+        throw UiModelFFIError.ffiUnavailable
+        #endif
+    }
+}
