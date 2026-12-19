@@ -1537,14 +1537,25 @@ impl AppState {
             .map(|n| n as usize);
 
         let update = self.ui_model.dispatch(UiIntent::Ui(UiEvent::RefreshInbox));
-        if let Some(req_id) = update.effects.iter().find_map(|eff| match eff {
-            UiEffect::RpcCall { id, method, .. } if method == "inbox.list" => Some(*id),
-            _ => None,
-        }) {
-            let _ = self.ui_model.apply_wire(UiWireInput::ServerFrame {
+        let mut inbox_list_req_id = None;
+        let mut extra_effects = Vec::new();
+        for eff in update.effects {
+            match eff {
+                UiEffect::RpcCall { id, method, .. }
+                    if method == "inbox.list" && inbox_list_req_id.is_none() =>
+                {
+                    inbox_list_req_id = Some(id);
+                }
+                other => extra_effects.push(other),
+            }
+        }
+        self.retire_unexecuted_model_effects(extra_effects);
+        if let Some(req_id) = inbox_list_req_id {
+            let wire_update = self.ui_model.apply_wire(UiWireInput::ServerFrame {
                 peer_id: None,
                 frame: ServerFrame::Response(RpcResponse::ok(RpcId::from(req_id), val)),
             });
+            self.retire_unexecuted_model_effects(wire_update.effects);
         }
 
         sort_inbox_snapshot(&mut self.ui_model.state_mut().inbox_projection);
@@ -1640,10 +1651,11 @@ impl AppState {
         if let Some(req_id) = self.last_triage_rpc_id.take() {
             match response {
                 Ok(val) => {
-                    let _ = self.ui_model.apply_wire(UiWireInput::ServerFrame {
+                    let wire_update = self.ui_model.apply_wire(UiWireInput::ServerFrame {
                         peer_id: None,
                         frame: ServerFrame::Response(RpcResponse::ok(RpcId::from(req_id), val)),
                     });
+                    self.retire_unexecuted_model_effects(wire_update.effects);
                     sort_inbox_snapshot(&mut self.ui_model.state_mut().inbox_projection);
                     self.ui_model.state_mut().recompute_inbox_pending_count();
                     let snap = self.ui_model.state().inbox_projection.clone();
@@ -1651,12 +1663,13 @@ impl AppState {
                     self.inbox_overlay.apply_projection(snap, remote);
                 }
                 Err(message) => {
-                    let _ = self.ui_model.apply_wire(UiWireInput::RpcTransportError {
+                    let wire_update = self.ui_model.apply_wire(UiWireInput::RpcTransportError {
                         id: req_id,
                         peer_id: None,
                         code: -32000,
                         message,
                     });
+                    self.retire_unexecuted_model_effects(wire_update.effects);
                 }
             }
         }
@@ -1843,7 +1856,22 @@ impl AppState {
     }
 
     pub fn set_connection_status(&mut self, status: ConnectionStatus) {
-        self.ui_model.state_mut().connection = to_model_connection_status(&status);
+        let model_status = to_model_connection_status(&status);
+        if matches!(
+            model_status,
+            ModelConnectionStatus::Reconnecting { .. } | ModelConnectionStatus::Disconnected { .. }
+        ) {
+            // Route disconnect transitions through `UiEvent::TransportStatusChanged` so `ui_model`
+            // clears private `global_subscribed` and re-emits `EventScope::Global` on 2nd+ reconnects.
+            let update = self
+                .ui_model
+                .dispatch(UiIntent::Ui(UiEvent::ConnectionChanged {
+                    status: model_status,
+                }));
+            self.retire_unexecuted_model_effects(update.effects);
+        } else {
+            self.ui_model.state_mut().connection = model_status;
+        }
         self.connection_status = status;
     }
 
@@ -1984,6 +2012,7 @@ impl AppState {
             let key = SwarmKey::local(roster.swarm_id.clone());
             model_state.swarm_rosters.insert(key, roster.clone());
             model_state.swarm_roster = Some(roster.clone());
+            model_state.active_swarm_id = Some(roster.swarm_id.clone());
             model_state.active_swarm_host_peer = None;
         }
         self.swarm_overlay.roster = Some(roster);
@@ -2038,23 +2067,26 @@ impl AppState {
     /// catch-up effects (`EventScope::Session`, `EventScope::Swarm`, `EventScope::Global`, plus
     /// `session.open` reload when busy for `#242`; `PR-05`, ADR 0025).
     pub fn reconnect_catch_up_effects(&mut self) -> Vec<UiEffect> {
+        let active_swarm = self.active_swarm_id();
         {
             let model_state = self.ui_model.state_mut();
             model_state.active_session_id = self.active_session_id.clone();
             model_state.session_state = self.session_state;
             model_state.session_meta = self.session_meta.clone();
+            model_state.active_swarm_id = active_swarm;
+            model_state.active_swarm_host_peer = None;
             if let Some(roster) = &self.swarm_overlay.roster {
                 model_state.swarm_roster = Some(roster.clone());
                 model_state
                     .swarm_rosters
                     .insert(SwarmKey::local(roster.swarm_id.clone()), roster.clone());
-                model_state.active_swarm_host_peer = None;
             }
         }
         let update = self.ui_model.dispatch(UiIntent::ReconnectCatchUp);
         // Resolve non-TUI pending RPCs (like `swarm.list` / `session.list`) inside `ui_model`
-        // immediately so `pending_requests` stays bounded (`PR-08`).
+        // quietly so `pending_requests` stays bounded (`PR-08`) without polluting `status_banner`.
         let mut out = Vec::with_capacity(update.effects.len());
+        let mut unexecuted = Vec::new();
         for eff in update.effects {
             match eff {
                 UiEffect::SubscribeEvents {
@@ -2082,29 +2114,17 @@ impl AppState {
                         timeout_ms,
                     });
                 }
-                UiEffect::RpcCall { id, .. } => {
-                    let _ = self.ui_model.apply_wire(UiWireInput::RpcTransportError {
-                        id,
-                        peer_id: None,
-                        code: -32001,
-                        message: "not executed by TUI reconnect".to_owned(),
-                    });
-                }
-                _ => {}
+                other => unexecuted.push(other),
             }
         }
+        self.retire_unexecuted_model_effects(unexecuted);
         out
     }
 
     /// Reconcile a `#242` busy-session `session.open` reload during reconnect without discarding
     /// already-streamed in-flight deltas or rolling back `last_seq` (`PR-05`).
     pub fn apply_reconnect_session_reload(&mut self, rpc_id: u64, snapshot: SessionSnapshot) {
-        let _ = self.ui_model.apply_wire(UiWireInput::RpcTransportError {
-            id: rpc_id,
-            peer_id: None,
-            code: -32001,
-            message: "reconciled by TUI".to_owned(),
-        });
+        self.retire_model_rpc_quietly(rpc_id, "reconciled by TUI");
         let session_id = snapshot.meta.session_id.clone();
         if self.active_session_id.as_ref() != Some(&session_id) {
             return;
@@ -2142,14 +2162,34 @@ impl AppState {
         }
     }
 
-    /// Cleanly retire a pending `ui_model` RPC id if a reconnect `session.open` call failed.
+    /// Cleanly retire a pending `ui_model` RPC id if a reconnect `session.open` call failed,
+    /// without polluting `ui_model.state.status_banner` or `diagnostic_errors`.
     pub fn cancel_model_rpc(&mut self, rpc_id: u64, message: impl Into<String>) {
+        self.retire_model_rpc_quietly(rpc_id, &message.into());
+    }
+
+    fn retire_model_rpc_quietly(&mut self, rpc_id: u64, reason: &str) {
+        let prev_banner = self.ui_model.state().status_banner.clone();
+        let prev_is_err = self.ui_model.state().status_banner_is_error;
+        let prev_diag_len = self.ui_model.state().recent_rpc_errors.len();
         let _ = self.ui_model.apply_wire(UiWireInput::RpcTransportError {
             id: rpc_id,
             peer_id: None,
-            code: -32000,
-            message: message.into(),
+            code: -32001,
+            message: reason.to_owned(),
         });
+        let ms = self.ui_model.state_mut();
+        ms.status_banner = prev_banner;
+        ms.status_banner_is_error = prev_is_err;
+        ms.recent_rpc_errors.truncate(prev_diag_len);
+    }
+
+    fn retire_unexecuted_model_effects(&mut self, effects: Vec<UiEffect>) {
+        for eff in effects {
+            if let UiEffect::RpcCall { id, .. } = eff {
+                self.retire_model_rpc_quietly(id, "not executed by TUI");
+            }
+        }
     }
 
     fn set_scope_last_seq(&mut self, scope: EventScope, seq: u64) {
@@ -2381,21 +2421,17 @@ impl AppState {
         }
 
         // Mirror sequenced event into embedded `ui_model` so unified views/counts stay in lockstep.
+        // Deduplication was already enforced authoritatively above (including daemon-restart resets),
+        // so pass `seq: 0` to `ui_model` to avoid dropping lower post-restart sequences and drain
+        // any follow-up `RpcCall` effects quietly so `pending_requests` stays bounded (`PR-08`).
         {
-            let key = PeerSubscriptionKey {
+            let mut mirrored = env.clone();
+            mirrored.seq = 0;
+            let wire_update = self.ui_model.apply_wire(UiWireInput::ServerFrame {
                 peer_id: None,
-                scope: env.scope.clone(),
-            };
-            if let Some(rec) = self.ui_model.state_mut().peer_subscriptions.get_mut(&key)
-                && env.seq > 0
-                && rec.last_seen_seq >= env.seq
-            {
-                rec.last_seen_seq = env.seq.saturating_sub(1);
-            }
-            let _ = self.ui_model.apply_wire(UiWireInput::ServerFrame {
-                peer_id: None,
-                frame: ServerFrame::Event(Box::new(env.clone())),
+                frame: ServerFrame::Event(Box::new(mirrored)),
             });
+            self.retire_unexecuted_model_effects(wire_update.effects);
         }
 
         match env.event {
@@ -4129,6 +4165,9 @@ impl AppState {
                 if let Some(item) = inbox_match
                     && item.peer_id.is_some()
                 {
+                    if !self.guard_peer_write(item.peer_id.as_ref()) {
+                        return Vec::new();
+                    }
                     return vec![TuiAction::RespondInbox {
                         card_id: item.card_id.unwrap_or(item.id),
                         swarm_id: item.swarm_id,
@@ -4963,6 +5002,13 @@ impl AppState {
         duration_ms: Option<u64>,
         peer_id: Option<PeerId>,
     ) -> Vec<TuiAction> {
+        // Clear any prior `ui_model` banner before dispatching so refusal reasons are never masked
+        // by a stale banner from an earlier snooze or reconnect.
+        {
+            let ms = self.ui_model.state_mut();
+            ms.status_banner = None;
+            ms.status_banner_is_error = false;
+        }
         let intent = match duration_ms {
             Some(dur) => UiIntent::SnoozeInboxItem {
                 card_id: card_id.clone(),

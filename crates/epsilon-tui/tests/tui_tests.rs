@@ -4448,3 +4448,156 @@ async fn busy_reconnect_session_open_reload_clears_stuck_spinner_issue_242_bug_1
         TranscriptItem::AssistantTurn(turn) if turn.text.contains("Build finished while disconnected!")
     )));
 }
+
+#[tokio::test]
+async fn multi_drop_reconnect_resubscribes_session_swarm_and_global_every_time_pr05() {
+    let target = ConnectionTarget::Ssh("multi-drop-vm".to_owned());
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(target.clone()));
+
+    let mut initial = AppState::new(target.clone());
+    initial.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-multi", None, Some("sw-42")),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 3,
+        prompt_templates: vec![],
+    });
+    initial.apply_swarm_snapshot(sample_swarm_snapshot()); // last_seq = 10
+
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("test backend");
+    let loop_task =
+        tokio::spawn(
+            async move { run_tui_loop(&mut terminal, transport, initial, input_rx).await },
+        );
+
+    // Perform TWO full disconnect -> reconnect cycles and verify Session + Swarm + Global
+    // are ALL resubscribed on BOTH reconnect #1 and reconnect #2!
+    for cycle in 1..=2u32 {
+        handle.set_status(ConnectionStatus::reconnecting(target.clone(), cycle, None));
+        handle.set_status(ConnectionStatus::connected(target.clone()));
+
+        let sess_sub = handle
+            .rpc_rx
+            .recv()
+            .await
+            .expect("session subscribe on reconnect");
+        assert_eq!(sess_sub.method, "events.subscribe");
+        assert_eq!(
+            sess_sub.params["scope"],
+            serde_json::to_value(EventScope::Session(SessionId::from("sess-multi"))).unwrap()
+        );
+        assert_eq!(sess_sub.params["after_seq"], 3);
+        let _ = sess_sub.reply.send(Ok(json!({ "ok": true })));
+
+        let swarm_sub = handle
+            .rpc_rx
+            .recv()
+            .await
+            .expect("swarm subscribe on reconnect");
+        assert_eq!(swarm_sub.method, "events.subscribe");
+        assert_eq!(
+            swarm_sub.params["scope"],
+            serde_json::to_value(EventScope::Swarm(SwarmId::from("sw-42"))).unwrap()
+        );
+        assert_eq!(swarm_sub.params["after_seq"], 10);
+        let _ = swarm_sub.reply.send(Ok(json!({ "ok": true })));
+
+        let global_sub = handle
+            .rpc_rx
+            .recv()
+            .await
+            .expect("global subscribe on reconnect");
+        assert_eq!(global_sub.method, "events.subscribe");
+        assert_eq!(
+            global_sub.params["scope"],
+            serde_json::to_value(EventScope::Global).unwrap()
+        );
+        let _ = global_sub.reply.send(Ok(json!({ "ok": true })));
+    }
+
+    input_tx.send(Event::Key(ctrl('q'))).expect("quit");
+    let final_state = loop_task.await.expect("join").expect("loop ok");
+    assert!(final_state.connection_status.is_connected());
+    assert!(
+        final_state.ui_model.state().status_banner.is_none(),
+        "synthetic internal reconnect RPC retirements must never pollute status_banner"
+    );
+}
+
+#[test]
+fn resolved_snooze_refusal_message_is_never_masked_after_reconnect_or_prior_snooze() {
+    use epsilon_proto::{InboxProjectionItem, InboxProjectionSnapshot, InboxTier};
+    use epsilon_tui::ActiveView;
+
+    let mut state = AppState::new(ConnectionTarget::Ssh("box".to_owned()));
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-res", None, None),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 1,
+        prompt_templates: vec![],
+    });
+    // Trigger reconnect catch-up (which retires unexecuted `swarm.list` quietly).
+    state.set_connection_status(ConnectionStatus::reconnecting(
+        ConnectionTarget::Ssh("box".to_owned()),
+        1,
+        None,
+    ));
+    state.set_connection_status(ConnectionStatus::connected(ConnectionTarget::Ssh(
+        "box".to_owned(),
+    )));
+    let _ = state.reconnect_catch_up_effects();
+
+    state.apply_inbox_projection(
+        InboxProjectionSnapshot::from_items(
+            vec![
+                InboxProjectionItem {
+                    id: "q-1".to_owned(),
+                    card_id: Some("q-1".to_owned()),
+                    tier: InboxTier::Questions,
+                    title: "Open question".to_owned(),
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    ..InboxProjectionItem::default()
+                },
+                InboxProjectionItem {
+                    id: "res-1".to_owned(),
+                    card_id: Some("res-1".to_owned()),
+                    tier: InboxTier::Resolved,
+                    title: "Resolved item".to_owned(),
+                    created_at_ms: 200,
+                    updated_at_ms: 200,
+                    ..InboxProjectionItem::default()
+                },
+            ],
+            1_000,
+            1,
+            None,
+        ),
+        vec![],
+        vec![],
+        0,
+    );
+    state.tick(50_000);
+    state.active_view = ActiveView::InboxOverlay;
+
+    // Snooze q-1 and simulate ok response (sets prior ui_model status_banner).
+    let acts = state.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(acts.len(), 1);
+    state.apply_inbox_triage_response(Ok(json!({ "ok": true, "snoozed": true })));
+
+    // Now attempt to snooze the Resolved item -> must show exact refusal message, never masked!
+    state.inbox_overlay.selected = 1; // "res-1"
+    let resolved_acts = state.handle_key(key(KeyCode::Char('s')));
+    assert!(resolved_acts.is_empty());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Cannot snooze a resolved inbox item.")
+    );
+}
