@@ -1370,6 +1370,36 @@ pub async fn dispatch_action<T: TuiTransport>(
             };
             state.set_status_message(msg);
         }
+        TuiAction::ModelRpc { id, method, params } => {
+            const MAX_CHAINED_MODEL_RPCS: usize = 8;
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back((id, method, params));
+            let mut executed = 0usize;
+            while let Some((req_id, req_method, req_params)) = queue.pop_front() {
+                if executed >= MAX_CHAINED_MODEL_RPCS {
+                    break;
+                }
+                executed += 1;
+                let res = transport
+                    .call(&req_method, req_params)
+                    .await
+                    .map_err(|e| e.to_string());
+                let follow_ups = state.apply_model_rpc_result(req_id, &req_method, res);
+                for next in follow_ups {
+                    if let TuiAction::ModelRpc { id, method, params } = next {
+                        queue.push_back((id, method, params));
+                    }
+                }
+            }
+        }
+        TuiAction::FetchDaemonInfo => match transport.call("daemon.info", json!({})).await {
+            Ok(val) => {
+                state.apply_daemon_info_json(val);
+            }
+            Err(err) => {
+                debug!(error = %err, "daemon.info RPC failed");
+            }
+        },
     }
     false
 }
