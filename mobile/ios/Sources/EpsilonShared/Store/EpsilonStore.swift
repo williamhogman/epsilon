@@ -50,6 +50,8 @@ public final class EpsilonStore {
     public var voiceBar: VoiceBarViewDTO?
     public var fileDrawer: FileDrawerViewDTO?
     public var toastsView: ToastsViewDTO?
+    public var iuiView: IuiViewDTO?
+    public var onboardingView: OnboardingViewDTO?
 
     // MARK: - Navigation & UI State
 
@@ -139,6 +141,8 @@ public final class EpsilonStore {
     ) {
         self.transport = transport
         self.uiModel = try? UiModelFFIBridge(capabilities: capabilities)
+        self.onboardingView = try? self.uiModel?.readOnboarding()
+        self.iuiView = try? self.uiModel?.readIui()
     }
 
     // MARK: - Derived Properties (Delegated to Rust UiModel)
@@ -354,6 +358,7 @@ public final class EpsilonStore {
                 lastError = error.localizedDescription
             }
             lastConnectionWasConnected = false
+            syncConnectionStatusToUiModel(.disconnected)
         }
         isRunningInitialStart = false
     }
@@ -462,8 +467,9 @@ public final class EpsilonStore {
             applyInboxListResponse(resp)
         } else if case .failure(let e) = inRes { recordFailure(e) }
 
-        // Synchronize Rust UiModel snapshots cleanly so Diagnostics, Palette, Sidebar, and Inbox stay canonical.
+        // Synchronize Rust UiModel snapshots cleanly so Diagnostics, Palette, Sidebar, Inbox, IUI, and Onboarding stay canonical.
         await syncBootstrapDataIntoUiModel(
+            daemonInfo: try? dRes.get(),
             gateway: try? gwRes.get(),
             meshList: try? mlRes.get(),
             inbox: try? inRes.get(),
@@ -755,7 +761,12 @@ public final class EpsilonStore {
 
     public func sendPrompt(text: String, mode: String = "follow_up") async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let sid = activeSessionId else { return }
+        guard !trimmed.isEmpty else { return }
+        if activeSessionId == nil && selection == .chiefOfStaff {
+            await launchChiefOfStaff(initialPrompt: trimmed)
+            return
+        }
+        guard let sid = activeSessionId else { return }
         let peerId = activeSessionPeerId ?? "local"
         guard isPeerWritable(peerId) else {
             sessionError = "Node is read-only or offline"
@@ -1230,9 +1241,16 @@ public final class EpsilonStore {
         if mask.contains(.toasts), let v = try? uiModel.readToasts() {
             toastsView = v
         }
+        if mask.contains(.iui), let v = try? uiModel.readIui() {
+            iuiView = v
+        }
+        if mask.contains(.onboarding), let v = try? uiModel.readOnboarding() {
+            onboardingView = v
+        }
     }
 
-    private func executeUiEffects(_ effects: [UiEffectDTO]) async {
+    private func executeUiEffects(_ effects: [UiEffectDTO], depth: Int = 0) async {
+        guard depth < 6 else { return }
         for effect in effects {
             switch effect.effect {
             case "subscribe_events":
@@ -1251,6 +1269,28 @@ public final class EpsilonStore {
                     } else {
                         result = try await transport.call(method: method, params: params, timeoutSeconds: timeoutSec)
                     }
+                    if method == "session.open",
+                       let resp = try? result.decode(SessionOpenResponse.self),
+                       let sid = resp.session?.sessionId ?? params["session_id"]?.stringValue
+                    {
+                        activeSessionPeerId = effect.targetPeer ?? "local"
+                        activeSessionId = sid
+                        activeSessionSummary = resp.session
+                        sessionEntries = resp.displayEntries
+                    } else if method == "user_agent.init",
+                              let resp = try? result.decode(UserAgentStatusResponse.self),
+                              let ua = resp.userAgent
+                    {
+                        userAgent = ua
+                        if !ua.sessionId.isEmpty {
+                            activeSessionPeerId = "local"
+                            activeSessionId = ua.sessionId
+                        }
+                    } else if method == "project.create" {
+                        if let pResp = try? await transport.callDecoded(ProjectListResponse.self, method: "project.list") {
+                            localProjects = pResp.projects
+                        }
+                    }
                     if let uiModel,
                        let upd = try? uiModel.applyWire(.object([
                            "input": .string("server_frame"),
@@ -1261,6 +1301,9 @@ public final class EpsilonStore {
                            ]),
                        ])) {
                         pullDirtySections(upd.dirty)
+                        if !upd.effects.isEmpty {
+                            await executeUiEffects(upd.effects, depth: depth + 1)
+                        }
                     }
                 } catch {
                     if let uiModel,
@@ -1276,6 +1319,239 @@ public final class EpsilonStore {
             default:
                 break
             }
+        }
+    }
+
+    // MARK: - Typed IUI & Onboarding Intents (ADR 0025, ADR 0026)
+
+    public var iuiInteractionCallbacks: IuiInteractionCallbacks {
+        IuiInteractionCallbacks(
+            onSetState: { [weak self] blockId, key, value in
+                guard let self else { return }
+                Task { await self.dispatchIuiSetState(blockId: blockId, key: key, value: value) }
+            },
+            onDispatchEvent: { [weak self] blockId, handlerName, arg in
+                guard let self else { return }
+                Task { await self.dispatchIuiEvent(blockId: blockId, handlerName: handlerName, arg: arg) }
+            },
+            onSetHtmlSandboxOptIn: { [weak self] blockId, optedIn in
+                guard let self else { return }
+                Task { await self.dispatchIuiSetHtmlSandboxOptIn(blockId: blockId, optedIn: optedIn) }
+            },
+            onOpenFile: { [weak self] path, line in
+                guard let self else { return }
+                Task { await self.openArtifactSource(path: path, lineAnchor: line) }
+            }
+        )
+    }
+
+    public var onboardingCallbacks: OnboardingCallbacks {
+        OnboardingCallbacks(
+            onReconnect: { [weak self] in
+                guard let self else { return }
+                Task { await self.reconnectDaemon() }
+            },
+            onOpenPairDevice: {},
+            onConfigureProvider: { [weak self] geminiKey, openaiKey, defaultModel in
+                guard let self else { return }
+                Task {
+                    await self.configureProviderKeys(
+                        geminiApiKey: geminiKey,
+                        openaiApiKey: openaiKey,
+                        defaultModel: defaultModel
+                    )
+                }
+            },
+            onReloadDaemonConfig: { [weak self] in
+                guard let self else { return }
+                Task { await self.reloadDaemonConfig() }
+            },
+            onRegisterFirstProject: { [weak self] slug, repoPath, title in
+                guard let self else { return }
+                Task { await self.registerFirstProject(slug: slug, repoPath: repoPath, title: title) }
+            },
+            onStartMobilePairingV3: { [weak self] label in
+                guard let self else { return }
+                Task { await self.startMobilePairingV3(label: label, includeQrSvg: true, includeQrUtf8: false) }
+            },
+            onPollMobilePairingV3: { [weak self] sessionId in
+                guard let self else { return }
+                Task { await self.pollMobilePairingV3(sessionId: sessionId) }
+            },
+            onCancelMobilePairingV3: { [weak self] sessionId in
+                guard let self else { return }
+                Task { await self.cancelMobilePairingV3(sessionId: sessionId) }
+            },
+            onLaunchChiefOfStaff: { [weak self] initialPrompt in
+                guard let self else { return }
+                Task { await self.launchChiefOfStaff(initialPrompt: initialPrompt) }
+            },
+            onDismissOnboarding: { [weak self] in
+                guard let self else { return }
+                self.dismissOnboarding()
+            }
+        )
+    }
+
+    public func iuiBlocks(forMessageId messageId: String) -> [IuiBlockViewDTO] {
+        guard let view = iuiView else { return [] }
+        return view.blocks.filter { !$0.streaming && $0.messageId == messageId }
+    }
+
+    public var streamingIuiBlocks: [IuiBlockViewDTO] {
+        guard let view = iuiView else { return [] }
+        return view.blocks.filter(\.streaming)
+    }
+
+    public func dispatchTypedIntent(_ intent: JSONValue) async {
+        guard let uiModel, let upd = try? uiModel.dispatchIntent(intent) else { return }
+        pullDirtySections(upd.dirty)
+        if !upd.effects.isEmpty {
+            await executeUiEffects(upd.effects)
+        }
+    }
+
+    public func dispatchIuiSetState(blockId: String, key: String, value: JSONValue) async {
+        await dispatchTypedIntent(.object([
+            "intent": .string("iui_set_state"),
+            "block_id": .string(blockId),
+            "key": .string(key),
+            "value": value,
+        ]))
+    }
+
+    public func dispatchIuiEvent(blockId: String, handlerName: String, arg: JSONValue? = nil) async {
+        var obj: [String: JSONValue] = [
+            "intent": .string("iui_dispatch_event"),
+            "block_id": .string(blockId),
+            "handler_name": .string(handlerName),
+        ]
+        if let arg { obj["arg"] = arg }
+        await dispatchTypedIntent(.object(obj))
+    }
+
+    public func dispatchIuiSetHtmlSandboxOptIn(blockId: String, optedIn: Bool) async {
+        await dispatchTypedIntent(.object([
+            "intent": .string("iui_set_html_sandbox_opt_in"),
+            "block_id": .string(blockId),
+            "opted_in": .bool(optedIn),
+        ]))
+    }
+
+    public func openArtifactSource(path: String, project: String? = nil, lineAnchor: Int? = nil) async {
+        var source: [String: JSONValue] = [
+            "kind": .string("workspace_file"),
+            "path": .string(path),
+        ]
+        if let project, !project.isEmpty { source["project"] = .string(project) }
+        if let lineAnchor, lineAnchor > 0 { source["line_anchor"] = .uint(UInt64(lineAnchor)) }
+        await dispatchTypedIntent(.object([
+            "intent": .string("open_artifact_source"),
+            "source": .object(source),
+        ]))
+    }
+
+    public func configureProviderKeys(
+        geminiApiKey: String?,
+        openaiApiKey: String?,
+        defaultModel: String?
+    ) async {
+        var obj: [String: JSONValue] = ["intent": .string("configure_provider_keys")]
+        if let g = geminiApiKey, !g.isEmpty { obj["gemini_api_key"] = .string(g) }
+        if let o = openaiApiKey, !o.isEmpty { obj["openai_api_key"] = .string(o) }
+        if let m = defaultModel, !m.isEmpty { obj["default_model"] = .string(m) }
+        await dispatchTypedIntent(.object(obj))
+    }
+
+    public func reloadDaemonConfig() async {
+        await dispatchTypedIntent(.object(["intent": .string("reload_daemon_config")]))
+    }
+
+    public func registerFirstProject(slug: String, repoPath: String, title: String? = nil) async {
+        var obj: [String: JSONValue] = [
+            "intent": .string("register_first_project"),
+            "slug": .string(slug),
+            "repo_path": .string(repoPath),
+        ]
+        if let title, !title.isEmpty { obj["title"] = .string(title) }
+        await dispatchTypedIntent(.object(obj))
+    }
+
+    public func startMobilePairingV3(
+        label: String? = nil,
+        includeQrSvg: Bool = true,
+        includeQrUtf8: Bool = false
+    ) async {
+        var obj: [String: JSONValue] = [
+            "intent": .string("start_mobile_pairing_v3"),
+            "include_qr_svg": .bool(includeQrSvg),
+            "include_qr_utf8": .bool(includeQrUtf8),
+        ]
+        if let label, !label.isEmpty { obj["label"] = .string(label) }
+        await dispatchTypedIntent(.object(obj))
+    }
+
+    public func pollMobilePairingV3(sessionId: String) async {
+        await dispatchTypedIntent(.object([
+            "intent": .string("poll_mobile_pairing_v3"),
+            "session_id": .string(sessionId),
+        ]))
+    }
+
+    public func cancelMobilePairingV3(sessionId: String) async {
+        await dispatchTypedIntent(.object([
+            "intent": .string("cancel_mobile_pairing_v3"),
+            "session_id": .string(sessionId),
+        ]))
+    }
+
+    public func launchChiefOfStaff(initialPrompt: String? = nil) async {
+        selection = .chiefOfStaff
+        var obj: [String: JSONValue] = ["intent": .string("launch_chief_of_staff")]
+        if let prompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
+            obj["initial_prompt"] = .string(prompt)
+        }
+        await dispatchTypedIntent(.object(obj))
+        if activeSessionId == nil {
+            await openChiefOfStaff()
+            if let prompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !prompt.isEmpty,
+               activeSessionId != nil
+            {
+                await sendPrompt(text: prompt)
+            }
+        }
+    }
+
+    public func dismissOnboarding() {
+        guard let uiModel,
+              let upd = try? uiModel.dispatchIntent(.object(["intent": .string("dismiss_onboarding")]))
+        else { return }
+        pullDirtySections(upd.dirty)
+    }
+
+    public func reopenOnboarding() {
+        guard let uiModel,
+              let upd = try? uiModel.dispatchIntent(.object(["intent": .string("reopen_onboarding")]))
+        else { return }
+        pullDirtySections(upd.dirty)
+    }
+
+    public func reconnectDaemon() async {
+        if connectionState.isConnected {
+            await refreshAll(refreshRemote: true)
+            return
+        }
+        do {
+            try await transport.connect()
+            lastConnectionWasConnected = true
+            syncConnectionStatusToUiModel(connectionState)
+            await bootstrapViaUiModel()
+        } catch {
+            if !(error is CancellationError) {
+                lastError = error.localizedDescription
+            }
+            syncConnectionStatusToUiModel(.failed(error.localizedDescription))
         }
     }
 
@@ -1311,6 +1587,7 @@ public final class EpsilonStore {
     }
 
     private func syncBootstrapDataIntoUiModel(
+        daemonInfo: DaemonInfo?,
         gateway: MeshGatewaySnapshot?,
         meshList: MeshListResponse?,
         inbox: InboxListResponse?,
@@ -1341,6 +1618,7 @@ public final class EpsilonStore {
 
         // Feed mesh.list BEFORE / alongside mesh.gateway.snapshot so Rust UiModel's DiagnosticsView
         // and ConversationHeaderView/BoardView writability checks always observe peer revocations.
+        if let daemonInfo { enqueue("daemon.info", try? JSONValue.from(daemonInfo)) }
         if let meshList { enqueue("mesh.list", try? JSONValue.from(meshList)) }
         if let gateway { enqueue("mesh.gateway.snapshot", try? JSONValue.from(gateway)) }
         if let inbox { enqueue("inbox.list", try? JSONValue.from(inbox)) }
@@ -1350,7 +1628,7 @@ public final class EpsilonStore {
         if !frames.isEmpty {
             _ = try? uiModel.applyWireBatch(frames)
         }
-        pullDirtySections([.shellChrome, .sidebarTree, .inbox, .diagnostics, .conversationHeader, .board])
+        pullDirtySections([.shellChrome, .sidebarTree, .inbox, .diagnostics, .conversationHeader, .board, .iui, .onboarding])
     }
 
     /// Project Rust `UiModel`'s canonical `TranscriptSnapshotDTO` into `SessionEntry` rows so
@@ -1429,8 +1707,41 @@ public final class EpsilonStore {
 
     // MARK: - Reconnect Recovery (Bugs #9 & #10: Single Watermarked Catch-Up + #242 Busy Reload)
 
+    private func syncConnectionStatusToUiModel(_ state: ConnectionState) {
+        guard let uiModel else { return }
+        let statusObj: JSONValue
+        switch state {
+        case .connected:
+            statusObj = .object(["state": .string("connected")])
+        case .connecting:
+            statusObj = .object(["state": .string("connecting")])
+        case .reconnecting(let attempt, _, _):
+            statusObj = .object([
+                "state": .string("reconnecting"),
+                "attempt": .uint(UInt64(max(0, attempt))),
+            ])
+        case .failed(let message):
+            statusObj = .object([
+                "state": .string("disconnected"),
+                "reason": .string(message),
+            ])
+        case .disconnected:
+            statusObj = .object([
+                "state": .string("disconnected"),
+                "reason": .string(lastError ?? "daemon offline"),
+            ])
+        }
+        if let upd = try? uiModel.applyWire(.object([
+            "input": .string("connection_changed"),
+            "status": statusObj,
+        ])) {
+            pullDirtySections(upd.dirty.union(.onboarding))
+        }
+    }
+
     private func handleConnectionStateChange(_ state: ConnectionState) async {
         connectionState = state
+        syncConnectionStatusToUiModel(state)
         if state.isConnected {
             let shouldRecover = !isRunningInitialStart && !lastConnectionWasConnected
             lastConnectionWasConnected = true

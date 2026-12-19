@@ -387,22 +387,70 @@ struct SwarmPulseView: View {
 
     // MARK: - Empty State
 
-    private var emptyPulseState: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            Text(store.isPaired ? "No swarm activity yet" : "Pair your iPhone")
-                .font(.headline)
-                .foregroundStyle(Theme.textPrimary)
-            Text(
-                store.isPaired
-                    ? "Pull to refresh once a paired mesh node is online."
-                    : "Tap Pair in the top-right corner to import an epsilon-pair://v2# bundle."
-            )
-            .font(.subheadline)
-            .foregroundStyle(Theme.textSecondary)
+    private var isDeviceUnpaired: Bool {
+        if !store.isPaired {
+            return true
         }
-        .padding(Theme.Spacing.lg)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .companionCard()
+        if let onboarding = store.onboardingView,
+           (!onboarding.devicePaired || onboarding.emptyState.kind == "device_unpaired")
+        {
+            return true
+        }
+        return false
+    }
+
+    @ViewBuilder
+    private var emptyPulseState: some View {
+        if isDeviceUnpaired {
+            if let onboarding = store.onboardingView {
+                OnboardingStageView(
+                    onboarding: onboarding,
+                    isCompactIOS: true,
+                    callbacks: store.onboardingCallbacks
+                )
+            } else {
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                    HStack(spacing: Theme.Spacing.sm) {
+                        Image(systemName: "iphone.gen3.radiowaves.left.and.right")
+                            .font(.title3)
+                            .foregroundStyle(Theme.accent)
+                        Text("Pair This Device")
+                            .font(.headline)
+                            .foregroundStyle(Theme.textPrimary)
+                    }
+                    Text("Scan the epsilon-pair://v3# QR code from Epsilon on your Mac to monitor live mesh nodes, swarms, and agents.")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textSecondary)
+                    Button {
+                        store.triggerSelectionHaptic()
+                        store.isConnectionSheetPresented = true
+                    } label: {
+                        Label("Pair This Device", systemImage: "qrcode.viewfinder")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.accentText)
+                            .frame(maxWidth: .infinity, minHeight: Theme.minTapTarget)
+                            .background(Theme.accentSolid)
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(Theme.Spacing.lg)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .companionCard()
+            }
+        } else {
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                Text("No swarm activity yet")
+                    .font(.headline)
+                    .foregroundStyle(Theme.textPrimary)
+                Text("Pull to refresh once a paired mesh node is online.")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            .padding(Theme.Spacing.lg)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .companionCard()
+        }
     }
 }
 

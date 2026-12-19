@@ -35,6 +35,10 @@ final class CompanionStore {
     private(set) var composerView: ComposerViewDTO?
     private(set) var diagnosticsView: DiagnosticsViewDTO?
     private(set) var voiceBar: VoiceBarViewDTO?
+    private(set) var iuiView: IuiViewDTO?
+    private(set) var onboardingView: OnboardingViewDTO?
+    var pendingDeepLinkPairingURI: String?
+    private(set) var lastPairingSasCode: String?
 
     // MARK: - Projected Views & Swarm Tree Cache
 
@@ -255,6 +259,8 @@ final class CompanionStore {
     ) {
         self.isPreviewMode = isPreviewMode
         self.uiModel = try? UiModelFFIBridge(capabilities: .iOS())
+        self.onboardingView = try? self.uiModel?.readOnboarding()
+        self.iuiView = try? self.uiModel?.readIui()
         self.connectionManager = MeshConnectionManager(keychain: keychain, isPreviewMode: isPreviewMode)
         self.chatThreads = ChatThreadStore()
         bindConnectionCallbacks()
@@ -343,28 +349,149 @@ final class CompanionStore {
         if dirty.contains(.voiceBar), let v = try? uiModel.readVoiceBar() {
             voiceBar = v
         }
+        if dirty.contains(.iui), let v = try? uiModel.readIui() {
+            iuiView = v
+        }
+        if dirty.contains(.onboarding), let v = try? uiModel.readOnboarding() {
+            onboardingView = v
+        }
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
         connectionManager.handleScenePhase(phase)
     }
 
-    // MARK: - Pairing & Unpairing (`epsilon-pair://v2#...`)
+    // MARK: - Thin IUI & Onboarding Helpers (ADR 0025, ADR 0026)
 
-    func pair(withURI rawURI: String) async throws {
+    func iuiBlocks(forMessageId messageId: String) -> [IuiBlockViewDTO] {
+        guard let view = iuiView else { return [] }
+        return view.blocks.filter { !$0.streaming && $0.messageId == messageId }
+    }
+
+    var streamingIuiBlocks: [IuiBlockViewDTO] {
+        guard let view = iuiView else { return [] }
+        return view.blocks.filter(\.streaming)
+    }
+
+    func iuiBlocksForSwarm(_ swarm: PulseSwarmView) -> [IuiBlockViewDTO] {
+        guard let view = iuiView, !view.blocks.isEmpty else { return [] }
+        let nodeId = swarm.nodePeerId ?? effectiveActiveNodePeerId ?? "local"
+        let sessionIds = Set(
+            swarmTree(nodePeerId: nodeId, swarmId: swarm.swarmId)
+                .flatMap { $0.flattened() }
+                .map(\.sessionId)
+        )
+        if let activeSid = view.sessionId, sessionIds.contains(activeSid) {
+            return view.blocks
+        }
+        return []
+    }
+
+    var iuiInteractionCallbacks: IuiInteractionCallbacks {
+        IuiInteractionCallbacks(
+            onSetState: { [weak self] blockId, key, value in
+                guard let self else { return }
+                self.dispatchUiModelIntent(.object([
+                    "intent": .string("iui_set_state"),
+                    "block_id": .string(blockId),
+                    "key": .string(key),
+                    "value": value,
+                ]))
+            },
+            onDispatchEvent: { [weak self] blockId, handlerName, arg in
+                guard let self else { return }
+                var obj: [String: JSONValue] = [
+                    "intent": .string("iui_dispatch_event"),
+                    "block_id": .string(blockId),
+                    "handler_name": .string(handlerName),
+                ]
+                if let arg { obj["arg"] = arg }
+                self.dispatchUiModelIntent(.object(obj))
+            },
+            onSetHtmlSandboxOptIn: { [weak self] blockId, optedIn in
+                guard let self else { return }
+                self.dispatchUiModelIntent(.object([
+                    "intent": .string("iui_set_html_sandbox_opt_in"),
+                    "block_id": .string(blockId),
+                    "opted_in": .bool(optedIn),
+                ]))
+            },
+            onOpenFile: { [weak self] path, line in
+                guard let self else { return }
+                var source: [String: JSONValue] = [
+                    "kind": .string("workspace_file"),
+                    "path": .string(path),
+                ]
+                if let line, line > 0 { source["line_anchor"] = .uint(UInt64(line)) }
+                self.dispatchUiModelIntent(.object([
+                    "intent": .string("open_artifact_source"),
+                    "source": .object(source),
+                ]))
+            }
+        )
+    }
+
+    var onboardingCallbacks: OnboardingCallbacks {
+        OnboardingCallbacks(
+            onReconnect: { [weak self] in
+                guard let self else { return }
+                Task { await self.requestRefresh() }
+            },
+            onOpenPairDevice: { [weak self] in
+                guard let self else { return }
+                self.isConnectionSheetPresented = true
+            },
+            onLaunchChiefOfStaff: { [weak self] _ in
+                guard let self else { return }
+                self.selectedTab = .cos
+            },
+            onDismissOnboarding: { [weak self] in
+                guard let self else { return }
+                self.dispatchUiModelIntent(.object(["intent": .string("dismiss_onboarding")]))
+            }
+        )
+    }
+
+    private func dispatchUiModelIntent(_ intent: JSONValue) {
+        guard let uiModel, let upd = try? uiModel.dispatchIntent(intent) else { return }
+        pullUiModelSections(upd.dirty)
+    }
+
+    // MARK: - Pairing & Unpairing (`epsilon-pair://v3#...` primary, `v2#...` offline fallback)
+
+    func handleIncomingPairingURL(_ url: URL) {
+        let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.hasPrefix("epsilon-pair://v3#") || raw.hasPrefix("epsilon-pair://v2#") else {
+            return
+        }
+        pendingDeepLinkPairingURI = raw
+        isConnectionSheetPresented = true
+    }
+
+    func previewPairingURI(_ rawURI: String) async throws -> MeshConnectionManager.PairingPreview {
+        try await connectionManager.previewPairingURI(rawURI)
+    }
+
+    @discardableResult
+    func pair(withURI rawURI: String, deviceLabel: String? = nil) async throws -> String? {
         errorBanner = nil
         statusNotice = nil
-        let summary = try await connectionManager.pair(withURI: rawURI)
+        let (summary, sasCode) = try await connectionManager.pair(withURI: rawURI, deviceLabel: deviceLabel)
+        lastPairingSasCode = sasCode
         activeNodePeerId = summary.knownPeers.first?.peerId
         if let peerId = activeNodePeerId {
             activeChatTarget = .chiefOfStaff(nodePeerId: peerId)
         }
         selectionTick += 1
         await resumeAndHydrateActiveNode()
+        pullUiModelSections([.onboarding, .iui])
+        return sasCode
     }
 
     func unpairDevice() async {
         await connectionManager.unpair()
+        lastPairingSasCode = nil
+        pendingDeepLinkPairingURI = nil
         activeNodePeerId = nil
         activeChatTarget = nil
         inbox = .empty
@@ -372,6 +499,8 @@ final class CompanionStore {
         swarmTreesByKey.removeAll()
         chatThreads.resetAll()
         pendingActionItemIds.removeAll()
+        iuiView = nil
+        pullUiModelSections([.onboarding])
         errorBanner = nil
         statusNotice = nil
         selectionTick += 1
@@ -689,7 +818,7 @@ final class CompanionStore {
                    "result": raw
                ])
            ])) {
-            pullUiModelSections(applied.dirty)
+            pullUiModelSections(applied.dirty.union([.iui, .onboarding]))
             if let snapshot = try? uiModel.readTranscript() {
                 thread.applyTranscriptSnapshot(snapshot, senderLabel: senderLabel)
                 return
