@@ -259,7 +259,7 @@ private enum ParsedRenderedBlock: Identifiable {
     static func parse(_ json: JSONValue, index: Int) -> ParsedRenderedBlock? {
         guard let obj = json.objectValue else { return nil }
         if let ui = obj["Ui"]?.objectValue {
-            let id = ui["id"]?.stringValue ?? "ui-\(index)"
+            let id = ParsedRenderedNode.parseNodeId(ui["id"], fallback: "ui-\(index)")
             let title = ui["title"]?.stringValue
             let nodes = (ui["nodes"]?.arrayValue ?? []).enumerated().compactMap { idx, item in
                 ParsedRenderedNode.parse(item, fallbackId: "\(id)-n\(idx)")
@@ -272,7 +272,7 @@ private enum ParsedRenderedBlock: Identifiable {
             return .markdown(id: "md-\(index)", text: md)
         }
         if let sb = obj["HtmlSandbox"]?.objectValue {
-            let id = sb["id"]?.stringValue ?? "html-\(index)"
+            let id = ParsedRenderedNode.parseNodeId(sb["id"], fallback: "html-\(index)")
             return .htmlSandbox(
                 id: id,
                 title: sb["title"]?.stringValue,
@@ -312,10 +312,20 @@ private enum ParsedRenderedNode: Identifiable {
         }
     }
 
+    static func parseNodeId(_ value: JSONValue?, fallback: String) -> String {
+        if let str = value?.stringValue, !str.isEmpty {
+            return str
+        }
+        if let num = value?.uint64Value {
+            return String(num)
+        }
+        return fallback
+    }
+
     static func parse(_ json: JSONValue, fallbackId: String) -> ParsedRenderedNode? {
         guard let obj = json.objectValue else { return nil }
         if let el = obj["Element"]?.objectValue {
-            let id = el["id"]?.stringValue ?? fallbackId
+            let id = parseNodeId(el["id"], fallback: fallbackId)
             let kind = el["kind"]?.stringValue ?? "Box"
             let props = IuiPropsMap(from: el["props"])
             let children = (el["children"]?.arrayValue ?? []).enumerated().compactMap { idx, child in
@@ -325,12 +335,12 @@ private enum ParsedRenderedNode: Identifiable {
             return .element(id: id, kind: kind, props: props, children: children, autoClosed: autoClosed)
         }
         if let txt = obj["Text"]?.objectValue {
-            let id = txt["id"]?.stringValue ?? fallbackId
+            let id = parseNodeId(txt["id"], fallback: fallbackId)
             let text = txt["text"]?.stringValue ?? ""
             return .text(id: id, text: text)
         }
         if let esc = obj["EscapedMarkdown"]?.objectValue {
-            let id = esc["id"]?.stringValue ?? fallbackId
+            let id = parseNodeId(esc["id"], fallback: fallbackId)
             return .escapedMarkdown(
                 id: id,
                 markdown: esc["markdown"]?.stringValue ?? "",

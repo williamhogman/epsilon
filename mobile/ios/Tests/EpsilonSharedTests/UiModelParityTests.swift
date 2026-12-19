@@ -995,5 +995,110 @@ struct UiModelLiveFFITests {
         #expect(parsedCreds["version"]?.intValue == 2)
         #expect(parsedCreds["known_peers"]?.arrayValue?.count == 1)
     }
+
+    @Test("iOS UiModelFFIBridge transitions unpaired -> paired+disconnected -> paired+connected -> unpaired without false-green")
+    func iosOnboardingPairingAndAggregateConnectionTransitions() throws {
+        let model = try UiModelFFIBridge(capabilities: .iOS())
+        let peerId = String(repeating: "ab", count: 32)
+
+        // Helper matching CompanionStore.syncPairedPeersToUiModel
+        func feedMeshList(peers: [JSONValue], clearGateway: Bool = false) throws {
+            let reqUpd = try model.dispatchUiEvent(.object([
+                "type": .string("refresh_gateway"),
+                "refresh_remote": .bool(false),
+            ]))
+            let meshListId = try #require(
+                reqUpd.effects.first(where: { $0.effect == "rpc_call" && $0.method == "mesh.list" })?.id
+            )
+            _ = try model.applyWire(.object([
+                "input": .string("server_frame"),
+                "frame": .object([
+                    "frame": .string("response"),
+                    "id": .uint(meshListId),
+                    "result": .object(["peers": .array(peers)]),
+                ]),
+            ]))
+            if clearGateway,
+               let gwId = reqUpd.effects.first(where: { $0.effect == "rpc_call" && $0.method == "mesh.gateway.snapshot" })?.id
+            {
+                _ = try model.applyWire(.object([
+                    "input": .string("server_frame"),
+                    "frame": .object([
+                        "frame": .string("response"),
+                        "id": .uint(gwId),
+                        "result": .object([
+                            "local_peer_id": .string("local"),
+                            "nodes": .array([]),
+                        ]),
+                    ]),
+                ]))
+            }
+        }
+
+        // 1. Unpaired: devicePaired == false, healthy == false, emptyState.kind == "device_unpaired"
+        _ = try model.applyWire(.object([
+            "input": .string("connection_changed"),
+            "status": .object(["state": .string("connected")]),
+        ]))
+        let unpaired = try model.readOnboarding()
+        #expect(unpaired.devicePaired == false)
+        #expect(unpaired.healthy == false)
+        #expect(unpaired.emptyState.kind == "device_unpaired")
+        #expect(unpaired.emptyState.title != "All clear")
+
+        // 2. Paired + disconnected: feed mesh.list peer record + aggregate disconnected status
+        let peerRecord: JSONValue = .object([
+            "peer_id": .string(peerId),
+            "label": .string("Mac Studio"),
+            "trust_tier": .string("owner_device"),
+            "can_enroll_ephemeral": .bool(false),
+            "cert": .object([
+                "claims": .object([
+                    "cert_id": .string("keychain-\(peerId)"),
+                    "peer_id": .string(peerId),
+                    "label": .string("Mac Studio"),
+                    "trust_tier": .string("owner_device"),
+                    "issued_at_ms": .uint(1_700_000_000_000),
+                    "expires_at_ms": .uint(1_900_000_000_000),
+                ]),
+                "issuer_public_key_hex": .string(""),
+                "signature_hex": .string(""),
+            ]),
+            "direct_addrs": .array([.string("192.168.1.42:4433")]),
+            "revoked": .bool(false),
+            "paired_at_ms": .uint(1_700_000_000_000),
+        ])
+        try feedMeshList(peers: [peerRecord])
+        _ = try model.applyWire(.object([
+            "input": .string("connection_changed"),
+            "status": .object([
+                "state": .string("disconnected"),
+                "reason": .string("paired mesh node offline"),
+            ]),
+        ]))
+        let pairedOffline = try model.readOnboarding()
+        #expect(pairedOffline.devicePaired == true)
+        #expect(pairedOffline.healthy == false)
+        #expect(pairedOffline.emptyState.kind == "daemon_offline")
+        #expect(pairedOffline.emptyState.title != "All clear")
+
+        // 3. Paired + connected: aggregate connection_changed -> connected (peer_id omitted)
+        _ = try model.applyWire(.object([
+            "input": .string("connection_changed"),
+            "status": .object(["state": .string("connected")]),
+        ]))
+        let pairedConnected = try model.readOnboarding()
+        #expect(pairedConnected.devicePaired == true)
+        #expect(pairedConnected.healthy == true)
+        #expect(pairedConnected.emptyState.kind != "daemon_offline")
+        #expect(pairedConnected.emptyState.kind != "device_unpaired")
+
+        // 4. Unpair revert: empty mesh.list + empty gateway snapshot -> devicePaired == false, healthy == false
+        try feedMeshList(peers: [], clearGateway: true)
+        let afterUnpair = try model.readOnboarding()
+        #expect(afterUnpair.devicePaired == false)
+        #expect(afterUnpair.healthy == false)
+        #expect(afterUnpair.emptyState.kind == "device_unpaired")
+    }
 }
 #endif

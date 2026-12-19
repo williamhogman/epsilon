@@ -91,14 +91,15 @@ public struct NativeQRCodeView: View {
         .accessibilityLabel("Mobile pairing QR code")
     }
 
+    private static let ciContext = CIContext()
+
     private static func makeQRImage(from text: String) -> Image? {
         guard !text.isEmpty, let data = text.data(using: .utf8) else { return nil }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = data
         filter.correctionLevel = "M"
         guard let output = filter.outputImage else { return nil }
-        let context = CIContext()
-        guard let cgImage = context.createCGImage(output, from: output.extent) else { return nil }
+        guard let cgImage = ciContext.createCGImage(output, from: output.extent) else { return nil }
         #if canImport(AppKit)
         let nsImg = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         return Image(nsImage: nsImg)
@@ -195,7 +196,7 @@ public struct OnboardingStageView: View {
                     .foregroundStyle(stageHeaderTint)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(onboarding.emptyState.title)
+                    Text(stageHeaderTitle)
                         .font(.headline)
                         .foregroundStyle(Theme.textPrimary)
                     Text("Step \(min(Int(onboarding.stageIndex) + 1, Int(onboarding.totalSteps))) of \(onboarding.totalSteps) · \(onboarding.completedSteps)/\(onboarding.totalSteps) complete")
@@ -231,7 +232,21 @@ public struct OnboardingStageView: View {
         }
     }
 
+    private var isCompactIOSUnpaired: Bool {
+        onboarding.emptyState.kind == "device_unpaired" || (isCompactIOS && !onboarding.devicePaired)
+    }
+
+    private var stageHeaderTitle: String {
+        if isCompactIOSUnpaired && onboarding.emptyState.kind != "device_unpaired" {
+            return "Pair your computer"
+        }
+        return onboarding.emptyState.title
+    }
+
     private var stageHeaderSymbol: String {
+        if isCompactIOSUnpaired {
+            return "iphone.gen3.radiowaves.left.and.right"
+        }
         switch onboarding.emptyState.kind {
         case "daemon_offline":
             return "bolt.slash.circle.fill"
@@ -247,6 +262,9 @@ public struct OnboardingStageView: View {
     }
 
     private var stageHeaderTint: Color {
+        if isCompactIOSUnpaired {
+            return Theme.accent
+        }
         switch onboarding.emptyState.kind {
         case "daemon_offline":
             return Theme.statusWarn
@@ -288,9 +306,13 @@ public struct OnboardingStageView: View {
 
     @ViewBuilder
     private var stage0ConnectionHealthCard: some View {
-        if isCompactIOS || onboarding.emptyState.kind == "device_unpaired" {
+        if onboarding.emptyState.kind == "device_unpaired" || (isCompactIOS && !onboarding.devicePaired) {
             VStack(alignment: .leading, spacing: Theme.Spacing.md) {
-                Text(onboarding.emptyState.subtitle)
+                Text(
+                    onboarding.emptyState.kind == "device_unpaired"
+                        ? onboarding.emptyState.subtitle
+                        : "Scan a QR code from your Mac or Linux daemon to connect over Personal Mesh."
+                )
                     .font(.callout)
                     .foregroundStyle(Theme.textSecondary)
 
@@ -317,57 +339,75 @@ public struct OnboardingStageView: View {
                     .font(.callout)
                     .foregroundStyle(Theme.textSecondary)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    metaRow(label: "Socket", value: socketPath, monospaced: true)
-                    if attempt > 0 {
-                        metaRow(label: "Reconnect Attempts", value: "#\(attempt)", monospaced: true)
+                if !isCompactIOS || attempt > 0 || (recovery?.lastError?.isEmpty == false) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !isCompactIOS {
+                            metaRow(label: "Socket", value: socketPath, monospaced: true)
+                        }
+                        if attempt > 0 {
+                            metaRow(label: "Reconnect Attempts", value: "#\(attempt)", monospaced: true)
+                        }
+                        if let lastError = recovery?.lastError, !lastError.isEmpty {
+                            metaRow(label: "Last Error", value: lastError, isError: true)
+                        }
                     }
-                    if let lastError = recovery?.lastError, !lastError.isEmpty {
-                        metaRow(label: "Last Error", value: lastError, isError: true)
-                    }
+                    .padding(Theme.Spacing.md)
+                    .epsilonSurface(fill: Theme.bgSubtle, cornerRadius: Theme.Radius.row)
                 }
-                .padding(Theme.Spacing.md)
-                .epsilonSurface(fill: Theme.bgSubtle, cornerRadius: Theme.Radius.row)
 
-                HStack(spacing: Theme.Spacing.sm) {
+                if isCompactIOS {
                     Button {
                         callbacks.onReconnect()
                     } label: {
                         Label("Reconnect", systemImage: "arrow.clockwise")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.accentText)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 9)
+                            .frame(maxWidth: .infinity, minHeight: Theme.minTapTarget)
                             .background(Theme.accentSolid)
                             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
                     }
                     .buttonStyle(.plain)
-
-                    Spacer(minLength: Theme.Spacing.xs)
-
-                    HStack(spacing: 6) {
-                        Text(cliHint)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(Theme.textPrimary)
-                            .textSelection(.enabled)
+                } else {
+                    HStack(spacing: Theme.Spacing.sm) {
                         Button {
-                            PlatformClipboard.copy(cliHint)
-                            copiedCliHint = true
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .seconds(1.5))
-                                copiedCliHint = false
-                            }
+                            callbacks.onReconnect()
                         } label: {
-                            Image(systemName: copiedCliHint ? "checkmark" : "doc.on.doc")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(copiedCliHint ? Theme.statusOnline : Theme.textSecondary)
+                            Label("Reconnect", systemImage: "arrow.clockwise")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.accentText)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(Theme.accentSolid)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Copy daemon start command")
+
+                        Spacer(minLength: Theme.Spacing.xs)
+
+                        HStack(spacing: 6) {
+                            Text(cliHint)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(Theme.textPrimary)
+                                .textSelection(.enabled)
+                            Button {
+                                PlatformClipboard.copy(cliHint)
+                                copiedCliHint = true
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    copiedCliHint = false
+                                }
+                            } label: {
+                                Image(systemName: copiedCliHint ? "checkmark" : "doc.on.doc")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(copiedCliHint ? Theme.statusOnline : Theme.textSecondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Copy daemon start command")
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .epsilonSurface(fill: Theme.bgCanvas, cornerRadius: Theme.Radius.badge + 2)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .epsilonSurface(fill: Theme.bgCanvas, cornerRadius: Theme.Radius.badge + 2)
                 }
             }
         }

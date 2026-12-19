@@ -1253,6 +1253,10 @@ public final class EpsilonStore {
         guard depth < 6 else { return }
         for effect in effects {
             switch effect.effect {
+            case "copy_to_clipboard":
+                if let text = effect.text {
+                    PlatformClipboard.copy(text)
+                }
             case "subscribe_events":
                 if let scope = effect.scope, effect.targetPeer == nil {
                     let afterSeq = (effect.afterSeq ?? 0) > 0 ? effect.afterSeq : nil
