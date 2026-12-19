@@ -803,6 +803,11 @@ impl PairV3SessionManager {
         })
     }
 
+    /// Return `true` iff `session_id` is currently active (not burned or unknown).
+    pub fn is_active(&self, session_id: &str) -> bool {
+        self.active.contains_key(session_id)
+    }
+
     /// Permanently burn a `Confirmed` session once the signed certificate bundle is issued
     /// and handed off, immediately zeroizing `ephemeral_secret`.
     pub fn mark_completed(&mut self, session_id: &str) -> Option<PairV3SessionStatus> {

@@ -130,9 +130,21 @@ pub fn validate_pair_relay_hint(url: &str) -> Result<(), String> {
     if authority.is_empty() || authority.contains('@') {
         return Err("invalid relay_url: invalid host or embedded credentials".to_owned());
     }
-    let is_loopback = authority.starts_with("127.0.0.1")
-        || authority.starts_with("localhost")
-        || authority.starts_with("[::1]");
+    let host_only = if authority.starts_with('[') {
+        let Some((bracketed, port_rest)) = authority.split_once(']') else {
+            return Err("invalid relay_url: unclosed IPv6 host bracket".to_owned());
+        };
+        if !port_rest.is_empty() && !port_rest.starts_with(':') {
+            return Err("invalid relay_url: invalid suffix after IPv6 host".to_owned());
+        }
+        format!("{bracketed}]")
+    } else {
+        authority.split(':').next().unwrap_or("").to_owned()
+    };
+    if host_only.is_empty() {
+        return Err("invalid relay_url: missing host".to_owned());
+    }
+    let is_loopback = matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "[::1]");
     match scheme {
         "https" => Ok(()),
         "http" if is_loopback => Ok(()),
@@ -524,5 +536,38 @@ mod tests {
         let wrapped = RedactedPairingUri::new(format!("epsilon-pair://v3#{secret}"));
         assert!(!format!("{wrapped:?}").contains(&secret));
         assert!(!format!("{wrapped}").contains(&secret));
+    }
+
+    #[test]
+    fn validate_pair_relay_hint_rejects_loopback_prefix_spoofing() {
+        for bad in [
+            "http://localhost.attacker.example",
+            "http://localhost.attacker.example:8080",
+            "http://127.0.0.1.attacker.example",
+            "http://127.0.0.1.attacker.example:443/path",
+            "http://[::1].attacker.example",
+            "http://[::1",
+            "http://example.com",
+        ] {
+            assert!(
+                validate_pair_relay_hint(bad).is_err(),
+                "must reject spoofed plaintext http host: {bad}"
+            );
+        }
+        for good in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8080",
+            "http://localhost",
+            "http://localhost:3000/relay",
+            "http://[::1]",
+            "http://[::1]:8080",
+            "https://relay.example.com",
+            "https://localhost.attacker.example",
+        ] {
+            assert!(
+                validate_pair_relay_hint(good).is_ok(),
+                "must accept valid relay hint: {good}"
+            );
+        }
     }
 }

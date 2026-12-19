@@ -24,16 +24,18 @@ use epsilon_bus::{
     MeshNodeAuthorizer, PairRecvStream, PairSendStream, PairV3ConfirmOutcome, PairV3SessionConfig,
     PairV3SessionManager, RelayConfig, Zeroizing, compute_joiner_proof_mac, constant_time_eq,
     decode_pair_v3_secret, derive_pair_v3_sas, dial_pair_stream_ephemeral, format_pairing_uri_v3,
-    format_sas_display, issue_delegated_ephemeral_cert, issue_root_node_cert, parse_pairing_uri_v3,
-    validate_http_relay_url, verify_host_proof_mac_ct,
+    format_sas_display, issue_delegated_ephemeral_cert, issue_root_node_cert,
+    normalize_rendezvous_v2_url, parse_pairing_uri_v3, validate_http_relay_url,
+    verify_host_proof_mac_ct,
 };
 use epsilon_core::{CoreError, CoreResult, PeerStore};
 use epsilon_proto::{
-    DEFAULT_PAIR_V3_TTL_MS, DEFAULT_QR_QUIET_ZONE, MAX_PAIR_V3_FRAME_BYTES, MAX_PAIR_V3_TTL_MS,
-    NodeCapabilities, NodeCertClaims, NodeTrustTier, PAIR_V3_NONCE_BYTES, PAIR_V3_SECRET_BYTES,
-    PAIR_V3_SESSION_ID_BYTES, PAIRING_V3_VERSION, PairV3Completion, PairV3HostChallengeAck,
-    PairV3IssuedBundle, PairV3JoinRequest, PairV3Payload, PeerId, PeerRecord, ProjectSlug, QrCode,
-    RpcError, SignedNodeCert, validate_pair_node_label,
+    DEFAULT_PAIR_V3_TTL_MS, DEFAULT_QR_QUIET_ZONE, MAX_CONTACT_DIRECT_ADDRS,
+    MAX_PAIR_V3_FRAME_BYTES, MAX_PAIR_V3_TTL_MS, NodeCapabilities, NodeCertClaims, NodeTrustTier,
+    PAIR_V3_NONCE_BYTES, PAIR_V3_SECRET_BYTES, PAIR_V3_SESSION_ID_BYTES, PAIRING_V3_VERSION,
+    PairV3Completion, PairV3HostChallengeAck, PairV3IssuedBundle, PairV3JoinRequest, PairV3Payload,
+    PeerId, PeerRecord, ProjectSlug, QrCode, RpcError, SignedNodeCert, is_strict_lower_hex,
+    validate_pair_direct_addr, validate_pair_node_label, validate_pair_relay_hint,
 };
 use rand::TryRngCore;
 use rand::rngs::OsRng;
@@ -615,10 +617,16 @@ impl DaemonState {
         params: Value,
     ) -> Result<Value, RpcError> {
         let params: MeshPairConfirmParams = parse_params(params)?;
+        if let Some(ref lbl) = params.label {
+            validate_pair_node_label(lbl)
+                .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e))?;
+        }
         let now_ms = self.clock().now_ms();
         let controller = self.pairing_controller();
 
-        let outcome = {
+        // Atomically transition the session state and take ownership of the waiting stream
+        // ONLY when `confirm_sas` actually leaves `AwaitingSasConfirm` or burns the session.
+        let (outcome, taken_waiter) = {
             let mut mgr = controller.manager.lock().await;
             match mgr.confirm_sas(
                 &params.session_id,
@@ -627,11 +635,20 @@ impl DaemonState {
                 params.label.as_deref(),
                 now_ms,
             ) {
-                Ok(out) => out,
+                Ok(out) => {
+                    let waiter = controller.waiters.lock().await.remove(&params.session_id);
+                    (out, waiter)
+                }
                 Err(err) => {
                     let reason = err.to_string();
+                    let burned = !mgr.is_active(&params.session_id);
+                    let waiter = if burned {
+                        controller.waiters.lock().await.remove(&params.session_id)
+                    } else {
+                        None
+                    };
                     drop(mgr);
-                    if let Some(tx) = controller.waiters.lock().await.remove(&params.session_id) {
+                    if let Some(tx) = waiter {
                         let _ = tx.send(PairV3Completion::Rejected {
                             reason: reason.clone(),
                         });
@@ -643,7 +660,7 @@ impl DaemonState {
 
         match outcome {
             PairV3ConfirmOutcome::Rejected { session_id, reason } => {
-                if let Some(tx) = controller.waiters.lock().await.remove(&session_id) {
+                if let Some(tx) = taken_waiter {
                     let _ = tx.send(PairV3Completion::Rejected { reason });
                 }
                 let status = controller
@@ -677,8 +694,7 @@ impl DaemonState {
                     .await;
                 match mint_res {
                     Ok((bundle, peer_record)) => {
-                        let waiter = controller.waiters.lock().await.remove(&session_id);
-                        let delivered = match waiter {
+                        let delivered = match taken_waiter {
                             Some(tx) => tx
                                 .send(PairV3Completion::Approved {
                                     bundle: Box::new(bundle),
@@ -696,7 +712,7 @@ impl DaemonState {
                     }
                     Err(err) => {
                         let reason = err.message.clone();
-                        if let Some(tx) = controller.waiters.lock().await.remove(&session_id) {
+                        if let Some(tx) = taken_waiter {
                             let _ = tx.send(PairV3Completion::Rejected {
                                 reason: reason.clone(),
                             });
@@ -767,7 +783,9 @@ impl DaemonState {
         .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e))?;
         drop(bus_key);
 
-        let result = self.apply_pair_v3_issued_bundle(&joined.bundle).await?;
+        let result = self
+            .apply_pair_v3_issued_bundle(&joined.bundle, &joined.host_peer_id)
+            .await?;
         Ok(json!({
             "paired": true,
             "sas_code": joined.sas_code,
@@ -948,10 +966,14 @@ impl DaemonState {
 
         let host_direct_addrs = format_bound_addrs(&transport);
         let host_relay_url = transport.local_relay_url();
-        let (rendezvous_url, rendezvous_key_hex) = match self.load_rendezvous_v2_credentials().await
-        {
-            Ok(Some((u, k))) => (Some(u), Some(k.to_string())),
-            _ => (None, None),
+        // Never disclose mesh-wide Rendezvous `/v2` credentials to EphemeralVm joiners.
+        let (rendezvous_url, rendezvous_key_hex) = if trust_tier == NodeTrustTier::EphemeralVm {
+            (None, None)
+        } else {
+            match self.load_rendezvous_v2_credentials().await {
+                Ok(Some((u, k))) => (Some(u), Some(k.to_string())),
+                _ => (None, None),
+            }
         };
 
         let bundle = PairV3IssuedBundle {
@@ -973,6 +995,7 @@ impl DaemonState {
     pub(crate) async fn apply_pair_v3_issued_bundle(
         self: &Arc<Self>,
         bundle: &PairV3IssuedBundle,
+        expected_host_peer_id: &PeerId,
     ) -> Result<AppliedPairV3Bundle, RpcError> {
         let _mesh_guard = self.mesh_lock().lock().await;
         let bus_key = self.load_or_generate_bus_identity_key().await?;
@@ -980,7 +1003,7 @@ impl DaemonState {
         drop(bus_key);
 
         let now_ms = self.clock().now_ms();
-        verify_pair_v3_issued_bundle(bundle, &local_peer_id, now_ms)
+        verify_pair_v3_issued_bundle(bundle, &local_peer_id, expected_host_peer_id, now_ms)
             .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e))?;
 
         let mesh_dir = self.mesh_dir();
@@ -1041,18 +1064,65 @@ pub(crate) struct AppliedPairV3Bundle {
     pub(crate) bound_addrs: Vec<String>,
 }
 
-/// Strictly verify every certificate and binding inside a [`PairV3IssuedBundle`] fail-closed.
+/// Strictly verify every certificate, peer binding, and host metadata field inside a
+/// [`PairV3IssuedBundle`] fail-closed.
 pub fn verify_pair_v3_issued_bundle(
     bundle: &PairV3IssuedBundle,
     expected_joiner_peer_id: &PeerId,
+    expected_host_peer_id: &PeerId,
     now_ms: u64,
 ) -> Result<(), String> {
+    if !is_strict_lower_hex(&bundle.mesh_ca_public_key_hex, 64) {
+        return Err(
+            "invalid mesh_ca_public_key_hex in issued bundle: expected 64 lowercase hex characters"
+                .to_owned(),
+        );
+    }
+    if bundle.host_peer_id != *expected_host_peer_id {
+        return Err("bundle host_peer_id does not match authenticated pairing host".to_owned());
+    }
     if bundle.issued_cert.claims.peer_id != *expected_joiner_peer_id {
         return Err("issued_cert peer_id does not match local joiner identity".to_owned());
     }
     if bundle.host_cert.claims.peer_id != bundle.host_peer_id {
         return Err("host_cert peer_id does not match host_peer_id".to_owned());
     }
+    validate_pair_node_label(&bundle.host_label)
+        .map_err(|e| format!("invalid host_label in issued bundle: {e}"))?;
+    if bundle.host_direct_addrs.len() > MAX_CONTACT_DIRECT_ADDRS {
+        return Err(format!(
+            "too many host_direct_addrs in issued bundle ({} > {MAX_CONTACT_DIRECT_ADDRS})",
+            bundle.host_direct_addrs.len()
+        ));
+    }
+    for addr in &bundle.host_direct_addrs {
+        validate_pair_direct_addr(addr)
+            .map_err(|e| format!("invalid host_direct_addr in issued bundle: {e}"))?;
+    }
+    if let Some(ref relay_url) = bundle.host_relay_url {
+        validate_pair_relay_hint(relay_url)
+            .map_err(|e| format!("invalid host_relay_url in issued bundle: {e}"))?;
+    }
+    match (&bundle.rendezvous_url, &bundle.rendezvous_key_hex) {
+        (None, None) => {}
+        (Some(url), Some(key_hex)) => {
+            normalize_rendezvous_v2_url(url)
+                .map_err(|e| format!("invalid rendezvous_url in issued bundle: {e}"))?;
+            if !is_strict_lower_hex(key_hex, 64) {
+                return Err(
+                    "invalid rendezvous_key_hex in issued bundle: expected 64 lowercase hex characters"
+                        .to_owned(),
+                );
+            }
+        }
+        _ => {
+            return Err(
+                "issued bundle rendezvous_url and rendezvous_key_hex must either both be set or both omitted"
+                    .to_owned(),
+            );
+        }
+    }
+
     let authorizer = MeshNodeAuthorizer::new(bundle.mesh_ca_public_key_hex.clone());
     // Allow up to 5s of forward host clock skew on newly minted certs.
     let verify_now_ms = if bundle.issued_cert.claims.issued_at_ms > now_ms
@@ -1073,12 +1143,16 @@ pub fn verify_pair_v3_issued_bundle(
     authorizer
         .authorize(
             &bundle.host_cert,
-            &bundle.host_peer_id,
+            expected_host_peer_id,
             verify_now_ms,
             &Ed25519Verifier,
         )
         .map_err(|e| format!("host_cert verification failed: {e}"))?;
     Ok(())
+}
+
+fn compute_completion_now_ms(initial_now_ms: u64, elapsed: Duration) -> u64 {
+    initial_now_ms.saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
 // -----------------------------------------------------------------------------
@@ -1088,6 +1162,7 @@ pub fn verify_pair_v3_issued_bundle(
 /// Result of a completed `/epsilon/pair/1` joiner handshake.
 #[derive(Debug)]
 pub struct PairV3JoinResult {
+    pub host_peer_id: PeerId,
     pub sas_code: String,
     pub bundle: PairV3IssuedBundle,
 }
@@ -1106,6 +1181,7 @@ pub async fn execute_pair_v3_join<F>(
 where
     F: FnOnce(&str, &PairV3HostChallengeAck) + Send,
 {
+    let started = tokio::time::Instant::now();
     let payload = parse_pairing_uri_v3(uri).map_err(|e| e.to_string())?;
     if now_ms >= payload.expires_at_ms {
         return Err("pairing URI has already expired".to_owned());
@@ -1205,8 +1281,15 @@ where
         let _ = send.finish();
         match completion {
             PairV3Completion::Approved { bundle } => {
-                verify_pair_v3_issued_bundle(&bundle, &joiner_peer_id, now_ms)?;
+                let completion_now_ms = compute_completion_now_ms(now_ms, started.elapsed());
+                verify_pair_v3_issued_bundle(
+                    &bundle,
+                    &joiner_peer_id,
+                    &payload.host_peer_id,
+                    completion_now_ms,
+                )?;
                 Ok(PairV3JoinResult {
+                    host_peer_id: payload.host_peer_id.clone(),
                     sas_code,
                     bundle: *bundle,
                 })
@@ -1518,6 +1601,235 @@ mod tests {
         assert!(
             host_expired_err.contains("expired") || host_expired_err.contains("rejected"),
             "unexpected expiry error: {host_expired_err}"
+        );
+
+        host.shutdown_iroh_inbound_supervisor().await;
+    }
+
+    #[tokio::test]
+    async fn pair_v3_bundle_verification_binds_host_metadata_and_handles_elapsed_sas_wait() {
+        let now_ms = 1_700_000_000_000u64;
+        let ca = Ed25519KeyPair::try_generate().unwrap();
+        let host_a = Ed25519KeyPair::try_generate().unwrap();
+        let host_b = Ed25519KeyPair::try_generate().unwrap();
+        let joiner = Ed25519KeyPair::try_generate().unwrap();
+
+        // Mint issued_cert 15s AFTER join started (simulating real human SAS wait > 5s!).
+        let human_wait = Duration::from_secs(15);
+        let issued_at = now_ms + 15_000;
+        let issued_cert = issue_root_node_cert(
+            NodeCertClaims {
+                cert_id: "cert-joiner".to_owned(),
+                peer_id: joiner.peer_id(),
+                label: "iphone".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                can_enroll_ephemeral: false,
+                allowed_projects: Vec::new(),
+                issued_at_ms: issued_at,
+                expires_at_ms: issued_at + 86_400_000,
+                delegation_depth: 0,
+                issuer_cert_id: None,
+            },
+            &ca,
+        )
+        .unwrap();
+        let host_a_cert = issue_root_node_cert(
+            NodeCertClaims {
+                cert_id: "cert-host-a".to_owned(),
+                peer_id: host_a.peer_id(),
+                label: "laptop".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                can_enroll_ephemeral: false,
+                allowed_projects: Vec::new(),
+                issued_at_ms: now_ms,
+                expires_at_ms: now_ms + 86_400_000,
+                delegation_depth: 0,
+                issuer_cert_id: None,
+            },
+            &ca,
+        )
+        .unwrap();
+
+        let valid_bundle = PairV3IssuedBundle {
+            mesh_ca_public_key_hex: ca.public_key_hex(),
+            issued_cert,
+            host_peer_id: host_a.peer_id(),
+            host_label: "laptop".to_owned(),
+            host_cert: host_a_cert,
+            host_direct_addrs: vec!["127.0.0.1:41234".to_owned()],
+            host_relay_url: Some("https://relay.example.com".to_owned()),
+            rendezvous_url: Some("https://rv.example.com".to_owned()),
+            rendezvous_key_hex: Some("aa".repeat(32)),
+        };
+
+        // Using stale `now_ms` (without elapsed wait) would fail, while `compute_completion_now_ms`
+        // succeeds cleanly after a 15s human confirmation wait!
+        assert!(
+            verify_pair_v3_issued_bundle(
+                &valid_bundle,
+                &joiner.peer_id(),
+                &host_a.peer_id(),
+                now_ms
+            )
+            .is_err()
+        );
+        let completion_now = compute_completion_now_ms(now_ms, human_wait);
+        verify_pair_v3_issued_bundle(
+            &valid_bundle,
+            &joiner.peer_id(),
+            &host_a.peer_id(),
+            completion_now,
+        )
+        .expect("elapsed now_ms > 5s must succeed");
+
+        // Mismatched expected_host_peer_id MUST fail closed!
+        let err_host = verify_pair_v3_issued_bundle(
+            &valid_bundle,
+            &joiner.peer_id(),
+            &host_b.peer_id(),
+            completion_now,
+        )
+        .expect_err("mismatched host_peer_id must fail closed");
+        assert!(err_host.contains("host_peer_id"));
+
+        // Spoofed http://localhost.attacker.example relay hint MUST fail closed!
+        let mut bad_relay = valid_bundle.clone();
+        bad_relay.host_relay_url = Some("http://localhost.attacker.example".to_owned());
+        assert!(
+            verify_pair_v3_issued_bundle(
+                &bad_relay,
+                &joiner.peer_id(),
+                &host_a.peer_id(),
+                completion_now,
+            )
+            .is_err()
+        );
+
+        // Invalid host_label, invalid direct_addr, and half-populated rendezvous MUST fail closed!
+        let mut bad_label = valid_bundle.clone();
+        bad_label.host_label = "bad\nlabel".to_owned();
+        assert!(
+            verify_pair_v3_issued_bundle(
+                &bad_label,
+                &joiner.peer_id(),
+                &host_a.peer_id(),
+                completion_now,
+            )
+            .is_err()
+        );
+
+        let mut bad_addr = valid_bundle.clone();
+        bad_addr.host_direct_addrs = vec!["0.0.0.0:1234".to_owned()];
+        assert!(
+            verify_pair_v3_issued_bundle(
+                &bad_addr,
+                &joiner.peer_id(),
+                &host_a.peer_id(),
+                completion_now,
+            )
+            .is_err()
+        );
+
+        let mut half_rdv = valid_bundle.clone();
+        half_rdv.rendezvous_key_hex = None;
+        assert!(
+            verify_pair_v3_issued_bundle(
+                &half_rdv,
+                &joiner.peer_id(),
+                &host_a.peer_id(),
+                completion_now,
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_v3_ephemeral_vm_omits_rendezvous_key_and_invalid_label_confirm_preserves_waiter()
+    {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let (_tmp, host) = spawn_test_host(Arc::clone(&clock)).await;
+
+        // Configure & enable Rendezvous /v2 on host so rendezvous credentials exist on disk.
+        let rdv_key_hex = "cc".repeat(32);
+        let _ = host
+            .rpc_mesh_rendezvous_configure(json!({
+                "enabled": true,
+                "url": "https://rv.example.com/v2",
+                "key_hex": rdv_key_hex,
+            }))
+            .await
+            .expect("configure rendezvous");
+
+        // Start an EphemeralVm pairing session (must NOT receive mesh-wide rendezvous_key_hex).
+        let started = host
+            .rpc_mesh_pair_start(json!({
+                "ttl_ms": 60_000,
+                "trust_tier": "ephemeral_vm",
+                "allowed_projects": ["demo-proj"],
+            }))
+            .await
+            .expect("start ephemeral_vm session");
+        let session_id = started["session_id"].as_str().unwrap().to_owned();
+        let pairing_uri = started["pairing_uri"].as_str().unwrap().to_owned();
+
+        let joiner_key = Ed25519KeyPair::try_generate().unwrap();
+        let joiner_key_clone = Ed25519KeyPair::from_secret_bytes(&joiner_key.secret_bytes());
+        let now = clock.now_ms();
+        let join_task = tokio::spawn(async move {
+            execute_pair_v3_join(
+                &pairing_uri,
+                &joiner_key_clone,
+                Some("vm-1".to_owned()),
+                &RelayConfig::DisabledLocalOnly,
+                now,
+                |_, _| {},
+            )
+            .await
+        });
+
+        let awaiting = wait_for_awaiting_sas(&host, &session_id).await;
+        let sas = awaiting.sas_code.clone().expect("sas");
+
+        // Calling confirm with an INVALID label MUST fail without dropping/cancelling the active waiter!
+        let bad_label_err = host
+            .rpc_mesh_pair_confirm(json!({
+                "session_id": session_id,
+                "confirm": true,
+                "sas_code": sas,
+                "label": "bad\nlabel",
+            }))
+            .await
+            .expect_err("invalid label must be rejected");
+        assert!(bad_label_err.message.contains("node_label"));
+
+        // Follow-up valid confirm MUST still succeed and deliver the bundle to the waiting joiner!
+        let ok_confirm = host
+            .rpc_mesh_pair_confirm(json!({
+                "session_id": session_id,
+                "confirm": true,
+                "sas_code": sas,
+                "label": "vm-sandbox",
+            }))
+            .await
+            .expect("valid confirm after invalid-label error must succeed");
+        assert_eq!(ok_confirm["confirmed"], true);
+        assert_eq!(ok_confirm["delivered"], true);
+
+        let join_res = join_task
+            .await
+            .expect("join task")
+            .expect("ephemeral_vm join must complete cleanly");
+        assert_eq!(
+            join_res.bundle.issued_cert.claims.trust_tier,
+            NodeTrustTier::EphemeralVm
+        );
+        assert!(
+            join_res.bundle.rendezvous_url.is_none(),
+            "EphemeralVm must NOT receive mesh-wide rendezvous_url"
+        );
+        assert!(
+            join_res.bundle.rendezvous_key_hex.is_none(),
+            "EphemeralVm must NOT receive mesh-wide rendezvous_key_hex"
         );
 
         host.shutdown_iroh_inbound_supervisor().await;
