@@ -15,10 +15,10 @@ private func loadUiModelGoldenFixture(_ name: String) throws -> Data {
 
 // MARK: - 1. Golden JSON Schema Parity (ALL 18 Fixtures — Runs in FFI & Nix Sandbox Modes)
 
-@Suite("UiModel 18 Golden JSON Section Fixtures")
+@Suite("UiModel 20 Golden JSON Section Fixtures")
 struct UiModelGoldenFixtureTests {
-    @Test("All 18 golden ui_model_sections JSON fixtures decode cleanly with verified fields")
-    func decodeAll18GoldenSectionFixtures() throws {
+    @Test("All 20 golden ui_model_sections JSON fixtures decode cleanly with verified fields")
+    func decodeAll20GoldenSectionFixtures() throws {
         let decoder = JSONDecoder()
 
         // 1. agents_roster.json
@@ -100,7 +100,9 @@ struct UiModelGoldenFixtureTests {
         #expect(shell.route.sessionId == "sess-golden")
         #expect(shell.inboxBadgeCount == 2)
         #expect(shell.fileDrawerOpen == true)
-        #expect(shell.revision == 13)
+        #expect(shell.revision == 14)
+        #expect(shell.daemonConnected == true)
+        #expect(shell.healthy == true)
 
         // 12. sidebar_tree.json
         let sidebar = try decoder.decode(SidebarTreeViewDTO.self, from: try loadUiModelGoldenFixture("sidebar_tree"))
@@ -157,6 +159,27 @@ struct UiModelGoldenFixtureTests {
         #expect(voice.phase.provider == "openai-realtime")
         #expect(voice.phase.sampleRateHz == 24000)
         #expect(voice.phase.partialUserTranscript == "Check inbox")
+
+        // 19. iui.json
+        let iui = try decoder.decode(IuiViewDTO.self, from: try loadUiModelGoldenFixture("iui"))
+        #expect(iui.sessionId == "sess-golden")
+        #expect(iui.blocks.count == 1)
+        #expect(iui.blocks[0].blockId == "stream:sess-golden:b0")
+        #expect(iui.blocks[0].tier == 1)
+        #expect(iui.blocks[0].htmlSandboxOptedIn == false)
+        #expect(iui.blocks[0].rendered.totalNodes == 1)
+        #expect(iui.blocks[0].fallbackMarkdown.contains("Status"))
+
+        // 20. onboarding.json
+        let onboarding = try decoder.decode(OnboardingViewDTO.self, from: try loadUiModelGoldenFixture("onboarding"))
+        #expect(onboarding.stage == "stage1_provider_setup")
+        #expect(onboarding.stageIndex == 1)
+        #expect(onboarding.totalSteps == 4)
+        #expect(onboarding.daemonConnected == true)
+        #expect(onboarding.healthy == true)
+        #expect(onboarding.steps.count == 4)
+        #expect(onboarding.emptyState.kind == "provider_not_configured")
+        #expect(onboarding.emptyState.title != "All clear")
     }
 }
 
@@ -197,6 +220,8 @@ struct UiModelLiveFFITests {
         _ = try model.readDiagnostics()
         _ = try model.readVoiceBar()
         _ = try model.readToasts()
+        _ = try model.readIui()
+        _ = try model.readOnboarding()
     }
 
     @Test("5-tier Inbox ordering obeys Rust L0 cmp_inbox_projection_items and deterministic snooze clock (Bug #3)")
@@ -495,6 +520,71 @@ struct UiModelLiveFFITests {
         let tail = try model.readStreamingTail()
         #expect(tail.streaming == true)
         #expect(tail.turn?.text == "Hello world!")
+    }
+
+    @Test("HotPatchKind rawValue 6 maps to .iuiPatch and live streaming drains IUI patches")
+    func hotPatchKindIuiPatchDiscriminantAndLiveDrain() throws {
+        #expect(HotPatchKind(rawValue: 1) == .assistantText)
+        #expect(HotPatchKind(rawValue: 2) == .assistantThought)
+        #expect(HotPatchKind(rawValue: 3) == .bashStdout)
+        #expect(HotPatchKind(rawValue: 4) == .bashStderr)
+        #expect(HotPatchKind(rawValue: 5) == .resetDraft)
+        #expect(HotPatchKind(rawValue: 6) == .iuiPatch)
+        #expect(HotPatchKind.iuiPatch.rawValue == 6)
+
+        let model = try UiModelFFIBridge(capabilities: .macOS(), nowMs: 1_700_000_000_000)
+        let openUpdate = try model.dispatchUiEvent(.object([
+            "type": .string("open_session"),
+            "session_id": .string("sess-iui"),
+        ]))
+        guard let openReqId = openUpdate.effects.first(where: { $0.method == "session.open" })?.id else {
+            Issue.record("Expected session.open effect")
+            return
+        }
+        _ = try model.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("response"),
+                "id": .uint(openReqId),
+                "result": .object([
+                    "session": .object([
+                        "session_id": .string("sess-iui"),
+                        "title": .string("IUI Hot Patch Test"),
+                        "workspace_path": .string("/tmp"),
+                        "state": .string("idle"),
+                    ]),
+                    "entries": .array([]),
+                ]),
+            ]),
+        ]))
+        _ = try model.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("event"),
+                "seq": .uint(1),
+                "scope": .object(["kind": .string("session"), "id": .string("sess-iui")]),
+                "event": .object([
+                    "type": .string("turn_started"),
+                    "session_id": .string("sess-iui"),
+                ]),
+            ]),
+        ]))
+        let iuiUpdate = try model.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("event"),
+                "seq": .uint(2),
+                "scope": .object(["kind": .string("session"), "id": .string("sess-iui")]),
+                "event": .object([
+                    "type": .string("turn_text_delta"),
+                    "session_id": .string("sess-iui"),
+                    "delta": .string(":::ui id=\"live\" title=\"Live\"\n<Metric label=\"CPU\" value=\"42%\" />\n:::"),
+                ]),
+            ]),
+        ]))
+        #expect(iuiUpdate.dirty.contains(.iui))
+        let drained = model.drainHotPatches()
+        #expect(drained.contains(where: { $0.kind == .iuiPatch && $0.targetId == "stream:sess-iui:b0" }))
     }
 
     @Test("Full-duplex Voice state machine transitions through live Rust C-ABI")

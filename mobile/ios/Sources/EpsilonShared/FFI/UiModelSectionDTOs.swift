@@ -38,7 +38,9 @@ public struct DirtySections: OptionSet, Sendable, Hashable, Codable {
     public static let fileDrawer         = DirtySections(rawValue: 1 << 14)
     public static let voiceBar           = DirtySections(rawValue: 1 << 15)
     public static let toasts             = DirtySections(rawValue: 1 << 16)
-    public static let allSections        = DirtySections(rawValue: 0x1_FFFF)
+    public static let iui                = DirtySections(rawValue: 1 << 17)
+    public static let onboarding         = DirtySections(rawValue: 1 << 18)
+    public static let allSections        = DirtySections(rawValue: 0x7_FFFF)
 }
 
 // MARK: - Surface Capabilities
@@ -438,12 +440,14 @@ public struct ShellChromeViewDTO: Sendable, Codable, Equatable {
     public let diagnosticsOpen: Bool
     public let fileDrawerOpen: Bool
     public let connection: ConnectionStatusDTO
+    public let daemonConnected: Bool
+    public let healthy: Bool
     public let inboxBadgeCount: Int
     public let activeAgentsCount: Int
     public let totalUnreadMentions: Int
 
     enum CodingKeys: String, CodingKey {
-        case revision, route, theme, connection
+        case revision, route, theme, connection, healthy
         case layoutMode = "layout_mode"
         case compactTab = "compact_tab"
         case canPopCompactRoute = "can_pop_compact_route"
@@ -451,6 +455,7 @@ public struct ShellChromeViewDTO: Sendable, Codable, Equatable {
         case inspectorOpen = "inspector_open"
         case diagnosticsOpen = "diagnostics_open"
         case fileDrawerOpen = "file_drawer_open"
+        case daemonConnected = "daemon_connected"
         case inboxBadgeCount = "inbox_badge_count"
         case activeAgentsCount = "active_agents_count"
         case totalUnreadMentions = "total_unread_mentions"
@@ -592,6 +597,8 @@ public struct InboxFilterCountsDTO: Sendable, Codable, Equatable {
 public struct InboxViewDTO: Sendable, Codable, Equatable {
     public let filter: String
     public let loading: Bool
+    public let daemonConnected: Bool
+    public let healthy: Bool
     public let counts: InboxTierCounts
     public let filterCounts: InboxFilterCountsDTO
     public let badgeCount: Int
@@ -604,7 +611,8 @@ public struct InboxViewDTO: Sendable, Codable, Equatable {
     public let revision: UInt64
 
     enum CodingKeys: String, CodingKey {
-        case filter, loading, counts, revision
+        case filter, loading, healthy, counts, revision
+        case daemonConnected = "daemon_connected"
         case filterCounts = "filter_counts"
         case badgeCount = "badge_count"
         case visibleItems = "visible_items"
@@ -1424,5 +1432,212 @@ public struct ToastsViewDTO: Sendable, Codable, Equatable {
 
     public init(active: ToastItemDTO? = nil) {
         self.active = active
+    }
+}
+
+// MARK: - 18. IuiView (iui.json, DirtySections.iui = 1 << 17)
+
+public struct IuiDiagnosticDTO: Sendable, Codable, Equatable {
+    public let code: String
+    public let message: String
+    public let severity: String
+    public let line: Int
+    public let col: Int
+}
+
+public struct RenderedIuiTreeDTO: Sendable, Codable, Equatable {
+    public let blocks: [JSONValue]
+    public let diagnostics: [IuiDiagnosticDTO]
+    public let totalNodes: Int
+    public let fuelConsumed: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case blocks, diagnostics
+        case totalNodes = "total_nodes"
+        case fuelConsumed = "fuel_consumed"
+    }
+}
+
+public struct IuiBlockViewDTO: Sendable, Codable, Equatable, Identifiable {
+    public var id: String { blockId }
+    public let blockId: String
+    public let messageId: String?
+    public let blockIndex: Int
+    public let streaming: Bool
+    public let tier: UInt8
+    public let rendered: RenderedIuiTreeDTO
+    public let diagnostics: [IuiDiagnosticDTO]
+    public let fallbackMarkdown: String
+    public let htmlSandboxOptedIn: Bool
+    public let stateSnapshot: [String: JSONValue]
+
+    enum CodingKeys: String, CodingKey {
+        case streaming, tier, rendered, diagnostics
+        case blockId = "block_id"
+        case messageId = "message_id"
+        case blockIndex = "block_index"
+        case fallbackMarkdown = "fallback_markdown"
+        case htmlSandboxOptedIn = "html_sandbox_opted_in"
+        case stateSnapshot = "state_snapshot"
+    }
+}
+
+public struct IuiViewDTO: Sendable, Codable, Equatable {
+    public let sessionId: String?
+    public let blocks: [IuiBlockViewDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case blocks
+        case sessionId = "session_id"
+    }
+
+    public init(sessionId: String? = nil, blocks: [IuiBlockViewDTO] = []) {
+        self.sessionId = sessionId
+        self.blocks = blocks
+    }
+}
+
+// MARK: - 19. OnboardingView (onboarding.json, DirtySections.onboarding = 1 << 18)
+
+public struct OnboardingReadinessViewDTO: Sendable, Codable, Equatable {
+    public let defaultModel: String
+    public let defaultProvider: String
+    public let modelConfigured: Bool
+    public let modelAuthError: String?
+    public let geminiConfigured: Bool
+    public let geminiError: String?
+    public let openaiConfigured: Bool
+    public let openaiError: String?
+    public let envFilePath: String
+    public let envFileLoaded: Bool
+    public let reloadInFlight: Bool
+    public let lastReloadStatus: String?
+    public let lastReloadError: String?
+
+    enum CodingKeys: String, CodingKey {
+        case defaultModel = "default_model"
+        case defaultProvider = "default_provider"
+        case modelConfigured = "model_configured"
+        case modelAuthError = "model_auth_error"
+        case geminiConfigured = "gemini_configured"
+        case geminiError = "gemini_error"
+        case openaiConfigured = "openai_configured"
+        case openaiError = "openai_error"
+        case envFilePath = "env_file_path"
+        case envFileLoaded = "env_file_loaded"
+        case reloadInFlight = "reload_in_flight"
+        case lastReloadStatus = "last_reload_status"
+        case lastReloadError = "last_reload_error"
+    }
+}
+
+public struct DaemonOfflineRecoveryViewDTO: Sendable, Codable, Equatable {
+    public let socketPath: String
+    public let reconnectAttempt: UInt32
+    public let startingLocalDaemon: Bool
+    public let lastError: String?
+    public let cliHint: String
+
+    enum CodingKeys: String, CodingKey {
+        case socketPath = "socket_path"
+        case reconnectAttempt = "reconnect_attempt"
+        case startingLocalDaemon = "starting_local_daemon"
+        case lastError = "last_error"
+        case cliHint = "cli_hint"
+    }
+}
+
+public struct OnboardingStepViewDTO: Sendable, Codable, Equatable, Identifiable {
+    public var id: UInt8 { stageIndex }
+    public let stageIndex: UInt8
+    public let status: String
+    public let title: String
+    public let detail: String
+    public let actionId: String
+
+    enum CodingKeys: String, CodingKey {
+        case status, title, detail
+        case stageIndex = "stage_index"
+        case actionId = "action_id"
+    }
+}
+
+public struct StarterActionDTO: Sendable, Codable, Equatable, Identifiable {
+    public let id: String
+    public let label: String
+    public let description: String
+    public let prompt: String?
+    public let primary: Bool
+}
+
+public struct EmptyStateViewDTO: Sendable, Codable, Equatable {
+    public let kind: String
+    public let title: String
+    public let subtitle: String
+    public let secondaryMeta: String?
+    public let actions: [StarterActionDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case kind, title, subtitle, actions
+        case secondaryMeta = "secondary_meta"
+    }
+}
+
+public struct PairingV3ViewDTO: Sendable, Codable, Equatable {
+    public let inFlight: Bool
+    public let sessionId: String?
+    public let pairingUri: String?
+    public let qrSvg: String?
+    public let qrUtf8: String?
+    public let hostPeerId: String?
+    public let expiresAtMs: UInt64?
+    public let state: String?
+    public let sasCode: String?
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case state, error
+        case inFlight = "in_flight"
+        case sessionId = "session_id"
+        case pairingUri = "pairing_uri"
+        case qrSvg = "qr_svg"
+        case qrUtf8 = "qr_utf8"
+        case hostPeerId = "host_peer_id"
+        case expiresAtMs = "expires_at_ms"
+        case sasCode = "sas_code"
+    }
+}
+
+public struct OnboardingViewDTO: Sendable, Codable, Equatable {
+    public let stage: String
+    public let stageIndex: UInt8
+    public let completedSteps: UInt8
+    public let totalSteps: UInt8
+    public let visible: Bool
+    public let dismissed: Bool
+    public let onboardingComplete: Bool
+    public let daemonConnected: Bool
+    public let devicePaired: Bool
+    public let readyForTurns: Bool
+    public let healthy: Bool
+    public let readiness: OnboardingReadinessViewDTO
+    public let offlineRecovery: DaemonOfflineRecoveryViewDTO?
+    public let steps: [OnboardingStepViewDTO]
+    public let emptyState: EmptyStateViewDTO
+    public let pairing: PairingV3ViewDTO
+    public let starterActions: [StarterActionDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case stage, visible, dismissed, healthy, readiness, steps, pairing
+        case stageIndex = "stage_index"
+        case completedSteps = "completed_steps"
+        case totalSteps = "total_steps"
+        case onboardingComplete = "onboarding_complete"
+        case daemonConnected = "daemon_connected"
+        case devicePaired = "device_paired"
+        case readyForTurns = "ready_for_turns"
+        case offlineRecovery = "offline_recovery"
+        case emptyState = "empty_state"
+        case starterActions = "starter_actions"
     }
 }

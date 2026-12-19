@@ -51,7 +51,7 @@ const MAX_QUEUED_CALLBACK_EFFECTS: usize = 4096;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpsilonHotPatchHeader {
-    /// `1=AssistantText`, `2=AssistantThought`, `3=BashStdout`, `4=BashStderr`, `5=ResetDraft`.
+    /// `1=AssistantText`, `2=AssistantThought`, `3=BashStdout`, `4=BashStderr`, `5=ResetDraft`, `6=IuiPatch`.
     pub kind: u32,
     /// Byte offset of `target_id` in `utf8_arena`.
     pub target_off: u32,
@@ -149,9 +149,18 @@ impl UiModelHolder {
                     !drop_it
                 });
             }
+            if patch.kind == UiHotPatchKind::IuiPatch
+                && let Some(last) = self.pending_hot_patches.last_mut()
+                && last.kind == UiHotPatchKind::IuiPatch
+                && last.target_id == patch.target_id
+            {
+                last.seq = last.seq.max(patch.seq);
+                continue;
+            }
             if let Some(last) = self.pending_hot_patches.last_mut()
                 && last.kind == patch.kind
                 && last.kind != UiHotPatchKind::ResetDraft
+                && last.kind != UiHotPatchKind::IuiPatch
                 && last.target_id == patch.target_id
             {
                 let add_bytes = patch.chunk.len();

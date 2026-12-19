@@ -24,18 +24,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use epsilon_bus::{
-    BusError, ChaCha20Poly1305Cipher, EPSILON_RPC_ALPN, Ed25519KeyPair, Ed25519KeyPairExt,
-    Ed25519Verifier, MAX_FRAME_BYTES, MeshNodeAuthorizer, MeshRendezvousKey,
+    BusError, ChaCha20Poly1305Cipher, EPSILON_PAIR_ALPN, EPSILON_RPC_ALPN, Ed25519KeyPair,
+    Ed25519KeyPairExt, Ed25519Verifier, MAX_FRAME_BYTES, MeshNodeAuthorizer, MeshRendezvousKey,
     NegotiatedRpcStreamMeta, PeerConnectionTelemetry, RelayConfig, RendezvousClient, TransportPath,
     derive_contact_slot_id, derive_note_mailbox_id, inspect_connection_telemetry,
     open_and_verify_contact_card, open_and_verify_offline_note,
     perform_rpc_stream_client_handshake, seal_offline_note, sign_offline_note,
     validate_http_relay_url,
 };
+use epsilon_crypto::{
+    compute_joiner_proof_mac, decode_pair_v3_secret, derive_pair_v3_sas,
+    normalize_rendezvous_v2_url, parse_pairing_uri_v3, verify_host_proof_mac_ct,
+};
 use epsilon_proto::{
-    EventScope, MAX_CONTACT_DIRECT_ADDRS, MAX_OFFLINE_NOTE_TTL_MS, NodeTrustTier, OfflineNote,
-    OfflineNotePayload, PeerId, RENDEZVOUS_V2_VERSION, RpcId, RpcOutcome, RpcRequest, RpcResponse,
-    ServerFrame, SignedNodeCert,
+    DEFAULT_PAIR_V3_TTL_MS, EventScope, MAX_CONTACT_DIRECT_ADDRS, MAX_OFFLINE_NOTE_TTL_MS,
+    MAX_PAIR_V3_FRAME_BYTES, MAX_PAIR_V3_TTL_MS, NodeCapabilities, NodeTrustTier, OfflineNote,
+    OfflineNotePayload, PAIR_V3_NONCE_BYTES, PAIRING_V3_VERSION, PairV3Completion,
+    PairV3HostChallengeAck, PairV3IssuedBundle, PairV3JoinRequest, PeerId, PeerRecord,
+    RENDEZVOUS_V2_VERSION, RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame, SignedNodeCert,
+    is_strict_lower_hex, validate_pair_direct_addr, validate_pair_node_label,
+    validate_pair_relay_hint,
 };
 use iroh::endpoint::{
     Connection, ConnectionError, NetReportConfig, PortmapperConfig, RecvStream, RelayMode,
@@ -1203,6 +1211,30 @@ impl MobileMeshClient {
         Ok(())
     }
 
+    /// Execute a real 1-way ephemeral v3 pairing handshake over `/epsilon/pair/1` (`ALPN_PAIR_V1`),
+    /// verifying host QUIC Ed25519 identity, mutual HMAC-SHA256 proof MACs, 6-digit SAS, and
+    /// `SignedNodeCert` chain against the bundle's Root CA.
+    pub fn pair_v3_join(
+        &self,
+        uri: &str,
+        device_label: Option<String>,
+        timeout_ms: u64,
+    ) -> Result<MeshPairingV3JoinResult, FfiError> {
+        let rt = self.runtime_ref()?;
+        let bounded_timeout_ms = if timeout_ms == 0 {
+            DEFAULT_PAIR_V3_TTL_MS
+        } else {
+            timeout_ms.clamp(1_000, MAX_PAIR_V3_TTL_MS)
+        };
+        let uri_owned = uri.to_owned();
+        rt.block_on(pair_v3_join_inner(
+            Arc::clone(&self.inner),
+            uri_owned,
+            device_label,
+            Duration::from_millis(bounded_timeout_ms),
+        ))
+    }
+
     fn runtime_ref(&self) -> Result<&tokio::runtime::Runtime, FfiError> {
         self.runtime
             .as_ref()
@@ -1242,6 +1274,407 @@ impl Drop for MobileMeshClient {
             att.shutdown();
         }
     }
+}
+
+/// Safe non-secret preview returned by [`parse_mesh_pairing_uri_v3`] (NEVER echoes `ephemeral_secret`
+/// or the raw URI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshPairingV3Preview {
+    pub host_peer_id: PeerId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_label: Option<String>,
+    pub session_id: String,
+    pub direct_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    pub expires_at_ms: u64,
+}
+
+/// Verified credential bundle returned by [`MobileMeshClient::pair_v3_join`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshPairingV3JoinResult {
+    pub host_peer_id: PeerId,
+    pub sas_code: String,
+    pub mesh_ca_public_key_hex: String,
+    pub issued_cert: SignedNodeCert,
+    pub host_peer: PeerRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendezvous_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendezvous_key_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+enum PairV3HostStep2Frame {
+    ChallengeAck(PairV3HostChallengeAck),
+    Rejected { reason: String },
+}
+
+/// Strictly parse and validate a `#fragment`-only `epsilon-pair://v3#<base64url>` pairing URI
+/// fail-closed via `epsilon_crypto::parse_pairing_uri_v3`, returning safe preview metadata
+/// WITHOUT echoing `ephemeral_secret` or the raw URI.
+pub fn parse_mesh_pairing_uri_v3(uri: &str) -> Result<MeshPairingV3Preview, FfiError> {
+    let payload =
+        parse_pairing_uri_v3(uri).map_err(|err| FfiError::InvalidPairingUri(err.to_string()))?;
+    Ok(MeshPairingV3Preview {
+        host_peer_id: payload.host_peer_id.clone(),
+        node_label: payload.node_label.clone(),
+        session_id: payload.session_id.clone(),
+        direct_addrs: payload.direct_addrs.clone(),
+        relay_url: payload.relay_url.clone(),
+        expires_at_ms: payload.expires_at_ms,
+    })
+}
+
+async fn write_pair_v3_frame<T: Serialize>(
+    send: &mut SendStream,
+    msg: &T,
+    timeout: Duration,
+) -> Result<(), FfiError> {
+    let payload = serde_json::to_vec(msg)
+        .map_err(|e| FfiError::InvalidJson(format!("serialize pair frame: {e}")))?;
+    if payload.is_empty() || payload.len() > MAX_PAIR_V3_FRAME_BYTES {
+        return Err(FfiError::InvalidInput(format!(
+            "pair frame size {} exceeds allowed 1..={MAX_PAIR_V3_FRAME_BYTES} bytes",
+            payload.len()
+        )));
+    }
+    let len_be = (payload.len() as u32).to_be_bytes();
+    tokio::time::timeout(timeout, async {
+        send.write_all(&len_be)
+            .await
+            .map_err(|e| FfiError::TransportError(format!("write pair frame length: {e}")))?;
+        send.write_all(&payload)
+            .await
+            .map_err(|e| FfiError::TransportError(format!("write pair frame payload: {e}")))?;
+        Ok::<(), FfiError>(())
+    })
+    .await
+    .map_err(|_| FfiError::Timeout("timed out writing /epsilon/pair/1 frame".to_owned()))?
+}
+
+async fn read_pair_v3_frame<T: serde::de::DeserializeOwned>(
+    recv: &mut RecvStream,
+    timeout: Duration,
+) -> Result<T, FfiError> {
+    tokio::time::timeout(timeout, async {
+        let mut len_buf = [0u8; 4];
+        recv.read_exact(&mut len_buf)
+            .await
+            .map_err(|e| FfiError::TransportError(format!("read pair frame length: {e}")))?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_PAIR_V3_FRAME_BYTES {
+            return Err(FfiError::TransportError(format!(
+                "invalid /epsilon/pair/1 frame length {len}"
+            )));
+        }
+        let mut buf = vec![0u8; len];
+        recv.read_exact(&mut buf)
+            .await
+            .map_err(|e| FfiError::TransportError(format!("read pair frame payload: {e}")))?;
+        serde_json::from_slice(&buf)
+            .map_err(|e| FfiError::InvalidJson(format!("invalid /epsilon/pair/1 JSON: {e}")))
+    })
+    .await
+    .map_err(|_| FfiError::Timeout("timed out reading /epsilon/pair/1 frame".to_owned()))?
+}
+
+fn verify_pair_v3_bundle_strict(
+    bundle: &PairV3IssuedBundle,
+    expected_joiner: &PeerId,
+    expected_host: &PeerId,
+    now_ms: u64,
+) -> Result<(), FfiError> {
+    if !is_strict_lower_hex(&bundle.mesh_ca_public_key_hex, 64) {
+        return Err(FfiError::VerificationFailed(
+            "invalid mesh_ca_public_key_hex in issued bundle".to_owned(),
+        ));
+    }
+    if bundle.host_peer_id != *expected_host {
+        return Err(FfiError::VerificationFailed(
+            "bundle host_peer_id does not match authenticated pairing host".to_owned(),
+        ));
+    }
+    if bundle.issued_cert.claims.peer_id != *expected_joiner {
+        return Err(FfiError::VerificationFailed(
+            "issued_cert peer_id does not match local joiner identity".to_owned(),
+        ));
+    }
+    if bundle.host_cert.claims.peer_id != bundle.host_peer_id {
+        return Err(FfiError::VerificationFailed(
+            "host_cert peer_id does not match host_peer_id".to_owned(),
+        ));
+    }
+    validate_pair_node_label(&bundle.host_label).map_err(|e| {
+        FfiError::VerificationFailed(format!("invalid host_label in issued bundle: {e}"))
+    })?;
+    if bundle.host_direct_addrs.len() > MAX_CONTACT_DIRECT_ADDRS {
+        return Err(FfiError::VerificationFailed(
+            "too many host_direct_addrs in issued bundle".to_owned(),
+        ));
+    }
+    for addr in &bundle.host_direct_addrs {
+        validate_pair_direct_addr(addr)
+            .map_err(|e| FfiError::VerificationFailed(format!("invalid host_direct_addr: {e}")))?;
+    }
+    if let Some(ref relay_url) = bundle.host_relay_url {
+        validate_pair_relay_hint(relay_url)
+            .map_err(|e| FfiError::VerificationFailed(format!("invalid host_relay_url: {e}")))?;
+    }
+    match (&bundle.rendezvous_url, &bundle.rendezvous_key_hex) {
+        (None, None) => {}
+        (Some(url), Some(key_hex)) => {
+            normalize_rendezvous_v2_url(url).map_err(|e| {
+                FfiError::VerificationFailed(format!("invalid rendezvous_url: {e}"))
+            })?;
+            if !is_strict_lower_hex(key_hex, 64) {
+                return Err(FfiError::VerificationFailed(
+                    "invalid rendezvous_key_hex in issued bundle".to_owned(),
+                ));
+            }
+        }
+        _ => {
+            return Err(FfiError::VerificationFailed(
+                "issued bundle rendezvous_url and rendezvous_key_hex must both be set or omitted"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    let authorizer = MeshNodeAuthorizer::new(bundle.mesh_ca_public_key_hex.clone());
+    let verify_now_ms = if bundle.issued_cert.claims.issued_at_ms > now_ms
+        && bundle.issued_cert.claims.issued_at_ms - now_ms <= 5_000
+    {
+        bundle.issued_cert.claims.issued_at_ms
+    } else {
+        now_ms
+    };
+    authorizer
+        .authorize(
+            &bundle.issued_cert,
+            expected_joiner,
+            verify_now_ms,
+            &Ed25519Verifier,
+        )
+        .map_err(|e| {
+            FfiError::VerificationFailed(format!("issued_cert verification failed: {e}"))
+        })?;
+    authorizer
+        .authorize(
+            &bundle.host_cert,
+            expected_host,
+            verify_now_ms,
+            &Ed25519Verifier,
+        )
+        .map_err(|e| FfiError::VerificationFailed(format!("host_cert verification failed: {e}")))?;
+    Ok(())
+}
+
+async fn pair_v3_join_inner(
+    inner: Arc<MeshInner>,
+    uri: String,
+    device_label: Option<String>,
+    total_timeout: Duration,
+) -> Result<MeshPairingV3JoinResult, FfiError> {
+    let payload =
+        parse_pairing_uri_v3(&uri).map_err(|err| FfiError::InvalidPairingUri(err.to_string()))?;
+    let now_ms = current_unix_ms();
+    if now_ms >= payload.expires_at_ms {
+        return Err(FfiError::InvalidPairingUri(
+            "pairing URI has already expired".to_owned(),
+        ));
+    }
+    let clean_label = match device_label {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim().to_owned();
+            validate_pair_node_label(&trimmed)
+                .map_err(|e| FfiError::InvalidInput(format!("invalid device_label: {e}")))?;
+            Some(trimmed)
+        }
+        _ => None,
+    };
+
+    let joiner_peer_id = inner.owner_peer_id.clone();
+    if joiner_peer_id == payload.host_peer_id {
+        return Err(FfiError::InvalidInput(
+            "refusing to pair node with itself".to_owned(),
+        ));
+    }
+    let secret = decode_pair_v3_secret(&payload.ephemeral_secret)
+        .map_err(|err| FfiError::InvalidPairingUri(err.to_string()))?;
+
+    let host_pk: IrohPublicKey = payload.host_peer_id.as_str().parse().map_err(|err| {
+        FfiError::InvalidPairingUri(format!("invalid host_peer_id public key: {err}"))
+    })?;
+    let mut addr = EndpointAddr::new(host_pk);
+    for raw_addr in &payload.direct_addrs {
+        if let Ok(sock) = raw_addr.parse::<SocketAddr>() {
+            addr = addr.with_ip_addr(sock);
+        }
+    }
+    if let Some(ref relay_raw) = payload.relay_url
+        && let Ok(url) = Url::parse(relay_raw)
+    {
+        addr = addr.with_relay_url(RelayUrl::from(url));
+    }
+
+    let existing_ep = {
+        let state = inner
+            .state
+            .lock()
+            .map_err(|_| FfiError::InternalState("mesh client state lock poisoned".to_owned()))?;
+        if state.running {
+            state.endpoint.clone()
+        } else {
+            None
+        }
+    };
+    let (endpoint, ephemeral_endpoint) = match existing_ep {
+        Some(ep) => (ep, false),
+        None => {
+            let ep = bind_client_endpoint(&inner.owner_key, &inner.relay_config).await?;
+            (ep, true)
+        }
+    };
+
+    let io_timeout = Duration::from_secs(10).min(total_timeout);
+    let handshake_res = async {
+        let conn = tokio::time::timeout(io_timeout, endpoint.connect(addr, EPSILON_PAIR_ALPN))
+            .await
+            .map_err(|_| FfiError::Timeout("timed out dialing /epsilon/pair/1 host".to_owned()))?
+            .map_err(|err| {
+                FfiError::TransportError(format!("failed to connect /epsilon/pair/1: {err}"))
+            })?;
+
+        if conn.remote_id().to_string() != payload.host_peer_id.as_str() {
+            conn.close(IROH_ERR_UNAUTHORIZED, b"peer_id_mismatch");
+            return Err(FfiError::VerificationFailed(
+                "connected QUIC remote_id does not match host_peer_id in URI".to_owned(),
+            ));
+        }
+
+        let (mut send, mut recv) = tokio::time::timeout(io_timeout, conn.open_bi())
+            .await
+            .map_err(|_| FfiError::Timeout("timed out opening /epsilon/pair/1 stream".to_owned()))?
+            .map_err(|err| {
+                FfiError::TransportError(format!("failed to open /epsilon/pair/1 stream: {err}"))
+            })?;
+
+        let n1 = ChaCha20Poly1305Cipher::try_generate_nonce()
+            .map_err(|_| FfiError::CryptoError("failed to generate pairing nonce".to_owned()))?;
+        let n2 = ChaCha20Poly1305Cipher::try_generate_nonce()
+            .map_err(|_| FfiError::CryptoError("failed to generate pairing nonce".to_owned()))?;
+        let mut nonce_bytes = [0u8; PAIR_V3_NONCE_BYTES];
+        nonce_bytes[..12].copy_from_slice(&n1);
+        nonce_bytes[12..16].copy_from_slice(&n2[..4]);
+        let joiner_nonce_hex = hex::encode(nonce_bytes);
+
+        let proof_mac_hex = compute_joiner_proof_mac(
+            &payload.session_id,
+            &payload.host_peer_id,
+            &joiner_peer_id,
+            &joiner_nonce_hex,
+            &secret,
+        );
+        let req = PairV3JoinRequest {
+            version: PAIRING_V3_VERSION,
+            session_id: payload.session_id.clone(),
+            joiner_peer_id: joiner_peer_id.clone(),
+            joiner_label: clean_label,
+            joiner_nonce_hex: joiner_nonce_hex.clone(),
+            proof_mac_hex,
+        };
+        write_pair_v3_frame(&mut send, &req, io_timeout).await?;
+
+        let step2: PairV3HostStep2Frame = read_pair_v3_frame(&mut recv, io_timeout).await?;
+        let ack = match step2 {
+            PairV3HostStep2Frame::ChallengeAck(ack) => ack,
+            PairV3HostStep2Frame::Rejected { reason } => {
+                let _ = send.finish();
+                return Err(FfiError::VerificationFailed(format!(
+                    "host rejected pairing: {reason}"
+                )));
+            }
+        };
+        ack.validate().map_err(|e| {
+            FfiError::VerificationFailed(format!("invalid host challenge ack: {e}"))
+        })?;
+        if ack.session_id != payload.session_id || ack.host_peer_id != payload.host_peer_id {
+            return Err(FfiError::VerificationFailed(
+                "host challenge ack session_id or host_peer_id mismatch".to_owned(),
+            ));
+        }
+        if !verify_host_proof_mac_ct(
+            &payload.session_id,
+            &payload.host_peer_id,
+            &joiner_peer_id,
+            &joiner_nonce_hex,
+            &ack.host_nonce_hex,
+            &secret,
+            &ack.host_proof_mac_hex,
+        ) {
+            return Err(FfiError::VerificationFailed(
+                "host mutual proof MAC verification failed".to_owned(),
+            ));
+        }
+
+        let sas_code = derive_pair_v3_sas(
+            &payload.session_id,
+            &payload.host_peer_id,
+            &joiner_peer_id,
+            &secret,
+        );
+
+        let completion: PairV3Completion = read_pair_v3_frame(&mut recv, total_timeout).await?;
+        let _ = send.finish();
+        match completion {
+            PairV3Completion::Approved { bundle } => {
+                let completion_now_ms = current_unix_ms();
+                verify_pair_v3_bundle_strict(
+                    &bundle,
+                    &joiner_peer_id,
+                    &payload.host_peer_id,
+                    completion_now_ms,
+                )?;
+                let host_peer = PeerRecord {
+                    peer_id: bundle.host_peer_id.clone(),
+                    label: bundle.host_label.clone(),
+                    trust_tier: bundle.host_cert.claims.trust_tier,
+                    can_enroll_ephemeral: bundle.host_cert.claims.can_enroll_ephemeral,
+                    cert: bundle.host_cert.clone(),
+                    direct_addrs: bundle.host_direct_addrs.clone(),
+                    relay_url: bundle.host_relay_url.clone(),
+                    capabilities: NodeCapabilities {
+                        can_enroll_ephemeral: bundle.host_cert.claims.can_enroll_ephemeral,
+                        ..NodeCapabilities::default()
+                    },
+                    revoked: false,
+                    enrolled_by_cert_id: bundle.host_cert.claims.issuer_cert_id.clone(),
+                    paired_at_ms: completion_now_ms,
+                    last_seen_ms: Some(completion_now_ms),
+                };
+                Ok(MeshPairingV3JoinResult {
+                    host_peer_id: bundle.host_peer_id.clone(),
+                    sas_code,
+                    mesh_ca_public_key_hex: bundle.mesh_ca_public_key_hex.clone(),
+                    issued_cert: bundle.issued_cert.clone(),
+                    host_peer,
+                    rendezvous_url: bundle.rendezvous_url.clone(),
+                    rendezvous_key_hex: bundle.rendezvous_key_hex.clone(),
+                })
+            }
+            PairV3Completion::Rejected { reason } => Err(FfiError::VerificationFailed(format!(
+                "pairing rejected by host: {reason}"
+            ))),
+        }
+    }
+    .await;
+
+    if ephemeral_endpoint {
+        let _ = tokio::time::timeout(Duration::from_millis(1_500), endpoint.close()).await;
+    }
+    handshake_res
 }
 
 /// Strictly parse and validate a `#fragment`-only `epsilon-pair://v2#<base64url-json>` URI,

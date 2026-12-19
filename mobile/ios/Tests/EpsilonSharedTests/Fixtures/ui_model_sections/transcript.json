@@ -12,7 +12,7 @@
       "id": null,
       "item": "assistant_turn",
       "streaming": true,
-      "text": "Unified UI model is active.\n\nStreaming tail...",
+      "text": "Unified UI model is active.\n:::ui id=\"status\" title=\"Status\"\n---js\nconst [ready, setReady] = useState(true);\n---\n<Metric label=\"Mode\" value=\"Live\" />\n:::\n\nStreaming tail...",
       "thought": null,
       "usage": null
     }

@@ -1194,6 +1194,14 @@ impl DaemonState {
         let _: EmptyParams = parse_optional_params(params)?;
         let sessions_count = self.sessions.lock().await.len();
         let swarms_count = self.swarms.lock().await.len();
+        let projects_count = self
+            .project_store
+            .lock()
+            .await
+            .list()
+            .await
+            .map(|projects| projects.len())
+            .unwrap_or(0);
         let all_tasks = self.list_all_tasks(None).await;
         let tasks_count = all_tasks.len();
         let running_tasks = self.running_tasks_count().await;
@@ -1209,6 +1217,7 @@ impl DaemonState {
             "socket_path": self.config.socket_path.to_string_lossy(),
             "sessions_count": sessions_count,
             "swarms_count": swarms_count,
+            "projects_count": projects_count,
             "tasks_count": tasks_count,
             "schedules_count": schedules_count,
             "latest_seq": self.events.latest_seq(),
@@ -1277,6 +1286,128 @@ impl DaemonState {
             .reload_provider_runtime()
             .map_err(|err| RpcError::new(error_codes::INVALID_STATE, err))?;
         let env_path = crate::env_file::daemon_env_path(&self.config.home_dir);
+        let default_provider = crate::provider::provider_for_model(&snap.default_model.model);
+        Ok(json!({
+            "reloaded": true,
+            "env_file": env_path.to_string_lossy(),
+            "env_file_loaded": snap.env_file_loaded,
+            "default_model": snap.default_model.model,
+            "default_provider": default_provider.as_str(),
+            "model_configured": snap.model_auth_error.is_none(),
+            "model_auth_error": snap.model_auth_error,
+            "providers": {
+                "gemini": {
+                    "configured": snap.gemini_configured,
+                    "error": snap.gemini_error,
+                },
+                "openai": {
+                    "configured": snap.openai_configured,
+                    "error": snap.openai_error,
+                },
+            },
+        }))
+    }
+
+    /// Strictly local-Unix-only RPC (`daemon.configure_provider`) to safely merge provider API
+    /// credentials and/or default model into `<home_dir>/daemon.env` (atomic mode `0600`,
+    /// `O_NOFOLLOW`, fail-closed on symlinks or bad permissions) and hot-reload provider runtime.
+    ///
+    /// Security invariants (`PR-08`):
+    /// - Reachable ONLY via `try_dispatch_local_s2b_rpc` (`RpcCallerContext::LocalUnix`).
+    /// - Never registered in `DaemonRpcMethod`, remote mesh, or `ReadOnlyProxyMethod`.
+    /// - Zero secret values are ever echoed in responses, errors, or logs.
+    pub(super) async fn rpc_daemon_configure_provider(
+        &self,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        const MAX_PROVIDER_FIELD_BYTES: usize = 4 * 1024;
+        let Some(map) = params.as_object() else {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "daemon.configure_provider params must be a JSON object",
+            ));
+        };
+
+        for key in map.keys() {
+            if !matches!(
+                key.as_str(),
+                "gemini_api_key" | "openai_api_key" | "default_model"
+            ) {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!("daemon.configure_provider unexpected field '{key}'"),
+                ));
+            }
+        }
+
+        let extract_field = |field_name: &str| -> Result<Option<String>, RpcError> {
+            match map.get(field_name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(raw)) => {
+                    if raw.len() > MAX_PROVIDER_FIELD_BYTES {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!(
+                                "daemon.configure_provider field '{field_name}' exceeds {MAX_PROVIDER_FIELD_BYTES} bytes"
+                            ),
+                        ));
+                    }
+                    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!(
+                                "daemon.configure_provider field '{field_name}' must not contain control characters or newlines"
+                            ),
+                        ));
+                    }
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(trimmed.to_owned()))
+                    }
+                }
+                Some(_) => Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "daemon.configure_provider field '{field_name}' must be a string or null"
+                    ),
+                )),
+            }
+        };
+
+        let gemini_api_key = extract_field("gemini_api_key")?;
+        let openai_api_key = extract_field("openai_api_key")?;
+        let default_model = extract_field("default_model")?;
+
+        if gemini_api_key.is_none() && openai_api_key.is_none() && default_model.is_none() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "daemon.configure_provider requires at least one non-empty field (gemini_api_key, openai_api_key, or default_model)",
+            ));
+        }
+
+        let env_path = crate::env_file::daemon_env_path(&self.config.home_dir);
+        let existing = crate::env_file::load_daemon_env_file(&env_path)
+            .map_err(|err| RpcError::new(error_codes::INVALID_STATE, err))?;
+        let mut entries = existing.unwrap_or_default();
+
+        if let Some(key) = gemini_api_key {
+            entries.insert("GEMINI_API_KEY".to_owned(), key);
+        }
+        if let Some(key) = openai_api_key {
+            entries.insert("OPENAI_API_KEY".to_owned(), key);
+        }
+        if let Some(model) = default_model {
+            entries.insert("EPSILON_DEFAULT_MODEL".to_owned(), model);
+        }
+
+        crate::env_file::write_daemon_env_file_atomic(&env_path, &entries)
+            .map_err(|err| RpcError::new(error_codes::INVALID_STATE, err))?;
+
+        let snap = self
+            .reload_provider_runtime()
+            .map_err(|err| RpcError::new(error_codes::INVALID_STATE, err))?;
         let default_provider = crate::provider::provider_for_model(&snap.default_model.model);
         Ok(json!({
             "reloaded": true,

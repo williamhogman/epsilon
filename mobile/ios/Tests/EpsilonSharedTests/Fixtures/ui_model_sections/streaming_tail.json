@@ -3,7 +3,7 @@
     "active_tail": "Streaming tail...",
     "active_tail_is_oversized": false,
     "frozen_blocks": [
-      "Unified UI model is active.\n"
+      "Unified UI model is active.\n:::ui id=\"status\" title=\"Status\"\n---js\nconst [ready, setReady] = useState(true);\n---\n<Metric label=\"Mode\" value=\"Live\" />\n:::\n"
     ]
   },
   "session_id": "sess-golden",
@@ -13,7 +13,7 @@
     "finish_reason": null,
     "id": null,
     "streaming": true,
-    "text": "Unified UI model is active.\n\nStreaming tail...",
+    "text": "Unified UI model is active.\n:::ui id=\"status\" title=\"Status\"\n---js\nconst [ready, setReady] = useState(true);\n---\n<Metric label=\"Mode\" value=\"Live\" />\n:::\n\nStreaming tail...",
     "thought": null,
     "usage": null
   }

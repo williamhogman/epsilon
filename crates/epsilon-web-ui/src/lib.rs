@@ -490,12 +490,13 @@ mod tests {
             &mut transport,
         );
         let reqs = transport.drain_outgoing_requests();
-        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs.len(), 5);
         assert_eq!(reqs[0].method, "events.subscribe");
         assert_eq!(reqs[0].params["after_seq"], json!(11));
         assert_eq!(reqs[1].method, "session.open");
         assert_eq!(reqs[2].method, "events.subscribe");
         assert_eq!(reqs[3].method, "swarm.list");
+        assert_eq!(reqs[4].method, "daemon.info");
 
         // Missed event seq 12 arrives and appends cleanly without duplicating seq 11.
         assert!(state.apply_server_frame(event_frame(
@@ -1022,7 +1023,8 @@ mod tests {
 
         let bootstrap_json = bridge.take_outgoing_json_buf().to_owned();
         let reqs: Vec<RpcRequest> = serde_json::from_str(&bootstrap_json).expect("valid req array");
-        assert_eq!(reqs.len(), 11);
+        assert_eq!(reqs.len(), 12);
+        assert_eq!(reqs[11].method, "daemon.info");
         assert_eq!(reqs[0].method, "session.list");
         assert_eq!(reqs[1].method, "swarm.list");
         assert_eq!(reqs[2].method, "project.list");
@@ -3639,10 +3641,11 @@ mod tests {
         let mut state = WebUiState::new();
         let mut transport = QueueTransport::default();
 
-        // Boot must NOT emit diagnostics RPCs and drawer is strictly hidden.
+        // Boot fetches `daemon.info` for live provider readiness (Stage 1 onboarding),
+        // while keeping heavy diagnostics RPCs on-demand and the drawer strictly hidden.
         state.bootstrap(&mut transport);
         let boot_reqs = transport.drain_outgoing_requests();
-        assert!(!boot_reqs.iter().any(|r| r.method == "daemon.info"));
+        assert!(boot_reqs.iter().any(|r| r.method == "daemon.info"));
         assert!(!boot_reqs.iter().any(|r| r.method == "mesh.status"));
         assert!(!boot_reqs.iter().any(|r| r.method == "policy.get"));
         assert!(!boot_reqs.iter().any(|r| r.method == "mesh.budget.summary"));

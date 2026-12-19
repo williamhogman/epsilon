@@ -2378,8 +2378,8 @@ fn c_abi_symbol_parity_and_ios_invariants_hold_mechanically() {
 
     assert_eq!(
         header_syms.len(),
-        39,
-        "expected 39 C-ABI epsilon_mobile_* symbols (21 legacy + 18 mesh) in header"
+        41,
+        "expected 41 C-ABI epsilon_mobile_* symbols (21 legacy + 20 mesh) in header"
     );
     assert_eq!(
         header_syms, rust_syms,

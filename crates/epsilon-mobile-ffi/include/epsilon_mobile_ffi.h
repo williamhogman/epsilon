@@ -373,6 +373,40 @@ char *epsilon_mobile_mesh_create(
 char *epsilon_mobile_mesh_parse_pairing_uri_v2(const char *uri);
 
 /**
+ * Parse and validate a `#fragment`-only `epsilon-pair://v3#<base64url>` 1-way
+ * ephemeral pairing URI fail-closed, returning SAFE preview metadata
+ * (`host_peer_id`, `node_label`, `session_id`, `direct_addrs`, `relay_url`,
+ * `expires_at_ms`) WITHOUT echoing `ephemeral_secret` or the raw URI.
+ *
+ * Strictly rejects `epsilon-pair://v1`, `?query` parameters, malformed
+ * base64url, and invalid host/session/secret fields.
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_parse_pairing_uri_v3(const char *uri);
+
+/**
+ * Execute a 1-way ephemeral v3 pairing handshake over `/epsilon/pair/1`
+ * (`ALPN_PAIR_V1`) using `handle`'s client identity and `iroh` transport.
+ *
+ * Verifies the host's QUIC Ed25519 identity, mutual HMAC-SHA256 proof MACs,
+ * derives the 6-digit SAS code, awaits host owner confirmation up to
+ * `timeout_ms` (0 uses default 120,000 ms, clamped to 1,000..=300,000 ms),
+ * cryptographically verifies the issued `SignedNodeCert` and host `SignedNodeCert`,
+ * and returns `{host_peer_id, sas_code, mesh_ca_public_key_hex, issued_cert,
+ * host_peer, rendezvous_url, rendezvous_key_hex}` JSON.
+ *
+ * `device_label` may be NULL or an optional non-empty label for this device.
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_mesh_pair_v3_join(
+    EpsilonMeshClient *handle,
+    const char *uri,
+    const char *device_label,
+    uint64_t timeout_ms
+);
+
+/**
  * Fail-closed validate and activate Keychain-backed `MeshOwnerCredentialsV2`
  * JSON (verifying Root CA signature, `OwnerDevice` depth-0 cert bound to the
  * local `owner_peer_id`, non-expiry, every `known_peers[i].cert`, and
@@ -570,6 +604,7 @@ typedef struct EpsilonUiModel EpsilonUiModel;
  *   3 = BashStdout
  *   4 = BashStderr
  *   5 = ResetDraft
+ *   6 = IuiPatch
  *
  * `target_off`/`target_len` and `chunk_off`/`chunk_len` are UTF-8 byte ranges
  * inside `EpsilonHotPatchSlice::utf8_arena`.
@@ -678,8 +713,9 @@ char *epsilon_ui_set_capabilities(
 );
 
 /**
- * Serialize one sectional view identified by a single `DirtySections` bit into
- * `{"ok":true,"data":<SectionView>}`.
+ * Serialize one sectional view identified by a single `DirtySections` bit
+ * (`1 << 0` .. `1 << 18`, including `DIRTY_IUI = 1 << 17` and
+ * `DIRTY_ONBOARDING = 1 << 18`) into `{"ok":true,"data":<SectionView>}`.
  * Free return value with `epsilon_mobile_string_free`.
  */
 char *epsilon_ui_read_section(const EpsilonUiModel *handle, uint32_t section_bit);

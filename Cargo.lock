@@ -1156,6 +1156,7 @@ dependencies = [
 name = "epsilon-ui-model"
 version = "0.1.0"
 dependencies = [
+ "epsilon-iui",
  "epsilon-proto",
  "serde",
  "serde_json",

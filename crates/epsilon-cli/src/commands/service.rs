@@ -2548,8 +2548,18 @@ mod tests {
         assert!(report.dry_run);
         assert!(!home.exists(), "dry-run must not create home dir on disk");
         let unit = report.unit_content.expect("dry-run unit content");
-        assert!(unit.contains("UMask=0077"));
-        assert!(unit.contains("--iroh-relay local"));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(unit.contains("<key>Umask</key>"));
+            assert!(unit.contains("<integer>63</integer>"));
+            assert!(unit.contains("<string>--iroh-relay</string>"));
+            assert!(unit.contains("<string>local</string>"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(unit.contains("UMask=0077"));
+            assert!(unit.contains("--iroh-relay local"));
+        }
     }
 
     #[test]
