@@ -2794,7 +2794,10 @@ fn process_session_entry(
                 },
             );
         }
-        EntryKind::SessionMeta(_) | EntryKind::ModelChange { .. } | EntryKind::Cancelled { .. } => {
+        EntryKind::SessionMeta(_)
+        | EntryKind::ModelChange { .. }
+        | EntryKind::Cancelled { .. }
+        | EntryKind::CardRef { .. } => {
             // Internal session bookkeeping omitted from calm chat stream.
         }
     }

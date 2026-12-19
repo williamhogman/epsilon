@@ -78,6 +78,7 @@
   let currentTranscriptVersion = 0;
   let currentShowTrace = false;
   let currentComposerTextVersion = 0;
+  let currentArtifactDrawerOpen = false;
   let lastShellMeta = null;
   let pendingOlderAnchor = null;
   let pendingBoardLoadMoreAnchor = null;
@@ -1522,8 +1523,10 @@
     shell.classList.toggle("has-sidebar", Boolean(meta.sidebar_open));
     shell.classList.toggle("is-sidebar-collapsed", !meta.sidebar_open);
     shell.classList.toggle("has-diagnostics", Boolean(meta.diagnostics_open));
+    shell.classList.toggle("has-artifact-drawer", Boolean(meta.artifact_drawer_open));
     shell.dataset.theme = meta.theme;
     shell.dataset.diagnosticsOpen = meta.diagnostics_open ? "1" : "0";
+    shell.dataset.artifactDrawerOpen = meta.artifact_drawer_open ? "1" : "0";
 
     // Apply DOM theme attribute without writing localStorage.eps_theme on cold load (WUI-P1-17)
     if (lastSyncedTheme !== meta.theme) {
@@ -1550,6 +1553,7 @@
     currentTranscriptVersion = meta.transcript_version || 0;
     currentShowTrace = Boolean(meta.show_trace);
     currentComposerTextVersion = meta.composer_text_version || 0;
+    currentArtifactDrawerOpen = Boolean(meta.artifact_drawer_open);
     applyShellClasses(meta);
 
     const txScroller = root.querySelector('[data-scroll-key="transcript"]');
@@ -1798,12 +1802,17 @@
       }
     }
 
+    const prevArtifactDrawerOpen = currentArtifactDrawerOpen;
+    const nextArtifactDrawerOpen = Boolean(meta.artifact_drawer_open);
+    const artifactDrawerChanged = prevArtifactDrawerOpen !== nextArtifactDrawerOpen;
+
     lastShellMeta = meta;
     currentSessionId = nextSessionId;
     currentView = nextView;
     currentTranscriptVersion = nextVersion;
     currentShowTrace = nextShowTrace;
     currentComposerTextVersion = nextComposerTextVersion;
+    currentArtifactDrawerOpen = nextArtifactDrawerOpen;
 
     if (mask & DIRTY_SHELL) {
       applyShellClasses(meta);
@@ -1828,7 +1837,11 @@
 
     const txSlot = root.querySelector('[data-region="transcript"]');
     const hdrSlot = root.querySelector('[data-region="header"]');
-    const stayInTranscript = Boolean(txSlot && hdrSlot && nextView === "transcript");
+    const artifactDrawerNeedsWorkspacePatch =
+      artifactDrawerChanged || (nextArtifactDrawerOpen && Boolean(mask & DIRTY_WORKSPACE));
+    const stayInTranscript = Boolean(
+      txSlot && hdrSlot && nextView === "transcript" && !artifactDrawerNeedsWorkspacePatch
+    );
 
     if (mask & DIRTY_WORKSPACE && !stayInTranscript) {
       const wsSlot = root.querySelector('[data-region="workspace"]');
@@ -1875,6 +1888,8 @@
           }
 
           // Previous scroll positions
+          const prevTxScroller = wsSlot.querySelector('[data-scroll-key="transcript"]');
+          const prevTxScrollTop = prevTxScroller ? prevTxScroller.scrollTop : 0;
           const prevBoardScroller = wsSlot.querySelector('[data-scroll-key="board"]');
           const prevBoardScrollTop = prevBoardScroller ? prevBoardScroller.scrollTop : 0;
           const prevBoardDist = prevBoardScroller
@@ -1917,6 +1932,8 @@
               restoreChatViewStateFor(nextSessionId);
             } else if (stickToBottom) {
               nextTxScroller.scrollTop = nextTxScroller.scrollHeight;
+            } else if (prevTxScrollTop > 0) {
+              nextTxScroller.scrollTop = prevTxScrollTop;
             }
             updateJumpLatestButton(nextTxScroller);
           }
@@ -2658,6 +2675,84 @@
       copyTextForButton(btn);
       return;
     }
+    if (action === "copy-artifact-path") {
+      const pathText = btn.dataset.copyPath || "";
+      if (!pathText) return;
+      const showCopied = () => {
+        if (!btn.isConnected) return;
+        const prevTimer = copyResetTimers.get(btn);
+        if (prevTimer) window.clearTimeout(prevTimer);
+        const labelEl = btn.querySelector("span") || btn;
+        const resetLabel = btn.dataset.copyLabel || "Copy Path";
+        labelEl.textContent = "Copied";
+        btn.classList.add("is-copied");
+        const tid = window.setTimeout(() => {
+          copyResetTimers.delete(btn);
+          if (!btn.isConnected) return;
+          labelEl.textContent = resetLabel;
+          btn.classList.remove("is-copied");
+        }, 1200);
+        copyResetTimers.set(btn, tid);
+      };
+      writeClipboardText(pathText).then(showCopied).catch(() => {});
+      return;
+    }
+    if (action === "open-file-ref") {
+      const uri = btn.dataset.uri || "";
+      if (!uri) return;
+      dispatchUiEvent(
+        {
+          type: "open_file_ref",
+          uri,
+          title: btn.dataset.title || null,
+        },
+        true
+      );
+      return;
+    }
+    if (action === "open-artifact-card") {
+      const cardId = btn.dataset.cardId || "";
+      if (!cardId) return;
+      const rawIdx = btn.dataset.itemIdx;
+      const parsedIdx =
+        typeof rawIdx === "string" && rawIdx !== "" ? Number.parseInt(rawIdx, 10) : NaN;
+      dispatchUiEvent(
+        {
+          type: "open_artifact_card",
+          card_id: cardId,
+          scope_id: btn.dataset.scopeId || null,
+          item_idx: Number.isNaN(parsedIdx) ? null : parsedIdx,
+        },
+        true
+      );
+      return;
+    }
+    if (action === "close-artifact-drawer") {
+      dispatchUiEvent({ type: "close_artifact_drawer" }, true);
+      return;
+    }
+    if (action === "select-artifact-tab") {
+      const idx = Number.parseInt(btn.dataset.tabIndex || "0", 10);
+      dispatchUiEvent(
+        { type: "select_artifact_tab", index: Number.isNaN(idx) ? 0 : idx },
+        true
+      );
+      return;
+    }
+    if (action === "set-artifact-preview-mode") {
+      dispatchUiEvent(
+        { type: "set_artifact_preview_mode", mode: btn.dataset.mode || "rendered" },
+        true
+      );
+      return;
+    }
+    if (action === "set-board-artifact-filter") {
+      dispatchUiEvent(
+        { type: "set_board_artifact_filter", filter: btn.dataset.filter || "all" },
+        true
+      );
+      return;
+    }
     if (action === "jump-latest") {
       const scroller = getActiveScroller();
       if (scroller) {
@@ -3360,7 +3455,16 @@
         dispatchUiEvent({ type: "close_diagnostics" }, true);
         return;
       }
-      // 5. Close compact/mobile sidebar overlay (WUI-P0-02)
+      // 5. Close File & Artifact Viewer Drawer
+      if (
+        root.querySelector(".eps-artifact-drawer") ||
+        (lastShellMeta && lastShellMeta.artifact_drawer_open)
+      ) {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "close_artifact_drawer" }, true);
+        return;
+      }
+      // 6. Close compact/mobile sidebar overlay (WUI-P0-02)
       if (isCompactViewport() && lastShellMeta && lastShellMeta.sidebar_open) {
         ev.preventDefault();
         dispatchUiEvent({ type: "set_sidebar_open", open: false }, true);

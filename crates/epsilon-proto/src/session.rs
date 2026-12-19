@@ -4,9 +4,11 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{BlockReason, TerminalKind};
+use crate::artifact::CardRefRole;
 use crate::health::FaultClass;
 use crate::model::{ModelConfig, PromptMode, TokenUsage};
 use crate::project::DirenvMode;
+use crate::scope::ScopeId;
 use crate::swarm::SwarmId;
 use crate::tool::{ToolCall, ToolResult};
 
@@ -237,6 +239,22 @@ pub enum EntryKind {
     Cancelled {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    /// Pointer-only anchor linking a 1:1 / CoS session turn to a Scope `CardKind::Artifact`
+    /// without duplicating artifact bytes in `session.jsonl` (`PR-02` additive).
+    CardRef {
+        scope_id: ScopeId,
+        card_id: String,
+        #[serde(default)]
+        role: CardRefRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_count: Option<u32>,
     },
 }
 

@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::event::DaemonEvent;
+use crate::scope::ScopeId;
 use crate::session::SessionId;
 use crate::swarm::SwarmId;
 
@@ -269,6 +270,7 @@ pub enum EventScope {
     Global,
     Session(SessionId),
     Swarm(SwarmId),
+    Scope(ScopeId),
 }
 
 /// Monotonically sequenced event envelope supporting reconnect replay (ADR 0005, PR-05, ADR 0024).

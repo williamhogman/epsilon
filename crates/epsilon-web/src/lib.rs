@@ -9,12 +9,20 @@
 //! - Bounded frame sizes (`MAX_FRAME_BYTES = 16 MiB`, `PR-08`) in both directions.
 //! - Clean teardown of daemon Unix domain socket streams on WebSocket disconnect.
 
+pub mod artifacts_http;
 pub mod auth;
 pub mod bridge;
 pub mod config;
 pub mod server;
 
-pub use auth::{AuthError, CapabilityToken, OriginError, validate_ws_origin, verify_request_token};
+pub use artifacts_http::{
+    PreviewMode, decode_strict_base64, parse_item_idx, parse_preview_mode,
+    sanitize_content_disposition_filename, validate_card_id_slug,
+};
+pub use auth::{
+    AuthError, CapabilityToken, HostError, OriginError, validate_host_header,
+    validate_preview_host_header, validate_ws_origin, verify_request_token,
+};
 pub use bridge::{BoundedLineReader, BridgeError, bridge_ws_to_daemon, bridge_ws_to_daemon_io};
 pub use config::{
     BoxedDaemonStream, DaemonStreamConnector, MAX_FRAME_BYTES, WASM_MAGIC, WasmAssetSource,

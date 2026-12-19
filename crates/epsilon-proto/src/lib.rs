@@ -4,6 +4,7 @@
 //! `HashMap` to guarantee deterministic serialization (`PR-01`).
 
 pub mod agent;
+pub mod artifact;
 pub mod bus;
 pub mod card;
 pub mod compute;
@@ -30,6 +31,23 @@ pub use agent::{
     AgentDisposition, AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, BlockReason,
     DrainInterruptPhase, DrainPhase, DrainPolicy, DrainSnapshot, InboxItem, InboxItemKind,
     SideEffectSafety, TerminalKind, WaitReason,
+};
+pub use artifact::{
+    ArtifactBlobMeta, ArtifactBlobRef, ArtifactEntry, ArtifactGcParams, ArtifactGcReport,
+    ArtifactGetParams, ArtifactListParams, ArtifactListResponse, ArtifactPinParams,
+    ArtifactProvenance, ArtifactPublishParams, ArtifactPublishResponse, ArtifactPublishSource,
+    ArtifactPutBeginParams, ArtifactPutBeginResponse, ArtifactPutChunkParams,
+    ArtifactPutChunkResponse, ArtifactReadParams, ArtifactReadResponse, ArtifactReadSlice,
+    ArtifactRef, ArtifactRetention, ArtifactStatParams, ArtifactStatResponse, ArtifactUnpinParams,
+    CardRefRole, DEFAULT_MAX_ARTIFACT_BYTES, EpsilonUri, FileAnchor, FileDiffParams,
+    FileDiffResponse, FilePresentationRef, FileReadParams, FileReadResponse, FileRef, FileRootRef,
+    FileStatParams, FileStatResponse, LiveFileSnapshotHint, LiveFileStatus,
+    MAX_ANCHOR_EXCERPT_BYTES, MAX_ARTIFACT_FILENAME_BYTES, MAX_ARTIFACT_INLINE_BYTES,
+    MAX_FILE_READ_LINE_BYTES, MAX_FILE_READ_LINES, MAX_MEDIA_TYPE_BYTES,
+    MAX_PRESENTATION_CHUNK_BYTES, MAX_PRESENTATION_PATH_DEPTH, MAX_PRESENTATION_REL_PATH_BYTES,
+    MAX_PRESENTED_FILES_PER_CARD, PresentationDisposition, PresentedFile, Sha256Digest,
+    is_forbidden_bidi_or_invisible, is_valid_git_oid, parse_epsilon_uri,
+    validate_artifact_filename, validate_media_type, validate_presentation_rel_path,
 };
 pub use bus::{
     ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,

@@ -5,6 +5,7 @@
 //! preserving reactive wake-ups and strict receiver-side `Approval` governance (`[D68]`, `[D70]`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -15,15 +16,18 @@ use epsilon_core::{
 };
 use epsilon_proto::reflection::is_valid_commit_ref;
 use epsilon_proto::{
-    ApprovalDecisionKind, ApprovalStatus, BoardEntryKind, BoardPayload, BoardResolution,
-    BoardResolutionStatus, Card, CardChoice, CardKind, CardLifecycleState, CardPayload,
-    CardResponse, CardResponsePayload, CardTransitionParams, CardTriageOp, NodeTrustTier, PeerId,
-    RpcError, SignedMobileApprovalDecision, SwarmId,
+    ApprovalDecisionKind, ApprovalStatus, ArtifactProvenance, ArtifactRetention, BoardEntry,
+    BoardEntryKind, BoardPayload, BoardResolution, BoardResolutionStatus, Card, CardChoice,
+    CardKind, CardLifecycleState, CardPayload, CardRefRole, CardResponse, CardResponsePayload,
+    CardTransitionParams, CardTriageOp, DaemonEvent, EventScope, FilePresentationRef,
+    NodeTrustTier, PeerId, RpcError, ScopeId, SessionId, SignedMobileApprovalDecision, SwarmId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::artifact_rpc::map_blob_store_err;
+use crate::mesh_authz::RpcCallerContext;
 use crate::state::params::CardTriageParams;
 use crate::state::{
     DaemonState, error_codes, map_core_err, parse_optional_params, parse_params, validate_id_slug,
@@ -32,7 +36,10 @@ use crate::state::{
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CardPostParams {
-    swarm_id: SwarmId,
+    #[serde(default)]
+    swarm_id: Option<SwarmId>,
+    #[serde(default)]
+    scope_id: Option<ScopeId>,
     from: String,
     kind: CardKind,
     #[serde(default)]
@@ -51,12 +58,19 @@ struct CardPostParams {
     urgent: Option<bool>,
     #[serde(default)]
     delegated_by: Option<String>,
+    #[serde(default)]
+    attach_to_session: Option<SessionId>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CardAskParams {
-    swarm_id: SwarmId,
+    #[serde(default)]
+    swarm_id: Option<SwarmId>,
+    #[serde(default)]
+    scope_id: Option<ScopeId>,
     from: String,
     prompt: String,
     #[serde(default)]
@@ -79,12 +93,19 @@ struct CardAskParams {
     urgent: Option<bool>,
     #[serde(default)]
     delegated_by: Option<String>,
+    #[serde(default)]
+    attach_to_session: Option<SessionId>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CardRespondParams {
-    swarm_id: SwarmId,
+    #[serde(default)]
+    swarm_id: Option<SwarmId>,
+    #[serde(default)]
+    scope_id: Option<ScopeId>,
     card_id: String,
     from: String,
     #[serde(default)]
@@ -125,6 +146,8 @@ struct CardListParams {
     #[serde(default)]
     swarm_id: Option<SwarmId>,
     #[serde(default)]
+    scope_id: Option<ScopeId>,
+    #[serde(default)]
     state: Option<String>,
     #[serde(default)]
     kind: Option<String>,
@@ -148,6 +171,90 @@ struct CardShowParams {
     card_id: String,
     #[serde(default)]
     swarm_id: Option<SwarmId>,
+    #[serde(default)]
+    scope_id: Option<ScopeId>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CardPromoteParams {
+    source_scope_id: ScopeId,
+    card_id: String,
+    target_scope_id: ScopeId,
+    from: String,
+    #[serde(default)]
+    to: Option<Vec<String>>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    pin: Option<bool>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    attach_to_session: Option<SessionId>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CardCiteParams {
+    session_id: SessionId,
+    scope_id: ScopeId,
+    card_id: String,
+    #[serde(default)]
+    role: Option<CardRefRole>,
+}
+
+/// Fail-closed scope resolver for generalized card RPCs (Spec §3.3).
+///
+/// Fails closed if both `swarm_id` and `scope_id` are `None` OR if both are `Some` and unequal.
+pub(crate) fn resolve_card_scope(
+    swarm_id: Option<SwarmId>,
+    scope_id: Option<ScopeId>,
+) -> Result<(ScopeId, Option<SwarmId>), RpcError> {
+    let swarm_id = swarm_id.filter(|sw| !sw.as_str().trim().is_empty());
+    match (swarm_id, scope_id) {
+        (Some(sw), Some(sc)) => {
+            validate_id_slug("swarm_id", sw.as_str())?;
+            let sc = ScopeId::new(sc.as_str())
+                .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+            if sw.as_str() != sc.as_str() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "conflicting 'swarm_id' ('{sw}') and 'scope_id' ('{sc}'): must be equal when both are provided"
+                    ),
+                ));
+            }
+            Ok((sc, Some(sw)))
+        }
+        (Some(sw), None) => {
+            validate_id_slug("swarm_id", sw.as_str())?;
+            let sc = ScopeId::new(sw.as_str())
+                .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+            Ok((sc, Some(sw)))
+        }
+        (None, Some(sc)) => {
+            let sc = ScopeId::new(sc.as_str())
+                .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+            Ok((sc, None))
+        }
+        (None, None) => Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            "card RPC requires either 'swarm_id' or 'scope_id'",
+        )),
+    }
+}
+
+/// Fail-closed optional scope resolver for `card.list` / `card.show`.
+pub(crate) fn resolve_optional_card_scope(
+    swarm_id: Option<SwarmId>,
+    scope_id: Option<ScopeId>,
+) -> Result<Option<(ScopeId, Option<SwarmId>)>, RpcError> {
+    let swarm_id = swarm_id.filter(|sw| !sw.as_str().trim().is_empty());
+    if swarm_id.is_none() && scope_id.is_none() {
+        return Ok(None);
+    }
+    resolve_card_scope(swarm_id, scope_id).map(Some)
 }
 
 impl DaemonState {
@@ -266,7 +373,8 @@ impl DaemonState {
     ) -> Result<Card, RpcError> {
         let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
         let params = CardPostParams {
-            swarm_id: swarm_id.clone(),
+            swarm_id: Some(swarm_id.clone()),
+            scope_id: None,
             from: epsilon_core::SYSTEM_ACTOR_NAME.to_owned(),
             kind: CardKind::Approval {
                 approval_id,
@@ -284,6 +392,8 @@ impl DaemonState {
             body: None,
             urgent: Some(false),
             delegated_by: None,
+            attach_to_session: None,
+            tool_call_id: None,
         };
         let res = self.post_card_inner(params).await?;
         serde_json::from_value(res["card"].clone()).map_err(|err| {
@@ -362,6 +472,7 @@ impl DaemonState {
         let params: CardAskParams = parse_params(params)?;
         let post = CardPostParams {
             swarm_id: params.swarm_id,
+            scope_id: params.scope_id,
             from: params.from,
             kind: CardKind::Question {
                 prompt: params.prompt,
@@ -382,6 +493,8 @@ impl DaemonState {
             body: None,
             urgent: params.urgent,
             delegated_by: params.delegated_by,
+            attach_to_session: params.attach_to_session,
+            tool_call_id: params.tool_call_id,
         };
         self.post_card_inner(post).await
     }
@@ -392,7 +505,7 @@ impl DaemonState {
     }
 
     async fn post_card_inner(self: &Arc<Self>, params: CardPostParams) -> Result<Value, RpcError> {
-        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let (scope_id, explicit_swarm_id) = resolve_card_scope(params.swarm_id, params.scope_id)?;
         if params.from.trim().is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
@@ -469,102 +582,219 @@ impl DaemonState {
             }
         });
 
-        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
-        let bus_kp = self.load_or_generate_bus_identity_key().await?;
-        let author_peer = bus_kp.peer_id();
-        let urgent = params.urgent.unwrap_or(false);
+        let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+        let existing_swarm = self
+            .swarms_map()
+            .lock()
+            .await
+            .get(&candidate_swarm_id)
+            .cloned();
 
-        let (entry, card, wake_ups, member_meta, wakeup_guards) = {
-            let mut swarm = swarm_arc.lock().await;
-            let resolved_thread_id = if let Some(tid) = params.thread_id {
-                Some(tid)
-            } else if let Some(ref parent_id) = params.parent_card_id {
-                let parent_thread = swarm
-                    .project_card(parent_id, now_ms)
-                    .and_then(|p| p.thread_id);
-                Some(parent_thread.unwrap_or_else(|| parent_id.clone()))
-            } else {
-                None
+        // If caller explicitly passed `swarm_id` (and not `scope_id`), fail closed with NOT_FOUND
+        // when that swarm does not exist (preserves existing swarm-board semantics).
+        if existing_swarm.is_none() && explicit_swarm_id.is_some() {
+            return Err(RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("swarm '{}' not found", candidate_swarm_id),
+            ));
+        }
+
+        let (entry, card, wake_ups, emitted_swarm_id) = if let Some(swarm_arc) = existing_swarm {
+            let bus_kp = self.load_or_generate_bus_identity_key().await?;
+            let author_peer = bus_kp.peer_id();
+            let urgent = params.urgent.unwrap_or(false);
+
+            let (entry, card, wake_ups, member_meta, wakeup_guards) = {
+                let mut swarm = swarm_arc.lock().await;
+                let resolved_thread_id = if let Some(tid) = params.thread_id {
+                    Some(tid)
+                } else if let Some(ref parent_id) = params.parent_card_id {
+                    let parent_thread = swarm
+                        .project_card(parent_id, now_ms)
+                        .and_then(|p| p.thread_id);
+                    Some(parent_thread.unwrap_or_else(|| parent_id.clone()))
+                } else {
+                    None
+                };
+
+                let wakeup_to: Vec<String> = to
+                    .iter()
+                    .filter(|recipient| {
+                        recipient.as_str() == "all" || swarm.member(recipient.as_str()).is_some()
+                    })
+                    .cloned()
+                    .collect();
+
+                let (entry, _env, wakes) = swarm
+                    .post_board_v2_delegated_signed(
+                        &params.from,
+                        summary_body,
+                        &wakeup_to,
+                        urgent,
+                        BoardEntryKind::Card,
+                        resolved_thread_id,
+                        params.parent_card_id,
+                        Some(BoardPayload::Card(Box::new(payload))),
+                        delegated_by,
+                        author_peer,
+                        &bus_kp,
+                        &Ed25519Verifier,
+                    )
+                    .await
+                    .map_err(map_core_err)?;
+
+                let card_id = entry
+                    .op_id
+                    .clone()
+                    .unwrap_or_else(|| format!("seq-{}", entry.seq));
+                let card = swarm.project_card(&card_id, now_ms).ok_or_else(|| {
+                    RpcError::new(
+                        RpcError::INTERNAL_ERROR,
+                        "posted card missing from projection",
+                    )
+                })?;
+
+                let mut meta = BTreeMap::new();
+                let mut guards = Vec::with_capacity(wakes.len());
+                for w in &wakes {
+                    guards.push(self.begin_session_wakeup(&w.session_id));
+                    if let Some(m) = swarm.member(&w.member) {
+                        meta.insert(
+                            w.member.clone(),
+                            (
+                                m.workspace_path.clone(),
+                                swarm.member_session_path(&w.member),
+                            ),
+                        );
+                    }
+                }
+                (entry, card, wakes, meta, guards)
             };
 
-            // Only pass registered swarm member names (or "all") as explicit wake-up targets;
-            // human recipient "user" is surfaced in the Layer-5 Attention Inbox without waking a
-            // worker session.
-            let wakeup_to: Vec<String> = to
-                .iter()
-                .filter(|recipient| {
-                    recipient.as_str() == "all" || swarm.member(recipient.as_str()).is_some()
-                })
-                .cloned()
-                .collect();
+            self.deliver_board_wakeups(
+                &candidate_swarm_id,
+                &params.from,
+                entry.seq,
+                &wake_ups,
+                &member_meta,
+            )
+            .await
+            .map_err(map_core_err)?;
+            drop(wakeup_guards);
 
-            let (entry, _env, wakes) = swarm
-                .post_board_v2_delegated_signed(
-                    &params.from,
-                    summary_body,
-                    &wakeup_to,
-                    urgent,
-                    BoardEntryKind::Card,
-                    resolved_thread_id,
-                    params.parent_card_id,
-                    Some(BoardPayload::Card(Box::new(payload))),
-                    delegated_by,
-                    author_peer,
-                    &bus_kp,
-                    &Ed25519Verifier,
-                )
+            self.flush_swarm_events(&candidate_swarm_id).await;
+            self.notify_swarm_activity(&candidate_swarm_id).await;
+            self.sync_swarm_stall_status(&candidate_swarm_id).await;
+            (entry, card, wake_ups, Some(candidate_swarm_id))
+        } else {
+            // Generalized non-swarm scope persistence: append-only `<home>/scopes/<scope_id>/board.jsonl` (0600).
+            let author_peer = self
+                .load_or_generate_bus_identity_key()
                 .await
-                .map_err(map_core_err)?;
+                .ok()
+                .map(|kp| kp.peer_id());
+            let (entry, card) = {
+                let _lock = self.scope_board_lock().lock().await;
+                let mut existing_entries = self.load_scope_board_entries(&scope_id).await?;
+                let next_seq = existing_entries
+                    .iter()
+                    .map(|e| e.seq)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let op_id = self.rng().next_id("art");
+                let resolved_thread_id = if let Some(tid) = params.thread_id {
+                    Some(tid)
+                } else if let Some(ref parent_id) = params.parent_card_id {
+                    let (cards, _) = project_scope_cards(&scope_id, &existing_entries, now_ms);
+                    let parent_thread = cards
+                        .iter()
+                        .find(|c| c.card_id == *parent_id)
+                        .and_then(|c| c.thread_id.clone());
+                    Some(parent_thread.unwrap_or_else(|| parent_id.clone()))
+                } else {
+                    None
+                };
 
-            let card_id = entry
-                .op_id
-                .clone()
-                .unwrap_or_else(|| format!("seq-{}", entry.seq));
-            let card = swarm.project_card(&card_id, now_ms).ok_or_else(|| {
-                RpcError::new(
-                    RpcError::INTERNAL_ERROR,
-                    "posted card missing from projection",
-                )
-            })?;
-
-            let mut meta = BTreeMap::new();
-            let mut guards = Vec::with_capacity(wakes.len());
-            for w in &wakes {
-                guards.push(self.begin_session_wakeup(&w.session_id));
-                if let Some(m) = swarm.member(&w.member) {
-                    meta.insert(
-                        w.member.clone(),
-                        (
-                            m.workspace_path.clone(),
-                            swarm.member_session_path(&w.member),
-                        ),
-                    );
-                }
-            }
-            (entry, card, wakes, meta, guards)
+                let entry = BoardEntry {
+                    seq: next_seq,
+                    swarm_id: SwarmId::default(),
+                    from: params.from.clone(),
+                    delegated_by,
+                    mentions: to,
+                    body: summary_body,
+                    ts_ms: now_ms,
+                    op_id: Some(op_id.clone()),
+                    origin_peer: author_peer,
+                    lamport_ts: Some(next_seq),
+                    kind: BoardEntryKind::Card,
+                    thread_id: resolved_thread_id,
+                    reply_to: params.parent_card_id,
+                    payload: Some(BoardPayload::Card(Box::new(payload))),
+                    resolves_op_id: None,
+                    resolution: None,
+                };
+                self.append_scope_board_entry_unlocked(&scope_id, &entry)
+                    .await?;
+                existing_entries.push(entry.clone());
+                let (cards, _) = project_scope_cards(&scope_id, &existing_entries, now_ms);
+                let card = cards
+                    .into_iter()
+                    .find(|c| c.card_id == op_id)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INTERNAL_ERROR,
+                            "posted scope card missing from projection",
+                        )
+                    })?;
+                (entry, card)
+            };
+            (entry, card, Vec::new(), None)
         };
 
-        self.deliver_board_wakeups(
-            &params.swarm_id,
-            &params.from,
-            entry.seq,
-            &wake_ups,
-            &member_meta,
-        )
-        .await
-        .map_err(map_core_err)?;
-        drop(wakeup_guards);
+        let _ = emitted_swarm_id;
+        // Emit `DaemonEvent::CardUpserted` for both swarm and non-swarm scopes (Spec §3.5).
+        self.events().publish(
+            EventScope::Scope(scope_id.clone()),
+            DaemonEvent::CardUpserted {
+                scope_id: scope_id.clone(),
+                card: Box::new(card.clone()),
+            },
+        );
 
-        self.flush_swarm_events(&params.swarm_id).await;
-        self.notify_swarm_activity(&params.swarm_id).await;
-        self.sync_swarm_stall_status(&params.swarm_id).await;
+        // Optionally bind a pointer-only `EntryKind::CardRef` to the originating session turn.
+        let card_ref_entry_id = if let Some(ref attach_sid) = params.attach_to_session {
+            let (title, media_type, file_count) = card_ref_hints(&card);
+            let eid = self
+                .append_card_ref_to_session(
+                    attach_sid,
+                    scope_id.clone(),
+                    card.card_id.clone(),
+                    CardRefRole::Produced,
+                    params.tool_call_id,
+                    title,
+                    media_type,
+                    file_count,
+                )
+                .await?;
+            Some(eid)
+        } else {
+            None
+        };
 
-        Ok(json!({
+        let mut resp = json!({
             "card_id": card.card_id,
+            "scope_id": scope_id,
             "card": card,
             "entry": entry,
             "wake_ups": wake_ups,
-        }))
+        });
+        if let Some(eid) = card_ref_entry_id
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert("card_ref_entry_id".to_owned(), json!(eid));
+        }
+        Ok(resp)
     }
 
     pub(crate) async fn rpc_card_respond(
@@ -572,7 +802,7 @@ impl DaemonState {
         params: Value,
     ) -> Result<Value, RpcError> {
         let params: CardRespondParams = parse_params(params)?;
-        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let (scope_id, explicit_swarm_id) = resolve_card_scope(params.swarm_id, params.scope_id)?;
         if params.from.trim().is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
@@ -605,24 +835,56 @@ impl DaemonState {
             params.text.as_deref(),
         )?;
 
-        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
+        let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+        let existing_swarm = self
+            .swarms_map()
+            .lock()
+            .await
+            .get(&candidate_swarm_id)
+            .cloned();
+        if existing_swarm.is_none() && explicit_swarm_id.is_some() {
+            return Err(RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("swarm '{}' not found", candidate_swarm_id),
+            ));
+        }
         let now_ms = self.clock().now_ms();
 
         // Snapshot target card and its originating peer for strict fail-closed validation BEFORE
         // any side effects (`OPP-04`, `[D68]`, `[D70]`, `PR-08`).
-        let (target_card, target_origin_peer) = {
+        let (target_card, target_origin_peer) = if let Some(ref swarm_arc) = existing_swarm {
             let swarm = swarm_arc.lock().await;
             let card = swarm.project_card(&params.card_id, now_ms).ok_or_else(|| {
                 RpcError::new(
                     error_codes::NOT_FOUND,
                     format!(
                         "card '{}' not found in swarm '{}'",
-                        params.card_id, params.swarm_id
+                        params.card_id, candidate_swarm_id
                     ),
                 )
             })?;
             let origin_peer = swarm
                 .board_entry_by_op_id(&card.card_id)
+                .and_then(|e| e.origin_peer.clone());
+            (card, origin_peer)
+        } else {
+            let entries = self.load_scope_board_entries(&scope_id).await?;
+            let (cards, _) = project_scope_cards(&scope_id, &entries, now_ms);
+            let card = cards
+                .into_iter()
+                .find(|c| c.card_id == params.card_id)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!(
+                            "card '{}' not found in scope '{}'",
+                            params.card_id, scope_id
+                        ),
+                    )
+                })?;
+            let origin_peer = entries
+                .iter()
+                .find(|e| e.op_id.as_deref() == Some(card.card_id.as_str()))
                 .and_then(|e| e.origin_peer.clone());
             (card, origin_peer)
         };
@@ -861,7 +1123,7 @@ impl DaemonState {
                             .load_trusted_owner_ed25519_pubkeys(&local_peer, now_ms)
                             .await?;
                         verify_approval_card_response_signature(
-                            &params.swarm_id,
+                            &candidate_swarm_id,
                             &target_card.card_id,
                             approval_id,
                             dispatch_id,
@@ -935,86 +1197,160 @@ impl DaemonState {
 
         let body = format_card_response_body(&params.card_id, &resp_payload);
 
-        let bus_kp = self.load_or_generate_bus_identity_key().await?;
-        let author_peer = bus_kp.peer_id();
-        let urgent = params.urgent.unwrap_or(false);
+        let (entry, updated_card, response, wake_ups, emitted_swarm_id) =
+            if let Some(swarm_arc) = existing_swarm {
+                let bus_kp = self.load_or_generate_bus_identity_key().await?;
+                let author_peer = bus_kp.peer_id();
+                let urgent = params.urgent.unwrap_or(false);
 
-        let (entry, updated_card, response, wake_ups, member_meta, wakeup_guards) = {
-            let mut swarm = swarm_arc.lock().await;
-            let mut explicit_to = Vec::new();
-            if target_card.from != params.from
-                && target_card.from != "user"
-                && swarm.member(&target_card.from).is_some()
-            {
-                explicit_to.push(target_card.from.clone());
-            }
+                let (entry, updated_card, response, wake_ups, member_meta, wakeup_guards) = {
+                    let mut swarm = swarm_arc.lock().await;
+                    let mut explicit_to = Vec::new();
+                    if target_card.from != params.from
+                        && target_card.from != "user"
+                        && swarm.member(&target_card.from).is_some()
+                    {
+                        explicit_to.push(target_card.from.clone());
+                    }
 
-            let thread_id = target_card
-                .thread_id
-                .clone()
-                .or_else(|| Some(target_card.card_id.clone()));
+                    let thread_id = target_card
+                        .thread_id
+                        .clone()
+                        .or_else(|| Some(target_card.card_id.clone()));
 
-            let (entry, _env, wakes) = swarm
-                .post_board_v2_delegated_signed(
+                    let (entry, _env, wakes) = swarm
+                        .post_board_v2_delegated_signed(
+                            &params.from,
+                            body,
+                            &explicit_to,
+                            urgent,
+                            BoardEntryKind::CardResponse,
+                            thread_id,
+                            Some(target_card.card_id.clone()),
+                            Some(BoardPayload::CardResponse(Box::new(resp_payload))),
+                            delegated_by,
+                            author_peer,
+                            &bus_kp,
+                            &Ed25519Verifier,
+                        )
+                        .await
+                        .map_err(map_core_err)?;
+
+                    let updated_card = swarm
+                        .project_card(&target_card.card_id, now_ms)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INTERNAL_ERROR,
+                                "card missing from projection after response",
+                            )
+                        })?;
+                    let response: CardResponse =
+                        updated_card.responses.last().cloned().ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INTERNAL_ERROR,
+                                "card response missing from projection",
+                            )
+                        })?;
+
+                    let mut meta = BTreeMap::new();
+                    let mut guards = Vec::with_capacity(wakes.len());
+                    for w in &wakes {
+                        guards.push(self.begin_session_wakeup(&w.session_id));
+                        if let Some(m) = swarm.member(&w.member) {
+                            meta.insert(
+                                w.member.clone(),
+                                (
+                                    m.workspace_path.clone(),
+                                    swarm.member_session_path(&w.member),
+                                ),
+                            );
+                        }
+                    }
+                    (entry, updated_card, response, wakes, meta, guards)
+                };
+
+                self.deliver_board_wakeups(
+                    &candidate_swarm_id,
                     &params.from,
-                    body,
-                    &explicit_to,
-                    urgent,
-                    BoardEntryKind::CardResponse,
-                    thread_id,
-                    Some(target_card.card_id.clone()),
-                    Some(BoardPayload::CardResponse(Box::new(resp_payload))),
-                    delegated_by,
-                    author_peer,
-                    &bus_kp,
-                    &Ed25519Verifier,
+                    entry.seq,
+                    &wake_ups,
+                    &member_meta,
                 )
                 .await
                 .map_err(map_core_err)?;
+                drop(wakeup_guards);
 
-            let updated_card = swarm
-                .project_card(&target_card.card_id, now_ms)
-                .ok_or_else(|| {
-                    RpcError::new(
-                        RpcError::INTERNAL_ERROR,
-                        "card missing from projection after response",
-                    )
-                })?;
-            let response: CardResponse =
-                updated_card.responses.last().cloned().ok_or_else(|| {
-                    RpcError::new(
-                        RpcError::INTERNAL_ERROR,
-                        "card response missing from projection",
-                    )
-                })?;
-
-            let mut meta = BTreeMap::new();
-            let mut guards = Vec::with_capacity(wakes.len());
-            for w in &wakes {
-                guards.push(self.begin_session_wakeup(&w.session_id));
-                if let Some(m) = swarm.member(&w.member) {
-                    meta.insert(
-                        w.member.clone(),
-                        (
-                            m.workspace_path.clone(),
-                            swarm.member_session_path(&w.member),
-                        ),
-                    );
-                }
-            }
-            (entry, updated_card, response, wakes, meta, guards)
-        };
-
-        self.deliver_board_wakeups(
-            &params.swarm_id,
-            &params.from,
-            entry.seq,
-            &wake_ups,
-            &member_meta,
-        )
-        .await
-        .map_err(map_core_err)?;
-        drop(wakeup_guards);
+                self.flush_swarm_events(&candidate_swarm_id).await;
+                self.notify_swarm_activity(&candidate_swarm_id).await;
+                self.sync_swarm_stall_status(&candidate_swarm_id).await;
+                (
+                    entry,
+                    updated_card,
+                    response,
+                    wake_ups,
+                    Some(candidate_swarm_id),
+                )
+            } else {
+                let author_peer = self
+                    .load_or_generate_bus_identity_key()
+                    .await
+                    .ok()
+                    .map(|kp| kp.peer_id());
+                let (entry, updated_card, response) = {
+                    let _lock = self.scope_board_lock().lock().await;
+                    let mut entries = self.load_scope_board_entries(&scope_id).await?;
+                    let next_seq = entries
+                        .iter()
+                        .map(|e| e.seq)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let op_id = self.rng().next_id("resp");
+                    let thread_id = target_card
+                        .thread_id
+                        .clone()
+                        .or_else(|| Some(target_card.card_id.clone()));
+                    let entry = BoardEntry {
+                        seq: next_seq,
+                        swarm_id: SwarmId::default(),
+                        from: params.from.clone(),
+                        delegated_by,
+                        mentions: Vec::new(),
+                        body,
+                        ts_ms: now_ms,
+                        op_id: Some(op_id),
+                        origin_peer: author_peer,
+                        lamport_ts: Some(next_seq),
+                        kind: BoardEntryKind::CardResponse,
+                        thread_id,
+                        reply_to: Some(target_card.card_id.clone()),
+                        payload: Some(BoardPayload::CardResponse(Box::new(resp_payload))),
+                        resolves_op_id: None,
+                        resolution: None,
+                    };
+                    self.append_scope_board_entry_unlocked(&scope_id, &entry)
+                        .await?;
+                    entries.push(entry.clone());
+                    let (cards, _) = project_scope_cards(&scope_id, &entries, now_ms);
+                    let updated_card = cards
+                        .into_iter()
+                        .find(|c| c.card_id == target_card.card_id)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INTERNAL_ERROR,
+                                "card missing from scope projection after response",
+                            )
+                        })?;
+                    let response = updated_card.responses.last().cloned().ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INTERNAL_ERROR,
+                            "card response missing from scope projection",
+                        )
+                    })?;
+                    (entry, updated_card, response)
+                };
+                (entry, updated_card, response, Vec::new(), None)
+            };
 
         if updated_card.state == CardLifecycleState::Resolved
             && let Err(err) = self
@@ -1031,12 +1367,18 @@ impl DaemonState {
             );
         }
 
-        self.flush_swarm_events(&params.swarm_id).await;
-        self.notify_swarm_activity(&params.swarm_id).await;
-        self.sync_swarm_stall_status(&params.swarm_id).await;
+        let _ = emitted_swarm_id;
+        self.events().publish(
+            EventScope::Scope(scope_id.clone()),
+            DaemonEvent::CardUpserted {
+                scope_id: scope_id.clone(),
+                card: Box::new(updated_card.clone()),
+            },
+        );
 
         Ok(json!({
             "card_id": updated_card.card_id,
+            "scope_id": scope_id,
             "response": response,
             "card": updated_card,
             "entry": entry,
@@ -1067,7 +1409,7 @@ impl DaemonState {
         params: Value,
     ) -> Result<Value, RpcError> {
         let params: CardTriageParams = parse_params(params)?;
-        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let (scope_id, explicit_swarm_id) = resolve_card_scope(params.swarm_id, params.scope_id)?;
         if params.actor.trim().is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
@@ -1092,9 +1434,20 @@ impl DaemonState {
         )
         .map_err(map_core_err)?;
 
-        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
-        let bus_kp = self.load_or_generate_bus_identity_key().await?;
-        let author_peer = bus_kp.peer_id();
+        let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+        let existing_swarm = self
+            .swarms_map()
+            .lock()
+            .await
+            .get(&candidate_swarm_id)
+            .cloned();
+        if existing_swarm.is_none() && explicit_swarm_id.is_some() {
+            return Err(RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("swarm '{}' not found", candidate_swarm_id),
+            ));
+        }
+
         let now_ms = self.clock().now_ms();
         let wake_on_activity = params
             .wake_on_activity
@@ -1110,30 +1463,120 @@ impl DaemonState {
         op.validate()
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
 
-        let (entry, triage, card) = {
-            let mut swarm = swarm_arc.lock().await;
-            let (entry, _env, triage) = swarm
-                .triage_card_signed(
-                    op.clone(),
-                    delegated_by,
-                    author_peer,
-                    &bus_kp,
-                    &Ed25519Verifier,
-                )
+        let (entry, triage, card) = if let Some(swarm_arc) = existing_swarm {
+            let bus_kp = self.load_or_generate_bus_identity_key().await?;
+            let author_peer = bus_kp.peer_id();
+            let res = {
+                let mut swarm = swarm_arc.lock().await;
+                let (entry, _env, triage) = swarm
+                    .triage_card_signed(
+                        op.clone(),
+                        delegated_by,
+                        author_peer,
+                        &bus_kp,
+                        &Ed25519Verifier,
+                    )
+                    .await
+                    .map_err(map_core_err)?;
+                let card = swarm.project_card(&params.card_id, now_ms).ok_or_else(|| {
+                    RpcError::new(
+                        RpcError::INTERNAL_ERROR,
+                        "card missing from projection after triage",
+                    )
+                })?;
+                (entry, triage, card)
+            };
+            self.flush_swarm_events(&candidate_swarm_id).await;
+            res
+        } else {
+            let author_peer = self
+                .load_or_generate_bus_identity_key()
                 .await
-                .map_err(map_core_err)?;
-            let card = swarm.project_card(&params.card_id, now_ms).ok_or_else(|| {
-                RpcError::new(
-                    RpcError::INTERNAL_ERROR,
-                    "card missing from projection after triage",
-                )
-            })?;
+                .ok()
+                .map(|kp| kp.peer_id());
+            let _lock = self.scope_board_lock().lock().await;
+            let mut entries = self.load_scope_board_entries(&scope_id).await?;
+            let (cards, _) = project_scope_cards(&scope_id, &entries, now_ms);
+            if !cards.iter().any(|c| c.card_id == params.card_id) {
+                return Err(RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!(
+                        "card '{}' not found in scope '{}'",
+                        params.card_id, scope_id
+                    ),
+                ));
+            }
+            let next_seq = entries
+                .iter()
+                .map(|e| e.seq)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let op_id = self.rng().next_id("tri");
+            let meta_payload = CardPayload {
+                title: None,
+                parent_card_id: Some(params.card_id.clone()),
+                to: Vec::new(),
+                expires_at_ms: None,
+                kind: CardKind::Custom {
+                    type_tag: epsilon_core::CARD_TRIAGE_TYPE_TAG.to_owned(),
+                    schema_version: 1,
+                    body_md: format!("card triage {}", params.card_id),
+                    actions: Vec::new(),
+                    data_json: serde_json::to_value(&op).ok(),
+                },
+            };
+            let entry = BoardEntry {
+                seq: next_seq,
+                swarm_id: SwarmId::default(),
+                from: params.actor.clone(),
+                delegated_by,
+                mentions: Vec::new(),
+                body: format!("[card_triage:{}]", params.card_id),
+                ts_ms: now_ms,
+                op_id: Some(op_id),
+                origin_peer: author_peer,
+                lamport_ts: Some(next_seq),
+                kind: BoardEntryKind::Card,
+                thread_id: None,
+                reply_to: Some(params.card_id.clone()),
+                payload: Some(BoardPayload::Card(Box::new(meta_payload))),
+                resolves_op_id: None,
+                resolution: None,
+            };
+            self.append_scope_board_entry_unlocked(&scope_id, &entry)
+                .await?;
+            entries.push(entry.clone());
+            let (cards, triage_map) = project_scope_cards(&scope_id, &entries, now_ms);
+            let card = cards
+                .into_iter()
+                .find(|c| c.card_id == params.card_id)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RpcError::INTERNAL_ERROR,
+                        "card missing from scope projection after triage",
+                    )
+                })?;
+            let triage =
+                triage_map
+                    .get(&params.card_id)
+                    .cloned()
+                    .unwrap_or_else(|| CardTriageState {
+                        card_id: params.card_id.clone(),
+                        actor: op.actor.clone(),
+                        snoozed_until_ms: op.snoozed_until_ms,
+                        wake_on_activity: op.wake_on_activity,
+                        updated_at_ms: op.updated_at_ms,
+                        is_snoozed: op.snoozed_until_ms.is_some_and(|u| u > now_ms),
+                        woken_by_activity: false,
+                        woken_at_ms: None,
+                    });
             (entry, triage, card)
         };
 
-        self.flush_swarm_events(&params.swarm_id).await;
         Ok(json!({
             "card_id": card.card_id,
+            "scope_id": scope_id,
             "op": op,
             "triage": triage,
             "card": card,
@@ -1149,7 +1592,8 @@ impl DaemonState {
         let explicit_commit_sha = extract_optional_string_field(&params, "commit_sha")?;
         let explicit_fix_commit = extract_optional_string_field(&params, "fix_commit")?;
         let params: CardTransitionParams = parse_params(params)?;
-        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let opt_swarm = (!params.swarm_id.as_str().trim().is_empty()).then_some(params.swarm_id);
+        let (scope_id, explicit_swarm_id) = resolve_card_scope(opt_swarm, params.scope_id)?;
         if params.from.trim().is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
@@ -1174,29 +1618,135 @@ impl DaemonState {
             params.rationale.as_deref(),
         )?;
 
-        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
-        let bus_kp = self.load_or_generate_bus_identity_key().await?;
-        let author_peer = bus_kp.peer_id();
+        let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+        let existing_swarm = self
+            .swarms_map()
+            .lock()
+            .await
+            .get(&candidate_swarm_id)
+            .cloned();
+        if existing_swarm.is_none() && explicit_swarm_id.is_some() {
+            return Err(RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("swarm '{}' not found", candidate_swarm_id),
+            ));
+        }
+
         let now_ms = self.clock().now_ms();
 
-        let (entry, card, wake_ups, member_meta, wakeup_guards) = {
-            let mut swarm = swarm_arc.lock().await;
-            if swarm.project_card(&params.card_id, now_ms).is_none() {
+        let (entry, card, emitted_swarm_id) = if let Some(swarm_arc) = existing_swarm {
+            let bus_kp = self.load_or_generate_bus_identity_key().await?;
+            let author_peer = bus_kp.peer_id();
+            let (entry, card, wake_ups, member_meta, wakeup_guards) = {
+                let mut swarm = swarm_arc.lock().await;
+                if swarm.project_card(&params.card_id, now_ms).is_none() {
+                    return Err(RpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!(
+                            "card '{}' not found in swarm '{}'",
+                            params.card_id, candidate_swarm_id
+                        ),
+                    ));
+                }
+                let resolution = BoardResolution {
+                    status,
+                    chosen_option: params.chosen_option,
+                    rationale: params.rationale.clone(),
+                    resolved_by: Some(params.from.clone()),
+                    resolved_at_ms: Some(now_ms),
+                    resolver_op_id: None,
+                };
+                let body = params.rationale.unwrap_or_else(|| {
+                    if status == BoardResolutionStatus::Dismissed {
+                        format!("cancelled card {}", params.card_id)
+                    } else {
+                        format!("resolved card {}", params.card_id)
+                    }
+                });
+                let (entry, _env, wakes) = swarm
+                    .resolve_board_entry_delegated_signed(
+                        &params.from,
+                        &params.card_id,
+                        resolution,
+                        body,
+                        delegated_by,
+                        author_peer,
+                        &bus_kp,
+                        &Ed25519Verifier,
+                    )
+                    .await
+                    .map_err(map_core_err)?;
+                let card = swarm.project_card(&params.card_id, now_ms).ok_or_else(|| {
+                    RpcError::new(
+                        RpcError::INTERNAL_ERROR,
+                        "card missing from projection after transition",
+                    )
+                })?;
+
+                let mut meta = BTreeMap::new();
+                let mut guards = Vec::with_capacity(wakes.len());
+                for w in &wakes {
+                    guards.push(self.begin_session_wakeup(&w.session_id));
+                    if let Some(m) = swarm.member(&w.member) {
+                        meta.insert(
+                            w.member.clone(),
+                            (
+                                m.workspace_path.clone(),
+                                swarm.member_session_path(&w.member),
+                            ),
+                        );
+                    }
+                }
+                (entry, card, wakes, meta, guards)
+            };
+
+            self.deliver_board_wakeups(
+                &candidate_swarm_id,
+                &params.from,
+                entry.seq,
+                &wake_ups,
+                &member_meta,
+            )
+            .await
+            .map_err(map_core_err)?;
+            drop(wakeup_guards);
+
+            self.flush_swarm_events(&candidate_swarm_id).await;
+            self.notify_swarm_activity(&candidate_swarm_id).await;
+            self.sync_swarm_stall_status(&candidate_swarm_id).await;
+            (entry, card, Some(candidate_swarm_id))
+        } else {
+            let author_peer = self
+                .load_or_generate_bus_identity_key()
+                .await
+                .ok()
+                .map(|kp| kp.peer_id());
+            let _lock = self.scope_board_lock().lock().await;
+            let mut entries = self.load_scope_board_entries(&scope_id).await?;
+            let (cards, _) = project_scope_cards(&scope_id, &entries, now_ms);
+            if !cards.iter().any(|c| c.card_id == params.card_id) {
                 return Err(RpcError::new(
                     error_codes::NOT_FOUND,
                     format!(
-                        "card '{}' not found in swarm '{}'",
-                        params.card_id, params.swarm_id
+                        "card '{}' not found in scope '{}'",
+                        params.card_id, scope_id
                     ),
                 ));
             }
+            let next_seq = entries
+                .iter()
+                .map(|e| e.seq)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let op_id = self.rng().next_id("res");
             let resolution = BoardResolution {
                 status,
                 chosen_option: params.chosen_option,
                 rationale: params.rationale.clone(),
                 resolved_by: Some(params.from.clone()),
                 resolved_at_ms: Some(now_ms),
-                resolver_op_id: None,
+                resolver_op_id: Some(op_id.clone()),
             };
             let body = params.rationale.unwrap_or_else(|| {
                 if status == BoardResolutionStatus::Dismissed {
@@ -1205,53 +1755,39 @@ impl DaemonState {
                     format!("resolved card {}", params.card_id)
                 }
             });
-            let (entry, _env, wakes) = swarm
-                .resolve_board_entry_delegated_signed(
-                    &params.from,
-                    &params.card_id,
-                    resolution,
-                    body,
-                    delegated_by,
-                    author_peer,
-                    &bus_kp,
-                    &Ed25519Verifier,
-                )
-                .await
-                .map_err(map_core_err)?;
-            let card = swarm.project_card(&params.card_id, now_ms).ok_or_else(|| {
-                RpcError::new(
-                    RpcError::INTERNAL_ERROR,
-                    "card missing from projection after transition",
-                )
-            })?;
-
-            let mut meta = BTreeMap::new();
-            let mut guards = Vec::with_capacity(wakes.len());
-            for w in &wakes {
-                guards.push(self.begin_session_wakeup(&w.session_id));
-                if let Some(m) = swarm.member(&w.member) {
-                    meta.insert(
-                        w.member.clone(),
-                        (
-                            m.workspace_path.clone(),
-                            swarm.member_session_path(&w.member),
-                        ),
-                    );
-                }
-            }
-            (entry, card, wakes, meta, guards)
+            let entry = BoardEntry {
+                seq: next_seq,
+                swarm_id: SwarmId::default(),
+                from: params.from.clone(),
+                delegated_by,
+                mentions: Vec::new(),
+                body,
+                ts_ms: now_ms,
+                op_id: Some(op_id),
+                origin_peer: author_peer,
+                lamport_ts: Some(next_seq),
+                kind: BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: Some(params.card_id.clone()),
+                payload: None,
+                resolves_op_id: Some(params.card_id.clone()),
+                resolution: Some(resolution),
+            };
+            self.append_scope_board_entry_unlocked(&scope_id, &entry)
+                .await?;
+            entries.push(entry.clone());
+            let (cards, _) = project_scope_cards(&scope_id, &entries, now_ms);
+            let card = cards
+                .into_iter()
+                .find(|c| c.card_id == params.card_id)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RpcError::INTERNAL_ERROR,
+                        "card missing from scope projection after transition",
+                    )
+                })?;
+            (entry, card, None)
         };
-
-        self.deliver_board_wakeups(
-            &params.swarm_id,
-            &params.from,
-            entry.seq,
-            &wake_ups,
-            &member_meta,
-        )
-        .await
-        .map_err(map_core_err)?;
-        drop(wakeup_guards);
 
         if status == BoardResolutionStatus::Resolved
             && card.state == CardLifecycleState::Resolved
@@ -1265,12 +1801,18 @@ impl DaemonState {
             );
         }
 
-        self.flush_swarm_events(&params.swarm_id).await;
-        self.notify_swarm_activity(&params.swarm_id).await;
-        self.sync_swarm_stall_status(&params.swarm_id).await;
+        let _ = emitted_swarm_id;
+        self.events().publish(
+            EventScope::Scope(scope_id.clone()),
+            DaemonEvent::CardUpserted {
+                scope_id: scope_id.clone(),
+                card: Box::new(card.clone()),
+            },
+        );
 
         Ok(json!({
             "card_id": card.card_id,
+            "scope_id": scope_id,
             "card": card,
             "entry": entry,
         }))
@@ -1315,21 +1857,49 @@ impl DaemonState {
             .map(|t| t.trim().trim_start_matches('@').to_ascii_lowercase())
             .filter(|t| !t.is_empty());
 
-        let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
-            if let Some(ref swarm_id) = params.swarm_id {
-                validate_id_slug("swarm_id", swarm_id.as_str())?;
-                vec![self.get_swarm(swarm_id).await?]
-            } else {
-                self.swarms_map().lock().await.values().cloned().collect()
-            };
-
+        let resolved_scope = resolve_optional_card_scope(params.swarm_id, params.scope_id)?;
         let now_ms = self.clock().now_ms();
         let mut cards: Vec<Card> = Vec::new();
         let mut triage_map: BTreeMap<String, CardTriageState> = BTreeMap::new();
-        for swarm_arc in swarm_arcs {
-            let swarm = swarm_arc.lock().await;
-            cards.extend(swarm.project_cards(now_ms));
-            triage_map.extend(swarm.project_card_triage_map(now_ms));
+
+        if let Some((ref scope_id, ref explicit_swarm_id)) = resolved_scope {
+            let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+            let existing_swarm = self
+                .swarms_map()
+                .lock()
+                .await
+                .get(&candidate_swarm_id)
+                .cloned();
+            if let Some(swarm_arc) = existing_swarm {
+                let swarm = swarm_arc.lock().await;
+                cards.extend(swarm.project_cards(now_ms));
+                triage_map.extend(swarm.project_card_triage_map(now_ms));
+            } else if explicit_swarm_id.is_some() {
+                return Err(RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!("swarm '{}' not found", candidate_swarm_id),
+                ));
+            } else {
+                let entries = self.load_scope_board_entries(scope_id).await?;
+                let (sc_cards, sc_triage) = project_scope_cards(scope_id, &entries, now_ms);
+                cards.extend(sc_cards);
+                triage_map.extend(sc_triage);
+            }
+        } else {
+            let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
+                self.swarms_map().lock().await.values().cloned().collect();
+            for swarm_arc in swarm_arcs {
+                let swarm = swarm_arc.lock().await;
+                cards.extend(swarm.project_cards(now_ms));
+                triage_map.extend(swarm.project_card_triage_map(now_ms));
+            }
+            for sc in self.list_all_non_swarm_scope_ids().await? {
+                if let Ok(entries) = self.load_scope_board_entries(&sc).await {
+                    let (sc_cards, sc_triage) = project_scope_cards(&sc, &entries, now_ms);
+                    cards.extend(sc_cards);
+                    triage_map.extend(sc_triage);
+                }
+            }
         }
 
         let snoozed_only = params.snoozed_only.unwrap_or(false);
@@ -1380,7 +1950,7 @@ impl DaemonState {
         cards.sort_by(|a, b| {
             a.created_at_ms
                 .cmp(&b.created_at_ms)
-                .then_with(|| a.swarm_id.cmp(&b.swarm_id))
+                .then_with(|| a.effective_scope_id().cmp(b.effective_scope_id()))
                 .then_with(|| a.seq.cmp(&b.seq))
                 .then_with(|| a.card_id.cmp(&b.card_id))
         });
@@ -1415,15 +1985,57 @@ impl DaemonState {
             ));
         }
 
-        let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
-            if let Some(ref swarm_id) = params.swarm_id {
-                validate_id_slug("swarm_id", swarm_id.as_str())?;
-                vec![self.get_swarm(swarm_id).await?]
-            } else {
-                self.swarms_map().lock().await.values().cloned().collect()
-            };
-
+        let resolved_scope = resolve_optional_card_scope(params.swarm_id, params.scope_id)?;
         let now_ms = self.clock().now_ms();
+
+        if let Some((ref scope_id, ref explicit_swarm_id)) = resolved_scope {
+            let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+            let existing_swarm = self
+                .swarms_map()
+                .lock()
+                .await
+                .get(&candidate_swarm_id)
+                .cloned();
+            if let Some(swarm_arc) = existing_swarm {
+                let swarm = swarm_arc.lock().await;
+                if let Some(card) = swarm.project_card(&params.card_id, now_ms) {
+                    let children = swarm.child_cards(&card.card_id, now_ms);
+                    let triage = swarm.project_card_triage(&card.card_id, now_ms);
+                    return Ok(json!({
+                        "card": card,
+                        "children": children,
+                        "triage": triage,
+                    }));
+                }
+            } else if explicit_swarm_id.is_some() {
+                return Err(RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!("swarm '{}' not found", candidate_swarm_id),
+                ));
+            } else {
+                let entries = self.load_scope_board_entries(scope_id).await?;
+                let (cards, triage_map) = project_scope_cards(scope_id, &entries, now_ms);
+                if let Some(card) = cards.iter().find(|c| c.card_id == params.card_id).cloned() {
+                    let children: Vec<Card> = cards
+                        .into_iter()
+                        .filter(|c| c.parent_card_id.as_deref() == Some(card.card_id.as_str()))
+                        .collect();
+                    let triage = triage_map.get(&card.card_id).cloned();
+                    return Ok(json!({
+                        "card": card,
+                        "children": children,
+                        "triage": triage,
+                    }));
+                }
+            }
+            return Err(RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("card '{}' not found", params.card_id),
+            ));
+        }
+
+        let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
+            self.swarms_map().lock().await.values().cloned().collect();
         for swarm_arc in swarm_arcs {
             let swarm = swarm_arc.lock().await;
             if let Some(card) = swarm.project_card(&params.card_id, now_ms) {
@@ -1437,11 +2049,602 @@ impl DaemonState {
             }
         }
 
+        for sc in self.list_all_non_swarm_scope_ids().await? {
+            if let Ok(entries) = self.load_scope_board_entries(&sc).await {
+                let (cards, triage_map) = project_scope_cards(&sc, &entries, now_ms);
+                if let Some(card) = cards.iter().find(|c| c.card_id == params.card_id).cloned() {
+                    let children: Vec<Card> = cards
+                        .into_iter()
+                        .filter(|c| c.parent_card_id.as_deref() == Some(card.card_id.as_str()))
+                        .collect();
+                    let triage = triage_map.get(&card.card_id).cloned();
+                    return Ok(json!({
+                        "card": card,
+                        "children": children,
+                        "triage": triage,
+                    }));
+                }
+            }
+        }
+
         Err(RpcError::new(
             error_codes::NOT_FOUND,
             format!("card '{}' not found", params.card_id),
         ))
     }
+
+    /// Promote a card from `source_scope_id` to `target_scope_id`, auto-snapshotting any
+    /// live-only `FilePresentationRef::Live` entries into L1 CAS (and zero-copy reusing existing
+    /// CAS `sha256` digests; Spec §5.1).
+    pub(crate) async fn rpc_card_promote(
+        self: &Arc<Self>,
+        caller: &RpcCallerContext,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: CardPromoteParams = parse_params(params)?;
+        let _ = ScopeId::new(params.source_scope_id.as_str())
+            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+        let _ = ScopeId::new(params.target_scope_id.as_str())
+            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+        if params.card_id.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "card.promote 'card_id' must not be empty",
+            ));
+        }
+        if params.from.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "card.promote 'from' must not be empty",
+            ));
+        }
+
+        let source_card = self
+            .find_card_in_scopes(&params.card_id, Some(&params.source_scope_id))
+            .await?
+            .ok_or_else(|| {
+                RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!(
+                        "card '{}' not found in source scope '{}'",
+                        params.card_id, params.source_scope_id
+                    ),
+                )
+            })?;
+
+        let should_pin = params.pin.unwrap_or(false);
+        let retention = if should_pin {
+            ArtifactRetention::Pinned {
+                expires_at_ms: None,
+            }
+        } else {
+            ArtifactRetention::Reachable
+        };
+
+        let mut promoted_kind = source_card.kind.clone();
+        if let CardKind::Artifact {
+            ref mut reference,
+            ref mut files,
+            ref mut pinned,
+            ..
+        } = promoted_kind
+        {
+            if let Some(ref_val) = reference.as_mut() {
+                self.promote_presentation_ref(
+                    caller,
+                    ref_val,
+                    &params.target_scope_id,
+                    &params.from,
+                    retention.clone(),
+                    should_pin,
+                )
+                .await?;
+            }
+            for item in files.iter_mut() {
+                self.promote_presentation_ref(
+                    caller,
+                    &mut item.reference,
+                    &params.target_scope_id,
+                    &params.from,
+                    retention.clone(),
+                    should_pin,
+                )
+                .await?;
+            }
+            if should_pin {
+                *pinned = true;
+            }
+        }
+
+        let target_scope = params.target_scope_id.clone();
+        let post = CardPostParams {
+            swarm_id: None,
+            scope_id: Some(target_scope.clone()),
+            from: params.from,
+            kind: promoted_kind,
+            to: params.to.or_else(|| Some(source_card.to.clone())),
+            title: params.title.or_else(|| source_card.title.clone()),
+            parent_card_id: Some(source_card.card_id.clone()),
+            thread_id: params.thread_id,
+            expires_at_ms: source_card.expires_at_ms,
+            body: None,
+            urgent: None,
+            delegated_by: None,
+            attach_to_session: params.attach_to_session,
+            tool_call_id: None,
+        };
+        let mut val = self.post_card_inner(post).await?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("scope_id".to_owned(), json!(target_scope));
+        }
+        Ok(val)
+    }
+
+    async fn promote_presentation_ref(
+        &self,
+        caller: &RpcCallerContext,
+        pres_ref: &mut FilePresentationRef,
+        target_scope_id: &ScopeId,
+        creator: &str,
+        retention: ArtifactRetention,
+        should_pin: bool,
+    ) -> Result<(), RpcError> {
+        match pres_ref {
+            FilePresentationRef::Live(live_ref) => {
+                let prov = ArtifactProvenance {
+                    creator_agent: Some(creator.to_owned()),
+                    scope_id: Some(target_scope_id.clone()),
+                    ..Default::default()
+                };
+                let snap = self
+                    .snapshot_live_file_to_cas(
+                        caller,
+                        live_ref,
+                        None,
+                        None,
+                        None,
+                        retention,
+                        prov,
+                        None,
+                        None,
+                        BTreeMap::new(),
+                    )
+                    .await?;
+                if should_pin {
+                    let _ = self
+                        .blob_store()
+                        .pin(&snap.artifact.sha256, None)
+                        .await
+                        .map_err(map_blob_store_err)?;
+                }
+                let live_cloned = live_ref.as_ref().clone();
+                *pres_ref = FilePresentationRef::hybrid(live_cloned, snap.artifact);
+                Ok(())
+            }
+            FilePresentationRef::Artifact(art)
+            | FilePresentationRef::Hybrid { snapshot: art, .. } => {
+                // Zero-copy reuse existing CAS digest; optionally pin it.
+                if let Some(meta) = self
+                    .blob_store()
+                    .stat(&art.sha256)
+                    .await
+                    .map_err(map_blob_store_err)?
+                {
+                    self.check_blob_acl(caller, &meta)?;
+                    if should_pin {
+                        let _ = self
+                            .blob_store()
+                            .pin(&art.sha256, None)
+                            .await
+                            .map_err(map_blob_store_err)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Cite an existing card from `scope_id` inside `session_id` by appending a pointer-only
+    /// `EntryKind::CardRef` (default role `CardRefRole::Cited`; Spec §5.1).
+    pub(crate) async fn rpc_card_cite(
+        self: &Arc<Self>,
+        _caller: &RpcCallerContext,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: CardCiteParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
+        let _ = ScopeId::new(params.scope_id.as_str())
+            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+        if params.card_id.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "card.cite 'card_id' must not be empty",
+            ));
+        }
+
+        let card = self
+            .find_card_in_scopes(&params.card_id, Some(&params.scope_id))
+            .await?
+            .ok_or_else(|| {
+                RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!(
+                        "card '{}' not found in scope '{}'",
+                        params.card_id, params.scope_id
+                    ),
+                )
+            })?;
+
+        let (title, media_type, file_count) = card_ref_hints(&card);
+        let role = params.role.unwrap_or(CardRefRole::Cited);
+        let entry_id = self
+            .append_card_ref_to_session(
+                &params.session_id,
+                params.scope_id.clone(),
+                card.card_id.clone(),
+                role,
+                None,
+                title,
+                media_type,
+                file_count,
+            )
+            .await?;
+
+        Ok(json!({
+            "session_id": params.session_id,
+            "scope_id": params.scope_id,
+            "card_id": card.card_id,
+            "role": role,
+            "entry_id": entry_id,
+        }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Generalized Non-Swarm Scope Board Storage (`<home>/scopes/<scope_id>/board.jsonl`)
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn scope_board_path(&self, scope_id: &ScopeId) -> PathBuf {
+        self.config()
+            .home_dir
+            .join("scopes")
+            .join(scope_id.as_str())
+            .join("board.jsonl")
+    }
+
+    pub(crate) async fn load_scope_board_entries(
+        &self,
+        scope_id: &ScopeId,
+    ) -> Result<Vec<BoardEntry>, RpcError> {
+        if !ScopeId::is_valid(scope_id.as_str()) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("invalid scope_id '{}'", scope_id.as_str()),
+            ));
+        }
+        let path = self.scope_board_path(scope_id);
+        let raw = match tokio::fs::read_to_string(&path).await {
+            Ok(s) => s,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(RpcError::new(
+                    error_codes::IO_ERROR,
+                    format!("failed to read scope board '{}': {err}", path.display()),
+                ));
+            }
+        };
+        let mut entries = Vec::new();
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let entry: BoardEntry = serde_json::from_str(trimmed).map_err(|err| {
+                RpcError::new(
+                    error_codes::CORRUPT_LOG,
+                    format!(
+                        "corrupt scope board '{}' line {}: {err}",
+                        path.display(),
+                        idx + 1
+                    ),
+                )
+            })?;
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    async fn append_scope_board_entry_unlocked(
+        &self,
+        scope_id: &ScopeId,
+        entry: &BoardEntry,
+    ) -> Result<(), RpcError> {
+        if !ScopeId::is_valid(scope_id.as_str()) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("invalid scope_id '{}'", scope_id.as_str()),
+            ));
+        }
+        let path = self.scope_board_path(scope_id);
+        let line = serde_json::to_string(entry)
+            .map_err(|err| RpcError::new(RpcError::INTERNAL_ERROR, err.to_string()))?;
+
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write as _;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&path)?;
+            file.write_all(line.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| RpcError::new(error_codes::IO_ERROR, err.to_string()))?
+        .map_err(|err| {
+            RpcError::new(
+                error_codes::IO_ERROR,
+                format!("failed to append scope board entry: {err}"),
+            )
+        })
+    }
+
+    async fn list_all_non_swarm_scope_ids(&self) -> Result<Vec<ScopeId>, RpcError> {
+        let scopes_dir = self.config().home_dir.join("scopes");
+        let mut dir = match tokio::fs::read_dir(&scopes_dir).await {
+            Ok(d) => d,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(RpcError::new(
+                    error_codes::IO_ERROR,
+                    format!("failed to list scopes dir: {err}"),
+                ));
+            }
+        };
+        let active_swarms: BTreeSet<String> = self
+            .swarms_map()
+            .lock()
+            .await
+            .keys()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        let mut out = Vec::new();
+        while let Ok(Some(entry)) = dir.next_entry().await {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if active_swarms.contains(&name) {
+                continue;
+            }
+            if let Ok(sc) = ScopeId::new(&name)
+                && entry.path().join("board.jsonl").exists()
+            {
+                out.push(sc);
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Look up a [`Card`] by `card_id` in an optional `scope_hint` or across all swarms and
+    /// non-swarm scopes.
+    pub(crate) async fn find_card_in_scopes(
+        &self,
+        card_id: &str,
+        scope_hint: Option<&ScopeId>,
+    ) -> Result<Option<Card>, RpcError> {
+        let now_ms = self.clock().now_ms();
+        if let Some(scope_id) = scope_hint {
+            let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+            if let Some(swarm_arc) = self
+                .swarms_map()
+                .lock()
+                .await
+                .get(&candidate_swarm_id)
+                .cloned()
+            {
+                let swarm = swarm_arc.lock().await;
+                return Ok(swarm.project_card(card_id, now_ms));
+            }
+            let entries = self.load_scope_board_entries(scope_id).await?;
+            let (cards, _) = project_scope_cards(scope_id, &entries, now_ms);
+            return Ok(cards.into_iter().find(|c| c.card_id == card_id));
+        }
+
+        let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
+            self.swarms_map().lock().await.values().cloned().collect();
+        for swarm_arc in swarm_arcs {
+            let swarm = swarm_arc.lock().await;
+            if let Some(card) = swarm.project_card(card_id, now_ms) {
+                return Ok(Some(card));
+            }
+        }
+        for sc in self.list_all_non_swarm_scope_ids().await? {
+            if let Ok(entries) = self.load_scope_board_entries(&sc).await {
+                let (cards, _) = project_scope_cards(&sc, &entries, now_ms);
+                if let Some(card) = cards.into_iter().find(|c| c.card_id == card_id) {
+                    return Ok(Some(card));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn card_ref_hints(card: &Card) -> (Option<String>, Option<String>, Option<u32>) {
+    match &card.kind {
+        CardKind::Artifact {
+            title,
+            media_type,
+            files,
+            ..
+        } => {
+            let effective_title = card
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| (!title.trim().is_empty()).then(|| title.clone()));
+            let count = if files.is_empty() {
+                1u32
+            } else {
+                u32::try_from(files.len()).unwrap_or(u32::MAX)
+            };
+            (effective_title, Some(media_type.clone()), Some(count))
+        }
+        _ => (card.title.clone(), None, None),
+    }
+}
+
+fn project_scope_cards(
+    scope_id: &ScopeId,
+    entries: &[BoardEntry],
+    now_ms: u64,
+) -> (Vec<Card>, BTreeMap<String, CardTriageState>) {
+    let mut cards_by_id: BTreeMap<String, Card> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut resolutions: BTreeMap<String, BoardResolution> = BTreeMap::new();
+    let mut responses: BTreeMap<String, Vec<CardResponse>> = BTreeMap::new();
+    let mut triage_ops: BTreeMap<String, CardTriageOp> = BTreeMap::new();
+
+    for entry in entries {
+        let entry_id = entry
+            .op_id
+            .clone()
+            .unwrap_or_else(|| format!("seq-{}", entry.seq));
+        if let (Some(target), Some(res)) = (&entry.resolves_op_id, &entry.resolution) {
+            resolutions.insert(target.clone(), res.clone());
+        }
+        match &entry.payload {
+            Some(BoardPayload::Card(payload)) => {
+                if let CardKind::Custom {
+                    type_tag,
+                    data_json,
+                    ..
+                } = &payload.kind
+                    && type_tag == epsilon_core::CARD_TRIAGE_TYPE_TAG
+                {
+                    if let Some(dj) = data_json
+                        && let Ok(op) = serde_json::from_value::<CardTriageOp>(dj.clone())
+                    {
+                        triage_ops.insert(op.card_id.clone(), op);
+                    }
+                    continue;
+                }
+                if is_internal_board_meta_card(payload) {
+                    continue;
+                }
+                let card = Card {
+                    card_id: entry_id.clone(),
+                    swarm_id: SwarmId::default(),
+                    scope_id: Some(scope_id.clone()),
+                    seq: entry.seq,
+                    from: entry.from.clone(),
+                    delegated_by: entry.delegated_by.clone(),
+                    to: payload.to.clone(),
+                    parent_card_id: payload.parent_card_id.clone(),
+                    thread_id: entry.thread_id.clone(),
+                    title: payload.title.clone(),
+                    kind: payload.kind.clone(),
+                    state: CardLifecycleState::Open,
+                    created_at_ms: entry.ts_ms,
+                    expires_at_ms: payload.expires_at_ms,
+                    responses: Vec::new(),
+                };
+                if !cards_by_id.contains_key(&entry_id) {
+                    order.push(entry_id.clone());
+                }
+                cards_by_id.insert(entry_id, card);
+            }
+            Some(BoardPayload::CardResponse(resp)) => {
+                responses
+                    .entry(resp.card_id.clone())
+                    .or_default()
+                    .push(CardResponse {
+                        response_id: entry_id,
+                        card_id: resp.card_id.clone(),
+                        from: entry.from.clone(),
+                        delegated_by: entry.delegated_by.clone(),
+                        selected_choices: resp.selected_choices.clone(),
+                        action: resp.action.clone(),
+                        text: resp.text.clone(),
+                        data_json: resp.data_json.clone(),
+                        next_state: resp.next_state,
+                        created_at_ms: entry.ts_ms,
+                    });
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(order.len());
+    let mut triage_map = BTreeMap::new();
+    for id in order {
+        let Some(mut card) = cards_by_id.remove(&id) else {
+            continue;
+        };
+        if let Some(resps) = responses.remove(&id) {
+            for r in &resps {
+                if let Some(next) = r.next_state {
+                    card.state = next;
+                } else if card.state == CardLifecycleState::Open {
+                    card.state = CardLifecycleState::Responded;
+                }
+            }
+            card.responses = resps;
+        }
+        if let Some(res) = resolutions.get(&id) {
+            card.state = match res.status {
+                BoardResolutionStatus::Resolved
+                | BoardResolutionStatus::Approved
+                | BoardResolutionStatus::Rejected
+                | BoardResolutionStatus::Superseded => CardLifecycleState::Resolved,
+                BoardResolutionStatus::Dismissed => CardLifecycleState::Cancelled,
+            };
+        }
+        if card.state == CardLifecycleState::Open
+            && card.expires_at_ms.is_some_and(|exp| now_ms >= exp)
+        {
+            card.state = CardLifecycleState::Expired;
+        }
+        if let Some(op) = triage_ops.get(&id) {
+            let latest_activity_ms = card
+                .responses
+                .iter()
+                .map(|r| r.created_at_ms)
+                .max()
+                .filter(|&ts| op.wake_on_activity && ts > op.updated_at_ms);
+            let woken = latest_activity_ms.is_some();
+            let is_snoozed = !woken && op.snoozed_until_ms.is_some_and(|u| u > now_ms);
+            triage_map.insert(
+                id,
+                CardTriageState {
+                    card_id: card.card_id.clone(),
+                    actor: op.actor.clone(),
+                    snoozed_until_ms: if woken { None } else { op.snoozed_until_ms },
+                    wake_on_activity: op.wake_on_activity,
+                    updated_at_ms: op.updated_at_ms,
+                    is_snoozed,
+                    woken_by_activity: woken,
+                    woken_at_ms: latest_activity_ms,
+                },
+            );
+        }
+        out.push(card);
+    }
+    (out, triage_map)
 }
 
 fn is_strict_64_lower_hex(s: &str) -> bool {
@@ -1596,5 +2799,36 @@ mod tests {
             extract_commit_sha_from_note("Closed op-54b411c6d92d83fc at 1797367677462 without sha"),
             None
         );
+    }
+
+    #[test]
+    fn resolve_card_scope_fails_closed_on_missing_or_mismatched_scope_and_swarm() {
+        // Both missing -> error.
+        assert!(resolve_card_scope(None, None).is_err());
+        // Both provided and unequal -> error.
+        assert!(
+            resolve_card_scope(
+                Some(SwarmId::from("sw-a")),
+                Some(ScopeId::new("sw-b").unwrap()),
+            )
+            .is_err()
+        );
+        // Both provided and equal -> ok.
+        let (sc, sw) = resolve_card_scope(
+            Some(SwarmId::from("sw-a")),
+            Some(ScopeId::new("sw-a").unwrap()),
+        )
+        .expect("equal scope/swarm");
+        assert_eq!(sc.as_str(), "sw-a");
+        assert_eq!(sw.unwrap().as_str(), "sw-a");
+        // Scope only -> ok with None swarm.
+        let (sc, sw) =
+            resolve_card_scope(None, Some(ScopeId::new("sess-123").unwrap())).expect("scope only");
+        assert_eq!(sc.as_str(), "sess-123");
+        assert!(sw.is_none());
+        // Swarm only -> derives ScopeId.
+        let (sc, sw) = resolve_card_scope(Some(SwarmId::from("sw-1")), None).expect("swarm only");
+        assert_eq!(sc.as_str(), "sw-1");
+        assert_eq!(sw.unwrap().as_str(), "sw-1");
     }
 }

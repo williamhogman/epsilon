@@ -33,6 +33,9 @@ pub fn scope_matches(subscription_scope: &EventScope, event_scope: &EventScope) 
         EventScope::Swarm(swid) => {
             matches!(event_scope, EventScope::Swarm(other) if other == swid)
         }
+        EventScope::Scope(scope_id) => {
+            matches!(event_scope, EventScope::Scope(other) if other == scope_id)
+        }
     }
 }
 

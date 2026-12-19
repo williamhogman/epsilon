@@ -65,6 +65,20 @@ html[data-theme="dark"],
   --tok-num: #F2BE6B;
   --tok-type: #C4A7FF;
   --tok-key: #7BC8F6;
+
+  /* File & Artifact Presentation (dark) */
+  --artifact-chip-bg: rgba(255, 255, 255, 0.045);
+  --artifact-chip-border: rgba(255, 255, 255, 0.11);
+  --artifact-chip-hover: rgba(108, 156, 255, 0.12);
+  --artifact-hl-bg: rgba(108, 156, 255, 0.16);
+  --diff-add-bg: rgba(52, 211, 153, 0.13);
+  --diff-add-fg: #6EE7B7;
+  --diff-del-bg: rgba(248, 113, 113, 0.14);
+  --diff-del-fg: #FCA5A5;
+  --diff-hunk-bg: rgba(108, 156, 255, 0.11);
+  --diff-hunk-fg: #93C5FD;
+  --sandbox-banner-bg: rgba(251, 191, 36, 0.09);
+  --sandbox-banner-border: rgba(251, 191, 36, 0.28);
 }
 
 /* ----------------------------------------------------------------------------
@@ -129,6 +143,20 @@ html[data-theme="light"],
   --tok-num: #B45309;
   --tok-type: #6D28D9;
   --tok-key: #0369A1;
+
+  /* File & Artifact Presentation (light warm paper) */
+  --artifact-chip-bg: rgba(28, 25, 23, 0.035);
+  --artifact-chip-border: rgba(28, 25, 23, 0.12);
+  --artifact-chip-hover: rgba(59, 91, 219, 0.08);
+  --artifact-hl-bg: rgba(59, 91, 219, 0.11);
+  --diff-add-bg: rgba(22, 163, 74, 0.10);
+  --diff-add-fg: #15803D;
+  --diff-del-bg: rgba(220, 38, 38, 0.09);
+  --diff-del-fg: #B91C1C;
+  --diff-hunk-bg: rgba(59, 91, 219, 0.08);
+  --diff-hunk-fg: #1D4ED8;
+  --sandbox-banner-bg: rgba(217, 119, 6, 0.08);
+  --sandbox-banner-border: rgba(217, 119, 6, 0.28);
 }
 
 /* OS Light Preference Fallback when data-theme is not explicitly set (WUI-P1-17) */
@@ -182,6 +210,19 @@ html[data-theme="light"],
     --tok-num: #B45309;
     --tok-type: #6D28D9;
     --tok-key: #0369A1;
+
+    --artifact-chip-bg: rgba(28, 25, 23, 0.035);
+    --artifact-chip-border: rgba(28, 25, 23, 0.12);
+    --artifact-chip-hover: rgba(59, 91, 219, 0.08);
+    --artifact-hl-bg: rgba(59, 91, 219, 0.11);
+    --diff-add-bg: rgba(22, 163, 74, 0.10);
+    --diff-add-fg: #15803D;
+    --diff-del-bg: rgba(220, 38, 38, 0.09);
+    --diff-del-fg: #B91C1C;
+    --diff-hunk-bg: rgba(59, 91, 219, 0.08);
+    --diff-hunk-fg: #1D4ED8;
+    --sandbox-banner-bg: rgba(217, 119, 6, 0.08);
+    --sandbox-banner-border: rgba(217, 119, 6, 0.28);
   }
 }
 
@@ -212,6 +253,7 @@ html[data-theme="light"],
   /* Spatial layout */
   --sidebar-width: 288px;
   --inspector-width: 348px;
+  --artifact-drawer-width: clamp(380px, 44%, 680px);
   --canvas-max-width: 760px;
 
   /* Typography stacks */

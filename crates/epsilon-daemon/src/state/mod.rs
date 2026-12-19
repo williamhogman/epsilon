@@ -24,8 +24,8 @@ use epsilon_core::{
     ActiveWriterLease, AgentControlHandle, AgentLoop, AgentRuntimeDeps, BarrierStatus, BranchKey,
     BranchLatch, CausalSnapshot, Clock, CoreError, CoreResult, DEFAULT_MESH_SCOPE_ID,
     JoinPredicate, McpClient, ModelClient, NonHumanWaitTimeoutPolicy, ProcessRunner, ProjectStore,
-    ProviderCircuitBreaker, QueuedSystemNotice, RngSource, RpcReplayCache, Scheduler,
-    SchedulerTrigger, ScopeRecoveryBudgetConfig, ScopeRecoveryBudgetState, ScopeStore,
+    ProviderCircuitBreaker, QueuedSystemNotice, RngSource, RpcReplayCache, SafeFileReader,
+    Scheduler, SchedulerTrigger, ScopeRecoveryBudgetConfig, ScopeRecoveryBudgetState, ScopeStore,
     ScopeSyncLog, SessionTree, SwarmManager, TurnRunSummary, USER_AGENT_AGENT_ID,
     USER_AGENT_SCOPE_ID, UserAgentStore, VictimRank, WorkspaceBackend, WorkspaceFs,
     chief_of_staff_boot_snapshot, join_posix_path, normalize_posix_path, sha256_hex,
@@ -34,11 +34,12 @@ use epsilon_core::{
 use epsilon_gemini::GeminiClient;
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
-    AgentDisposition, BoardMessage, CausalProvenance, DaemonEvent, DaemonRpcMethod, DirenvMode,
-    DispatchAck, EntryId, EventEnvelope, EventScope, FaultClass, GatewayNodeSnapshot, MemberState,
-    ModelConfig, PeerId, ProjectRecord, ProjectSlug, ProjectSpendReport, PromptMode, RpcError,
-    RpcProxyResponse, RpcRequest, RpcResponse, ScheduleId, ScopeId, SessionId, SessionState,
-    SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, WaitReason,
+    AgentDisposition, BoardMessage, CardRefRole, CausalProvenance, DEFAULT_MAX_ARTIFACT_BYTES,
+    DaemonEvent, DaemonRpcMethod, DirenvMode, DispatchAck, EntryId, EntryKind, EventEnvelope,
+    EventScope, FaultClass, GatewayNodeSnapshot, MemberState, ModelConfig, PeerId, ProjectRecord,
+    ProjectSlug, ProjectSpendReport, PromptMode, RpcError, RpcProxyResponse, RpcRequest,
+    RpcResponse, ScheduleId, ScopeId, SessionId, SessionState, SwarmId, SwarmRoster,
+    SystemNoticeKind, TaskId, TaskInfo, WaitReason,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use rand::RngCore;
@@ -48,6 +49,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
+use crate::blob_store::BlobStore;
 use crate::events::{EventHub, EventSubscription};
 use crate::layers_rpc::LegacyShimCounters;
 use crate::mesh_authz::{RemoteSubscriptionTracker, RpcCallerContext};
@@ -56,6 +58,7 @@ use crate::mesh_sync::{InboundBusDemux, SwarmSyncRuntime};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
 use crate::provider::MultiProviderModelClient;
 use crate::transfer::ActiveTransfer;
+use crate::workspace_file::OsSafeFileReader;
 
 pub use config::DaemonConfig;
 pub use drain::{
@@ -69,6 +72,14 @@ pub(crate) use rpc_swarm::WakeupGuard;
 /// Environment variable name carrying a daemon-minted 32-byte CSPRNG hex caller token for
 /// server-side agent provenance authentication (`#7 §3.2`, `F2-C4`).
 pub const ENV_EPSILON_CALLER_TOKEN: &str = "EPSILON_CALLER_TOKEN";
+
+/// Ownership and ACL metadata tracked for an active `artifact.put_begin`/`put_chunk` upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveArtifactUploadAuth {
+    pub(crate) owner_peer: Option<PeerId>,
+    pub(crate) owner_project: Option<ProjectSlug>,
+    pub(crate) is_user_agent: bool,
+}
 
 /// Server-side authenticated identity bound to a minted `EPSILON_CALLER_TOKEN` (`#7 §3.2`, `F2-C4`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,6 +430,14 @@ pub struct DaemonState {
     non_human_wait_timeout_policy: StdMutex<NonHumanWaitTimeoutPolicy>,
     /// Scoped `(provider, credential_fingerprint, model_key)` circuit breaker (`#7 §3.3`, `F2-H4`).
     provider_circuit_breaker: StdMutex<ProviderCircuitBreaker>,
+    /// Pure-filesystem L1 SHA-256 CAS store rooted at `<home>/blobs/` (ADR 0021).
+    blob_store: Arc<BlobStore>,
+    /// Containment-enforcing live workspace file reader (`GAP-1`, `GAP-2`).
+    safe_file_reader: Arc<dyn SafeFileReader>,
+    /// Serializes append-only non-swarm `<home>/scopes/<scope_id>/board.jsonl` writes.
+    scope_board_lock: AsyncMutex<()>,
+    /// Per-upload ownership & project authz metadata for streaming `artifact.put_chunk`.
+    active_artifact_uploads: AsyncMutex<BTreeMap<String, ActiveArtifactUploadAuth>>,
 }
 
 impl DaemonState {
@@ -525,6 +544,14 @@ impl DaemonState {
             Arc::clone(&rng),
         );
 
+        let blob_store = Arc::new(BlobStore::new(
+            config.home_dir.clone(),
+            DEFAULT_MAX_ARTIFACT_BYTES,
+            Arc::clone(&clock),
+        ));
+        let safe_file_reader: Arc<dyn SafeFileReader> =
+            Arc::new(OsSafeFileReader::new(Some(config.home_dir.clone())));
+
         let state = Arc::new(Self {
             config,
             clock,
@@ -609,6 +636,10 @@ impl DaemonState {
             session_dispositions: StdMutex::new(BTreeMap::new()),
             non_human_wait_timeout_policy: StdMutex::new(NonHumanWaitTimeoutPolicy::default()),
             provider_circuit_breaker: StdMutex::new(ProviderCircuitBreaker::default()),
+            blob_store,
+            safe_file_reader,
+            scope_board_lock: AsyncMutex::new(()),
+            active_artifact_uploads: AsyncMutex::new(BTreeMap::new()),
         });
 
         state.hydrate_reflection_tracker_from_telemetry();
@@ -1361,6 +1392,39 @@ impl DaemonState {
                 Box::pin(self.rpc_inbox_list_local(Value::Object(map))).await
             }
             ReadOnlyProxyMethod::TelemetryStatus => self.rpc_telemetry_status(params).await,
+            ReadOnlyProxyMethod::ArtifactStat => {
+                let mut params = params;
+                if let Some(map) = params.as_object_mut() {
+                    map.remove("origin_peer");
+                }
+                Box::pin(self.rpc_artifact_stat(&RpcCallerContext::LocalUnix, params)).await
+            }
+            ReadOnlyProxyMethod::ArtifactGet => {
+                let mut params = params;
+                if let Some(map) = params.as_object_mut() {
+                    map.remove("origin_peer");
+                }
+                Box::pin(self.rpc_artifact_get(&RpcCallerContext::LocalUnix, params)).await
+            }
+            ReadOnlyProxyMethod::ArtifactRead => {
+                let mut params = params;
+                if let Some(map) = params.as_object_mut() {
+                    map.remove("origin_peer");
+                }
+                Box::pin(self.rpc_artifact_read(&RpcCallerContext::LocalUnix, params)).await
+            }
+            ReadOnlyProxyMethod::ArtifactList => {
+                Box::pin(self.rpc_artifact_list(&RpcCallerContext::LocalUnix, params)).await
+            }
+            ReadOnlyProxyMethod::FileStat => {
+                Box::pin(self.rpc_file_stat(&RpcCallerContext::LocalUnix, params)).await
+            }
+            ReadOnlyProxyMethod::FileRead => {
+                Box::pin(self.rpc_file_read(&RpcCallerContext::LocalUnix, params)).await
+            }
+            ReadOnlyProxyMethod::FileDiff => {
+                Box::pin(self.rpc_file_diff(&RpcCallerContext::LocalUnix, params)).await
+            }
         }
     }
 
@@ -1449,6 +1513,81 @@ impl DaemonState {
 
     pub(crate) fn fs(&self) -> &Arc<dyn WorkspaceFs> {
         &self.fs
+    }
+
+    pub fn blob_store(&self) -> &Arc<BlobStore> {
+        &self.blob_store
+    }
+
+    pub fn safe_file_reader(&self) -> &Arc<dyn SafeFileReader> {
+        &self.safe_file_reader
+    }
+
+    pub(crate) fn scope_board_lock(&self) -> &AsyncMutex<()> {
+        &self.scope_board_lock
+    }
+
+    pub(crate) fn active_artifact_uploads_map(
+        &self,
+    ) -> &AsyncMutex<BTreeMap<String, ActiveArtifactUploadAuth>> {
+        &self.active_artifact_uploads
+    }
+
+    /// Append a pointer-only `EntryKind::CardRef` to `session_id` without deadlocking if the
+    /// session is actively executing a tool call (`epsilon show` inside `bash`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn append_card_ref_to_session(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        scope_id: ScopeId,
+        card_id: String,
+        role: CardRefRole,
+        tool_call_id: Option<String>,
+        title: Option<String>,
+        media_type: Option<String>,
+        file_count: Option<u32>,
+    ) -> Result<EntryId, RpcError> {
+        let record = self
+            .ensure_session_loaded(session_id)
+            .await
+            .map_err(map_core_err)?;
+        let entry_id = EntryId::from(self.rng.next_id("ent"));
+        let kind = EntryKind::CardRef {
+            scope_id,
+            card_id,
+            role,
+            tool_call_id,
+            title,
+            media_type,
+            file_count,
+        };
+
+        if let Ok(mut agent) = record.agent.try_lock() {
+            let entry = agent
+                .append_card_ref(Some(entry_id.clone()), kind)
+                .await
+                .map_err(map_core_err)?;
+            let summary = build_summary_from_agent(&agent);
+            let tree = agent.tree().clone();
+            {
+                let mut snap = record
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                snap.summary = summary;
+                snap.tree = Some(tree);
+            }
+            drop(agent);
+            self.flush_session_events(&record).await;
+            return Ok(entry.id);
+        }
+
+        // Session is actively inside a turn (e.g. `bash` invoking `epsilon show`): enqueue on
+        // `AgentControlHandle` so `AgentLoop` appends it linearly immediately after `ToolResult`.
+        record
+            .control()
+            .enqueue_card_ref(Some(entry_id.clone()), kind);
+        Ok(entry_id)
     }
 
     pub(crate) fn project_store(&self) -> &AsyncMutex<ProjectStore<dyn WorkspaceFs>> {
@@ -1906,6 +2045,14 @@ impl DaemonState {
                     ),
                 }
             }
+            EventScope::Scope(scope_id) => (
+                json!({
+                    "found": true,
+                    "scope_id": scope_id,
+                }),
+                self.events.latest_seq(),
+                SnapshotDedupFilter::default(),
+            ),
             EventScope::Global => {
                 self.flush_scope_events(&EventScope::Global).await;
                 let sessions: Vec<SessionSummary> = self
@@ -1991,6 +2138,7 @@ impl DaemonState {
     /// unoptimized debug builds.
     pub(crate) fn dispatch_parsed_rpc_method<'a>(
         self: &'a Arc<Self>,
+        caller: &'a RpcCallerContext,
         method: DaemonRpcMethod,
         params: Value,
         owner_peer: Option<PeerId>,
@@ -2125,6 +2273,42 @@ impl DaemonState {
                     self.rpc_transfer_abort_owned(params, owner_peer.as_ref())
                         .await
                 }
+
+                DaemonRpcMethod::ArtifactPublish => {
+                    Box::pin(self.rpc_artifact_publish(caller, params)).await
+                }
+                DaemonRpcMethod::ArtifactPutBegin => {
+                    Box::pin(self.rpc_artifact_put_begin(caller, params)).await
+                }
+                DaemonRpcMethod::ArtifactPutChunk => {
+                    Box::pin(self.rpc_artifact_put_chunk(caller, params)).await
+                }
+                DaemonRpcMethod::ArtifactStat => {
+                    Box::pin(self.rpc_artifact_stat(caller, params)).await
+                }
+                DaemonRpcMethod::ArtifactGet => {
+                    Box::pin(self.rpc_artifact_get(caller, params)).await
+                }
+                DaemonRpcMethod::ArtifactRead => {
+                    Box::pin(self.rpc_artifact_read(caller, params)).await
+                }
+                DaemonRpcMethod::ArtifactList => {
+                    Box::pin(self.rpc_artifact_list(caller, params)).await
+                }
+                DaemonRpcMethod::ArtifactPin => {
+                    Box::pin(self.rpc_artifact_pin(caller, params)).await
+                }
+                DaemonRpcMethod::ArtifactUnpin => {
+                    Box::pin(self.rpc_artifact_unpin(caller, params)).await
+                }
+                DaemonRpcMethod::ArtifactGc => Box::pin(self.rpc_artifact_gc(caller, params)).await,
+                DaemonRpcMethod::FileStat => Box::pin(self.rpc_file_stat(caller, params)).await,
+                DaemonRpcMethod::FileRead => Box::pin(self.rpc_file_read(caller, params)).await,
+                DaemonRpcMethod::FileDiff => Box::pin(self.rpc_file_diff(caller, params)).await,
+                DaemonRpcMethod::CardPromote => {
+                    Box::pin(self.rpc_card_promote(caller, params)).await
+                }
+                DaemonRpcMethod::CardCite => Box::pin(self.rpc_card_cite(caller, params)).await,
 
                 DaemonRpcMethod::TransferGet
                 | DaemonRpcMethod::GitBundleApply
@@ -2320,7 +2504,9 @@ impl DaemonState {
             "card.resolve" => Box::pin(self.rpc_card_resolve(params)).await,
             "card.cancel" => Box::pin(self.rpc_card_cancel(params)).await,
             "card.triage" => {
-                if params.get("swarm_id").and_then(Value::as_str).is_some() {
+                if params.get("swarm_id").and_then(Value::as_str).is_some()
+                    || params.get("scope_id").and_then(Value::as_str).is_some()
+                {
                     Box::pin(self.rpc_card_triage(params)).await
                 } else {
                     Box::pin(self.rpc_inbox_triage(params)).await
@@ -2558,6 +2744,7 @@ impl DaemonState {
             EventScope::Swarm(swid) => {
                 self.flush_swarm_events(swid).await;
             }
+            EventScope::Scope(_) => {}
             EventScope::Global => {
                 let recs: Vec<Arc<SessionRecord>> =
                     self.sessions.lock().await.values().cloned().collect();

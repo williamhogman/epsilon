@@ -213,6 +213,7 @@ fn golden_request_preserves_thought_signatures_multimodal_caching_and_native_too
                         mime_type: "image/png".to_owned(),
                         base64_data: "iVBORw0KGgo=".to_owned(),
                         path: Some("initial.png".to_owned()),
+                        artifact_sha256: None,
                     }),
                 ],
             },
@@ -268,6 +269,7 @@ fn golden_request_preserves_thought_signatures_multimodal_caching_and_native_too
                             mime_type: "image/webp".to_owned(),
                             base64_data: "UklGRg==".to_owned(),
                             path: Some("ui.png".to_owned()),
+                            artifact_sha256: None,
                         }),
                     }),
                 ],
@@ -2758,6 +2760,7 @@ fn single_projected_view_image_turn_nests_inline_data_inside_function_response_w
         mime_type: "image/png".to_owned(),
         base64_data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB".to_owned(),
         path: Some("screenshot.png".to_owned()),
+        artifact_sha256: None,
     };
 
     // Exact projection emitted by `epsilon_core::agent_loop`:
@@ -2862,16 +2865,19 @@ fn parallel_view_image_and_mixed_tool_turns_keep_function_responses_contiguous_a
         mime_type: "image/png".to_owned(),
         base64_data: "SU1HXzFfQkFTRTY0".to_owned(),
         path: Some("one.png".to_owned()),
+        artifact_sha256: None,
     };
     let img_2 = ImageAttachment {
         mime_type: "image/jpeg".to_owned(),
         base64_data: "SU1HXzJfQkFTRTY0".to_owned(),
         path: Some("two.jpg".to_owned()),
+        artifact_sha256: None,
     };
     let img_3 = ImageAttachment {
         mime_type: "image/webp".to_owned(),
         base64_data: "SU1HXzNfQkFTRTY0".to_owned(),
         path: Some("three.webp".to_owned()),
+        artifact_sha256: None,
     };
 
     // Case 1: 2 parallel view_image calls (projected by agent_loop as interleaved pairs).
@@ -3067,6 +3073,7 @@ fn user_role_inline_image_remains_top_level_inline_data() {
                     mime_type: "image/png".to_owned(),
                     base64_data: "VVNFUl9JTUFHRV9CQU5L".to_owned(),
                     path: Some("diagram.png".to_owned()),
+                    artifact_sha256: None,
                 }),
             ],
         }],
@@ -3092,6 +3099,7 @@ fn unpaired_inline_image_in_tool_message_moves_to_separate_trailing_user_content
         mime_type: "image/png".to_owned(),
         base64_data: "VU5QQUlSRURfSU1BR0U=".to_owned(),
         path: Some("manual.png".to_owned()),
+        artifact_sha256: None,
     };
 
     // Manually constructed Tool message where an unpaired InlineImage sits between two

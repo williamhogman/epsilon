@@ -3,6 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::artifact::Sha256Digest;
 use crate::task::TaskId;
 
 /// Strictly the two built-in LLM tools exposed by epsilon in all modes (ADR 0003, PR-03).
@@ -77,6 +78,9 @@ pub struct ImageAttachment {
     pub base64_data: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Optional L1 CAS blob digest for pointer-based image attachments (`PR-02` additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<Sha256Digest>,
 }
 
 /// A validated tool invocation emitted by the model.

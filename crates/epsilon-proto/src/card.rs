@@ -8,7 +8,13 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::artifact::{
+    FilePresentationRef, MAX_PRESENTED_FILES_PER_CARD, PresentedFile, validate_media_type,
+    validate_presentation_rel_path,
+};
 use crate::bus::PeerId;
+use crate::scope::ScopeId;
+use crate::session::{EntryId, SessionId};
 use crate::swarm::{AlertSeverity, ReviewOutcome, SwarmId};
 
 /// Maximum UTF-8 byte length for a `Card` prompt/summary/markdown body (`PR-08`).
@@ -157,7 +163,8 @@ pub enum CardKind {
         #[serde(default)]
         findings: Vec<String>,
     },
-    /// Visual or textual artifact preview (screenshot, diff, brief, report).
+    /// Visual or textual artifact preview (screenshot, diff, brief, report) or multi-file
+    /// deliverable bundle unified across 1:1 Chat, Chief-of-Staff, and Swarm Boards (`PR-02`).
     Artifact {
         title: String,
         media_type: String,
@@ -165,6 +172,18 @@ pub enum CardKind {
         path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview: Option<String>,
+        /// Additive v2 primary file/snapshot reference (`PR-02`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<FilePresentationRef>,
+        /// Additive v2 multi-file bundle entries (`<= MAX_PRESENTED_FILES_PER_CARD`, `PR-02`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<PresentedFile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_session_id: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_entry_id: Option<EntryId>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pinned: bool,
     },
     /// Actionable operational alert (stall, `PR-09` dirty-worktree guard, budget cap).
     Alert {
@@ -303,14 +322,18 @@ impl CardKind {
             Self::Artifact {
                 title,
                 media_type,
+                path,
                 preview,
+                reference,
+                files,
                 ..
             } => {
                 if title.trim().is_empty() {
                     return Err("artifact card 'title' must not be empty".to_owned());
                 }
-                if media_type.trim().is_empty() {
-                    return Err("artifact card 'media_type' must not be empty".to_owned());
+                validate_media_type(media_type)?;
+                if let Some(rel) = path {
+                    validate_presentation_rel_path(rel)?;
                 }
                 if let Some(p) = preview
                     && p.len() > MAX_CARD_BODY_BYTES
@@ -318,6 +341,17 @@ impl CardKind {
                     return Err(format!(
                         "artifact card 'preview' exceeds max {MAX_CARD_BODY_BYTES} bytes"
                     ));
+                }
+                if let Some(r) = reference {
+                    r.validate()?;
+                }
+                if files.len() > MAX_PRESENTED_FILES_PER_CARD {
+                    return Err(format!(
+                        "artifact card exceeds max {MAX_PRESENTED_FILES_PER_CARD} bundled files"
+                    ));
+                }
+                for f in files {
+                    f.validate()?;
                 }
                 Ok(())
             }
@@ -446,12 +480,46 @@ impl CardKind {
                 media_type,
                 path,
                 preview,
+                reference,
+                files,
+                source_session_id,
+                source_entry_id,
+                pinned,
             } => {
-                buf.push(5);
-                write_len_prefixed_str(buf, title);
-                write_len_prefixed_str(buf, media_type);
-                write_opt_str(buf, path.as_deref());
-                write_opt_str(buf, preview.as_deref());
+                // Preserve historical Ed25519 signing bytes bit-for-bit on v1 artifacts (tag 0x05);
+                // emit prefix-free v2 tag 0x08 whenever any additive v2 field is populated.
+                let is_v1 = reference.is_none()
+                    && files.is_empty()
+                    && source_session_id.is_none()
+                    && source_entry_id.is_none()
+                    && !*pinned;
+                if is_v1 {
+                    buf.push(5);
+                    write_len_prefixed_str(buf, title);
+                    write_len_prefixed_str(buf, media_type);
+                    write_opt_str(buf, path.as_deref());
+                    write_opt_str(buf, preview.as_deref());
+                } else {
+                    buf.push(8);
+                    write_len_prefixed_str(buf, title);
+                    write_len_prefixed_str(buf, media_type);
+                    write_opt_str(buf, path.as_deref());
+                    write_opt_str(buf, preview.as_deref());
+                    match reference {
+                        Some(r) => {
+                            buf.push(1);
+                            r.write_canonical_into(buf);
+                        }
+                        None => buf.push(0),
+                    }
+                    buf.extend_from_slice(&(files.len() as u64).to_be_bytes());
+                    for f in files {
+                        f.write_canonical_into(buf);
+                    }
+                    write_opt_str(buf, source_session_id.as_ref().map(SessionId::as_str));
+                    write_opt_str(buf, source_entry_id.as_ref().map(EntryId::as_str));
+                    buf.push(u8::from(*pinned));
+                }
             }
             Self::Alert {
                 severity,
@@ -621,7 +689,12 @@ pub struct CardResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {
     pub card_id: String,
+    #[serde(default)]
     pub swarm_id: SwarmId,
+    /// Generalized owning [`ScopeId`] across Swarm, Agent, Project, and 1:1 Session scopes
+    /// (`PR-02` additive; falls back to `swarm_id` on legacy board replay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<ScopeId>,
     pub seq: u64,
     pub from: String,
     /// Non-impersonating delegation principal (`--from <acting_agent> --delegated-by <principal>`,
@@ -643,6 +716,16 @@ pub struct Card {
     pub expires_at_ms: Option<u64>,
     #[serde(default)]
     pub responses: Vec<CardResponse>,
+}
+
+impl Card {
+    /// Return the canonical owning scope identifier (`scope_id` if present, otherwise `swarm_id`).
+    pub fn effective_scope_id(&self) -> &str {
+        self.scope_id
+            .as_ref()
+            .map(ScopeId::as_str)
+            .unwrap_or_else(|| self.swarm_id.as_str())
+    }
 }
 
 /// Durable causal Card triage operation for snooze / unsnooze with wake-on-activity (`OPP-06`,
@@ -693,7 +776,10 @@ impl CardTriageOp {
 /// their own identity and must never impersonate `"user"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardTransitionParams {
+    #[serde(default)]
     pub swarm_id: SwarmId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<ScopeId>,
     pub card_id: String,
     pub from: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -957,6 +1043,7 @@ mod tests {
     fn card_transition_params_preserves_delegated_by_and_pr02_legacy_json() {
         let params = CardTransitionParams {
             swarm_id: SwarmId::from("sw-1"),
+            scope_id: None,
             card_id: "card-9".to_owned(),
             from: "chief-of-staff".to_owned(),
             rationale: Some("Owner confirmed via inbox".to_owned()),
@@ -978,5 +1065,74 @@ mod tests {
         assert!(parsed.delegated_by.is_none());
         let reserialized = serde_json::to_string(&parsed).unwrap();
         assert!(!reserialized.contains("delegated_by"));
+    }
+
+    #[test]
+    fn card_kind_artifact_v1_vs_v2_canonical_tags_and_gap3_path_validation() {
+        use crate::artifact::{ArtifactRef, FilePresentationRef, Sha256Digest};
+
+        let v1 = CardKind::Artifact {
+            title: "Report".to_owned(),
+            media_type: "text/markdown".to_owned(),
+            path: Some("docs/report.md".to_owned()),
+            preview: Some("# Hi".to_owned()),
+            reference: None,
+            files: Vec::new(),
+            source_session_id: None,
+            source_entry_id: None,
+            pinned: false,
+        };
+        assert!(v1.validate().is_ok());
+        let mut b_v1 = Vec::new();
+        v1.write_canonical_into(&mut b_v1);
+        assert_eq!(b_v1[0], 5, "v1 Artifact MUST preserve canonical tag 0x05");
+
+        let sha =
+            Sha256Digest::parse("a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90")
+                .unwrap();
+        let v2 = CardKind::Artifact {
+            title: "Report".to_owned(),
+            media_type: "text/markdown".to_owned(),
+            path: Some("docs/report.md".to_owned()),
+            preview: Some("# Hi".to_owned()),
+            reference: Some(FilePresentationRef::artifact(ArtifactRef {
+                sha256: sha,
+                size_bytes: 128,
+                media_type: "text/markdown".to_owned(),
+                filename: "report.md".to_owned(),
+                origin_peer: None,
+                preview_sha256: None,
+                preview_media_type: None,
+            })),
+            files: Vec::new(),
+            source_session_id: Some(SessionId::from("sess-1")),
+            source_entry_id: None,
+            pinned: true,
+        };
+        assert!(v2.validate().is_ok());
+        let mut b_v2 = Vec::new();
+        v2.write_canonical_into(&mut b_v2);
+        assert_eq!(b_v2[0], 8, "v2 Artifact MUST emit prefix-free tag 0x08");
+        assert_ne!(b_v1, b_v2);
+
+        // GAP-3: path traversal MUST fail closed in CardKind::validate.
+        let evil = CardKind::Artifact {
+            title: "Evil".to_owned(),
+            media_type: "text/plain".to_owned(),
+            path: Some("../.ssh/id_ed25519".to_owned()),
+            preview: None,
+            reference: None,
+            files: Vec::new(),
+            source_session_id: None,
+            source_entry_id: None,
+            pinned: false,
+        };
+        assert!(evil.validate().is_err());
+
+        // Legacy v1 JSON without v2 fields deserializes cleanly.
+        let legacy_json =
+            r#"{"card_kind":"artifact","title":"Old","media_type":"text/plain","path":"a/b.txt"}"#;
+        let parsed: CardKind = serde_json::from_str(legacy_json).expect("legacy v1 artifact json");
+        assert!(parsed.validate().is_ok());
     }
 }

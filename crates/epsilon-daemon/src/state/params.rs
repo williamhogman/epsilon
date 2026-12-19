@@ -26,6 +26,7 @@ pub mod error_codes {
     pub const ALREADY_DRAINING: i32 = -32018;
     pub const INVALID_DRAIN_ID: i32 = -32019;
     pub const DRAIN_PAST_POINT_OF_NO_RETURN: i32 = -32020;
+    pub const SECURITY_DENIED: i32 = -32030;
     pub const MESH_PEER_UNKNOWN: i32 = -32040;
     pub const MESH_PEER_AMBIGUOUS: i32 = -32041;
     pub const MESH_PEER_OFFLINE: i32 = -32042;
@@ -702,7 +703,10 @@ pub(super) struct BoardTailParams {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CardTriageParams {
-    pub(crate) swarm_id: SwarmId,
+    #[serde(default)]
+    pub(crate) swarm_id: Option<SwarmId>,
+    #[serde(default)]
+    pub(crate) scope_id: Option<ScopeId>,
     pub(crate) card_id: String,
     #[serde(alias = "from")]
     pub(crate) actor: String,

@@ -12,7 +12,7 @@ use crate::project::ProjectSlug;
 use crate::session::SessionId;
 
 /// Unique identifier for a coordinated multi-agent swarm (ADR 0007).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SwarmId(pub String);
 

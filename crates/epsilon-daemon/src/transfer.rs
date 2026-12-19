@@ -5,12 +5,16 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use epsilon_core::{FileTransferReceiver, validate_transfer_rel_path};
+use epsilon_core::{
+    FileTransferReceiver, check_tier0_root_path, normalize_segment_for_denylist,
+    validate_transfer_rel_path,
+};
 use epsilon_proto::{PeerId, ProjectSlug, RpcError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::state::{error_codes, map_core_err};
+use crate::workspace_file::{active_outer_session_tmpdir, normalize_path_for_tier0_check};
 
 /// Default maximum single file transfer size (64 MiB, configurable via `DaemonConfig`, `PR-08`).
 pub const DEFAULT_MAX_TRANSFER_BYTES: u64 = 64 * 1024 * 1024;
@@ -60,7 +64,100 @@ pub(crate) fn validate_transfer_id(id: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// Validate that `workspace` exists, is a directory, and return its canonicalized path.
+fn detected_epsilon_home_candidates() -> Vec<String> {
+    let mut homes = Vec::new();
+    if let Ok(raw) = std::env::var("EPSILON_HOME")
+        && !raw.trim().is_empty()
+    {
+        if let Ok(canon) = std::fs::canonicalize(&raw) {
+            homes.push(canon.to_string_lossy().into_owned());
+        }
+        homes.push(raw);
+    }
+    if let Some(home) = dirs::home_dir() {
+        let dot_eps = home.join(".epsilon");
+        if let Ok(canon) = std::fs::canonicalize(&dot_eps) {
+            homes.push(canon.to_string_lossy().into_owned());
+        }
+        homes.push(dot_eps.to_string_lossy().into_owned());
+    }
+    homes
+}
+
+/// Enforce Tier 0 daemon-state and credential root exclusion (`GAP-1`).
+fn check_transfer_tier0_root(path_str: &str) -> Result<(), RpcError> {
+    let outer_tmpdir = active_outer_session_tmpdir();
+    let norm_path = normalize_path_for_tier0_check(path_str, outer_tmpdir.as_deref());
+    let homes = detected_epsilon_home_candidates();
+    if homes.is_empty() {
+        check_tier0_root_path(&norm_path, None)
+            .map_err(|_| RpcError::new(RpcError::INVALID_PARAMS, "SECRET_PATH_DENIED"))?;
+        return Ok(());
+    }
+    for home in &homes {
+        let norm_home = normalize_path_for_tier0_check(home, outer_tmpdir.as_deref());
+        check_tier0_root_path(&norm_path, Some(norm_home.as_str()))
+            .map_err(|_| RpcError::new(RpcError::INVALID_PARAMS, "SECRET_PATH_DENIED"))?;
+    }
+    Ok(())
+}
+
+/// Enforce Tier 0 daemon-state, credential, and VCS exclusion on `transfer.get` relative paths
+/// (`GAP-1`), permitting strictly validated `.epsilon-git-sync/<name>.bundle` git-sync staging
+/// files so `git-sync` bundle transfers remain functional.
+fn check_transfer_tier0_rel_path(rel_path: &str) -> Result<(), RpcError> {
+    let is_valid_git_sync_bundle = validate_git_sync_staging_rel_path(rel_path).is_ok();
+    let mut norm_segs = Vec::new();
+    for raw_seg in rel_path.split('/') {
+        let norm = normalize_segment_for_denylist(raw_seg);
+        for sub in norm.split(['/', '\\']) {
+            if !sub.is_empty() {
+                norm_segs.push(sub.to_owned());
+            }
+        }
+    }
+    for seg in &norm_segs {
+        if matches!(
+            seg.as_str(),
+            ".epsilon"
+                | ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".git"
+                | "ca.key"
+                | "bus.key"
+                | "node.cert.json"
+                | "inbound-policy.json"
+        ) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "SECRET_PATH_DENIED",
+            ));
+        }
+        if seg == ".epsilon-git-sync" && !is_valid_git_sync_bundle {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "SECRET_PATH_DENIED",
+            ));
+        }
+    }
+    for pair in norm_segs.windows(2) {
+        if matches!(
+            (pair[0].as_str(), pair[1].as_str()),
+            (".config", "epsilon" | "gh" | "gcloud") | (".docker", "config.json")
+        ) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "SECRET_PATH_DENIED",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that `workspace` exists, is a directory, passes Tier 0 daemon-state exclusion (`GAP-1`),
+/// and return its canonicalized path.
 pub(crate) async fn canonicalize_existing_workspace(workspace: &str) -> Result<PathBuf, RpcError> {
     if workspace.trim().is_empty() || workspace.chars().any(|c| c == '\0' || c.is_control()) {
         return Err(RpcError::new(
@@ -68,6 +165,7 @@ pub(crate) async fn canonicalize_existing_workspace(workspace: &str) -> Result<P
             "workspace path must be non-empty and must not contain NUL or control characters",
         ));
     }
+    check_transfer_tier0_root(workspace)?;
     let path = PathBuf::from(workspace);
     let meta = tokio::fs::metadata(&path).await.map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -100,6 +198,7 @@ pub(crate) async fn canonicalize_existing_workspace(workspace: &str) -> Result<P
             ),
         )
     })?;
+    check_transfer_tier0_root(&canon.to_string_lossy())?;
     let canon_meta = tokio::fs::metadata(&canon).await.map_err(|err| {
         RpcError::new(
             error_codes::IO_ERROR,
@@ -399,6 +498,8 @@ pub(crate) async fn read_workspace_transfer_file(
     max_bytes: u64,
 ) -> Result<Vec<u8>, RpcError> {
     validate_transfer_rel_path(rel_path).map_err(map_core_err)?;
+    check_transfer_tier0_root(&canon_workspace.to_string_lossy())?;
+    check_transfer_tier0_rel_path(rel_path)?;
     let candidate = canon_workspace.join(rel_path);
 
     // 1. Confirm entry exists (without opening it) so missing files report NOT_FOUND cleanly.
@@ -437,6 +538,16 @@ pub(crate) async fn read_workspace_transfer_file(
             RpcError::INVALID_PARAMS,
             format!("transfer file '{rel_path}' escapes workspace via symlink"),
         ));
+    }
+    if let Ok(tail) = canon_target.strip_prefix(canon_workspace) {
+        let tail_rel: Vec<&str> = tail
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect();
+        check_transfer_tier0_rel_path(&tail_rel.join("/"))?;
+    }
+    if validate_git_sync_staging_rel_path(rel_path).is_err() {
+        check_transfer_tier0_root(&canon_target.to_string_lossy())?;
     }
 
     // 3. Pre-stat resolved path before open(2) so FIFOs, directories, sockets, devices, and
@@ -937,5 +1048,114 @@ mod tests {
                 "expected crafted bundle head '{crafted_ref}' to be rejected"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn gap1_transfer_denies_tier0_daemon_state_credentials_and_git_internals() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+
+        // Create realistic Tier 0 directories and files inside temp root.
+        let dot_eps = root.join(".epsilon");
+        let mesh_dir = dot_eps.join("mesh");
+        let agent_ws = dot_eps.join("agents/worker-1/workspace");
+        let ssh_dir = root.join(".ssh");
+        let aws_dir = root.join(".aws");
+        let gnupg_dir = root.join(".gnupg");
+        let cfg_eps = root.join(".config/epsilon");
+        let repo_dir = root.join("repo");
+        let git_dir = repo_dir.join(".git");
+        let staging_dir = repo_dir.join(".epsilon-git-sync");
+
+        for d in [
+            &mesh_dir,
+            &agent_ws,
+            &ssh_dir,
+            &aws_dir,
+            &gnupg_dir,
+            &cfg_eps,
+            &git_dir,
+            &staging_dir,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(mesh_dir.join("ca.key"), "private-ca-key").unwrap();
+        std::fs::write(mesh_dir.join("bus.key"), "private-bus-key").unwrap();
+        std::fs::write(mesh_dir.join("node.cert.json"), "{}").unwrap();
+        std::fs::write(mesh_dir.join("inbound-policy.json"), "{}").unwrap();
+        std::fs::write(ssh_dir.join("id_ed25519"), "ssh-key").unwrap();
+        std::fs::write(aws_dir.join("credentials"), "aws-cred").unwrap();
+        std::fs::write(gnupg_dir.join("secring.gpg"), "gpg").unwrap();
+        std::fs::write(cfg_eps.join("config.toml"), "cfg").unwrap();
+        std::fs::write(git_dir.join("config"), "[core]").unwrap();
+        std::fs::write(repo_dir.join("ca.key"), "leaked-ca-key").unwrap();
+        std::fs::write(repo_dir.join("node.cert.json"), "{}").unwrap();
+        std::fs::write(repo_dir.join("hello.txt"), "hello").unwrap();
+        std::fs::write(agent_ws.join("notes.txt"), "isolated-ok").unwrap();
+        std::fs::write(staging_dir.join("pull-1.bundle"), "bundle-bytes").unwrap();
+
+        // 1. Forbidden Tier 0 roots MUST be denied by `canonicalize_existing_workspace`.
+        for denied_root in [
+            &dot_eps, &mesh_dir, &ssh_dir, &aws_dir, &gnupg_dir, &cfg_eps, &git_dir,
+        ] {
+            let err = canonicalize_existing_workspace(denied_root.to_str().unwrap())
+                .await
+                .expect_err(&format!(
+                    "expected Tier 0 root '{}' to be denied",
+                    denied_root.display()
+                ));
+            assert_eq!(err.message, "SECRET_PATH_DENIED");
+        }
+
+        // 2. Scoped isolated agent workspace under `.epsilon/agents/<id>/workspace` MUST succeed.
+        let canon_agent_ws = canonicalize_existing_workspace(agent_ws.to_str().unwrap())
+            .await
+            .expect("isolated agent workspace allowed");
+        let agent_bytes = read_workspace_transfer_file(&canon_agent_ws, "notes.txt", 1024)
+            .await
+            .expect("read inside isolated agent workspace");
+        assert_eq!(agent_bytes, b"isolated-ok");
+
+        // 3. Inside a normal workspace, Tier 0 relative paths MUST be denied fail-closed.
+        let canon_root = canonicalize_existing_workspace(root.to_str().unwrap())
+            .await
+            .expect("temp root allowed");
+        for denied_rel in [
+            ".epsilon/mesh/ca.key",
+            ".epsilon/mesh/bus.key",
+            ".epsilon/mesh/node.cert.json",
+            ".epsilon/mesh/inbound-policy.json",
+            ".config/epsilon/config.toml",
+            ".ssh/id_ed25519",
+            ".aws/credentials",
+            ".gnupg/secring.gpg",
+            "repo/.git/config",
+            "repo/ca.key",
+            "repo/node.cert.json",
+        ] {
+            let err = read_workspace_transfer_file(&canon_root, denied_rel, 1024)
+                .await
+                .expect_err(&format!(
+                    "expected Tier 0 rel_path '{denied_rel}' to be denied"
+                ));
+            assert_eq!(err.message, "SECRET_PATH_DENIED");
+        }
+
+        // 4. Normal file and valid git-sync staging bundle inside repo MUST still work!
+        let canon_repo = canonicalize_existing_workspace(repo_dir.to_str().unwrap())
+            .await
+            .expect("repo allowed");
+        assert_eq!(
+            read_workspace_transfer_file(&canon_repo, "hello.txt", 1024)
+                .await
+                .unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            read_workspace_transfer_file(&canon_repo, ".epsilon-git-sync/pull-1.bundle", 1024)
+                .await
+                .unwrap(),
+            b"bundle-bytes"
+        );
     }
 }

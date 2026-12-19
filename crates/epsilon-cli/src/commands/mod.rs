@@ -6,6 +6,7 @@ mod daemon;
 mod gemini;
 pub mod service;
 mod session;
+pub mod show;
 mod swarm;
 mod transfer;
 mod tui_web;
@@ -38,6 +39,7 @@ use self::board_v2::run_board_v2_command;
 use self::daemon::run_daemon_command;
 use self::gemini::{run_cache_command, run_file_command, run_models_command, run_patch_command};
 use self::session::{run_mcp_command, run_schedule_command, run_session_command, run_task_command};
+use self::show::{run_artifact_command, run_show_command};
 use self::swarm::{run_project_command, run_swarm_command, run_user_agent_command};
 use self::transfer::{run_cp_command, run_git_sync_command};
 use self::tui_web::{
@@ -106,6 +108,19 @@ pub enum CliError {
         tool: String,
         message: String,
     },
+
+    #[error("{message}")]
+    ExitCode { code: u8, message: String },
+}
+
+impl CliError {
+    /// Deterministic process exit code (`1` by default, or exact `2`/`3`/`4` for `epsilon show`).
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::ExitCode { code, .. } => *code,
+            _ => 1,
+        }
+    }
 }
 
 /// Convenience result alias for CLI execution.
@@ -256,6 +271,20 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         Some(Commands::Models(args)) => {
             let conn = transport.connect().await?;
             run_models_command(conn.client(), args).await
+        }
+        Some(Commands::Show(args)) => {
+            let conn = transport
+                .connect()
+                .await
+                .map_err(|err| show::show_exit_4(err.to_string()))?;
+            run_show_command(conn.client(), args).await
+        }
+        Some(Commands::Artifact(args)) => {
+            let conn = transport
+                .connect()
+                .await
+                .map_err(|err| show::show_exit_4(err.to_string()))?;
+            run_artifact_command(conn.client(), args).await
         }
         Some(Commands::Patch(args)) => {
             transport.require_local("patch")?;

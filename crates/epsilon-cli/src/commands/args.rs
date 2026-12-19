@@ -661,6 +661,10 @@ pub enum Commands {
     Patch(PatchArgs),
     /// Inspect code and text files with line ranges, hashlines, structural outlines, and enclosing blocks.
     Read(crate::read::ReadArgs),
+    /// Present deliverables (reports, images, code ranges, stdin streams) as CAS-backed artifact cards.
+    Show(crate::commands::show::ShowArgs),
+    /// Manage L1 SHA-256 Content-Addressed Storage artifacts (`publish`, `stat`, `get`, `list`, `pin`, `unpin`, `gc`).
+    Artifact(crate::commands::show::ArtifactArgs),
     /// Copy files to or from a daemon workspace via verified chunked transfer (`[D61]`, ADR 0016).
     Cp(CpArgs),
     /// Sync git commits to or from a daemon workspace via verified git bundles (`[D61]`, ADR 0016).

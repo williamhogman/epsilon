@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Maximum base64 byte length allowed for an inline `view_image` preview (4 MiB).
 pub const MAX_INLINE_IMAGE_BASE64_BYTES: usize = 4 * 1024 * 1024;
@@ -86,16 +87,30 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Escape HTML special characters for safe interpolation into text nodes and
-/// double-quoted HTML attributes.
+/// Returns `true` iff `ch` is a Unicode BiDi control character neutralized to
+/// prevent Trojan Source (CVE-2021-42574) visual spoofing.
+pub const fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
+/// Escape HTML special characters and neutralize Unicode BiDi controls for safe
+/// interpolation into text nodes and double-quoted HTML attributes.
 pub fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    push_escaped(&mut out, input);
+    push_escaped_attr(&mut out, input);
     out
 }
 
-/// Escape HTML special characters AND control newlines (`\n` -> `&#10;`, `\r` -> `&#13;`)
-/// for safe interpolation into HTML attributes such as `data-copy-text` (`WUI-P0-12`).
+/// Escape HTML special characters, neutralize Unicode BiDi controls, AND encode
+/// control newlines (`\n` -> `&#10;`, `\r` -> `&#13;`) for safe interpolation into
+/// HTML attributes such as `data-copy-text` (`WUI-P0-12`).
 pub fn escape_html_attr(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -107,6 +122,9 @@ pub fn escape_html_attr(input: &str) -> String {
             '\'' => out.push_str("&#39;"),
             '\n' => out.push_str("&#10;"),
             '\r' => out.push_str("&#13;"),
+            c if is_bidi_control(c) => {
+                let _ = write!(out, "[U+{:04X}]", c as u32);
+            }
             _ => out.push(ch),
         }
     }
@@ -183,7 +201,9 @@ pub fn strip_ansi(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Append HTML-escaped text directly into `out`.
+/// Append HTML-escaped body text directly into `out`, neutralizing Unicode BiDi
+/// control characters into visible `<span class="eps-bidi-warn">` markers
+/// (Trojan Source CVE-2021-42574).
 pub(crate) fn push_escaped(out: &mut String, input: &str) {
     for ch in input.chars() {
         match ch {
@@ -192,32 +212,249 @@ pub(crate) fn push_escaped(out: &mut String, input: &str) {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
+            c if is_bidi_control(c) => {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-bidi-warn" title="Unicode BiDi control neutralized">[U+{:04X}]</span>"#,
+                    c as u32
+                );
+            }
             _ => out.push(ch),
         }
     }
 }
 
+/// Append HTML-escaped text safe for HTML attribute values (`href`, `data-uri`,
+/// `data-title`, `alt`, etc.), replacing Unicode BiDi control characters with
+/// plain `[U+XXXX]` markers (never nested `<span>` tags).
+pub(crate) fn push_escaped_attr(out: &mut String, input: &str) {
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c if is_bidi_control(c) => {
+                let _ = write!(out, "[U+{:04X}]", c as u32);
+            }
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Render a validated `epsilon://` URI as an inert, non-fetching interactive
+/// `<button>` chip with anti-spoofing canonical path/card_id display and
+/// provenance badge (`[snap]` or `[live]`).
+pub(crate) fn render_epsilon_chip(label: &str, uri: &epsilon_proto::EpsilonUri, out: &mut String) {
+    let canonical_uri = uri.to_canonical_uri();
+    let canonical = uri.canonical_display_label();
+    let trimmed_label = label.trim();
+    let badge = match uri {
+        epsilon_proto::EpsilonUri::Artifact { .. } => "[snap]",
+        epsilon_proto::EpsilonUri::Workspace { .. } => "[live]",
+    };
+    let show_author_label = !trimmed_label.is_empty() && trimmed_label != canonical;
+    let title = if show_author_label {
+        format!("{trimmed_label} ({canonical})")
+    } else {
+        canonical.clone()
+    };
+
+    out.push_str(
+        r#"<button type="button" class="eps-file-chip" data-action="open-file-ref" data-uri=""#,
+    );
+    push_escaped_attr(out, &canonical_uri);
+    out.push_str(r#"" data-title=""#);
+    push_escaped_attr(out, &title);
+    out.push_str(r#"">"#);
+    if show_author_label {
+        out.push_str(r#"<span class="eps-file-chip-label">"#);
+        push_escaped(out, trimmed_label);
+        out.push_str(r#"</span><span class="eps-file-chip-path">"#);
+        push_escaped(out, &canonical);
+        out.push_str("</span>");
+    } else {
+        out.push_str(r#"<span class="eps-file-chip-path">"#);
+        push_escaped(out, &canonical);
+        out.push_str("</span>");
+    }
+    out.push_str(r#"<span class="eps-file-chip-badge">"#);
+    out.push_str(badge);
+    out.push_str("</span></button>");
+}
+
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    // 0.0.0.0/8 (unspecified / "this network")
+    a == 0
+        // 127.0.0.0/8 (loopback)
+        || a == 127
+        // 10.0.0.0/8 (RFC 1918)
+        || a == 10
+        // 172.16.0.0/12 (RFC 1918)
+        || (a == 172 && (16..=31).contains(&b))
+        // 192.168.0.0/16 (RFC 1918)
+        || (a == 192 && b == 168)
+        // 169.254.0.0/16 (RFC 3927 link-local / cloud metadata)
+        || (a == 169 && b == 254)
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    let segs = ip.segments();
+    // Deprecated IPv4-compatible IPv6 ::a.b.c.d (excluding :: and ::1 already caught above)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_blocked_ipv4(v4);
+    }
+    // fe80::/10 link-local
+    if (segs[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    // fc00::/7 unique local address (ULA)
+    if (segs[0] & 0xfe00) == 0xfc00 {
+        return true;
+    }
+    false
+}
+
+fn is_valid_http_host(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
+        return false;
+    }
+
+    // Bracketed IPv6 literal: [::1] or [2001:db8::1]:8443
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(close_idx) = rest.find(']') else {
+            return false;
+        };
+        let ipv6_str = &rest[..close_idx];
+        let after = &rest[close_idx + 1..];
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.parse::<u16>().is_err()
+            {
+                return false;
+            }
+        }
+        let Ok(v6) = ipv6_str.parse::<Ipv6Addr>() else {
+            return false;
+        };
+        return !is_blocked_ipv6(v6);
+    }
+
+    if authority.contains('[') || authority.contains(']') {
+        return false;
+    }
+
+    // Optional :port suffix (at most one ':')
+    let host_raw = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.parse::<u16>().is_err()
+            {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+
+    // Allow at most a single trailing DNS root dot (reject empty, leading dot, or "..")
+    let host = host_raw.strip_suffix('.').unwrap_or(host_raw);
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+
+    // Reject localhost and *.localhost (RFC 6761) and localhost.localdomain
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "localhost.localdomain"
+        || host.ends_with(".localhost.localdomain")
+    {
+        return false;
+    }
+
+    // Standard dotted-quad IPv4 literal
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        return !is_blocked_ipv4(v4);
+    }
+
+    // Reject non-standard / obfuscated numeric IPv4 forms (integer 2130706433,
+    // hex 0x7f000001, octal 0177.0.0.1, shorthand 127.1, 0, etc.).
+    let last_label = host.rsplit('.').next().unwrap_or("");
+    let is_numeric_label = !last_label.is_empty()
+        && (last_label.bytes().all(|b| b.is_ascii_digit())
+            || last_label
+                .strip_prefix("0x")
+                .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())));
+    if is_numeric_label {
+        return false;
+    }
+
+    // Reject non-ASCII bytes and invalid ASCII punctuation (only ASCII alnum, '-', '.'
+    // permitted in host labels; prevents UTS #46 / IDNA fullwidth or ideographic dot
+    // normalization from bypassing loopback/private IP blocking. Legitimate IDNs use
+    // ASCII punycode `xn--...`).
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+
+    true
+}
+
 /// Return `true` iff `url` is a strictly allowlisted hyperlink target
-/// (`https://`, `http://`, or `mailto:`) containing no control characters or
-/// whitespace.
+/// (`https://`, `http://`, or `mailto:`) containing no control/BiDi characters,
+/// whitespace, or loopback/private/unspecified hosts (`GAP-4`).
 pub fn is_safe_href(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_INLINE_SCAN_BYTES {
         return false;
     }
+    if trimmed.bytes().any(|b| {
+        b <= 0x20 || b == 0x7f || b == b'"' || b == b'\'' || b == b'<' || b == b'>' || b == b'\\'
+    }) {
+        return false;
+    }
     if trimmed
-        .bytes()
-        .any(|b| b <= 0x20 || b == 0x7f || b == b'"' || b == b'\'' || b == b'<' || b == b'>')
+        .chars()
+        .any(epsilon_proto::is_forbidden_bidi_or_invisible)
     {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("https://") {
-        !rest.is_empty()
-    } else if let Some(rest) = lower.strip_prefix("http://") {
-        !rest.is_empty()
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        is_valid_http_host(authority)
     } else if let Some(rest) = lower.strip_prefix("mailto:") {
-        !rest.is_empty() && rest.contains('@')
+        if let Some((local, domain)) = rest.split_once('@') {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        } else {
+            false
+        }
     } else {
         false
     }
@@ -275,11 +512,31 @@ pub fn sanitize_inline_image_base64(raw: &str) -> Option<String> {
     Some(clean)
 }
 
-/// Build a safe `data:{mime};base64,{sanitized}` URI if and only if both MIME
-/// type and base64 payload pass strict allowlist validation.
+fn matches_raster_magic(safe_mime: &str, header: &[u8]) -> bool {
+    match safe_mime {
+        "image/png" => {
+            header.len() >= 8 && header[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        }
+        "image/jpeg" => header.len() >= 3 && header[..3] == [0xFF, 0xD8, 0xFF],
+        "image/gif" => {
+            header.len() >= 6 && (&header[..6] == b"GIF87a" || &header[..6] == b"GIF89a")
+        }
+        "image/webp" => header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+/// Build a safe `data:{mime};base64,{sanitized}` URI if and only if MIME type,
+/// base64 encoding, AND decoded raster magic bytes all pass strict fail-closed
+/// validation (`GAP-4`).
 pub fn build_safe_image_data_uri(mime_type: &str, base64_data: &str) -> Option<String> {
     let safe_mime = allowlisted_raster_mime(mime_type)?;
     let clean_b64 = sanitize_inline_image_base64(base64_data)?;
+    let prefix_len = clean_b64.len().min(16);
+    let header = epsilon_crypto::decode_base64(&clean_b64[..prefix_len]).ok()?;
+    if !matches_raster_magic(safe_mime, &header) {
+        return None;
+    }
     Some(format!("data:{safe_mime};base64,{clean_b64}"))
 }
 
@@ -702,14 +959,26 @@ fn render_inline(input: &str, depth: usize, out: &mut String) {
             b'[' => {
                 if let Some((label, url, next_idx)) = parse_inline_link(input, i) {
                     push_escaped(out, &input[plain_start..i]);
-                    if is_safe_href(url) {
+                    let trimmed_url = url.trim();
+                    let is_epsilon_scheme = trimmed_url
+                        .as_bytes()
+                        .get(..10)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"epsilon://"));
+                    if is_epsilon_scheme {
+                        if let Ok(parsed) = epsilon_proto::parse_epsilon_uri(trimmed_url) {
+                            render_epsilon_chip(label, &parsed, out);
+                        } else {
+                            // Malformed epsilon:// URI degrades fail-closed to plain escaped text.
+                            push_escaped(out, &input[i..next_idx]);
+                        }
+                    } else if is_safe_href(trimmed_url) {
                         out.push_str(r#"<a class="eps-md-link" href=""#);
-                        push_escaped(out, url.trim());
+                        push_escaped_attr(out, trimmed_url);
                         out.push_str(r#"" target="_blank" rel="noopener noreferrer">"#);
                         render_inline(label, depth + 1, out);
                         out.push_str("</a>");
                     } else {
-                        // Unsafe scheme (e.g. javascript:, data:) -> render strictly as plain text.
+                        // Unsafe scheme or blocked host -> render strictly as plain text.
                         push_escaped(out, &input[i..next_idx]);
                     }
                     i = next_idx;
@@ -982,7 +1251,9 @@ fn highlight_diff(code: &str) -> String {
 pub fn highlight_code(code: &str, lang: &str) -> String {
     let kind = detect_lang(lang);
     if kind == CodeLang::Plain || code.len() > MAX_HIGHLIGHT_BYTES {
-        return escape_html(code);
+        let mut out = String::with_capacity(code.len());
+        push_escaped(&mut out, code);
+        return out;
     }
     if kind == CodeLang::Diff {
         return highlight_diff(code);
@@ -1367,5 +1638,213 @@ mod tests {
                 rendered.contains(&format!(r#"<code class="eps-inline-code">code_{i}</code>"#))
             );
         }
+    }
+
+    #[test]
+    fn epsilon_uri_links_render_anti_spoofed_chips_and_degrade_malformed_fail_closed() {
+        let oid = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        let md = format!(
+            concat!(
+                "Spoof attempt: [README.md](epsilon://ws/secrets/config.yaml)\n\n",
+                "Exact label: [src/lib.rs](epsilon://ws/src/lib.rs)\n\n",
+                "Pinned rev: [card.rs](epsilon://ws/crates/epsilon-proto/src/card.rs?rev={oid}#L10-L20)\n\n",
+                "Artifact: [Summary](epsilon://artifact/art_7f3a9c21/2?scope=swarm-abc#L5)\n\n",
+                "Malformed: [bad](epsilon://ws/../etc/passwd) [upper](EPSILON://ws/src/lib.rs)\n"
+            ),
+            oid = oid
+        );
+        let html = render_markdown(&md);
+
+        // ZERO <a href="epsilon://..."> ever emitted
+        assert!(
+            !html.contains("<a "),
+            "epsilon:// must never emit <a>: {html}"
+        );
+        assert!(!html.contains("href=\"epsilon://"));
+
+        // Anti-spoofing: displays BOTH author label and canonical path + [live]
+        assert!(html.contains(
+            r#"<button type="button" class="eps-file-chip" data-action="open-file-ref" data-uri="epsilon://ws/secrets/config.yaml" data-title="README.md (secrets/config.yaml)"><span class="eps-file-chip-label">README.md</span><span class="eps-file-chip-path">secrets/config.yaml</span><span class="eps-file-chip-badge">[live]</span></button>"#
+        ));
+
+        // Identical label omits duplicate label span
+        assert!(html.contains(
+            r#"<button type="button" class="eps-file-chip" data-action="open-file-ref" data-uri="epsilon://ws/src/lib.rs" data-title="src/lib.rs"><span class="eps-file-chip-path">src/lib.rs</span><span class="eps-file-chip-badge">[live]</span></button>"#
+        ));
+
+        // Pinned workspace rev keeps [live] badge
+        assert!(html.contains(&format!(
+            r#"data-uri="epsilon://ws/crates/epsilon-proto/src/card.rs?rev={oid}#L10-L20""#
+        )));
+        assert!(html.contains(
+            r#"<span class="eps-file-chip-path">crates/epsilon-proto/src/card.rs:10-20</span><span class="eps-file-chip-badge">[live]</span>"#
+        ));
+
+        // Artifact snapshot chip shows [snap]
+        assert!(
+            html.contains(r#"data-uri="epsilon://artifact/art_7f3a9c21/2?scope=swarm-abc#L5""#)
+        );
+        assert!(html.contains(
+            r#"<span class="eps-file-chip-label">Summary</span><span class="eps-file-chip-path">art_7f3a9c21/2:5</span><span class="eps-file-chip-badge">[snap]</span>"#
+        ));
+
+        // Exactly 4 valid chips; malformed & uppercase EPSILON:// degraded to plain text
+        assert_eq!(html.matches("<button ").count(), 4);
+        assert!(html.contains("[bad](epsilon://ws/../etc/passwd)"));
+        assert!(html.contains("[upper](EPSILON://ws/src/lib.rs)"));
+    }
+
+    #[test]
+    fn is_safe_href_blocks_loopback_private_obfuscated_and_unsafe_schemes() {
+        for safe in [
+            "https://example.com/docs",
+            "https://EXAMPLE.COM:8443/path?a=1#frag",
+            "http://docs.rs/serde",
+            "https://1.1.1.1/dns-query",
+            "https://[2606:4700:4700::1111]/",
+            "https://xn--bcher-kva.example/docs",
+            "mailto:user@example.com",
+        ] {
+            assert!(is_safe_href(safe), "expected safe href: {safe}");
+        }
+
+        for blocked in [
+            // Non-ASCII UTS #46 / IDNA loopback normalization bypass vectors (GAP-4)
+            "http://127\u{3002}0\u{3002}0\u{3002}1:7878/",
+            "http://\u{FF4C}\u{FF4F}\u{FF43}\u{FF41}\u{FF4C}\u{FF48}\u{FF4F}\u{FF53}\u{FF54}:7878/",
+            "http://\u{FF11}\u{FF12}\u{FF17}.\u{FF10}.\u{FF10}.\u{FF11}:7878/",
+            "http://\u{2460}\u{2461}\u{2466}.0.0.1/",
+            // Unsafe schemes
+            "epsilon://ws/src/lib.rs",
+            "EPSILON://artifact/art_12345678",
+            "javascript:alert(1)",
+            "data:text/html,<script>1</script>",
+            "file:///etc/passwd",
+            "vbscript:msgbox(1)",
+            "elisp:(delete-file \"x\")",
+            "shell:rm -rf /",
+            // Loopback & localhost
+            "http://localhost/admin",
+            "https://LOCALHOST:3000/",
+            "http://localhost./",
+            "http://preview.localhost/x",
+            "https://sub.preview.localhost:8080/y",
+            "http://127.0.0.1/",
+            "https://127.0.0.1:8080/api",
+            "http://127.1.2.3/",
+            "http://0.0.0.0/",
+            "http://0.1.2.3/",
+            // Obfuscated numeric IPv4
+            "http://0x7f000001/",
+            "http://2130706433/",
+            "http://0177.0.0.1/",
+            "http://127.1/",
+            "http://0/",
+            // IPv6 loopback / unspecified / mapped / link-local / ULA
+            "http://[::1]/",
+            "https://[::1]:8080/",
+            "http://[0:0:0:0:0:0:0:1]/",
+            "http://[::]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:7f00:1]/",
+            "http://[::ffff:0:0]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://[fe80::1]/",
+            "http://[fc00::1]/",
+            "http://[fd12:3456:789a::1]/",
+            // RFC 1918 & link-local IPv4
+            "http://10.0.0.1/",
+            "https://172.16.0.1/",
+            "http://172.31.255.254/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            // Userinfo spoofing & percent-encoded hosts & BiDi
+            "http://example.com@127.0.0.1/",
+            "https://user:pass@example.com/",
+            "http://%31%32%37.0.0.1/",
+            "https://example.com/\u{202E}evil",
+            "https://example.com\\@127.0.0.1",
+            "mailto:@",
+            "mailto:nobody",
+        ] {
+            assert!(!is_safe_href(blocked), "expected blocked href: {blocked}");
+        }
+    }
+
+    #[test]
+    fn bidi_trojan_source_controls_are_neutralized_in_body_and_attributes() {
+        let controls = [
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}', '\u{200E}', '\u{200F}', '\u{061C}',
+        ];
+        let mut input = String::from("access ");
+        for ch in controls {
+            input.push(ch);
+        }
+        input.push_str(" check");
+
+        let md_html = render_markdown(&input);
+        for ch in controls {
+            assert!(
+                !md_html.contains(ch),
+                "raw BiDi U+{:04X} leaked into markdown HTML",
+                ch as u32
+            );
+            let marker = format!(
+                r#"<span class="eps-bidi-warn" title="Unicode BiDi control neutralized">[U+{:04X}]</span>"#,
+                ch as u32
+            );
+            assert!(md_html.contains(&marker), "missing marker {marker}");
+        }
+
+        // Attribute escaping uses plain [U+XXXX] with zero nested <span> tags
+        let mut attr_out = String::new();
+        push_escaped_attr(&mut attr_out, "a\u{202E}\"b<c>");
+        assert_eq!(attr_out, "a[U+202E]&quot;b&lt;c&gt;");
+        assert!(!attr_out.contains('\u{202E}'));
+        assert!(!attr_out.contains("<span"));
+
+        // escape_html and escape_html_attr are also attribute-safe with BiDi neutralized
+        assert_eq!(escape_html("x\u{202E}y"), "x[U+202E]y");
+        assert_eq!(escape_html_attr("x\u{2066}\ny"), "x[U+2066]&#10;y");
+    }
+
+    #[test]
+    fn build_safe_image_data_uri_verifies_raster_magic_bytes_fail_closed() {
+        // Valid magic headers for all 4 allowlisted raster formats
+        assert_eq!(
+            build_safe_image_data_uri("image/png", "iVBORw0KGgo=").as_deref(),
+            Some("data:image/png;base64,iVBORw0KGgo=")
+        );
+        assert_eq!(
+            build_safe_image_data_uri("image/jpeg", "/9j/4AAQ").as_deref(),
+            Some("data:image/jpeg;base64,/9j/4AAQ")
+        );
+        assert_eq!(
+            build_safe_image_data_uri("image/gif", "R0lGODdh").as_deref(),
+            Some("data:image/gif;base64,R0lGODdh")
+        );
+        assert_eq!(
+            build_safe_image_data_uri("image/gif", "R0lGODlh").as_deref(),
+            Some("data:image/gif;base64,R0lGODlh")
+        );
+        // RIFF\x24\x00\x00\x00WEBPVP8 (16 bytes -> 24 base64 chars)
+        let webp_b64 = epsilon_crypto::encode_base64(b"RIFF\x24\x00\x00\x00WEBPVP8 ");
+        assert!(build_safe_image_data_uri("image/webp", &webp_b64).is_some());
+
+        // Truncated 6-byte PNG header rejected
+        assert!(build_safe_image_data_uri("image/png", "iVBORw0K").is_none());
+        // SVG disguised as image/png rejected
+        let svg_b64 = epsilon_crypto::encode_base64(b"<svg onload=alert(1)></svg>");
+        assert!(build_safe_image_data_uri("image/png", &svg_b64).is_none());
+        assert!(build_safe_image_data_uri("image/svg+xml", &svg_b64).is_none());
+        // HTML disguised as image/jpeg rejected
+        let html_b64 = epsilon_crypto::encode_base64(b"<html><script>alert(1)</script></html>");
+        assert!(build_safe_image_data_uri("image/jpeg", &html_b64).is_none());
+        // PNG bytes disguised as image/jpeg rejected
+        assert!(build_safe_image_data_uri("image/jpeg", "iVBORw0KGgo=").is_none());
+        // RIFF without WEBP (e.g. WAV) rejected
+        let wav_b64 = epsilon_crypto::encode_base64(b"RIFF\x24\x00\x00\x00WAVEfmt ");
+        assert!(build_safe_image_data_uri("image/webp", &wav_b64).is_none());
     }
 }

@@ -350,10 +350,24 @@ pub enum ReadOnlyProxyMethod {
     InboxList,
     #[serde(rename = "telemetry.status")]
     TelemetryStatus,
+    #[serde(rename = "artifact.stat")]
+    ArtifactStat,
+    #[serde(rename = "artifact.get")]
+    ArtifactGet,
+    #[serde(rename = "artifact.read")]
+    ArtifactRead,
+    #[serde(rename = "artifact.list")]
+    ArtifactList,
+    #[serde(rename = "file.stat")]
+    FileStat,
+    #[serde(rename = "file.read")]
+    FileRead,
+    #[serde(rename = "file.diff")]
+    FileDiff,
 }
 
 impl ReadOnlyProxyMethod {
-    /// All 21 permitted read-only RPC proxy methods in canonical order.
+    /// All 28 permitted read-only RPC proxy methods in canonical order.
     pub const ALL: &'static [Self] = &[
         Self::DaemonInfo,
         Self::ProjectList,
@@ -376,6 +390,13 @@ impl ReadOnlyProxyMethod {
         Self::TaskStatus,
         Self::InboxList,
         Self::TelemetryStatus,
+        Self::ArtifactStat,
+        Self::ArtifactGet,
+        Self::ArtifactRead,
+        Self::ArtifactList,
+        Self::FileStat,
+        Self::FileRead,
+        Self::FileDiff,
     ];
 
     /// Exact wire RPC method names matching [`Self::ALL`].
@@ -401,6 +422,13 @@ impl ReadOnlyProxyMethod {
         "task.status",
         "inbox.list",
         "telemetry.status",
+        "artifact.stat",
+        "artifact.get",
+        "artifact.read",
+        "artifact.list",
+        "file.stat",
+        "file.read",
+        "file.diff",
     ];
 
     /// Exact wire RPC method name for this read-only proxy method.
@@ -427,6 +455,13 @@ impl ReadOnlyProxyMethod {
             Self::TaskStatus => "task.status",
             Self::InboxList => "inbox.list",
             Self::TelemetryStatus => "telemetry.status",
+            Self::ArtifactStat => "artifact.stat",
+            Self::ArtifactGet => "artifact.get",
+            Self::ArtifactRead => "artifact.read",
+            Self::ArtifactList => "artifact.list",
+            Self::FileStat => "file.stat",
+            Self::FileRead => "file.read",
+            Self::FileDiff => "file.diff",
         }
     }
 
@@ -455,6 +490,13 @@ impl ReadOnlyProxyMethod {
             "task.status" => Some(Self::TaskStatus),
             "inbox.list" => Some(Self::InboxList),
             "telemetry.status" => Some(Self::TelemetryStatus),
+            "artifact.stat" => Some(Self::ArtifactStat),
+            "artifact.get" => Some(Self::ArtifactGet),
+            "artifact.read" => Some(Self::ArtifactRead),
+            "artifact.list" => Some(Self::ArtifactList),
+            "file.stat" => Some(Self::FileStat),
+            "file.read" => Some(Self::FileRead),
+            "file.diff" => Some(Self::FileDiff),
             _ => None,
         }
     }
@@ -709,8 +751,10 @@ pub enum DaemonRpcMethod {
     AgentUnstick,
     #[serde(rename = "agent.salvage")]
     AgentSalvage,
+    #[serde(rename = "artifact.gc")]
+    ArtifactGc,
 
-    // --- ProjectMutate (37) ---
+    // --- ProjectMutate (44) ---
     #[serde(rename = "swarm.create")]
     SwarmCreate,
     #[serde(rename = "swarm.add")]
@@ -785,8 +829,22 @@ pub enum DaemonRpcMethod {
     GitBundleCleanup,
     #[serde(rename = "agent.snooze_grace")]
     AgentSnoozeGrace,
+    #[serde(rename = "artifact.publish")]
+    ArtifactPublish,
+    #[serde(rename = "artifact.put_begin")]
+    ArtifactPutBegin,
+    #[serde(rename = "artifact.put_chunk")]
+    ArtifactPutChunk,
+    #[serde(rename = "artifact.pin")]
+    ArtifactPin,
+    #[serde(rename = "artifact.unpin")]
+    ArtifactUnpin,
+    #[serde(rename = "card.promote")]
+    CardPromote,
+    #[serde(rename = "card.cite")]
+    CardCite,
 
-    // --- ScopedRead (27) ---
+    // --- ScopedRead (34) ---
     #[serde(rename = "project.list")]
     ProjectList,
     #[serde(rename = "project.get")]
@@ -841,6 +899,20 @@ pub enum DaemonRpcMethod {
     AgentHealth,
     #[serde(rename = "agent.forensics")]
     AgentForensics,
+    #[serde(rename = "artifact.stat")]
+    ArtifactStat,
+    #[serde(rename = "artifact.get")]
+    ArtifactGet,
+    #[serde(rename = "artifact.read")]
+    ArtifactRead,
+    #[serde(rename = "artifact.list")]
+    ArtifactList,
+    #[serde(rename = "file.stat")]
+    FileStat,
+    #[serde(rename = "file.read")]
+    FileRead,
+    #[serde(rename = "file.diff")]
+    FileDiff,
 
     // --- NodeRead (13) ---
     #[serde(rename = "daemon.ping")]
@@ -953,6 +1025,7 @@ impl DaemonRpcMethod {
         Self::AgentNudge,
         Self::AgentUnstick,
         Self::AgentSalvage,
+        Self::ArtifactGc,
         // ProjectMutate (37)
         Self::SwarmCreate,
         Self::SwarmAdd,
@@ -991,6 +1064,13 @@ impl DaemonRpcMethod {
         Self::GitBundleCreate,
         Self::GitBundleCleanup,
         Self::AgentSnoozeGrace,
+        Self::ArtifactPublish,
+        Self::ArtifactPutBegin,
+        Self::ArtifactPutChunk,
+        Self::ArtifactPin,
+        Self::ArtifactUnpin,
+        Self::CardPromote,
+        Self::CardCite,
         // ScopedRead (27)
         Self::ProjectList,
         Self::ProjectGet,
@@ -1019,6 +1099,13 @@ impl DaemonRpcMethod {
         Self::McpTools,
         Self::AgentHealth,
         Self::AgentForensics,
+        Self::ArtifactStat,
+        Self::ArtifactGet,
+        Self::ArtifactRead,
+        Self::ArtifactList,
+        Self::FileStat,
+        Self::FileRead,
+        Self::FileDiff,
         // NodeRead (13)
         Self::DaemonPing,
         Self::DaemonInfo,
@@ -1115,6 +1202,7 @@ impl DaemonRpcMethod {
             Self::AgentNudge => "agent.nudge",
             Self::AgentUnstick => "agent.unstick",
             Self::AgentSalvage => "agent.salvage",
+            Self::ArtifactGc => "artifact.gc",
             // ProjectMutate
             Self::SwarmCreate => "swarm.create",
             Self::SwarmAdd => "swarm.add",
@@ -1153,6 +1241,13 @@ impl DaemonRpcMethod {
             Self::GitBundleCreate => "git.bundle_create",
             Self::GitBundleCleanup => "git.bundle_cleanup",
             Self::AgentSnoozeGrace => "agent.snooze_grace",
+            Self::ArtifactPublish => "artifact.publish",
+            Self::ArtifactPutBegin => "artifact.put_begin",
+            Self::ArtifactPutChunk => "artifact.put_chunk",
+            Self::ArtifactPin => "artifact.pin",
+            Self::ArtifactUnpin => "artifact.unpin",
+            Self::CardPromote => "card.promote",
+            Self::CardCite => "card.cite",
             // ScopedRead
             Self::ProjectList => "project.list",
             Self::ProjectGet => "project.get",
@@ -1181,6 +1276,13 @@ impl DaemonRpcMethod {
             Self::McpTools => "mcp.tools",
             Self::AgentHealth => "agent.health",
             Self::AgentForensics => "agent.forensics",
+            Self::ArtifactStat => "artifact.stat",
+            Self::ArtifactGet => "artifact.get",
+            Self::ArtifactRead => "artifact.read",
+            Self::ArtifactList => "artifact.list",
+            Self::FileStat => "file.stat",
+            Self::FileRead => "file.read",
+            Self::FileDiff => "file.diff",
             // NodeRead
             Self::DaemonPing => "daemon.ping",
             Self::DaemonInfo => "daemon.info",
@@ -1278,6 +1380,7 @@ impl DaemonRpcMethod {
             "agent.nudge" => Some(Self::AgentNudge),
             "agent.unstick" => Some(Self::AgentUnstick),
             "agent.salvage" => Some(Self::AgentSalvage),
+            "artifact.gc" => Some(Self::ArtifactGc),
             // ProjectMutate
             "swarm.create" => Some(Self::SwarmCreate),
             "swarm.add" => Some(Self::SwarmAdd),
@@ -1316,6 +1419,13 @@ impl DaemonRpcMethod {
             "git.bundle_create" => Some(Self::GitBundleCreate),
             "git.bundle_cleanup" => Some(Self::GitBundleCleanup),
             "agent.snooze_grace" => Some(Self::AgentSnoozeGrace),
+            "artifact.publish" => Some(Self::ArtifactPublish),
+            "artifact.put_begin" => Some(Self::ArtifactPutBegin),
+            "artifact.put_chunk" => Some(Self::ArtifactPutChunk),
+            "artifact.pin" => Some(Self::ArtifactPin),
+            "artifact.unpin" => Some(Self::ArtifactUnpin),
+            "card.promote" => Some(Self::CardPromote),
+            "card.cite" => Some(Self::CardCite),
             // ScopedRead
             "project.list" => Some(Self::ProjectList),
             "project.get" => Some(Self::ProjectGet),
@@ -1344,6 +1454,13 @@ impl DaemonRpcMethod {
             "mcp.tools" => Some(Self::McpTools),
             "agent.health" => Some(Self::AgentHealth),
             "agent.forensics" => Some(Self::AgentForensics),
+            "artifact.stat" => Some(Self::ArtifactStat),
+            "artifact.get" => Some(Self::ArtifactGet),
+            "artifact.read" => Some(Self::ArtifactRead),
+            "artifact.list" => Some(Self::ArtifactList),
+            "file.stat" => Some(Self::FileStat),
+            "file.read" => Some(Self::FileRead),
+            "file.diff" => Some(Self::FileDiff),
             // NodeRead
             "daemon.ping" => Some(Self::DaemonPing),
             "daemon.info" => Some(Self::DaemonInfo),
@@ -1440,7 +1557,8 @@ impl DaemonRpcMethod {
             | Self::TelemetryCalibrate
             | Self::AgentNudge
             | Self::AgentUnstick
-            | Self::AgentSalvage => RpcAccessClass::OwnerAdmin,
+            | Self::AgentSalvage
+            | Self::ArtifactGc => RpcAccessClass::OwnerAdmin,
 
             Self::SwarmCreate
             | Self::SwarmAdd
@@ -1478,7 +1596,14 @@ impl DaemonRpcMethod {
             | Self::GitBundleApply
             | Self::GitBundleCreate
             | Self::GitBundleCleanup
-            | Self::AgentSnoozeGrace => RpcAccessClass::ProjectMutate,
+            | Self::AgentSnoozeGrace
+            | Self::ArtifactPublish
+            | Self::ArtifactPutBegin
+            | Self::ArtifactPutChunk
+            | Self::ArtifactPin
+            | Self::ArtifactUnpin
+            | Self::CardPromote
+            | Self::CardCite => RpcAccessClass::ProjectMutate,
 
             Self::ProjectList
             | Self::ProjectGet
@@ -1506,7 +1631,14 @@ impl DaemonRpcMethod {
             | Self::McpServers
             | Self::McpTools
             | Self::AgentHealth
-            | Self::AgentForensics => RpcAccessClass::ScopedRead,
+            | Self::AgentForensics
+            | Self::ArtifactStat
+            | Self::ArtifactGet
+            | Self::ArtifactRead
+            | Self::ArtifactList
+            | Self::FileStat
+            | Self::FileRead
+            | Self::FileDiff => RpcAccessClass::ScopedRead,
 
             Self::DaemonPing
             | Self::DaemonInfo
@@ -1957,8 +2089,8 @@ mod tests {
 
     #[test]
     fn read_only_proxy_method_bijection_serde_and_mutating_rejection() {
-        assert_eq!(ReadOnlyProxyMethod::ALL.len(), 21);
-        assert_eq!(ReadOnlyProxyMethod::ALL_NAMES.len(), 21);
+        assert_eq!(ReadOnlyProxyMethod::ALL.len(), 28);
+        assert_eq!(ReadOnlyProxyMethod::ALL_NAMES.len(), 28);
 
         let mut seen = std::collections::BTreeSet::new();
         for (idx, &method) in ReadOnlyProxyMethod::ALL.iter().enumerate() {
@@ -1995,6 +2127,14 @@ mod tests {
             "swarm.add",
             "swarm.kill",
             "board.post",
+            "artifact.publish",
+            "artifact.put_begin",
+            "artifact.put_chunk",
+            "artifact.pin",
+            "artifact.unpin",
+            "artifact.gc",
+            "card.promote",
+            "card.cite",
             "inbox.approve",
             "inbox.deny",
             "policy.set",
@@ -2016,7 +2156,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 151);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 166);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -2045,9 +2185,9 @@ mod tests {
         }
 
         assert_eq!(counts[&RpcAccessClass::LocalOnly], 28);
-        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 45);
-        assert_eq!(counts[&RpcAccessClass::ProjectMutate], 37);
-        assert_eq!(counts[&RpcAccessClass::ScopedRead], 27);
+        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 46);
+        assert_eq!(counts[&RpcAccessClass::ProjectMutate], 44);
+        assert_eq!(counts[&RpcAccessClass::ScopedRead], 34);
         assert_eq!(counts[&RpcAccessClass::NodeRead], 13);
         assert_eq!(counts[&RpcAccessClass::EventStream], 1);
 

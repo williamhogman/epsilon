@@ -12,13 +12,14 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use epsilon_proto::{
     AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus,
     AssistantPart, BashArgs, BoardMessage, BoardThreadSummary, Card, CardKind, CardLifecycleState,
-    CoreTool, CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
-    GatewayNodeSnapshot, InboxItem, InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot,
-    InboxTier, InboxTierCounts, MemberState, MeshGatewaySnapshot, ModelConfig, PeerId,
-    ProjectRecord, ProjectSlug, PromptMode, ResolvedBoardEntry, SessionEntry, SessionId,
-    SessionMeta, SessionState, SkillRef, StreamChannel, SwarmId, SwarmMember, SwarmRoster,
-    SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult,
-    UserAgentPlacement, UserAgentRecord, ViewImageArgs, WorkspaceMode,
+    CardRefRole, CoreTool, CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EpsilonUri,
+    EventEnvelope, EventScope, FileAnchor, FilePresentationRef, GatewayNodeSnapshot, InboxItem,
+    InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts,
+    MemberState, MeshGatewaySnapshot, ModelConfig, PeerId, ProjectRecord, ProjectSlug, PromptMode,
+    ResolvedBoardEntry, ScopeId, SessionEntry, SessionId, SessionMeta, SessionState, SkillRef,
+    StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
+    TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, UserAgentPlacement,
+    UserAgentRecord, ViewImageArgs, WorkspaceMode, parse_epsilon_uri,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,6 +38,7 @@ pub enum ActiveView {
     SwarmOverlay,
     SessionsOverlay,
     InboxOverlay,
+    ArtifactsOverlay,
 }
 
 /// Discovered `.epsilon/prompts/*.md` template invoked via `/<name>` (ADR 0010).
@@ -236,9 +238,26 @@ pub enum TranscriptItem {
         id: Option<EntryId>,
         reason: Option<String>,
     },
+    CardRef {
+        id: Option<EntryId>,
+        scope_id: ScopeId,
+        card_id: String,
+        role: CardRefRole,
+        tool_call_id: Option<String>,
+        title: Option<String>,
+        media_type: Option<String>,
+        file_count: Option<u32>,
+    },
     Error {
         message: String,
     },
+}
+
+/// External tool invoked for an artifact inside [`ArtifactsOverlayState`] via suspendable `TerminalGuard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalArtifactTool {
+    Pager,
+    Editor,
 }
 
 /// Typed user-intent actions returned by [`AppState::handle_key`] for deterministic testing.
@@ -374,6 +393,15 @@ pub enum TuiAction {
         swarm_id: SwarmId,
         thread_id: Option<String>,
         open_only: bool,
+    },
+    CopyText {
+        text: String,
+        label: String,
+    },
+    OpenArtifactExternal {
+        item: Box<TuiArtifactItem>,
+        tool: ExternalArtifactTool,
+        read_only: bool,
     },
     Quit,
 }
@@ -961,6 +989,266 @@ impl SessionsOverlayState {
     }
 }
 
+/// One numbered artifact or `epsilon://` citation indexed in [`ArtifactsOverlayState`] (`[1]`..`[N]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiArtifactItem {
+    /// 1-based badge number (`[1]`..`[N]`) kept in sync with transcript badges.
+    pub index: usize,
+    pub title: String,
+    pub filename: String,
+    pub uri: String,
+    pub rel_path: Option<String>,
+    pub card_id: Option<String>,
+    pub media_type: String,
+    pub size_bytes: Option<u64>,
+    pub is_snapshot: bool,
+    pub short_sha: Option<String>,
+    pub node_label: Option<String>,
+    pub read_only_cache_path: Option<String>,
+    pub preview_text: Option<String>,
+    pub line_start: Option<u32>,
+    pub line_end: Option<u32>,
+    pub provenance_badge: String,
+}
+
+impl TuiArtifactItem {
+    /// Compute canonical human-readable provenance badge (`local · live`, `orcrist · live`, `snap · 8a3f1c`).
+    pub fn compute_provenance_badge(
+        is_snapshot: bool,
+        node_label: Option<&str>,
+        short_sha: Option<&str>,
+    ) -> String {
+        match (is_snapshot, node_label, short_sha) {
+            (true, Some(node), Some(sha)) => format!("snap · {node} · {sha}"),
+            (true, None, Some(sha)) => format!("snap · {sha}"),
+            (true, Some(node), None) => format!("snap · {node}"),
+            (true, None, None) => "snap".to_owned(),
+            (false, Some(node), _) => format!("{node} · live"),
+            (false, None, _) => "local · live".to_owned(),
+        }
+    }
+
+    /// Returns `true` whenever editing in-place MUST be disallowed (remote peer or immutable snapshot).
+    pub fn is_read_only(&self) -> bool {
+        self.is_snapshot || self.node_label.is_some()
+    }
+
+    /// Explicit read-only honesty banner for remote `[orcrist]` and immutable snapshot items.
+    pub fn read_only_banner(&self) -> Option<String> {
+        if self.is_snapshot {
+            if let Some(node) = &self.node_label {
+                Some(format!("Immutable snapshot from [{node}] (0400)"))
+            } else {
+                Some("Immutable snapshot (0400)".to_owned())
+            }
+        } else {
+            self.node_label
+                .as_ref()
+                .map(|node| format!("Read-only from [{node}] (0400 cache)"))
+        }
+    }
+
+    /// Canonical copyable path respecting remote `[orcrist]` and immutable snapshot honesty rules.
+    pub fn copyable_path(&self) -> String {
+        if self.is_snapshot
+            && let Some(sha) = &self.short_sha
+        {
+            return format!("snapshot:{sha} ({})", self.filename);
+        }
+        if let Some(rel) = &self.rel_path {
+            let suffix = match (self.line_start, self.line_end) {
+                (Some(s), Some(e)) if s == e => format!(":L{s}"),
+                (Some(s), Some(e)) => format!(":L{s}-L{e}"),
+                (Some(s), None) => format!(":L{s}"),
+                _ => String::new(),
+            };
+            if let Some(node) = &self.node_label {
+                format!("{node}:{rel}{suffix}")
+            } else {
+                format!("{rel}{suffix}")
+            }
+        } else if let Some(sha) = &self.short_sha {
+            format!("snapshot:{sha} ({})", self.filename)
+        } else {
+            self.filename.clone()
+        }
+    }
+
+    /// Compact badge label for inline transcript rendering (e.g. `card.rs:444-455` or `report.md · snap`).
+    pub fn compact_badge_label(&self) -> String {
+        let mut label = if !self.filename.is_empty() {
+            self.filename.clone()
+        } else {
+            self.title.clone()
+        };
+        match (self.line_start, self.line_end) {
+            (Some(s), Some(e)) if s == e => label.push_str(&format!(":{s}")),
+            (Some(s), Some(e)) => label.push_str(&format!(":{s}-{e}")),
+            (Some(s), None) => label.push_str(&format!(":{s}")),
+            _ => {}
+        }
+        if self.is_snapshot {
+            label.push_str(" · snap");
+        } else if let Some(node) = &self.node_label {
+            label.push_str(&format!(" · {node}"));
+        }
+        label
+    }
+}
+
+/// Interactive `Ctrl+F` / `/files` / `/open N` artifact & citation browser overlay state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArtifactsOverlayState {
+    pub items: Vec<TuiArtifactItem>,
+    pub selected: usize,
+    pub scroll_offset: usize,
+    pub status_message: Option<String>,
+}
+
+/// Convenience alias matching the presentation specification (`ArtifactsOverlay`).
+pub type ArtifactsOverlay = ArtifactsOverlayState;
+
+impl ArtifactsOverlayState {
+    pub fn selected_item(&self) -> Option<&TuiArtifactItem> {
+        self.items.get(self.selected)
+    }
+
+    pub fn select_prev(&mut self) {
+        let prev = self.selected.saturating_sub(1);
+        if prev != self.selected {
+            self.selected = prev;
+            self.scroll_offset = 0;
+        }
+    }
+
+    pub fn select_next(&mut self) {
+        if !self.items.is_empty() {
+            let next = (self.selected + 1).min(self.items.len() - 1);
+            if next != self.selected {
+                self.selected = next;
+                self.scroll_offset = 0;
+            }
+        }
+    }
+
+    pub fn select_first(&mut self) {
+        if self.selected != 0 {
+            self.selected = 0;
+            self.scroll_offset = 0;
+        }
+    }
+
+    pub fn select_last(&mut self) {
+        if !self.items.is_empty() {
+            let last = self.items.len() - 1;
+            if self.selected != last {
+                self.selected = last;
+                self.scroll_offset = 0;
+            }
+        }
+    }
+
+    pub fn scroll_preview_down(&mut self, lines: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_add(lines);
+    }
+
+    pub fn scroll_preview_up(&mut self, lines: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_sub(lines);
+    }
+
+    pub fn clamp_selection(&mut self) {
+        if self.items.is_empty() {
+            self.selected = 0;
+            self.scroll_offset = 0;
+        } else {
+            self.selected = self.selected.min(self.items.len() - 1);
+        }
+    }
+
+    pub fn renumber(&mut self) {
+        for (i, item) in self.items.iter_mut().enumerate() {
+            item.index = i + 1;
+        }
+        self.clamp_selection();
+    }
+
+    pub fn set_items(&mut self, mut items: Vec<TuiArtifactItem>) {
+        for (i, item) in items.iter_mut().enumerate() {
+            item.index = i + 1;
+        }
+        self.items = items;
+        self.clamp_selection();
+    }
+
+    pub fn select_by_number(&mut self, one_based: usize) -> Result<&TuiArtifactItem, String> {
+        if one_based == 0 || one_based > self.items.len() {
+            if self.items.is_empty() {
+                return Err(format!(
+                    "No artifacts available to open (requested [{one_based}])"
+                ));
+            }
+            return Err(format!(
+                "Artifact [{one_based}] out of range (valid: 1..={})",
+                self.items.len()
+            ));
+        }
+        self.selected = one_based - 1;
+        self.scroll_offset = 0;
+        Ok(&self.items[self.selected])
+    }
+
+    pub fn find_by_uri(&self, canonical_uri: &str) -> Option<&TuiArtifactItem> {
+        self.items.iter().find(|item| item.uri == canonical_uri)
+    }
+
+    pub fn find_by_card_id(&self, card_id: &str) -> Option<&TuiArtifactItem> {
+        self.items
+            .iter()
+            .find(|item| item.card_id.as_deref() == Some(card_id))
+    }
+}
+
+/// Strictly extract RFC 3986 validated `epsilon://` citations from prose or Markdown links.
+///
+/// Zero regex bare-path guessing: every candidate MUST pass [`epsilon_proto::parse_epsilon_uri`].
+pub fn extract_epsilon_uris(text: &str) -> Vec<EpsilonUri> {
+    let mut out = Vec::new();
+    let mut search_from = 0usize;
+
+    while let Some(rel_idx) = text[search_from..].find("epsilon://") {
+        let start = search_from + rel_idx;
+        let tail = &text[start..];
+
+        let mut end_rel = tail.len();
+        for (byte_idx, ch) in tail.char_indices() {
+            if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ')' | ']' | '>' | '"' | '\'' | '`' | ',' | ';' | '<' | '(' | '[' | '{' | '}'
+                )
+            {
+                end_rel = byte_idx;
+                break;
+            }
+        }
+
+        let raw_candidate = &tail[..end_rel];
+        let trimmed = raw_candidate.trim_end_matches('.');
+        if let Ok(parsed) = parse_epsilon_uri(raw_candidate) {
+            out.push(parsed);
+        } else if !trimmed.is_empty()
+            && trimmed.len() != raw_candidate.len()
+            && let Ok(parsed) = parse_epsilon_uri(trimmed)
+        {
+            out.push(parsed);
+        }
+
+        search_from = start + "epsilon://".len();
+    }
+
+    out
+}
+
 /// Thin client view model holding zero authoritative session state (ADR 0010).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppState {
@@ -979,6 +1267,7 @@ pub struct AppState {
     pub swarm_overlay: SwarmOverlayState,
     pub sessions_overlay: SessionsOverlayState,
     pub inbox_overlay: InboxOverlayState,
+    pub artifacts_overlay: ArtifactsOverlayState,
     pub collapsed_tree_nodes: BTreeSet<String>,
     pub active_project: Option<ProjectRecord>,
     pub projects: Vec<ProjectRecord>,
@@ -1033,6 +1322,7 @@ impl AppState {
             swarm_overlay: SwarmOverlayState::default(),
             sessions_overlay: SessionsOverlayState::default(),
             inbox_overlay: InboxOverlayState::default(),
+            artifacts_overlay: ArtifactsOverlayState::default(),
             collapsed_tree_nodes: BTreeSet::new(),
             active_project: None,
             projects: Vec::new(),
@@ -1284,6 +1574,7 @@ impl AppState {
     pub fn apply_cards_list(&mut self, cards: Vec<Card>) {
         self.swarm_overlay.cards = cards.clone();
         self.cards = cards;
+        self.sync_artifacts_from_sources();
         let open = self
             .cards
             .iter()
@@ -1308,6 +1599,7 @@ impl AppState {
             card.kind.summary_text()
         );
         self.selected_card = Some(card);
+        self.sync_artifacts_from_sources();
         self.set_status_message(msg);
     }
 
@@ -1473,6 +1765,7 @@ impl AppState {
         let scope = EventScope::Session(session_id);
         self.last_seq_by_scope.insert(scope, snapshot.last_seq);
         self.transcript_scroll_from_bottom = 0;
+        self.rebuild_artifacts_index();
     }
 
     /// Replace the loaded swarm roster while preserving fold state for the same swarm and
@@ -1781,6 +2074,9 @@ impl AppState {
                 if let Some(TranscriptItem::AssistantTurn(turn)) = self.transcript.get_mut(idx) {
                     turn.text.push_str(&delta);
                 }
+                if delta.contains("epsilon://") {
+                    self.sync_artifacts_from_sources();
+                }
             }
             DaemonEvent::TurnCompleted {
                 session_id,
@@ -1828,6 +2124,7 @@ impl AppState {
                     self.record_usage_once(&entry_id, turn_usage);
                 }
                 self.seen_entry_ids.insert(entry_id);
+                self.sync_artifacts_from_sources();
             }
             DaemonEvent::TurnError {
                 session_id,
@@ -1992,6 +2289,25 @@ impl AppState {
                 self.tree_overlay.rebuild(&self.tree_entries, head);
             }
             DaemonEvent::SnapshotCatchUp { .. } => unreachable!("handled above"),
+            DaemonEvent::CardUpserted { card, .. } => {
+                let card = *card;
+                if let Some(existing) = self.cards.iter_mut().find(|c| c.card_id == card.card_id) {
+                    *existing = card.clone();
+                } else {
+                    self.cards.push(card.clone());
+                }
+                if let Some(existing) = self
+                    .swarm_overlay
+                    .cards
+                    .iter_mut()
+                    .find(|c| c.card_id == card.card_id)
+                {
+                    *existing = card;
+                } else {
+                    self.swarm_overlay.cards.push(card);
+                }
+                self.sync_artifacts_from_sources();
+            }
             DaemonEvent::AgentHealthUpdated { .. }
             | DaemonEvent::ForensicCaptured { .. }
             | DaemonEvent::SubprocessStuckDetected { .. }
@@ -2016,12 +2332,27 @@ impl AppState {
             return vec![TuiAction::Quit];
         }
 
+        // Global Ctrl+F toggle for the File & Artifact Presentation overlay.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F'))
+        {
+            if self.active_view == ActiveView::ArtifactsOverlay {
+                self.active_view = ActiveView::Transcript;
+            } else {
+                self.sync_artifacts_from_sources();
+                self.artifacts_overlay.status_message = None;
+                self.active_view = ActiveView::ArtifactsOverlay;
+            }
+            return Vec::new();
+        }
+
         match self.active_view {
             ActiveView::Transcript => self.handle_transcript_key(key),
             ActiveView::TreeOverlay => self.handle_tree_key(key),
             ActiveView::SwarmOverlay => self.handle_swarm_key(key),
             ActiveView::SessionsOverlay => self.handle_sessions_key(key),
             ActiveView::InboxOverlay => self.handle_inbox_key(key),
+            ActiveView::ArtifactsOverlay => self.handle_artifacts_key(key),
         }
     }
 
@@ -2365,6 +2696,113 @@ impl AppState {
                 } else {
                     Vec::new()
                 }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_artifacts_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.active_view = ActiveView::Transcript;
+                Vec::new()
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.artifacts_overlay.select_prev();
+                Vec::new()
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.artifacts_overlay.select_next();
+                Vec::new()
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.artifacts_overlay.select_first();
+                Vec::new()
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.artifacts_overlay.select_last();
+                Vec::new()
+            }
+            KeyCode::PageDown => {
+                self.artifacts_overlay.scroll_preview_down(10);
+                Vec::new()
+            }
+            KeyCode::Char('J') => {
+                self.artifacts_overlay.scroll_preview_down(5);
+                Vec::new()
+            }
+            KeyCode::PageUp => {
+                self.artifacts_overlay.scroll_preview_up(10);
+                Vec::new()
+            }
+            KeyCode::Char('K') => {
+                self.artifacts_overlay.scroll_preview_up(5);
+                Vec::new()
+            }
+            KeyCode::Char('y') => {
+                let Some(item) = self.artifacts_overlay.selected_item().cloned() else {
+                    self.artifacts_overlay.status_message =
+                        Some("No artifact selected to copy".to_owned());
+                    return Vec::new();
+                };
+                let copy_text = item.copyable_path();
+                let status = format!("Copied: {copy_text}");
+                self.artifacts_overlay.status_message = Some(status.clone());
+                self.set_status_message(status);
+                vec![TuiAction::CopyText {
+                    text: copy_text,
+                    label: format!("[{}] {}", item.index, item.filename),
+                }]
+            }
+            KeyCode::Char('o') => {
+                let Some(item) = self.artifacts_overlay.selected_item().cloned() else {
+                    self.artifacts_overlay.status_message =
+                        Some("No artifact selected to open in $PAGER".to_owned());
+                    return Vec::new();
+                };
+                let read_only = item.is_read_only();
+                let status = if let Some(banner) = item.read_only_banner() {
+                    format!("Opening in $PAGER — {banner}")
+                } else {
+                    format!("Opening {} in $PAGER", item.filename)
+                };
+                self.artifacts_overlay.status_message = Some(status.clone());
+                self.set_status_message(status);
+                vec![TuiAction::OpenArtifactExternal {
+                    item: Box::new(item),
+                    tool: ExternalArtifactTool::Pager,
+                    read_only,
+                }]
+            }
+            KeyCode::Char('e') => {
+                let Some(item) = self.artifacts_overlay.selected_item().cloned() else {
+                    self.artifacts_overlay.status_message =
+                        Some("No artifact selected to open in $EDITOR".to_owned());
+                    return Vec::new();
+                };
+                let read_only = item.is_read_only();
+                let status = if item.is_snapshot {
+                    if let Some(node) = &item.node_label {
+                        format!(
+                            "Immutable snapshot from [{node}] (0400) — opening read-only in $EDITOR"
+                        )
+                    } else {
+                        "Immutable snapshot (0400) — opening read-only in $EDITOR".to_owned()
+                    }
+                } else if let Some(node) = &item.node_label {
+                    format!(
+                        "Read-only [{node}] (0400) — opening read-only cache in $EDITOR (remote file)"
+                    )
+                } else {
+                    format!("Opening {} in $EDITOR", item.filename)
+                };
+                self.artifacts_overlay.status_message = Some(status.clone());
+                self.set_status_message(status);
+                vec![TuiAction::OpenArtifactExternal {
+                    item: Box::new(item),
+                    tool: ExternalArtifactTool::Editor,
+                    read_only,
+                }]
             }
             _ => Vec::new(),
         }
@@ -2775,6 +3213,37 @@ impl AppState {
             "sessions" => {
                 self.active_view = ActiveView::SessionsOverlay;
                 vec![TuiAction::OpenSessions]
+            }
+            "files" => {
+                self.sync_artifacts_from_sources();
+                if self.artifacts_overlay.items.is_empty() {
+                    self.artifacts_overlay.status_message =
+                        Some("No artifacts or epsilon:// citations in this session".to_owned());
+                } else {
+                    self.artifacts_overlay.status_message = None;
+                }
+                self.active_view = ActiveView::ArtifactsOverlay;
+                Vec::new()
+            }
+            "open" => {
+                self.sync_artifacts_from_sources();
+                let parsed_num = arg.trim().parse::<usize>().ok().filter(|&n| n >= 1);
+                let Some(num) = parsed_num else {
+                    self.set_status_message("Usage: /open <N> (1-based artifact number)");
+                    return Vec::new();
+                };
+                match self.artifacts_overlay.select_by_number(num) {
+                    Ok(item) => {
+                        let msg = format!("Opened [{}] {}", item.index, item.title);
+                        self.artifacts_overlay.status_message = Some(msg.clone());
+                        self.set_status_message(msg);
+                        self.active_view = ActiveView::ArtifactsOverlay;
+                    }
+                    Err(err) => {
+                        self.set_status_message(err);
+                    }
+                }
+                Vec::new()
             }
             "board" => {
                 if arg.is_empty() {
@@ -3366,6 +3835,7 @@ impl AppState {
             DaemonEvent::TaskExited { task } => {
                 self.session_matches_or_unassigned(&task.session_id)
             }
+            DaemonEvent::CardUpserted { .. } => true,
             DaemonEvent::SessionStateChanged { session_id, .. } => {
                 self.session_matches_or_unassigned(session_id)
                     || matches!(env_scope, EventScope::Global)
@@ -3625,6 +4095,7 @@ impl AppState {
         for entry in entries {
             self.apply_session_entry(entry);
         }
+        self.rebuild_artifacts_index();
     }
 
     fn apply_session_entry(&mut self, entry: &SessionEntry) {
@@ -3813,7 +4284,218 @@ impl AppState {
                     });
                 }
             }
+            EntryKind::CardRef {
+                scope_id,
+                card_id,
+                role,
+                tool_call_id,
+                title,
+                media_type,
+                file_count,
+            } => {
+                if self.seen_entry_ids.insert(entry.id.clone()) {
+                    self.transcript.push(TranscriptItem::CardRef {
+                        id: Some(entry.id.clone()),
+                        scope_id: scope_id.clone(),
+                        card_id: card_id.clone(),
+                        role: *role,
+                        tool_call_id: tool_call_id.clone(),
+                        title: title.clone(),
+                        media_type: media_type.clone(),
+                        file_count: *file_count,
+                    });
+                    self.sync_artifacts_from_sources();
+                }
+            }
         }
+    }
+
+    /// Rebuild `artifacts_overlay.items` from scratch from current transcript citations,
+    /// `EntryKind::CardRef` pointers, and `CardKind::Artifact` cards (preserving any cached
+    /// preview text or `0400` cache paths already loaded for matching URIs).
+    pub fn rebuild_artifacts_index(&mut self) {
+        let prev_by_uri: BTreeMap<String, (Option<String>, Option<String>)> = self
+            .artifacts_overlay
+            .items
+            .iter()
+            .map(|it| {
+                (
+                    it.uri.clone(),
+                    (it.preview_text.clone(), it.read_only_cache_path.clone()),
+                )
+            })
+            .collect();
+
+        let mut items = self.collect_artifacts_from_sources();
+        for item in &mut items {
+            if let Some((prev_preview, prev_cache)) = prev_by_uri.get(&item.uri) {
+                if item.preview_text.is_none() {
+                    item.preview_text = prev_preview.clone();
+                }
+                if item.read_only_cache_path.is_none() {
+                    item.read_only_cache_path = prev_cache.clone();
+                }
+            }
+        }
+        self.artifacts_overlay.set_items(items);
+    }
+
+    /// Incrementally merge any newly discovered transcript `epsilon://` citations, `CardRef`
+    /// pointers, and `CardKind::Artifact` cards into `artifacts_overlay.items` while preserving
+    /// any existing items and numbering (`[1]`..`[N]`).
+    pub fn sync_artifacts_from_sources(&mut self) {
+        let discovered = self.collect_artifacts_from_sources();
+        for cand in discovered {
+            if let Some(existing) = self
+                .artifacts_overlay
+                .items
+                .iter_mut()
+                .find(|it| it.uri == cand.uri)
+            {
+                merge_artifact_item(existing, cand);
+            } else {
+                self.artifacts_overlay.items.push(cand);
+            }
+        }
+        self.artifacts_overlay.renumber();
+    }
+
+    /// Return numbered inline badge descriptors `(index, compact_label, is_snapshot)` for all
+    /// validated `epsilon://` citations found in `text`, in citation order (deduplicated).
+    pub fn inline_badges_for_text(&self, text: &str) -> Vec<(usize, String, bool)> {
+        let mut seen = BTreeSet::new();
+        let mut badges = Vec::new();
+        for uri in extract_epsilon_uris(text) {
+            let canonical = uri.to_canonical_uri();
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            if let Some(item) = self.artifacts_overlay.find_by_uri(&canonical) {
+                badges.push((item.index, item.compact_badge_label(), item.is_snapshot));
+            } else {
+                let fallback = artifact_item_from_uri(&uri, None);
+                badges.push((
+                    self.artifacts_overlay.items.len() + badges.len() + 1,
+                    fallback.compact_badge_label(),
+                    fallback.is_snapshot,
+                ));
+            }
+        }
+        badges
+    }
+
+    /// Look up the `[index]` badge descriptor for a `CardRef` card ID if indexed.
+    pub fn badge_for_card_id(&self, card_id: &str) -> Option<(usize, String, bool)> {
+        self.artifacts_overlay
+            .find_by_card_id(card_id)
+            .map(|item| (item.index, item.compact_badge_label(), item.is_snapshot))
+    }
+
+    fn collect_artifacts_from_sources(&self) -> Vec<TuiArtifactItem> {
+        let mut items: Vec<TuiArtifactItem> = Vec::new();
+        let mut card_map: BTreeMap<&str, &Card> = BTreeMap::new();
+        for card in &self.cards {
+            if matches!(card.kind, CardKind::Artifact { .. }) {
+                card_map.insert(card.card_id.as_str(), card);
+            }
+        }
+        if let Some(card) = &self.selected_card
+            && matches!(card.kind, CardKind::Artifact { .. })
+        {
+            card_map.insert(card.card_id.as_str(), card);
+        }
+
+        let upsert = |list: &mut Vec<TuiArtifactItem>, cand: TuiArtifactItem| {
+            if let Some(existing) = list.iter_mut().find(|it| it.uri == cand.uri) {
+                merge_artifact_item(existing, cand);
+            } else {
+                list.push(cand);
+            }
+        };
+
+        // 1. Collect from transcript items in chronological order.
+        for item in &self.transcript {
+            match item {
+                TranscriptItem::AssistantTurn(turn) => {
+                    for uri in extract_epsilon_uris(&turn.text) {
+                        let card = match &uri {
+                            EpsilonUri::Artifact { card_id, .. } => {
+                                card_map.get(card_id.as_str()).copied()
+                            }
+                            EpsilonUri::Workspace { .. } => None,
+                        };
+                        upsert(&mut items, artifact_item_from_uri(&uri, card));
+                    }
+                }
+                TranscriptItem::UserMessage { text, .. } => {
+                    for uri in extract_epsilon_uris(text) {
+                        let card = match &uri {
+                            EpsilonUri::Artifact { card_id, .. } => {
+                                card_map.get(card_id.as_str()).copied()
+                            }
+                            EpsilonUri::Workspace { .. } => None,
+                        };
+                        upsert(&mut items, artifact_item_from_uri(&uri, card));
+                    }
+                }
+                TranscriptItem::CardRef {
+                    card_id,
+                    title,
+                    media_type,
+                    ..
+                } => {
+                    if let Some(card) = card_map.get(card_id.as_str()).copied() {
+                        for card_item in artifact_items_from_card(card) {
+                            upsert(&mut items, card_item);
+                        }
+                    } else {
+                        let uri = format!("epsilon://artifact/{card_id}");
+                        let display_title = title.clone().unwrap_or_else(|| card_id.clone());
+                        let media = media_type
+                            .clone()
+                            .unwrap_or_else(|| "application/octet-stream".to_owned());
+                        let provenance =
+                            TuiArtifactItem::compute_provenance_badge(true, None, None);
+                        upsert(
+                            &mut items,
+                            TuiArtifactItem {
+                                index: 0,
+                                title: display_title.clone(),
+                                filename: display_title,
+                                uri,
+                                rel_path: None,
+                                card_id: Some(card_id.clone()),
+                                media_type: media,
+                                size_bytes: None,
+                                is_snapshot: true,
+                                short_sha: None,
+                                node_label: None,
+                                read_only_cache_path: None,
+                                preview_text: None,
+                                line_start: None,
+                                line_end: None,
+                                provenance_badge: provenance,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Collect from board / session `CardKind::Artifact` cards.
+        for card in self.cards.iter().chain(self.selected_card.iter()) {
+            if matches!(card.kind, CardKind::Artifact { .. }) {
+                for card_item in artifact_items_from_card(card) {
+                    upsert(&mut items, card_item);
+                }
+            }
+        }
+
+        for (i, item) in items.iter_mut().enumerate() {
+            item.index = i + 1;
+        }
+        items
     }
 
     fn apply_snapshot_catch_up(&mut self, scope: &EventScope, snapshot: Value) -> bool {
@@ -3886,6 +4568,7 @@ impl AppState {
                     false
                 }
             },
+            EventScope::Scope(_) => false,
         }
     }
 }
@@ -4150,6 +4833,10 @@ fn summarize_entry_label(entry: &SessionEntry) -> String {
         EntryKind::Cancelled { reason } => {
             let suffix = reason.as_deref().unwrap_or("user");
             format!("[cancelled] {suffix}")
+        }
+        EntryKind::CardRef { card_id, title, .. } => {
+            let label = title.as_deref().unwrap_or(card_id.as_str());
+            format!("[artifact] {label}")
         }
     }
 }
@@ -4529,4 +5216,427 @@ fn parse_tui_duration_ms(raw: &str) -> Result<u64, String> {
             "Invalid duration '{raw}' (use e.g. 30m, 1h, 4h, 1d, or off)"
         )),
     }
+}
+
+fn basename_from_rel_path(rel_path: &str) -> String {
+    rel_path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(rel_path)
+        .to_owned()
+}
+
+fn anchor_lines(anchor: Option<&FileAnchor>) -> (Option<u32>, Option<u32>) {
+    match anchor {
+        Some(FileAnchor::LineRange {
+            start_line,
+            end_line,
+            ..
+        }) => (Some(*start_line), Some(*end_line)),
+        _ => (None, None),
+    }
+}
+
+struct ExtractedRefMeta {
+    filename: Option<String>,
+    rel_path: Option<String>,
+    size_bytes: Option<u64>,
+    is_snapshot: bool,
+    short_sha: Option<String>,
+    node_label: Option<String>,
+    line_start: Option<u32>,
+    line_end: Option<u32>,
+    excerpt: Option<String>,
+}
+
+fn extract_ref_metadata(reference: &FilePresentationRef) -> ExtractedRefMeta {
+    match reference {
+        FilePresentationRef::Live(file) => {
+            let (line_start, line_end) = anchor_lines(file.anchor.as_ref());
+            let excerpt = file
+                .snapshot_hint
+                .as_ref()
+                .and_then(|h| h.anchor_excerpt.clone());
+            ExtractedRefMeta {
+                filename: Some(basename_from_rel_path(&file.rel_path)),
+                rel_path: Some(file.rel_path.clone()),
+                size_bytes: None,
+                is_snapshot: false,
+                short_sha: None,
+                node_label: file.node_label.clone(),
+                line_start,
+                line_end,
+                excerpt,
+            }
+        }
+        FilePresentationRef::Artifact(art) => ExtractedRefMeta {
+            filename: Some(art.filename.clone()),
+            rel_path: None,
+            size_bytes: Some(art.size_bytes),
+            is_snapshot: true,
+            short_sha: Some(art.sha256.short_prefix().to_owned()),
+            node_label: None,
+            line_start: None,
+            line_end: None,
+            excerpt: None,
+        },
+        FilePresentationRef::Hybrid { live, snapshot } => {
+            let (line_start, line_end) = anchor_lines(live.anchor.as_ref());
+            let excerpt = live
+                .snapshot_hint
+                .as_ref()
+                .and_then(|h| h.anchor_excerpt.clone());
+            ExtractedRefMeta {
+                filename: Some(snapshot.filename.clone()),
+                rel_path: Some(live.rel_path.clone()),
+                size_bytes: Some(snapshot.size_bytes),
+                is_snapshot: true,
+                short_sha: Some(snapshot.sha256.short_prefix().to_owned()),
+                node_label: live.node_label.clone(),
+                line_start,
+                line_end,
+                excerpt,
+            }
+        }
+    }
+}
+
+fn artifact_item_from_uri(uri: &EpsilonUri, card: Option<&Card>) -> TuiArtifactItem {
+    let canonical = uri.to_canonical_uri();
+    match uri {
+        EpsilonUri::Workspace {
+            rel_path, anchor, ..
+        } => {
+            let (line_start, line_end) = anchor_lines(anchor.as_ref());
+            let filename = basename_from_rel_path(rel_path);
+            let provenance_badge = TuiArtifactItem::compute_provenance_badge(false, None, None);
+            TuiArtifactItem {
+                index: 0,
+                title: filename.clone(),
+                filename,
+                uri: canonical,
+                rel_path: Some(rel_path.clone()),
+                card_id: None,
+                media_type: "text/plain".to_owned(),
+                size_bytes: None,
+                is_snapshot: false,
+                short_sha: None,
+                node_label: None,
+                read_only_cache_path: None,
+                preview_text: None,
+                line_start,
+                line_end,
+                provenance_badge,
+            }
+        }
+        EpsilonUri::Artifact {
+            card_id,
+            item_idx,
+            anchor,
+            ..
+        } => {
+            let (line_start, line_end) = anchor_lines(anchor.as_ref());
+            if let Some(card) = card
+                && let CardKind::Artifact {
+                    title,
+                    media_type,
+                    path,
+                    preview,
+                    reference,
+                    files,
+                    ..
+                } = &card.kind
+            {
+                if let Some(idx) = item_idx
+                    && let Some(presented) = files.get(idx.saturating_sub(1) as usize)
+                {
+                    let meta = extract_ref_metadata(&presented.reference);
+                    let filename = meta.filename.unwrap_or_else(|| presented.title.clone());
+                    let ls = line_start.or(meta.line_start);
+                    let le = line_end.or(meta.line_end);
+                    let provenance_badge = TuiArtifactItem::compute_provenance_badge(
+                        meta.is_snapshot,
+                        meta.node_label.as_deref(),
+                        meta.short_sha.as_deref(),
+                    );
+                    return TuiArtifactItem {
+                        index: 0,
+                        title: presented.title.clone(),
+                        filename,
+                        uri: canonical,
+                        rel_path: meta.rel_path,
+                        card_id: Some(card_id.clone()),
+                        media_type: presented.media_type.clone(),
+                        size_bytes: meta.size_bytes,
+                        is_snapshot: meta.is_snapshot,
+                        short_sha: meta.short_sha,
+                        node_label: meta.node_label,
+                        read_only_cache_path: None,
+                        preview_text: meta.excerpt.or_else(|| presented.description.clone()),
+                        line_start: ls,
+                        line_end: le,
+                        provenance_badge,
+                    };
+                }
+                if let Some(ref_val) = reference {
+                    let meta = extract_ref_metadata(ref_val);
+                    let filename = meta
+                        .filename
+                        .or_else(|| path.as_deref().map(basename_from_rel_path))
+                        .unwrap_or_else(|| title.clone());
+                    let ls = line_start.or(meta.line_start);
+                    let le = line_end.or(meta.line_end);
+                    let provenance_badge = TuiArtifactItem::compute_provenance_badge(
+                        meta.is_snapshot,
+                        meta.node_label.as_deref(),
+                        meta.short_sha.as_deref(),
+                    );
+                    return TuiArtifactItem {
+                        index: 0,
+                        title: title.clone(),
+                        filename,
+                        uri: canonical,
+                        rel_path: meta.rel_path.or_else(|| path.clone()),
+                        card_id: Some(card_id.clone()),
+                        media_type: media_type.clone(),
+                        size_bytes: meta.size_bytes,
+                        is_snapshot: meta.is_snapshot,
+                        short_sha: meta.short_sha,
+                        node_label: meta.node_label,
+                        read_only_cache_path: None,
+                        preview_text: preview.clone().or(meta.excerpt),
+                        line_start: ls,
+                        line_end: le,
+                        provenance_badge,
+                    };
+                }
+                let filename = path
+                    .as_deref()
+                    .map(basename_from_rel_path)
+                    .unwrap_or_else(|| title.clone());
+                let provenance_badge = TuiArtifactItem::compute_provenance_badge(true, None, None);
+                return TuiArtifactItem {
+                    index: 0,
+                    title: title.clone(),
+                    filename,
+                    uri: canonical,
+                    rel_path: path.clone(),
+                    card_id: Some(card_id.clone()),
+                    media_type: media_type.clone(),
+                    size_bytes: None,
+                    is_snapshot: true,
+                    short_sha: None,
+                    node_label: None,
+                    read_only_cache_path: None,
+                    preview_text: preview.clone(),
+                    line_start,
+                    line_end,
+                    provenance_badge,
+                };
+            }
+
+            let label = match item_idx {
+                Some(idx) => format!("{card_id}/{idx}"),
+                None => card_id.clone(),
+            };
+            let provenance_badge = TuiArtifactItem::compute_provenance_badge(true, None, None);
+            TuiArtifactItem {
+                index: 0,
+                title: label.clone(),
+                filename: label,
+                uri: canonical,
+                rel_path: None,
+                card_id: Some(card_id.clone()),
+                media_type: "application/octet-stream".to_owned(),
+                size_bytes: None,
+                is_snapshot: true,
+                short_sha: None,
+                node_label: None,
+                read_only_cache_path: None,
+                preview_text: None,
+                line_start,
+                line_end,
+                provenance_badge,
+            }
+        }
+    }
+}
+
+fn artifact_items_from_card(card: &Card) -> Vec<TuiArtifactItem> {
+    let CardKind::Artifact {
+        title,
+        media_type,
+        path,
+        preview,
+        reference,
+        files,
+        ..
+    } = &card.kind
+    else {
+        return Vec::new();
+    };
+
+    if !files.is_empty() {
+        let mut out = Vec::with_capacity(files.len());
+        for (idx, presented) in files.iter().enumerate() {
+            let one_based = idx + 1;
+            let meta = extract_ref_metadata(&presented.reference);
+            let mut uri = format!("epsilon://artifact/{}/{}", card.card_id, one_based);
+            if let (Some(s), Some(e)) = (meta.line_start, meta.line_end) {
+                if s == e {
+                    uri.push_str(&format!("#L{s}"));
+                } else {
+                    uri.push_str(&format!("#L{s}-L{e}"));
+                }
+            }
+            let filename = meta.filename.unwrap_or_else(|| presented.title.clone());
+            let provenance_badge = TuiArtifactItem::compute_provenance_badge(
+                meta.is_snapshot,
+                meta.node_label.as_deref(),
+                meta.short_sha.as_deref(),
+            );
+            out.push(TuiArtifactItem {
+                index: 0,
+                title: presented.title.clone(),
+                filename,
+                uri,
+                rel_path: meta.rel_path,
+                card_id: Some(card.card_id.clone()),
+                media_type: presented.media_type.clone(),
+                size_bytes: meta.size_bytes,
+                is_snapshot: meta.is_snapshot,
+                short_sha: meta.short_sha,
+                node_label: meta.node_label,
+                read_only_cache_path: None,
+                preview_text: meta
+                    .excerpt
+                    .or_else(|| presented.description.clone())
+                    .or_else(|| if idx == 0 { preview.clone() } else { None }),
+                line_start: meta.line_start,
+                line_end: meta.line_end,
+                provenance_badge,
+            });
+        }
+        return out;
+    }
+
+    let uri = format!("epsilon://artifact/{}", card.card_id);
+    if let Some(ref_val) = reference {
+        let meta = extract_ref_metadata(ref_val);
+        let filename = meta
+            .filename
+            .or_else(|| path.as_deref().map(basename_from_rel_path))
+            .unwrap_or_else(|| title.clone());
+        let provenance_badge = TuiArtifactItem::compute_provenance_badge(
+            meta.is_snapshot,
+            meta.node_label.as_deref(),
+            meta.short_sha.as_deref(),
+        );
+        return vec![TuiArtifactItem {
+            index: 0,
+            title: title.clone(),
+            filename,
+            uri,
+            rel_path: meta.rel_path.or_else(|| path.clone()),
+            card_id: Some(card.card_id.clone()),
+            media_type: media_type.clone(),
+            size_bytes: meta.size_bytes,
+            is_snapshot: meta.is_snapshot,
+            short_sha: meta.short_sha,
+            node_label: meta.node_label,
+            read_only_cache_path: None,
+            preview_text: preview.clone().or(meta.excerpt),
+            line_start: meta.line_start,
+            line_end: meta.line_end,
+            provenance_badge,
+        }];
+    }
+
+    let filename = path
+        .as_deref()
+        .map(basename_from_rel_path)
+        .unwrap_or_else(|| title.clone());
+    let provenance_badge = TuiArtifactItem::compute_provenance_badge(true, None, None);
+    vec![TuiArtifactItem {
+        index: 0,
+        title: title.clone(),
+        filename,
+        uri,
+        rel_path: path.clone(),
+        card_id: Some(card.card_id.clone()),
+        media_type: media_type.clone(),
+        size_bytes: None,
+        is_snapshot: true,
+        short_sha: None,
+        node_label: None,
+        read_only_cache_path: None,
+        preview_text: preview.clone(),
+        line_start: None,
+        line_end: None,
+        provenance_badge,
+    }]
+}
+
+fn merge_artifact_item(existing: &mut TuiArtifactItem, incoming: TuiArtifactItem) {
+    let existing_was_placeholder = existing.short_sha.is_none()
+        && existing.size_bytes.is_none()
+        && existing.rel_path.is_none();
+    let incoming_has_metadata = incoming.rel_path.is_some()
+        || incoming.size_bytes.is_some()
+        || incoming.short_sha.is_some()
+        || incoming.node_label.is_some();
+
+    if existing.title == existing.uri
+        || existing.card_id.as_deref() == Some(existing.title.as_str())
+    {
+        existing.title = incoming.title;
+    }
+    if existing.filename == existing.uri
+        || existing.card_id.as_deref() == Some(existing.filename.as_str())
+    {
+        existing.filename = incoming.filename;
+    }
+    if existing.rel_path.is_none() {
+        existing.rel_path = incoming.rel_path;
+    }
+    if existing.card_id.is_none() {
+        existing.card_id = incoming.card_id;
+    }
+    if existing.media_type == "application/octet-stream"
+        && incoming.media_type != "application/octet-stream"
+    {
+        existing.media_type = incoming.media_type;
+    }
+    if existing.size_bytes.is_none() {
+        existing.size_bytes = incoming.size_bytes;
+    }
+    if existing.short_sha.is_none() {
+        existing.short_sha = incoming.short_sha;
+    }
+    if existing.node_label.is_none() {
+        existing.node_label = incoming.node_label;
+    }
+    if existing.read_only_cache_path.is_none() {
+        existing.read_only_cache_path = incoming.read_only_cache_path;
+    }
+    if existing.preview_text.is_none() {
+        existing.preview_text = incoming.preview_text;
+    }
+    if existing.line_start.is_none() {
+        existing.line_start = incoming.line_start;
+    }
+    if existing.line_end.is_none() {
+        existing.line_end = incoming.line_end;
+    }
+    if existing_was_placeholder && incoming_has_metadata {
+        existing.is_snapshot = incoming.is_snapshot;
+    } else {
+        existing.is_snapshot = existing.is_snapshot || incoming.is_snapshot;
+    }
+    existing.provenance_badge = TuiArtifactItem::compute_provenance_badge(
+        existing.is_snapshot,
+        existing.node_label.as_deref(),
+        existing.short_sha.as_deref(),
+    );
 }

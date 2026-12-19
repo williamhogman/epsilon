@@ -1,7 +1,7 @@
 //! Fail-closed local HTTP + WebSocket server for `epsilon web` (`[D55]`).
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -23,8 +23,14 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tracing::{debug, warn};
 
+use crate::artifacts_http::{
+    COOP_HEADER, CORP_HEADER, PERMISSIONS_POLICY_HEADER, PERMISSIONS_POLICY_MAIN,
+    PreviewTicketStore, handle_artifacts_api_route, handle_files_api_route,
+    handle_preview_listener_request, handle_preview_ticket_route,
+};
 use crate::auth::{
-    CapabilityToken, session_set_cookie_value, validate_ws_origin, verify_request_token,
+    CapabilityToken, HostError, session_set_cookie_value, validate_host_header, validate_ws_origin,
+    verify_request_token,
 };
 use crate::bridge::{bridge_ws_to_daemon, bridge_ws_to_daemon_io};
 use crate::config::{
@@ -86,6 +92,8 @@ struct CachedWasm {
 struct SharedState {
     config: WebServerConfig,
     bound_addr: SocketAddr,
+    preview_addr: SocketAddr,
+    preview_tickets: PreviewTicketStore,
     active_connections: AtomicUsize,
     shutdown_tx: watch::Sender<bool>,
     wasm_cache: StdMutex<Option<CachedWasm>>,
@@ -108,6 +116,7 @@ fn fnv1a_etag(bytes: &[u8]) -> String {
 pub struct WebServerHandle {
     state: Arc<SharedState>,
     accept_task: Option<JoinHandle<()>>,
+    preview_accept_task: Option<JoinHandle<()>>,
 }
 
 impl WebServerHandle {
@@ -119,6 +128,19 @@ impl WebServerHandle {
     /// Actual bound TCP port.
     pub fn port(&self) -> u16 {
         self.state.bound_addr.port()
+    }
+
+    /// Bound TCP port for the isolated `preview.localhost` sandbox listener.
+    pub fn preview_port(&self) -> u16 {
+        self.state.preview_addr.port()
+    }
+
+    /// Isolated origin URL (`http://preview.localhost:<preview_port>`) for Tier-B HTML previews.
+    pub fn preview_origin(&self) -> String {
+        format!(
+            "http://preview.localhost:{}",
+            self.state.preview_addr.port()
+        )
     }
 
     /// Reference to the server's per-launch 256-bit capability token.
@@ -145,10 +167,13 @@ impl WebServerHandle {
         self.state.active_connections.load(Ordering::SeqCst)
     }
 
-    /// Signal graceful shutdown and await the accept loop exit.
+    /// Signal graceful shutdown and await both accept loops exit.
     pub async fn shutdown(mut self) {
         let _ = self.state.shutdown_tx.send(true);
         if let Some(handle) = self.accept_task.take() {
+            let _ = handle.await;
+        }
+        if let Some(handle) = self.preview_accept_task.take() {
             let _ = handle.await;
         }
     }
@@ -158,6 +183,9 @@ impl Drop for WebServerHandle {
     fn drop(&mut self) {
         let _ = self.state.shutdown_tx.send(true);
         if let Some(handle) = self.accept_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.preview_accept_task.take() {
             handle.abort();
         }
     }
@@ -183,7 +211,23 @@ impl WebServer {
                 source,
             })?;
 
+        let preview_bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let preview_listener = TcpListener::bind(preview_bind_addr)
+            .await
+            .map_err(|source| WebServerError::BindFailed {
+                addr: preview_bind_addr,
+                source,
+            })?;
+        let preview_addr =
+            preview_listener
+                .local_addr()
+                .map_err(|source| WebServerError::BindFailed {
+                    addr: preview_bind_addr,
+                    source,
+                })?;
+
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let mut preview_shutdown_rx = shutdown_tx.subscribe();
         let initial_wasm = match &config.wasm_source {
             WasmAssetSource::Embedded(b) if b.len() >= 4 && b[..4] == WASM_MAGIC => {
                 let bytes = Bytes::copy_from_slice(b);
@@ -200,6 +244,8 @@ impl WebServer {
         let state = Arc::new(SharedState {
             config,
             bound_addr,
+            preview_addr,
+            preview_tickets: PreviewTicketStore::default(),
             active_connections: AtomicUsize::new(0),
             shutdown_tx,
             wasm_cache: StdMutex::new(initial_wasm),
@@ -249,24 +295,96 @@ impl WebServer {
             }
         });
 
+        let preview_state = Arc::clone(&state);
+        let preview_accept_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = preview_shutdown_rx.changed() => {
+                        if changed.is_err() || *preview_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accept_res = preview_listener.accept() => {
+                        match accept_res {
+                            Ok((stream, _peer)) => {
+                                let conn_state = Arc::clone(&preview_state);
+                                tokio::spawn(async move {
+                                    let io = TokioIo::new(stream);
+                                    let service = service_fn(move |req| {
+                                        let req_state = Arc::clone(&conn_state);
+                                        async move {
+                                            Ok::<_, Infallible>(
+                                                handle_preview_listener_request(
+                                                    req,
+                                                    &req_state.config,
+                                                    &req_state.preview_tickets,
+                                                    req_state.bound_addr.port(),
+                                                    req_state.preview_addr.port(),
+                                                )
+                                                .await,
+                                            )
+                                        }
+                                    });
+                                    if let Err(err) = http1::Builder::new()
+                                        .serve_connection(io, service)
+                                        .await
+                                    {
+                                        debug!(error = %err, "preview HTTP connection ended");
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "preview TCP accept error");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
         Ok(WebServerHandle {
             state,
             accept_task: Some(accept_task),
+            preview_accept_task: Some(preview_accept_task),
         })
     }
 }
 
 async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full<Bytes>> {
     let port = state.bound_addr.port();
+    let preview_port = Some(state.preview_addr.port());
+
+    // Strict HTTP Host allowlist on ALL routes before dispatch (GAP-4 DNS rebinding defense).
+    if let Err(err) = validate_host_header(req.headers(), port) {
+        warn!(error = %err, "rejected HTTP request due to Host allowlist");
+        return match err {
+            HostError::MissingHost | HostError::MalformedHost => text_response(
+                StatusCode::BAD_REQUEST,
+                "invalid host header",
+                port,
+                preview_port,
+            ),
+            HostError::HostNotAllowed(_) => {
+                text_response(StatusCode::FORBIDDEN, "forbidden host", port, preview_port)
+            }
+        };
+    }
+
     if req.method() != Method::GET {
-        return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed", port);
+        return text_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed",
+            port,
+            preview_port,
+        );
     }
 
     match req.uri().path() {
         "/" => {
             if let Err(err) = verify_request_token(req.headers(), req.uri(), &state.config.token) {
                 debug!(error = %err, "rejected unauthenticated GET /");
-                return unauthorized_response(port);
+                return unauthorized_response(port, preview_port);
             }
             let is_https = request_is_https(&req);
             let mut resp = static_response(
@@ -274,6 +392,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
                 "text/html; charset=utf-8",
                 Bytes::from_static(INDEX_HTML.as_bytes()),
                 port,
+                preview_port,
             );
             let cookie = session_set_cookie_value(&state.config.token, is_https);
             if let Ok(val) = HeaderValue::from_str(&cookie) {
@@ -288,15 +407,25 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
             &state.favicon_ico_etag,
             "public, max-age=86400",
             port,
+            preview_port,
         ),
-        "/favicon.svg" => cacheable_static_response(
-            req.headers(),
-            "image/svg+xml",
-            Bytes::from_static(FAVICON_SVG.as_bytes()),
-            &state.favicon_svg_etag,
-            "public, max-age=86400",
-            port,
-        ),
+        "/favicon.svg" => {
+            // GAP-6: override main WebUI CSP so SVG icon executes strictly inside an opaque sandbox.
+            let mut resp = cacheable_static_response(
+                req.headers(),
+                "image/svg+xml",
+                Bytes::from_static(FAVICON_SVG.as_bytes()),
+                &state.favicon_svg_etag,
+                "public, max-age=86400",
+                port,
+                preview_port,
+            );
+            resp.headers_mut().insert(
+                CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'; sandbox"),
+            );
+            resp
+        }
         "/app.js" => cacheable_static_response(
             req.headers(),
             "application/javascript; charset=utf-8",
@@ -304,6 +433,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
             &state.app_js_etag,
             "no-cache",
             port,
+            preview_port,
         ),
         "/style.css" => cacheable_static_response(
             req.headers(),
@@ -312,10 +442,24 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
             &state.style_css_etag,
             "no-cache",
             port,
+            preview_port,
         ),
-        "/epsilon_web_ui.wasm" => handle_wasm_asset(req.headers(), &state, port).await,
+        "/epsilon_web_ui.wasm" => {
+            handle_wasm_asset(req.headers(), &state, port, preview_port).await
+        }
         "/ws" => handle_ws_upgrade(req, state).await,
-        _ => text_response(StatusCode::NOT_FOUND, "not found", port),
+        "/api/files" => handle_files_api_route(&req, &state.config).await,
+        "/api/preview-ticket" => handle_preview_ticket_route(
+            &req,
+            &state.config,
+            &state.preview_tickets,
+            state.preview_addr.port(),
+            |headers| apply_security_headers(headers, port, preview_port),
+        ),
+        path if path.starts_with("/api/artifacts/") => {
+            handle_artifacts_api_route(&req, &state.config, port).await
+        }
+        _ => text_response(StatusCode::NOT_FOUND, "not found", port, preview_port),
     }
 }
 
@@ -353,6 +497,7 @@ fn cacheable_static_response(
     etag: &str,
     cache_control: &'static str,
     port: u16,
+    preview_port: Option<u16>,
 ) -> Response<Full<Bytes>> {
     let not_modified = if_none_match_matches(req_headers, etag);
     let mut resp = if not_modified {
@@ -367,7 +512,7 @@ fn cacheable_static_response(
         r
     };
     let headers = resp.headers_mut();
-    apply_security_headers(headers, port);
+    apply_security_headers(headers, port, preview_port);
     headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
     if let Ok(val) = HeaderValue::from_str(etag) {
         headers.insert(ETAG, val);
@@ -379,6 +524,7 @@ async fn handle_wasm_asset(
     req_headers: &http::HeaderMap,
     state: &SharedState,
     port: u16,
+    preview_port: Option<u16>,
 ) -> Response<Full<Bytes>> {
     let cached: Option<CachedWasm> = match &state.config.wasm_source {
         WasmAssetSource::Embedded(_) => state
@@ -439,11 +585,13 @@ async fn handle_wasm_asset(
             &entry.etag,
             "no-cache",
             port,
+            preview_port,
         ),
         None => text_response(
             StatusCode::SERVICE_UNAVAILABLE,
             WASM_MISSING_DIAGNOSTIC,
             port,
+            preview_port,
         ),
     }
 }
@@ -453,12 +601,13 @@ async fn handle_ws_upgrade(
     state: Arc<SharedState>,
 ) -> Response<Full<Bytes>> {
     let port = state.bound_addr.port();
+    let preview_port = Some(state.preview_addr.port());
 
     // 1. Fail-closed capability token check (Bearer, ?token=, or HttpOnly session cookie)
     //    BEFORE upgrade or daemon connect!
     if let Err(err) = verify_request_token(req.headers(), req.uri(), &state.config.token) {
         debug!(error = %err, "rejected unauthenticated WS upgrade");
-        return unauthorized_response(port);
+        return unauthorized_response(port, preview_port);
     }
 
     // 2. Strict CSWSH Origin validation BEFORE upgrade or daemon connect!
@@ -466,7 +615,12 @@ async fn handle_ws_upgrade(
     //    attach cookies automatically on WebSocket upgrades.
     if let Err(err) = validate_ws_origin(req.headers(), port) {
         warn!(error = %err, "rejected WebSocket upgrade due to Origin policy");
-        return text_response(StatusCode::FORBIDDEN, "forbidden origin", port);
+        return text_response(
+            StatusCode::FORBIDDEN,
+            "forbidden origin",
+            port,
+            preview_port,
+        );
     }
 
     // 3. Validate RFC 6455 WebSocket upgrade headers.
@@ -495,7 +649,12 @@ async fn handle_ws_upgrade(
         .filter(|k| !k.is_empty())
         .map(str::to_owned)
     else {
-        return text_response(StatusCode::BAD_REQUEST, "missing Sec-WebSocket-Key", port);
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "missing Sec-WebSocket-Key",
+            port,
+            preview_port,
+        );
     };
 
     if !upgrade_ok || !connection_ok || !version_ok {
@@ -503,6 +662,7 @@ async fn handle_ws_upgrade(
             StatusCode::BAD_REQUEST,
             "invalid WebSocket upgrade headers",
             port,
+            preview_port,
         );
     }
 
@@ -525,6 +685,7 @@ async fn handle_ws_upgrade(
                     StatusCode::BAD_GATEWAY,
                     "epsilon daemon stream unavailable",
                     port,
+                    preview_port,
                 );
             }
         }
@@ -541,6 +702,7 @@ async fn handle_ws_upgrade(
                     StatusCode::BAD_GATEWAY,
                     "epsilon daemon socket unavailable",
                     port,
+                    preview_port,
                 );
             }
         }
@@ -594,7 +756,7 @@ async fn handle_ws_upgrade(
     if let Ok(val) = HeaderValue::from_str(&accept_key) {
         headers.insert(SEC_WEBSOCKET_ACCEPT, val);
     }
-    apply_security_headers(headers, port);
+    apply_security_headers(headers, port, preview_port);
     resp
 }
 
@@ -606,19 +768,25 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-fn unauthorized_response(port: u16) -> Response<Full<Bytes>> {
-    let mut resp = text_response(StatusCode::UNAUTHORIZED, "unauthorized", port);
+fn unauthorized_response(port: u16, preview_port: Option<u16>) -> Response<Full<Bytes>> {
+    let mut resp = text_response(StatusCode::UNAUTHORIZED, "unauthorized", port, preview_port);
     resp.headers_mut()
         .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     resp
 }
 
-fn text_response(status: StatusCode, body: &'static str, port: u16) -> Response<Full<Bytes>> {
+fn text_response(
+    status: StatusCode,
+    body: &'static str,
+    port: u16,
+    preview_port: Option<u16>,
+) -> Response<Full<Bytes>> {
     static_response(
         status,
         "text/plain; charset=utf-8",
         Bytes::from_static(body.as_bytes()),
         port,
+        preview_port,
     )
 }
 
@@ -627,22 +795,33 @@ fn static_response(
     content_type: &'static str,
     body: Bytes,
     port: u16,
+    preview_port: Option<u16>,
 ) -> Response<Full<Bytes>> {
     let mut resp = Response::new(Full::new(body));
     *resp.status_mut() = status;
     let headers = resp.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    apply_security_headers(headers, port);
+    apply_security_headers(headers, port, preview_port);
     resp
 }
 
-fn apply_security_headers(headers: &mut http::HeaderMap, port: u16) {
+fn apply_security_headers(headers: &mut http::HeaderMap, port: u16, preview_port: Option<u16>) {
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(COOP_HEADER, HeaderValue::from_static("same-origin"));
+    headers.insert(CORP_HEADER, HeaderValue::from_static("same-origin"));
+    headers.insert(
+        PERMISSIONS_POLICY_HEADER,
+        HeaderValue::from_static(PERMISSIONS_POLICY_MAIN),
+    );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let frame_src = match preview_port {
+        Some(p) => format!("'self' http://preview.localhost:{p}"),
+        None => "'self'".to_owned(),
+    };
     let csp = format!(
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}; object-src 'none'; frame-ancestors 'none'"
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}; frame-src {frame_src}; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     );
     if let Ok(val) = HeaderValue::from_str(&csp) {
         headers.insert(CONTENT_SECURITY_POLICY, val);

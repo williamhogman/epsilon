@@ -5,6 +5,7 @@
 
 use epsilon_proto::{
     InboxTier, MemberState, PromptMode, SessionState, SystemNoticeKind, WorkspaceMode,
+    is_forbidden_bidi_or_invisible,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -14,7 +15,7 @@ use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap}
 
 use crate::state::{
     ActiveView, AppState, AssistantTurnItem, BashBlockItem, ImageMarkerItem, SwarmBoardTab,
-    TranscriptItem, member_state_label, session_state_label, thinking_level_label,
+    TranscriptItem, TuiArtifactItem, member_state_label, session_state_label, thinking_level_label,
 };
 use crate::transport::ConnectionStatus;
 
@@ -90,6 +91,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         ActiveView::SwarmOverlay => render_swarm_overlay(frame, area, state),
         ActiveView::SessionsOverlay => render_sessions_overlay(frame, area, state),
         ActiveView::InboxOverlay => render_inbox_overlay(frame, area, state),
+        ActiveView::ArtifactsOverlay => render_artifacts_overlay(frame, area, state),
     }
 }
 
@@ -186,7 +188,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             if idx > 0 {
                 lines.push(Line::default());
             }
-            push_transcript_item_lines(&mut lines, item);
+            push_transcript_item_lines(&mut lines, item, state);
         }
     }
 
@@ -204,7 +206,11 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(paragraph, area);
 }
 
-fn push_transcript_item_lines(lines: &mut Vec<Line<'static>>, item: &TranscriptItem) {
+fn push_transcript_item_lines(
+    lines: &mut Vec<Line<'static>>,
+    item: &TranscriptItem,
+    state: &AppState,
+) {
     match item {
         TranscriptItem::UserMessage { text, mode, .. } => {
             let mode_tag = match mode {
@@ -241,8 +247,63 @@ fn push_transcript_item_lines(lines: &mut Vec<Line<'static>>, item: &TranscriptI
                 ));
                 lines.push(Line::from(spans));
             }
+            push_inline_artifact_badges_line(lines, &state.inline_badges_for_text(text));
         }
-        TranscriptItem::AssistantTurn(turn) => push_assistant_turn_lines(lines, turn),
+        TranscriptItem::AssistantTurn(turn) => {
+            push_assistant_turn_lines(lines, turn);
+            push_inline_artifact_badges_line(lines, &state.inline_badges_for_text(&turn.text));
+        }
+        TranscriptItem::CardRef {
+            card_id,
+            title,
+            file_count,
+            ..
+        } => {
+            let count_suffix = match file_count {
+                Some(n) if *n > 1 => format!(" ({n} files)"),
+                _ => String::new(),
+            };
+            if let Some((index, label, is_snapshot)) = state.badge_for_card_id(card_id) {
+                let clean_label = sanitize_tui_single_line(&label);
+                let badge_color = if is_snapshot {
+                    Color::Yellow
+                } else {
+                    Color::Cyan
+                };
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("[{index}] "),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{clean_label}{count_suffix}"),
+                        Style::default().fg(badge_color),
+                    ),
+                    Span::styled("  [Ctrl+F]", Style::default().fg(Color::DarkGray)),
+                ]));
+            } else {
+                let clean_card_id = sanitize_tui_single_line(card_id);
+                let raw_title = title.as_deref().unwrap_or(card_id.as_str());
+                let clean_title = sanitize_tui_single_line(raw_title);
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("[{clean_card_id}] "),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{clean_title} · snap{count_suffix}"),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                    Span::styled("  [Ctrl+F]", Style::default().fg(Color::DarkGray)),
+                ]));
+            }
+        }
         TranscriptItem::BashBlock(block) => push_bash_block_lines(lines, block),
         TranscriptItem::ImageAttachment(img) => push_image_marker_lines(lines, img),
         TranscriptItem::SystemNotice {
@@ -1550,6 +1611,507 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         width,
         height,
     }
+}
+
+fn push_inline_artifact_badges_line(
+    lines: &mut Vec<Line<'static>>,
+    badges: &[(usize, String, bool)],
+) {
+    if badges.is_empty() {
+        return;
+    }
+    let mut spans: Vec<Span<'static>> = vec![Span::raw("  ")];
+    for (idx, (num, label, is_snapshot)) in badges.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let clean = sanitize_tui_single_line(label);
+        let label_color = if *is_snapshot {
+            Color::Yellow
+        } else {
+            Color::Gray
+        };
+        spans.push(Span::styled(
+            format!("[{num}]"),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(clean, Style::default().fg(label_color)));
+    }
+    lines.push(Line::from(spans));
+}
+
+/// Strip ANSI/VT escape sequences (CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC, C1 CSI/OSC),
+/// Unicode BiDi/invisible spoofing controls, and non-printable control characters
+/// (preserving only `\n` and `\t`).
+pub fn sanitize_tui_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => {
+                // Skip ANSI / VT escape sequences completely.
+                match chars.peek().copied() {
+                    Some('[') => {
+                        // CSI: ESC '[' params (0x30..=0x3F) intermediates (0x20..=0x2F) final (0x40..=0x7E)
+                        chars.next();
+                        for next in chars.by_ref() {
+                            if ('\x40'..='\x7e').contains(&next) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
+                        // OSC / DCS / SOS / PM / APC: terminated by BEL (\x07) or ST (ESC '\\').
+                        chars.next();
+                        while let Some(next) = chars.next() {
+                            if next == '\x07' {
+                                break;
+                            }
+                            if next == '\x1b' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    Some(next) if ('\x20'..='\x2f').contains(&next) => {
+                        // nF escape sequence: intermediate bytes (0x20..=0x2F) + final byte (0x30..=0x7E).
+                        chars.next();
+                        for ch in chars.by_ref() {
+                            if ('\x30'..='\x7e').contains(&ch) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(next) if ('\x30'..='\x7e').contains(&next) => {
+                        // 2-byte escape sequence (e.g., ESC c, ESC 7, ESC =).
+                        chars.next();
+                    }
+                    _ => {}
+                }
+            }
+            '\u{009B}' => {
+                // 8-bit C1 CSI
+                for next in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            '\u{009D}' | '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => {
+                // 8-bit C1 OSC / DCS / SOS / PM / APC terminated by C1 ST (\u{009C}), BEL, or ESC '\\'.
+                while let Some(next) = chars.next() {
+                    if next == '\u{009C}' || next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            '\r' => {
+                // Normalize CRLF -> LF; drop lone CR.
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    out.push('\n');
+                }
+            }
+            '\n' | '\t' => out.push(c),
+            ch if is_forbidden_bidi_or_invisible(ch) => {}
+            ch if ch.is_control() => {}
+            ch => out.push(ch),
+        }
+    }
+
+    out
+}
+
+fn sanitize_tui_single_line(raw: &str) -> String {
+    sanitize_tui_text(raw)
+        .chars()
+        .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+        .collect()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_artifacts_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let popup = if area.width <= 30 || area.height <= 10 {
+        area
+    } else {
+        centered_rect(92, 86, area)
+    };
+    if popup.width == 0 || popup.height == 0 {
+        return;
+    }
+
+    frame.render_widget(Clear, popup);
+
+    let overlay = &state.artifacts_overlay;
+    let title = truncate_chars(
+        &format!(" Artifacts ({}) · Ctrl+F / q:close ", overlay.items.len()),
+        popup.width.saturating_sub(2) as usize,
+    );
+    let outer = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let has_footer = inner.height >= 3;
+    let (main_area, footer_area) = if has_footer {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        (split[0], Some(split[1]))
+    } else {
+        (inner, None)
+    };
+
+    let (list_area, preview_area) = if main_area.width >= 60 {
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+            .split(main_area);
+        (split[0], split[1])
+    } else if main_area.height >= 4 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .split(main_area);
+        (split[0], split[1])
+    } else {
+        (main_area, Rect::default())
+    };
+
+    render_artifacts_list_pane(frame, list_area, overlay);
+    if preview_area.width > 0 && preview_area.height > 0 {
+        render_artifacts_preview_pane(frame, preview_area, overlay);
+    }
+
+    if let Some(footer) = footer_area
+        && footer.width > 0
+        && footer.height > 0
+    {
+        let footer_text = if let Some(msg) = &overlay.status_message {
+            truncate_chars(&sanitize_tui_single_line(msg), footer.width as usize)
+        } else {
+            truncate_chars(
+                "j/k:nav  g/G:ends  J/K:scroll  o:$PAGER  e:$EDITOR  y:copy  q:close",
+                footer.width as usize,
+            )
+        };
+        let footer_style = if overlay.status_message.is_some() {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(footer_text, footer_style))),
+            footer,
+        );
+    }
+}
+
+fn render_artifacts_list_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    overlay: &crate::state::ArtifactsOverlayState,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let block = Block::default()
+        .title(truncate_chars(
+            " List ",
+            area.width.saturating_sub(2) as usize,
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let inner = if area.width >= 3 && area.height >= 3 {
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        area
+    };
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if overlay.items.is_empty() {
+        let msg = truncate_chars(
+            "No artifacts or epsilon:// citations yet.",
+            inner.width as usize,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                msg,
+                Style::default().fg(Color::DarkGray),
+            ))),
+            inner,
+        );
+        return;
+    }
+
+    let rows_per_item = if inner.height >= 4 { 2usize } else { 1usize };
+    let visible_items = ((inner.height as usize) / rows_per_item).max(1);
+    let max_start = overlay.items.len().saturating_sub(visible_items);
+    let start = overlay
+        .selected
+        .saturating_sub(visible_items.saturating_sub(1))
+        .min(max_start);
+    let end = (start + visible_items).min(overlay.items.len());
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity((end - start) * rows_per_item);
+    for (idx, item) in overlay.items[start..end].iter().enumerate() {
+        let abs_idx = start + idx;
+        let is_selected = abs_idx == overlay.selected;
+        let prefix = if is_selected { "> " } else { "  " };
+        let clean_title = sanitize_tui_single_line(&item.title);
+        let line_suffix = match (item.line_start, item.line_end) {
+            (Some(s), Some(e)) if s == e => format!(":{s}"),
+            (Some(s), Some(e)) => format!(":{s}-{e}"),
+            (Some(s), None) => format!(":{s}"),
+            _ => String::new(),
+        };
+        let row1 = truncate_chars(
+            &format!("{prefix}[{}] {clean_title}{line_suffix}", item.index),
+            inner.width as usize,
+        );
+        let row1_style = if is_selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(Span::styled(row1, row1_style)));
+
+        if rows_per_item == 2 {
+            let clean_badge = sanitize_tui_single_line(&item.provenance_badge);
+            let size_part = item
+                .size_bytes
+                .map(|b| format!(" · {}", format_byte_size(b)))
+                .unwrap_or_default();
+            let row2 = truncate_chars(
+                &format!("    [{clean_badge}]{size_part}"),
+                inner.width as usize,
+            );
+            let badge_color = if item.is_snapshot {
+                Color::Yellow
+            } else if item.node_label.is_some() {
+                Color::Magenta
+            } else {
+                Color::Green
+            };
+            lines.push(Line::from(Span::styled(
+                row2,
+                Style::default().fg(badge_color),
+            )));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+fn render_artifacts_preview_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    overlay: &crate::state::ArtifactsOverlayState,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let Some(item) = overlay.selected_item() else {
+        let block = Block::default()
+            .title(truncate_chars(
+                " Preview ",
+                area.width.saturating_sub(2) as usize,
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray));
+        frame.render_widget(block, area);
+        return;
+    };
+
+    let clean_filename = sanitize_tui_single_line(&item.filename);
+    let block = Block::default()
+        .title(truncate_chars(
+            &format!(" Preview: {clean_filename} "),
+            area.width.saturating_sub(2) as usize,
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let inner = if area.width >= 3 && area.height >= 3 {
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        area
+    };
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let ro_banner = item.read_only_banner();
+    let show_meta = inner.height >= 3;
+    let show_ro_banner = ro_banner.is_some() && inner.height >= 2;
+
+    let mut constraints = Vec::with_capacity(3);
+    if show_meta {
+        constraints.push(Constraint::Length(1));
+    }
+    if show_ro_banner {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Min(0));
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(inner);
+
+    let mut cidx = 0usize;
+    if show_meta {
+        let meta_line = build_preview_meta_line(item, inner.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                meta_line,
+                Style::default().fg(Color::DarkGray),
+            ))),
+            chunks[cidx],
+        );
+        cidx += 1;
+    }
+
+    if let Some(banner) = ro_banner
+        && show_ro_banner
+    {
+        let clean_banner = sanitize_tui_single_line(&banner);
+        let cache_suffix = item
+            .read_only_cache_path
+            .as_deref()
+            .map(|p| format!(" · {}", sanitize_tui_single_line(p)))
+            .unwrap_or_default();
+        let full_banner = truncate_chars(
+            &format!(" {clean_banner}{cache_suffix} "),
+            inner.width as usize,
+        );
+        let style = Style::default()
+            .fg(Color::Black)
+            .bg(Color::Yellow)
+            .add_modifier(Modifier::BOLD);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(full_banner, style))).style(style),
+            chunks[cidx],
+        );
+        cidx += 1;
+    }
+
+    let body_area = chunks[cidx];
+    if body_area.width == 0 || body_area.height == 0 {
+        return;
+    }
+
+    let mut body_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(raw_preview) = &item.preview_text {
+        let sanitized = sanitize_tui_text(raw_preview).replace('\t', "    ");
+        let start_line = item.line_start.unwrap_or(1);
+        for (offset, text_line) in sanitized.split('\n').enumerate() {
+            let line_no = start_line.saturating_add(offset as u32);
+            body_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{line_no:>4}│ "),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::raw(text_line.to_owned()),
+            ]));
+        }
+    } else {
+        let clean_uri = sanitize_tui_single_line(&item.uri);
+        body_lines.push(Line::from(Span::styled(
+            format!("URI:  {clean_uri}"),
+            Style::default().fg(Color::Cyan),
+        )));
+        body_lines.push(Line::from(Span::styled(
+            format!("Path: {}", sanitize_tui_single_line(&item.copyable_path())),
+            Style::default().fg(Color::Gray),
+        )));
+        body_lines.push(Line::from(Span::styled(
+            "Press 'o' for $PAGER, 'e' for $EDITOR, or 'y' to copy path.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    let total_lines = body_lines.len();
+    let viewport = body_area.height as usize;
+    let max_scroll = total_lines.saturating_sub(viewport);
+    let scroll_y = overlay.scroll_offset.min(max_scroll).min(u16::MAX as usize) as u16;
+
+    frame.render_widget(
+        Paragraph::new(Text::from(body_lines))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll_y, 0)),
+        body_area,
+    );
+}
+
+fn build_preview_meta_line(item: &TuiArtifactItem, width: usize) -> String {
+    let badge = sanitize_tui_single_line(&item.provenance_badge);
+    let media = sanitize_tui_single_line(&item.media_type);
+    let size = item
+        .size_bytes
+        .map(|b| format!(" · {}", format_byte_size(b)))
+        .unwrap_or_default();
+    truncate_chars(&format!("[{badge}] · {media}{size}"), width)
 }
 
 fn format_server_tool_badges(model: &epsilon_proto::ModelConfig) -> String {

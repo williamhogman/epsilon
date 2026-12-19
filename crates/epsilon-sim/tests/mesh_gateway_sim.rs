@@ -51,8 +51,15 @@ fn rpc_proxy_read_only_allowlist_and_signed_wire_verification() {
         "task.status",
         "inbox.list",
         "telemetry.status",
+        "artifact.stat",
+        "artifact.get",
+        "artifact.read",
+        "artifact.list",
+        "file.stat",
+        "file.read",
+        "file.diff",
     ];
-    assert_eq!(ReadOnlyProxyMethod::ALL.len(), 21);
+    assert_eq!(ReadOnlyProxyMethod::ALL.len(), 28);
     assert_eq!(RPC_PROXY_READ_ONLY_METHODS, ReadOnlyProxyMethod::ALL_NAMES);
     assert_eq!(RPC_PROXY_READ_ONLY_METHODS, &expected_allowed);
     for &variant in ReadOnlyProxyMethod::ALL {
@@ -205,6 +212,20 @@ fn rpc_proxy_read_only_allowlist_and_signed_wire_verification() {
             }
             ReadOnlyProxyMethod::TaskStatus => json!({ "task_id": "task-1" }),
             ReadOnlyProxyMethod::TelemetryStatus => json!({ "project": "proj-a" }),
+            ReadOnlyProxyMethod::ArtifactStat
+            | ReadOnlyProxyMethod::ArtifactGet
+            | ReadOnlyProxyMethod::ArtifactRead => json!({
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }),
+            ReadOnlyProxyMethod::ArtifactList => json!({}),
+            ReadOnlyProxyMethod::FileStat
+            | ReadOnlyProxyMethod::FileRead
+            | ReadOnlyProxyMethod::FileDiff => json!({
+                "file": {
+                    "root": { "root_kind": "project", "slug": "proj-a" },
+                    "rel_path": "README.md"
+                }
+            }),
         };
         let req = sign_rpc_proxy_request(
             RpcProxyRequest {

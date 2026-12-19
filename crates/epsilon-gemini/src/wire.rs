@@ -1228,6 +1228,7 @@ mod tests {
                 mime_type: "image/png".to_owned(),
                 base64_data: "iVBORw0KGgo=".to_owned(),
                 path: Some("shot.png".to_owned()),
+                artifact_sha256: None,
             }),
         });
         let with_image_json = serde_json::to_value(&with_image).expect("serialize with image");
@@ -1283,11 +1284,13 @@ mod tests {
             mime_type: "image/png".to_owned(),
             base64_data: "QUFBQQ==".to_owned(),
             path: Some("a.png".to_owned()),
+            artifact_sha256: None,
         };
         let img_b = epsilon_proto::ImageAttachment {
             mime_type: "image/webp".to_owned(),
             base64_data: "QkJCQg==".to_owned(),
             path: Some("b.webp".to_owned()),
+            artifact_sha256: None,
         };
         let req = ModelRequest {
             model: ModelConfig::new("gemini-4-neon"),

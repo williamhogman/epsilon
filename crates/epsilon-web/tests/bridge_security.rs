@@ -851,8 +851,8 @@ async fn csp_allows_inline_data_images_while_preserving_strict_directives_and_of
     .await;
     assert_eq!(status, 200);
     assert!(
-        headers.contains("default-src 'self'"),
-        "missing default-src 'self' in CSP: {headers}"
+        headers.contains("default-src 'none'"),
+        "missing hardened default-src 'none' in CSP: {headers}"
     );
     assert!(
         headers.contains("script-src 'self' 'wasm-unsafe-eval'"),
@@ -863,8 +863,12 @@ async fn csp_allows_inline_data_images_while_preserving_strict_directives_and_of
         "missing strict style-src 'self' in CSP: {headers}"
     );
     assert!(
-        headers.contains("img-src 'self' data:"),
-        "missing img-src 'self' data: in CSP for view_image previews: {headers}"
+        headers.contains("img-src 'self' data: blob:"),
+        "missing img-src 'self' data: blob: in CSP for image previews: {headers}"
+    );
+    assert!(
+        headers.contains("font-src 'self'"),
+        "missing font-src 'self' in CSP: {headers}"
     );
     assert!(
         headers.contains(&format!(
@@ -877,8 +881,28 @@ async fn csp_allows_inline_data_images_while_preserving_strict_directives_and_of
         "missing object-src 'none' in CSP: {headers}"
     );
     assert!(
+        headers.contains("base-uri 'none'"),
+        "missing base-uri 'none' in CSP: {headers}"
+    );
+    assert!(
+        headers.contains("form-action 'none'"),
+        "missing form-action 'none' in CSP: {headers}"
+    );
+    assert!(
         headers.contains("frame-ancestors 'none'"),
         "missing frame-ancestors 'none' in CSP: {headers}"
+    );
+    assert!(
+        headers.contains("cross-origin-opener-policy: same-origin"),
+        "missing COOP header: {headers}"
+    );
+    assert!(
+        headers.contains("cross-origin-resource-policy: same-origin"),
+        "missing CORP header: {headers}"
+    );
+    assert!(
+        headers.contains("permissions-policy: camera=()"),
+        "missing Permissions-Policy header: {headers}"
     );
 
     let (css_status, _, css_body) = http_get(server.addr(), "/style.css", &[]).await;
@@ -1422,6 +1446,11 @@ async fn favicon_routes_and_wasm_etag_caching_return_expected_status_and_headers
     assert_eq!(
         find_header(&svg_headers, "cache-control"),
         Some("public, max-age=86400")
+    );
+    assert_eq!(
+        find_header(&svg_headers, "content-security-policy"),
+        Some("default-src 'none'; sandbox"),
+        "GAP-6: /favicon.svg MUST override main WebUI CSP with sandbox"
     );
     assert!(String::from_utf8_lossy(&svg_body).contains("<svg"));
 

@@ -165,7 +165,7 @@ pub fn project_inbox(input: InboxProjectionInput) -> InboxProjectionSnapshot {
 
     // 2. First-class Board Cards (`CardKind::*`), skipping any `CardKind::Approval` already
     //    covered by an authoritative `ApprovalRecord`.
-    let mut deduped_cards: BTreeMap<(SwarmId, String), &Card> = BTreeMap::new();
+    let mut deduped_cards: BTreeMap<(String, String), &Card> = BTreeMap::new();
     for card in &input.cards {
         if let CardKind::Approval {
             approval_id,
@@ -178,7 +178,7 @@ pub fn project_inbox(input: InboxProjectionInput) -> InboxProjectionSnapshot {
         {
             continue;
         }
-        let key = (card.swarm_id.clone(), card.card_id.clone());
+        let key = (card.effective_scope_id().to_owned(), card.card_id.clone());
         deduped_cards
             .entry(key)
             .and_modify(|existing| {
@@ -190,7 +190,9 @@ pub fn project_inbox(input: InboxProjectionInput) -> InboxProjectionSnapshot {
     }
 
     for card in deduped_cards.into_values() {
-        let mut item = project_card(card, &input);
+        let Some(mut item) = project_card(card, &input) else {
+            continue;
+        };
         apply_triage_to_item(&mut item, &triage_map, input.now_ms);
         items.push(item);
     }
@@ -639,7 +641,7 @@ fn project_approval_record(
     }
 }
 
-fn project_card(card: &Card, input: &InboxProjectionInput) -> InboxProjectionItem {
+fn project_card(card: &Card, input: &InboxProjectionInput) -> Option<InboxProjectionItem> {
     let effective_expires = match &card.kind {
         CardKind::Approval { expires_at_ms, .. } => Some(
             card.expires_at_ms
@@ -655,6 +657,15 @@ fn project_card(card: &Card, input: &InboxProjectionInput) -> InboxProjectionIte
     } else {
         card.state
     };
+
+    // Informational `CardKind::Artifact` cards with empty `to` are excluded from active
+    // `InboxTier::AlertsAndUpdates` (`[Q-FILE-INBOX-POLICY]`, Spec §3.3).
+    if effective_state == CardLifecycleState::Open
+        && matches!(card.kind, CardKind::Artifact { .. })
+        && card.to.is_empty()
+    {
+        return None;
+    }
 
     let tier = if effective_state != CardLifecycleState::Open {
         InboxTier::Resolved
@@ -673,6 +684,9 @@ fn project_card(card: &Card, input: &InboxProjectionInput) -> InboxProjectionIte
     let mut metadata = BTreeMap::new();
     metadata.insert("card_id".to_owned(), card.card_id.clone());
     metadata.insert("seq".to_owned(), card.seq.to_string());
+    if let Some(ref scope_id) = card.scope_id {
+        metadata.insert("scope_id".to_owned(), scope_id.as_str().to_owned());
+    }
     if !card.responses.is_empty() {
         metadata.insert(
             "responses_count".to_owned(),
@@ -805,7 +819,7 @@ fn project_card(card: &Card, input: &InboxProjectionInput) -> InboxProjectionIte
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| first_non_empty_line(card.kind.summary_text(), "Open card"));
     let summary = card.kind.summary_text().to_owned();
-    let card_item_id = format!("card:{}:{}", card.swarm_id, card.card_id);
+    let card_item_id = format!("card:{}:{}", card.effective_scope_id(), card.card_id);
     let updated_at_ms = card_updated_at_ms(card)
         .max(
             input
@@ -822,15 +836,18 @@ fn project_card(card: &Card, input: &InboxProjectionInput) -> InboxProjectionIte
                 .unwrap_or(0),
         );
 
-    InboxProjectionItem {
-        id: format!("card:{}:{}", card.swarm_id, card.card_id),
+    Some(InboxProjectionItem {
+        id: card_item_id,
         card_id: Some(card.card_id.clone()),
         approval_id,
         tier,
         item_kind: Some(item_kind),
         card_kind: Some(card.kind.kind_name().to_owned()),
-        scope_id: input.swarm_scopes.get(&card.swarm_id).cloned(),
-        swarm_id: Some(card.swarm_id.clone()),
+        scope_id: card
+            .scope_id
+            .clone()
+            .or_else(|| input.swarm_scopes.get(&card.swarm_id).cloned()),
+        swarm_id: (!card.swarm_id.as_str().is_empty()).then(|| card.swarm_id.clone()),
         project_slug: input.swarm_projects.get(&card.swarm_id).cloned(),
         peer_id: input.peer_id.clone(),
         node_label: input.node_label.clone(),
@@ -847,7 +864,7 @@ fn project_card(card: &Card, input: &InboxProjectionInput) -> InboxProjectionIte
         updated_at_ms,
         expires_at_ms: effective_expires,
         metadata,
-    }
+    })
 }
 
 fn project_legacy_decision(
@@ -1091,6 +1108,7 @@ mod tests {
         Card {
             card_id: card_id.to_owned(),
             swarm_id: SwarmId::from("sw-alpha"),
+            scope_id: Some(epsilon_proto::ScopeId::new("sw-alpha").unwrap()),
             seq: 1,
             from: "chief-of-staff".to_owned(),
             delegated_by: Some("user".to_owned()),
@@ -1865,5 +1883,118 @@ mod tests {
             assert_eq!(reloaded.all_ops().len(), 2);
             assert_eq!(reloaded.get("card-1"), Some(&op2));
         });
+    }
+
+    fn make_artifact_card(
+        card_id: &str,
+        swarm_id: &str,
+        scope_id: Option<&str>,
+        to: Vec<&str>,
+        state: CardLifecycleState,
+    ) -> Card {
+        Card {
+            card_id: card_id.to_owned(),
+            swarm_id: SwarmId::from(swarm_id),
+            scope_id: scope_id.map(|s| epsilon_proto::ScopeId::new(s).unwrap()),
+            seq: 1,
+            from: "maker".to_owned(),
+            delegated_by: None,
+            to: to.into_iter().map(str::to_owned).collect(),
+            parent_card_id: None,
+            thread_id: None,
+            title: Some(format!("Report {card_id}")),
+            kind: CardKind::Artifact {
+                title: format!("Report {card_id}"),
+                media_type: "text/markdown".to_owned(),
+                preview: Some("summary".to_owned()),
+                path: Some("report.md".to_owned()),
+                reference: None,
+                files: Vec::new(),
+                source_session_id: None,
+                source_entry_id: None,
+                pinned: false,
+            },
+            state,
+            created_at_ms: 1_000,
+            expires_at_ms: None,
+            responses: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unaddressed_artifact_cards_excluded_while_addressed_enter_alerts_and_updates() {
+        let unaddressed = make_artifact_card(
+            "art-info",
+            "",
+            Some("sess-1"),
+            vec![],
+            CardLifecycleState::Open,
+        );
+        let addressed = make_artifact_card(
+            "art-review",
+            "",
+            Some("sess-1"),
+            vec!["user"],
+            CardLifecycleState::Open,
+        );
+        let resolved_unaddressed = make_artifact_card(
+            "art-old",
+            "",
+            Some("sess-1"),
+            vec![],
+            CardLifecycleState::Resolved,
+        );
+
+        let snap = project_inbox(InboxProjectionInput {
+            cards: vec![unaddressed, addressed, resolved_unaddressed],
+            now_ms: 2_000,
+            include_resolved: false,
+            ..Default::default()
+        });
+        assert_eq!(snap.items.len(), 1);
+        assert_eq!(snap.items[0].card_id.as_deref(), Some("art-review"));
+        assert_eq!(snap.items[0].tier, InboxTier::AlertsAndUpdates);
+
+        let snap_with_resolved = project_inbox(InboxProjectionInput {
+            cards: vec![make_artifact_card(
+                "art-old",
+                "",
+                Some("sess-1"),
+                vec![],
+                CardLifecycleState::Resolved,
+            )],
+            now_ms: 2_000,
+            include_resolved: true,
+            ..Default::default()
+        });
+        assert_eq!(snap_with_resolved.items.len(), 1);
+        assert_eq!(snap_with_resolved.items[0].tier, InboxTier::Resolved);
+    }
+
+    #[test]
+    fn cross_scope_dedup_preserves_same_card_id_in_different_scopes() {
+        let c1 = make_artifact_card(
+            "art-same",
+            "",
+            Some("scope-a"),
+            vec!["user"],
+            CardLifecycleState::Open,
+        );
+        let c2 = make_artifact_card(
+            "art-same",
+            "",
+            Some("scope-b"),
+            vec!["user"],
+            CardLifecycleState::Open,
+        );
+        let snap = project_inbox(InboxProjectionInput {
+            cards: vec![c1, c2],
+            now_ms: 2_000,
+            ..Default::default()
+        });
+        assert_eq!(snap.items.len(), 2);
+        let ids: BTreeSet<&str> = snap.items.iter().map(|i| i.id.as_str()).collect();
+        assert!(ids.contains("card:scope-a:art-same"));
+        assert!(ids.contains("card:scope-b:art-same"));
     }
 }
