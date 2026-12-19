@@ -609,6 +609,16 @@ pub enum DaemonRpcMethod {
     MeshJoin,
     #[serde(rename = "mesh.pair")]
     MeshPair,
+    #[serde(rename = "mesh.pair.start")]
+    MeshPairStart,
+    #[serde(rename = "mesh.pair.status")]
+    MeshPairStatus,
+    #[serde(rename = "mesh.pair.confirm")]
+    MeshPairConfirm,
+    #[serde(rename = "mesh.pair.cancel")]
+    MeshPairCancel,
+    #[serde(rename = "mesh.pair.join")]
+    MeshPairJoin,
     #[serde(rename = "mesh.invite")]
     MeshInvite,
     #[serde(rename = "mesh.revoke")]
@@ -954,6 +964,11 @@ impl DaemonRpcMethod {
         Self::MeshInit,
         Self::MeshJoin,
         Self::MeshPair,
+        Self::MeshPairStart,
+        Self::MeshPairStatus,
+        Self::MeshPairConfirm,
+        Self::MeshPairCancel,
+        Self::MeshPairJoin,
         Self::MeshInvite,
         Self::MeshRevoke,
         Self::MeshCaExport,
@@ -1131,6 +1146,11 @@ impl DaemonRpcMethod {
             Self::MeshInit => "mesh.init",
             Self::MeshJoin => "mesh.join",
             Self::MeshPair => "mesh.pair",
+            Self::MeshPairStart => "mesh.pair.start",
+            Self::MeshPairStatus => "mesh.pair.status",
+            Self::MeshPairConfirm => "mesh.pair.confirm",
+            Self::MeshPairCancel => "mesh.pair.cancel",
+            Self::MeshPairJoin => "mesh.pair.join",
             Self::MeshInvite => "mesh.invite",
             Self::MeshRevoke => "mesh.revoke",
             Self::MeshCaExport => "mesh.ca.export",
@@ -1309,6 +1329,11 @@ impl DaemonRpcMethod {
             "mesh.init" => Some(Self::MeshInit),
             "mesh.join" => Some(Self::MeshJoin),
             "mesh.pair" => Some(Self::MeshPair),
+            "mesh.pair.start" => Some(Self::MeshPairStart),
+            "mesh.pair.status" => Some(Self::MeshPairStatus),
+            "mesh.pair.confirm" => Some(Self::MeshPairConfirm),
+            "mesh.pair.cancel" => Some(Self::MeshPairCancel),
+            "mesh.pair.join" => Some(Self::MeshPairJoin),
             "mesh.invite" => Some(Self::MeshInvite),
             "mesh.revoke" => Some(Self::MeshRevoke),
             "mesh.ca.export" => Some(Self::MeshCaExport),
@@ -1487,6 +1512,11 @@ impl DaemonRpcMethod {
             Self::MeshInit
             | Self::MeshJoin
             | Self::MeshPair
+            | Self::MeshPairStart
+            | Self::MeshPairStatus
+            | Self::MeshPairConfirm
+            | Self::MeshPairCancel
+            | Self::MeshPairJoin
             | Self::MeshInvite
             | Self::MeshRevoke
             | Self::MeshCaExport
@@ -2156,7 +2186,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 166);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 171);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -2184,7 +2214,7 @@ mod tests {
             }
         }
 
-        assert_eq!(counts[&RpcAccessClass::LocalOnly], 28);
+        assert_eq!(counts[&RpcAccessClass::LocalOnly], 33);
         assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 46);
         assert_eq!(counts[&RpcAccessClass::ProjectMutate], 44);
         assert_eq!(counts[&RpcAccessClass::ScopedRead], 34);

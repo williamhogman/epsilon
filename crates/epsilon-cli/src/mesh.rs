@@ -10,11 +10,16 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
-use epsilon_bus::{Ed25519Verifier, MeshNodeAuthorizer, validate_http_relay_url};
+use epsilon_bus::{
+    Ed25519Verifier, MeshNodeAuthorizer, normalize_rendezvous_v2_url, parse_pairing_uri_v3,
+    validate_http_relay_url,
+};
 use epsilon_daemon::{DEFAULT_ROOT_NODE_CERT_TTL_MS, MAX_NODE_CERT_TTL_MS};
 use epsilon_proto::{
-    DirenvMode, MAX_CONTACT_DIRECT_ADDRS, MAX_NODE_LABEL_LEN, MeshInviteToken, NodeHealthState,
-    NodeTrustTier, PeerId, PeerRecord, ProjectSlug, SignedNodeCert, TransportPath,
+    DEFAULT_PAIR_V3_TTL_MS, DEFAULT_QR_QUIET_ZONE, DirenvMode, MAX_CONTACT_DIRECT_ADDRS,
+    MAX_NODE_LABEL_LEN, MAX_PAIR_V3_TTL_MS, MeshInviteToken, NodeHealthState, NodeTrustTier,
+    PAIRING_URI_V2_PREFIX, PairV3SessionState, PairV3SessionStatus, PeerId, PeerRecord,
+    ProjectSlug, QrCode, SignedNodeCert, TransportPath, reject_if_pairing_uri_v1,
 };
 use rand::TryRngCore;
 use rand::rngs::OsRng;
@@ -24,6 +29,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
+use std::io::IsTerminal;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -53,9 +59,6 @@ const DEFAULT_EPHEMERAL_INVITE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Strict upper bound when reading an invite token or node certificate JSON input (`PR-08`).
 const MAX_MESH_INPUT_BYTES: usize = 256 * 1024;
-
-/// Strictly `#fragment`-only v2 pairing URI prefix consumed by `epsilon-mobile-ffi` (`ADR 0017`, `PR-08`).
-const PAIRING_URI_V2_PREFIX: &str = "epsilon-pair://v2#";
 
 /// Schema version for `MeshOwnerCredentialsV2` payloads embedded in `#fragment`.
 const PAIRING_CREDENTIALS_V2_VERSION: u32 = 2;
@@ -230,7 +233,7 @@ pub struct MeshBootstrapArgs {
     #[arg(long, value_enum, value_name = "TIER")]
     pub tier: Option<BootstrapTrustTierArg>,
 
-    /// Opt-in flag allowing a bootstrapped `dev-server` to mint depth-2 `ephemeral-vm` certs offline (`[D67]`).
+    /// Opt-in flag allowing a bootstrapped `dev-server` to mint depth-2 `ephemeral-vm` certs offline.
     #[arg(long)]
     pub can_enroll_ephemeral: bool,
 
@@ -316,7 +319,7 @@ pub struct MeshInviteArgs {
     #[arg(long, value_enum, default_value_t = MeshTrustTierArg::DevServer)]
     pub tier: MeshTrustTierArg,
 
-    /// Opt-in flag allowing a `dev-server` to mint depth-2 `ephemeral-vm` certs offline (`[D67]`).
+    /// Opt-in flag allowing a `dev-server` to mint depth-2 `ephemeral-vm` certs offline.
     #[arg(long)]
     pub can_enroll_ephemeral: bool,
 
@@ -335,6 +338,22 @@ pub struct MeshInviteArgs {
     /// Emit a `#fragment`-only `epsilon-pair://v2#<base64url>` credentials URI for the iOS Companion (`owner-device` tier only).
     #[arg(long = "pairing-uri-v2")]
     pub pairing_uri_v2: bool,
+
+    /// Optional Rendezvous `/v2` base URL to embed in `--pairing-uri-v2` credentials.
+    #[arg(long = "rendezvous-url", value_name = "URL")]
+    pub rendezvous_url: Option<String>,
+
+    /// Optional 64-lowercase-hex Rendezvous `/v2` shared key to embed in `--pairing-uri-v2` credentials.
+    #[arg(long = "rendezvous-key", value_name = "HEX")]
+    pub rendezvous_key: Option<String>,
+
+    /// Print a scannable UTF-8 QR code alongside `--pairing-uri-v2` output (when `--out` is omitted).
+    #[arg(long)]
+    pub qr: bool,
+
+    /// Write a scannable CSP-safe SVG QR code (`0600`) for `--pairing-uri-v2` output.
+    #[arg(long = "qr-svg", value_name = "PATH")]
+    pub qr_svg: Option<PathBuf>,
 
     /// Atomically write the serialized invite token JSON (or `--pairing-uri-v2` URI) (`0600`) to this file path.
     #[arg(long, value_name = "PATH")]
@@ -391,7 +410,7 @@ pub struct MeshPairArgs {
     #[arg(long, value_enum, value_name = "TIER")]
     pub tier: Option<MeshTrustTierArg>,
 
-    /// Opt-in flag allowing a paired `dev-server` to mint depth-2 `ephemeral-vm` certs offline (`[D67]`).
+    /// Opt-in flag allowing a paired `dev-server` to mint depth-2 `ephemeral-vm` certs offline.
     #[arg(long)]
     pub can_enroll_ephemeral: bool,
 
@@ -414,6 +433,58 @@ pub struct MeshPairArgs {
     /// Skip live mutual mTLS QUIC connectivity verification (`mesh.gateway.proxy` `daemon.info`) after pairing.
     #[arg(long)]
     pub no_verify: bool,
+
+    /// Start an ephemeral v3 pairing session and display a scannable UTF-8 QR code.
+    #[arg(long)]
+    pub qr: bool,
+
+    /// Write a scannable CSP-safe SVG QR code (`0600`) for the pairing URI to this path.
+    #[arg(long = "qr-svg", value_name = "PATH")]
+    pub qr_svg: Option<PathBuf>,
+
+    /// Join a host node over `/epsilon/pair/1` using an `epsilon-pair://v3#...` URI.
+    #[arg(long, value_name = "URI")]
+    pub uri: Option<String>,
+
+    /// Ephemeral v3 pairing session TTL (default: `120s`, max: `300s`).
+    #[arg(long = "pair-ttl", value_name = "DURATION")]
+    pub pair_ttl: Option<String>,
+
+    /// Target an existing ephemeral v3 pairing session ID (for `--confirm-sas` or `--cancel`).
+    #[arg(long = "session-id", value_name = "ID")]
+    pub session_id: Option<String>,
+
+    /// Confirm the 6-digit SAS code non-interactively (optionally paired with `--sas <CODE>`).
+    #[arg(long = "confirm-sas")]
+    pub confirm_sas: bool,
+
+    /// Explicit 6-digit SAS code to verify when confirming an ephemeral v3 pairing session.
+    #[arg(long, value_name = "CODE")]
+    pub sas: Option<String>,
+
+    /// Cancel and burn a pending ephemeral v3 pairing session (`--session-id <ID>`).
+    #[arg(long)]
+    pub cancel: bool,
+
+    /// Offline fallback mode: emit a `#fragment`-only `epsilon-pair://v2#` credentials URI + QR code.
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Target node's `PeerId` (required for `--offline` v2 fallback mode).
+    #[arg(long, value_name = "PEER_ID")]
+    pub peer: Option<String>,
+
+    /// Optional Rendezvous `/v2` base URL to embed in `--offline` v2 credentials.
+    #[arg(long = "rendezvous-url", value_name = "URL")]
+    pub rendezvous_url: Option<String>,
+
+    /// Optional 64-lowercase-hex Rendezvous `/v2` key to embed in `--offline` v2 credentials.
+    #[arg(long = "rendezvous-key", value_name = "HEX")]
+    pub rendezvous_key: Option<String>,
+
+    /// Atomically write (`0600`) the `--offline` v2 pairing URI to this path without echoing it.
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
 
     /// Emit machine-readable JSON output.
     #[arg(long)]
@@ -503,8 +574,41 @@ async fn route_mesh_pair(
         DaemonTransport::LocalSocket { .. } => {}
     }
 
+    if let Some(ref raw_uri) = cmd.uri {
+        reject_if_pairing_uri_v1(raw_uri).map_err(CliError::Usage)?;
+        let conn = transport.connect().await?;
+        return run_mesh_pair_v3_join(conn.client(), &cmd).await;
+    }
+
+    if cmd.cancel {
+        let conn = transport.connect().await?;
+        return run_mesh_pair_v3_cancel(conn.client(), &cmd).await;
+    }
+
+    if cmd.session_id.is_some() && (cmd.confirm_sas || cmd.sas.is_some()) {
+        let conn = transport.connect().await?;
+        return run_mesh_pair_v3_confirm(conn.client(), &cmd).await;
+    }
+
+    if cmd.offline {
+        let conn = transport.connect().await?;
+        return run_mesh_pair_offline_v2(conn.client(), &cmd).await;
+    }
+
+    let wants_v3_host = cmd.qr
+        || cmd.qr_svg.is_some()
+        || cmd.pair_ttl.is_some()
+        || cmd.confirm_sas
+        || cmd.json
+        || (io::stdin().is_terminal() && io::stdout().is_terminal());
+
+    if wants_v3_host {
+        let conn = transport.connect().await?;
+        return run_mesh_pair_v3_host(conn.client(), &cmd).await;
+    }
+
     Err(CliError::Usage(
-        "`epsilon mesh pair` requires either `--ssh <host>` for 1-command mutual pairing or `--cert <JSON>` / `--cert-file <PATH|->` for single-sided certificate pairing"
+        "`epsilon mesh pair` requires an interactive terminal (or `--qr` / `--json` for ephemeral v3 pairing, `--uri <URI>` to join, `--offline` for v2 fallback, `--ssh <host>` for SSH mutual pairing, or `--cert <JSON>` / `--cert-file <PATH|->`)"
             .to_owned(),
     ))
 }
@@ -740,6 +844,10 @@ async fn run_mesh_invite(
     if args.pairing_uri_v2 {
         validate_pairing_uri_v2_invite_args(tier, args.can_enroll_ephemeral)?;
     }
+    let rendezvous_pair = validate_optional_rendezvous_pair(
+        args.rendezvous_url.as_deref(),
+        args.rendezvous_key.as_deref(),
+    )?;
     if let Some(ref relay_url) = args.relay_url {
         validate_http_relay_url(relay_url)
             .map_err(|err| CliError::Usage(format!("invalid `--relay-url`: {err}")))?;
@@ -782,9 +890,29 @@ async fn run_mesh_invite(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let (uri, meta) = build_pairing_uri_v2(&token, &list_snapshot, now_ms)?;
+        let (uri, meta) = build_pairing_uri_v2_with_rendezvous(
+            &token,
+            &list_snapshot,
+            now_ms,
+            rendezvous_pair
+                .as_ref()
+                .map(|(u, k)| (u.as_str(), k.as_str())),
+        )?;
+        if let Some(ref svg_path) = args.qr_svg {
+            let qr = QrCode::encode_auto(uri.as_str().as_bytes())
+                .map_err(|err| CliError::Usage(format!("failed encoding v2 QR code: {err}")))?;
+            let mut svg = qr.to_svg(DEFAULT_QR_QUIET_ZONE);
+            let res = write_private_file_atomic(svg_path, svg.as_bytes());
+            zeroize_string(&mut svg);
+            res?;
+        }
         let mut rendered =
             write_and_render_pairing_uri_v2(&uri, &meta, args.out.as_deref(), args.json)?;
+        if args.qr && args.out.is_none() && !args.json {
+            let qr = QrCode::encode_auto(uri.as_str().as_bytes())
+                .map_err(|err| CliError::Usage(format!("failed encoding v2 QR code: {err}")))?;
+            println!("{}", qr.to_terminal_utf8(DEFAULT_QR_QUIET_ZONE));
+        }
         println!("{rendered}");
         zeroize_string(&mut rendered);
         drop(uri);
@@ -1040,10 +1168,45 @@ fn encoded_pairing_uri_v2_len(creds: &PairingCredentialsV2) -> CliResult<usize> 
     Ok(PAIRING_URI_V2_PREFIX.len() + (n / 3) * 4 + rem)
 }
 
+fn validate_optional_rendezvous_pair(
+    url: Option<&str>,
+    key_hex: Option<&str>,
+) -> CliResult<Option<(String, String)>> {
+    match (url, key_hex) {
+        (None, None) => Ok(None),
+        (Some(raw_url), Some(raw_key)) => {
+            let clean_url = normalize_rendezvous_v2_url(raw_url)
+                .map_err(|err| CliError::Usage(format!("invalid `--rendezvous-url`: {err}")))?;
+            let clean_key = raw_key.trim();
+            if !is_strict_64_lower_hex(clean_key) {
+                return Err(CliError::Usage(
+                    "invalid `--rendezvous-key`: expected exactly 64 lowercase hex characters"
+                        .to_owned(),
+                ));
+            }
+            Ok(Some((clean_url, clean_key.to_owned())))
+        }
+        _ => Err(CliError::Usage(
+            "`--rendezvous-url` and `--rendezvous-key` must either both be provided or both omitted"
+                .to_owned(),
+        )),
+    }
+}
+
+#[cfg(test)]
 fn build_pairing_uri_v2(
     token: &MeshInviteToken,
     list: &MeshListSnapshot,
     now_ms: u64,
+) -> CliResult<(RedactedPairingUriV2, PairingUriV2Metadata)> {
+    build_pairing_uri_v2_with_rendezvous(token, list, now_ms, None)
+}
+
+fn build_pairing_uri_v2_with_rendezvous(
+    token: &MeshInviteToken,
+    list: &MeshListSnapshot,
+    now_ms: u64,
+    rendezvous: Option<(&str, &str)>,
 ) -> CliResult<(RedactedPairingUriV2, PairingUriV2Metadata)> {
     if !is_strict_64_lower_hex(&token.mesh_ca_public_key_hex) {
         return Err(CliError::Usage(
@@ -1101,12 +1264,26 @@ fn build_pairing_uri_v2(
     // Never include the newly invited owner device peer itself in its own `known_peers`.
     seen_peers.insert(owner_peer_id.clone());
 
+    let (rendezvous_url, rendezvous_key_hex) = match rendezvous {
+        Some((raw_url, raw_key)) => {
+            let clean_url = normalize_rendezvous_v2_url(raw_url)
+                .map_err(|err| CliError::Usage(format!("invalid rendezvous_url: {err}")))?;
+            if !is_strict_64_lower_hex(raw_key) {
+                return Err(CliError::Usage(
+                    "invalid rendezvous_key_hex: expected 64 lowercase hex characters".to_owned(),
+                ));
+            }
+            (Some(clean_url), Some(raw_key.to_owned()))
+        }
+        None => (None, None),
+    };
+
     let mut creds = PairingCredentialsV2 {
         version: PAIRING_CREDENTIALS_V2_VERSION,
         mesh_ca_public_key_hex: token.mesh_ca_public_key_hex.clone(),
         owner_node_cert: token.issued_cert.clone(),
-        rendezvous_url: None,
-        rendezvous_key_hex: None,
+        rendezvous_url,
+        rendezvous_key_hex,
         known_peers: Vec::new(),
     };
 
@@ -1325,6 +1502,7 @@ async fn run_mesh_join(client: &epsilon_daemon::RpcClient, args: MeshJoinArgs) -
         MAX_MESH_INPUT_BYTES,
         "invite token",
     )?;
+    reject_if_pairing_uri_v1(&raw).map_err(CliError::Usage)?;
     let token: MeshInviteToken = serde_json::from_str(&raw)
         .map_err(|err| CliError::Usage(format!("invalid MeshInviteToken JSON: {err}")))?;
 
@@ -1385,6 +1563,365 @@ async fn run_mesh_pair(client: &epsilon_daemon::RpcClient, args: MeshPairArgs) -
             "Next steps:\n  epsilon --node {peer_label} status\n  export EPSILON_NODE={peer_label}"
         );
     }
+    Ok(())
+}
+
+fn parse_pair_v3_ttl_ms(raw: &str) -> CliResult<u64> {
+    let ttl_ms = parse_duration_ms(raw)?;
+    if ttl_ms == 0 || ttl_ms > MAX_PAIR_V3_TTL_MS {
+        return Err(CliError::Usage(format!(
+            "`--pair-ttl` must be between 1s and {}s (got `{raw}`)",
+            MAX_PAIR_V3_TTL_MS / 1000
+        )));
+    }
+    Ok(ttl_ms)
+}
+
+async fn run_mesh_pair_v3_host(
+    client: &epsilon_daemon::RpcClient,
+    cmd: &MeshPairArgs,
+) -> CliResult<()> {
+    let ttl_ms = match cmd.pair_ttl.as_deref() {
+        Some(raw) => parse_pair_v3_ttl_ms(raw)?,
+        None => DEFAULT_PAIR_V3_TTL_MS,
+    };
+    let tier = cmd
+        .tier
+        .map(NodeTrustTier::from)
+        .unwrap_or(NodeTrustTier::OwnerDevice);
+    for slug in &cmd.projects {
+        ProjectSlug::parse(slug).map_err(CliError::Usage)?;
+    }
+    if let Some(ref relay_url) = cmd.relay_url {
+        validate_http_relay_url(relay_url)
+            .map_err(|err| CliError::Usage(format!("invalid `--relay-url`: {err}")))?;
+    }
+    let cert_ttl_ms = match cmd.ttl.as_deref() {
+        Some(raw) => Some(parse_node_ttl_ms(raw)?),
+        None => None,
+    };
+
+    let mut payload = Map::new();
+    payload.insert("ttl_ms".to_owned(), json!(ttl_ms));
+    payload.insert("trust_tier".to_owned(), json!(tier));
+    payload.insert(
+        "can_enroll_ephemeral".to_owned(),
+        json!(cmd.can_enroll_ephemeral),
+    );
+    payload.insert("allowed_projects".to_owned(), json!(cmd.projects));
+    if let Some(ref label) = cmd.label {
+        payload.insert("label".to_owned(), json!(label));
+    }
+    if let Some(ref relay_url) = cmd.relay_url {
+        payload.insert("relay_url".to_owned(), json!(relay_url));
+    }
+    if let Some(cert_ttl) = cert_ttl_ms {
+        payload.insert("cert_ttl_ms".to_owned(), json!(cert_ttl));
+    }
+
+    let started = client
+        .call("mesh.pair.start", Value::Object(payload))
+        .await?;
+    let session_id = started["session_id"]
+        .as_str()
+        .ok_or_else(|| CliError::Usage("mesh.pair.start response missing session_id".to_owned()))?
+        .to_owned();
+    let pairing_uri = started["pairing_uri"]
+        .as_str()
+        .ok_or_else(|| CliError::Usage("mesh.pair.start response missing pairing_uri".to_owned()))?
+        .to_owned();
+    let expires_at_ms = started["expires_at_ms"].as_u64().unwrap_or(0);
+
+    if let Some(ref svg_path) = cmd.qr_svg {
+        let qr = QrCode::encode_auto(pairing_uri.as_bytes())
+            .map_err(|err| CliError::Usage(format!("failed encoding v3 QR code: {err}")))?;
+        let mut svg = qr.to_svg(DEFAULT_QR_QUIET_ZONE);
+        let res = write_private_file_atomic(svg_path, svg.as_bytes());
+        zeroize_string(&mut svg);
+        res?;
+    }
+
+    // Non-interactive JSON mode returns the session immediately so scripts/tests can drive
+    // `mesh.pair.status` + `mesh.pair.confirm` asynchronously.
+    if cmd.json && !cmd.confirm_sas {
+        let mut out = started.clone();
+        if let Some(ref svg_path) = cmd.qr_svg {
+            out["qr_svg_path"] = json!(svg_path.display().to_string());
+        }
+        return print_json(&out);
+    }
+
+    let qr = QrCode::encode_auto(pairing_uri.as_bytes())
+        .map_err(|err| CliError::Usage(format!("failed encoding v3 QR code: {err}")))?;
+    println!(
+        "Scan this QR code on the joining device (expires in {}s):",
+        ttl_ms / 1000
+    );
+    println!("{}", qr.to_terminal_utf8(DEFAULT_QR_QUIET_ZONE));
+    println!("session_id: {session_id}");
+    println!("pairing_uri: {pairing_uri}");
+    if let Some(ref svg_path) = cmd.qr_svg {
+        println!("qr_svg: {}", svg_path.display());
+    }
+    println!("Waiting for joiner connection...");
+
+    // Poll `mesh.pair.status` until a joiner connects or session expires/cancels.
+    let awaiting: PairV3SessionStatus = loop {
+        let raw_status = client
+            .call("mesh.pair.status", json!({ "session_id": session_id }))
+            .await?;
+        let status: PairV3SessionStatus = serde_json::from_value(raw_status)
+            .map_err(|err| CliError::Usage(format!("invalid mesh.pair.status response: {err}")))?;
+        match status.state {
+            PairV3SessionState::Pending => {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if expires_at_ms > 0 && now_ms >= expires_at_ms {
+                    return Err(CliError::Usage(
+                        "pairing session expired before any device connected".to_owned(),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            PairV3SessionState::AwaitingSasConfirm => break status,
+            PairV3SessionState::Expired => {
+                return Err(CliError::Usage(
+                    "pairing session expired before any device connected".to_owned(),
+                ));
+            }
+            PairV3SessionState::Cancelled => {
+                return Err(CliError::Usage("pairing session was cancelled".to_owned()));
+            }
+            PairV3SessionState::Rejected => {
+                return Err(CliError::Usage(format!(
+                    "pairing session rejected: {}",
+                    status.failure_reason.as_deref().unwrap_or("unknown reason")
+                )));
+            }
+            PairV3SessionState::Confirmed | PairV3SessionState::Completed => {
+                if cmd.json {
+                    return print_json(&json!({ "status": status }));
+                }
+                println!("Pairing session {session_id} already completed.");
+                return Ok(());
+            }
+        }
+    };
+
+    let sas_display = awaiting
+        .sas_display
+        .as_deref()
+        .or(awaiting.sas_code.as_deref())
+        .unwrap_or("<unavailable>");
+    let joiner_peer = awaiting
+        .joiner_peer_id
+        .as_ref()
+        .map(|p| p.as_str())
+        .unwrap_or("<unknown>");
+    println!("Joiner connected: {joiner_peer}");
+    println!("6-digit SAS verification code: {sas_display}");
+
+    let confirmed = if cmd.confirm_sas {
+        true
+    } else {
+        print!("Confirm this 6-digit code matches the joining device? [y/N]: ");
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    };
+
+    let mut confirm_payload = Map::new();
+    confirm_payload.insert("session_id".to_owned(), json!(session_id));
+    confirm_payload.insert("confirm".to_owned(), json!(confirmed));
+    if let Some(ref sas_code) = cmd.sas {
+        confirm_payload.insert("sas_code".to_owned(), json!(sas_code));
+    } else if confirmed && let Some(ref code) = awaiting.sas_code {
+        confirm_payload.insert("sas_code".to_owned(), json!(code));
+    }
+    if let Some(ref label) = cmd.label {
+        confirm_payload.insert("label".to_owned(), json!(label));
+    }
+
+    let result = client
+        .call("mesh.pair.confirm", Value::Object(confirm_payload))
+        .await?;
+    if cmd.json {
+        return print_json(&result);
+    }
+    if confirmed {
+        let peer_label = result["peer"]["label"].as_str().unwrap_or("");
+        println!(
+            "Paired device '{peer_label}' ({joiner_peer}, tier={tier}) via ephemeral v3 pairing."
+        );
+    } else {
+        println!("Rejected pairing session {session_id}.");
+    }
+    Ok(())
+}
+
+async fn run_mesh_pair_v3_confirm(
+    client: &epsilon_daemon::RpcClient,
+    cmd: &MeshPairArgs,
+) -> CliResult<()> {
+    let session_id = cmd.session_id.as_deref().ok_or_else(|| {
+        CliError::Usage(
+            "`--confirm-sas` with an existing session requires `--session-id <ID>`".to_owned(),
+        )
+    })?;
+    let mut payload = Map::new();
+    payload.insert("session_id".to_owned(), json!(session_id));
+    payload.insert("confirm".to_owned(), json!(true));
+    if let Some(ref sas) = cmd.sas {
+        payload.insert("sas_code".to_owned(), json!(sas));
+    }
+    if let Some(ref label) = cmd.label {
+        payload.insert("label".to_owned(), json!(label));
+    }
+    let result = client
+        .call("mesh.pair.confirm", Value::Object(payload))
+        .await?;
+    if cmd.json {
+        return print_json(&result);
+    }
+    println!(
+        "Confirmed pairing session {session_id} (peer={})",
+        result["peer"]["peer_id"].as_str().unwrap_or("")
+    );
+    Ok(())
+}
+
+async fn run_mesh_pair_v3_cancel(
+    client: &epsilon_daemon::RpcClient,
+    cmd: &MeshPairArgs,
+) -> CliResult<()> {
+    let session_id = cmd
+        .session_id
+        .as_deref()
+        .ok_or_else(|| CliError::Usage("`--cancel` requires `--session-id <ID>`".to_owned()))?;
+    let result = client
+        .call("mesh.pair.cancel", json!({ "session_id": session_id }))
+        .await?;
+    if cmd.json {
+        return print_json(&result);
+    }
+    println!("Cancelled pairing session {session_id}.");
+    Ok(())
+}
+
+async fn run_mesh_pair_v3_join(
+    client: &epsilon_daemon::RpcClient,
+    cmd: &MeshPairArgs,
+) -> CliResult<()> {
+    let uri = cmd
+        .uri
+        .as_deref()
+        .ok_or_else(|| CliError::Usage("missing `--uri <URI>`".to_owned()))?;
+    reject_if_pairing_uri_v1(uri).map_err(CliError::Usage)?;
+    parse_pairing_uri_v3(uri).map_err(|err| CliError::Usage(err.to_string()))?;
+
+    let mut payload = Map::new();
+    payload.insert("uri".to_owned(), json!(uri));
+    if let Some(ref label) = cmd.label {
+        payload.insert("label".to_owned(), json!(label));
+    }
+    let result = client
+        .call("mesh.pair.join", Value::Object(payload))
+        .await?;
+    if cmd.json {
+        return print_json(&result);
+    }
+    println!(
+        "Paired with host '{}' ({}) [SAS {}]",
+        result["host_label"].as_str().unwrap_or(""),
+        result["host_peer_id"].as_str().unwrap_or(""),
+        result["sas_display"].as_str().unwrap_or(""),
+    );
+    Ok(())
+}
+
+async fn run_mesh_pair_offline_v2(
+    client: &epsilon_daemon::RpcClient,
+    cmd: &MeshPairArgs,
+) -> CliResult<()> {
+    let peer = cmd.peer.as_deref().ok_or_else(|| {
+        CliError::Usage("`--offline` v2 fallback requires `--peer <PEER_ID>`".to_owned())
+    })?;
+    let label = cmd.label.as_deref().ok_or_else(|| {
+        CliError::Usage("`--offline` v2 fallback requires `--label <NAME>`".to_owned())
+    })?;
+    let tier = cmd
+        .tier
+        .map(NodeTrustTier::from)
+        .unwrap_or(NodeTrustTier::OwnerDevice);
+    validate_pairing_uri_v2_invite_args(tier, cmd.can_enroll_ephemeral)?;
+    let rendezvous_pair = validate_optional_rendezvous_pair(
+        cmd.rendezvous_url.as_deref(),
+        cmd.rendezvous_key.as_deref(),
+    )?;
+    if let Some(ref relay_url) = cmd.relay_url {
+        validate_http_relay_url(relay_url)
+            .map_err(|err| CliError::Usage(format!("invalid `--relay-url`: {err}")))?;
+    }
+    let ttl_ms = match cmd.ttl.as_deref() {
+        Some(raw) => parse_node_ttl_ms(raw)?,
+        None => DEFAULT_NODE_INVITE_TTL_MS,
+    };
+
+    let mut payload = Map::new();
+    payload.insert("peer_id".to_owned(), json!(peer));
+    payload.insert("label".to_owned(), json!(label));
+    payload.insert("trust_tier".to_owned(), json!(tier));
+    payload.insert("can_enroll_ephemeral".to_owned(), json!(false));
+    payload.insert("allowed_projects".to_owned(), json!(cmd.projects));
+    payload.insert("ttl_ms".to_owned(), json!(ttl_ms));
+    if let Some(ref relay_url) = cmd.relay_url {
+        payload.insert("relay_url".to_owned(), json!(relay_url));
+    }
+
+    let result = client.call("mesh.invite", Value::Object(payload)).await?;
+    let token: MeshInviteToken =
+        serde_json::from_value(result["token"].clone()).map_err(|err| {
+            CliError::Usage(format!(
+                "daemon `mesh.invite` returned invalid MeshInviteToken: {err}"
+            ))
+        })?;
+    let list_result = client.call("mesh.list", json!({})).await?;
+    let list_snapshot = parse_mesh_list_for_pairing(&list_result)?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let (uri, meta) = build_pairing_uri_v2_with_rendezvous(
+        &token,
+        &list_snapshot,
+        now_ms,
+        rendezvous_pair
+            .as_ref()
+            .map(|(u, k)| (u.as_str(), k.as_str())),
+    )?;
+
+    if let Some(ref svg_path) = cmd.qr_svg {
+        let qr = QrCode::encode_auto(uri.as_str().as_bytes())
+            .map_err(|err| CliError::Usage(format!("failed encoding v2 QR code: {err}")))?;
+        let mut svg = qr.to_svg(DEFAULT_QR_QUIET_ZONE);
+        let res = write_private_file_atomic(svg_path, svg.as_bytes());
+        zeroize_string(&mut svg);
+        res?;
+    }
+
+    let mut rendered = write_and_render_pairing_uri_v2(&uri, &meta, cmd.out.as_deref(), cmd.json)?;
+    if cmd.out.is_none() && !cmd.json {
+        let qr = QrCode::encode_auto(uri.as_str().as_bytes())
+            .map_err(|err| CliError::Usage(format!("failed encoding v2 QR code: {err}")))?;
+        println!("{}", qr.to_terminal_utf8(DEFAULT_QR_QUIET_ZONE));
+    }
+    println!("{rendered}");
+    zeroize_string(&mut rendered);
+    drop(uri);
     Ok(())
 }
 
@@ -3681,5 +4218,146 @@ mod tests {
             }))
             .is_ok()
         );
+    }
+
+    #[test]
+    fn pairing_uri_v2_with_rendezvous_normalizes_trailing_v2_and_round_trips_mobile_ffi() {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ca = epsilon_bus::Ed25519KeyPair::try_generate().unwrap();
+        let inviter = epsilon_bus::Ed25519KeyPair::try_generate().unwrap();
+        let mobile = epsilon_bus::Ed25519KeyPair::try_generate().unwrap();
+
+        let inviter_cert = epsilon_bus::issue_root_node_cert(
+            epsilon_proto::NodeCertClaims {
+                cert_id: "inv-cert".to_owned(),
+                peer_id: inviter.peer_id(),
+                label: "laptop".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                can_enroll_ephemeral: false,
+                allowed_projects: Vec::new(),
+                issued_at_ms: now_ms - 1_000,
+                expires_at_ms: now_ms + 3_600_000,
+                delegation_depth: 0,
+                issuer_cert_id: None,
+            },
+            &ca,
+        )
+        .unwrap();
+        let mobile_cert = epsilon_bus::issue_root_node_cert(
+            epsilon_proto::NodeCertClaims {
+                cert_id: "mob-cert".to_owned(),
+                peer_id: mobile.peer_id(),
+                label: "iphone".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                can_enroll_ephemeral: false,
+                allowed_projects: Vec::new(),
+                issued_at_ms: now_ms - 1_000,
+                expires_at_ms: now_ms + 3_600_000,
+                delegation_depth: 0,
+                issuer_cert_id: None,
+            },
+            &ca,
+        )
+        .unwrap();
+
+        let token = MeshInviteToken {
+            version: epsilon_proto::MESH_INVITE_TOKEN_VERSION,
+            mesh_ca_public_key_hex: ca.public_key_hex(),
+            inviter_peer_id: inviter.peer_id(),
+            inviter_label: "laptop".to_owned(),
+            inviter_direct_addrs: vec!["127.0.0.1:41234".to_owned()],
+            inviter_relay_url: Some("https://relay.example.com".to_owned()),
+            inviter_cert,
+            issued_cert: mobile_cert,
+            expires_at_ms: now_ms + 3_600_000,
+        };
+
+        let rdv_key = "ab".repeat(32);
+        let (uri, _meta) = build_pairing_uri_v2_with_rendezvous(
+            &token,
+            &MeshListSnapshot::default(),
+            now_ms,
+            Some(("https://rv.example.com/v2/", &rdv_key)),
+        )
+        .expect("build v2 URI with rendezvous");
+
+        let preview = epsilon_mobile_ffi::parse_mesh_pairing_uri_v2(uri.as_str())
+            .expect("mobile FFI parser must accept v2 URI with normalized rendezvous URL");
+        assert!(preview.rendezvous_configured);
+        assert_eq!(
+            preview.rendezvous_url.as_deref(),
+            Some("https://rv.example.com")
+        );
+
+        // Real ISO/IEC 18004 QR encoder handles the full v2 URI cleanly!
+        let qr = QrCode::encode_auto(uri.as_str().as_bytes()).expect("encode v2 URI as real QR");
+        assert!(
+            qr.to_svg(DEFAULT_QR_QUIET_ZONE)
+                .starts_with("<svg class=\"eps-pair-qr\"")
+        );
+        assert!(qr.to_terminal_utf8(DEFAULT_QR_QUIET_ZONE).contains('█'));
+    }
+
+    #[test]
+    fn cli_rejects_v1_uri_and_parses_v3_and_offline_pair_flags() {
+        let v1_err =
+            reject_if_pairing_uri_v1("epsilon-pair://v1#url=https://x&swarm=a&target=b&key=00")
+                .expect_err("v1 must fail closed");
+        assert!(v1_err.contains("retired"));
+
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            mesh: MeshArgs,
+        }
+
+        let parsed_qr = Wrapper::try_parse_from([
+            "epsilon",
+            "pair",
+            "--qr",
+            "--pair-ttl",
+            "90s",
+            "--qr-svg",
+            "/tmp/pair.svg",
+        ])
+        .expect("parse v3 pair flags");
+        match parsed_qr.mesh.command {
+            MeshCommands::Pair(p) => {
+                assert!(p.qr);
+                assert_eq!(p.pair_ttl.as_deref(), Some("90s"));
+                assert_eq!(p.qr_svg.as_deref(), Some(Path::new("/tmp/pair.svg")));
+            }
+            _ => panic!("expected Pair"),
+        }
+
+        let parsed_offline = Wrapper::try_parse_from([
+            "epsilon",
+            "pair",
+            "--offline",
+            "--peer",
+            "peer123",
+            "--label",
+            "iphone",
+            "--rendezvous-url",
+            "https://rv.example.com/v2",
+            "--rendezvous-key",
+            &"00".repeat(32),
+        ])
+        .expect("parse offline v2 pair flags");
+        match parsed_offline.mesh.command {
+            MeshCommands::Pair(p) => {
+                assert!(p.offline);
+                assert_eq!(p.peer.as_deref(), Some("peer123"));
+                assert_eq!(
+                    p.rendezvous_url.as_deref(),
+                    Some("https://rv.example.com/v2")
+                );
+            }
+            _ => panic!("expected Pair"),
+        }
     }
 }

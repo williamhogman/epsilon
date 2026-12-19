@@ -2630,9 +2630,15 @@ impl RendezvousClient {
         Ok(parsed.seq)
     }
 
+    /// Return the base URL for `/v2/...` requests, stripping any redundant trailing `/v2`
+    /// segment so URLs configured as `https://host/v2` never produce `/v2/v2/...`.
+    fn v2_base_url(&self) -> &str {
+        self.base_url.strip_suffix("/v2").unwrap_or(&self.base_url)
+    }
+
     /// Query `GET /v2/health` on the rendezvous server and return the advertised protocol version.
     pub async fn health_v2(&self) -> BusResult<u32> {
-        let url = format!("{}/v2/health", self.base_url);
+        let url = format!("{}/v2/health", self.v2_base_url());
         let resp =
             self.http.get(&url).send().await.map_err(|err| {
                 BusError::Io(format!("rendezvous v2 health request failed: {err}"))
@@ -2665,7 +2671,7 @@ impl RendezvousClient {
                 body.len()
             )));
         }
-        let url = format!("{}/v2/contacts/{}", self.base_url, sealed.slot_id);
+        let url = format!("{}/v2/contacts/{}", self.v2_base_url(), sealed.slot_id);
         let resp = self
             .http
             .put(&url)
@@ -2698,7 +2704,7 @@ impl RendezvousClient {
     /// structurally invalid or targets a different `slot_id`.
     pub async fn fetch_contact_card(&self, slot_id: &str) -> BusResult<Option<SealedContactCard>> {
         validate_contact_slot_id(slot_id)?;
-        let url = format!("{}/v2/contacts/{slot_id}", self.base_url);
+        let url = format!("{}/v2/contacts/{slot_id}", self.v2_base_url());
         let resp = self.http.get(&url).send().await.map_err(|err| {
             BusError::Io(format!(
                 "rendezvous fetch_contact_card request failed: {err}"
@@ -2741,7 +2747,7 @@ impl RendezvousClient {
                 body.len()
             )));
         }
-        let url = format!("{}/v2/notes/{}", self.base_url, sealed.mailbox_id);
+        let url = format!("{}/v2/notes/{}", self.v2_base_url(), sealed.mailbox_id);
         let resp = self
             .http
             .post(&url)
@@ -2887,7 +2893,7 @@ impl RendezvousClient {
         validate_note_mailbox_id(mailbox_id)?;
         let url = format!(
             "{}/v2/notes/{mailbox_id}?after_seq={after_seq}",
-            self.base_url
+            self.v2_base_url()
         );
         let resp = self.http.get(&url).send().await.map_err(|err| {
             BusError::Io(format!(
@@ -3863,5 +3869,25 @@ mod tests {
         assert!(pages >= 2, "expected multiple bounded pages, got {pages}");
         assert_eq!(collected, vec![1, 2, 3, 4, 5]);
         budget_server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rendezvous_client_v2_strips_redundant_trailing_v2_path() {
+        let server = RendezvousServer::bind_loopback()
+            .await
+            .expect("bind loopback server");
+        let base_with_v2 = format!("{}/v2", server.base_url());
+        let client = RendezvousClient::new(&base_with_v2).expect("client with trailing /v2");
+        let version = client
+            .health_v2()
+            .await
+            .expect("health_v2 must normalize trailing /v2 instead of requesting /v2/v2/health");
+        assert_eq!(version, 2);
+
+        let base_with_v2_slash = format!("{}/v2/", server.base_url());
+        let client_slash =
+            RendezvousClient::new(&base_with_v2_slash).expect("client with trailing /v2/");
+        assert_eq!(client_slash.health_v2().await.expect("health_v2 slash"), 2);
+        server.shutdown().await;
     }
 }

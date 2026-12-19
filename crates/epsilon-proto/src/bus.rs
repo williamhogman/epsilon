@@ -30,6 +30,9 @@ pub const ALPN_RPC_PROXY: &str = "epsilon/rpc-proxy/1";
 /// Dedicated iroh QUIC ALPN for full-duplex multiplexed NDJSON RPC + Event streams (ADR 0024).
 pub const EPSILON_RPC_ALPN: &[u8] = b"/epsilon/rpc/1";
 
+/// Dedicated iroh QUIC ALPN for 1-way ephemeral Personal Mesh v3 pairing handshakes.
+pub const EPSILON_PAIR_ALPN: &[u8] = b"/epsilon/pair/1";
+
 /// Canonical sub-ALPN identifier for full-duplex NDJSON RPC streams (`mesh.tunnel.open`, ADR 0024).
 pub const ALPN_RPC_STREAM: &str = "epsilon/rpc-stream/1";
 

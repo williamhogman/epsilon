@@ -19,6 +19,7 @@ pub mod mesh_gateway;
 pub mod mesh_rpc;
 pub mod mesh_sync;
 pub mod os_seams;
+pub mod pairing_service;
 pub mod provider;
 pub mod reflection;
 pub mod rendezvous_service;
@@ -58,6 +59,7 @@ pub use os_seams::{
     DEFAULT_BASH_WAIT_MS, DEFAULT_KILL_GRACE_MS, OsProcessRunner, OsWorkspaceFs, SystemClock,
     SystemRng,
 };
+pub use pairing_service::{PairV3JoinResult, execute_pair_v3_join, verify_pair_v3_issued_bundle};
 pub use provider::{
     ModelProvider, MultiProviderEnvInit, MultiProviderModelClient, normalize_openai_model_id,
     provider_for_model,
