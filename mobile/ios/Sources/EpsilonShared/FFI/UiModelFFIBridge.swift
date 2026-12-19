@@ -391,4 +391,12 @@ public extension UiModelFFIBridge {
     func readToasts() throws -> ToastsViewDTO {
         try readSection(ToastsViewDTO.self, bit: .toasts)
     }
+
+    func readIui() throws -> IuiViewDTO {
+        try readSection(IuiViewDTO.self, bit: .iui)
+    }
+
+    func readOnboarding() throws -> OnboardingViewDTO {
+        try readSection(OnboardingViewDTO.self, bit: .onboarding)
+    }
 }

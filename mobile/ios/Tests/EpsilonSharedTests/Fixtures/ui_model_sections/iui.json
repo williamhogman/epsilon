@@ -1,0 +1,63 @@
+{
+  "blocks": [
+    {
+      "block_id": "stream:sess-golden:b0",
+      "block_index": 0,
+      "diagnostics": [],
+      "fallback_markdown": "### Status\n- **Mode**: Live",
+      "html_sandbox_opted_in": false,
+      "rendered": {
+        "blocks": [
+          {
+            "Ui": {
+              "closed": true,
+              "degraded": false,
+              "derived_values": {},
+              "id": "status",
+              "nodes": [
+                {
+                  "Element": {
+                    "auto_closed": false,
+                    "children": [],
+                    "id": "iui_173cb35da0d319a5",
+                    "key": null,
+                    "kind": "Metric",
+                    "props": {
+                      "label": {
+                        "Value": {
+                          "String": "Mode"
+                        }
+                      },
+                      "trend": {
+                        "Value": {
+                          "String": "neutral"
+                        }
+                      },
+                      "value": {
+                        "Value": {
+                          "String": "Live"
+                        }
+                      }
+                    }
+                  }
+                }
+              ],
+              "title": "Status"
+            }
+          }
+        ],
+        "diagnostics": [],
+        "fuel_consumed": 0,
+        "total_nodes": 1
+      },
+      "state_snapshot": {
+        "ready": {
+          "Bool": true
+        }
+      },
+      "streaming": true,
+      "tier": 1
+    }
+  ],
+  "session_id": "sess-golden"
+}

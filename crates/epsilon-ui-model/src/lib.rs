@@ -15,8 +15,10 @@ pub mod calm_mode;
 pub mod capabilities;
 pub mod commands;
 pub mod diagnostics;
+pub mod iui;
 pub mod markdown_split;
 pub mod model;
+pub mod onboarding;
 pub mod remote_stream;
 pub mod sanitize;
 pub mod state;
@@ -44,6 +46,9 @@ pub use diagnostics::{
     extract_projection_actions, extract_projection_choices, find_peer_record, join_node_and_peer,
     resolve_local_node_label,
 };
+pub use iui::{
+    IuiBlockView, IuiManager, IuiTextSegment, IuiView, MAX_IUI_INSTANCES, split_iui_segments,
+};
 pub use markdown_split::{MAX_RICH_TAIL_BYTES, MarkdownSplit, StreamingMarkdownSplitter};
 pub use model::{
     AgentsRosterView, BoardView, ComposerView, ConversationHeaderView, DiagnosticsView,
@@ -52,6 +57,12 @@ pub use model::{
     SlashCommandItemView, SlashMenuView, StreamingTailView, ToastItem, ToastsView,
     TranscriptSnapshot, TranscriptView, UiEffect, UiHotPatch, UiHotPatchKind, UiIntent, UiModel,
     UiRoute, UiUpdate, UiWireInput, find_swarm_member, sort_inbox_snapshot,
+};
+pub use onboarding::{
+    DaemonOfflineRecoveryView, EmptyStateKind, EmptyStateView, ONBOARDING_TOTAL_STEPS,
+    OnboardingReadinessView, OnboardingStage, OnboardingState, OnboardingStepStatus,
+    OnboardingStepView, OnboardingView, PairingV3View, StarterAction, derive_onboarding_view,
+    has_paired_device, is_surface_healthy,
 };
 pub use remote_stream::{
     PeerStreamPhase, PeerSubscriptionKey, PeerSubscriptionRecord, ReadOnlyReason, RpcAccessClass,
@@ -65,15 +76,16 @@ pub use sanitize::{
 pub use state::{
     ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, BoardMessageView, BudgetSummarySnapshot,
     DEFAULT_MODEL_NAME, DIRTY_AGENTS_ROSTER, DIRTY_ALL, DIRTY_ALL_SECTIONS, DIRTY_COMPOSER,
-    DIRTY_DIAGNOSTICS, DIRTY_FILE_DRAWER, DIRTY_HEADER, DIRTY_INBOX, DIRTY_INSPECTOR, DIRTY_MODAL,
-    DIRTY_NONE, DIRTY_PALETTE_LIST, DIRTY_SHELL, DIRTY_SIDEBAR, DIRTY_SLASH_MENU,
-    DIRTY_STREAM_TAIL, DIRTY_TOASTS, DIRTY_TRANSCRIPT, DIRTY_VOICE_BAR, DIRTY_WORKSPACE,
-    DaemonInfoSnapshot, DiagnosticErrorEntry, DivergentBranchNotice, FALLBACK_MODELS,
-    ImageMarkerView, InboundPolicySnapshot, InboxFilterCounts, MAX_DIAGNOSTIC_ERRORS,
-    MeshStatusSnapshot, QueuedPromptChip, RemoteInboxNodeStatus, RemoteSessionContext,
-    RendezvousPairingView, SwarmKey, SwarmTreeRow, ThoughtBlockState, TreeNodeRow, WebCardChoice,
-    WebCardKind, WebCardStatus, WebCardView, WebSessionSummary, WebSwarmSummary, WebTranscriptItem,
-    WebUiState, extract_mentions, model_badges, thinking_level_label, truncate_single_line,
+    DIRTY_DIAGNOSTICS, DIRTY_FILE_DRAWER, DIRTY_HEADER, DIRTY_INBOX, DIRTY_INSPECTOR, DIRTY_IUI,
+    DIRTY_MODAL, DIRTY_NONE, DIRTY_ONBOARDING, DIRTY_PALETTE_LIST, DIRTY_SHELL, DIRTY_SIDEBAR,
+    DIRTY_SLASH_MENU, DIRTY_STREAM_TAIL, DIRTY_TOASTS, DIRTY_TRANSCRIPT, DIRTY_VOICE_BAR,
+    DIRTY_WORKSPACE, DaemonInfoSnapshot, DaemonProvidersSnapshot, DiagnosticErrorEntry,
+    DivergentBranchNotice, FALLBACK_MODELS, ImageMarkerView, InboundPolicySnapshot,
+    InboxFilterCounts, MAX_DIAGNOSTIC_ERRORS, MeshStatusSnapshot, ProviderReadinessSnapshot,
+    QueuedPromptChip, RemoteInboxNodeStatus, RemoteSessionContext, RendezvousPairingView, SwarmKey,
+    SwarmTreeRow, ThoughtBlockState, TreeNodeRow, WebCardChoice, WebCardKind, WebCardStatus,
+    WebCardView, WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState,
+    extract_mentions, model_badges, thinking_level_label, truncate_single_line,
 };
 pub use transport::{
     ActiveModal, ConnectionStatus, EnvelopeCodec, InboxFilter, InspectorTab, PlaintextJsonCodec,

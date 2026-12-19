@@ -942,6 +942,7 @@ mod tests {
             active_turns: 2,
             running_tasks: 1,
             iroh_relay_mode: "default".to_owned(),
+            ..DaemonInfoSnapshot::default()
         });
 
         let mut per_project = BTreeMap::new();
@@ -1126,6 +1127,7 @@ mod tests {
             active_turns: 0,
             running_tasks: 0,
             iroh_relay_mode: xss.to_owned(),
+            ..DaemonInfoSnapshot::default()
         });
         state.cross_node_budgets = vec![CrossNodeBudgetSummary {
             project: ProjectSlug::parse("safe-slug").expect("slug"),

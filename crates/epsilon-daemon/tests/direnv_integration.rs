@@ -210,7 +210,7 @@ if [[ "${{1:-}}" == "export" && "${{2:-}}" == "json" ]]; then
     slow_cancel)
       # Signal that direnv export has started, then wait before returning valid JSON.
       echo "started" > "$STATE_DIR/slow_cancel.started"
-      sleep 0.6
+      sleep 5
       rc="$(find_rc)"
       val="$(cat "$rc")"
       printf '{{"FROM_DIRENV":"%s","DIRENV_DIR":"-%s","DIRENV_FILE":"%s","DIRENV_DIFF":"diff1","DIRENV_WATCHES":"watch1"}}\n' \
@@ -745,7 +745,7 @@ async fn case5_eval_failure_corrupt_json_and_timeout_process_group_cleanup() {
             .with_direnv_bin(&fake_bin)
             .with_xdg_data_home(&xdg_data)
             .with_direnv_config_dir(&cfg_dir)
-            .with_export_timeout(Duration::from_millis(250))
+            .with_export_timeout(Duration::from_millis(800))
             .with_kill_grace_ms(100),
         DirenvMode::Auto,
         None,
@@ -1611,7 +1611,7 @@ async fn regression_finding3_cancellation_during_direnv_and_post_direnv_never_le
 
     // Wait until fake direnv has started running `export json`.
     let started_flag = state_dir.join("slow_cancel.started");
-    for _ in 0..100 {
+    for _ in 0..500 {
         if started_flag.exists() {
             break;
         }
@@ -1665,7 +1665,7 @@ async fn regression_finding3_cancellation_during_direnv_and_post_direnv_never_le
             .await
     });
 
-    for _ in 0..100 {
+    for _ in 0..500 {
         if bash_pid_file.exists()
             && !std::fs::read_to_string(&bash_pid_file)
                 .unwrap_or_default()

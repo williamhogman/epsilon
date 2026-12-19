@@ -25,11 +25,11 @@ use epsilon_proto::{
 };
 use epsilon_ui_model::{
     ArtifactSource, CompactTab, ConnectionStatus, DIRTY_AGENTS_ROSTER, DIRTY_COMPOSER,
-    DIRTY_DIAGNOSTICS, DIRTY_FILE_DRAWER, DIRTY_HEADER, DIRTY_INBOX, DIRTY_INSPECTOR, DIRTY_MODAL,
-    DIRTY_PALETTE_LIST, DIRTY_SHELL, DIRTY_SIDEBAR, DIRTY_SLASH_MENU, DIRTY_STREAM_TAIL,
-    DIRTY_TOASTS, DIRTY_TRANSCRIPT, DIRTY_VOICE_BAR, DIRTY_WORKSPACE, FilePreviewContent,
-    SurfaceCapabilities, UiEffect, UiEvent, UiHotPatchKind, UiIntent, UiWireInput, VoiceHostEvent,
-    VoiceTarget,
+    DIRTY_DIAGNOSTICS, DIRTY_FILE_DRAWER, DIRTY_HEADER, DIRTY_INBOX, DIRTY_INSPECTOR, DIRTY_IUI,
+    DIRTY_MODAL, DIRTY_ONBOARDING, DIRTY_PALETTE_LIST, DIRTY_SHELL, DIRTY_SIDEBAR,
+    DIRTY_SLASH_MENU, DIRTY_STREAM_TAIL, DIRTY_TOASTS, DIRTY_TRANSCRIPT, DIRTY_VOICE_BAR,
+    DIRTY_WORKSPACE, FilePreviewContent, SurfaceCapabilities, UiEffect, UiEvent, UiHotPatchKind,
+    UiIntent, UiWireInput, VoiceHostEvent, VoiceTarget,
 };
 use serde_json::{Value, json};
 
@@ -800,7 +800,7 @@ fn golden_ui_model_section_json_fixtures_match_deterministically() {
                 scope: EventScope::Session(sid.clone()),
                 event: DaemonEvent::TurnTextDelta {
                     session_id: sid,
-                    delta: "Unified UI model is active.\n\nStreaming tail...".to_owned(),
+                    delta: "Unified UI model is active.\n:::ui id=\"status\" title=\"Status\"\n---js\nconst [ready, setReady] = useState(true);\n---\n<Metric label=\"Mode\" value=\"Live\" />\n:::\n\nStreaming tail...".to_owned(),
                 },
             }),
         },
@@ -883,7 +883,7 @@ fn golden_ui_model_section_json_fixtures_match_deterministically() {
         std::fs::create_dir_all(&fixture_dir).expect("create fixture dir");
     }
 
-    let sections: [(&str, u32); 17] = [
+    let sections: [(&str, u32); 19] = [
         ("streaming_tail.json", DIRTY_STREAM_TAIL),
         ("palette.json", DIRTY_PALETTE_LIST),
         ("slash_menu.json", DIRTY_SLASH_MENU),
@@ -901,6 +901,8 @@ fn golden_ui_model_section_json_fixtures_match_deterministically() {
         ("file_drawer.json", DIRTY_FILE_DRAWER),
         ("voice_bar.json", DIRTY_VOICE_BAR),
         ("toasts.json", DIRTY_TOASTS),
+        ("iui.json", DIRTY_IUI),
+        ("onboarding.json", DIRTY_ONBOARDING),
     ];
 
     for (filename, bit) in sections {
@@ -948,4 +950,56 @@ fn golden_ui_model_section_json_fixtures_match_deterministically() {
 
     // SAFETY: created above, freed once.
     unsafe { epsilon_ui_free(handle) };
+}
+
+#[test]
+fn pairing_uri_v3_ffi_parses_safe_preview_and_rejects_v1_and_query_params() {
+    use epsilon_crypto::{Ed25519KeyPair, format_pairing_uri_v3};
+    use epsilon_mobile_ffi::epsilon_mobile_mesh_parse_pairing_uri_v3;
+    use epsilon_proto::{PAIRING_V3_VERSION, PairV3Payload};
+
+    let host_key = Ed25519KeyPair::from_secret_bytes(&[0x42; 32]);
+    let secret_hex = "ab".repeat(32);
+    let payload = PairV3Payload {
+        v: PAIRING_V3_VERSION,
+        host_peer_id: host_key.peer_id(),
+        direct_addrs: vec!["127.0.0.1:41234".to_owned()],
+        relay_url: Some("https://relay.example.com".to_owned()),
+        session_id: "0123456789abcdef0123456789abcdef".to_owned(),
+        ephemeral_secret: secret_hex.clone(),
+        expires_at_ms: 1_900_000_000_000,
+        node_label: Some("mac-studio".to_owned()),
+    };
+    let uri = format_pairing_uri_v3(&payload).expect("format v3 uri");
+    let c_uri = CString::new(uri.expose_uri()).expect("cstr");
+    // SAFETY: valid NUL-terminated C string.
+    let parsed = unsafe { take_json(epsilon_mobile_mesh_parse_pairing_uri_v3(c_uri.as_ptr())) };
+    assert_eq!(parsed["ok"], json!(true), "parsed={parsed}");
+    let raw_json = serde_json::to_string(&parsed).expect("json");
+    assert!(
+        !raw_json.contains(&secret_hex),
+        "ephemeral_secret MUST NOT be echoed in preview JSON!"
+    );
+    assert!(
+        !raw_json.contains("epsilon-pair://v3#"),
+        "raw URI MUST NOT be echoed in preview JSON!"
+    );
+    assert_eq!(parsed["data"]["host_peer_id"], json!(host_key.peer_id()));
+    assert_eq!(parsed["data"]["node_label"], json!("mac-studio"));
+    assert_eq!(
+        parsed["data"]["session_id"],
+        json!("0123456789abcdef0123456789abcdef")
+    );
+
+    // Reject v1 URI fail-closed.
+    let v1 = CString::new("epsilon-pair://v1#abc").expect("v1");
+    // SAFETY: valid NUL-terminated C string.
+    let v1_res = unsafe { take_json(epsilon_mobile_mesh_parse_pairing_uri_v3(v1.as_ptr())) };
+    assert_eq!(v1_res["ok"], json!(false));
+
+    // Reject `?query` parameters fail-closed.
+    let with_q = CString::new(format!("{}?secret=leak", uri.expose_uri())).expect("q");
+    // SAFETY: valid NUL-terminated C string.
+    let q_res = unsafe { take_json(epsilon_mobile_mesh_parse_pairing_uri_v3(with_q.as_ptr())) };
+    assert_eq!(q_res["ok"], json!(false));
 }

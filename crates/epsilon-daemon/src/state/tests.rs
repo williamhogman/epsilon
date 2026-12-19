@@ -2160,3 +2160,229 @@ async fn chief_of_staff_receives_real_skill_and_live_workspace_project_ground_tr
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn daemon_configure_provider_is_local_only_atomic_0600_redacted_and_fails_closed() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("proj-a");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+
+    let (state, _rx) = DaemonState::initialize(DaemonConfig::for_home_dir(&home))
+        .await
+        .expect("init daemon");
+
+    // 1. daemon.info reports projects_count = 0 initially, then 1 after project.create.
+    let info0 = state
+        .handle_request(RpcRequest::new(1u64, "daemon.info", json!({})))
+        .await;
+    assert_eq!(info0.result().expect("info0")["projects_count"], json!(0));
+
+    let proj_resp = state
+        .handle_request(RpcRequest::new(
+            2u64,
+            "project.create",
+            json!({
+                "slug": "wave2-proj",
+                "repo_path": repo.to_string_lossy(),
+            }),
+        ))
+        .await;
+    assert!(proj_resp.error().is_none(), "{:?}", proj_resp.error());
+
+    let info1 = state
+        .handle_request(RpcRequest::new(3u64, "daemon.info", json!({})))
+        .await;
+    assert_eq!(info1.result().expect("info1")["projects_count"], json!(1));
+
+    // 2. Remote mesh callers CANNOT invoke daemon.configure_provider (never in DaemonRpcMethod).
+    assert!(
+        epsilon_proto::DaemonRpcMethod::from_method_name("daemon.configure_provider").is_none(),
+        "daemon.configure_provider must never be registered in DaemonRpcMethod"
+    );
+    let remote_caller =
+        crate::mesh_authz::RpcCallerContext::MeshPeer(crate::mesh_authz::VerifiedMeshPeer {
+            auth_node: epsilon_bus::AuthorizedNode {
+                cert_id: "cert-remote".to_owned(),
+                peer_id: epsilon_proto::PeerId::from("peer-remote-owner"),
+                label: "ios".to_owned(),
+                trust_tier: epsilon_proto::NodeTrustTier::OwnerDevice,
+                can_enroll_ephemeral: false,
+                allowed_projects: Vec::new(),
+                issued_at_ms: 1,
+                expires_at_ms: u64::MAX,
+                delegation_depth: 0,
+                enrolled_by_cert_id: None,
+                enrolled_by_peer_id: None,
+            },
+            hop_count: 0,
+            negotiated_protocol: epsilon_proto::RPC_PROTOCOL_VERSION_CURRENT,
+            remote_daemon_version: None,
+        });
+    let remote_resp = state
+        .handle_request_with_caller(
+            &remote_caller,
+            RpcRequest::new(
+                4u64,
+                "daemon.configure_provider",
+                json!({ "openai_api_key": "sk-remote-blocked" }),
+            ),
+        )
+        .await;
+    assert_eq!(
+        remote_resp.error().expect("remote must fail").code,
+        super::params::error_codes::MESH_AUTH_DENIED
+    );
+
+    // 3. Input validation failures fail closed without echoing secrets.
+    let bad_non_obj = state
+        .handle_request(RpcRequest::new(
+            5u64,
+            "daemon.configure_provider",
+            json!([]),
+        ))
+        .await;
+    assert_eq!(
+        bad_non_obj.error().expect("non-obj").code,
+        RpcError::INVALID_PARAMS
+    );
+
+    let bad_empty = state
+        .handle_request(RpcRequest::new(
+            6u64,
+            "daemon.configure_provider",
+            json!({}),
+        ))
+        .await;
+    assert_eq!(
+        bad_empty.error().expect("empty").code,
+        RpcError::INVALID_PARAMS
+    );
+
+    let bad_unknown = state
+        .handle_request(RpcRequest::new(
+            7u64,
+            "daemon.configure_provider",
+            json!({ "anthropic_api_key": "sk-ant-nope" }),
+        ))
+        .await;
+    let unknown_err = bad_unknown.error().expect("unknown field");
+    assert_eq!(unknown_err.code, RpcError::INVALID_PARAMS);
+    assert!(!unknown_err.message.contains("sk-ant-nope"));
+
+    let bad_ctrl = state
+        .handle_request(RpcRequest::new(
+            8u64,
+            "daemon.configure_provider",
+            json!({ "openai_api_key": "sk-bad\nINJECTED=1" }),
+        ))
+        .await;
+    let ctrl_err = bad_ctrl.error().expect("newline must fail");
+    assert_eq!(ctrl_err.code, RpcError::INVALID_PARAMS);
+    assert!(!ctrl_err.message.contains("sk-bad"));
+    assert!(!ctrl_err.message.contains("INJECTED"));
+
+    let huge = "s".repeat(4097);
+    let bad_len = state
+        .handle_request(RpcRequest::new(
+            9u64,
+            "daemon.configure_provider",
+            json!({ "gemini_api_key": huge }),
+        ))
+        .await;
+    assert_eq!(
+        bad_len.error().expect("oversized").code,
+        RpcError::INVALID_PARAMS
+    );
+
+    // 4. Preserve unrelated entries in daemon.env, merge keys atomically with 0600, and hot-reload.
+    let env_path = crate::env_file::daemon_env_path(&home);
+    let mut seed_entries = std::collections::BTreeMap::new();
+    seed_entries.insert("CUSTOM_FLAG".to_owned(), "keep_me".to_owned());
+    crate::env_file::write_daemon_env_file_atomic(&env_path, &seed_entries).expect("seed env");
+
+    let secret_openai = "sk-local-super-secret-999";
+    let ok_resp = state
+        .handle_request(RpcRequest::new(
+            10u64,
+            "daemon.configure_provider",
+            json!({
+                "openai_api_key": secret_openai,
+                "default_model": "gpt-5",
+            }),
+        ))
+        .await;
+    assert!(ok_resp.error().is_none(), "{:?}", ok_resp.error());
+    let ok_json = serde_json::to_string(ok_resp.result().expect("ok result")).expect("json");
+    assert!(
+        !ok_json.contains(secret_openai),
+        "secret leaked in response!"
+    );
+    let ok_val = ok_resp.result().expect("ok val");
+    assert_eq!(ok_val["reloaded"], json!(true));
+    assert_eq!(ok_val["env_file_loaded"], json!(true));
+    assert_eq!(ok_val["default_model"], json!("gpt-5"));
+    assert_eq!(ok_val["default_provider"], json!("openai"));
+    assert_eq!(ok_val["model_configured"], json!(true));
+    assert_eq!(ok_val["providers"]["openai"]["configured"], json!(true));
+
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&env_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "daemon.env must be strictly mode 0600");
+    }
+    let loaded = crate::env_file::load_daemon_env_file(&env_path)
+        .expect("load env")
+        .expect("some env");
+    assert_eq!(loaded["CUSTOM_FLAG"], "keep_me");
+    assert_eq!(loaded["OPENAI_API_KEY"], secret_openai);
+    assert_eq!(loaded["EPSILON_DEFAULT_MODEL"], "gpt-5");
+
+    // 5. Symlink daemon.env fails closed on daemon.configure_provider.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&env_path).expect("rm env");
+        let target = tmp.path().join("other.env");
+        std::fs::write(&target, "OPENAI_API_KEY=sk-other\n").expect("write target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        std::os::unix::fs::symlink(&target, &env_path).expect("symlink");
+
+        let sym_resp = state
+            .handle_request(RpcRequest::new(
+                11u64,
+                "daemon.configure_provider",
+                json!({ "gemini_api_key": "AIza-never-write-symlink" }),
+            ))
+            .await;
+        let sym_err = sym_resp.error().expect("symlink must fail closed");
+        assert!(
+            sym_err.message.contains("symlink"),
+            "err={}",
+            sym_err.message
+        );
+        assert!(!sym_err.message.contains("AIza-never-write-symlink"));
+    }
+
+    // 6. daemon.reload_config remains untouched and still rejects params fail-closed.
+    let reload_bad = state
+        .handle_request(RpcRequest::new(
+            12u64,
+            "daemon.reload_config",
+            json!({ "openai_api_key": "sk-nope" }),
+        ))
+        .await;
+    assert_eq!(
+        reload_bad.error().expect("reload rejects params").code,
+        RpcError::INVALID_PARAMS
+    );
+
+    state.shutdown().await;
+}

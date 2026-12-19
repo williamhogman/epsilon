@@ -579,6 +579,57 @@ pub unsafe extern "C" fn epsilon_mobile_mesh_parse_pairing_uri_v2(
     })
 }
 
+/// Strictly parse and validate a `#fragment`-only `epsilon-pair://v3#<base64url>` pairing URI,
+/// returning safe non-secret preview metadata WITHOUT echoing `ephemeral_secret` or the raw URI.
+///
+/// # Safety
+/// If `uri` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
+/// `MAX_PAIRING_URI_V2_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_parse_pairing_uri_v3(
+    uri: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_PAIRING_URI_V2_BYTES + 1` bytes.
+        let uri_str = unsafe { read_c_str_bounded(uri, MAX_PAIRING_URI_V2_BYTES, "uri") }?;
+        mesh_client::parse_mesh_pairing_uri_v3(uri_str)
+    })
+}
+
+/// Execute a 1-way ephemeral v3 pairing handshake over `/epsilon/pair/1` (`ALPN_PAIR_V1`)
+/// using `handle`'s client identity and `iroh` transport.
+///
+/// # Safety
+/// - `handle` must be NULL or a live pointer returned by `epsilon_mobile_mesh_create`.
+/// - `uri` must be NULL or readable NUL-terminated bytes.
+/// - `device_label` may be NULL or readable NUL-terminated bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_mesh_pair_v3_join(
+    handle: *mut EpsilonMeshClient,
+    uri: *const c_char,
+    device_label: *const c_char,
+    timeout_ms: u64,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `mesh_client_ref` checks NULL and caller guarantees live handle.
+        let client = unsafe { mesh_client_ref(handle) }?;
+        // SAFETY: `read_c_str_bounded` checks NULL and bounds scan length.
+        let uri_str = unsafe { read_c_str_bounded(uri, MAX_PAIRING_URI_V2_BYTES, "uri") }?;
+        let label = if device_label.is_null() {
+            None
+        } else {
+            // SAFETY: `read_c_str_bounded` checks NULL and bounds scan length.
+            let lbl = unsafe { read_c_str_bounded(device_label, 256, "device_label") }?;
+            if lbl.trim().is_empty() {
+                None
+            } else {
+                Some(lbl.trim().to_owned())
+            }
+        };
+        client.pair_v3_join(uri_str, label, timeout_ms)
+    })
+}
+
 /// Fail-closed validate and activate Keychain-backed `MeshOwnerCredentialsV2` JSON.
 ///
 /// # Safety

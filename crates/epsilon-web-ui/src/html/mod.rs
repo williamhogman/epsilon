@@ -214,6 +214,7 @@ fn render_active_modal(state: &WebUiState, out: &mut String) {
         ActiveModal::Tasks => swarm_inbox::render_tasks_modal(state, out),
         ActiveModal::SpawnAgent => render_spawn_agent_modal(state, out),
         ActiveModal::ReconcileBranch => render_reconcile_branch_modal(state, out),
+        ActiveModal::RegisterProject | ActiveModal::Onboarding => {}
     }
 }
 

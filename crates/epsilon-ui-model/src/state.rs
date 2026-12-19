@@ -520,8 +520,10 @@ pub const DIRTY_INSPECTOR: u32 = 1 << 13;
 pub const DIRTY_FILE_DRAWER: u32 = 1 << 14;
 pub const DIRTY_VOICE_BAR: u32 = 1 << 15;
 pub const DIRTY_TOASTS: u32 = 1 << 16;
+pub const DIRTY_IUI: u32 = 1 << 17;
+pub const DIRTY_ONBOARDING: u32 = 1 << 18;
 pub const DIRTY_ALL: u32 = 0x7FF;
-pub const DIRTY_ALL_SECTIONS: u32 = 0x1_FFFF;
+pub const DIRTY_ALL_SECTIONS: u32 = 0x7_FFFF;
 
 /// Default initial tail window size for fast cold `session.open` (`BE-2`/`NET-5`).
 pub const SESSION_OPEN_TAIL_LIMIT: usize = 32;
@@ -706,8 +708,43 @@ pub struct RemoteSessionContext {
 /// Maximum number of recent RPC/connection diagnostic entries retained in memory.
 pub const MAX_DIAGNOSTIC_ERRORS: usize = 50;
 
+/// Per-provider configuration readiness returned inside `daemon.info` / `daemon.reload_config`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderReadinessSnapshot {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Aggregated native provider readiness (`gemini` and `openai`) returned by `daemon.info`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonProvidersSnapshot {
+    #[serde(default)]
+    pub gemini: ProviderReadinessSnapshot,
+    #[serde(default)]
+    pub openai: ProviderReadinessSnapshot,
+}
+
+fn deserialize_model_string_or_object<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::String(s) => Ok(s),
+        Value::Object(map) => Ok(map
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()),
+        Value::Null => Ok(String::new()),
+        _ => Ok(String::new()),
+    }
+}
+
 /// On-demand daemon runtime snapshot returned by `daemon.info` (`[D72]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonInfoSnapshot {
     #[serde(default)]
     pub pid: u32,
@@ -720,17 +757,29 @@ pub struct DaemonInfoSnapshot {
     #[serde(default)]
     pub swarms_count: usize,
     #[serde(default)]
+    pub projects_count: usize,
+    #[serde(default)]
     pub tasks_count: usize,
     #[serde(default)]
     pub schedules_count: usize,
     #[serde(default)]
     pub latest_seq: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_model_string_or_object")]
     pub default_model: String,
+    #[serde(default)]
+    pub default_model_name: String,
+    #[serde(default)]
+    pub default_provider: String,
     #[serde(default)]
     pub model_configured: bool,
     #[serde(default)]
     pub model_auth_error: Option<String>,
+    #[serde(default)]
+    pub providers: DaemonProvidersSnapshot,
+    #[serde(default)]
+    pub env_file_path: String,
+    #[serde(default)]
+    pub env_file_loaded: bool,
     #[serde(default)]
     pub draining: bool,
     #[serde(default)]
@@ -1134,6 +1183,8 @@ pub struct WebUiState {
     next_rpc_id: u64,
     pending_requests: BTreeMap<RpcId, PendingRequest>,
     pending_followups: Vec<WebAction>,
+    /// Prompt queued on Day-1 (when `active_session_id` is None) while Chief of Staff initializes.
+    pub(crate) pending_cos_prompt: Option<(String, PromptMode)>,
     rendered_entry_ids: BTreeSet<EntryId>,
     initial_remote_gateway_refreshed: bool,
     /// Total entries reported by the daemon for the active session (even when tail-paginated).
@@ -1309,6 +1360,7 @@ impl WebUiState {
             next_rpc_id: 1,
             pending_requests: BTreeMap::new(),
             pending_followups: Vec::new(),
+            pending_cos_prompt: None,
             rendered_entry_ids: BTreeSet::new(),
             initial_remote_gateway_refreshed: false,
             session_total_entries: 0,
@@ -1704,6 +1756,8 @@ impl WebUiState {
             ActiveModal::Tasks => "tasks",
             ActiveModal::SpawnAgent => "spawn_agent",
             ActiveModal::ReconcileBranch => "reconcile_branch",
+            ActiveModal::RegisterProject => "register_project",
+            ActiveModal::Onboarding => "onboarding",
         }
     }
 
@@ -1941,6 +1995,24 @@ impl WebUiState {
         std::mem::take(&mut self.pending_hot_patches)
     }
 
+    /// Allocate a monotonic collision-free RPC request ID for `UiModel`-owned onboarding/IUI RPCs.
+    pub(crate) fn alloc_ui_model_rpc_id(&mut self) -> u64 {
+        let id = self.next_rpc_id;
+        self.next_rpc_id = self.next_rpc_id.saturating_add(1);
+        id
+    }
+
+    /// Enqueue a `daemon.info` refresh request tracked by `WebUiState`.
+    pub(crate) fn enqueue_daemon_info<T: WebTransport>(&mut self, transport: &mut T) {
+        let req = self.alloc_request("daemon.info", json!({}), PendingRequest::DaemonInfo);
+        let _ = transport.enqueue_request(req);
+    }
+
+    /// Emit one coalesced 60fps [`UiHotPatchKind::IuiPatch`] delta for a streaming IUI block.
+    pub(crate) fn push_iui_hot_patch(&mut self, block_id: &str, chunk: &str) {
+        self.push_hot_patch(crate::model::UiHotPatchKind::IuiPatch, block_id, chunk);
+    }
+
     /// Flush any follow-up actions queued while processing server responses
     /// (such as subscribing to newly created sessions/swarms or initialized User Agent).
     pub fn flush_followups<T: WebTransport>(&mut self, transport: &mut T) {
@@ -1984,6 +2056,8 @@ impl WebUiState {
             },
             transport,
         );
+        let info_req = self.alloc_request("daemon.info", json!({}), PendingRequest::DaemonInfo);
+        let _ = transport.enqueue_request(info_req);
     }
 
     /// Handle one UI/host event, mutating state and emitting any required RPC requests.
@@ -2685,7 +2759,45 @@ impl WebUiState {
                         transport,
                     );
                 } else {
-                    self.set_info_banner("No active session selected.");
+                    // Fix Day-1 dead composer: auto-open or auto-init Chief of Staff and deliver prompt seamlessly.
+                    self.composer_text.clear();
+                    self.bump_composer_text_version();
+                    self.slash_selected_index = 0;
+                    self.clear_banner();
+                    if let Some(ua) = self.user_agent.clone() {
+                        let sid = ua.session_id.clone();
+                        self.active_session_id = Some(sid.clone());
+                        self.active_view = WebView::Transcript;
+                        let _ = self.dispatch_action(
+                            WebAction::OpenSession {
+                                session_id: sid.clone(),
+                            },
+                            transport,
+                        );
+                        let _ = self.dispatch_action(
+                            WebAction::SendPrompt {
+                                session_id: sid,
+                                text: trimmed.to_owned(),
+                                mode,
+                            },
+                            transport,
+                        );
+                    } else {
+                        self.pending_cos_prompt = Some((trimmed.to_owned(), mode));
+                        self.active_view = WebView::Transcript;
+                        let server_id = self
+                            .local_peer_id
+                            .as_ref()
+                            .map(|p| p.as_str().to_owned())
+                            .unwrap_or_else(|| "local".to_owned());
+                        let _ = self.dispatch_action(
+                            WebAction::UserAgentInit {
+                                server_id,
+                                model: None,
+                            },
+                            transport,
+                        );
+                    }
                 }
             }
             UiEvent::CancelTurn => {
@@ -4641,6 +4753,8 @@ impl WebUiState {
             transport,
         );
         let _ = self.dispatch_action(WebAction::ListSwarms, transport);
+        let info_req = self.alloc_request("daemon.info", json!({}), PendingRequest::DaemonInfo);
+        let _ = transport.enqueue_request(info_req);
     }
 
     /// Apply a decoded [`ServerFrame`] (either an `RpcResponse` or a sequenced
@@ -6433,6 +6547,7 @@ impl WebUiState {
                                 self.diagnostics_refresh_count.saturating_add(1);
                         }
                         self.update_diagnostics_loading_flag();
+                        self.dirty_mask |= DIRTY_ONBOARDING | DIRTY_SHELL;
                         if self.diagnostics_open {
                             self.dirty_mask |= DIRTY_DIAGNOSTICS;
                         }
@@ -7093,7 +7208,8 @@ impl WebUiState {
         if let Some(div) = parse_divergent_branch_notice(val) {
             self.divergent_branch = Some(div);
         }
-        if focus_session && let Some(ref ua) = rec {
+        let should_focus = focus_session || self.pending_cos_prompt.is_some();
+        if should_focus && let Some(ref ua) = rec {
             let meta = SessionMeta {
                 session_id: ua.session_id.clone(),
                 project_key: "user-agent".to_owned(),
@@ -7112,6 +7228,13 @@ impl WebUiState {
             self.pending_followups.push(WebAction::OpenSession {
                 session_id: ua.session_id.clone(),
             });
+            if let Some((text, mode)) = self.pending_cos_prompt.take() {
+                self.pending_followups.push(WebAction::SendPrompt {
+                    session_id: ua.session_id.clone(),
+                    text,
+                    mode,
+                });
+            }
         }
         self.user_agent = rec;
     }
@@ -7871,7 +7994,7 @@ impl WebUiState {
         }
     }
 
-    fn is_active_session(&self, session_id: &SessionId) -> bool {
+    pub(crate) fn is_active_session(&self, session_id: &SessionId) -> bool {
         self.active_session_id.as_ref() == Some(session_id)
     }
 

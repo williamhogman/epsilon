@@ -2,10 +2,40 @@
   "connection": {
     "state": "connected"
   },
+  "daemon_info": {
+    "active_turns": 0,
+    "default_model": "",
+    "default_model_name": "",
+    "default_provider": "",
+    "draining": false,
+    "env_file_loaded": false,
+    "env_file_path": "",
+    "home_dir": "",
+    "iroh_relay_mode": "",
+    "latest_seq": 0,
+    "model_auth_error": null,
+    "model_configured": false,
+    "pid": 4242,
+    "projects_count": 0,
+    "providers": {
+      "gemini": {
+        "configured": false
+      },
+      "openai": {
+        "configured": false
+      }
+    },
+    "running_tasks": 0,
+    "schedules_count": 0,
+    "sessions_count": 0,
+    "socket_path": "~/.epsilon/daemon.sock",
+    "swarms_count": 0,
+    "tasks_count": 0
+  },
   "loading": false,
   "open": false,
   "peers": [],
   "recent_errors": [],
-  "refresh_count": 0,
-  "snapshot_json": "{\n  \"budgets\": [],\n  \"connection\": {\n    \"state\": \"connected\"\n  },\n  \"daemon\": null,\n  \"inbound_policy\": null,\n  \"local_peer_id\": null,\n  \"mesh_status\": null,\n  \"nodes\": [],\n  \"peers\": [],\n  \"recent_rpc_errors\": []\n}"
+  "refresh_count": 1,
+  "snapshot_json": "{\n  \"budgets\": [],\n  \"connection\": {\n    \"state\": \"connected\"\n  },\n  \"daemon\": {\n    \"active_turns\": 0,\n    \"default_model\": \"\",\n    \"draining\": false,\n    \"iroh_relay_mode\": \"\",\n    \"model_auth_error\": null,\n    \"model_configured\": false,\n    \"pid\": 4242,\n    \"running_tasks\": 0,\n    \"sessions_count\": 0,\n    \"swarms_count\": 0,\n    \"tasks_count\": 0\n  },\n  \"inbound_policy\": null,\n  \"local_peer_id\": null,\n  \"mesh_status\": null,\n  \"nodes\": [],\n  \"peers\": [],\n  \"recent_rpc_errors\": []\n}"
 }

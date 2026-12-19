@@ -8,14 +8,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use epsilon_iui::{HostAction, HostBridgeValidator};
+use epsilon_proto::artifact::{EpsilonUri, parse_epsilon_uri};
+use epsilon_proto::card::CardKind;
 use epsilon_proto::{
-    ApprovalDecisionKind, BoardMessage, CrossNodeBudgetSummary, EventScope, InboxProjectionItem,
-    InboxProjectionSnapshot, InboxTierCounts, ModelConfig, PeerId, ProjectRecord, ProjectSlug,
-    PromptMode, RpcRequest, ServerFrame, SessionId, SessionState, SwarmId, SwarmMember,
-    SwarmRoster, TaskInfo, TokenUsage, TransportPath, UserAgentRecord,
+    ApprovalDecisionKind, BoardMessage, CrossNodeBudgetSummary, DaemonEvent, EventScope,
+    InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts, ModelConfig, PeerId,
+    ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest, ServerFrame, SessionId,
+    SessionState, SwarmId, SwarmMember, SwarmRoster, TaskInfo, TokenUsage, TransportPath,
+    UserAgentRecord,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::artifact_state::{
     ArtifactBoardFilter, ArtifactDrawerState, ArtifactSource, FilePreviewContent, TurnArtifactItem,
@@ -27,7 +31,11 @@ use crate::commands::{
     is_reflection_session,
 };
 use crate::diagnostics::{JoinedPeerSummary, collect_joined_peers};
+use crate::iui::{IuiManager, IuiView};
 use crate::markdown_split::{MarkdownSplit, StreamingMarkdownSplitter};
+use crate::onboarding::{
+    OnboardingState, OnboardingView, PairingV3View, derive_onboarding_view, is_surface_healthy,
+};
 use crate::remote_stream::{
     PeerStreamPhase, PeerSubscriptionKey, PeerSubscriptionRecord, RpcAccessClass, TargetNode,
     WritabilityCheck,
@@ -35,16 +43,17 @@ use crate::remote_stream::{
 use crate::state::{
     AssistantTurnView, BoardMessageView, BudgetSummarySnapshot, DIRTY_AGENTS_ROSTER, DIRTY_ALL,
     DIRTY_ALL_SECTIONS, DIRTY_COMPOSER, DIRTY_DIAGNOSTICS, DIRTY_FILE_DRAWER, DIRTY_HEADER,
-    DIRTY_INBOX, DIRTY_INSPECTOR, DIRTY_MODAL, DIRTY_NONE, DIRTY_PALETTE_LIST, DIRTY_SHELL,
-    DIRTY_SIDEBAR, DIRTY_SLASH_MENU, DIRTY_STREAM_TAIL, DIRTY_TOASTS, DIRTY_TRANSCRIPT,
-    DIRTY_VOICE_BAR, DIRTY_WORKSPACE, DaemonInfoSnapshot, DiagnosticErrorEntry,
-    DivergentBranchNotice, InboundPolicySnapshot, InboxFilterCounts, MeshStatusSnapshot,
-    QueuedPromptChip, RemoteInboxNodeStatus, SwarmKey, SwarmTreeRow, TreeNodeRow, WebCardView,
+    DIRTY_INBOX, DIRTY_INSPECTOR, DIRTY_IUI, DIRTY_MODAL, DIRTY_NONE, DIRTY_ONBOARDING,
+    DIRTY_PALETTE_LIST, DIRTY_SHELL, DIRTY_SIDEBAR, DIRTY_SLASH_MENU, DIRTY_STREAM_TAIL,
+    DIRTY_TOASTS, DIRTY_TRANSCRIPT, DIRTY_VOICE_BAR, DIRTY_WORKSPACE, DaemonInfoSnapshot,
+    DaemonProvidersSnapshot, DiagnosticErrorEntry, DivergentBranchNotice, InboundPolicySnapshot,
+    InboxFilterCounts, MeshStatusSnapshot, ProviderReadinessSnapshot, QueuedPromptChip,
+    RemoteInboxNodeStatus, SwarmKey, SwarmTreeRow, TreeNodeRow, WebCardKind, WebCardView,
     WebSessionSummary, WebTranscriptItem, WebUiState,
 };
 use crate::transport::{
     ActiveModal, ConnectionStatus, InboxFilter, InspectorTab, PlaintextJsonCodec, QueueTransport,
-    SwarmTab, ThemeMode, TransportKind, UiEvent, WebTransport, WebView,
+    SwarmTab, ThemeMode, TransportKind, UiEvent, WebAction, WebTransport, WebView,
 };
 use crate::voice::{VoiceBarView, VoiceEffect, VoiceHostEvent, VoiceTarget};
 
@@ -97,6 +106,8 @@ impl DirtySections {
     pub const FILE_DRAWER: Self = Self(DIRTY_FILE_DRAWER);
     pub const VOICE_BAR: Self = Self(DIRTY_VOICE_BAR);
     pub const TOASTS: Self = Self(DIRTY_TOASTS);
+    pub const IUI: Self = Self(DIRTY_IUI);
+    pub const ONBOARDING: Self = Self(DIRTY_ONBOARDING);
     pub const ALL: Self = Self(DIRTY_ALL_SECTIONS);
 
     pub const fn is_empty(self) -> bool {
@@ -126,6 +137,7 @@ pub enum UiHotPatchKind {
     BashStdout = 3,
     BashStderr = 4,
     ResetDraft = 5,
+    IuiPatch = 6,
 }
 
 /// One coalesced 60fps streaming delta chunk emitted without full-tree re-serialization.
@@ -184,6 +196,62 @@ pub enum UiIntent {
     ReconnectCatchUp,
     /// Dismiss the active status/error toast banner.
     DismissToast,
+    /// Mutate a reactive `useState` slot inside an IUI block (`user_dirty = true`).
+    IuiSetState {
+        block_id: String,
+        key: String,
+        value: Value,
+    },
+    /// Dispatch a bounded event handler on an IUI block runtime (validating emitted `HostAction`s).
+    IuiDispatchEvent {
+        block_id: String,
+        handler_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arg: Option<Value>,
+    },
+    /// Explicit per-block user opt-in toggle for Tier-3 `<HtmlSandbox>` execution (default `false`).
+    IuiSetHtmlSandboxOptIn { block_id: String, opted_in: bool },
+    /// Configure local daemon provider keys via strictly local-Unix `daemon.configure_provider`.
+    /// Raw API keys are NEVER stored in `UiModel` state, section JSON, toasts, or diagnostics.
+    ConfigureProviderKeys {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gemini_api_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        openai_api_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_model: Option<String>,
+    },
+    /// Hot-reload `<home_dir>/daemon.env` via `daemon.reload_config` (`{}`) and refresh readiness.
+    ReloadDaemonConfig,
+    /// Register the first project workspace (`project.create`) and refresh projects & readiness.
+    RegisterFirstProject {
+        slug: String,
+        repo_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Start a single-use 1-way ephemeral v3 mobile pairing session (`mesh.pair.start`).
+    StartMobilePairingV3 {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default)]
+        include_qr_svg: bool,
+        #[serde(default)]
+        include_qr_utf8: bool,
+    },
+    /// Poll status & 6-digit SAS for an active v3 pairing session (`mesh.pair.status`).
+    PollMobilePairingV3 { session_id: String },
+    /// Cancel an active v3 pairing session (`mesh.pair.cancel`) and clear pairing state.
+    CancelMobilePairingV3 { session_id: String },
+    /// Open or initialize Chief of Staff, navigate to `UiRoute::ChiefOfStaff`, and optionally send `initial_prompt`.
+    LaunchChiefOfStaff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_prompt: Option<String>,
+    },
+    /// Dismiss the progressive onboarding guide cleanly.
+    DismissOnboarding,
+    /// Reopen the progressive onboarding guide.
+    ReopenOnboarding,
 }
 
 /// Typed wire / host input fed into [`UiModel::apply_wire`].
@@ -304,6 +372,8 @@ pub struct ShellChromeView {
     pub diagnostics_open: bool,
     pub file_drawer_open: bool,
     pub connection: ConnectionStatus,
+    pub daemon_connected: bool,
+    pub healthy: bool,
     pub inbox_badge_count: usize,
     pub active_agents_count: usize,
     pub total_unread_mentions: usize,
@@ -358,6 +428,8 @@ pub struct SidebarTreeView {
 pub struct InboxView {
     pub filter: InboxFilter,
     pub loading: bool,
+    pub daemon_connected: bool,
+    pub healthy: bool,
     pub counts: InboxTierCounts,
     pub filter_counts: InboxFilterCounts,
     pub badge_count: usize,
@@ -610,6 +682,17 @@ pub struct ToastsView {
 // Unified Pure-Rust UiModel State Machine
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingModelRpc {
+    ConfigureProvider,
+    ReloadDaemonConfig,
+    RegisterFirstProject,
+    StartMobilePairingV3,
+    PollMobilePairingV3 { session_id: String },
+    CancelMobilePairingV3 { session_id: String },
+    RespondToCard { card_id: String },
+}
+
 /// Single authoritative cross-client logical UI model (`ADR 0025`).
 #[derive(Debug, Clone)]
 pub struct UiModel {
@@ -619,6 +702,9 @@ pub struct UiModel {
     compact_nav_stack: Vec<UiRoute>,
     revision: u64,
     known_urgent_inbox_ids: BTreeSet<String>,
+    iui: IuiManager,
+    onboarding: OnboardingState,
+    pending_model_rpcs: BTreeMap<u64, PendingModelRpc>,
 }
 
 impl UiModel {
@@ -634,6 +720,9 @@ impl UiModel {
             compact_nav_stack: Vec::new(),
             revision: 0,
             known_urgent_inbox_ids: BTreeSet::new(),
+            iui: IuiManager::new(),
+            onboarding: OnboardingState::default(),
+            pending_model_rpcs: BTreeMap::new(),
         }
     }
 
@@ -1001,6 +1090,297 @@ impl UiModel {
                     Vec::new(),
                 )
             }
+            UiIntent::IuiSetState {
+                block_id,
+                key,
+                value,
+            } => match self.iui.set_state(&block_id, &key, value) {
+                Ok(()) => self.finish_update(DirtySections::IUI, Vec::new()),
+                Err(err) => {
+                    self.state.set_error_banner(err);
+                    self.finish_update(DirtySections::IUI.union(DirtySections::TOASTS), Vec::new())
+                }
+            },
+            UiIntent::IuiDispatchEvent {
+                block_id,
+                handler_name,
+                arg,
+            } => match self.iui.dispatch_event(&block_id, &handler_name, arg) {
+                Ok(actions) => {
+                    let mut dirty = DirtySections::IUI;
+                    let mut effects = Vec::new();
+                    for action in actions {
+                        self.apply_validated_iui_host_action(action, &mut dirty, &mut effects);
+                    }
+                    self.finish_update(dirty, effects)
+                }
+                Err(err) => {
+                    self.state.set_error_banner(err);
+                    self.finish_update(DirtySections::IUI.union(DirtySections::TOASTS), Vec::new())
+                }
+            },
+            UiIntent::IuiSetHtmlSandboxOptIn { block_id, opted_in } => {
+                match self.iui.set_html_sandbox_opt_in(&block_id, opted_in) {
+                    Ok(()) => self.finish_update(DirtySections::IUI, Vec::new()),
+                    Err(err) => {
+                        self.state.set_error_banner(err);
+                        self.finish_update(
+                            DirtySections::IUI.union(DirtySections::TOASTS),
+                            Vec::new(),
+                        )
+                    }
+                }
+            }
+            UiIntent::ConfigureProviderKeys {
+                gemini_api_key,
+                openai_api_key,
+                default_model,
+            } => {
+                // CRITICAL SECURITY: NEVER store raw API keys in UiModel state, toasts, or diagnostics!
+                let mut params = serde_json::Map::new();
+                if let Some(k) = gemini_api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.insert("gemini_api_key".to_owned(), Value::String(k.to_owned()));
+                }
+                if let Some(k) = openai_api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.insert("openai_api_key".to_owned(), Value::String(k.to_owned()));
+                }
+                if let Some(m) = default_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.insert("default_model".to_owned(), Value::String(m.to_owned()));
+                }
+                if params.is_empty() {
+                    self.state
+                        .set_error_banner("Enter a Gemini or OpenAI API key, or a default model.");
+                    return self.finish_update(
+                        DirtySections::ONBOARDING.union(DirtySections::TOASTS),
+                        Vec::new(),
+                    );
+                }
+                let id = self.state.alloc_ui_model_rpc_id();
+                self.pending_model_rpcs
+                    .insert(id, PendingModelRpc::ConfigureProvider);
+                self.onboarding.reload_in_flight = true;
+                self.onboarding.last_reload_error = None;
+                self.finish_update(
+                    DirtySections::ONBOARDING,
+                    vec![UiEffect::RpcCall {
+                        id,
+                        target_peer: None,
+                        method: "daemon.configure_provider".to_owned(),
+                        params: Value::Object(params),
+                        timeout_ms: None,
+                    }],
+                )
+            }
+            UiIntent::ReloadDaemonConfig => {
+                let id = self.state.alloc_ui_model_rpc_id();
+                self.pending_model_rpcs
+                    .insert(id, PendingModelRpc::ReloadDaemonConfig);
+                self.onboarding.reload_in_flight = true;
+                self.onboarding.last_reload_error = None;
+                self.finish_update(
+                    DirtySections::ONBOARDING,
+                    vec![UiEffect::RpcCall {
+                        id,
+                        target_peer: None,
+                        method: "daemon.reload_config".to_owned(),
+                        params: json!({}),
+                        timeout_ms: None,
+                    }],
+                )
+            }
+            UiIntent::RegisterFirstProject {
+                slug,
+                repo_path,
+                title,
+            } => {
+                let slug_t = slug.trim();
+                let path_t = repo_path.trim();
+                if slug_t.is_empty() || path_t.is_empty() {
+                    self.state
+                        .set_error_banner("Project slug and repository path are required.");
+                    return self.finish_update(
+                        DirtySections::ONBOARDING.union(DirtySections::TOASTS),
+                        Vec::new(),
+                    );
+                }
+                let mut params = serde_json::Map::new();
+                params.insert("slug".to_owned(), Value::String(slug_t.to_owned()));
+                params.insert("repo_path".to_owned(), Value::String(path_t.to_owned()));
+                if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    params.insert("title".to_owned(), Value::String(t.to_owned()));
+                }
+                let id = self.state.alloc_ui_model_rpc_id();
+                self.pending_model_rpcs
+                    .insert(id, PendingModelRpc::RegisterFirstProject);
+                self.finish_update(
+                    DirtySections::ONBOARDING,
+                    vec![UiEffect::RpcCall {
+                        id,
+                        target_peer: None,
+                        method: "project.create".to_owned(),
+                        params: Value::Object(params),
+                        timeout_ms: None,
+                    }],
+                )
+            }
+            UiIntent::StartMobilePairingV3 {
+                label,
+                include_qr_svg,
+                include_qr_utf8,
+            } => {
+                let mut params = serde_json::Map::new();
+                if let Some(lbl) = label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    params.insert("label".to_owned(), Value::String(lbl.to_owned()));
+                }
+                params.insert("include_qr_svg".to_owned(), Value::Bool(include_qr_svg));
+                params.insert("include_qr_utf8".to_owned(), Value::Bool(include_qr_utf8));
+                let id = self.state.alloc_ui_model_rpc_id();
+                self.pending_model_rpcs
+                    .insert(id, PendingModelRpc::StartMobilePairingV3);
+                self.onboarding.pairing.in_flight = true;
+                self.onboarding.pairing.error = None;
+                self.finish_update(
+                    DirtySections::ONBOARDING,
+                    vec![UiEffect::RpcCall {
+                        id,
+                        target_peer: None,
+                        method: "mesh.pair.start".to_owned(),
+                        params: Value::Object(params),
+                        timeout_ms: None,
+                    }],
+                )
+            }
+            UiIntent::PollMobilePairingV3 { session_id } => {
+                let sid = session_id.trim().to_owned();
+                if sid.is_empty() {
+                    return UiUpdate::default();
+                }
+                let id = self.state.alloc_ui_model_rpc_id();
+                self.pending_model_rpcs.insert(
+                    id,
+                    PendingModelRpc::PollMobilePairingV3 {
+                        session_id: sid.clone(),
+                    },
+                );
+                self.finish_update(
+                    DirtySections::ONBOARDING,
+                    vec![UiEffect::RpcCall {
+                        id,
+                        target_peer: None,
+                        method: "mesh.pair.status".to_owned(),
+                        params: json!({ "session_id": sid }),
+                        timeout_ms: None,
+                    }],
+                )
+            }
+            UiIntent::CancelMobilePairingV3 { session_id } => {
+                let sid = session_id.trim().to_owned();
+                self.onboarding.pairing = PairingV3View::default();
+                if sid.is_empty() {
+                    return self.finish_update(DirtySections::ONBOARDING, Vec::new());
+                }
+                let id = self.state.alloc_ui_model_rpc_id();
+                self.pending_model_rpcs.insert(
+                    id,
+                    PendingModelRpc::CancelMobilePairingV3 {
+                        session_id: sid.clone(),
+                    },
+                );
+                self.finish_update(
+                    DirtySections::ONBOARDING,
+                    vec![UiEffect::RpcCall {
+                        id,
+                        target_peer: None,
+                        method: "mesh.pair.cancel".to_owned(),
+                        params: json!({ "session_id": sid }),
+                        timeout_ms: None,
+                    }],
+                )
+            }
+            UiIntent::LaunchChiefOfStaff { initial_prompt } => {
+                let mut transport =
+                    QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
+                self.state.active_view = WebView::Transcript;
+                let prompt_opt = initial_prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if let Some(ua) = self.state.user_agent.clone() {
+                    let sid = ua.session_id.clone();
+                    self.state.active_session_id = Some(sid.clone());
+                    let _ = self.state.dispatch_action(
+                        WebAction::OpenSession {
+                            session_id: sid.clone(),
+                        },
+                        &mut transport,
+                    );
+                    if let Some(prompt) = prompt_opt {
+                        let _ = self.state.dispatch_action(
+                            WebAction::SendPrompt {
+                                session_id: sid,
+                                text: prompt,
+                                mode: PromptMode::Normal,
+                            },
+                            &mut transport,
+                        );
+                    }
+                } else {
+                    if let Some(prompt) = prompt_opt {
+                        self.state.pending_cos_prompt = Some((prompt, PromptMode::Normal));
+                    }
+                    let server_id = self
+                        .state
+                        .local_peer_id
+                        .as_ref()
+                        .map(|p| p.as_str().to_owned())
+                        .unwrap_or_else(|| "local".to_owned());
+                    let _ = self.state.dispatch_action(
+                        WebAction::UserAgentInit {
+                            server_id,
+                            model: None,
+                        },
+                        &mut transport,
+                    );
+                }
+                let effects = drain_transport_effects(&mut transport, None);
+                let raw_dirty = self.state.take_dirty_mask();
+                let dirty = Self::expand_dirty_mask(raw_dirty)
+                    .union(DirtySections::SHELL_CHROME)
+                    .union(DirtySections::ONBOARDING);
+                self.finish_update(dirty, effects)
+            }
+            UiIntent::DismissOnboarding => {
+                self.onboarding.dismissed = true;
+                if self.state.active_modal == ActiveModal::Onboarding {
+                    self.state.active_modal = ActiveModal::None;
+                }
+                self.finish_update(
+                    DirtySections::ONBOARDING
+                        .union(DirtySections::MODAL)
+                        .union(DirtySections::SHELL_CHROME),
+                    Vec::new(),
+                )
+            }
+            UiIntent::ReopenOnboarding => {
+                self.onboarding.dismissed = false;
+                self.finish_update(
+                    DirtySections::ONBOARDING.union(DirtySections::SHELL_CHROME),
+                    Vec::new(),
+                )
+            }
         }
     }
 
@@ -1008,6 +1388,14 @@ impl UiModel {
     pub fn apply_wire(&mut self, input: UiWireInput) -> UiUpdate {
         match input {
             UiWireInput::ServerFrame { peer_id, frame } => {
+                // Intercept responses to UiModel-owned onboarding & IUI RPCs first.
+                if let ServerFrame::Response(ref resp) = frame
+                    && let RpcId::Number(req_id) = resp.id
+                    && let Some(pending) = self.pending_model_rpcs.remove(&req_id)
+                {
+                    return self.handle_model_rpc_response(pending, &resp.outcome);
+                }
+
                 // Multi-node watermark deduplication (`PR-05`, ADR 0024):
                 if let ServerFrame::Event(env) = &frame {
                     let key = PeerSubscriptionKey {
@@ -1037,11 +1425,77 @@ impl UiModel {
                     }
                 }
 
+                // Capture IUI streaming event metadata before WebUiState consumes `frame`.
+                let iui_event = match &frame {
+                    ServerFrame::Event(env) => match &env.event {
+                        DaemonEvent::TurnTextDelta { session_id, delta } => {
+                            Some((0u8, session_id.clone(), delta.clone()))
+                        }
+                        DaemonEvent::TurnCompleted {
+                            session_id,
+                            entry_id,
+                            ..
+                        } => Some((1u8, session_id.clone(), entry_id.as_str().to_owned())),
+                        DaemonEvent::TurnError { session_id, .. } => {
+                            Some((2u8, session_id.clone(), String::new()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+
                 let mut transport =
                     QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
                 self.state.apply_server_frame(frame);
                 self.state.flush_followups(&mut transport);
                 let mut effects = drain_transport_effects(&mut transport, peer_id);
+
+                let mut extra_dirty = DirtySections::NONE;
+                if let Some((kind, sid, payload)) = iui_event
+                    && self.state.is_active_session(&sid)
+                {
+                    match kind {
+                        0 => {
+                            let updated = self.iui.push_streaming_delta(sid.as_str(), &payload);
+                            if !updated.is_empty() {
+                                for bid in &updated {
+                                    self.state.push_iui_hot_patch(bid, bid);
+                                }
+                                extra_dirty = extra_dirty
+                                    .union(DirtySections::IUI)
+                                    .union(DirtySections::STREAMING_TAIL);
+                            }
+                        }
+                        1 => {
+                            let full_text = self
+                                .state
+                                .transcript
+                                .iter()
+                                .rev()
+                                .find_map(|item| match item {
+                                    WebTranscriptItem::AssistantTurn(t)
+                                        if t.id.as_ref().map(|id| id.as_str())
+                                            == Some(payload.as_str()) =>
+                                    {
+                                        Some(t.text.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_default();
+                            if self
+                                .iui
+                                .finalize_streaming_turn(sid.as_str(), &payload, &full_text)
+                            {
+                                extra_dirty = extra_dirty.union(DirtySections::IUI);
+                            }
+                        }
+                        2 => {
+                            self.iui.clear_streaming_turn(sid.as_str());
+                            extra_dirty = extra_dirty.union(DirtySections::IUI);
+                        }
+                        _ => {}
+                    }
+                }
 
                 // Emit NotifyUser effects for newly arrived urgent inbox approvals (`OPP-07`).
                 for item in &self.state.inbox_projection.items {
@@ -1058,7 +1512,16 @@ impl UiModel {
                 }
 
                 let raw_dirty = self.state.take_dirty_mask();
-                let dirty = Self::expand_dirty_mask(raw_dirty);
+                if (raw_dirty & DIRTY_TRANSCRIPT) != 0 {
+                    let active_sid = self.state.active_session_id.as_ref().map(|s| s.as_str());
+                    if self.iui.sync_transcript(active_sid, &self.state.transcript) {
+                        extra_dirty = extra_dirty.union(DirtySections::IUI);
+                    }
+                }
+                if (raw_dirty & (DIRTY_SIDEBAR | DIRTY_DIAGNOSTICS | DIRTY_SHELL)) != 0 {
+                    extra_dirty = extra_dirty.union(DirtySections::ONBOARDING);
+                }
+                let dirty = Self::expand_dirty_mask(raw_dirty).union(extra_dirty);
                 self.finish_update(dirty, effects)
             }
             UiWireInput::RpcTransportError {
@@ -1118,7 +1581,9 @@ impl UiModel {
                 let dirty = Self::expand_dirty_mask(raw_dirty)
                     .union(DirtySections::SHELL_CHROME)
                     .union(DirtySections::CONVERSATION_HEADER)
-                    .union(DirtySections::DIAGNOSTICS);
+                    .union(DirtySections::DIAGNOSTICS)
+                    .union(DirtySections::ONBOARDING)
+                    .union(DirtySections::INBOX);
                 self.finish_update(dirty, effects)
             }
             UiWireInput::Tick { now_ms } => {
@@ -1302,6 +1767,8 @@ impl UiModel {
             .values()
             .flat_map(|m| m.values().copied())
             .sum();
+        let daemon_connected = matches!(self.state.connection, ConnectionStatus::Connected);
+        let healthy = is_surface_healthy(&self.state, self.capabilities);
         ShellChromeView {
             revision: self.revision,
             layout_mode: self.layout_mode(),
@@ -1314,6 +1781,8 @@ impl UiModel {
             diagnostics_open: self.state.diagnostics_open,
             file_drawer_open: self.state.artifact_drawer.open,
             connection: self.state.connection.clone(),
+            daemon_connected,
+            healthy,
             inbox_badge_count: self.state.inbox_projection.counts.all_open(),
             active_agents_count: self.state.total_active_agents_count(),
             total_unread_mentions,
@@ -1466,9 +1935,13 @@ impl UiModel {
             .into_iter()
             .cloned()
             .collect();
+        let daemon_connected = matches!(self.state.connection, ConnectionStatus::Connected);
+        let healthy = is_surface_healthy(&self.state, self.capabilities);
         InboxView {
             filter: self.state.inbox_filter,
             loading: self.state.inbox_loading,
+            daemon_connected,
+            healthy,
             counts: self.state.inbox_projection.counts,
             filter_counts: self.state.inbox_filter_counts(),
             badge_count: self.state.inbox_projection.counts.all_open(),
@@ -1801,6 +2274,16 @@ impl UiModel {
         }
     }
 
+    pub fn iui_view(&self) -> IuiView {
+        let active_sid = self.state.active_session_id.as_ref().map(|s| s.as_str());
+        self.iui
+            .view_for_session(active_sid, &self.state.transcript)
+    }
+
+    pub fn onboarding_view(&self) -> OnboardingView {
+        derive_onboarding_view(&self.state, self.capabilities, &self.onboarding)
+    }
+
     /// Drain all coalesced 60fps streaming hot patches (used by zero-JSON Apple C-ABI & renderers).
     pub fn drain_hot_patches(&mut self) -> Vec<UiHotPatch> {
         self.state.drain_hot_patches()
@@ -1828,9 +2311,386 @@ impl UiModel {
             DirtySections::FILE_DRAWER => serde_json::to_string(&self.file_drawer_view()),
             DirtySections::VOICE_BAR => serde_json::to_string(&self.voice_bar_view()),
             DirtySections::TOASTS => serde_json::to_string(&self.toasts_view()),
+            DirtySections::IUI => serde_json::to_string(&self.iui_view()),
+            DirtySections::ONBOARDING => serde_json::to_string(&self.onboarding_view()),
             _ => return Err(format!("unknown section bit 0x{section_bit:x}")),
         };
         res.map_err(|e| format!("failed to serialize section 0x{section_bit:x}: {e}"))
+    }
+
+    fn apply_validated_iui_host_action(
+        &mut self,
+        action: HostAction,
+        dirty: &mut DirtySections,
+        effects: &mut Vec<UiEffect>,
+    ) {
+        if let Err(err) = HostBridgeValidator::validate_action(&action) {
+            self.state
+                .set_error_banner(format!("Blocked IUI action: {err}"));
+            *dirty = dirty.union(DirtySections::TOASTS);
+            return;
+        }
+        match action {
+            HostAction::SetState { .. } => {
+                *dirty = dirty.union(DirtySections::IUI);
+            }
+            HostAction::PrefillPrompt { text } => {
+                self.state.composer_text = text;
+                self.state.composer_text_version =
+                    self.state.composer_text_version.saturating_add(1);
+                *dirty = dirty.union(DirtySections::COMPOSER);
+            }
+            HostAction::CopyToClipboard { text } => {
+                effects.push(UiEffect::CopyToClipboard { text });
+            }
+            HostAction::OpenFileRef { uri } => match parse_epsilon_uri(&uri) {
+                Ok(EpsilonUri::Workspace {
+                    rel_path, anchor, ..
+                }) => {
+                    if let Err(err) = validate_artifact_rel_path(&rel_path) {
+                        self.state
+                            .set_error_banner(format!("Blocked invalid path: {err}"));
+                        *dirty = dirty.union(DirtySections::TOASTS);
+                        return;
+                    }
+                    let line_anchor = match anchor {
+                        Some(epsilon_proto::artifact::FileAnchor::LineRange {
+                            start_line, ..
+                        }) => Some(start_line),
+                        _ => None,
+                    };
+                    self.state.artifact_drawer.open = true;
+                    self.state.artifact_drawer.loading = true;
+                    self.state.artifact_drawer.error = None;
+                    self.state.artifact_drawer.enforce_tab_bound();
+                    effects.push(UiEffect::RequestFilePreview {
+                        source: ArtifactSource::WorkspaceFile {
+                            path: rel_path,
+                            project: None,
+                            line_anchor,
+                        },
+                    });
+                    *dirty = dirty
+                        .union(DirtySections::FILE_DRAWER)
+                        .union(DirtySections::SHELL_CHROME);
+                }
+                Ok(EpsilonUri::Artifact { card_id, .. }) => {
+                    self.state.artifact_drawer.open = true;
+                    self.state.artifact_drawer.loading = true;
+                    self.state.artifact_drawer.error = None;
+                    self.state.artifact_drawer.enforce_tab_bound();
+                    effects.push(UiEffect::RequestFilePreview {
+                        source: ArtifactSource::BoardArtifactCard {
+                            card_id: card_id.clone(),
+                            title: card_id,
+                            media_type: "application/octet-stream".to_owned(),
+                            uri,
+                            inline_preview: None,
+                        },
+                    });
+                    *dirty = dirty
+                        .union(DirtySections::FILE_DRAWER)
+                        .union(DirtySections::SHELL_CHROME);
+                }
+                Err(err) => {
+                    self.state
+                        .set_error_banner(format!("Blocked invalid epsilon:// URI: {err}"));
+                    *dirty = dirty.union(DirtySections::TOASTS);
+                }
+            },
+            HostAction::RespondToCard {
+                ref card_id,
+                ref action,
+                ref selected_choices,
+                ref text,
+                ref data_json,
+            } => {
+                // 1. Fail-closed read-only peer guard (ADR 0024).
+                let target_node = self.state.active_target_node();
+                if let WritabilityCheck::ReadOnly { reason } = self
+                    .state
+                    .check_writability(&target_node, RpcAccessClass::LocalOrWritablePeer)
+                {
+                    self.state.set_error_banner(reason.user_message());
+                    *dirty = dirty.union(DirtySections::TOASTS);
+                    return;
+                }
+
+                // 2. Mechanically forbid `CardKind::Approval` via `HostBridgeValidator::validate_respond_to_card`.
+                let is_approval = self
+                    .state
+                    .inbox_projection
+                    .items
+                    .iter()
+                    .any(|it| it.id == *card_id && it.tier == InboxTier::NeedsApproval)
+                    || self
+                        .state
+                        .inbox_approvals
+                        .iter()
+                        .any(|a| a.approval_id == *card_id)
+                    || self.state.inbox_cards.iter().any(|c| {
+                        c.card_id == *card_id && matches!(c.kind, WebCardKind::Approval { .. })
+                    })
+                    || self.state.board_cards.iter().any(|c| {
+                        c.card_id == *card_id && matches!(c.kind, WebCardKind::Approval { .. })
+                    });
+
+                let target_kind = if is_approval {
+                    CardKind::Approval {
+                        approval_id: card_id.clone(),
+                        dispatch_id: String::new(),
+                        payload_sha256: String::new(),
+                        target_peer_id: Some(PeerId::from("local")),
+                        summary: String::new(),
+                        expires_at_ms: 0,
+                    }
+                } else {
+                    CardKind::Question {
+                        prompt: String::new(),
+                        choices: Vec::new(),
+                        allow_freeform: true,
+                        multi_select: false,
+                    }
+                };
+
+                if let Err(err) = HostBridgeValidator::validate_respond_to_card(
+                    &HostAction::RespondToCard {
+                        card_id: card_id.clone(),
+                        action: action.clone(),
+                        selected_choices: selected_choices.clone(),
+                        text: text.clone(),
+                        data_json: data_json.clone(),
+                    },
+                    &target_kind,
+                ) {
+                    self.state
+                        .set_error_banner(format!("Blocked IUI card response: {err}"));
+                    *dirty = dirty.union(DirtySections::TOASTS);
+                    return;
+                }
+
+                let mut params = serde_json::Map::new();
+                params.insert("card_id".to_owned(), Value::String(card_id.clone()));
+                if let Some(a) = action {
+                    params.insert("action".to_owned(), Value::String(a.clone()));
+                }
+                if !selected_choices.is_empty() {
+                    params.insert("selected_choices".to_owned(), json!(selected_choices));
+                }
+                if let Some(t) = text {
+                    params.insert("text".to_owned(), Value::String(t.clone()));
+                }
+                if let Some(dj) = data_json {
+                    params.insert("data_json".to_owned(), dj.clone());
+                }
+                let id = self.state.alloc_ui_model_rpc_id();
+                self.pending_model_rpcs.insert(
+                    id,
+                    PendingModelRpc::RespondToCard {
+                        card_id: card_id.clone(),
+                    },
+                );
+                effects.push(UiEffect::RpcCall {
+                    id,
+                    target_peer: target_node.peer_id().cloned(),
+                    method: "card.respond".to_owned(),
+                    params: Value::Object(params),
+                    timeout_ms: None,
+                });
+            }
+        }
+    }
+
+    fn handle_model_rpc_response(
+        &mut self,
+        pending: PendingModelRpc,
+        outcome: &RpcOutcome,
+    ) -> UiUpdate {
+        let mut transport = QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
+        let mut dirty = DirtySections::ONBOARDING;
+        match pending {
+            PendingModelRpc::ConfigureProvider | PendingModelRpc::ReloadDaemonConfig => {
+                self.onboarding.reload_in_flight = false;
+                match outcome {
+                    RpcOutcome::Ok(val) => {
+                        self.apply_provider_reload_readiness(val);
+                        self.onboarding.last_reload_status = Some("ok".to_owned());
+                        self.onboarding.last_reload_error = None;
+                        self.state.enqueue_daemon_info(&mut transport);
+                        dirty = dirty
+                            .union(DirtySections::SHELL_CHROME)
+                            .union(DirtySections::DIAGNOSTICS);
+                    }
+                    RpcOutcome::Err(err) => {
+                        self.onboarding.last_reload_status = Some("error".to_owned());
+                        self.onboarding.last_reload_error = Some(err.message.clone());
+                        self.state.set_error_banner(err.message.clone());
+                        dirty = dirty.union(DirtySections::TOASTS);
+                    }
+                }
+            }
+            PendingModelRpc::RegisterFirstProject => match outcome {
+                RpcOutcome::Ok(val) => {
+                    if let Some(proj) = val
+                        .get("project")
+                        .and_then(|v| serde_json::from_value::<ProjectRecord>(v.clone()).ok())
+                    {
+                        if let Some(existing) =
+                            self.state.projects.iter_mut().find(|p| p.slug == proj.slug)
+                        {
+                            *existing = proj;
+                        } else {
+                            self.state.projects.push(proj);
+                        }
+                    }
+                    if self.state.active_modal == ActiveModal::RegisterProject {
+                        self.state.active_modal = ActiveModal::None;
+                    }
+                    let _ = self
+                        .state
+                        .dispatch_action(WebAction::ListProjects, &mut transport);
+                    self.state.enqueue_daemon_info(&mut transport);
+                    dirty = dirty
+                        .union(DirtySections::SIDEBAR_TREE)
+                        .union(DirtySections::MODAL)
+                        .union(DirtySections::SHELL_CHROME);
+                }
+                RpcOutcome::Err(err) => {
+                    self.state.set_error_banner(err.message.clone());
+                    dirty = dirty.union(DirtySections::TOASTS);
+                }
+            },
+            PendingModelRpc::StartMobilePairingV3 => {
+                self.onboarding.pairing.in_flight = false;
+                match outcome {
+                    RpcOutcome::Ok(val) => {
+                        self.onboarding.pairing = PairingV3View {
+                            in_flight: false,
+                            session_id: val
+                                .get("session_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            pairing_uri: val
+                                .get("pairing_uri")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            qr_svg: val.get("qr_svg").and_then(Value::as_str).map(str::to_owned),
+                            qr_utf8: val
+                                .get("qr_utf8")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            host_peer_id: val
+                                .get("host_peer_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            expires_at_ms: val.get("expires_at_ms").and_then(Value::as_u64),
+                            state: val.get("state").and_then(Value::as_str).map(str::to_owned),
+                            sas_code: val
+                                .get("sas_code")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            error: None,
+                        };
+                    }
+                    RpcOutcome::Err(err) => {
+                        self.onboarding.pairing.error = Some(err.message.clone());
+                        self.state.set_error_banner(err.message.clone());
+                        dirty = dirty.union(DirtySections::TOASTS);
+                    }
+                }
+            }
+            PendingModelRpc::PollMobilePairingV3 { session_id } => match outcome {
+                RpcOutcome::Ok(val) => {
+                    let state_str = val.get("state").and_then(Value::as_str).map(str::to_owned);
+                    self.onboarding.pairing.session_id = Some(session_id);
+                    if let Some(st) = &state_str {
+                        self.onboarding.pairing.state = Some(st.clone());
+                    }
+                    if let Some(sas) = val.get("sas_code").and_then(Value::as_str) {
+                        self.onboarding.pairing.sas_code = Some(sas.to_owned());
+                    }
+                    if let Some(exp) = val.get("expires_at_ms").and_then(Value::as_u64) {
+                        self.onboarding.pairing.expires_at_ms = Some(exp);
+                    }
+                    if state_str.as_deref() == Some("completed") {
+                        self.onboarding.pairing.pairing_uri = None;
+                        self.onboarding.pairing.qr_svg = None;
+                        self.onboarding.pairing.qr_utf8 = None;
+                        let _ = self
+                            .state
+                            .dispatch_action(WebAction::ListMeshPeers, &mut transport);
+                        self.state.enqueue_daemon_info(&mut transport);
+                    }
+                }
+                RpcOutcome::Err(err) => {
+                    self.onboarding.pairing.error = Some(err.message.clone());
+                }
+            },
+            PendingModelRpc::CancelMobilePairingV3 { .. } => {
+                self.onboarding.pairing = PairingV3View::default();
+            }
+            PendingModelRpc::RespondToCard { .. } => match outcome {
+                RpcOutcome::Ok(_) => {
+                    let _ = self
+                        .state
+                        .dispatch_action(WebAction::RefreshInbox, &mut transport);
+                    dirty = DirtySections::INBOX.union(DirtySections::IUI);
+                }
+                RpcOutcome::Err(err) => {
+                    self.state.set_error_banner(err.message.clone());
+                    dirty = DirtySections::TOASTS.union(DirtySections::IUI);
+                }
+            },
+        }
+        let effects = drain_transport_effects(&mut transport, None);
+        let raw_dirty = self.state.take_dirty_mask();
+        self.finish_update(Self::expand_dirty_mask(raw_dirty).union(dirty), effects)
+    }
+
+    fn apply_provider_reload_readiness(&mut self, val: &Value) {
+        let info = self
+            .state
+            .daemon_info
+            .get_or_insert_with(DaemonInfoSnapshot::default);
+        if let Some(m) = val.get("default_model").and_then(Value::as_str) {
+            info.default_model = m.to_owned();
+            info.default_model_name = m.to_owned();
+        }
+        if let Some(p) = val.get("default_provider").and_then(Value::as_str) {
+            info.default_provider = p.to_owned();
+        }
+        if let Some(cfg) = val.get("model_configured").and_then(Value::as_bool) {
+            info.model_configured = cfg;
+        }
+        info.model_auth_error = val
+            .get("model_auth_error")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(env_file) = val.get("env_file").and_then(Value::as_str) {
+            info.env_file_path = env_file.to_owned();
+        }
+        if let Some(loaded) = val.get("env_file_loaded").and_then(Value::as_bool) {
+            info.env_file_loaded = loaded;
+        }
+        if let Some(providers) = val.get("providers").and_then(Value::as_object) {
+            let parse_prov = |key: &str| -> ProviderReadinessSnapshot {
+                providers
+                    .get(key)
+                    .and_then(Value::as_object)
+                    .map(|p| ProviderReadinessSnapshot {
+                        configured: p
+                            .get("configured")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        error: p.get("error").and_then(Value::as_str).map(str::to_owned),
+                    })
+                    .unwrap_or_default()
+            };
+            info.providers = DaemonProvidersSnapshot {
+                gemini: parse_prov("gemini"),
+                openai: parse_prov("openai"),
+            };
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2025,6 +2885,8 @@ mod tests {
             DirtySections::FILE_DRAWER,
             DirtySections::VOICE_BAR,
             DirtySections::TOASTS,
+            DirtySections::IUI,
+            DirtySections::ONBOARDING,
         ];
         for sec in all_bits {
             let json = model

@@ -2341,6 +2341,7 @@ impl DaemonState {
     ) -> Option<Result<Value, RpcError>> {
         match method {
             "daemon.reload_config" => Some(self.rpc_daemon_reload_config(params).await),
+            "daemon.configure_provider" => Some(self.rpc_daemon_configure_provider(params).await),
             "wait.arm" => Some(Box::pin(self.rpc_wait_arm(params)).await),
             "wait.resume" => Some(Box::pin(self.rpc_wait_resume_rpc(params)).await),
             "wait.cancel" => Some(Box::pin(self.rpc_wait_cancel_rpc(params)).await),

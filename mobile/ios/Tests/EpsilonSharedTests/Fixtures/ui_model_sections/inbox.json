@@ -8,6 +8,7 @@
     "resolved": 1,
     "snoozed": 0
   },
+  "daemon_connected": true,
   "expanded_ids": [],
   "filter": "all_open",
   "filter_counts": {
@@ -17,6 +18,7 @@
     "resolved": 1,
     "snoozed": 0
   },
+  "healthy": true,
   "loading": false,
   "remote_nodes": [],
   "revision": 7,
