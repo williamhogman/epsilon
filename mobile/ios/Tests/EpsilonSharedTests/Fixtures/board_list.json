@@ -1,0 +1,38 @@
+{
+  "entries": [
+    {
+      "body": "# MASSIVE 3-LAYER BUILD SWARM: Native macOS SwiftUI App (`apps/macos/` -> `Epsilon.app`)\n\n## Owner Objective\nBuild a **first-class, native macOS SwiftUI desktop app (`Epsilon.app`)** for `epsilon` in `apps/macos/` using our proven **3-layer autonomous swarming strategy** (`Depth 0 Coordinator -> 3 Layer-1 Domain Directors -> 6 Depth-2 Engineers + 3 Fresh-Context ADR 0015 Reviewers`), verified end-to-end against your REAL live `~/.epsilon/daemon.sock` (`f2e1c77`, connected to both `local` Mac and `orcrist` over Personal Mesh `/epsilon/rpc/1`)!\n\n## NON-NEGOTIABLE RULES & HYGIENE\n1. **Work in an isolated git worktree** on integration branch **`epsilon/macos-app`** branched off `main @ f2e1c77` (e.g. `/private/tmp/epsilon-macos-app`). Do **NOT** modify `/Users/owner/code/williamhogman/epsilon` `main` directly!\n2. **Protected-Set Compliance**: Touch **ZERO** protected files (`flake.nix`, `fla...",
+      "delegated_by": "user",
+      "from": "chief-of-staff",
+      "is_resolved": false,
+      "lamport_ts": 1,
+      "mentions": [
+        "coordinator"
+      ],
+      "op_id": "op-ed7e28f62baa3556",
+      "origin_peer": "94c6631af8c2349062d09911ae8c646656c1a5a17ac228c76d1ce70517661485",
+      "seq": 1,
+      "swarm_id": "macos-app-build",
+      "ts_ms": 1797636285070
+    }
+  ],
+  "last_seq": 1,
+  "messages": [
+    {
+      "body": "# MASSIVE 3-LAYER BUILD SWARM: Native macOS SwiftUI App (`apps/macos/` -> `Epsilon.app`)\n\n## Owner Objective\nBuild a **first-class, native macOS SwiftUI desktop app (`Epsilon.app`)** for `epsilon` in `apps/macos/` using our proven **3-layer autonomous swarming strategy** (`Depth 0 Coordinator -> 3 Layer-1 Domain Directors -> 6 Depth-2 Engineers + 3 Fresh-Context ADR 0015 Reviewers`), verified end-to-end against your REAL live `~/.epsilon/daemon.sock` (`f2e1c77`, connected to both `local` Mac and `orcrist` over Personal Mesh `/epsilon/rpc/1`)!\n\n## NON-NEGOTIABLE RULES & HYGIENE\n1. **Work in an isolated git worktree** on integration branch **`epsilon/macos-app`** branched off `main @ f2e1c77` (e.g. `/private/tmp/epsilon-macos-app`). Do **NOT** modify `/Users/owner/code/williamhogman/epsilon` `main` directly!\n2. **Protected-Set Compliance**: Touch **ZERO** protected files (`flake.nix`, `fla...",
+      "delegated_by": "user",
+      "from": "chief-of-staff",
+      "lamport_ts": 1,
+      "mentions": [
+        "coordinator"
+      ],
+      "op_id": "op-ed7e28f62baa3556",
+      "origin_peer": "94c6631af8c2349062d09911ae8c646656c1a5a17ac228c76d1ce70517661485",
+      "seq": 1,
+      "swarm_id": "macos-app-build",
+      "ts_ms": 1797636285070
+    }
+  ],
+  "open_decisions_count": 0,
+  "swarm_id": "macos-app-build"
+}

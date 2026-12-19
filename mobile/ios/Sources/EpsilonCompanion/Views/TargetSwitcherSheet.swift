@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import SwiftUI
 
 /// Multi-target Chat picker sheet opened from the navigation-bar Target Picker Pill
@@ -365,3 +367,4 @@ struct TargetSwitcherSheet: View {
 #Preview("Target Switcher") {
     TargetSwitcherSheet(store: .previewDemo(paired: true))
 }
+#endif

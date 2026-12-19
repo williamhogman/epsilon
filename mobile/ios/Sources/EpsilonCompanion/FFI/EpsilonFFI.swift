@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import EpsilonMobileFFI
 import Foundation
 
@@ -79,109 +81,7 @@ struct MeshRpcError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
-// MARK: - Lossless JSON Value Codec
-
-/// Lossless `Codable` JSON tree used to forward Rust-constructed wire payloads and daemon RPC
-/// parameters/results without duplicating wire serialization logic in Swift.
-enum JSONValue: Codable, Sendable, Equatable {
-    case null
-    case bool(Bool)
-    case int(Int64)
-    case uint(UInt64)
-    case double(Double)
-    case string(String)
-    case array([JSONValue])
-    case object([String: JSONValue])
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        if container.decodeNil() {
-            self = .null
-        } else if let b = try? container.decode(Bool.self) {
-            self = .bool(b)
-        } else if let i = try? container.decode(Int64.self) {
-            self = .int(i)
-        } else if let u = try? container.decode(UInt64.self) {
-            self = .uint(u)
-        } else if let d = try? container.decode(Double.self) {
-            self = .double(d)
-        } else if let s = try? container.decode(String.self) {
-            self = .string(s)
-        } else if let arr = try? container.decode([JSONValue].self) {
-            self = .array(arr)
-        } else if let obj = try? container.decode([String: JSONValue].self) {
-            self = .object(obj)
-        } else {
-            throw DecodingError.dataCorruptedError(
-                in: container,
-                debugDescription: "Unsupported JSON value"
-            )
-        }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        switch self {
-        case .null:
-            try container.encodeNil()
-        case .bool(let b):
-            try container.encode(b)
-        case .int(let i):
-            try container.encode(i)
-        case .uint(let u):
-            try container.encode(u)
-        case .double(let d):
-            try container.encode(d)
-        case .string(let s):
-            try container.encode(s)
-        case .array(let arr):
-            try container.encode(arr)
-        case .object(let obj):
-            try container.encode(obj)
-        }
-    }
-
-    var objectValue: [String: JSONValue]? {
-        if case .object(let dict) = self { return dict }
-        return nil
-    }
-
-    var arrayValue: [JSONValue]? {
-        if case .array(let arr) = self { return arr }
-        return nil
-    }
-
-    var stringValue: String? {
-        if case .string(let s) = self { return s }
-        return nil
-    }
-
-    var boolValue: Bool? {
-        if case .bool(let b) = self { return b }
-        return nil
-    }
-
-    var uint64Value: UInt64? {
-        switch self {
-        case .uint(let u):
-            return u
-        case .int(let i) where i >= 0:
-            return UInt64(i)
-        case .double(let d) where d >= 0 && d.isFinite:
-            return UInt64(d)
-        default:
-            return nil
-        }
-    }
-
-    func jsonString() throws -> String {
-        let data = try JSONEncoder().encode(self)
-        guard let str = String(data: data, encoding: .utf8) else {
-            throw EpsilonFFIError.encodingFailed("JSONValue")
-        }
-        return str
-    }
-}
+// MARK: - Lossless JSON Value Codec (shared via `EpsilonShared.JSONValue`)
 
 // MARK: - Uniform C-ABI Envelope
 
@@ -398,37 +298,7 @@ struct MobileCardMeta: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-struct InboxTierCounts: Codable, Sendable, Equatable {
-    let needsApproval: Int
-    let questions: Int
-    let alertsAndUpdates: Int
-    let snoozed: Int
-    let resolved: Int
-
-    enum CodingKeys: String, CodingKey {
-        case needsApproval = "needs_approval"
-        case questions
-        case alertsAndUpdates = "alerts_and_updates"
-        case snoozed
-        case resolved
-    }
-
-    var allOpen: Int {
-        needsApproval + questions + alertsAndUpdates
-    }
-
-    var total: Int {
-        allOpen + snoozed + resolved
-    }
-
-    static let empty = InboxTierCounts(
-        needsApproval: 0,
-        questions: 0,
-        alertsAndUpdates: 0,
-        snoozed: 0,
-        resolved: 0
-    )
-}
+// `InboxTierCounts` is shared via `EpsilonShared`.
 
 struct MobileInboxItem: Codable, Sendable, Equatable, Identifiable, Hashable {
     let id: String
@@ -2845,3 +2715,4 @@ final class EpsilonFFI: @unchecked Sendable {
         throw EpsilonFFIError.ffiError(code: code, message: message)
     }
 }
+#endif

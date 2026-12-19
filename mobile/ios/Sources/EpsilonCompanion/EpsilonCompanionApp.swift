@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import SwiftUI
 
 @main
@@ -141,3 +143,4 @@ struct ConnectionToolbarButton: View {
 #Preview("Root Shell (Paired)") {
     RootTabView(store: .previewDemo(paired: true))
 }
+#endif

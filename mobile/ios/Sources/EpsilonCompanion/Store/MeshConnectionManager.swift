@@ -1,3 +1,5 @@
+#if os(iOS)
+import EpsilonShared
 import Foundation
 import Network
 import Observation
@@ -797,3 +799,4 @@ final class MeshConnectionManager {
         taskBox.setDebounceTask(task)
     }
 }
+#endif

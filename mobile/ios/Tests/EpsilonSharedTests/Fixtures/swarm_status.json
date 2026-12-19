@@ -1,0 +1,31 @@
+{
+  "last_board_seq": 1,
+  "roster": {
+    "base_repo_path": "/Users/owner/code/williamhogman/epsilon",
+    "created_at_ms": 1797636284993,
+    "members": {
+      "coordinator": {
+        "depth": 0,
+        "dispatch_epoch": 0,
+        "last_board_seq": 1,
+        "model": {
+          "code_execution": false,
+          "google_search": false,
+          "model": "gemini-4-neon",
+          "persistent_mode": false,
+          "thinking_level": "high",
+          "url_context": false
+        },
+        "name": "coordinator",
+        "session_id": "sess-65aec962962a89ec",
+        "state": "working",
+        "workspace_mode": "inherit",
+        "workspace_path": "/Users/owner/code/williamhogman/epsilon"
+      }
+    },
+    "project": "epsilon",
+    "swarm_id": "macos-app-build",
+    "title": "Native macOS SwiftUI App (Epsilon.app) \u2014 3-Layer Build Swarm"
+  },
+  "shared_cached_content": null
+}

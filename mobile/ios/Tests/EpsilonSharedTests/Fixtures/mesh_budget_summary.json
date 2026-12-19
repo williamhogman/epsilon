@@ -1,0 +1,127 @@
+{
+  "budgets": [
+    {
+      "aggregate_spent_total": 0,
+      "local_spent_total": 0,
+      "per_node": [
+        {
+          "peer_id": "94c6631af8c2349062d09911ae8c646656c1a5a17ac228c76d1ce70517661485",
+          "peer_label": "mac",
+          "project": "epsilon",
+          "reported_at_ms": 1797369640901,
+          "spent_output_tokens": 0,
+          "spent_prompt_tokens": 0,
+          "spent_total_tokens": 0
+        },
+        {
+          "peer_id": "c15b240ece88ed3d206f3d794cf389e134718c26594b59f07f2a417a3fa390de",
+          "peer_label": "orcrist",
+          "project": "epsilon",
+          "reported_at_ms": 1797636488908,
+          "spent_output_tokens": 0,
+          "spent_prompt_tokens": 0,
+          "spent_total_tokens": 0
+        }
+      ],
+      "project": "epsilon"
+    },
+    {
+      "aggregate_spent_total": 0,
+      "local_spent_total": 0,
+      "per_node": [
+        {
+          "peer_id": "c15b240ece88ed3d206f3d794cf389e134718c26594b59f07f2a417a3fa390de",
+          "peer_label": "orcrist",
+          "project": "eval-minisqlite",
+          "reported_at_ms": 1797636488908,
+          "spent_output_tokens": 0,
+          "spent_prompt_tokens": 0,
+          "spent_total_tokens": 0
+        }
+      ],
+      "project": "eval-minisqlite"
+    },
+    {
+      "aggregate_spent_total": 0,
+      "local_spent_total": 0,
+      "per_node": [
+        {
+          "peer_id": "c15b240ece88ed3d206f3d794cf389e134718c26594b59f07f2a417a3fa390de",
+          "peer_label": "orcrist",
+          "project": "hyperrepo",
+          "reported_at_ms": 1797636488908,
+          "spent_output_tokens": 0,
+          "spent_prompt_tokens": 0,
+          "spent_total_tokens": 0
+        }
+      ],
+      "project": "hyperrepo"
+    },
+    {
+      "aggregate_spent_total": 0,
+      "local_spent_total": 0,
+      "per_node": [
+        {
+          "peer_id": "94c6631af8c2349062d09911ae8c646656c1a5a17ac228c76d1ce70517661485",
+          "peer_label": "mac",
+          "project": "lovable",
+          "reported_at_ms": 1797634773723,
+          "spent_output_tokens": 0,
+          "spent_prompt_tokens": 0,
+          "spent_total_tokens": 0
+        },
+        {
+          "peer_id": "c15b240ece88ed3d206f3d794cf389e134718c26594b59f07f2a417a3fa390de",
+          "peer_label": "orcrist",
+          "project": "lovable",
+          "reported_at_ms": 1797636488908,
+          "spent_output_tokens": 0,
+          "spent_prompt_tokens": 0,
+          "spent_total_tokens": 0
+        }
+      ],
+      "project": "lovable"
+    },
+    {
+      "aggregate_spent_total": 0,
+      "local_spent_total": 0,
+      "per_node": [
+        {
+          "peer_id": "c15b240ece88ed3d206f3d794cf389e134718c26594b59f07f2a417a3fa390de",
+          "peer_label": "orcrist",
+          "project": "maria-career-scout",
+          "reported_at_ms": 1797636488908,
+          "spent_output_tokens": 0,
+          "spent_prompt_tokens": 0,
+          "spent_total_tokens": 0
+        }
+      ],
+      "project": "maria-career-scout"
+    },
+    {
+      "aggregate_spent_total": 0,
+      "local_spent_total": 0,
+      "per_node": [
+        {
+          "peer_id": "94c6631af8c2349062d09911ae8c646656c1a5a17ac228c76d1ce70517661485",
+          "peer_label": "mac",
+          "project": "org",
+          "reported_at_ms": 1797371535080,
+          "spent_output_tokens": 0,
+          "spent_prompt_tokens": 0,
+          "spent_total_tokens": 0
+        },
+        {
+          "peer_id": "c15b240ece88ed3d206f3d794cf389e134718c26594b59f07f2a417a3fa390de",
+          "peer_label": "orcrist",
+          "project": "org",
+          "reported_at_ms": 1797636488908,
+          "spent_output_tokens": 0,
+          "spent_prompt_tokens": 0,
+          "spent_total_tokens": 0
+        }
+      ],
+      "project": "org"
+    }
+  ]
+}
