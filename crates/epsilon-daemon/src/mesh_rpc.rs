@@ -57,7 +57,7 @@ pub const DEFAULT_ROOT_NODE_CERT_TTL_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 pub const MAX_NODE_CERT_TTL_MS: u64 = 5 * 365 * 24 * 60 * 60 * 1000;
 
 /// Maximum JSON file size loaded from `<home>/mesh/{node.cert.json,peers.json}` (4 MiB, `PR-08`).
-const MAX_MESH_JSON_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_MESH_JSON_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Maximum direct socket addresses accepted per peer record (`PR-08`).
 const MAX_DIRECT_ADDRS: usize = 32;
@@ -67,7 +67,7 @@ const CA_RECOVERY_VERSION: u32 = 1;
 
 /// Bounded wait for `iroh` home relay and direct IP discovery before returning concrete
 /// endpoint metadata from mesh RPCs (0ms no-op when `RelayConfig::DisabledLocalOnly`, `[D8]`).
-const IROH_ONLINE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const IROH_ONLINE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bounded maximum concurrent in-flight inbound `iroh` handler tasks (`PR-08`).
 const MAX_INBOUND_IROH_CONCURRENCY: usize = 16;
@@ -1357,15 +1357,15 @@ impl DaemonState {
         .map_err(|err| CoreError::Io(format!("mesh node cert worker panicked: {err}")))?
     }
 
-    fn mesh_ca_key_path(&self) -> PathBuf {
+    pub(crate) fn mesh_ca_key_path(&self) -> PathBuf {
         self.mesh_dir().join("ca.key")
     }
 
-    fn mesh_node_cert_path(&self) -> PathBuf {
+    pub(crate) fn mesh_node_cert_path(&self) -> PathBuf {
         self.mesh_dir().join("node.cert.json")
     }
 
-    fn mesh_peers_path(&self) -> PathBuf {
+    pub(crate) fn mesh_peers_path(&self) -> PathBuf {
         self.mesh_dir().join("peers.json")
     }
 
@@ -1420,7 +1420,7 @@ impl DaemonState {
             .map_err(map_core_err)
     }
 
-    async fn ensure_live_iroh_transport(
+    pub(crate) async fn ensure_live_iroh_transport(
         self: &Arc<Self>,
         mesh_authz: Option<MeshNodeAuthorizer>,
         node_cert: Option<SignedNodeCert>,
@@ -2239,12 +2239,12 @@ fn collect_concrete_direct_addrs(addrs: impl IntoIterator<Item = SocketAddr>) ->
     unique.into_iter().take(MAX_DIRECT_ADDRS).collect()
 }
 
-fn format_bound_addrs(transport: &IrohBusTransport) -> Vec<String> {
+pub(crate) fn format_bound_addrs(transport: &IrohBusTransport) -> Vec<String> {
     let endpoint_addr = transport.local_endpoint_addr();
     collect_concrete_direct_addrs(endpoint_addr.ip_addrs().copied())
 }
 
-fn register_active_peers_on_transport(transport: &IrohBusTransport, store: &PeerStore) {
+pub(crate) fn register_active_peers_on_transport(transport: &IrohBusTransport, store: &PeerStore) {
     for record in store.peers().values() {
         if record.revoked || store.is_peer_revoked(&record.peer_id) {
             continue;
@@ -2276,7 +2276,7 @@ fn validate_label_rpc(label: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
-fn validate_ttl_rpc(ttl_ms: u64) -> Result<(), RpcError> {
+pub(crate) fn validate_ttl_rpc(ttl_ms: u64) -> Result<(), RpcError> {
     if ttl_ms == 0 || ttl_ms > MAX_NODE_CERT_TTL_MS {
         return Err(RpcError::new(
             RpcError::INVALID_PARAMS,
@@ -2307,7 +2307,7 @@ fn validate_direct_addrs_rpc(addrs: &[String]) -> Result<(), RpcError> {
     Ok(())
 }
 
-fn ensure_non_symlink_dir(path: &Path) -> CoreResult<()> {
+pub(crate) fn ensure_non_symlink_dir(path: &Path) -> CoreResult<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -2537,7 +2537,7 @@ pub(crate) fn read_private_json<T: DeserializeOwned>(
     Ok(Some(parsed))
 }
 
-fn generate_mesh_cert_id() -> Result<String, RpcError> {
+pub(crate) fn generate_mesh_cert_id() -> Result<String, RpcError> {
     let mut raw = [0u8; 16];
     OsRng
         .try_fill_bytes(&mut raw)

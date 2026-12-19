@@ -55,7 +55,7 @@ pub enum TelemetryCommands {
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
     },
-    /// Record a post-session reflection outcome (`nothing_notable` emits zero Cards; `defects_found` routes `[D78]` Cards).
+    /// Record a post-session reflection outcome (`nothing_notable` emits zero Cards; `defects_found` routes Cards).
     Record {
         /// Source session ID being reflected upon.
         #[arg(long, value_name = "ID")]
@@ -69,7 +69,7 @@ pub enum TelemetryCommands {
         /// Structured `ReflectionFinding` JSON object (repeatable; required when `--status defects-found`).
         #[arg(long = "finding-json", value_name = "JSON")]
         findings_json: Vec<String>,
-        /// Target swarm ID for `[D78]` Card emission on `defects_found`.
+        /// Target swarm ID for Card emission on `defects_found`.
         #[arg(long, value_name = "ID")]
         swarm: Option<String>,
         /// Project slug associated with the reflected session.
@@ -91,13 +91,13 @@ pub enum TelemetryCommands {
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
     },
-    /// Show `[D82]` self-reflection improvement flywheel health summary.
+    /// Show self-reflection improvement flywheel health summary.
     Status {
         /// Filter metrics and policies by registered project slug.
         #[arg(long, value_name = "SLUG")]
         project: Option<String>,
     },
-    /// Mark matching reflection finding(s) resolved by a fix commit for post-fix verification (`[D82]`).
+    /// Mark matching reflection finding(s) resolved by a fix commit for post-fix verification.
     MarkResolved {
         /// Match findings belonging to this reflection ID.
         #[arg(long, value_name = "ID")]
@@ -112,7 +112,7 @@ pub enum TelemetryCommands {
         #[arg(long, value_name = "MS")]
         resolved_at_ms: Option<u64>,
     },
-    /// Verify post-fix non-recurrence or recurrence outcomes across resolved reflection defects (`[D82]`).
+    /// Verify post-fix non-recurrence or recurrence outcomes across resolved reflection defects.
     VerifyOutcomes {
         /// Filter by registered project slug.
         #[arg(long, value_name = "SLUG")]
@@ -121,7 +121,7 @@ pub enum TelemetryCommands {
         #[arg(long)]
         no_persist: bool,
     },
-    /// Configure or disable recurring zero-token-gated scheduled cross-session synthesis (`[D82]`).
+    /// Configure or disable recurring zero-token-gated scheduled cross-session synthesis.
     ScheduleSynthesis {
         /// 5-field UTC cron expression (default `0 */6 * * *`, TBD, measure first).
         #[arg(long, value_name = "CRON")]

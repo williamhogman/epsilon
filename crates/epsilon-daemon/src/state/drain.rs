@@ -1200,6 +1200,9 @@ impl DaemonState {
         let active_turns = self.active_drivers_count().await;
         let schedules_count = self.scheduler.lock().await.list(None).len();
         let drain_snap = self.drain.snapshot();
+        let runtime = self.provider_runtime_snapshot();
+        let default_provider = crate::provider::provider_for_model(&runtime.default_model.model);
+        let env_path = crate::env_file::daemon_env_path(&self.config.home_dir);
         Ok(json!({
             "pid": std::process::id(),
             "home_dir": self.config.home_dir.to_string_lossy(),
@@ -1209,9 +1212,23 @@ impl DaemonState {
             "tasks_count": tasks_count,
             "schedules_count": schedules_count,
             "latest_seq": self.events.latest_seq(),
-            "default_model": self.config.default_model,
-            "model_configured": self.model_auth_error.is_none(),
-            "model_auth_error": self.model_auth_error,
+            "default_model": runtime.default_model,
+            "default_model_name": runtime.default_model.model,
+            "default_provider": default_provider.as_str(),
+            "model_configured": runtime.model_auth_error.is_none(),
+            "model_auth_error": runtime.model_auth_error,
+            "providers": {
+                "gemini": {
+                    "configured": runtime.gemini_configured,
+                    "error": runtime.gemini_error,
+                },
+                "openai": {
+                    "configured": runtime.openai_configured,
+                    "error": runtime.openai_error,
+                },
+            },
+            "env_file_path": env_path.to_string_lossy(),
+            "env_file_loaded": runtime.env_file_loaded,
             "draining": self.is_draining(),
             "drain_id": drain_snap.drain_id,
             "drain_phase": drain_snap.phase,
@@ -1226,6 +1243,59 @@ impl DaemonState {
             "iroh_bind_port": self.config.iroh_bind_port,
             "direnv_mode": self.config.direnv_mode,
             "direnv_available": self.direnv_available(),
+        }))
+    }
+
+    /// Hot-reload `<home_dir>/daemon.env`, rebuild native Gemini/OpenAI provider clients, and
+    /// update effective `default_model` & readiness atomically without restarting the daemon.
+    ///
+    /// Rejects non-object or unknown params fail-closed, and leaves the previous working runtime
+    /// untouched if `daemon.env` fails permission or syntax validation.
+    pub(super) async fn rpc_daemon_reload_config(&self, params: Value) -> Result<Value, RpcError> {
+        match params {
+            Value::Null => {}
+            Value::Object(ref map) if map.is_empty() => {}
+            Value::Object(map) => {
+                let keys: Vec<String> = map.keys().cloned().collect();
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "daemon.reload_config accepts no parameters; unexpected field(s): {}",
+                        keys.join(", ")
+                    ),
+                ));
+            }
+            _ => {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "daemon.reload_config params must be an empty JSON object or null",
+                ));
+            }
+        }
+
+        let snap = self
+            .reload_provider_runtime()
+            .map_err(|err| RpcError::new(error_codes::INVALID_STATE, err))?;
+        let env_path = crate::env_file::daemon_env_path(&self.config.home_dir);
+        let default_provider = crate::provider::provider_for_model(&snap.default_model.model);
+        Ok(json!({
+            "reloaded": true,
+            "env_file": env_path.to_string_lossy(),
+            "env_file_loaded": snap.env_file_loaded,
+            "default_model": snap.default_model.model,
+            "default_provider": default_provider.as_str(),
+            "model_configured": snap.model_auth_error.is_none(),
+            "model_auth_error": snap.model_auth_error,
+            "providers": {
+                "gemini": {
+                    "configured": snap.gemini_configured,
+                    "error": snap.gemini_error,
+                },
+                "openai": {
+                    "configured": snap.openai_configured,
+                    "error": snap.openai_error,
+                },
+            },
         }))
     }
 

@@ -12,6 +12,7 @@ pub mod authz;
 pub mod encoding;
 pub mod error;
 pub mod keys;
+pub mod pairing;
 pub mod rendezvous;
 pub mod rendezvous_v2;
 #[cfg(feature = "transport")]
@@ -33,6 +34,12 @@ pub use keys::{
     ChaCha20Poly1305Cipher, ED25519_KEY_LEN, ED25519_SIGNATURE_LEN, Ed25519KeyPair,
     Ed25519Verifier, EnvelopeCipher, SignatureSigner, SignatureVerifier, SwarmKey,
 };
+pub use pairing::{
+    MAX_PAIR_V3_FAILED_ATTEMPTS, PairV3ConfirmOutcome, PairV3SessionConfig, PairV3SessionManager,
+    compute_host_proof_mac, compute_joiner_proof_mac, decode_pair_v3_secret, derive_pair_v3_sas,
+    format_pairing_uri_v3, format_sas_display, normalize_rendezvous_v2_url, parse_pairing_uri_v3,
+    verify_host_proof_mac_ct, verify_joiner_proof_mac_ct, verify_sas_code_ct,
+};
 pub use rendezvous::{
     format_pairing_uri, hash_swarm_id, open_rendezvous_envelope, parse_pairing_uri, rendezvous_aad,
     seal_rendezvous_envelope,
@@ -46,7 +53,7 @@ pub use rendezvous_v2::{
 };
 #[cfg(feature = "transport")]
 pub use transport::BusTransport;
-pub use zeroize::Zeroize;
+pub use zeroize::{Zeroize, Zeroizing};
 
 /// Deterministic or wall-clock time source (`PR-01`, ADR 0021).
 pub trait Clock: Send + Sync {

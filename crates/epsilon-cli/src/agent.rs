@@ -52,11 +52,11 @@ pub enum AgentCommands {
         #[arg(long, value_name = "ID")]
         swarm: Option<String>,
     },
-    /// Spawn a unified Layer-2 agent with skills, workspace isolation, and placement affinity (`OPP-03`, ADR 0021).
+    /// Spawn a unified agent with skills, workspace isolation, and placement affinity.
     Spawn(AgentSpawnArgs),
 }
 
-/// Arguments for `epsilon agent spawn` (`OPP-03`, ADR 0021).
+/// Arguments for `epsilon agent spawn`.
 #[derive(Debug, Args, Clone)]
 pub struct AgentSpawnArgs {
     /// Agent name slug (e.g. `chief-of-staff`, `maker-1`).
@@ -80,7 +80,7 @@ pub struct AgentSpawnArgs {
     /// Workspace isolation mode (`none`, `isolated`, `inherit`, `worktree`, or `fork`).
     #[arg(long, value_enum, default_value_t = CliWorkspaceMode::Inherit)]
     pub workspace: CliWorkspaceMode,
-    /// Placement affinity node label or `PeerId` (affinity only; durability lives in `ScopeSyncLog`, ADR 0021).
+    /// Placement affinity node label or `PeerId`.
     #[arg(long, value_name = "NODE")]
     pub pin: Option<String>,
     /// Override model identifier for the spawned agent.

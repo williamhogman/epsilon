@@ -562,6 +562,36 @@ impl DaemonState {
         self.mesh_dir().join(RENDEZVOUS_KEY_FILENAME)
     }
 
+    /// Load normalized `(rendezvous_url, rendezvous_key_hex)` if Rendezvous `/v2` is configured
+    /// and enabled on this daemon (used when issuing v3 pairing bundles).
+    pub(crate) async fn load_rendezvous_v2_credentials(
+        &self,
+    ) -> CoreResult<Option<(String, epsilon_bus::Zeroizing<String>)>> {
+        let Some(cfg) = self.load_rendezvous_config().await? else {
+            return Ok(None);
+        };
+        if !cfg.enabled {
+            return Ok(None);
+        }
+        let normalized_url = epsilon_bus::normalize_rendezvous_v2_url(&cfg.url).map_err(|e| {
+            CoreError::InvalidState(format!("invalid persisted rendezvous url: {e}"))
+        })?;
+        let key_path = PathBuf::from(&cfg.key_file);
+        let mesh_key = tokio::task::spawn_blocking(move || read_private_key_file(&key_path))
+            .await
+            .map_err(|e| CoreError::Io(format!("rendezvous key read panicked: {e}")))??;
+        let hex_key = epsilon_bus::Zeroizing::new({
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(64);
+            for &b in mesh_key.as_bytes() {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        });
+        Ok(Some((normalized_url, hex_key)))
+    }
+
     async fn load_rendezvous_config(&self) -> CoreResult<Option<RendezvousServiceConfig>> {
         let dir = self.mesh_dir();
         let path = self.rendezvous_config_path();
@@ -1507,7 +1537,7 @@ impl DaemonState {
         let params: RendezvousConfigureParams = parse_params(params)?;
         let existing = self.load_rendezvous_config().await.map_err(map_core_err)?;
 
-        let url = params
+        let raw_url = params
             .url
             .as_deref()
             .map(str::trim)
@@ -1520,7 +1550,13 @@ impl DaemonState {
                     "mesh.rendezvous.configure requires 'url'",
                 )
             })?;
-        validate_http_relay_url(&url).map_err(|e| {
+        validate_http_relay_url(&raw_url).map_err(|e| {
+            RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("invalid rendezvous url: {e}"),
+            )
+        })?;
+        let url = epsilon_bus::normalize_rendezvous_v2_url(&raw_url).map_err(|e| {
             RpcError::new(
                 RpcError::INVALID_PARAMS,
                 format!("invalid rendezvous url: {e}"),

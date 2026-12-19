@@ -2,7 +2,7 @@
 //! and headless `epsilon run` prompt execution (ADRs 0003, 0009, 0010, 0017).
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,8 +41,7 @@ pub(super) async fn run_attach_command(
 // Local WASM WebUI thin RPC bridge (`epsilon web`, `[D55]`, ADR 0017)
 // -----------------------------------------------------------------------------
 
-const WEB_WASM_BUILD_HINT: &str =
-    "tools/dev cargo build -p epsilon-web-ui --target wasm32-unknown-unknown --release";
+pub(super) const WEB_WASM_BUILD_HINT: &str = "cargo build -p epsilon-web-ui --target wasm32-unknown-unknown --release (then pass --wasm target/wasm32-unknown-unknown/release/epsilon_web_ui.wasm, or install via Nix with `nix profile install .`)";
 
 fn validate_wasm_file(path: &Path) -> CliResult<()> {
     let meta = fs::metadata(path).map_err(|err| {
@@ -215,7 +214,19 @@ pub(super) async fn run_web_command(transport: &DaemonTransport, args: WebArgs) 
 // Interactive TUI (local, iroh mesh, and SSH fallback via unified DaemonTransport)
 // -----------------------------------------------------------------------------
 
+pub(super) fn check_tui_tty_available(stdin_tty: bool, stdout_tty: bool) -> CliResult<()> {
+    if !stdin_tty || !stdout_tty {
+        return Err(CliError::Usage(
+            "interactive TUI requires a terminal (stdin and stdout must be TTYs); try `epsilon status`, `epsilon doctor`, `epsilon run \"...\"`, or `epsilon cos ask \"...\"` instead"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn run_tui_command(transport: DaemonTransport, args: TuiArgs) -> CliResult<()> {
+    check_tui_tty_available(io::stdin().is_terminal(), io::stdout().is_terminal())?;
+
     if let DaemonTransport::SshFallback {
         ref host,
         ref identity_key,

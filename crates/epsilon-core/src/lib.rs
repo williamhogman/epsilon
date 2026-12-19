@@ -18,6 +18,7 @@ pub mod liveness;
 pub mod loop_detector;
 pub mod mesh;
 pub mod project;
+pub mod project_config;
 pub mod reflection;
 pub mod retry;
 pub mod safe_file;
@@ -133,6 +134,13 @@ pub use project::{
     canonicalize_or_validate_git_remote, normalize_git_remote, resolve_cross_node_project_slug,
     suggest_project_slug, validate_project_slug,
 };
+pub use project_config::{
+    BudgetSection, EffectiveProjectConfig, LEGACY_MCP_JSON_REL_PATH, LEGACY_WORKTREE_TOML_REL_PATH,
+    MAX_PROJECT_CONFIG_BYTES, McpSection, PROJECT_CONFIG_FILENAME, PROJECT_CONFIG_SCHEMA_VERSION,
+    ProjectConfig, ProjectConfigSource, ProjectSection, ProjectWorkspaceMode, SkillsSection,
+    SwarmsSection, WorkspaceSection, load_effective_project_config, parse_project_config,
+    render_default_epsilon_toml, resolve_effective_project_config, validate_repo_rel_path,
+};
 pub use reflection::{
     BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID, BoardEventSubscription, CacheHitQuantiles,
     CalibrationRecommendation, CausalProvenanceRegistry, CausalWakeRejection,
@@ -201,7 +209,8 @@ pub use swarm::{
 pub use tools::ToolRegistry;
 pub use user_agent::{
     MAX_SERVER_ID_LEN, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentManager, UserAgentStore,
-    build_user_agent_system_prompt, chief_of_staff_boot_snapshot, is_ed25519_peer_id_hex,
+    build_user_agent_system_prompt, build_user_agent_system_prompt_with_projects,
+    chief_of_staff_boot_snapshot, format_user_agent_workspace_context, is_ed25519_peer_id_hex,
     sign_backup_snapshot, sign_epoch_fence, user_agent_from_agent_record,
     user_agent_to_agent_record, user_agent_to_scope_node, validate_server_id,
     verify_backup_snapshot, verify_epoch_fence,

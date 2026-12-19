@@ -671,6 +671,27 @@ pub(super) async fn drain_running_daemon(
     })
 }
 
+/// Extract the daemon's active default model string from `daemon.info` / `daemon.reload_config`,
+/// preferring Track 1's canonical `default_model_name` field and falling back to `default_model`
+/// (string or `{ "model": "..." }` object).
+pub(super) fn extract_daemon_default_model(info: &Value) -> Option<String> {
+    if let Some(name) = info
+        .get("default_model_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(name.to_owned());
+    }
+    info.get("default_model").and_then(|v| {
+        v.as_str()
+            .or_else(|| v.get("model").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+}
+
 pub(super) fn format_daemon_status_human(info: &Value) -> String {
     let pid = info
         .get("pid")
@@ -681,10 +702,23 @@ pub(super) fn format_daemon_status_human(info: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("-");
     let home = info.get("home_dir").and_then(Value::as_str).unwrap_or("-");
-    let default_model = info
-        .get("default_model")
+    let default_model = extract_daemon_default_model(info).unwrap_or_else(|| "-".to_owned());
+    let default_provider_line = info
+        .get("default_provider")
         .and_then(Value::as_str)
-        .unwrap_or("-");
+        .map(|p| format!("  default_provider: {p}\n"))
+        .unwrap_or_default();
+    let model_configured_line = info
+        .get("model_configured")
+        .and_then(Value::as_bool)
+        .map(|v| format!("  model_configured: {v}\n"))
+        .unwrap_or_default();
+    let model_auth_error_line = info
+        .get("model_auth_error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|err| format!("  model_auth_error: {err}\n"))
+        .unwrap_or_default();
     let iroh_relay_mode = info
         .get("iroh_relay_mode")
         .and_then(Value::as_str)
@@ -729,6 +763,9 @@ pub(super) fn format_daemon_status_human(info: &Value) -> String {
          \x20 socket:          {socket}\n\
          \x20 home:            {home}\n\
          \x20 default_model:   {default_model}\n\
+         {default_provider_line}\
+         {model_configured_line}\
+         {model_auth_error_line}\
          \x20 iroh_relay_mode: {iroh_relay_mode}\n\
          {iroh_bind_port_line}\
          \x20 direnv_mode:     {direnv_mode}\n\

@@ -3478,3 +3478,323 @@ fn cli_parses_swarm_spawn_alias_ephemeral_and_wait_flags() {
         other => panic!("expected Commands::Swarm, got {other:?}"),
     }
 }
+
+#[test]
+fn top_level_help_groups_commands_promotes_cos_and_scrubs_internal_citations() {
+    use clap::CommandFactory;
+
+    let mut cmd = Cli::command();
+    let help = cmd.render_long_help().to_string();
+
+    // Command groups are surfaced clearly and `cos` is the primary visible command name.
+    assert!(help.contains("Core:"), "missing Core group:\n{help}");
+    assert!(
+        help.contains("Projects & Swarms:"),
+        "missing Projects & Swarms group:\n{help}"
+    );
+    assert!(
+        help.contains("Mesh & Pairing:"),
+        "missing Mesh & Pairing group:\n{help}"
+    );
+    assert!(
+        help.contains("Daemon & Models:"),
+        "missing Daemon & Models group:\n{help}"
+    );
+    assert!(
+        help.contains("Agent Plumbing:"),
+        "missing Agent Plumbing group:\n{help}"
+    );
+    assert!(help.contains("  cos "), "expected `cos` in help:\n{help}");
+    assert!(
+        help.contains("  setup "),
+        "expected `setup` in help:\n{help}"
+    );
+    assert!(
+        help.contains("  doctor "),
+        "expected `doctor` in help:\n{help}"
+    );
+    assert!(help.contains("  init "), "expected `init` in help:\n{help}");
+
+    // Zero internal [D#], ADR NNNN, PR-##, or OPP-## citations leaked in top-level --help.
+    for forbidden in ["[D", "ADR ", "PR-", "OPP-"] {
+        assert!(
+            !help.contains(forbidden),
+            "top-level --help leaked internal citation '{forbidden}':\n{help}"
+        );
+    }
+}
+
+#[test]
+fn cos_primary_and_user_agent_alias_both_parse_identically() {
+    let via_cos =
+        Cli::try_parse_from(["epsilon", "cos", "ask", "check", "inbox"]).expect("cos ask");
+    let via_alias = Cli::try_parse_from(["epsilon", "user-agent", "ask", "check", "inbox"])
+        .expect("user-agent ask");
+
+    match (via_cos.command, via_alias.command) {
+        (
+            Some(Commands::UserAgent(UserAgentArgs {
+                command: UserAgentCommands::Ask { prompt: p1, .. },
+                ..
+            })),
+            Some(Commands::UserAgent(UserAgentArgs {
+                command: UserAgentCommands::Ask { prompt: p2, .. },
+                ..
+            })),
+        ) => {
+            assert_eq!(p1, vec!["check", "inbox"]);
+            assert_eq!(p1, p2);
+        }
+        other => panic!("unexpected parse result: {other:?}"),
+    }
+}
+
+#[test]
+fn onboarding_and_project_update_cli_args_parse_cleanly() {
+    let setup = Cli::try_parse_from([
+        "epsilon",
+        "setup",
+        "--non-interactive",
+        "--provider",
+        "openai",
+        "--model",
+        "gpt-5",
+        "--no-register-project",
+        "--skip-verify",
+        "--json",
+    ])
+    .expect("parse setup");
+    match setup.command {
+        Some(Commands::Setup(args)) => {
+            assert!(args.non_interactive);
+            assert_eq!(args.provider, Some(SetupProvider::Openai));
+            assert_eq!(args.model.as_deref(), Some("gpt-5"));
+            assert!(args.no_register_project);
+            assert!(args.skip_verify);
+            assert!(args.json);
+        }
+        other => panic!("expected Setup, got {other:?}"),
+    }
+
+    let doctor = Cli::try_parse_from(["epsilon", "doctor", "--json"]).expect("parse doctor");
+    assert!(matches!(
+        doctor.command,
+        Some(Commands::Doctor(DoctorArgs { json: true }))
+    ));
+
+    let init =
+        Cli::try_parse_from(["epsilon", "init", "/tmp/demo", "--force", "--json"]).expect("init");
+    assert!(matches!(
+        init.command,
+        Some(Commands::Init(InitArgs {
+            force: true,
+            json: true,
+            ..
+        }))
+    ));
+
+    let proj_add =
+        Cli::try_parse_from(["epsilon", "project", "add", "/tmp/demo", "--slug", "demo"])
+            .expect("project add");
+    assert!(matches!(
+        proj_add.command,
+        Some(Commands::Project(ProjectArgs {
+            command: ProjectCommands::Add { slug: Some(ref s), .. },
+            ..
+        })) if s == "demo"
+    ));
+
+    let proj_update = Cli::try_parse_from([
+        "epsilon",
+        "project",
+        "update",
+        "demo",
+        "--max-tokens",
+        "500000",
+        "--mcp-config",
+        ".epsilon/custom-mcp.json",
+        "--skills-path",
+        "skills",
+        "--skills-path",
+        "extra-skills",
+    ])
+    .expect("project update");
+    match proj_update.command {
+        Some(Commands::Project(ProjectArgs {
+            command:
+                ProjectCommands::Update {
+                    slug,
+                    max_tokens,
+                    mcp_config,
+                    skills_paths,
+                    ..
+                },
+            ..
+        })) => {
+            assert_eq!(slug, "demo");
+            assert_eq!(max_tokens, Some(500_000));
+            assert_eq!(mcp_config.as_deref(), Some(".epsilon/custom-mcp.json"));
+            assert_eq!(skills_paths, vec!["skills", "extra-skills"]);
+        }
+        other => panic!("expected Project Update, got {other:?}"),
+    }
+}
+
+#[test]
+fn non_tty_tui_guard_and_daemon_not_running_error_are_actionable_without_phantom_flags() {
+    let err =
+        super::tui_web::check_tui_tty_available(false, false).expect_err("non-TTY must fail fast");
+    let msg = err.to_string();
+    assert!(msg.contains("epsilon status"), "msg={msg}");
+    assert!(msg.contains("epsilon doctor"), "msg={msg}");
+    assert!(msg.contains("epsilon cos"), "msg={msg}");
+    super::tui_web::check_tui_tty_available(true, true).expect("TTY allowed");
+
+    let connect_err = crate::connect::ConnectError::DaemonNotRunning {
+        socket_path: std::path::PathBuf::from("/tmp/daemon.sock"),
+    }
+    .to_string();
+    assert!(
+        !connect_err.contains("--autostart"),
+        "must not suggest phantom --autostart flag: {connect_err}"
+    );
+    assert!(connect_err.contains("epsilon daemon"), "err={connect_err}");
+}
+
+#[test]
+fn daemon_status_human_parses_string_and_object_default_model_plus_provider_auth() {
+    let track1_info = serde_json::json!({
+        "pid": 4242,
+        "socket_path": "/tmp/daemon.sock",
+        "home_dir": "/tmp/home",
+        "default_model": "gemini-2.5-pro",
+        "default_provider": "gemini",
+        "model_configured": true,
+        "iroh_relay_mode": "public",
+        "direnv_mode": "auto",
+        "direnv_available": true,
+        "draining": false,
+        "sessions_count": 2,
+        "swarms_count": 1,
+        "active_turns": 0,
+        "running_tasks": 0
+    });
+    let out1 = super::daemon::format_daemon_status_human(&track1_info);
+    assert!(
+        out1.contains("default_model:   gemini-2.5-pro"),
+        "out={out1}"
+    );
+    assert!(out1.contains("default_provider: gemini"), "out={out1}");
+    assert!(out1.contains("model_configured: true"), "out={out1}");
+
+    let legacy_info = serde_json::json!({
+        "pid": 4242,
+        "socket_path": "/tmp/daemon.sock",
+        "home_dir": "/tmp/home",
+        "default_model": { "model": "gpt-5" },
+        "model_configured": false,
+        "model_auth_error": "OPENAI_API_KEY not set"
+    });
+    let out2 = super::daemon::format_daemon_status_human(&legacy_info);
+    assert!(out2.contains("default_model:   gpt-5"), "out={out2}");
+    assert!(
+        out2.contains("model_auth_error: OPENAI_API_KEY not set"),
+        "out={out2}"
+    );
+
+    // Track 1 `default_model_name` takes precedence over nested `default_model` object.
+    let track1_named = serde_json::json!({
+        "pid": 4242,
+        "socket_path": "/tmp/daemon.sock",
+        "home_dir": "/tmp/home",
+        "default_model_name": "gemini-2.5-flash",
+        "default_model": { "model": "older-model" }
+    });
+    assert_eq!(
+        super::daemon::extract_daemon_default_model(&track1_named).as_deref(),
+        Some("gemini-2.5-flash")
+    );
+    let out3 = super::daemon::format_daemon_status_human(&track1_named);
+    assert!(
+        out3.contains("default_model:   gemini-2.5-flash"),
+        "out={out3}"
+    );
+}
+
+#[test]
+fn attention_inbox_human_renders_unified_5_tier_cards_and_approvals_sorted_by_tier() {
+    use epsilon_proto::{InboxProjectionItem, InboxProjectionSnapshot, InboxTier};
+
+    let card_alert = InboxProjectionItem {
+        id: "card-alert-1".to_owned(),
+        card_id: Some("card-alert-1".to_owned()),
+        tier: InboxTier::AlertsAndUpdates,
+        title: "Build finished".to_owned(),
+        from: Some("worker-a".to_owned()),
+        created_at_ms: 300,
+        updated_at_ms: 300,
+        ..InboxProjectionItem::default()
+    };
+    let card_question = InboxProjectionItem {
+        id: "card-q-1".to_owned(),
+        card_id: Some("card-q-1".to_owned()),
+        tier: InboxTier::Questions,
+        title: "Approve schema migration?".to_owned(),
+        from: Some("coordinator".to_owned()),
+        created_at_ms: 200,
+        updated_at_ms: 200,
+        ..InboxProjectionItem::default()
+    };
+    let approval_item = InboxProjectionItem {
+        id: "appr-1".to_owned(),
+        approval_id: Some("appr-1".to_owned()),
+        tier: InboxTier::NeedsApproval,
+        title: "Remote worker dispatch".to_owned(),
+        from: Some("dev-server".to_owned()),
+        status: "pending".to_owned(),
+        created_at_ms: 100,
+        updated_at_ms: 100,
+        ..InboxProjectionItem::default()
+    };
+
+    let snap = InboxProjectionSnapshot::from_items(
+        vec![card_alert, card_question, approval_item],
+        400,
+        1,
+        None,
+    );
+    let payload = serde_json::json!({
+        "projection": snap,
+        "approvals": []
+    });
+    let rendered = crate::policy_inbox::format_attention_inbox_human(&payload, &[], None);
+    let lines: Vec<&str> = rendered.lines().collect();
+    assert_eq!(lines.len(), 3, "rendered:\n{rendered}");
+    assert!(lines[0].contains("appr-1") && lines[0].contains("needs_approval"));
+    assert!(lines[1].contains("card-q-1") && lines[1].contains("questions"));
+    assert!(lines[2].contains("card-alert-1") && lines[2].contains("alerts_and_updates"));
+}
+
+#[test]
+fn dirty_git_tree_detector_flags_uncommitted_changes_for_swarm_add_inherit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["init", "-q"])
+            .status()
+            .expect("git init")
+            .success()
+    );
+    assert!(
+        !super::swarm::is_git_working_tree_dirty(dir),
+        "empty git repo should be clean"
+    );
+    std::fs::write(dir.join("dirty.txt"), "uncommitted\n").expect("write dirty file");
+    assert!(
+        super::swarm::is_git_working_tree_dirty(dir),
+        "untracked/modified file must be reported dirty"
+    );
+}

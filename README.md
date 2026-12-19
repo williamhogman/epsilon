@@ -43,18 +43,48 @@ Written from scratch in Rust (edition 2024, 15 crates, `MIT OR Apache-2.0`), `ep
 | Parallelism | Manual tabs or ad-hoc shells | First-class swarms, CoW worktrees, board, Cards, salvage |
 | Multi-machine | Copy-paste over raw SSH | Ed25519 Personal Mesh (`iroh` QUIC), SSH bridge, receiver policy |
 
+## 60-second quickstart
+
+```bash
+# 1. Configure provider auth (Gemini, Vertex ADC, or OpenAI) into mode-0600 ~/.epsilon/daemon.env
+epsilon setup
+
+# 2. Create a checked-in epsilon.toml (worktree-first, zero secrets) and register your repo
+cd /path/to/your/repo
+epsilon init
+epsilon project add
+
+# 3. Launch the interactive TUI, talk to Chief of Staff, or verify local health
+epsilon
+epsilon cos ask "Summarize active work across my projects"
+epsilon doctor
+```
+
+Install the persistent background daemon service on Linux (`systemd`) or macOS (`launchd`) with one command:
+
+```bash
+epsilon daemon install
+```
+
 ## Install
 
 Supported platforms: `aarch64-darwin`, `aarch64-linux`, `x86_64-linux`.
 
-### Nix (recommended -- bundles CLI and WASM WebUI)
+### Nix (recommended -- bundles CLI, WASM WebUI, and native macOS `Epsilon.app`)
 
 ```bash
 git clone <repo-url> && cd epsilon
 nix profile install .
 ```
 
-Installs both `bin/epsilon` and `$out/share/epsilon/epsilon_web_ui.wasm`. The flake also exports `overlays.default`, `nixosModules.default` (NixOS), `darwinModules.default` (macOS `nix-darwin`), and `homeManagerModules.default` (Linux systemd user service / macOS launchd agent), all enforcing runtime-only secret files outside `/nix/store`.
+Installs both `bin/epsilon` and `$out/share/epsilon/epsilon_web_ui.wasm`. On Apple Silicon macOS (`aarch64-darwin`), run or install the native SwiftUI `Epsilon.app` desktop client directly from the flake:
+
+```bash
+nix run .#epsilon-macos                 # launch Epsilon.app immediately
+nix profile install .#epsilon-macos     # install Epsilon.app into your profile
+```
+
+The flake also exports `overlays.default`, `nixosModules.default` (NixOS), `darwinModules.default` (macOS `nix-darwin`, with `services.epsilon.installMacApp = true` for `Epsilon.app`), and `homeManagerModules.default` (Linux `systemd` / macOS `launchd`), all enforcing runtime-only secret files outside `/nix/store`.
 
 To provision a fresh Linux VM with Nix in one command, run `nix run <flake>#bootstrap -- --model <model> --env-file /path/to/0600.env` on the VM or push-bootstrap and pair from your workstation with `epsilon --ssh user@host mesh bootstrap --flake <flake> --label dev-vm --tier dev-server`.
 
@@ -66,32 +96,6 @@ cargo install --path crates/epsilon-cli
 ```
 
 For `epsilon web`, also build the WASM asset once: `cargo build -p epsilon-web-ui --target wasm32-unknown-unknown --release` (requires `rustup target add wasm32-unknown-unknown`; pass `--wasm target/wasm32-unknown-unknown/release/epsilon_web_ui.wasm`).
-
-## 60-second quickstart
-
-```bash
-# 1. Configure a provider key (Gemini AI Studio, Vertex AI ADC, or OpenAI)
-export GEMINI_API_KEY="your-key"        # or export OPENAI_API_KEY="your-key"
-
-# 2. Check models (default is gemini-4-neon; override if your key uses another ID)
-epsilon models
-export EPSILON_MODEL="gemini-2.5-pro"   # or pass --model gpt-5 per command
-
-# 3. Launch the interactive TUI (auto-starts ~/.epsilon/daemon.sock)
-epsilon
-
-# 4. Or drive headless runs, overview status, and loopback WebUI from any shell
-epsilon run "Summarize this repository"
-epsilon status
-epsilon web --open
-```
-
-Ready to scale past one agent? Promote any solo session into a swarm coordinator or start a fresh swarm:
-
-```bash
-epsilon session promote <session-id> --swarm my-swarm
-epsilon swarm create "Feature work"
-```
 
 ## Safety model
 
@@ -106,10 +110,10 @@ epsilon swarm create "Feature work"
 
 | Area | Key commands |
 | --- | --- |
-| Solo coding | `epsilon`, `epsilon run`, `epsilon session list\|tree\|compact`, `epsilon task list\|status\|kill`, `epsilon patch --stdin` |
-| Multi-agent swarms | `epsilon swarm create\|add\|status\|tree`, `epsilon board post\|tail`, `epsilon card ask\|respond\|await`, `epsilon session promote` |
-| Remote & Personal Mesh | `epsilon ssh <host>`, `epsilon mesh init\|pair\|list\|revoke`, `epsilon policy show\|set`, `epsilon inbox list\|approve`, `epsilon cp`, `epsilon git-sync` |
-| Extensions & ops | `epsilon status`, `epsilon web --open`, `epsilon mcp servers\|tools\|call`, `epsilon schedule once\|cron`, `epsilon telemetry status`, `epsilon daemon status\|upgrade` |
+| Core & onboarding | `epsilon setup`, `epsilon doctor`, `epsilon init`, `epsilon`, `epsilon cos`, `epsilon status`, `epsilon run` |
+| Projects & swarms | `epsilon project add\|update`, `epsilon swarm create\|add\|status\|tree`, `epsilon board post\|tail`, `epsilon card ask\|respond`, `epsilon inbox list` |
+| Remote & Personal Mesh | `epsilon ssh <host>`, `epsilon mesh init\|pair\|list\|revoke`, `epsilon policy show\|set`, `epsilon cp`, `epsilon git-sync` |
+| Daemon & plumbing | `epsilon daemon install\|status\|upgrade`, `epsilon web --open`, `epsilon mcp servers\|tools\|call`, `epsilon patch --stdin`, `epsilon telemetry status` |
 
 ## Documentation & contributing
 

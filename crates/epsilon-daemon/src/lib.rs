@@ -10,6 +10,7 @@ pub mod bus_rpc;
 pub mod card_rpc;
 pub mod client;
 pub mod direnv;
+pub mod env_file;
 pub mod events;
 pub mod layers_rpc;
 pub mod liveness;
@@ -19,6 +20,7 @@ pub mod mesh_gateway;
 pub mod mesh_rpc;
 pub mod mesh_sync;
 pub mod os_seams;
+pub mod pairing_service;
 pub mod provider;
 pub mod reflection;
 pub mod rendezvous_service;
@@ -40,6 +42,11 @@ pub use direnv::{
     VerifiedWorktree, detect_verified_linked_worktree, find_direnv_in_path, is_direnv_on_path,
     strip_ansi_escapes,
 };
+pub use env_file::{
+    DAEMON_ENV_FILENAME, DaemonEnvStatus, MAX_DAEMON_ENV_BYTES, check_daemon_env_permissions,
+    daemon_env_path, format_daemon_env_entries, load_daemon_env_file, parse_daemon_env_str,
+    validate_env_key, write_daemon_env_file_atomic,
+};
 pub use events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription, scope_matches};
 pub use mesh_authz::{
     EventFilterPolicy, MAX_REMOTE_SUBS_GLOBAL, MAX_REMOTE_SUBS_PER_PEER, RemoteSubscriptionGuard,
@@ -58,9 +65,12 @@ pub use os_seams::{
     DEFAULT_BASH_WAIT_MS, DEFAULT_KILL_GRACE_MS, OsProcessRunner, OsWorkspaceFs, SystemClock,
     SystemRng,
 };
+pub use pairing_service::{PairV3JoinResult, execute_pair_v3_join, verify_pair_v3_issued_bundle};
 pub use provider::{
-    ModelProvider, MultiProviderEnvInit, MultiProviderModelClient, normalize_openai_model_id,
-    provider_for_model,
+    DEFAULT_OPENAI_FALLBACK_MODEL, ENV_EPSILON_DEFAULT_MODEL, ENV_EPSILON_MODEL, EnvOverlay,
+    ModelProvider, MultiProviderEnvInit, MultiProviderModelClient, ProviderReadiness,
+    ProviderRuntimeState, ReloadableModelClient, normalize_openai_model_id, provider_for_model,
+    resolve_provider_readiness,
 };
 pub use rendezvous_service::{
     DEFAULT_CONTACT_CARD_TTL_MS, DEFAULT_CONTACT_KEEPALIVE_INTERVAL_MS,

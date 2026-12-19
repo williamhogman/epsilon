@@ -1761,3 +1761,402 @@ async fn late_spawn_dispatch_ack_never_resurrects_killed_proxy_or_overwrites_fin
     state_a.shutdown().await;
     state_b.shutdown().await;
 }
+
+#[tokio::test]
+async fn daemon_env_startup_fail_closed_and_hot_reload_config_end_to_end() {
+    use std::collections::BTreeMap;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Startup fails closed when daemon.env exists with insecure 0644 permissions.
+    #[cfg(unix)]
+    {
+        let bad_home = tmp.path().join("bad-startup-home");
+        std::fs::create_dir_all(&bad_home).expect("mkdir bad home");
+        let bad_env = crate::env_file::daemon_env_path(&bad_home);
+        std::fs::write(&bad_env, "OPENAI_API_KEY=sk-test\n").expect("write bad env");
+        std::fs::set_permissions(&bad_env, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+        let err = match DaemonState::initialize(DaemonConfig::for_home_dir(&bad_home)).await {
+            Ok(_) => panic!("startup must fail closed on 0644 daemon.env"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("chmod 0600"),
+            "startup error must include chmod 0600 remediation, got: {err}"
+        );
+    }
+
+    // 2. Spin up a tiny loopback mock OpenAI server serving GET /v1/models and POST /v1/responses.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut socket, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 16 * 1024];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req_text.lines().next().unwrap_or("");
+                        if first_line.starts_with("GET /v1/models") {
+                            let body = r#"{"object":"list","data":[{"id":"gpt-5","owned_by":"openai"},{"id":"o3","owned_by":"openai"}]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        } else if first_line.starts_with("POST /v1/responses") {
+                            let sse = concat!(
+                                "event: response.output_text.delta\n",
+                                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"reloaded-ok\"}\n\n",
+                                "event: response.completed\n",
+                                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_reload_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"total_tokens\":7}}}\n\n"
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        } else {
+                            let body = r#"{"error":{"message":"not found"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        }
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    // 3. Start daemon cleanly with absent daemon.env and hermetic empty process lookup.
+    let home = tmp.path().join("live-home");
+    let ws = tmp.path().join("ws");
+    let empty_gcloud = tmp.path().join("empty-gcloud");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    std::fs::create_dir_all(&empty_gcloud).expect("mkdir empty gcloud");
+    let (state, _rx) = DaemonState::initialize(DaemonConfig::for_home_dir(&home))
+        .await
+        .expect("daemon state with absent daemon.env");
+
+    // Force deterministic unconfigured baseline regardless of host shell env vars.
+    let baseline = state
+        .reload_provider_runtime_with_lookup(|_| None, false)
+        .expect("baseline reload");
+    assert!(!baseline.env_file_loaded);
+    assert!(baseline.model_auth_error.is_some());
+
+    // 4. daemon.reload_config rejects non-object and unknown params fail-closed.
+    let bad_arr = state
+        .handle_request(RpcRequest::new(1u64, "daemon.reload_config", json!([1, 2])))
+        .await;
+    assert_eq!(bad_arr.error().expect("err").code, RpcError::INVALID_PARAMS);
+
+    let bad_key = state
+        .handle_request(RpcRequest::new(
+            2u64,
+            "daemon.reload_config",
+            json!({ "unexpected": true }),
+        ))
+        .await;
+    assert_eq!(bad_key.error().expect("err").code, RpcError::INVALID_PARAMS);
+
+    // 5. Create a session BEFORE reload with gpt-5 so we prove existing sessions pick up hot reload.
+    let created = state
+        .handle_request(RpcRequest::new(
+            3u64,
+            "session.create",
+            json!({
+                "session_id": "sess-pre-reload",
+                "workspace_path": ws.to_string_lossy(),
+                "model": "gpt-5",
+            }),
+        ))
+        .await;
+    assert!(
+        created.error().is_none(),
+        "session.create: {:?}",
+        created.error()
+    );
+
+    // 6. Insecure 0644 daemon.env fails daemon.reload_config closed with chmod 0600 guidance.
+    let env_path = crate::env_file::daemon_env_path(&home);
+    #[cfg(unix)]
+    {
+        std::fs::write(&env_path, "OPENAI_API_KEY=sk-insecure\n").expect("write 0644");
+        std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+        let resp = state
+            .handle_request(RpcRequest::new(4u64, "daemon.reload_config", json!({})))
+            .await;
+        let err = resp.error().expect("0644 reload must fail closed");
+        assert!(err.message.contains("chmod 0600"), "err={}", err.message);
+        std::fs::remove_file(&env_path).expect("remove insecure env");
+    }
+
+    // 7. Write atomic 0600 daemon.env pointing OpenAI at loopback server + isolate gcloud dir.
+    let mut entries = BTreeMap::new();
+    entries.insert("OPENAI_API_KEY".to_owned(), "sk-hot-reload-test".to_owned());
+    entries.insert("OPENAI_BASE_URL".to_owned(), base_url.clone());
+    entries.insert(
+        "CLOUDSDK_CONFIG".to_owned(),
+        empty_gcloud.to_string_lossy().into_owned(),
+    );
+    crate::env_file::write_daemon_env_file_atomic(&env_path, &entries).expect("write 0600 env");
+
+    let reload_resp = state
+        .handle_request(RpcRequest::new(5u64, "daemon.reload_config", json!({})))
+        .await;
+    assert!(
+        reload_resp.error().is_none(),
+        "reload failed: {:?}",
+        reload_resp.error()
+    );
+    let reload_val = reload_resp.result().expect("reload result");
+    assert_eq!(reload_val["reloaded"], json!(true));
+    assert_eq!(reload_val["env_file_loaded"], json!(true));
+    assert_eq!(reload_val["providers"]["openai"]["configured"], json!(true));
+
+    // Also verify hermetic OpenAI-only reload flips default_model -> gpt-5 cleanly.
+    let hermetic = state
+        .reload_provider_runtime_with_lookup(|_| None, false)
+        .expect("hermetic reload");
+    assert_eq!(
+        hermetic.default_model.model,
+        crate::provider::DEFAULT_OPENAI_FALLBACK_MODEL
+    );
+    assert!(hermetic.model_auth_error.is_none());
+    assert!(hermetic.openai_configured);
+    assert!(!hermetic.gemini_configured);
+
+    let info_resp = state
+        .handle_request(RpcRequest::new(6u64, "daemon.info", json!({})))
+        .await;
+    let info = info_resp.result().expect("daemon.info");
+    assert_eq!(
+        info["default_model"]["model"],
+        json!(crate::provider::DEFAULT_OPENAI_FALLBACK_MODEL)
+    );
+    assert_eq!(info["default_provider"], json!("openai"));
+    assert_eq!(info["model_configured"], json!(true));
+    assert_eq!(info["env_file_loaded"], json!(true));
+    assert_eq!(info["providers"]["openai"]["configured"], json!(true));
+    assert_eq!(info["providers"]["gemini"]["configured"], json!(false));
+
+    // 8. Existing session created BEFORE reload immediately succeeds with zero daemon restart!
+    let turn1 = state
+        .handle_request(RpcRequest::new(
+            7u64,
+            "session.prompt",
+            json!({
+                "session_id": "sess-pre-reload",
+                "text": "hello after hot reload",
+                "wait": true,
+            }),
+        ))
+        .await;
+    assert!(
+        turn1.error().is_none(),
+        "pre-reload session turn must succeed: {:?}",
+        turn1.error()
+    );
+
+    // 9. models.list hits live OpenAI GET /v1/models and tags provider = "openai".
+    let models_resp = state
+        .handle_request(RpcRequest::new(8u64, "models.list", json!({})))
+        .await;
+    let models = models_resp.result().expect("models.list");
+    let arr = models["models"].as_array().expect("models array");
+    let names: Vec<&str> = arr.iter().filter_map(|m| m["name"].as_str()).collect();
+    assert_eq!(names, vec!["gpt-5", "o3"]);
+    assert!(arr.iter().all(|m| m["provider"] == json!("openai")));
+
+    // 10. Malformed daemon.env fails daemon.reload_config closed WITHOUT disturbing working runtime.
+    std::fs::write(&env_path, "OPENAI_API_KEY=\"unclosed\n").expect("write malformed");
+    #[cfg(unix)]
+    std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let bad_parse = state
+        .handle_request(RpcRequest::new(9u64, "daemon.reload_config", json!({})))
+        .await;
+    assert!(
+        bad_parse.error().is_some(),
+        "malformed env must fail closed"
+    );
+
+    let turn2 = state
+        .handle_request(RpcRequest::new(
+            10u64,
+            "session.prompt",
+            json!({
+                "session_id": "sess-pre-reload",
+                "text": "still works after failed reload",
+                "wait": true,
+            }),
+        ))
+        .await;
+    assert!(
+        turn2.error().is_none(),
+        "previous working runtime must stay intact after failed reload: {:?}",
+        turn2.error()
+    );
+
+    let _ = stop_tx.send(());
+    let _ = server_task.await;
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn openai_only_with_explicit_gemini_pin_reports_false_model_configured_in_daemon_info() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let openai_auth =
+        epsilon_openai::OpenAiAuth::with_base_url("sk-test-pin", "http://127.0.0.1:9")
+            .expect("auth");
+    let openai_client = Arc::new(epsilon_openai::OpenAiClient::new(openai_auth).expect("client"));
+    let cfg = DaemonConfig::for_home_dir(tmp.path().join("home"))
+        .with_default_model(ModelConfig::new("gemini-4-neon"))
+        .with_openai_client(openai_client);
+    let (state, _rx) = DaemonState::initialize(cfg).await.expect("state");
+
+    let resp = state
+        .handle_request(RpcRequest::new(1u64, "daemon.info", json!({})))
+        .await;
+    let info = resp.result().expect("daemon.info");
+    assert_eq!(info["default_model"]["model"], json!("gemini-4-neon"));
+    assert_eq!(info["default_provider"], json!("gemini"));
+    assert_eq!(info["model_configured"], json!(false));
+    assert_eq!(info["providers"]["openai"]["configured"], json!(true));
+    assert_eq!(info["providers"]["gemini"]["configured"], json!(false));
+    let auth_err = info["model_auth_error"].as_str().expect("error string");
+    assert!(auth_err.contains("gemini-4-neon"), "auth_err={auth_err}");
+    assert!(
+        auth_err.contains("OpenAI is configured"),
+        "auth_err={auth_err}"
+    );
+    assert!(auth_err.contains("gpt-5"), "auth_err={auth_err}");
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn chief_of_staff_receives_real_skill_and_live_workspace_project_ground_truth() {
+    use epsilon_core::{ModelEventStream, ModelRequest, ModelStreamEvent};
+    use epsilon_proto::TokenUsage;
+    use futures::stream;
+
+    struct CapturingModelClient {
+        system_prompts: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for CapturingModelClient {
+        async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+            self.system_prompts
+                .lock()
+                .unwrap()
+                .push(req.system_instruction.unwrap_or_default());
+            let events = vec![
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "ack".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::Done {
+                    usage: Some(TokenUsage::default()),
+                    finish_reason: Some("stop".to_owned()),
+                }),
+            ];
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("my-repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+
+    let capturing = Arc::new(CapturingModelClient {
+        system_prompts: StdMutex::new(Vec::new()),
+    });
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_model(Arc::clone(&capturing) as Arc<dyn ModelClient>);
+    let (state, _rx) = DaemonState::initialize(cfg).await.expect("state");
+
+    // Init Chief of Staff with 0 registered projects.
+    let init_resp = state
+        .handle_request(RpcRequest::new(
+            1u64,
+            "user_agent.init",
+            json!({ "server_id": "local-test" }),
+        ))
+        .await;
+    assert!(init_resp.error().is_none(), "init: {:?}", init_resp.error());
+
+    let turn1 = state
+        .handle_request(RpcRequest::new(
+            2u64,
+            "user_agent.prompt",
+            json!({ "prompt": "What projects do I have?", "wait": true }),
+        ))
+        .await;
+    assert!(turn1.error().is_none(), "turn1: {:?}", turn1.error());
+
+    // Register a project and send a second turn to the same live CoS session.
+    let proj_resp = state
+        .handle_request(RpcRequest::new(
+            3u64,
+            "project.create",
+            json!({
+                "slug": "alpha-app",
+                "title": "Alpha App",
+                "repo_path": repo.to_string_lossy(),
+            }),
+        ))
+        .await;
+    assert!(
+        proj_resp.error().is_none(),
+        "project.create: {:?}",
+        proj_resp.error()
+    );
+
+    let turn2 = state
+        .handle_request(RpcRequest::new(
+            4u64,
+            "user_agent.prompt",
+            json!({ "prompt": "Check my projects now", "wait": true }),
+        ))
+        .await;
+    assert!(turn2.error().is_none(), "turn2: {:?}", turn2.error());
+
+    let captured = capturing.system_prompts.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2);
+
+    // Turn 1: real SKILL.md + Day-1 0-project onboarding guidance.
+    assert!(captured[0].contains("# Chief of Staff Meta-Agent"));
+    assert!(!captured[0].contains("\n---\nname: chief-of-staff"));
+    assert!(captured[0].contains("Registered projects: **0**"));
+    assert!(captured[0].contains("epsilon project add <path>"));
+    assert!(captured[0].contains("epsilon setup"));
+    assert!(captured[0].contains("epsilon doctor"));
+
+    // Turn 2: automatically updated with the newly registered project ground truth!
+    assert!(captured[1].contains("# Chief of Staff Meta-Agent"));
+    assert!(captured[1].contains("Registered projects: **1**"));
+    assert!(captured[1].contains("`alpha-app`"));
+    assert!(captured[1].contains(&repo.to_string_lossy().to_string()));
+
+    state.shutdown().await;
+}

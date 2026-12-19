@@ -16,7 +16,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
 use epsilon_bus::IrohBusTransport;
@@ -31,7 +31,7 @@ use epsilon_core::{
     chief_of_staff_boot_snapshot, join_posix_path, normalize_posix_path, sha256_hex,
     user_agent_to_agent_record, user_agent_to_scope_node,
 };
-use epsilon_gemini::GeminiClient;
+
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
     AgentDisposition, BoardMessage, CardRefRole, CausalProvenance, DEFAULT_MAX_ARTIFACT_BYTES,
@@ -50,13 +50,17 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::blob_store::BlobStore;
+use crate::env_file::{daemon_env_path, load_daemon_env_file};
 use crate::events::{EventHub, EventSubscription};
 use crate::layers_rpc::LegacyShimCounters;
 use crate::mesh_authz::{RemoteSubscriptionTracker, RpcCallerContext};
 use crate::mesh_dispatch::OutboundDispatchTarget;
 use crate::mesh_sync::{InboundBusDemux, SwarmSyncRuntime};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
-use crate::provider::MultiProviderModelClient;
+use crate::provider::{
+    EnvOverlay, ModelProvider, MultiProviderModelClient, ProviderRuntimeState,
+    ReloadableModelClient, provider_for_model, resolve_provider_readiness,
+};
 use crate::transfer::ActiveTransfer;
 use crate::workspace_file::OsSafeFileReader;
 
@@ -344,9 +348,7 @@ pub struct DaemonState {
     process: Arc<dyn ProcessRunner>,
     os_process: Option<Arc<OsProcessRunner>>,
     model: Arc<dyn ModelClient>,
-    gemini_client: Option<Arc<GeminiClient>>,
-    gemini_auth_error: Option<String>,
-    model_auth_error: Option<String>,
+    provider_runtime: Arc<StdRwLock<ProviderRuntimeState>>,
     workspace: Arc<dyn WorkspaceBackend>,
     injected_mcp: Option<Arc<dyn McpClient>>,
     global_mcp_pool: Option<Arc<McpPool>>,
@@ -387,6 +389,7 @@ pub struct DaemonState {
     iroh_inbound_supervisor_active_gen: Arc<AtomicU64>,
     iroh_inbound_supervisor_next_gen: AtomicU64,
     iroh_rpc_stream_acceptor: StdMutex<Option<JoinHandle<()>>>,
+    iroh_pair_stream_acceptor: StdMutex<Option<JoinHandle<()>>>,
     iroh_endpoint_tasks: StdMutex<Vec<JoinHandle<()>>>,
     /// Idempotent guard ensuring `cancel_drain` / bind NEVER double-spawns iroh supervisors (`LB-5`).
     iroh_supervisors_active: AtomicBool,
@@ -416,6 +419,7 @@ pub struct DaemonState {
     remote_gateway_snapshots: AsyncMutex<BTreeMap<PeerId, GatewayNodeSnapshot>>,
     rendezvous_lock: AsyncMutex<()>,
     rendezvous_service: StdMutex<crate::rendezvous_service::RendezvousServiceController>,
+    pairing_service: Arc<crate::pairing_service::PairingServiceController>,
     legacy_shim_counters: LegacyShimCounters,
     /// Server-side `SHA-256(token) -> CallerIdentity` registry (`#7 §3.2`, `F2-C4`).
     caller_tokens: StdMutex<BTreeMap<String, CallerIdentity>>,
@@ -479,29 +483,116 @@ impl DaemonState {
             (dyn_runner, Some(runner), Some(rx))
         };
 
-        let (model, gemini_client, gemini_auth_error, model_auth_error) = match (
+        let initial_runtime = match (
             config.model.clone(),
             config.gemini_client.clone(),
             config.openai_client.clone(),
         ) {
-            (Some(m), g, _o) => (m, g, None, None),
-            (None, None, None) => {
-                let init = MultiProviderModelClient::from_env_with_home_dir(&config.home_dir);
-                let combined_err = init.combined_auth_error();
-                if let Some(ref reason) = combined_err {
-                    warn!("No model provider clients are configured: {reason}");
+            (Some(m), g, o) => {
+                let default_provider = provider_for_model(&config.default_model.model);
+                ProviderRuntimeState {
+                    model: m,
+                    gemini_configured: g.is_some() || default_provider == ModelProvider::Gemini,
+                    openai_configured: o.is_some() || default_provider == ModelProvider::OpenAi,
+                    gemini_client: g,
+                    openai_client: o,
+                    gemini_error: None,
+                    openai_error: None,
+                    default_model: config.default_model.clone(),
+                    model_auth_error: None,
+                    env_file_loaded: false,
                 }
-                let model: Arc<dyn ModelClient> = Arc::new(init.router);
-                (model, init.gemini_client, init.gemini_error, combined_err)
+            }
+            (None, None, None) => {
+                let env_path = daemon_env_path(&config.home_dir);
+                let loaded_env = load_daemon_env_file(&env_path).map_err(|err| {
+                    CoreError::InvalidState(format!(
+                        "failed to load daemon environment file '{}': {err}",
+                        env_path.display()
+                    ))
+                })?;
+                let env_file_loaded = loaded_env.is_some();
+                let file_env = loaded_env.unwrap_or_default();
+                let init = MultiProviderModelClient::from_env_with_overlay(
+                    &file_env,
+                    false,
+                    Some(&config.home_dir),
+                );
+                let env_model_override = EnvOverlay::new(&file_env, false).model_override();
+                let readiness = resolve_provider_readiness(
+                    &config.default_model,
+                    config.default_model_explicit,
+                    env_model_override.as_deref(),
+                    init.gemini_client.is_some(),
+                    init.gemini_error.as_deref(),
+                    init.openai_client.is_some(),
+                    init.openai_error.as_deref(),
+                );
+                if let Some(ref reason) = readiness.model_auth_error {
+                    warn!("Model provider readiness warning: {reason}");
+                }
+                let gemini_configured = init.gemini_client.is_some();
+                let openai_configured = init.openai_client.is_some();
+                ProviderRuntimeState {
+                    model: Arc::new(init.router),
+                    gemini_client: init.gemini_client,
+                    openai_client: init.openai_client,
+                    gemini_configured,
+                    openai_configured,
+                    gemini_error: init.gemini_error,
+                    openai_error: init.openai_error,
+                    default_model: readiness.default_model,
+                    model_auth_error: readiness.model_auth_error,
+                    env_file_loaded,
+                }
             }
             (None, g, o) => {
+                let gemini_configured = g.is_some();
+                let openai_configured = o.is_some();
+                let gemini_error = if gemini_configured {
+                    None
+                } else {
+                    Some("set GEMINI_API_KEY or GOOGLE_API_KEY, or configure gcloud ADC".to_owned())
+                };
+                let openai_error = if openai_configured {
+                    None
+                } else {
+                    Some("set OPENAI_API_KEY".to_owned())
+                };
+                let readiness = resolve_provider_readiness(
+                    &config.default_model,
+                    config.default_model_explicit,
+                    None,
+                    gemini_configured,
+                    gemini_error.as_deref(),
+                    openai_configured,
+                    openai_error.as_deref(),
+                );
                 let gemini_dyn = g.as_ref().map(|c| Arc::clone(c) as Arc<dyn ModelClient>);
                 let openai_dyn = o.as_ref().map(|c| Arc::clone(c) as Arc<dyn ModelClient>);
-                let model: Arc<dyn ModelClient> =
-                    Arc::new(MultiProviderModelClient::new(gemini_dyn, openai_dyn));
-                (model, g, None, None)
+                let router = MultiProviderModelClient::with_errors(
+                    gemini_dyn,
+                    gemini_error.clone(),
+                    openai_dyn,
+                    openai_error.clone(),
+                );
+                ProviderRuntimeState {
+                    model: Arc::new(router),
+                    gemini_client: g,
+                    openai_client: o,
+                    gemini_configured,
+                    openai_configured,
+                    gemini_error,
+                    openai_error,
+                    default_model: readiness.default_model,
+                    model_auth_error: readiness.model_auth_error,
+                    env_file_loaded: false,
+                }
             }
         };
+        let provider_runtime = Arc::new(StdRwLock::new(initial_runtime));
+        let model: Arc<dyn ModelClient> =
+            Arc::new(ReloadableModelClient::new(Arc::clone(&provider_runtime)));
 
         let workspace: Arc<dyn WorkspaceBackend> = config
             .workspace
@@ -560,9 +651,7 @@ impl DaemonState {
             process,
             os_process,
             model,
-            gemini_client,
-            gemini_auth_error,
-            model_auth_error,
+            provider_runtime,
             workspace,
             injected_mcp,
             global_mcp_pool,
@@ -602,6 +691,7 @@ impl DaemonState {
             iroh_inbound_supervisor_active_gen: Arc::new(AtomicU64::new(0)),
             iroh_inbound_supervisor_next_gen: AtomicU64::new(1),
             iroh_rpc_stream_acceptor: StdMutex::new(None),
+            iroh_pair_stream_acceptor: StdMutex::new(None),
             iroh_endpoint_tasks: StdMutex::new(Vec::new()),
             iroh_supervisors_active: AtomicBool::new(false),
             iroh_supervisors_lock: StdMutex::new(()),
@@ -628,6 +718,7 @@ impl DaemonState {
             rendezvous_service: StdMutex::new(
                 crate::rendezvous_service::RendezvousServiceController::default(),
             ),
+            pairing_service: Arc::new(crate::pairing_service::PairingServiceController::new()),
             legacy_shim_counters: LegacyShimCounters::new(),
             caller_tokens: StdMutex::new(BTreeMap::new()),
             scope_recovery_budgets: StdMutex::new(BTreeMap::new()),
@@ -856,6 +947,12 @@ impl DaemonState {
         &self,
     ) -> &StdMutex<crate::rendezvous_service::RendezvousServiceController> {
         &self.rendezvous_service
+    }
+
+    pub(crate) fn pairing_controller(
+        &self,
+    ) -> &Arc<crate::pairing_service::PairingServiceController> {
+        &self.pairing_service
     }
 
     pub(crate) fn telemetry_lock(&self) -> &AsyncMutex<()> {
@@ -1098,6 +1195,12 @@ impl DaemonState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .is_some_and(|h| !h.is_finished());
+        let pair_acceptor_running = self
+            .iroh_pair_stream_acceptor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|h| !h.is_finished());
         let endpoints_running = {
             let mut slot = self
                 .iroh_endpoint_tasks
@@ -1109,6 +1212,7 @@ impl DaemonState {
         if self.iroh_supervisors_active.load(Ordering::SeqCst)
             && inbound_running
             && acceptor_running
+            && pair_acceptor_running
             && endpoints_running
         {
             return;
@@ -1120,6 +1224,10 @@ impl DaemonState {
         }
         if !acceptor_running {
             self.spawn_iroh_rpc_stream_acceptor(Arc::clone(&transport));
+            spawned_any = true;
+        }
+        if !pair_acceptor_running {
+            self.spawn_iroh_pair_stream_acceptor(Arc::clone(&transport));
             spawned_any = true;
         }
         if !endpoints_running {
@@ -1180,11 +1288,15 @@ impl DaemonState {
         &self.iroh_rpc_stream_acceptor
     }
 
+    pub(crate) fn iroh_pair_stream_acceptor_slot(&self) -> &StdMutex<Option<JoinHandle<()>>> {
+        &self.iroh_pair_stream_acceptor
+    }
+
     pub(crate) fn iroh_endpoint_tasks_slot(&self) -> &StdMutex<Vec<JoinHandle<()>>> {
         &self.iroh_endpoint_tasks
     }
 
-    /// Abort and await the `/epsilon/rpc/1` stream acceptor and Layer A/C endpoint refresh tasks.
+    /// Abort and await the `/epsilon/rpc/1` + `/epsilon/pair/1` stream acceptors and Layer A/C endpoint refresh tasks.
     pub(crate) async fn shutdown_iroh_aux_tasks(&self) {
         let rpc_handle = self
             .iroh_rpc_stream_acceptor
@@ -1192,6 +1304,15 @@ impl DaemonState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(h) = rpc_handle {
+            h.abort();
+            let _ = h.await;
+        }
+        let pair_handle = self
+            .iroh_pair_stream_acceptor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(h) = pair_handle {
             h.abort();
             let _ = h.await;
         }
@@ -1686,8 +1807,107 @@ impl DaemonState {
         &self.events
     }
 
-    pub fn model_auth_error(&self) -> Option<&str> {
-        self.model_auth_error.as_deref()
+    /// Return a cloned snapshot of the hot-reloadable provider & default-model runtime.
+    pub fn provider_runtime_snapshot(&self) -> ProviderRuntimeState {
+        self.provider_runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Return the currently active effective default model (reflecting OpenAI fallback and any
+    /// `daemon.reload_config` updates).
+    pub fn default_model(&self) -> ModelConfig {
+        self.provider_runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .default_model
+            .clone()
+    }
+
+    /// Return the current default-model readiness error, if `default_model`'s provider is not ready.
+    pub fn model_auth_error(&self) -> Option<String> {
+        self.provider_runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .model_auth_error
+            .clone()
+    }
+
+    /// Validate and hot-reload `<home_dir>/daemon.env`, rebuilding native Gemini/OpenAI clients
+    /// and recomputing effective `default_model` & readiness atomically.
+    ///
+    /// Fails closed on bad permissions, symlinks, or parse errors WITHOUT modifying the previous
+    /// working runtime.
+    pub(crate) fn reload_provider_runtime(&self) -> Result<ProviderRuntimeState, String> {
+        self.reload_provider_runtime_with_lookup(|k| std::env::var(k).ok(), true)
+    }
+
+    pub(crate) fn reload_provider_runtime_with_lookup<F>(
+        &self,
+        process_lookup: F,
+        use_default_gcloud_dir: bool,
+    ) -> Result<ProviderRuntimeState, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let env_path = daemon_env_path(&self.config.home_dir);
+        let loaded_env = load_daemon_env_file(&env_path)?;
+        let env_file_loaded = loaded_env.is_some();
+        let file_env = loaded_env.unwrap_or_default();
+
+        let overlay = EnvOverlay::new(&file_env, false);
+        let default_gcloud_dir = if use_default_gcloud_dir {
+            overlay.lookup_with("HOME", &process_lookup).map(|home| {
+                std::path::PathBuf::from(home)
+                    .join(".config")
+                    .join("gcloud")
+            })
+        } else {
+            None
+        };
+        let pending_responses_path = Some(
+            self.config
+                .home_dir
+                .join("openai_background_responses.json"),
+        );
+        let init = MultiProviderModelClient::from_lookup_for_daemon(
+            |k| overlay.lookup_with(k, &process_lookup),
+            default_gcloud_dir.as_deref(),
+            pending_responses_path,
+        );
+        let env_model_override = overlay.model_override_with(&process_lookup);
+        let gemini_configured = init.gemini_client.is_some();
+        let openai_configured = init.openai_client.is_some();
+        let readiness = resolve_provider_readiness(
+            &self.config.default_model,
+            self.config.default_model_explicit,
+            env_model_override.as_deref(),
+            gemini_configured,
+            init.gemini_error.as_deref(),
+            openai_configured,
+            init.openai_error.as_deref(),
+        );
+
+        let new_state = ProviderRuntimeState {
+            model: Arc::new(init.router),
+            gemini_client: init.gemini_client,
+            openai_client: init.openai_client,
+            gemini_configured,
+            openai_configured,
+            gemini_error: init.gemini_error,
+            openai_error: init.openai_error,
+            default_model: readiness.default_model,
+            model_auth_error: readiness.model_auth_error,
+            env_file_loaded,
+        };
+
+        let mut guard = self
+            .provider_runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = new_state.clone();
+        Ok(new_state)
     }
 
     pub fn subscribe_events(&self, scope: EventScope, after_seq: Option<u64>) -> EventSubscription {
@@ -2120,6 +2340,7 @@ impl DaemonState {
         params: Value,
     ) -> Option<Result<Value, RpcError>> {
         match method {
+            "daemon.reload_config" => Some(self.rpc_daemon_reload_config(params).await),
             "wait.arm" => Some(Box::pin(self.rpc_wait_arm(params)).await),
             "wait.resume" => Some(Box::pin(self.rpc_wait_resume_rpc(params)).await),
             "wait.cancel" => Some(Box::pin(self.rpc_wait_cancel_rpc(params)).await),
@@ -2332,6 +2553,11 @@ impl DaemonState {
                 | DaemonRpcMethod::MeshInvite
                 | DaemonRpcMethod::MeshJoin
                 | DaemonRpcMethod::MeshPair
+                | DaemonRpcMethod::MeshPairStart
+                | DaemonRpcMethod::MeshPairStatus
+                | DaemonRpcMethod::MeshPairConfirm
+                | DaemonRpcMethod::MeshPairCancel
+                | DaemonRpcMethod::MeshPairJoin
                 | DaemonRpcMethod::MeshList
                 | DaemonRpcMethod::MeshRevoke
                 | DaemonRpcMethod::MeshCaExport
@@ -2378,6 +2604,7 @@ impl DaemonState {
         match method {
             "daemon.ping" => self.rpc_daemon_ping(params).await,
             "daemon.info" => self.rpc_daemon_info_with_shims(params).await,
+            "daemon.reload_config" => self.rpc_daemon_reload_config(params).await,
             "daemon.drain" => self.rpc_daemon_drain(params).await,
             "layers.info" => self.rpc_layers_info(params).await,
             other => Err(RpcError::new(
@@ -2567,6 +2794,11 @@ impl DaemonState {
             "mesh.invite" => self.rpc_mesh_invite(params).await,
             "mesh.join" => self.rpc_mesh_join(params).await,
             "mesh.pair" => Box::pin(self.rpc_mesh_pair(params)).await,
+            "mesh.pair.start" => Box::pin(self.rpc_mesh_pair_start(params)).await,
+            "mesh.pair.status" => self.rpc_mesh_pair_status(params).await,
+            "mesh.pair.confirm" => Box::pin(self.rpc_mesh_pair_confirm(params)).await,
+            "mesh.pair.cancel" => self.rpc_mesh_pair_cancel(params).await,
+            "mesh.pair.join" => Box::pin(self.rpc_mesh_pair_join(params)).await,
             "mesh.list" => self.rpc_mesh_list(params).await,
             "mesh.revoke" => self.rpc_mesh_revoke(params).await,
             "mesh.ca.export" => self.rpc_mesh_ca_export(params).await,
@@ -2677,6 +2909,61 @@ impl DaemonState {
         )
     }
 
+    async fn resolve_workspace_mcp_config_path(
+        &self,
+        norm_workspace: &str,
+    ) -> CoreResult<std::path::PathBuf> {
+        // 1. Check registered ProjectRecord matching this workspace (or ancestor repo_path).
+        if let Ok(projects) = self.project_store.lock().await.list().await {
+            let matched = projects
+                .into_iter()
+                .filter(|p| {
+                    let repo = normalize_posix_path(&p.repo_path);
+                    norm_workspace == repo
+                        || norm_workspace
+                            .strip_prefix(&repo)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .max_by_key(|p| p.repo_path.len());
+            if let Some(proj) = matched
+                && let Some(raw_mcp) = proj.mcp_config_path.as_deref()
+            {
+                let trimmed = raw_mcp.trim();
+                if !trimmed.is_empty() {
+                    let p = std::path::Path::new(trimmed);
+                    if p.is_absolute() {
+                        return Ok(p.to_path_buf());
+                    }
+                    let rel = epsilon_core::validate_repo_rel_path(trimmed, "mcp_config_path")?;
+                    return verify_repo_relative_path_contained(
+                        std::path::Path::new(&proj.repo_path),
+                        &rel,
+                        "mcp_config_path",
+                        false,
+                    );
+                }
+            }
+        }
+
+        // 2. Check `<workspace>/epsilon.toml` `[mcp].config_path` (fail-closed on symlink escape,
+        //    schema errors, secret leaks, or path traversal).
+        let ws_path = std::path::Path::new(norm_workspace);
+        verify_repo_relative_path_contained(
+            ws_path,
+            epsilon_core::PROJECT_CONFIG_FILENAME,
+            epsilon_core::PROJECT_CONFIG_FILENAME,
+            true,
+        )?;
+        let eff =
+            epsilon_core::load_effective_project_config(self.fs.as_ref(), norm_workspace).await?;
+        if let Some(rel) = eff.mcp_config_path {
+            return verify_repo_relative_path_contained(ws_path, &rel, "mcp.config_path", false);
+        }
+
+        // 3. Default `.epsilon/mcp.json` fallback.
+        Ok(McpConfig::project_path(norm_workspace))
+    }
+
     async fn mcp_client_for(&self, workspace_path: Option<&str>) -> CoreResult<Arc<dyn McpClient>> {
         if let Some(client) = &self.injected_mcp {
             return Ok(Arc::clone(client));
@@ -2684,20 +2971,22 @@ impl DaemonState {
 
         if let Some(ws) = workspace_path.map(str::trim).filter(|s| !s.is_empty()) {
             let norm = normalize_posix_path(ws);
-            let mut pools = self.workspace_mcp_pools.lock().await;
-            if let Some(existing) = pools.get(&norm) {
-                let dyn_client: Arc<dyn McpClient> = existing.clone();
+            if let Some(existing) = self.workspace_mcp_pools.lock().await.get(&norm).cloned() {
+                let dyn_client: Arc<dyn McpClient> = existing;
                 return Ok(dyn_client);
             }
             let global_path = self.config.global_config_dir.join("mcp.json");
-            let project_path = McpConfig::project_path(&norm);
+            let project_path = self.resolve_workspace_mcp_config_path(&norm).await?;
             let cfg = McpConfig::load_merged_async(
                 Some(global_path.as_path()),
                 Some(project_path.as_path()),
             )
             .await?;
             let pool = Arc::new(McpPool::from_config(cfg));
-            pools.insert(norm, Arc::clone(&pool));
+            self.workspace_mcp_pools
+                .lock()
+                .await
+                .insert(norm, Arc::clone(&pool));
             let dyn_client: Arc<dyn McpClient> = pool;
             return Ok(dyn_client);
         }
@@ -3182,5 +3471,178 @@ fn sanitize_id_component(raw: &str) -> String {
         "session".to_owned()
     } else {
         out
+    }
+}
+
+/// Verify a repository-relative path stays strictly contained inside `repo_root`, rejecting
+/// path traversal, escaping symlinks (on both the leaf and any existing ancestor directory),
+/// and optionally rejecting leaf symlinks (e.g. for `epsilon.toml`).
+pub(super) fn verify_repo_relative_path_contained(
+    repo_root: &std::path::Path,
+    rel: &str,
+    label: &str,
+    reject_leaf_symlink: bool,
+) -> CoreResult<std::path::PathBuf> {
+    let norm_rel = epsilon_core::validate_repo_rel_path(rel, label)?;
+    let candidate = repo_root.join(&norm_rel);
+
+    if let Ok(canon_repo) = std::fs::canonicalize(repo_root) {
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if reject_leaf_symlink && meta.file_type().is_symlink() {
+                    return Err(CoreError::InvalidEntry(format!(
+                        "refusing symlink '{}' for '{label}'",
+                        candidate.display()
+                    )));
+                }
+                let canon_target = std::fs::canonicalize(&candidate).map_err(|err| {
+                    CoreError::InvalidEntry(format!(
+                        "failed to resolve '{label}' path '{}': {err}",
+                        candidate.display()
+                    ))
+                })?;
+                if !canon_target.starts_with(&canon_repo) {
+                    return Err(CoreError::InvalidEntry(format!(
+                        "'{label}' path '{norm_rel}' escapes repository root '{}' via symlink",
+                        canon_repo.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Walk existing ancestors down to `repo_root` so a symlinked parent dir escaping
+                // the repository fails closed even before the target file exists.
+                let mut ancestor = candidate.parent();
+                while let Some(dir) = ancestor {
+                    if dir == repo_root {
+                        break;
+                    }
+                    if let Ok(canon_dir) = std::fs::canonicalize(dir) {
+                        if !canon_dir.starts_with(&canon_repo) {
+                            return Err(CoreError::InvalidEntry(format!(
+                                "'{label}' parent directory '{}' escapes repository root '{}' via symlink",
+                                dir.display(),
+                                canon_repo.display()
+                            )));
+                        }
+                        break;
+                    }
+                    ancestor = dir.parent();
+                }
+            }
+            Err(err) => {
+                return Err(CoreError::Io(format!(
+                    "failed to inspect '{label}' path '{}': {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+
+    Ok(candidate)
+}
+
+/// Validate caller-supplied `mcp_config_path` / `skills_paths` RPC parameters fail-closed.
+///
+/// - Rejects NUL and control characters everywhere.
+/// - For absolute paths (`/...`), rejects `..` and `.` segments.
+/// - For relative paths, enforces `validate_repo_rel_path` and (when `repo_root` exists on disk)
+///   verifies symlink containment inside `repo_root`.
+pub(super) fn validate_project_config_path_param(
+    raw: &str,
+    field: &str,
+    repo_root: Option<&std::path::Path>,
+) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(CoreError::InvalidEntry(format!(
+            "'{field}' path contains disallowed control or NUL characters"
+        )));
+    }
+    if trimmed.starts_with('/') {
+        for seg in trimmed.split('/') {
+            if seg == ".." || seg == "." {
+                return Err(CoreError::InvalidEntry(format!(
+                    "'{field}' path '{trimmed}' contains disallowed segment '{seg}'"
+                )));
+            }
+        }
+        return Ok(trimmed.to_owned());
+    }
+    let norm = epsilon_core::validate_repo_rel_path(trimmed, field)?;
+    if let Some(root) = repo_root {
+        verify_repo_relative_path_contained(root, &norm, field, false)?;
+    }
+    Ok(norm)
+}
+
+#[cfg(test)]
+mod project_config_containment_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_and_traversal_on_repo_config_paths_fail_closed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        std::fs::write(outside.join("evil.toml"), "schema_version = 1\n").expect("write evil");
+        std::fs::write(outside.join("evil-mcp.json"), "{}").expect("write evil mcp");
+
+        // 1. Leaf symlink on epsilon.toml fails closed.
+        std::os::unix::fs::symlink(outside.join("evil.toml"), repo.join("epsilon.toml"))
+            .expect("symlink epsilon.toml");
+        let err = verify_repo_relative_path_contained(&repo, "epsilon.toml", "epsilon.toml", true)
+            .expect_err("symlink epsilon.toml must fail closed");
+        assert!(err.to_string().contains("symlink"), "err={err}");
+
+        // 2. Symlinked mcp.json pointing outside repo fails closed.
+        std::fs::create_dir_all(repo.join(".epsilon")).expect("mkdir .epsilon");
+        std::os::unix::fs::symlink(
+            outside.join("evil-mcp.json"),
+            repo.join(".epsilon/mcp.json"),
+        )
+        .expect("symlink mcp.json");
+        let err = verify_repo_relative_path_contained(
+            &repo,
+            ".epsilon/mcp.json",
+            "mcp.config_path",
+            false,
+        )
+        .expect_err("escaping mcp.json symlink must fail closed");
+        assert!(err.to_string().contains("escapes"), "err={err}");
+
+        // 3. Symlinked parent directory escaping repo fails closed even for nonexistent leaf.
+        std::os::unix::fs::symlink(&outside, repo.join("escape-dir")).expect("symlink parent");
+        let err = verify_repo_relative_path_contained(
+            &repo,
+            "escape-dir/future.json",
+            "mcp.config_path",
+            false,
+        )
+        .expect_err("escaping parent dir symlink must fail closed");
+        assert!(err.to_string().contains("escapes"), "err={err}");
+
+        // 4. RPC param validation rejects traversal and NUL bytes.
+        assert!(
+            validate_project_config_path_param("../escape.json", "mcp_config_path", Some(&repo))
+                .is_err()
+        );
+        assert!(
+            validate_project_config_path_param("skills\0bad", "skills_paths", Some(&repo)).is_err()
+        );
+        assert!(
+            validate_project_config_path_param("/etc/../passwd", "mcp_config_path", Some(&repo))
+                .is_err()
+        );
+        assert_eq!(
+            validate_project_config_path_param("skills/custom", "skills_paths", Some(&repo))
+                .expect("valid relative path"),
+            "skills/custom"
+        );
     }
 }
