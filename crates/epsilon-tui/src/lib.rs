@@ -9,6 +9,10 @@ pub mod runner;
 pub mod state;
 pub mod transport;
 
+pub use epsilon_ui_model::{
+    ArtifactFormatKind, RpcAccessClass, SurfaceCapabilities, TargetNode, UiEffect, UiIntent,
+    UiModel, UiWireInput, WritabilityCheck, detect_preview_kind, validate_artifact_rel_path,
+};
 pub use render::{render, sanitize_tui_text};
 pub use runner::{
     InputThreadGuard, RunnerError, TerminalGuard, build_external_artifact_command, dispatch_action,
@@ -21,7 +25,7 @@ pub use state::{
     RemoteInboxNodeStatus, SessionSnapshot, SessionSummary, SessionsOverlayState, SwarmBoardTab,
     SwarmOverlayState, SwarmSnapshot, SwarmTreeRow, ThoughtBlock, TranscriptItem, TreeOverlayState,
     TreeRow, TuiAction, TuiArtifactItem, TuiSnapshot, extract_epsilon_uris, parse_thinking_level,
-    parse_tool_toggle, project_legacy_inbox_snapshot,
+    parse_tool_toggle,
 };
 pub use transport::{
     BoxFuture, ChannelTransport, ChannelTransportHandle, ConnectionStatus, ConnectionTarget,

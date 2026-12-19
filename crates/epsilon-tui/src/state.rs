@@ -6,23 +6,31 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use epsilon_proto::{
-    AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus,
-    AssistantPart, BashArgs, BoardMessage, BoardThreadSummary, Card, CardKind, CardLifecycleState,
-    CardRefRole, CoreTool, CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EpsilonUri,
-    EventEnvelope, EventScope, FileAnchor, FilePresentationRef, GatewayNodeSnapshot, InboxItem,
-    InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts,
-    MemberState, MeshGatewaySnapshot, ModelConfig, PeerId, ProjectRecord, ProjectSlug, PromptMode,
-    ResolvedBoardEntry, ScopeId, SessionEntry, SessionId, SessionMeta, SessionState, SkillRef,
-    StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
-    TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, UserAgentPlacement,
-    UserAgentRecord, ViewImageArgs, WorkspaceMode, parse_epsilon_uri,
+    AgentKind, AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, AssistantPart, BashArgs,
+    BoardMessage, BoardThreadSummary, Card, CardKind, CardLifecycleState, CardRefRole, CoreTool,
+    CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EpsilonUri, EventEnvelope, EventScope,
+    FileAnchor, FilePresentationRef, GatewayNodeSnapshot, InboxProjectionItem,
+    InboxProjectionSnapshot, InboxTier, MemberState, MeshGatewaySnapshot, ModelConfig, PeerId,
+    ProjectRecord, ProjectSlug, PromptMode, ResolvedBoardEntry, RpcId, RpcResponse, ScopeId,
+    ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, SkillRef, StreamChannel,
+    SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState,
+    ThinkingLevel, TokenUsage, ToolCall, ToolResult, UserAgentPlacement, UserAgentRecord,
+    ViewImageArgs, WorkspaceMode, cmp_inbox_projection_items, parse_epsilon_uri,
+};
+pub use epsilon_ui_model::RemoteInboxNodeStatus;
+pub use epsilon_ui_model::thinking_level_label;
+use epsilon_ui_model::{
+    ArtifactFormatKind, ArtifactTabItem, PeerSubscriptionKey, RpcAccessClass, SurfaceCapabilities,
+    SwarmKey, TargetNode, TreeNodeRow, UiEffect, UiIntent, UiModel, UiWireInput, WebSessionSummary,
+    WebUiState, WritabilityCheck, detect_preview_kind, sort_inbox_snapshot,
+    transport::{ConnectionStatus as ModelConnectionStatus, UiEvent},
+    validate_artifact_rel_path,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::transport::{ConnectionStatus, ConnectionTarget};
 
@@ -596,47 +604,37 @@ pub struct TreeOverlayState {
 }
 
 impl TreeOverlayState {
-    /// Rebuild flattened tree rows deterministically from `SessionEntry` nodes.
+    /// Rebuild flattened tree rows deterministically by delegating to `epsilon_ui_model`'s
+    /// canonical [`WebUiState::build_tree_rows`].
     pub fn rebuild(&mut self, entries: &[SessionEntry], active_head_id: Option<&EntryId>) {
-        self.rows.clear();
         if entries.is_empty() {
+            self.rows.clear();
             self.selected = 0;
             return;
         }
-
-        let by_id: BTreeMap<&EntryId, &SessionEntry> =
-            entries.iter().map(|entry| (&entry.id, entry)).collect();
-
-        let mut children: BTreeMap<&EntryId, Vec<&SessionEntry>> = BTreeMap::new();
-        let mut roots: Vec<&SessionEntry> = Vec::new();
-        for entry in entries {
-            match &entry.parent_id {
-                Some(parent_id) if by_id.contains_key(parent_id) => {
-                    children.entry(parent_id).or_default().push(entry);
-                }
-                _ => roots.push(entry),
-            }
+        let mut tmp = WebUiState::new();
+        tmp.tree_entries = entries.to_vec();
+        if let Some(head) = active_head_id {
+            tmp.session_meta = Some(SessionMeta {
+                session_id: SessionId::from("tui-tree"),
+                project_key: ".".to_owned(),
+                workspace_path: ".".to_owned(),
+                title: None,
+                model: ModelConfig::new(DEFAULT_MODEL_LABEL),
+                created_at_ms: 0,
+                head_id: Some(head.clone()),
+                swarm_id: None,
+                agent_name: None,
+                is_reflector: false,
+                direnv_mode: None,
+            });
         }
+        self.rebuild_from_model_rows(tmp.build_tree_rows());
+    }
 
-        let active_branch = collect_active_branch_ids(&by_id, active_head_id);
-        let mut visited: BTreeSet<EntryId> = BTreeSet::new();
-
-        for (idx, root) in roots.iter().enumerate() {
-            let is_last = idx + 1 == roots.len();
-            let mut ancestor_has_more: Vec<bool> = Vec::new();
-            push_tree_rows(
-                root,
-                0,
-                is_last,
-                &mut ancestor_has_more,
-                &children,
-                active_head_id,
-                &active_branch,
-                &mut visited,
-                &mut self.rows,
-            );
-        }
-
+    /// Hydrate `/tree` rows directly from [`WebUiState::build_tree_rows`] output.
+    pub fn rebuild_from_model_rows(&mut self, model_rows: Vec<TreeNodeRow>) {
+        self.rows = model_rows.into_iter().map(tree_row_from_model).collect();
         if let Some(head_idx) = self.rows.iter().position(|row| row.is_active_head) {
             self.selected = head_idx;
         } else {
@@ -709,18 +707,6 @@ impl SwarmBoardTab {
     }
 }
 
-/// Remote node fan-out health entry returned alongside canonical `inbox.list` (`OPP-07`, ADR 0021).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteInboxNodeStatus {
-    pub peer_id: PeerId,
-    pub node_label: String,
-    pub ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default)]
-    pub item_count: usize,
-}
-
 /// Canonical 5-tier Attention Inbox overlay view state (`OPP-07`, `[D83]`, ADR 0021).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InboxOverlayState {
@@ -732,35 +718,25 @@ pub struct InboxOverlayState {
 }
 
 impl InboxOverlayState {
-    /// Replace the canonical projection snapshot and clamp selection.
+    /// Replace the canonical projection snapshot (sorted via L0 `cmp_inbox_projection_items`)
+    /// and clamp selection.
     pub fn apply_projection(
         &mut self,
-        snapshot: InboxProjectionSnapshot,
+        mut snapshot: InboxProjectionSnapshot,
         remote_nodes: Vec<RemoteInboxNodeStatus>,
     ) {
+        sort_inbox_snapshot(&mut snapshot);
         self.snapshot = snapshot;
         self.remote_nodes = remote_nodes;
         self.clamp_selection();
     }
 
-    /// Return all items in strict canonical 5-tier unblock-oldest-first order.
+    /// Return all items in strict L0 canonical 5-tier order (`epsilon_proto::cmp_inbox_projection_items`):
+    /// `NeedsApproval` (`expires_at_ms` ASC -> `created_at_ms` ASC), `Questions`/`AlertsAndUpdates`
+    /// (`created_at_ms` ASC), `Snoozed` (`snoozed_until_ms` ASC), `Resolved` (`updated_at_ms` DESC).
     pub fn visible_items(&self) -> Vec<&InboxProjectionItem> {
-        let mut out = Vec::with_capacity(self.snapshot.items.len());
-        for &tier in InboxTier::ALL {
-            let mut tier_items: Vec<&InboxProjectionItem> = self
-                .snapshot
-                .items
-                .iter()
-                .filter(|item| item.tier == tier)
-                .collect();
-            tier_items.sort_by(|a, b| {
-                a.created_at_ms
-                    .cmp(&b.created_at_ms)
-                    .then_with(|| a.updated_at_ms.cmp(&b.updated_at_ms))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            out.extend(tier_items);
-        }
+        let mut out: Vec<&InboxProjectionItem> = self.snapshot.items.iter().collect();
+        out.sort_by(|a, b| cmp_inbox_projection_items(a, b));
         out
     }
 
@@ -812,14 +788,15 @@ pub struct SwarmOverlayState {
 }
 
 impl SwarmOverlayState {
-    /// Build deterministic, cycle-safe visible tree rows from `roster.members` using
-    /// `member.parent` (falling back to `member.spawned_by`), sorted alphabetically among
-    /// siblings with `coordinator` at root depth 0 (ADR 0014, `[D45]`).
+    /// Build deterministic, cycle-safe visible tree rows from `roster.members` delegating to
+    /// `epsilon_ui_model`'s canonical [`WebUiState::build_swarm_tree_rows_for`]
+    /// (`coordinator` pinned first -> active-first -> name ASC; ADR 0014, ADR 0025).
     pub fn visible_tree_rows(&self, collapsed_nodes: &BTreeSet<String>) -> Vec<SwarmTreeRow> {
         let Some(roster) = &self.roster else {
             return Vec::new();
         };
-        build_swarm_tree_rows(roster, collapsed_nodes)
+        let canonical = WebUiState::new().build_swarm_tree_rows_for(roster);
+        project_tui_swarm_tree_rows(&canonical, collapsed_nodes)
     }
 
     /// Deterministic tree-ordered member list (all nodes expanded).
@@ -827,8 +804,9 @@ impl SwarmOverlayState {
         let Some(roster) = &self.roster else {
             return Vec::new();
         };
-        let rows = build_swarm_tree_rows(roster, &BTreeSet::new());
-        rows.into_iter()
+        let canonical = WebUiState::new().build_swarm_tree_rows_for(roster);
+        canonical
+            .into_iter()
             .filter_map(|row| roster.members.get(&row.name))
             .collect()
     }
@@ -1074,6 +1052,37 @@ impl TuiArtifactItem {
         }
     }
 
+    /// Classify the artifact preview format using canonical `epsilon_ui_model::detect_preview_kind`.
+    pub fn format_kind(&self) -> ArtifactFormatKind {
+        detect_preview_kind(&self.media_type, &self.filename)
+    }
+
+    /// Return a fail-closed validated workspace-relative path via `epsilon_ui_model::validate_artifact_rel_path`.
+    pub fn validated_rel_path(&self) -> Option<String> {
+        self.rel_path
+            .as_deref()
+            .and_then(|raw| validate_artifact_rel_path(raw).ok())
+    }
+
+    /// Convert this TUI artifact item into a shared `epsilon_ui_model::ArtifactTabItem`.
+    pub fn to_tab_item(&self) -> ArtifactTabItem {
+        ArtifactTabItem {
+            title: self.title.clone(),
+            filename: self.filename.clone(),
+            media_type: self.media_type.clone(),
+            size_bytes: self.size_bytes,
+            sha256: self.short_sha.clone(),
+            rel_path: self.validated_rel_path(),
+            node_label: self.node_label.clone(),
+            is_snapshot: self.is_snapshot,
+            line_start: self.line_start,
+            line_end: self.line_end,
+            preview_url: None,
+            download_url: None,
+            raw_url: None,
+        }
+    }
+
     /// Compact badge label for inline transcript rendering (e.g. `card.rs:444-455` or `report.md · snap`).
     pub fn compact_badge_label(&self) -> String {
         let mut label = if !self.filename.is_empty() {
@@ -1249,9 +1258,15 @@ pub fn extract_epsilon_uris(text: &str) -> Vec<EpsilonUri> {
     out
 }
 
-/// Thin client view model holding zero authoritative session state (ADR 0010).
-#[derive(Debug, Clone, PartialEq)]
+/// Thin client view model holding zero authoritative session state (ADR 0010, ADR 0025).
+///
+/// Embeds the canonical cross-surface [`UiModel`] (`SurfaceCapabilities::tui()`) so Inbox ranking,
+/// snooze timestamps, writable-peer enforcement, active-agent counting, agent/session tree order,
+/// and reconnect catch-up execute one unified pure-Rust state machine shared with Web, macOS, and iOS.
+#[derive(Debug, Clone)]
 pub struct AppState {
+    /// Unified pure-Rust logical UI model shared across all 4 client surfaces (ADR 0025).
+    pub ui_model: UiModel,
     pub connection_status: ConnectionStatus,
     pub active_view: ActiveView,
     pub active_session_id: Option<SessionId>,
@@ -1296,6 +1311,8 @@ pub struct AppState {
     seen_entry_ids: BTreeSet<EntryId>,
     active_streaming_turn_index: Option<usize>,
     pending_unreconciled_turn_index: Option<usize>,
+    last_triage_rpc_id: Option<u64>,
+    wall_clock_enabled: bool,
 }
 
 impl AppState {
@@ -1306,7 +1323,10 @@ impl AppState {
 
     /// Construct a fresh view model with an explicit initial [`ConnectionStatus`].
     pub fn with_connection_status(connection_status: ConnectionStatus) -> Self {
+        let mut ui_model = UiModel::new(SurfaceCapabilities::tui(), 0);
+        ui_model.state_mut().connection = to_model_connection_status(&connection_status);
         Self {
+            ui_model,
             connection_status,
             active_view: ActiveView::Transcript,
             active_session_id: None,
@@ -1351,6 +1371,56 @@ impl AppState {
             seen_entry_ids: BTreeSet::new(),
             active_streaming_turn_index: None,
             pending_unreconciled_turn_index: None,
+            last_triage_rpc_id: None,
+            wall_clock_enabled: false,
+        }
+    }
+
+    /// Advance the embedded [`UiModel`]'s deterministic logical clock (`PR-01`, ADR 0011).
+    pub fn tick(&mut self, now_ms: u64) {
+        let _ = self.ui_model.apply_wire(UiWireInput::Tick { now_ms });
+    }
+
+    /// Return the embedded [`UiModel`]'s current logical clock in epoch milliseconds.
+    pub fn now_ms(&self) -> u64 {
+        self.ui_model.now_ms()
+    }
+
+    /// Mark that the interactive runner should inject live wall-clock ticks into `ui_model`.
+    pub(crate) fn enable_wall_clock(&mut self) {
+        self.wall_clock_enabled = true;
+    }
+
+    pub(crate) fn wall_clock_enabled(&self) -> bool {
+        self.wall_clock_enabled
+    }
+
+    /// Unified fail-closed writability check delegating to `ui_model` (`ADR 0024`, `ADR 0025`).
+    pub fn check_peer_writability(
+        &self,
+        peer_id: Option<&PeerId>,
+        access: RpcAccessClass,
+    ) -> WritabilityCheck {
+        let target = match peer_id {
+            Some(peer) => TargetNode::Remote(peer.clone()),
+            None => TargetNode::Local,
+        };
+        self.ui_model.state().check_writability(&target, access)
+    }
+
+    /// Convenience boolean wrapper around [`Self::check_peer_writability`] (`ADR 0024`).
+    pub fn is_peer_writable(&self, peer_id: &PeerId) -> bool {
+        self.ui_model.state().is_peer_writable(peer_id)
+    }
+
+    /// Enforce fail-closed peer writability for mutating operations; sets `status_message` on denial.
+    pub(crate) fn guard_peer_write(&mut self, peer_id: Option<&PeerId>) -> bool {
+        match self.check_peer_writability(peer_id, RpcAccessClass::LocalOrWritablePeer) {
+            WritabilityCheck::Writable => true,
+            WritabilityCheck::ReadOnly { reason } => {
+                self.set_status_message(reason.user_message());
+                false
+            }
         }
     }
 
@@ -1393,127 +1463,232 @@ impl AppState {
             .map_or(0, |id| self.last_seq(&EventScope::Swarm(id)))
     }
 
-    /// Resolve a crisp display label for `peer_id` from mesh node metadata, falling back to a short peer prefix.
+    /// Resolve a crisp display label for `peer_id` delegating to `ui_model`'s canonical resolver.
     pub fn peer_label(&self, peer_id: &PeerId) -> String {
         if let Some(lbl) = self.peer_labels.get(peer_id)
             && !lbl.is_empty()
         {
             return lbl.clone();
         }
-        if let Some(node) = self.mesh_nodes.iter().find(|n| &n.peer_id == peer_id)
-            && !node.label.is_empty()
-        {
-            return node.label.clone();
-        }
-        let raw = peer_id.as_str();
-        if raw.len() <= 16 {
-            raw.to_owned()
-        } else {
-            format!("{}…", &raw[..12])
-        }
+        self.ui_model.state().peer_label(peer_id)
     }
 
-    /// Hydrate mesh nodes, peer labels, cross-node budgets, and pending inbox count from `mesh.gateway.snapshot`.
+    /// Hydrate mesh nodes, peer labels, cross-node budgets, local peer id, swarm rosters, and
+    /// pending inbox count from `mesh.gateway.snapshot` into both `AppState` and `ui_model`.
     pub fn apply_gateway_snapshot(&mut self, snapshot: MeshGatewaySnapshot) {
+        let model_state = self.ui_model.state_mut();
+        model_state.local_peer_id = Some(snapshot.local_peer_id.clone());
+        model_state.mesh_nodes = snapshot.nodes.clone();
+        model_state.cross_node_budgets = snapshot.budgets.clone();
         for node in &snapshot.nodes {
             if !node.label.is_empty() {
+                model_state
+                    .peer_labels
+                    .insert(node.peer_id.clone(), node.label.clone());
                 self.peer_labels
                     .insert(node.peer_id.clone(), node.label.clone());
             }
+            for roster in &node.swarms {
+                let key = if node.is_local || !model_state.is_remote_peer(&node.peer_id) {
+                    SwarmKey::local(roster.swarm_id.clone())
+                } else {
+                    SwarmKey::remote(node.peer_id.clone(), roster.swarm_id.clone())
+                };
+                model_state.swarm_rosters.insert(key, roster.clone());
+            }
+        }
+        if model_state.inbox_projection.items.is_empty() {
+            model_state.inbox_pending_count = snapshot.pending_approvals_count;
         }
         self.mesh_nodes = snapshot.nodes;
         self.cross_node_budgets = snapshot.budgets;
         self.pending_approvals_count = snapshot.pending_approvals_count;
     }
 
-    /// Hydrate Attention Inbox approval records and pending count from `inbox.list` (`PR-02`).
+    /// Hydrate Attention Inbox approval records and pending count from legacy `inbox.list` (`PR-02`)
+    /// by routing through `ui_model`'s canonical `inbox.list` projection builder.
     pub fn apply_inbox_list(&mut self, approvals: Vec<ApprovalRecord>, pending_count: usize) {
-        let fallback_projection = project_legacy_inbox_snapshot(&approvals, &[], &[]);
-        self.inbox_approvals = approvals;
-        self.pending_approvals_count = pending_count;
-        self.inbox_overlay
-            .apply_projection(fallback_projection, Vec::new());
+        let payload = json!({
+            "approvals": approvals,
+            "pending_count": pending_count,
+        });
+        let _ = self.apply_inbox_list_value(payload);
     }
 
-    /// Hydrate the canonical 5-tier [`InboxProjectionSnapshot`] (plus legacy approvals and remote
-    /// node health) from `inbox.list` (`OPP-07`, `[D83]`, ADR 0021).
-    pub fn apply_inbox_projection(
-        &mut self,
-        snapshot: InboxProjectionSnapshot,
-        remote_nodes: Vec<RemoteInboxNodeStatus>,
-        approvals: Vec<ApprovalRecord>,
-        pending_count: usize,
-    ) {
+    /// Hydrate Attention Inbox from a raw `inbox.list` RPC JSON response by feeding it directly
+    /// through `ui_model` (canonical 5-tier projection + PR-02 legacy fallback + L0 sorting).
+    pub fn apply_inbox_list_value(&mut self, val: Value) -> bool {
+        let has_projection = val
+            .get("projection")
+            .and_then(|v| serde_json::from_value::<InboxProjectionSnapshot>(v.clone()).ok())
+            .is_some();
+        let has_approvals = val
+            .get("approvals")
+            .and_then(|v| serde_json::from_value::<Vec<ApprovalRecord>>(v.clone()).ok())
+            .or_else(|| serde_json::from_value::<Vec<ApprovalRecord>>(val.clone()).ok())
+            .is_some();
+        if !has_projection && !has_approvals {
+            return false;
+        }
+
+        let explicit_pending = val
+            .get("pending_count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+
+        let update = self.ui_model.dispatch(UiIntent::Ui(UiEvent::RefreshInbox));
+        let mut inbox_list_req_id = None;
+        let mut extra_effects = Vec::new();
+        for eff in update.effects {
+            match eff {
+                UiEffect::RpcCall { id, method, .. }
+                    if method == "inbox.list" && inbox_list_req_id.is_none() =>
+                {
+                    inbox_list_req_id = Some(id);
+                }
+                other => extra_effects.push(other),
+            }
+        }
+        self.retire_unexecuted_model_effects(extra_effects);
+        if let Some(req_id) = inbox_list_req_id {
+            let wire_update = self.ui_model.apply_wire(UiWireInput::ServerFrame {
+                peer_id: None,
+                frame: ServerFrame::Response(RpcResponse::ok(RpcId::from(req_id), val)),
+            });
+            self.retire_unexecuted_model_effects(wire_update.effects);
+        }
+
+        sort_inbox_snapshot(&mut self.ui_model.state_mut().inbox_projection);
+        self.ui_model.state_mut().recompute_inbox_pending_count();
+
+        let snapshot = self.ui_model.state().inbox_projection.clone();
+        let remote_nodes = self.ui_model.state().inbox_remote_nodes.clone();
+        let approvals = self.ui_model.state().inbox_approvals.clone();
+        let derived_pending = approvals
+            .iter()
+            .filter(|a| a.status == ApprovalStatus::Pending)
+            .count();
+        let pending_count = explicit_pending.unwrap_or(derived_pending);
+
         for item in &snapshot.items {
             if let (Some(peer), Some(label)) = (&item.peer_id, &item.node_label)
                 && !label.is_empty()
             {
+                self.ui_model
+                    .state_mut()
+                    .peer_labels
+                    .insert(peer.clone(), label.clone());
                 self.peer_labels.insert(peer.clone(), label.clone());
             }
         }
         for node in &remote_nodes {
             if !node.node_label.is_empty() {
+                self.ui_model
+                    .state_mut()
+                    .peer_labels
+                    .insert(node.peer_id.clone(), node.node_label.clone());
                 self.peer_labels
                     .insert(node.peer_id.clone(), node.node_label.clone());
             }
+        }
+
+        self.inbox_approvals = approvals;
+        self.pending_approvals_count = pending_count;
+        self.inbox_overlay.apply_projection(snapshot, remote_nodes);
+        true
+    }
+
+    /// Hydrate the canonical 5-tier [`InboxProjectionSnapshot`] (plus legacy approvals and remote
+    /// node health) into both `ui_model` and `inbox_overlay` (`OPP-07`, `[D83]`, ADR 0021).
+    pub fn apply_inbox_projection(
+        &mut self,
+        mut snapshot: InboxProjectionSnapshot,
+        remote_nodes: Vec<RemoteInboxNodeStatus>,
+        approvals: Vec<ApprovalRecord>,
+        pending_count: usize,
+    ) {
+        sort_inbox_snapshot(&mut snapshot);
+        for item in &snapshot.items {
+            if let (Some(peer), Some(label)) = (&item.peer_id, &item.node_label)
+                && !label.is_empty()
+            {
+                self.ui_model
+                    .state_mut()
+                    .peer_labels
+                    .insert(peer.clone(), label.clone());
+                self.peer_labels.insert(peer.clone(), label.clone());
+            }
+        }
+        for node in &remote_nodes {
+            if !node.node_label.is_empty() {
+                self.ui_model
+                    .state_mut()
+                    .peer_labels
+                    .insert(node.peer_id.clone(), node.node_label.clone());
+                self.peer_labels
+                    .insert(node.peer_id.clone(), node.node_label.clone());
+            }
+        }
+        {
+            let model_state = self.ui_model.state_mut();
+            model_state.inbox_projection = snapshot.clone();
+            model_state.inbox_remote_nodes = remote_nodes.clone();
+            model_state.inbox_approvals = approvals.clone();
+            model_state.recompute_inbox_pending_count();
+            if model_state.inbox_projection.items.is_empty() {
+                model_state.inbox_pending_count = pending_count;
+            }
+            model_state.clamp_inbox_selection();
         }
         self.inbox_approvals = approvals;
         self.pending_approvals_count = pending_count;
         self.inbox_overlay.apply_projection(snapshot, remote_nodes);
     }
 
+    /// Resolve the last `inbox.triage` RPC dispatched through `ui_model` so `ui_model` updates
+    /// its projection cleanly and never retains dangling pending request entries (`PR-08`).
+    pub fn apply_inbox_triage_response(&mut self, response: Result<Value, String>) {
+        if let Some(req_id) = self.last_triage_rpc_id.take() {
+            match response {
+                Ok(val) => {
+                    let wire_update = self.ui_model.apply_wire(UiWireInput::ServerFrame {
+                        peer_id: None,
+                        frame: ServerFrame::Response(RpcResponse::ok(RpcId::from(req_id), val)),
+                    });
+                    self.retire_unexecuted_model_effects(wire_update.effects);
+                    sort_inbox_snapshot(&mut self.ui_model.state_mut().inbox_projection);
+                    self.ui_model.state_mut().recompute_inbox_pending_count();
+                    let snap = self.ui_model.state().inbox_projection.clone();
+                    let remote = self.ui_model.state().inbox_remote_nodes.clone();
+                    self.inbox_overlay.apply_projection(snap, remote);
+                }
+                Err(message) => {
+                    let wire_update = self.ui_model.apply_wire(UiWireInput::RpcTransportError {
+                        id: req_id,
+                        peer_id: None,
+                        code: -32000,
+                        message,
+                    });
+                    self.retire_unexecuted_model_effects(wire_update.effects);
+                }
+            }
+        }
+    }
+
     /// Count of active non-snoozed Attention Inbox items for the status bar badge.
     pub fn inbox_active_count(&self) -> usize {
-        let proj_open = self.inbox_overlay.snapshot.counts.all_open();
-        if proj_open > 0 || !self.inbox_overlay.snapshot.items.is_empty() {
+        let proj_open = self.ui_model.state().inbox_projection.counts.all_open();
+        if proj_open > 0 || !self.ui_model.state().inbox_projection.items.is_empty() {
             proj_open
         } else {
             self.pending_approvals_count
         }
     }
 
-    /// Count of currently active agents for the calm Inbox empty state (`"All clear — N agents active"`).
+    /// Canonical deduplicated count of active (`Working | Waiting`) swarm members across local +
+    /// remote rosters plus active solo sessions (`[D83]`), delegating strictly to `ui_model`.
     pub fn active_agents_count(&self) -> usize {
-        if !self.agents.is_empty() {
-            return self
-                .agents
-                .iter()
-                .filter(|a| {
-                    !matches!(
-                        a.state,
-                        AgentLifecycleState::Stopped | AgentLifecycleState::Killed
-                    )
-                })
-                .count();
-        }
-        let mesh_active: usize = self
-            .mesh_nodes
-            .iter()
-            .flat_map(|n| n.swarms.iter())
-            .flat_map(|r| r.members.values())
-            .filter(|m| matches!(m.state, MemberState::Working | MemberState::Waiting))
-            .count();
-        if mesh_active > 0 {
-            return mesh_active;
-        }
-        let swarm_active = self.swarm_overlay.active_worker_count();
-        if swarm_active > 0 {
-            return swarm_active;
-        }
-        usize::from(self.active_session_id.is_some())
-    }
-
-    /// Deterministic snooze deadline: `snapshot.generated_at_ms + dur` when hydrated, else wall clock.
-    pub fn compute_snooze_until_ms(&self, duration_ms: u64) -> u64 {
-        let base_ms = if self.inbox_overlay.snapshot.generated_at_ms > 0 {
-            self.inbox_overlay.snapshot.generated_at_ms
-        } else {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0)
-        };
-        base_ms.saturating_add(duration_ms)
+        self.ui_model.state().total_active_agents_count()
     }
 
     /// Apply a `agent.list` response.
@@ -1654,8 +1829,15 @@ impl AppState {
                     item.status = next_status.to_string();
                 }
             }
-            self.inbox_overlay.snapshot.counts =
-                InboxTierCounts::from_items(&self.inbox_overlay.snapshot.items);
+            sort_inbox_snapshot(&mut self.inbox_overlay.snapshot);
+            self.inbox_overlay.clamp_selection();
+        }
+        {
+            let model_state = self.ui_model.state_mut();
+            model_state.inbox_approvals = self.inbox_approvals.clone();
+            model_state.inbox_projection = self.inbox_overlay.snapshot.clone();
+            model_state.recompute_inbox_pending_count();
+            model_state.clamp_inbox_selection();
         }
     }
 
@@ -1674,6 +1856,22 @@ impl AppState {
     }
 
     pub fn set_connection_status(&mut self, status: ConnectionStatus) {
+        let model_status = to_model_connection_status(&status);
+        if matches!(
+            model_status,
+            ModelConnectionStatus::Reconnecting { .. } | ModelConnectionStatus::Disconnected { .. }
+        ) {
+            // Route disconnect transitions through `UiEvent::TransportStatusChanged` so `ui_model`
+            // clears private `global_subscribed` and re-emits `EventScope::Global` on 2nd+ reconnects.
+            let update = self
+                .ui_model
+                .dispatch(UiIntent::Ui(UiEvent::ConnectionChanged {
+                    status: model_status,
+                }));
+            self.retire_unexecuted_model_effects(update.effects);
+        } else {
+            self.ui_model.state_mut().connection = model_status;
+        }
         self.connection_status = status;
     }
 
@@ -1748,8 +1946,16 @@ impl AppState {
             .or_else(|| project_active_branch(&self.tree_entries, active_head.as_ref()))
             .unwrap_or_else(|| snapshot.entries.clone());
         self.rebuild_transcript_from_entries(&active_entries);
-        self.tree_overlay
-            .rebuild(&self.tree_entries, active_head.as_ref());
+
+        if let Some(meta) = self.session_meta.clone() {
+            self.ui_model.state_mut().hydrate_session(
+                meta,
+                snapshot.state,
+                self.tree_entries.clone(),
+                snapshot.last_seq,
+            );
+        }
+        self.rebuild_tree_overlay_from_model();
 
         self.running_tasks.clear();
         for task in snapshot.running_tasks {
@@ -1763,9 +1969,31 @@ impl AppState {
         }
 
         let scope = EventScope::Session(session_id);
-        self.last_seq_by_scope.insert(scope, snapshot.last_seq);
+        self.set_scope_last_seq(scope, snapshot.last_seq);
         self.transcript_scroll_from_bottom = 0;
         self.rebuild_artifacts_index();
+    }
+
+    /// Hydrate `/tree` entries from `session.tree`, mirroring into `ui_model` and rebuilding via
+    /// [`WebUiState::build_tree_rows`].
+    pub fn apply_tree_entries(&mut self, entries: Vec<SessionEntry>) {
+        self.tree_entries = entries.clone();
+        let model_state = self.ui_model.state_mut();
+        model_state.tree_entries = entries;
+        if let Some(meta) = &self.session_meta {
+            model_state.session_meta = Some(meta.clone());
+        }
+        self.rebuild_tree_overlay_from_model();
+    }
+
+    fn rebuild_tree_overlay_from_model(&mut self) {
+        let model_state = self.ui_model.state_mut();
+        model_state.tree_entries = self.tree_entries.clone();
+        if let Some(meta) = &self.session_meta {
+            model_state.session_meta = Some(meta.clone());
+        }
+        let rows = self.ui_model.state().build_tree_rows();
+        self.tree_overlay.rebuild_from_model_rows(rows);
     }
 
     /// Replace the loaded swarm roster while preserving fold state for the same swarm and
@@ -1779,15 +2007,27 @@ impl AppState {
         if !same_swarm {
             self.collapsed_tree_nodes.clear();
         }
+        {
+            let model_state = self.ui_model.state_mut();
+            let key = SwarmKey::local(roster.swarm_id.clone());
+            model_state.swarm_rosters.insert(key, roster.clone());
+            model_state.swarm_roster = Some(roster.clone());
+            model_state.active_swarm_id = Some(roster.swarm_id.clone());
+            model_state.active_swarm_host_peer = None;
+        }
         self.swarm_overlay.roster = Some(roster);
         self.swarm_overlay
             .clamp_selection_in_tree(&self.collapsed_tree_nodes);
     }
 
-    /// Return the visible hierarchical Swarm tree rows respecting `collapsed_tree_nodes` (`[D45]`).
+    /// Return the visible hierarchical Swarm tree rows respecting `collapsed_tree_nodes` (`[D45]`),
+    /// delegating ordering and cycle safety strictly to `ui_model.state().build_swarm_tree_rows_for`.
     pub fn swarm_tree_rows(&self) -> Vec<SwarmTreeRow> {
-        self.swarm_overlay
-            .visible_tree_rows(&self.collapsed_tree_nodes)
+        let Some(roster) = &self.swarm_overlay.roster else {
+            return Vec::new();
+        };
+        let canonical = self.ui_model.state().build_swarm_tree_rows_for(roster);
+        project_tui_swarm_tree_rows(&canonical, &self.collapsed_tree_nodes)
     }
 
     /// Collapse or expand the currently selected Swarm tree node if it has children (`[D45]`).
@@ -1820,7 +2060,150 @@ impl AppState {
         }
 
         let scope = EventScope::Swarm(swarm_id);
-        self.last_seq_by_scope.insert(scope, snapshot.last_seq);
+        self.set_scope_last_seq(scope, snapshot.last_seq);
+    }
+
+    /// Synchronize active session/swarm/busy state into `ui_model` and emit canonical reconnect
+    /// catch-up effects (`EventScope::Session`, `EventScope::Swarm`, `EventScope::Global`, plus
+    /// `session.open` reload when busy for `#242`; `PR-05`, ADR 0025).
+    pub fn reconnect_catch_up_effects(&mut self) -> Vec<UiEffect> {
+        let active_swarm = self.active_swarm_id();
+        {
+            let model_state = self.ui_model.state_mut();
+            model_state.active_session_id = self.active_session_id.clone();
+            model_state.session_state = self.session_state;
+            model_state.session_meta = self.session_meta.clone();
+            model_state.active_swarm_id = active_swarm;
+            model_state.active_swarm_host_peer = None;
+            if let Some(roster) = &self.swarm_overlay.roster {
+                model_state.swarm_roster = Some(roster.clone());
+                model_state
+                    .swarm_rosters
+                    .insert(SwarmKey::local(roster.swarm_id.clone()), roster.clone());
+            }
+        }
+        let update = self.ui_model.dispatch(UiIntent::ReconnectCatchUp);
+        // Resolve non-TUI pending RPCs (like `swarm.list` / `session.list`) inside `ui_model`
+        // quietly so `pending_requests` stays bounded (`PR-08`) without polluting `status_banner`.
+        let mut out = Vec::with_capacity(update.effects.len());
+        let mut unexecuted = Vec::new();
+        for eff in update.effects {
+            match eff {
+                UiEffect::SubscribeEvents {
+                    target_peer, scope, ..
+                } => {
+                    let after_seq = self.last_seq(&scope);
+                    out.push(UiEffect::SubscribeEvents {
+                        target_peer,
+                        scope,
+                        after_seq,
+                    });
+                }
+                UiEffect::RpcCall {
+                    id,
+                    target_peer,
+                    method,
+                    params,
+                    timeout_ms,
+                } if method == "session.open" => {
+                    out.push(UiEffect::RpcCall {
+                        id,
+                        target_peer,
+                        method,
+                        params,
+                        timeout_ms,
+                    });
+                }
+                other => unexecuted.push(other),
+            }
+        }
+        self.retire_unexecuted_model_effects(unexecuted);
+        out
+    }
+
+    /// Reconcile a `#242` busy-session `session.open` reload during reconnect without discarding
+    /// already-streamed in-flight deltas or rolling back `last_seq` (`PR-05`).
+    pub fn apply_reconnect_session_reload(&mut self, rpc_id: u64, snapshot: SessionSnapshot) {
+        self.retire_model_rpc_quietly(rpc_id, "reconciled by TUI");
+        let session_id = snapshot.meta.session_id.clone();
+        if self.active_session_id.as_ref() != Some(&session_id) {
+            return;
+        }
+        let scope = EventScope::Session(session_id.clone());
+        let prev_seq = self.last_seq(&scope);
+        let prev_head = self.session_meta.as_ref().and_then(|m| m.head_id.clone());
+        let prev_entries_len = self.tree_entries.len();
+        let incoming_entries_len = if snapshot.tree_entries.is_empty() {
+            snapshot.entries.len()
+        } else {
+            snapshot.tree_entries.len()
+        };
+        let has_new_persisted_entries =
+            snapshot.meta.head_id != prev_head || incoming_entries_len > prev_entries_len;
+
+        if has_new_persisted_entries {
+            let merged_seq = prev_seq.max(snapshot.last_seq);
+            self.apply_session_snapshot(snapshot);
+            self.set_scope_last_seq(scope, merged_seq);
+        } else if snapshot.state == SessionState::Idle {
+            // Turn finished/cancelled/errored during disconnect without adding entries: clear
+            // stuck busy spinner while preserving any partial streamed transcript text (#242).
+            self.session_state = SessionState::Idle;
+            self.finish_active_streaming_turn_if_open();
+            for item in &mut self.transcript {
+                if let TranscriptItem::BashBlock(block) = item {
+                    block.running = false;
+                }
+            }
+            self.ui_model.state_mut().clear_active_turn_indicators();
+        } else {
+            self.session_state = snapshot.state;
+            self.ui_model.state_mut().session_state = snapshot.state;
+        }
+    }
+
+    /// Cleanly retire a pending `ui_model` RPC id if a reconnect `session.open` call failed,
+    /// without polluting `ui_model.state.status_banner` or `diagnostic_errors`.
+    pub fn cancel_model_rpc(&mut self, rpc_id: u64, message: impl Into<String>) {
+        self.retire_model_rpc_quietly(rpc_id, &message.into());
+    }
+
+    fn retire_model_rpc_quietly(&mut self, rpc_id: u64, reason: &str) {
+        let prev_banner = self.ui_model.state().status_banner.clone();
+        let prev_is_err = self.ui_model.state().status_banner_is_error;
+        let prev_diag_len = self.ui_model.state().recent_rpc_errors.len();
+        let _ = self.ui_model.apply_wire(UiWireInput::RpcTransportError {
+            id: rpc_id,
+            peer_id: None,
+            code: -32001,
+            message: reason.to_owned(),
+        });
+        let ms = self.ui_model.state_mut();
+        ms.status_banner = prev_banner;
+        ms.status_banner_is_error = prev_is_err;
+        ms.recent_rpc_errors.truncate(prev_diag_len);
+    }
+
+    fn retire_unexecuted_model_effects(&mut self, effects: Vec<UiEffect>) {
+        for eff in effects {
+            if let UiEffect::RpcCall { id, .. } = eff {
+                self.retire_model_rpc_quietly(id, "not executed by TUI");
+            }
+        }
+    }
+
+    fn set_scope_last_seq(&mut self, scope: EventScope, seq: u64) {
+        self.last_seq_by_scope.insert(scope.clone(), seq);
+        let key = PeerSubscriptionKey {
+            peer_id: None,
+            scope,
+        };
+        self.ui_model
+            .state_mut()
+            .peer_subscriptions
+            .entry(key)
+            .or_default()
+            .last_seen_seq = seq;
     }
 
     /// Explicitly set or clear the active [`ProjectRecord`] displayed in the status bar (`[D58]`).
@@ -1958,8 +2341,10 @@ impl AppState {
         self.set_status_message(format!("user_agent.status failed: {}", error.into()));
     }
 
-    /// Update the `/sessions` picker list.
+    /// Update the `/sessions` picker list and mirror into `ui_model` so
+    /// `total_active_agents_count()` includes active solo sessions (`[D83]`).
     pub fn apply_sessions_list(&mut self, sessions: Vec<SessionSummary>) {
+        self.ui_model.state_mut().sessions = sessions.iter().map(session_summary_to_web).collect();
         self.sessions_overlay
             .set_sessions(sessions, self.active_session_id.as_ref());
     }
@@ -2017,9 +2402,9 @@ impl AppState {
                 return false;
             }
             if env.scope != scope && env.seq > 0 {
-                self.last_seq_by_scope.insert(env.scope, env.seq);
+                self.set_scope_last_seq(env.scope, env.seq);
             }
-            self.last_seq_by_scope.insert(scope, latest_seq);
+            self.set_scope_last_seq(scope, latest_seq);
             return true;
         }
 
@@ -2032,7 +2417,21 @@ impl AppState {
             return false;
         }
         if env.seq > 0 {
-            self.last_seq_by_scope.insert(env.scope.clone(), env.seq);
+            self.set_scope_last_seq(env.scope.clone(), env.seq);
+        }
+
+        // Mirror sequenced event into embedded `ui_model` so unified views/counts stay in lockstep.
+        // Deduplication was already enforced authoritatively above (including daemon-restart resets),
+        // so pass `seq: 0` to `ui_model` to avoid dropping lower post-restart sequences and drain
+        // any follow-up `RpcCall` effects quietly so `pending_requests` stays bounded (`PR-08`).
+        {
+            let mut mirrored = env.clone();
+            mirrored.seq = 0;
+            let wire_update = self.ui_model.apply_wire(UiWireInput::ServerFrame {
+                peer_id: None,
+                frame: ServerFrame::Event(Box::new(mirrored)),
+            });
+            self.retire_unexecuted_model_effects(wire_update.effects);
         }
 
         match env.event {
@@ -2238,6 +2637,20 @@ impl AppState {
             } => {
                 self.swarm_overlay
                     .update_member_state(&swarm_id, &member, state);
+                let model_state = self.ui_model.state_mut();
+                if let Some(roster) = &mut model_state.swarm_roster
+                    && roster.swarm_id == swarm_id
+                    && let Some(rec) = roster.members.get_mut(&member)
+                {
+                    rec.state = state;
+                }
+                if let Some(roster) = model_state
+                    .swarm_rosters
+                    .get_mut(&SwarmKey::local(swarm_id))
+                    && let Some(rec) = roster.members.get_mut(&member)
+                {
+                    rec.state = state;
+                }
             }
             DaemonEvent::BranchSwitched {
                 session_id,
@@ -2253,8 +2666,7 @@ impl AppState {
                     {
                         self.rebuild_transcript_from_entries(&projected);
                     }
-                    self.tree_overlay
-                        .rebuild(&self.tree_entries, Some(&new_head_id));
+                    self.rebuild_tree_overlay_from_model();
                 }
             }
             DaemonEvent::SessionStateChanged { session_id, state } => {
@@ -2263,8 +2675,14 @@ impl AppState {
                         summary.state = state;
                     }
                 }
+                for summary in &mut self.ui_model.state_mut().sessions {
+                    if summary.session_id == session_id {
+                        summary.state = state;
+                    }
+                }
                 if self.matches_or_adopts_session(&session_id) {
                     self.session_state = state;
+                    self.ui_model.state_mut().session_state = state;
                     if matches!(state, SessionState::Idle | SessionState::Waiting) {
                         self.finish_active_streaming_turn_if_open();
                     }
@@ -2281,12 +2699,7 @@ impl AppState {
                     meta.head_id = Some(entry.id.clone());
                 }
                 self.apply_session_entry(&entry);
-                let head = self
-                    .session_meta
-                    .as_ref()
-                    .and_then(|m| m.head_id.as_ref())
-                    .or(Some(&entry.id));
-                self.tree_overlay.rebuild(&self.tree_entries, head);
+                self.rebuild_tree_overlay_from_model();
             }
             DaemonEvent::SnapshotCatchUp { .. } => unreachable!("handled above"),
             DaemonEvent::CardUpserted { card, .. } => {
@@ -2859,6 +3272,9 @@ impl AppState {
                     let Some(item) = self.inbox_overlay.selected_item().cloned() else {
                         return Vec::new();
                     };
+                    if !self.guard_peer_write(item.peer_id.as_ref()) {
+                        return Vec::new();
+                    }
                     let card_id = item.card_id.unwrap_or(item.id);
                     vec![TuiAction::RespondInbox {
                         card_id,
@@ -2913,6 +3329,9 @@ impl AppState {
                 let Some(item) = self.inbox_overlay.selected_item().cloned() else {
                     return Vec::new();
                 };
+                if !self.guard_peer_write(item.peer_id.as_ref()) {
+                    return Vec::new();
+                }
                 if let Some(approval_id) = item.approval_id {
                     return vec![TuiAction::ApproveInbox {
                         approval_id,
@@ -2937,6 +3356,9 @@ impl AppState {
                 let Some(item) = self.inbox_overlay.selected_item().cloned() else {
                     return Vec::new();
                 };
+                if !self.guard_peer_write(item.peer_id.as_ref()) {
+                    return Vec::new();
+                }
                 if let Some(approval_id) = item.approval_id {
                     return vec![TuiAction::DenyInbox {
                         approval_id,
@@ -2962,7 +3384,10 @@ impl AppState {
                 vec![TuiAction::ListInbox]
             }
             KeyCode::Char('r') | KeyCode::Enter => {
-                if self.inbox_overlay.selected_item().is_some() {
+                if let Some(item) = self.inbox_overlay.selected_item().cloned() {
+                    if !self.guard_peer_write(item.peer_id.as_ref()) {
+                        return Vec::new();
+                    }
                     self.inbox_overlay.replying = true;
                     self.inbox_overlay.reply_composer.clear();
                 }
@@ -2974,17 +3399,15 @@ impl AppState {
                 };
                 let card_id = item.card_id.unwrap_or(item.id);
                 let is_snoozed = item.tier == InboxTier::Snoozed || item.snoozed_until_ms.is_some();
-                let snoozed_until_ms = if is_snoozed {
-                    None
+                if is_snoozed {
+                    self.triage_inbox_via_model(card_id, None, item.peer_id)
                 } else {
-                    Some(self.compute_snooze_until_ms(DEFAULT_SNOOZE_DURATION_MS))
-                };
-                vec![TuiAction::TriageInbox {
-                    card_id,
-                    snoozed_until_ms,
-                    wake_on_activity: true,
-                    peer_id: item.peer_id,
-                }]
+                    self.triage_inbox_via_model(
+                        card_id,
+                        Some(DEFAULT_SNOOZE_DURATION_MS),
+                        item.peer_id,
+                    )
+                }
             }
             KeyCode::Char('R') | KeyCode::F(5) => {
                 self.set_status_message("Refreshing Attention Inbox...");
@@ -3359,30 +3782,23 @@ impl AppState {
                     self.set_status_message("Usage: /snooze <card-id> [30m|1h|4h|1d|off]");
                     return Vec::new();
                 };
-                let snoozed_until_ms = match parts.next() {
+                let duration_ms = match parts.next() {
                     Some("off" | "none" | "unsnooze") => None,
                     Some(dur_raw) => match parse_tui_duration_ms(dur_raw) {
-                        Ok(ms) => Some(self.compute_snooze_until_ms(ms)),
+                        Ok(ms) => Some(ms),
                         Err(err) => {
                             self.set_status_message(err);
                             return Vec::new();
                         }
                     },
-                    None => Some(self.compute_snooze_until_ms(DEFAULT_SNOOZE_DURATION_MS)),
+                    None => Some(DEFAULT_SNOOZE_DURATION_MS),
                 };
                 let peer_id = self
-                    .inbox_overlay
-                    .snapshot
-                    .items
-                    .iter()
-                    .find(|i| i.card_id.as_deref() == Some(card_id) || i.id == card_id)
+                    .ui_model
+                    .state()
+                    .find_projection_item(card_id)
                     .and_then(|i| i.peer_id.clone());
-                vec![TuiAction::TriageInbox {
-                    card_id: card_id.to_owned(),
-                    snoozed_until_ms,
-                    wake_on_activity: true,
-                    peer_id,
-                }]
+                self.triage_inbox_via_model(card_id.to_owned(), duration_ms, peer_id)
             }
             "agents" | "agent" => self.dispatch_agent_slash_command(arg),
             "cards" | "card" => self.dispatch_card_slash_command(arg),
@@ -3416,17 +3832,18 @@ impl AppState {
                         return Vec::new();
                     }
                 };
+                let peer_id = self
+                    .ui_model
+                    .state()
+                    .find_projection_item(approval_id)
+                    .and_then(|it| it.peer_id.clone());
+                if !self.guard_peer_write(peer_id.as_ref()) {
+                    return Vec::new();
+                }
                 self.set_status_message(format!(
                     "Approving '{approval_id}' ({})...",
                     if for_swarm { "swarm" } else { "once" }
                 ));
-                let peer_id = self
-                    .inbox_overlay
-                    .snapshot
-                    .items
-                    .iter()
-                    .find(|it| it.approval_id.as_deref() == Some(approval_id))
-                    .and_then(|it| it.peer_id.clone());
                 vec![TuiAction::ApproveInbox {
                     approval_id: approval_id.to_owned(),
                     for_swarm,
@@ -3444,14 +3861,15 @@ impl AppState {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                self.set_status_message(format!("Denying '{approval_id}'..."));
                 let peer_id = self
-                    .inbox_overlay
-                    .snapshot
-                    .items
-                    .iter()
-                    .find(|it| it.approval_id.as_deref() == Some(approval_id))
+                    .ui_model
+                    .state()
+                    .find_projection_item(approval_id)
                     .and_then(|it| it.peer_id.clone());
+                if !self.guard_peer_write(peer_id.as_ref()) {
+                    return Vec::new();
+                }
+                self.set_status_message(format!("Denying '{approval_id}'..."));
                 vec![TuiAction::DenyInbox {
                     approval_id: approval_id.to_owned(),
                     reason,
@@ -3747,6 +4165,9 @@ impl AppState {
                 if let Some(item) = inbox_match
                     && item.peer_id.is_some()
                 {
+                    if !self.guard_peer_write(item.peer_id.as_ref()) {
+                        return Vec::new();
+                    }
                     return vec![TuiAction::RespondInbox {
                         card_id: item.card_id.unwrap_or(item.id),
                         swarm_id: item.swarm_id,
@@ -4571,33 +4992,89 @@ impl AppState {
             EventScope::Scope(_) => false,
         }
     }
+
+    /// Delegate inbox snooze/unsnooze strictly through `ui_model` (`UiIntent::SnoozeInboxItem` /
+    /// `UiIntent::UnsnoozeInboxItem`) so logical clock `now_ms`, resolved-item refusal, and
+    /// fail-closed peer writability execute one canonical cross-surface state machine.
+    fn triage_inbox_via_model(
+        &mut self,
+        card_id: String,
+        duration_ms: Option<u64>,
+        peer_id: Option<PeerId>,
+    ) -> Vec<TuiAction> {
+        // Clear any prior `ui_model` banner before dispatching so refusal reasons are never masked
+        // by a stale banner from an earlier snooze or reconnect.
+        {
+            let ms = self.ui_model.state_mut();
+            ms.status_banner = None;
+            ms.status_banner_is_error = false;
+        }
+        let intent = match duration_ms {
+            Some(dur) => UiIntent::SnoozeInboxItem {
+                card_id: card_id.clone(),
+                duration_ms: dur,
+                peer_id: peer_id.clone(),
+            },
+            None => UiIntent::UnsnoozeInboxItem {
+                card_id: card_id.clone(),
+                peer_id: peer_id.clone(),
+            },
+        };
+        let update = self.ui_model.dispatch(intent);
+        if let Some((rpc_id, params)) = update.effects.into_iter().find_map(|eff| match eff {
+            UiEffect::RpcCall {
+                id, method, params, ..
+            } if method == "inbox.triage" => Some((id, params)),
+            _ => None,
+        }) {
+            if let Some(prev_id) = self.last_triage_rpc_id.replace(rpc_id) {
+                self.cancel_model_rpc(prev_id, "superseded triage request");
+            }
+            let target_card = params
+                .get("card_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or(card_id);
+            let snoozed_until_ms = params.get("snoozed_until_ms").and_then(Value::as_u64);
+            let wake_on_activity = params
+                .get("wake_on_activity")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let resolved_peer = params
+                .get("peer_id")
+                .and_then(Value::as_str)
+                .map(PeerId::from)
+                .or(peer_id);
+            return vec![TuiAction::TriageInbox {
+                card_id: target_card,
+                snoozed_until_ms,
+                wake_on_activity,
+                peer_id: resolved_peer,
+            }];
+        }
+
+        if let Some(banner) = self.ui_model.state().status_banner.clone() {
+            self.set_status_message(banner);
+        } else if duration_ms.is_some()
+            && self
+                .ui_model
+                .state()
+                .find_projection_item(&card_id)
+                .is_some_and(|it| it.tier == InboxTier::Resolved)
+        {
+            self.set_status_message("Cannot snooze a resolved inbox item.");
+        }
+        Vec::new()
+    }
 }
 
-/// Parse a user-supplied thinking level string strictly (fail-closed on unknown levels).
+/// Parse a user-supplied thinking level string strictly, delegating to `epsilon_ui_model`.
 pub fn parse_thinking_level(raw: &str) -> Option<ThinkingLevel> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" => Some(ThinkingLevel::Off),
-        "minimal" | "min" => Some(ThinkingLevel::Minimal),
-        "low" => Some(ThinkingLevel::Low),
-        "medium" | "med" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" => Some(ThinkingLevel::XHigh),
-        "max" => Some(ThinkingLevel::Max),
-        _ => None,
-    }
-}
-
-/// Canonical display label for a [`ThinkingLevel`].
-pub const fn thinking_level_label(level: ThinkingLevel) -> &'static str {
-    match level {
-        ThinkingLevel::Off => "off",
-        ThinkingLevel::Minimal => "minimal",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::XHigh => "xhigh",
-        ThinkingLevel::Max => "max",
-    }
+    epsilon_ui_model::parse_thinking_level(raw).or_else(|| {
+        raw.trim()
+            .eq_ignore_ascii_case("none")
+            .then_some(ThinkingLevel::Off)
+    })
 }
 
 /// Canonical display label for a [`MemberState`].
@@ -4688,486 +5165,109 @@ fn project_active_branch(
     Some(chain)
 }
 
-fn collect_active_branch_ids<'a>(
-    by_id: &BTreeMap<&'a EntryId, &'a SessionEntry>,
-    head_id: Option<&'a EntryId>,
-) -> BTreeSet<EntryId> {
-    let mut ids = BTreeSet::new();
-    let mut cursor = head_id;
-    while let Some(id) = cursor {
-        if !ids.insert(id.clone()) {
-            break;
+fn to_model_connection_status(status: &ConnectionStatus) -> ModelConnectionStatus {
+    match status {
+        ConnectionStatus::Connected { .. } => ModelConnectionStatus::Connected,
+        ConnectionStatus::Reconnecting { attempt, .. } => {
+            ModelConnectionStatus::Reconnecting { attempt: *attempt }
         }
-        cursor = by_id.get(id).and_then(|entry| entry.parent_id.as_ref());
-    }
-    ids
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_tree_rows(
-    entry: &SessionEntry,
-    depth: usize,
-    is_last: bool,
-    ancestor_has_more: &mut Vec<bool>,
-    children_map: &BTreeMap<&EntryId, Vec<&SessionEntry>>,
-    active_head_id: Option<&EntryId>,
-    active_branch: &BTreeSet<EntryId>,
-    visited: &mut BTreeSet<EntryId>,
-    out: &mut Vec<TreeRow>,
-) {
-    if !visited.insert(entry.id.clone()) {
-        return;
-    }
-
-    let mut prefix = String::new();
-    if depth > 0 {
-        for &has_more in ancestor_has_more.iter().take(depth.saturating_sub(1)) {
-            if has_more {
-                prefix.push_str("│  ");
-            } else {
-                prefix.push_str("   ");
-            }
-        }
-        prefix.push_str(if is_last { "└─ " } else { "├─ " });
-    }
-
-    let kids = children_map
-        .get(&entry.id)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-
-    out.push(TreeRow {
-        entry_id: entry.id.clone(),
-        depth,
-        prefix,
-        is_active_head: active_head_id == Some(&entry.id),
-        is_on_active_branch: active_branch.contains(&entry.id),
-        is_branch_point: kids.len() > 1,
-        label: summarize_entry_label(entry),
-    });
-
-    if depth > 0 {
-        ancestor_has_more.push(!is_last);
-    }
-    for (idx, child) in kids.iter().enumerate() {
-        let child_is_last = idx + 1 == kids.len();
-        push_tree_rows(
-            child,
-            depth + 1,
-            child_is_last,
-            ancestor_has_more,
-            children_map,
-            active_head_id,
-            active_branch,
-            visited,
-            out,
-        );
-    }
-    if depth > 0 {
-        ancestor_has_more.pop();
-    }
-}
-
-fn summarize_entry_label(entry: &SessionEntry) -> String {
-    match &entry.kind {
-        EntryKind::SessionMeta(meta) => {
-            let title = meta.title.as_deref().unwrap_or(meta.project_key.as_str());
-            format!("[meta] {title}")
-        }
-        EntryKind::UserMessage { text, mode } => {
-            let tag = match mode {
-                PromptMode::Normal => "user",
-                PromptMode::Steer => "steer",
-                PromptMode::FollowUp => "follow-up",
-            };
-            format!("[{tag}] {}", single_line_excerpt(text, 60))
-        }
-        EntryKind::AssistantTurn { parts, .. } => {
-            let text = parts
-                .iter()
-                .find_map(|p| match p {
-                    AssistantPart::Text { text, .. } if !text.trim().is_empty() => {
-                        Some(text.as_str())
-                    }
-                    _ => None,
-                })
-                .unwrap_or("(tool call / thought)");
-            format!("[assistant] {}", single_line_excerpt(text, 60))
-        }
-        EntryKind::ToolCall(call) => match call.tool {
-            CoreTool::Bash => {
-                let (cmd, _) = parse_bash_args(&call.arguments);
-                format!("[bash] {}", single_line_excerpt(&cmd, 56))
-            }
-            CoreTool::ViewImage => {
-                let path =
-                    parse_view_image_path(&call.arguments).unwrap_or_else(|| "image".to_owned());
-                format!("[image] {}", single_line_excerpt(&path, 56))
-            }
+        ConnectionStatus::Disconnected { reason, .. } => ModelConnectionStatus::Disconnected {
+            reason: reason.clone().unwrap_or_default(),
         },
-        EntryKind::ToolResult(res) => {
-            if res.skipped {
-                format!("[{} skipped]", res.tool)
-            } else if let Some(code) = res.exit_code {
-                format!("[{} exit {code}]", res.tool)
-            } else {
-                format!("[{} result]", res.tool)
-            }
-        }
-        EntryKind::SystemNotice { source, body, .. } => {
-            format!("[notice:{source}] {}", single_line_excerpt(body, 50))
-        }
-        EntryKind::Compaction { summary, .. } => {
-            format!("[compaction] {}", single_line_excerpt(summary, 52))
-        }
-        EntryKind::BranchSummary { summary, .. } => {
-            format!("[branch] {}", single_line_excerpt(summary, 54))
-        }
-        EntryKind::ModelChange { model } => {
-            format!(
-                "[model] {} ({})",
-                model.model,
-                thinking_level_label(model.thinking_level)
-            )
-        }
-        EntryKind::Cancelled { reason } => {
-            let suffix = reason.as_deref().unwrap_or("user");
-            format!("[cancelled] {suffix}")
-        }
-        EntryKind::CardRef { card_id, title, .. } => {
-            let label = title.as_deref().unwrap_or(card_id.as_str());
-            format!("[artifact] {label}")
-        }
     }
 }
 
-fn single_line_excerpt(text: &str, max_chars: usize) -> String {
-    let first_line = text.lines().next().unwrap_or("").trim();
-    let mut out = String::new();
-    for (idx, ch) in first_line.chars().enumerate() {
-        if idx >= max_chars {
-            out.push_str("...");
-            break;
+fn session_summary_to_web(s: &SessionSummary) -> WebSessionSummary {
+    WebSessionSummary {
+        session_id: s.meta.session_id.clone(),
+        title: s.meta.title.clone(),
+        workspace_path: s.meta.workspace_path.clone(),
+        state: s.state,
+        model: Some(s.meta.model.clone()),
+        swarm_id: s.meta.swarm_id.clone(),
+        agent_name: s.meta.agent_name.clone(),
+    }
+}
+
+fn tree_row_from_model(row: TreeNodeRow) -> TreeRow {
+    let label = if row.label.is_empty() {
+        format!("[{}]", row.kind_badge)
+    } else {
+        format!("[{}] {}", row.kind_badge, row.label)
+    };
+    TreeRow {
+        entry_id: row.entry_id,
+        depth: row.depth,
+        prefix: row.prefix,
+        is_active_head: row.is_head,
+        is_on_active_branch: row.is_active_branch,
+        is_branch_point: row.is_fork_point,
+        label,
+    }
+}
+
+/// Project canonical pre-order DFS rows from [`WebUiState::build_swarm_tree_rows_for`]
+/// (`coordinator` pinned first -> active-first -> name ASC, cycle-safe) into TUI's collapsible
+/// [`SwarmTreeRow`] list.
+fn project_tui_swarm_tree_rows(
+    canonical: &[epsilon_ui_model::SwarmTreeRow],
+    collapsed_nodes: &BTreeSet<String>,
+) -> Vec<SwarmTreeRow> {
+    if canonical.is_empty() {
+        return Vec::new();
+    }
+    let n = canonical.len();
+    let mut child_counts = vec![0usize; n];
+    let mut descendant_counts = vec![0usize; n];
+    for i in 0..n {
+        let base_depth = canonical[i].depth;
+        for row in &canonical[(i + 1)..] {
+            if row.depth <= base_depth {
+                break;
+            }
+            descendant_counts[i] = descendant_counts[i].saturating_add(1);
+            if row.depth == base_depth + 1 {
+                child_counts[i] = child_counts[i].saturating_add(1);
+            }
         }
-        out.push(ch);
+    }
+
+    let mut out = Vec::with_capacity(n);
+    let mut skip_above_depth: Option<usize> = None;
+    for (i, row) in canonical.iter().enumerate() {
+        if let Some(min_depth) = skip_above_depth {
+            if row.depth > min_depth {
+                continue;
+            }
+            skip_above_depth = None;
+        }
+        let has_children = child_counts[i] > 0;
+        let collapsed = has_children && collapsed_nodes.contains(&row.name);
+        if collapsed {
+            skip_above_depth = Some(row.depth);
+        }
+        out.push(SwarmTreeRow {
+            name: row.name.clone(),
+            depth: row.depth,
+            prefix: row.prefix.clone(),
+            has_children,
+            collapsed,
+            child_count: child_counts[i],
+            descendant_count: descendant_counts[i],
+        });
     }
     out
 }
 
 /// Parse an optional `[on|off]` server-side tool toggle argument, flipping `current` when empty (`[D29]`).
 pub fn parse_tool_toggle(raw: &str, current: bool) -> Option<bool> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Some(!current);
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "on" | "true" | "1" | "enable" | "enabled" => Some(true),
-        "off" | "false" | "0" | "disable" | "disabled" => Some(false),
-        _ => None,
-    }
-}
-
-struct SwarmTreeNodeRef {
-    name: String,
-    children: Vec<SwarmTreeNodeRef>,
-    descendant_count: usize,
-}
-
-fn effective_swarm_parent<'a>(
-    member: &'a SwarmMember,
-    members: &BTreeMap<String, SwarmMember>,
-) -> Option<&'a str> {
-    if member.name == "coordinator" {
-        return None;
-    }
-    let candidate = member.parent.as_deref().or(member.spawned_by.as_deref())?;
-    if candidate == member.name.as_str() || !members.contains_key(candidate) {
-        return None;
-    }
-    Some(candidate)
-}
-
-fn build_swarm_subtree(
-    name: &str,
-    children_by_parent: &BTreeMap<String, Vec<String>>,
-    visited: &mut BTreeSet<String>,
-) -> SwarmTreeNodeRef {
-    visited.insert(name.to_owned());
-    let mut children = Vec::new();
-    let mut descendant_count = 0usize;
-    if let Some(child_names) = children_by_parent.get(name) {
-        for child_name in child_names {
-            if !visited.contains(child_name) {
-                let subtree = build_swarm_subtree(child_name, children_by_parent, visited);
-                descendant_count = descendant_count
-                    .saturating_add(1)
-                    .saturating_add(subtree.descendant_count);
-                children.push(subtree);
-            }
+    epsilon_ui_model::parse_toggle_arg(raw, current).or_else(|| {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "enabled" => Some(true),
+            "disabled" => Some(false),
+            _ => None,
         }
-    }
-    SwarmTreeNodeRef {
-        name: name.to_owned(),
-        children,
-        descendant_count,
-    }
-}
-
-fn flatten_swarm_tree_node(
-    node: &SwarmTreeNodeRef,
-    depth: usize,
-    is_last: bool,
-    ancestor_has_more: &mut Vec<bool>,
-    collapsed_nodes: &BTreeSet<String>,
-    out: &mut Vec<SwarmTreeRow>,
-) {
-    let mut prefix = String::new();
-    if depth > 0 {
-        for &has_more in ancestor_has_more.iter().take(depth.saturating_sub(1)) {
-            if has_more {
-                prefix.push_str("│ ");
-            } else {
-                prefix.push_str("  ");
-            }
-        }
-        prefix.push_str(if is_last { "└─ " } else { "├─ " });
-    }
-
-    let has_children = !node.children.is_empty();
-    let collapsed = has_children && collapsed_nodes.contains(&node.name);
-    out.push(SwarmTreeRow {
-        name: node.name.clone(),
-        depth,
-        prefix,
-        has_children,
-        collapsed,
-        child_count: node.children.len(),
-        descendant_count: node.descendant_count,
-    });
-
-    if collapsed || !has_children {
-        return;
-    }
-
-    if depth > 0 {
-        ancestor_has_more.push(!is_last);
-    }
-    let len = node.children.len();
-    for (idx, child) in node.children.iter().enumerate() {
-        flatten_swarm_tree_node(
-            child,
-            depth + 1,
-            idx + 1 == len,
-            ancestor_has_more,
-            collapsed_nodes,
-            out,
-        );
-    }
-    if depth > 0 {
-        ancestor_has_more.pop();
-    }
-}
-
-fn build_swarm_tree_rows(
-    roster: &SwarmRoster,
-    collapsed_nodes: &BTreeSet<String>,
-) -> Vec<SwarmTreeRow> {
-    if roster.members.is_empty() {
-        return Vec::new();
-    }
-
-    let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut root_candidates: Vec<String> = Vec::new();
-
-    if roster.members.contains_key("coordinator") {
-        root_candidates.push("coordinator".to_owned());
-    }
-
-    for (name, member) in &roster.members {
-        if name == "coordinator" {
-            continue;
-        }
-        if let Some(parent) = effective_swarm_parent(member, &roster.members) {
-            children_by_parent
-                .entry(parent.to_owned())
-                .or_default()
-                .push(name.clone());
-        } else {
-            root_candidates.push(name.clone());
-        }
-    }
-
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut forest: Vec<SwarmTreeNodeRef> = Vec::new();
-
-    for root_name in root_candidates {
-        if !visited.contains(&root_name) {
-            forest.push(build_swarm_subtree(
-                &root_name,
-                &children_by_parent,
-                &mut visited,
-            ));
-        }
-    }
-
-    // Cycle-safe fallback: any members trapped in a disconnected parent cycle are broken
-    // deterministically in alphabetical order so no member is ever silently dropped.
-    for name in roster.members.keys() {
-        if !visited.contains(name) {
-            forest.push(build_swarm_subtree(name, &children_by_parent, &mut visited));
-        }
-    }
-
-    let mut rows = Vec::with_capacity(roster.members.len());
-    let mut ancestor_has_more = Vec::new();
-    let root_len = forest.len();
-    for (idx, root) in forest.iter().enumerate() {
-        ancestor_has_more.clear();
-        flatten_swarm_tree_node(
-            root,
-            0,
-            idx + 1 == root_len,
-            &mut ancestor_has_more,
-            collapsed_nodes,
-            &mut rows,
-        );
-    }
-    rows
-}
-
-/// PR-02 fallback builder producing a canonical 5-tier [`InboxProjectionSnapshot`] when an older
-/// daemon returns only legacy `inbox.list` fields without `"projection"`.
-pub fn project_legacy_inbox_snapshot(
-    approvals: &[ApprovalRecord],
-    open_cards: &[Card],
-    legacy_items: &[InboxItem],
-) -> InboxProjectionSnapshot {
-    let mut items = Vec::new();
-    let mut seen_ids = BTreeSet::new();
-
-    for approval in approvals {
-        let tier = if approval.status == ApprovalStatus::Pending {
-            InboxTier::NeedsApproval
-        } else {
-            InboxTier::Resolved
-        };
-        seen_ids.insert(approval.approval_id.clone());
-        items.push(InboxProjectionItem {
-            id: approval.approval_id.clone(),
-            card_id: None,
-            approval_id: Some(approval.approval_id.clone()),
-            tier,
-            item_kind: Some(InboxItemKind::Approval),
-            card_kind: Some("approval".to_owned()),
-            scope_id: None,
-            swarm_id: Some(approval.swarm_id.clone()),
-            project_slug: Some(approval.project.clone()),
-            peer_id: None,
-            node_label: Some(approval.requester_label.clone()),
-            title: format!("Approve: {}", approval.op_summary),
-            summary: approval.op_summary.clone(),
-            from: Some(approval.requester_label.clone()),
-            delegated_by: None,
-            thread_id: None,
-            target_op_id: None,
-            status: approval.status.to_string(),
-            snoozed_until_ms: None,
-            wake_on_activity: false,
-            created_at_ms: approval.created_at_ms,
-            updated_at_ms: approval.decided_at_ms.unwrap_or(approval.created_at_ms),
-            expires_at_ms: Some(approval.expires_at_ms),
-            metadata: BTreeMap::new(),
-        });
-    }
-
-    for card in open_cards {
-        if !seen_ids.insert(card.card_id.clone()) {
-            continue;
-        }
-        let tier = if card.state.is_terminal() || card.state == CardLifecycleState::Responded {
-            InboxTier::Resolved
-        } else {
-            match card.kind {
-                CardKind::Approval { .. } => InboxTier::NeedsApproval,
-                CardKind::Question { .. } => InboxTier::Questions,
-                _ => InboxTier::AlertsAndUpdates,
-            }
-        };
-        let title = card
-            .title
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| card.kind.summary_text().to_owned());
-        items.push(InboxProjectionItem {
-            id: card.card_id.clone(),
-            card_id: Some(card.card_id.clone()),
-            approval_id: None,
-            tier,
-            item_kind: Some(InboxItemKind::Card),
-            card_kind: Some(card.kind.kind_name().to_owned()),
-            scope_id: None,
-            swarm_id: Some(card.swarm_id.clone()),
-            project_slug: None,
-            peer_id: None,
-            node_label: None,
-            title,
-            summary: card.kind.summary_text().to_owned(),
-            from: Some(card.from.clone()),
-            delegated_by: card.delegated_by.clone(),
-            thread_id: card.thread_id.clone(),
-            target_op_id: None,
-            status: card.state.to_string(),
-            snoozed_until_ms: None,
-            wake_on_activity: false,
-            created_at_ms: card.created_at_ms,
-            updated_at_ms: card.created_at_ms,
-            expires_at_ms: card.expires_at_ms,
-            metadata: BTreeMap::new(),
-        });
-    }
-
-    for legacy in legacy_items {
-        let key = legacy
-            .approval_id
-            .as_deref()
-            .unwrap_or(legacy.item_id.as_str());
-        if !seen_ids.insert(key.to_owned()) {
-            continue;
-        }
-        let tier = match legacy.kind {
-            InboxItemKind::Approval => InboxTier::NeedsApproval,
-            InboxItemKind::DecisionRequest | InboxItemKind::Card => InboxTier::Questions,
-            InboxItemKind::Alert => InboxTier::AlertsAndUpdates,
-        };
-        items.push(InboxProjectionItem {
-            id: legacy.item_id.clone(),
-            card_id: (legacy.kind == InboxItemKind::Card).then(|| legacy.item_id.clone()),
-            approval_id: legacy.approval_id.clone(),
-            tier,
-            item_kind: Some(legacy.kind),
-            card_kind: None,
-            scope_id: None,
-            swarm_id: legacy.swarm_id.clone(),
-            project_slug: legacy.project.clone(),
-            peer_id: legacy.source_peer.clone(),
-            node_label: None,
-            title: legacy.title.clone(),
-            summary: legacy.summary.clone(),
-            from: legacy.from.clone(),
-            delegated_by: None,
-            thread_id: legacy.thread_id.clone(),
-            target_op_id: legacy.target_op_id.clone(),
-            status: legacy.status.clone(),
-            snoozed_until_ms: None,
-            wake_on_activity: false,
-            created_at_ms: legacy.created_at_ms,
-            updated_at_ms: legacy.created_at_ms,
-            expires_at_ms: legacy.expires_at_ms,
-            metadata: legacy.metadata.clone(),
-        });
-    }
-
-    InboxProjectionSnapshot::from_items(items, 0, 0, None)
+    })
 }
 
 fn count_agent_tree_nodes(roots: &[AgentTreeNode]) -> usize {
@@ -5260,7 +5360,7 @@ fn extract_ref_metadata(reference: &FilePresentationRef) -> ExtractedRefMeta {
                 .and_then(|h| h.anchor_excerpt.clone());
             ExtractedRefMeta {
                 filename: Some(basename_from_rel_path(&file.rel_path)),
-                rel_path: Some(file.rel_path.clone()),
+                rel_path: validate_artifact_rel_path(&file.rel_path).ok(),
                 size_bytes: None,
                 is_snapshot: false,
                 short_sha: None,
@@ -5289,7 +5389,7 @@ fn extract_ref_metadata(reference: &FilePresentationRef) -> ExtractedRefMeta {
                 .and_then(|h| h.anchor_excerpt.clone());
             ExtractedRefMeta {
                 filename: Some(snapshot.filename.clone()),
-                rel_path: Some(live.rel_path.clone()),
+                rel_path: validate_artifact_rel_path(&live.rel_path).ok(),
                 size_bytes: Some(snapshot.size_bytes),
                 is_snapshot: true,
                 short_sha: Some(snapshot.sha256.short_prefix().to_owned()),
@@ -5316,7 +5416,7 @@ fn artifact_item_from_uri(uri: &EpsilonUri, card: Option<&Card>) -> TuiArtifactI
                 title: filename.clone(),
                 filename,
                 uri: canonical,
-                rel_path: Some(rel_path.clone()),
+                rel_path: validate_artifact_rel_path(rel_path).ok(),
                 card_id: None,
                 media_type: "text/plain".to_owned(),
                 size_bytes: None,
