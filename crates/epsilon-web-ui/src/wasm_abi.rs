@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use epsilon_crypto::Zeroize;
 use epsilon_proto::{
-    ApprovalDecisionKind, MOBILE_PAIRING_BUNDLE_VERSION, MobilePairingBundle,
+    ApprovalDecisionKind, EventScope, MOBILE_PAIRING_BUNDLE_VERSION, MobilePairingBundle,
     MobileRendezvousMessage, PeerId, RpcId, RpcRequest, ServerFrame, SwarmId,
 };
 use epsilon_ui_model::{
@@ -140,7 +140,7 @@ impl WasmHostBridge {
         let update = self.model.bootstrap();
         self.absorb_update(update);
         self.last_html.clear();
-        self.last_outgoing.clear();
+        self.last_outgoing.zeroize();
         self.last_host_effects.clear();
         self.last_sealed.clear();
     }
@@ -162,13 +162,22 @@ impl WasmHostBridge {
                 } => {
                     let sub_id = format!("sub-{}", self.next_sub_rpc_id);
                     self.next_sub_rpc_id = self.next_sub_rpc_id.saturating_add(1);
-                    self.outgoing_requests.push(RpcRequest::new(
-                        RpcId::String(sub_id),
-                        "events.subscribe",
+                    let params = if matches!(scope, EventScope::Session(_)) {
                         json!({
                             "scope": scope,
                             "after_seq": after_seq,
-                        }),
+                            "replace_session": true,
+                        })
+                    } else {
+                        json!({
+                            "scope": scope,
+                            "after_seq": after_seq,
+                        })
+                    };
+                    self.outgoing_requests.push(RpcRequest::new(
+                        RpcId::String(sub_id),
+                        "events.subscribe",
+                        params,
                     ));
                 }
                 UiEffect::UnsubscribeEvents { scope, .. } => {
@@ -192,8 +201,8 @@ impl WasmHostBridge {
                             path, line_anchor, ..
                         } => {
                             let u = match line_anchor {
-                                Some(line) => format!("epsilon://workspace/{path}#L{line}"),
-                                None => format!("epsilon://workspace/{path}"),
+                                Some(line) => format!("epsilon://ws/{path}#L{line}"),
+                                None => format!("epsilon://ws/{path}"),
                             };
                             (Some(u), Some(path))
                         }
@@ -310,7 +319,11 @@ impl WasmHostBridge {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("mobile_owner_browser");
-            let sender_peer = PeerId::from(sender);
+            let sender_peer = PeerId::parse(sender).map_err(|_| {
+                self.model.state_mut().set_error_banner(REJECTED_BANNER);
+                self.dirty_mask |= crate::state::DIRTY_HEADER;
+                ABI_ERR_CRYPTO
+            })?;
             let now_ms = parsed.now_ms.unwrap_or(0);
             let bundle = if let Some(uri) = parsed
                 .pairing_uri
@@ -446,9 +459,17 @@ impl WasmHostBridge {
 
     /// Drain all queued outgoing JSON-RPC requests as a JSON array into the internal buffer.
     pub fn take_outgoing_json_buf(&mut self) -> &str {
+        self.last_outgoing.zeroize();
         let requests = std::mem::take(&mut self.outgoing_requests);
         self.last_outgoing = serde_json::to_string(&requests).unwrap_or_else(|_| "[]".to_owned());
         &self.last_outgoing
+    }
+
+    /// Zeroize and clear the buffered outgoing JSON-RPC payload immediately after the host
+    /// copies it out (so sensitive RPC payloads like `daemon.configure_provider` API keys do
+    /// not linger in WASM linear memory).
+    pub fn clear_last_outgoing(&mut self) {
+        self.last_outgoing.zeroize();
     }
 
     /// Drain queued non-RPC host effects (e.g. clipboard copies from IUI handlers).
@@ -634,6 +655,12 @@ mod exports {
         with_bridge(|b| b.last_outgoing_bytes().as_ptr())
     }
 
+    /// Zeroize and clear the buffered outgoing JSON-RPC bytes immediately after host copy-out.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn clear_last_outgoing() {
+        with_bridge(|b| b.clear_last_outgoing());
+    }
+
     /// Drain host side effects (such as clipboard copies from IUI handlers) as a JSON array.
     #[unsafe(no_mangle)]
     pub extern "C" fn take_host_effects_json() -> usize {
@@ -712,5 +739,134 @@ mod exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn last_sealed_ptr() -> *const u8 {
         with_bridge(|b| b.last_sealed_bytes().as_ptr())
+    }
+}
+
+impl Drop for WasmHostBridge {
+    fn drop(&mut self) {
+        self.last_outgoing.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use epsilon_proto::SessionId;
+
+    #[test]
+    fn subscribe_session_events_includes_replace_session_true() {
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+        let _ = bridge.take_outgoing_json_buf();
+
+        let update = UiUpdate {
+            dirty: epsilon_ui_model::DirtySections::default(),
+            patches: Vec::new(),
+            effects: vec![
+                UiEffect::SubscribeEvents {
+                    target_peer: None,
+                    scope: EventScope::Session(SessionId::from("sess-42")),
+                    after_seq: 7,
+                },
+                UiEffect::SubscribeEvents {
+                    target_peer: None,
+                    scope: EventScope::Global,
+                    after_seq: 0,
+                },
+            ],
+        };
+        bridge.absorb_update(update);
+
+        let reqs: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).expect("valid json");
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "events.subscribe");
+        assert_eq!(reqs[0].params["replace_session"], json!(true));
+        assert_eq!(reqs[0].params["after_seq"], json!(7));
+
+        assert_eq!(reqs[1].method, "events.subscribe");
+        assert!(reqs[1].params.get("replace_session").is_none());
+    }
+
+    #[test]
+    fn configure_rendezvous_pairing_rejects_invalid_sender_peer_fail_closed() {
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+        let _ = bridge.take_dirty_mask();
+
+        let bad_json = json!({
+            "sender_peer": "invalid peer with spaces/../../",
+            "rendezvous_url": "https://relay.example.com",
+            "swarm_id": "swarm-1",
+            "target_peer_id": "peer-host-1",
+            "swarm_key_hex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        })
+        .to_string();
+
+        let err = bridge
+            .configure_rendezvous_pairing_str(&bad_json)
+            .expect_err("invalid sender PeerId MUST be rejected");
+        assert_eq!(err, ABI_ERR_CRYPTO);
+        assert_ne!(bridge.take_dirty_mask() & crate::state::DIRTY_HEADER, 0);
+        assert!(bridge.rendezvous_codec().is_none());
+    }
+
+    #[test]
+    fn request_file_preview_uses_canonical_epsilon_ws_authority() {
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+        let _ = bridge.take_outgoing_json_buf();
+        bridge.model.state_mut().active_session_id = Some(SessionId::from("sess-42"));
+
+        bridge.absorb_update(UiUpdate {
+            dirty: epsilon_ui_model::DirtySections::default(),
+            patches: Vec::new(),
+            effects: vec![UiEffect::RequestFilePreview {
+                source: ArtifactSource::WorkspaceFile {
+                    project: None,
+                    path: "crates/epsilon-web-ui/src/lib.rs".to_owned(),
+                    line_anchor: Some(42),
+                },
+            }],
+        });
+
+        let reqs: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).expect("valid json");
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "file.read");
+        assert_eq!(bridge.model.state().artifact_drawer.error, None);
+        assert_eq!(
+            bridge.model.state().artifact_drawer.tabs[0].line_start,
+            Some(42)
+        );
+        let serialized = serde_json::to_string(&reqs).unwrap();
+        assert!(!serialized.contains("epsilon://workspace/"));
+        assert!(serialized.contains("crates/epsilon-web-ui/src/lib.rs"));
+    }
+
+    #[test]
+    fn clear_last_outgoing_scrubs_provider_secret_buffer() {
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+        let _ = bridge.take_outgoing_json_buf();
+
+        let secret = "AIzaSySecretKeyShouldNotLinger999";
+        bridge
+            .handle_ui_intent_str(
+                &json!({
+                    "intent": "configure_provider_keys",
+                    "gemini_api_key": secret,
+                    "default_model": "gemini-2.5-pro"
+                })
+                .to_string(),
+            )
+            .expect("intent ok");
+
+        let outgoing = bridge.take_outgoing_json_buf().to_owned();
+        assert!(outgoing.contains("daemon.configure_provider"));
+        assert!(outgoing.contains(secret));
+
+        bridge.clear_last_outgoing();
+        assert!(bridge.last_outgoing_bytes().is_empty());
     }
 }

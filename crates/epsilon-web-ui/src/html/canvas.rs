@@ -98,29 +98,27 @@ fn find_iui_block_for_turn<'a>(
     if turn.streaming {
         if let Some(sid) = active_session_id {
             let expected = format!("stream:{sid}:b{block_index}");
-            if let Some(b) = iui.blocks.iter().find(|b| b.block_id == expected) {
+            if let Some(b) = iui
+                .blocks
+                .iter()
+                .find(|b| b.streaming && b.block_id == expected && b.block_index == block_index)
+            {
                 return Some(b);
             }
         }
-        if let Some(b) = iui
+        return iui
             .blocks
             .iter()
-            .find(|b| b.streaming && b.block_index == block_index)
-        {
-            return Some(b);
-        }
+            .find(|b| b.streaming && b.block_index == block_index);
     }
-    if let Some(eid) = turn.id.as_ref().map(|e| e.as_str())
-        && let Some(b) = iui
-            .blocks
-            .iter()
-            .find(|b| b.message_id.as_deref() == Some(eid) && b.block_index == block_index)
-    {
-        return Some(b);
+    if let Some(eid) = turn.id.as_ref().map(|e| e.as_str()) {
+        return iui.blocks.iter().find(|b| {
+            !b.streaming && b.message_id.as_deref() == Some(eid) && b.block_index == block_index
+        });
     }
     iui.blocks
         .iter()
-        .find(|b| !b.streaming && b.block_index == block_index)
+        .find(|b| !b.streaming && b.message_id.is_none() && b.block_index == block_index)
 }
 
 fn build_clean_assistant_copy_text(
@@ -2371,5 +2369,97 @@ mod tests {
         assert!(pos_turn_1 < pos_art_1 && pos_art_1 < pos_turn_2);
         assert!(pos_turn_2 < pos_art_2);
         assert!(!html.contains("style="));
+    }
+
+    #[test]
+    fn find_iui_block_for_turn_never_falls_back_across_messages() {
+        use epsilon_proto::{
+            DaemonEvent, EntryId, EventEnvelope, EventScope, ServerFrame, SessionId,
+        };
+        use epsilon_ui_model::{SurfaceCapabilities, UiModel, UiWireInput};
+
+        let turn1_src =
+            ":::ui title=\"Turn One Card\"\n<Text value=\"Unique Turn 1 Content\" />\n:::";
+        let turn2_src =
+            ":::ui title=\"Turn Two Card\"\n<Text value=\"Unique Turn 2 Content\" />\n:::";
+
+        // Build an IuiView containing ONLY Turn 1's finalized block (`msg:m-1:b0`).
+        let mut model = UiModel::new(SurfaceCapabilities::web(), 1_700_000_000_000);
+        let sid = SessionId::from("sess-strict-iui");
+        model.state_mut().active_session_id = Some(sid.clone());
+        model
+            .state_mut()
+            .transcript
+            .push(WebTranscriptItem::AssistantTurn(AssistantTurnView {
+                id: Some(EntryId::from("m-1")),
+                thought: None,
+                text: turn1_src.to_owned(),
+                streaming: false,
+                usage: None,
+                finish_reason: Some("stop".to_owned()),
+            }));
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 1,
+                scope: EventScope::Session(sid.clone()),
+                event: DaemonEvent::TurnCompleted {
+                    session_id: sid.clone(),
+                    entry_id: EntryId::from("m-1"),
+                    usage: None,
+                },
+            })),
+        });
+        let iui = model.iui_view();
+        assert_eq!(iui.blocks.len(), 1);
+        assert_eq!(iui.blocks[0].message_id.as_deref(), Some("m-1"));
+
+        let turn1 = AssistantTurnView {
+            id: Some(EntryId::from("m-1")),
+            thought: None,
+            text: turn1_src.to_owned(),
+            streaming: false,
+            usage: None,
+            finish_reason: Some("stop".to_owned()),
+        };
+        let turn2_finalized = AssistantTurnView {
+            id: Some(EntryId::from("m-2")),
+            thought: None,
+            text: turn2_src.to_owned(),
+            streaming: false,
+            usage: None,
+            finish_reason: Some("stop".to_owned()),
+        };
+        let turn3_streaming = AssistantTurnView {
+            id: None,
+            thought: None,
+            text: turn2_src.to_owned(),
+            streaming: true,
+            usage: None,
+            finish_reason: None,
+        };
+        let turn4_idless_finalized = AssistantTurnView {
+            id: None,
+            thought: None,
+            text: turn2_src.to_owned(),
+            streaming: false,
+            usage: None,
+            finish_reason: Some("stop".to_owned()),
+        };
+
+        assert!(find_iui_block_for_turn(&iui, &turn1, Some(sid.as_str()), 0).is_some());
+        assert!(find_iui_block_for_turn(&iui, &turn2_finalized, Some(sid.as_str()), 0).is_none());
+        assert!(find_iui_block_for_turn(&iui, &turn3_streaming, Some(sid.as_str()), 0).is_none());
+        assert!(
+            find_iui_block_for_turn(&iui, &turn4_idless_finalized, Some(sid.as_str()), 0).is_none()
+        );
+
+        let mut turn2_html = String::new();
+        render_assistant_prose(&turn2_finalized, Some(sid.as_str()), &iui, &mut turn2_html);
+        assert!(
+            !turn2_html.contains("Unique Turn 1 Content"),
+            "Turn 2 MUST NEVER render Turn 1's IUI block: {turn2_html}"
+        );
+        assert!(turn2_html.contains("Turn Two Card"));
     }
 }

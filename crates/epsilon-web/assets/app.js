@@ -1680,7 +1680,7 @@
 
     // Expand Layer-5 onboarding / inbox / file-drawer dirty bits onto Web DOM regions
     if (mask & DIRTY_ONBOARDING) {
-      mask |= DIRTY_SIDEBAR | DIRTY_HEADER | DIRTY_MODAL;
+      mask |= DIRTY_SIDEBAR | DIRTY_HEADER | DIRTY_MODAL | DIRTY_COMPOSER;
     }
     if (mask & (DIRTY_INBOX | DIRTY_FILE_DRAWER)) {
       mask |= DIRTY_WORKSPACE;
@@ -2219,7 +2219,11 @@
     if (typeof wasm.has_outgoing === "function" && wasm.has_outgoing() === 0) return;
     const len = wasm.take_outgoing_json();
     const ptr = wasm.last_outgoing_ptr();
-    const requests = JSON.parse(readBuffer(ptr, len));
+    const raw = readBuffer(ptr, len);
+    if (typeof wasm.clear_last_outgoing === "function") {
+      wasm.clear_last_outgoing();
+    }
+    const requests = JSON.parse(raw);
     for (const req of requests) {
       ws.send(JSON.stringify(req));
     }
@@ -3393,6 +3397,13 @@
     }
   });
 
+  // Track the latest live-dispatched value for `<Input>` / `<Slider>` controls so the trailing
+  // browser `change` event on blur/mouseup does not double-fire `dispatchIuiControlInteraction`.
+  const lastIuiLiveValue = new Map();
+  function iuiControlKey(el) {
+    return `${el.dataset.iuiBlock || ""}\0${el.dataset.iuiNode || ""}`;
+  }
+
   // Select & checkbox changes (Model / Thinking / Board Urgent / IUI controls)
   root.addEventListener("change", (ev) => {
     const target = ev.target;
@@ -3402,9 +3413,18 @@
       const ctrl = target.dataset.iuiControl;
       if (ctrl === "toggle" || ctrl === "checkbox") {
         dispatchIuiControlInteraction(target, Boolean(target.checked));
-      } else if (ctrl === "slider" || target.type === "number") {
-        const n = Number(target.value);
-        dispatchIuiControlInteraction(target, Number.isFinite(n) ? n : 0);
+      } else if (ctrl === "slider" || ctrl === "input") {
+        const val =
+          ctrl === "slider" || target.type === "number"
+            ? (Number.isFinite(Number(target.value)) ? Number(target.value) : 0)
+            : target.value;
+        const key = iuiControlKey(target);
+        if (lastIuiLiveValue.has(key) && Object.is(lastIuiLiveValue.get(key), val)) {
+          lastIuiLiveValue.delete(key);
+          return;
+        }
+        lastIuiLiveValue.delete(key);
+        dispatchIuiControlInteraction(target, val);
       } else {
         dispatchIuiControlInteraction(target, target.value);
       }
@@ -3436,12 +3456,13 @@
       target.dataset &&
       (target.dataset.iuiControl === "slider" || target.dataset.iuiControl === "input")
     ) {
-      if (target.dataset.iuiControl === "slider" || target.type === "number") {
-        const n = Number(target.value);
-        dispatchIuiControlInteraction(target, Number.isFinite(n) ? n : 0);
-      } else {
-        dispatchIuiControlInteraction(target, target.value);
-      }
+      const val =
+        target.dataset.iuiControl === "slider" || target.type === "number"
+          ? (Number.isFinite(Number(target.value)) ? Number(target.value) : 0)
+          : target.value;
+      if (lastIuiLiveValue.size > 256) lastIuiLiveValue.clear();
+      lastIuiLiveValue.set(iuiControlKey(target), val);
+      dispatchIuiControlInteraction(target, val);
       return;
     }
     if (target.name === "prompt" && target.tagName === "TEXTAREA") {

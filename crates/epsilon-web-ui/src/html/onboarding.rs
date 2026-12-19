@@ -25,54 +25,173 @@ use crate::icons;
 use crate::markdown::escape_html_attr;
 use crate::state::{FALLBACK_MODELS, WebUiState};
 
-/// Fail-closed allowlist validator for daemon-generated ISO/IEC 18004 QR SVGs
-/// (`epsilon_proto::qr::QrCode::to_svg`).
-#[must_use]
-pub(crate) fn is_safe_qr_svg(svg: &str) -> bool {
-    let trimmed = svg.trim();
-    if trimmed.len() > 256 * 1024 || !trimmed.starts_with("<svg ") || !trimmed.ends_with("</svg>") {
+/// Strict allowlist of SVG attribute names permitted on daemon-generated ISO/IEC 18004 QR SVGs.
+const ALLOWED_QR_SVG_ATTRS: [&str; 12] = [
+    "class",
+    "xmlns",
+    "viewBox",
+    "width",
+    "height",
+    "shape-rendering",
+    "role",
+    "aria-label",
+    "fill",
+    "x",
+    "y",
+    "d",
+];
+
+fn is_safe_qr_attr_value(val: &str) -> bool {
+    if val.bytes().any(|b| {
+        b == b'<' || b == b'>' || b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+    }) {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = val.to_ascii_lowercase();
     for forbidden in [
-        "<script",
-        "<foreignobject",
-        "<iframe",
-        "<object",
-        "<embed",
-        "<style",
-        "<image",
-        "<use",
-        "<a ",
         "javascript:",
         "vbscript:",
         "data:",
-        "style=",
-        "onload=",
-        "onerror=",
-        "onclick=",
-        "onmouseover=",
-        "<?",
-        "<!",
+        "url(",
+        "expression(",
+        "&#",
     ] {
         if lower.contains(forbidden) {
             return false;
         }
     }
-    // Verify every opening tag is strictly one of `<svg`, `<rect`, `<path`, or `</svg>`.
-    let mut rest = trimmed;
-    while let Some(pos) = rest.find('<') {
-        let after = &rest[pos..];
-        let allowed = after.starts_with("<svg ")
-            || after.starts_with("<rect ")
-            || after.starts_with("<path ")
-            || after.starts_with("</svg>");
-        if !allowed {
+    true
+}
+
+fn parse_qr_svg_attrs(mut rest: &str, self_closing: bool) -> Option<&str> {
+    let mut seen_mask: u16 = 0;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if self_closing {
+            if let Some(after) = rest.strip_prefix("/>") {
+                return Some(after);
+            }
+        } else if let Some(after) = rest.strip_prefix('>') {
+            return Some(after);
+        }
+
+        // Parse strict attribute name.
+        let name_end = rest
+            .bytes()
+            .position(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':'))
+            .unwrap_or(rest.len());
+        if name_end == 0 {
+            return None;
+        }
+        let name = &rest[..name_end];
+        let attr_idx = ALLOWED_QR_SVG_ATTRS.iter().position(|&a| a == name)?;
+        let bit = 1u16 << attr_idx;
+        if (seen_mask & bit) != 0 {
+            return None;
+        }
+        seen_mask |= bit;
+        rest = &rest[name_end..];
+
+        // Allow optional ASCII whitespace around `=`.
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        rest = rest.strip_prefix('=')?;
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+
+        // Require quoted attribute value (`"..."` or `'...'`).
+        let quote = rest.as_bytes().first().copied()?;
+        if quote != b'"' && quote != b'\'' {
+            return None;
+        }
+        rest = &rest[1..];
+        let val_end = rest.bytes().position(|b| b == quote)?;
+        let val = &rest[..val_end];
+        if !is_safe_qr_attr_value(val) {
+            return None;
+        }
+        rest = &rest[val_end + 1..];
+
+        // Require whitespace before next attribute or tag terminator.
+        let valid_sep = if self_closing {
+            rest.starts_with("/>")
+                || rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_whitespace())
+        } else {
+            rest.starts_with('>')
+                || rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_whitespace())
+        };
+        if !valid_sep {
+            return None;
+        }
+    }
+}
+
+/// Fail-closed structural tag + attribute allowlist validator for daemon-generated
+/// ISO/IEC 18004 QR SVGs (`epsilon_proto::qr::QrCode::to_svg`).
+///
+/// Enforces:
+/// - Single `<svg ...>` root with matching `</svg>` at end (no nested `<svg>` or trailing markup).
+/// - Strictly self-closing `<rect .../>` and `<path .../>` children only (zero comments, CDATA,
+///   text nodes, scripts, foreignObject, image, use, animate, or style tags).
+/// - Strict attribute name allowlist (handling whitespace around `=`) and safe value validation.
+#[must_use]
+pub(crate) fn is_safe_qr_svg(svg: &str) -> bool {
+    let trimmed = svg.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 * 1024 {
+        return false;
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
+    {
+        return false;
+    }
+
+    // Must start with `<svg` followed by ASCII whitespace or `>`.
+    let Some(after_svg_tag) = trimmed.strip_prefix("<svg") else {
+        return false;
+    };
+    if !after_svg_tag
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+    {
+        return false;
+    }
+    let Some(mut rest) = parse_qr_svg_attrs(after_svg_tag, false) else {
+        return false;
+    };
+
+    // Only self-closing `<rect .../>` and `<path .../>` children allowed before closing `</svg>`.
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if rest == "</svg>" {
+            return true;
+        }
+        let child_after = if let Some(r) = rest.strip_prefix("<rect") {
+            r
+        } else if let Some(r) = rest.strip_prefix("<path") {
+            r
+        } else {
+            return false;
+        };
+        if !child_after.starts_with("/>")
+            && !child_after
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_whitespace())
+        {
             return false;
         }
-        rest = &rest[pos + 1..];
+        let Some(next) = parse_qr_svg_attrs(child_after, true) else {
+            return false;
+        };
+        rest = next;
     }
-    true
 }
 
 /// Render a calm Stage 0 offline/reconnecting banner with actionable recovery controls.
@@ -177,10 +296,10 @@ pub(crate) fn render_onboarding_panel(
             render_stage0_card(onboarding, out);
         }
         OnboardingStage::Stage1ProviderSetup => {
-            render_stage1_provider_card(state, onboarding, out);
+            render_stage1_provider_card(state, onboarding, in_modal, out);
         }
         OnboardingStage::Stage2FirstWorkspace => {
-            render_stage2_workspace_card(state, onboarding, out);
+            render_stage2_workspace_card(state, onboarding, in_modal, out);
         }
         OnboardingStage::Stage3PairAndLaunch => {
             render_stage3_pair_and_launch_card(state, onboarding, out);
@@ -193,7 +312,7 @@ pub(crate) fn render_onboarding_panel(
         out.push_str(
             r#"<details class="eps-ob-secondary-disclosure"><summary>Provider credentials &amp; default model</summary><div class="eps-ob-secondary-body">"#,
         );
-        render_stage1_provider_card(state, onboarding, out);
+        render_stage1_provider_card(state, onboarding, true, out);
         out.push_str("</div></details>");
     }
 
@@ -255,7 +374,12 @@ fn render_stage0_card(onboarding: &OnboardingView, out: &mut String) {
     out.push_str("</div></div>");
 }
 
-fn render_stage1_provider_card(state: &WebUiState, onboarding: &OnboardingView, out: &mut String) {
+fn render_stage1_provider_card(
+    state: &WebUiState,
+    onboarding: &OnboardingView,
+    in_modal: bool,
+    out: &mut String,
+) {
     let r = &onboarding.readiness;
     out.push_str(r#"<div class="eps-ob-card eps-ob-stage1">"#);
     out.push_str(
@@ -327,15 +451,18 @@ fn render_stage1_provider_card(state: &WebUiState, onboarding: &OnboardingView, 
         }
     }
 
+    let id_prefix = if in_modal { "modal" } else { "inline" };
     // Provider key entry form (STRICTLY password-masked, autocomplete="off", empty value="")
     out.push_str(
         r#"<form class="eps-modal-form eps-ob-form" data-action="onboarding-configure-provider" autocomplete="off">"#,
     );
-    out.push_str(
-        r#"<label class="eps-field" for="eps-ob-gemini-key"><span>Gemini API Key <em class="eps-muted">(GEMINI_API_KEY)</em></span><input id="eps-ob-gemini-key" type="password" name="gemini_api_key" class="eps-input" value="" autocomplete="off" spellcheck="false" placeholder="AIza…" /></label>"#,
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-ob-{id_prefix}-gemini-key"><span>Gemini API Key <em class="eps-muted">(GEMINI_API_KEY)</em></span><input id="eps-ob-{id_prefix}-gemini-key" type="password" name="gemini_api_key" class="eps-input" value="" autocomplete="off" spellcheck="false" placeholder="AIza…" /></label>"#,
     );
-    out.push_str(
-        r#"<label class="eps-field" for="eps-ob-openai-key"><span>OpenAI API Key <em class="eps-muted">(OPENAI_API_KEY, optional)</em></span><input id="eps-ob-openai-key" type="password" name="openai_api_key" class="eps-input" value="" autocomplete="off" spellcheck="false" placeholder="sk-…" /></label>"#,
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-ob-{id_prefix}-openai-key"><span>OpenAI API Key <em class="eps-muted">(OPENAI_API_KEY, optional)</em></span><input id="eps-ob-{id_prefix}-openai-key" type="password" name="openai_api_key" class="eps-input" value="" autocomplete="off" spellcheck="false" placeholder="sk-…" /></label>"#,
     );
 
     // Default model selector seeded from available_models + FALLBACK_MODELS + readiness.default_model
@@ -351,8 +478,9 @@ fn render_stage1_provider_card(state: &WebUiState, onboarding: &OnboardingView, 
     for m in FALLBACK_MODELS {
         model_choices.insert(m);
     }
-    out.push_str(
-        r#"<label class="eps-field" for="eps-ob-default-model"><span>Default Model</span><select id="eps-ob-default-model" name="default_model" class="eps-input">"#,
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-ob-{id_prefix}-default-model"><span>Default Model</span><select id="eps-ob-{id_prefix}-default-model" name="default_model" class="eps-input">"#,
     );
     for m in model_choices {
         let selected = if m == r.default_model.trim() {
@@ -387,12 +515,18 @@ fn render_stage1_provider_card(state: &WebUiState, onboarding: &OnboardingView, 
     out.push_str("</div>");
 }
 
-fn render_stage2_workspace_card(state: &WebUiState, onboarding: &OnboardingView, out: &mut String) {
+fn render_stage2_workspace_card(
+    state: &WebUiState,
+    onboarding: &OnboardingView,
+    in_modal: bool,
+    out: &mut String,
+) {
     out.push_str(r#"<div class="eps-ob-card eps-ob-stage2">"#);
     out.push_str(
         r#"<h3>Register your first project</h3><p class="eps-ob-card-desc">Point epsilon at a local git repository to unlock isolated worktrees, multi-agent swarms, and artifact drawers.</p>"#,
     );
-    render_register_project_form_inner(state, false, out);
+    let id_prefix = if in_modal { "modal" } else { "inline" };
+    render_register_project_form_inner(state, false, id_prefix, out);
 
     if !onboarding.starter_actions.is_empty() {
         out.push_str(r#"<div class="eps-ob-starters-wrap"><span class="eps-ob-starters-label">Or start right away</span><div class="eps-ob-starters">"#);
@@ -540,7 +674,12 @@ pub(crate) fn render_pairing_v3_section(
     out.push_str("</div>");
 }
 
-fn render_register_project_form_inner(state: &WebUiState, in_modal: bool, out: &mut String) {
+fn render_register_project_form_inner(
+    state: &WebUiState,
+    show_cancel: bool,
+    id_prefix: &str,
+    out: &mut String,
+) {
     let default_repo = state
         .session_meta
         .as_ref()
@@ -548,19 +687,21 @@ fn render_register_project_form_inner(state: &WebUiState, in_modal: bool, out: &
         .filter(|s| !s.is_empty())
         .unwrap_or("");
     out.push_str(r#"<form class="eps-modal-form eps-ob-form" data-action="onboarding-register-project" tabindex="0">"#);
-    out.push_str(
-        r#"<label class="eps-field" for="eps-proj-slug"><span>Project Slug</span><input id="eps-proj-slug" type="text" name="slug" class="eps-input" placeholder="e.g. epsilon" autocomplete="off" required /></label>"#,
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-proj-{id_prefix}-slug"><span>Project Slug</span><input id="eps-proj-{id_prefix}-slug" type="text" name="slug" class="eps-input" placeholder="e.g. epsilon" autocomplete="off" required /></label>"#,
     );
     let _ = write!(
         out,
-        r#"<label class="eps-field" for="eps-proj-repo"><span>Repository Path</span><input id="eps-proj-repo" type="text" name="repo_path" class="eps-input" value="{}" placeholder="/path/to/local/git/repo" autocomplete="off" required /></label>"#,
+        r#"<label class="eps-field" for="eps-proj-{id_prefix}-repo"><span>Repository Path</span><input id="eps-proj-{id_prefix}-repo" type="text" name="repo_path" class="eps-input" value="{}" placeholder="/path/to/local/git/repo" autocomplete="off" required /></label>"#,
         escape_html_attr(default_repo)
     );
-    out.push_str(
-        r#"<label class="eps-field" for="eps-proj-title"><span>Display Title <em class="eps-muted">(optional)</em></span><input id="eps-proj-title" type="text" name="title" class="eps-input" placeholder="e.g. Epsilon Core" autocomplete="off" /></label>"#,
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-proj-{id_prefix}-title"><span>Display Title <em class="eps-muted">(optional)</em></span><input id="eps-proj-{id_prefix}-title" type="text" name="title" class="eps-input" placeholder="e.g. Epsilon Core" autocomplete="off" /></label>"#,
     );
     out.push_str(r#"<div class="eps-modal-actions">"#);
-    if in_modal {
+    if show_cancel {
         out.push_str(
             r#"<button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button>"#,
         );
@@ -735,7 +876,7 @@ pub(crate) fn render_register_project_modal(
         r#"<div class="eps-modal-head"><h3 id="eps-modal-title-register-project">Register Project</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
         icons::CLOSE
     );
-    render_register_project_form_inner(state, true, out);
+    render_register_project_form_inner(state, true, "modal", out);
     out.push_str("</div></div>");
 }
 
@@ -947,15 +1088,52 @@ mod tests {
             .unwrap()
             .to_svg(2);
         assert!(is_safe_qr_svg(&valid));
-        assert!(!is_safe_qr_svg("<svg><script>alert(1)</script></svg>"));
-        assert!(!is_safe_qr_svg(
-            "<svg onload=\"alert(1)\"><rect width=\"1\" height=\"1\"/></svg>"
-        ));
-        assert!(!is_safe_qr_svg(
-            "<svg style=\"color:red\"><rect width=\"1\" height=\"1\"/></svg>"
-        ));
-        assert!(!is_safe_qr_svg(
-            "<svg><foreignObject><div>xss</div></foreignObject></svg>"
-        ));
+
+        for bad in [
+            "<svg><script>alert(1)</script></svg>",
+            "<svg onload=\"alert(1)\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg onload = \"alert(1)\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg style=\"color:red\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg style = \"color:red\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg autofocus onfocus=\"alert(1)\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg tabindex=\"0\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg><foreignObject><div>xss</div></foreignObject></svg>",
+            "<svg><image href=\"https://evil.example/x.png\"/></svg>",
+            "<svg><use xlink:href=\"#x\"/></svg>",
+            "<svg><animate attributeName=\"x\"/></svg>",
+            "<svg><style>rect{fill:red}</style></svg>",
+            "<svg><!-- comment --><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg><![CDATA[x]]><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\"/></svg><svg viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg viewBox=\"0 0 10 10\"><svg viewBox=\"0 0 1 1\"></svg></svg>",
+            "<svg class=\"url(javascript:alert(1))\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg><rect width=\"1\" height=\"1\"></rect></svg>",
+        ] {
+            assert!(
+                !is_safe_qr_svg(bad),
+                "expected malicious/invalid SVG to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn onboarding_form_ids_do_not_collide_between_inline_and_modal() {
+        let mut model = UiModel::new(SurfaceCapabilities::web(), 1_700_000_000_000);
+        model.state_mut().connection = ConnectionStatus::Connected;
+        model.state_mut().daemon_info = Some(DaemonInfoSnapshot {
+            default_model: "gemini-2.5-pro".to_owned(),
+            model_configured: false,
+            ..DaemonInfoSnapshot::default()
+        });
+        let ob = model.onboarding_view();
+        let mut inline_html = String::new();
+        let mut modal_html = String::new();
+        render_onboarding_panel(model.state(), &ob, false, &mut inline_html);
+        render_onboarding_panel(model.state(), &ob, true, &mut modal_html);
+
+        assert!(inline_html.contains(r#"id="eps-ob-inline-gemini-key""#));
+        assert!(modal_html.contains(r#"id="eps-ob-modal-gemini-key""#));
+        assert!(!inline_html.contains(r#"id="eps-ob-modal-gemini-key""#));
+        assert!(!modal_html.contains(r#"id="eps-ob-inline-gemini-key""#));
     }
 }

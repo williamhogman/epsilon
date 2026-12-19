@@ -10,13 +10,15 @@
 //! - ALL links and external image URLs pass through [`is_safe_href`] (or
 //!   [`build_safe_image_data_uri`] for allowlisted raster data URIs).
 //! - Tier-3 `<HtmlSandbox>` is default-closed with an explicit opt-in button
-//!   (`DEFAULT_HTML_SANDBOX_OPT_IN_LABEL`) and when opted-in renders strictly inside
-//!   `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" ...>` — NEVER
-//!   `allow-same-origin`.
+//!   (`DEFAULT_HTML_SANDBOX_OPT_IN_LABEL`), strictly gated on `block.html_sandbox_opted_in`,
+//!   and per ADR 0026 §3 NEVER emits `<iframe srcdoc=...>` or `allow-same-origin` (renders
+//!   a safe static viewer card with escaped HTML source disclosure + fallback summary until
+//!   isolated `preview.localhost` hosting is attached).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use epsilon_proto::artifact::parse_epsilon_uri;
 use epsilon_ui_model::{IuiBlockView, IuiView, validate_artifact_rel_path};
 use serde::Deserialize;
 
@@ -285,13 +287,19 @@ pub fn render_iui_block(block: &IuiBlockView, out: &mut String) {
                     if ui.degraded {
                         degraded_or_empty = true;
                     }
-                    render_ui_block(&block.block_id, block.streaming, ui, out);
+                    let ctx = RenderCtx {
+                        block_id: &block.block_id,
+                        html_sandbox_opted_in: block.html_sandbox_opted_in,
+                        fallback_markdown: &block.fallback_markdown,
+                    };
+                    render_ui_block(ctx, block.streaming, ui, out);
                 }
                 RenderedBlockDto::HtmlSandbox(sb) => {
                     render_html_sandbox_block(
                         &block.block_id,
                         sb.title.as_deref(),
                         &sb.html,
+                        &block.fallback_markdown,
                         &sb.interactive_opt_in_label,
                         block.html_sandbox_opted_in && sb.interactive_enabled,
                         out,
@@ -320,7 +328,14 @@ pub fn render_iui_block(block: &IuiBlockView, out: &mut String) {
     out.push_str("</div>");
 }
 
-fn render_ui_block(block_id: &str, streaming: bool, ui: &RenderedUiBlockDto, out: &mut String) {
+#[derive(Clone, Copy)]
+struct RenderCtx<'a> {
+    block_id: &'a str,
+    html_sandbox_opted_in: bool,
+    fallback_markdown: &'a str,
+}
+
+fn render_ui_block(ctx: RenderCtx<'_>, streaming: bool, ui: &RenderedUiBlockDto, out: &mut String) {
     let has_head = ui
         .title
         .as_deref()
@@ -350,7 +365,7 @@ fn render_ui_block(block_id: &str, streaming: bool, ui: &RenderedUiBlockDto, out
     }
     out.push_str(r#"<div class="eps-iui-body">"#);
     for node in &ui.nodes {
-        render_node(block_id, node, 0, out);
+        render_node(ctx, node, 0, out);
     }
     out.push_str("</div>");
 }
@@ -419,13 +434,14 @@ fn render_diagnostics_disclosure(
 }
 
 // -----------------------------------------------------------------------------
-// Tier-3 HtmlSandbox (Strict Default-Closed Opt-In, Zero allow-same-origin)
+// Tier-3 HtmlSandbox (Strict Default-Closed Opt-In, Zero srcdoc / allow-same-origin)
 // -----------------------------------------------------------------------------
 
 fn render_html_sandbox_block(
     block_id: &str,
     title: Option<&str>,
     html_src: &str,
+    fallback_markdown: &str,
     opt_in_label: &str,
     opted_in: bool,
     out: &mut String,
@@ -442,32 +458,48 @@ fn render_html_sandbox_block(
     };
 
     out.push_str(r#"<div class="eps-iui-sandbox">"#);
+    let badge_lbl = if opted_in {
+        "Static Sandbox View"
+    } else {
+        "Isolated Sandbox"
+    };
     let _ = write!(
         out,
-        r#"<div class="eps-iui-sandbox-head"><span class="eps-iui-block-title">{}</span><span class="eps-chip eps-chip-warn">Isolated Sandbox</span>"#,
+        r#"<div class="eps-iui-sandbox-head"><span class="eps-iui-block-title">{}</span><span class="eps-chip eps-chip-warn">{badge_lbl}</span>"#,
         escape_html(heading)
     );
     if opted_in {
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-btn eps-btn-xs eps-btn-ghost" data-action="iui-sandbox-opt-in" data-iui-block="{bid_attr}" data-opted-in="false">Disable Sandbox</button>"#
+            r#"<button type="button" class="eps-btn eps-btn-xs eps-btn-ghost" data-action="iui-sandbox-opt-in" data-iui-block="{bid_attr}" data-opted-in="false">Disable preview</button>"#
         );
     }
     out.push_str("</div>");
 
     if opted_in {
-        // CRITICAL SECURITY INVARIANT: strictly `sandbox="allow-scripts"` with
-        // `referrerpolicy="no-referrer"`. NEVER `allow-same-origin`!
+        // ADR 0026 §3 SECURITY INVARIANT: NEVER emit `srcdoc` or `allow-same-origin`, and
+        // never execute inline `<script>` under the parent CSP (`script-src 'self'`).
+        // Render a safe static opted-in viewer card with status note, safe fallback summary,
+        // and escaped HTML source disclosure.
+        out.push_str(r#"<div class="eps-iui-sandbox-viewer">"#);
+        out.push_str(
+            r#"<p class="eps-iui-sandbox-note">Sandboxed preview.localhost isolation required for live script execution; showing safe static view</p>"#,
+        );
+        if !fallback_markdown.trim().is_empty() {
+            out.push_str(r#"<div class="eps-iui-md">"#);
+            out.push_str(&render_markdown(fallback_markdown));
+            out.push_str("</div>");
+        }
         let _ = write!(
             out,
-            r#"<iframe class="eps-iui-sandbox-frame" sandbox="allow-scripts" referrerpolicy="no-referrer" title="{}" srcdoc="{}"></iframe>"#,
-            escape_html_attr(heading),
-            escape_html_attr(html_src)
+            r#"<details class="eps-iui-sandbox-source" open><summary>HTML source (escaped)</summary><pre class="eps-iui-code"><code>{}</code></pre></details>"#,
+            escape_html(html_src)
         );
+        out.push_str("</div>");
     } else {
         let _ = write!(
             out,
-            r#"<div class="eps-iui-sandbox-gate"><p class="eps-iui-sandbox-note">HTML sandbox execution is paused by default for safety. Scripts run inside an opaque iframe with no access to your session or origin.</p><button type="button" class="eps-btn eps-btn-primary eps-btn-sm" data-action="iui-sandbox-opt-in" data-iui-block="{bid_attr}" data-opted-in="true">{}</button></div>"#,
+            r#"<div class="eps-iui-sandbox-gate"><p class="eps-iui-sandbox-note">HTML sandbox execution is paused by default for safety. Sandboxed preview.localhost isolation is required for live script execution.</p><button type="button" class="eps-btn eps-btn-primary eps-btn-sm" data-action="iui-sandbox-opt-in" data-iui-block="{bid_attr}" data-opted-in="true">{}</button></div>"#,
             escape_html(btn_label)
         );
     }
@@ -479,7 +511,7 @@ fn render_html_sandbox_block(
 // Recursive Node & Primitive Renderer (All 27 PrimitiveKind Variants)
 // -----------------------------------------------------------------------------
 
-fn render_node(block_id: &str, node: &RenderedNodeDto, depth: usize, out: &mut String) {
+fn render_node(ctx: RenderCtx<'_>, node: &RenderedNodeDto, depth: usize, out: &mut String) {
     if depth > MAX_RENDER_DEPTH {
         out.push_str(r#"<span class="eps-muted">[depth limit]</span>"#);
         return;
@@ -507,19 +539,24 @@ fn render_node(block_id: &str, node: &RenderedNodeDto, depth: usize, out: &mut S
             children,
             ..
         } => {
-            render_element(block_id, id, *kind, props, children, depth, out);
+            render_element(ctx, id, *kind, props, children, depth, out);
         }
     }
 }
 
-fn render_children(block_id: &str, children: &[RenderedNodeDto], depth: usize, out: &mut String) {
+fn render_children(
+    ctx: RenderCtx<'_>,
+    children: &[RenderedNodeDto],
+    depth: usize,
+    out: &mut String,
+) {
     for child in children {
-        render_node(block_id, child, depth + 1, out);
+        render_node(ctx, child, depth + 1, out);
     }
 }
 
 fn render_element(
-    block_id: &str,
+    ctx: RenderCtx<'_>,
     node_id: &str,
     kind: PrimitiveKindDto,
     props: &BTreeMap<String, RenderedPropDto>,
@@ -532,7 +569,7 @@ fn render_element(
             let pad = padding_class(prop_str(props, "padding").as_deref());
             let variant = variant_class(prop_str(props, "variant").as_deref());
             let _ = write!(out, r#"<div class="eps-iui-box {pad} {variant}">"#);
-            render_children(block_id, children, depth, out);
+            render_children(ctx, children, depth, out);
             out.push_str("</div>");
         }
         PrimitiveKindDto::Stack => {
@@ -542,7 +579,7 @@ fn render_element(
             };
             let gap = gap_class(prop_str(props, "gap").as_deref());
             let _ = write!(out, r#"<div class="eps-iui-stack {dir} {gap}">"#);
-            render_children(block_id, children, depth, out);
+            render_children(ctx, children, depth, out);
             out.push_str("</div>");
         }
         PrimitiveKindDto::Row => {
@@ -554,7 +591,7 @@ fn render_element(
                 ""
             };
             let _ = write!(out, r#"<div class="eps-iui-row {gap} {align}{wrap}">"#);
-            render_children(block_id, children, depth, out);
+            render_children(ctx, children, depth, out);
             out.push_str("</div>");
         }
         PrimitiveKindDto::Grid => {
@@ -566,7 +603,7 @@ fn render_element(
                 out,
                 r#"<div class="eps-iui-grid eps-iui-grid-cols-{cols} {gap}">"#
             );
-            render_children(block_id, children, depth, out);
+            render_children(ctx, children, depth, out);
             out.push_str("</div>");
         }
         PrimitiveKindDto::Card => {
@@ -594,7 +631,7 @@ fn render_element(
                 out.push_str("</header>");
             }
             out.push_str(r#"<div class="eps-iui-card-body">"#);
-            render_children(block_id, children, depth, out);
+            render_children(ctx, children, depth, out);
             out.push_str("</div></section>");
         }
         PrimitiveKindDto::Divider => {
@@ -605,7 +642,7 @@ fn render_element(
             let _ = write!(out, r#"<hr class="eps-iui-divider {orient}" />"#);
         }
         PrimitiveKindDto::Tabs => {
-            render_tabs(block_id, props, children, depth, out);
+            render_tabs(ctx, props, children, depth, out);
         }
         PrimitiveKindDto::Collapsible => {
             let open = prop_bool(props, "open")
@@ -620,11 +657,11 @@ fn render_element(
                 r#"<details class="eps-iui-collapsible"{open_attr}><summary class="eps-iui-collapsible-summary">{}</summary><div class="eps-iui-collapsible-body">"#,
                 escape_html(&title)
             );
-            render_children(block_id, children, depth, out);
+            render_children(ctx, children, depth, out);
             out.push_str("</div></details>");
         }
         PrimitiveKindDto::Text => {
-            render_text(block_id, props, children, depth, out);
+            render_text(ctx, props, children, depth, out);
         }
         PrimitiveKindDto::Metric => {
             render_metric(props, out);
@@ -642,7 +679,7 @@ fn render_element(
             if let Some(lbl) = label {
                 out.push_str(&escape_html(&lbl));
             }
-            render_children(block_id, children, depth, out);
+            render_children(ctx, children, depth, out);
             out.push_str("</span>");
         }
         PrimitiveKindDto::Table => {
@@ -655,13 +692,13 @@ fn render_element(
             render_code(props, children, out);
         }
         PrimitiveKindDto::Tree => {
-            render_tree(props, children, block_id, depth, out);
+            render_tree(props, children, ctx, depth, out);
         }
         PrimitiveKindDto::Chart => {
             render_chart(props, out);
         }
         PrimitiveKindDto::Timeline => {
-            render_timeline(props, children, block_id, depth, out);
+            render_timeline(props, children, ctx, depth, out);
         }
         PrimitiveKindDto::FileChip => {
             render_file_chip(props, out);
@@ -670,22 +707,22 @@ fn render_element(
             render_image(props, out);
         }
         PrimitiveKindDto::Button => {
-            render_button(block_id, props, children, depth, out);
+            render_button(ctx, props, children, depth, out);
         }
         PrimitiveKindDto::Toggle => {
-            render_toggle_or_checkbox(block_id, node_id, props, true, out);
+            render_toggle_or_checkbox(ctx.block_id, node_id, props, true, out);
         }
         PrimitiveKindDto::Checkbox => {
-            render_toggle_or_checkbox(block_id, node_id, props, false, out);
+            render_toggle_or_checkbox(ctx.block_id, node_id, props, false, out);
         }
         PrimitiveKindDto::Slider => {
-            render_slider(block_id, node_id, props, out);
+            render_slider(ctx.block_id, node_id, props, out);
         }
         PrimitiveKindDto::Select => {
-            render_select(block_id, node_id, props, out);
+            render_select(ctx.block_id, node_id, props, out);
         }
         PrimitiveKindDto::Input => {
-            render_input(block_id, node_id, props, out);
+            render_input(ctx.block_id, node_id, props, out);
         }
         PrimitiveKindDto::Tier2Placeholder => {
             let title =
@@ -704,11 +741,13 @@ fn render_element(
             let html = prop_str(props, "html").unwrap_or_default();
             let opt_in_label = prop_str(props, "interactiveOptInLabel")
                 .unwrap_or_else(|| DEFAULT_HTML_SANDBOX_OPT_IN_LABEL.to_owned());
-            let opted_in = prop_bool(props, "interactiveEnabled").unwrap_or(false);
+            let opted_in = ctx.html_sandbox_opted_in
+                && prop_bool(props, "interactiveEnabled").unwrap_or(false);
             render_html_sandbox_block(
-                block_id,
+                ctx.block_id,
                 title.as_deref(),
                 &html,
+                ctx.fallback_markdown,
                 &opt_in_label,
                 opted_in,
                 out,
@@ -718,7 +757,7 @@ fn render_element(
 }
 
 fn render_text(
-    block_id: &str,
+    ctx: RenderCtx<'_>,
     props: &BTreeMap<String, RenderedPropDto>,
     children: &[RenderedNodeDto],
     depth: usize,
@@ -745,14 +784,14 @@ fn render_text(
         if let Some(t) = text_val {
             out.push_str(&escape_html(&t));
         }
-        render_children(block_id, children, depth, out);
+        render_children(ctx, children, depth, out);
         out.push_str("</a>");
     } else {
         let _ = write!(out, r#"<span class="{cls}">"#);
         if let Some(t) = text_val {
             out.push_str(&escape_html(&t));
         }
-        render_children(block_id, children, depth, out);
+        render_children(ctx, children, depth, out);
         out.push_str("</span>");
     }
 }
@@ -801,7 +840,7 @@ fn render_metric(props: &BTreeMap<String, RenderedPropDto>, out: &mut String) {
 }
 
 fn render_tabs(
-    block_id: &str,
+    ctx: RenderCtx<'_>,
     props: &BTreeMap<String, RenderedPropDto>,
     children: &[RenderedNodeDto],
     depth: usize,
@@ -820,7 +859,7 @@ fn render_tabs(
     out.push_str(r#"<div class="eps-iui-tabs">"#);
     if !items.is_empty() {
         out.push_str(r#"<div class="eps-iui-tablist" role="tablist">"#);
-        let bid_attr = escape_html_attr(block_id);
+        let bid_attr = escape_html_attr(ctx.block_id);
         for (idx, (val, lbl)) in items.iter().enumerate() {
             let is_active = if active.is_empty() {
                 idx == 0
@@ -846,7 +885,7 @@ fn render_tabs(
     }
     if !children.is_empty() {
         out.push_str(r#"<div class="eps-iui-tabpanel" role="tabpanel">"#);
-        render_children(block_id, children, depth, out);
+        render_children(ctx, children, depth, out);
         out.push_str("</div>");
     }
     out.push_str("</div>");
@@ -995,7 +1034,7 @@ fn render_code(
 fn render_tree(
     props: &BTreeMap<String, RenderedPropDto>,
     children: &[RenderedNodeDto],
-    block_id: &str,
+    ctx: RenderCtx<'_>,
     depth: usize,
     out: &mut String,
 ) {
@@ -1010,7 +1049,7 @@ fn render_tree(
     }
     for child in children {
         out.push_str(r#"<li class="eps-iui-tree-item">"#);
-        render_node(block_id, child, depth + 1, out);
+        render_node(ctx, child, depth + 1, out);
         out.push_str("</li>");
     }
     out.push_str("</ul>");
@@ -1093,7 +1132,12 @@ fn render_chart(props: &BTreeMap<String, RenderedPropDto>, out: &mut String) {
         .map(|(_, v)| *v)
         .fold(f64::NEG_INFINITY, f64::max)
         .max(1.0);
-    let span = (max_val - min_val).max(1e-6);
+    let raw_span = max_val - min_val;
+    if !raw_span.is_finite() || raw_span < 0.0 {
+        out.push_str(r#"<div class="eps-muted">Chart values out of range</div></figure>"#);
+        return;
+    }
+    let span = raw_span.max(1e-6);
 
     const W: f64 = 320.0;
     const H: f64 = 120.0;
@@ -1121,7 +1165,12 @@ fn render_chart(props: &BTreeMap<String, RenderedPropDto>, out: &mut String) {
         let slot = plot_w / n.max(1.0);
         let bar_w = (slot * 0.68).clamp(3.0, 36.0);
         for (i, (lbl, v)) in points.iter().enumerate() {
-            let norm = ((*v - min_val) / span).clamp(0.0, 1.0);
+            let diff = *v - min_val;
+            let norm = if diff.is_finite() {
+                (diff / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let bar_h = (norm * plot_h).max(2.0);
             let x = PAD_X + (i as f64) * slot + (slot - bar_w) * 0.5;
             let y = H - PAD_Y - bar_h;
@@ -1141,7 +1190,12 @@ fn render_chart(props: &BTreeMap<String, RenderedPropDto>, out: &mut String) {
             } else {
                 PAD_X + (i as f64) * (plot_w / ((n - 1) as f64))
             };
-            let norm = ((*v - min_val) / span).clamp(0.0, 1.0);
+            let diff = *v - min_val;
+            let norm = if diff.is_finite() {
+                (diff / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let y = H - PAD_Y - norm * plot_h;
             if !coords.is_empty() {
                 coords.push(' ');
@@ -1176,7 +1230,7 @@ fn render_chart(props: &BTreeMap<String, RenderedPropDto>, out: &mut String) {
 fn render_timeline(
     props: &BTreeMap<String, RenderedPropDto>,
     children: &[RenderedNodeDto],
-    block_id: &str,
+    ctx: RenderCtx<'_>,
     depth: usize,
     out: &mut String,
 ) {
@@ -1236,7 +1290,7 @@ fn render_timeline(
     }
     for ch in children {
         out.push_str(r#"<li class="eps-iui-timeline-item">"#);
-        render_node(block_id, ch, depth + 1, out);
+        render_node(ctx, ch, depth + 1, out);
         out.push_str("</li>");
     }
     out.push_str("</ol>");
@@ -1250,12 +1304,14 @@ fn render_file_chip(props: &BTreeMap<String, RenderedPropDto>, out: &mut String)
         .or_else(|| raw_uri.clone())
         .unwrap_or_else(|| "File".to_owned());
 
-    let resolved_uri = if let Some(u) = raw_uri.as_deref().filter(|u| u.starts_with("epsilon://")) {
+    let resolved_uri = if let Some(u) = raw_uri.as_deref().filter(|u| parse_epsilon_uri(u).is_ok())
+    {
         Some(u.to_owned())
     } else if let Some(p) = raw_path.as_deref() {
         validate_artifact_rel_path(p)
             .ok()
-            .map(|clean| format!("epsilon://workspace/{clean}"))
+            .map(|clean| format!("epsilon://ws/{clean}"))
+            .filter(|u| parse_epsilon_uri(u).is_ok())
     } else {
         None
     };
@@ -1287,9 +1343,13 @@ fn render_image(props: &BTreeMap<String, RenderedPropDto>, out: &mut String) {
         _ => "is-contain",
     };
 
-    let safe_src = if is_safe_href(&src) {
-        Some(src)
-    } else if let Some(rest) = src.strip_prefix("data:")
+    let trimmed = src.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let safe_src = if (lower.starts_with("https://") || lower.starts_with("http://"))
+        && is_safe_href(trimmed)
+    {
+        Some(trimmed.to_owned())
+    } else if let Some(rest) = trimmed.strip_prefix("data:")
         && let Some((mime_part, b64)) = rest.split_once(";base64,")
     {
         build_safe_image_data_uri(mime_part, b64)
@@ -1314,7 +1374,7 @@ fn render_image(props: &BTreeMap<String, RenderedPropDto>, out: &mut String) {
 }
 
 fn render_button(
-    block_id: &str,
+    ctx: RenderCtx<'_>,
     props: &BTreeMap<String, RenderedPropDto>,
     children: &[RenderedNodeDto],
     depth: usize,
@@ -1339,7 +1399,7 @@ fn render_button(
         if let Some(lbl) = label {
             out.push_str(&escape_html(&lbl));
         }
-        render_children(block_id, children, depth, out);
+        render_children(ctx, children, depth, out);
         out.push_str("</a>");
         return;
     }
@@ -1352,7 +1412,7 @@ fn render_button(
     let _ = write!(
         out,
         r#"<button type="button" class="eps-btn eps-iui-btn {variant}" data-action="iui-event" data-iui-block="{}"{dis_attr}"#,
-        escape_html_attr(block_id)
+        escape_html_attr(ctx.block_id)
     );
     if let Some(h) = handler {
         let _ = write!(out, r#" data-iui-handler="{}""#, escape_html_attr(&h));
@@ -1367,7 +1427,7 @@ fn render_button(
     if let Some(lbl) = label {
         out.push_str(&escape_html(&lbl));
     }
-    render_children(block_id, children, depth, out);
+    render_children(ctx, children, depth, out);
     out.push_str("</button>");
 }
 
@@ -1417,10 +1477,24 @@ fn render_slider(
     props: &BTreeMap<String, RenderedPropDto>,
     out: &mut String,
 ) {
-    let min = prop_f64(props, "min").unwrap_or(0.0);
-    let max = prop_f64(props, "max").unwrap_or(100.0);
-    let step = prop_f64(props, "step").filter(|s| *s > 0.0).unwrap_or(1.0);
-    let val = prop_f64(props, "value").unwrap_or(min).clamp(min, max);
+    let mut min = prop_f64(props, "min").unwrap_or(0.0);
+    let mut max = prop_f64(props, "max").unwrap_or(100.0);
+    if !min.is_finite() {
+        min = 0.0;
+    }
+    if !max.is_finite() {
+        max = 100.0;
+    }
+    if min > max {
+        std::mem::swap(&mut min, &mut max);
+    }
+    let step = prop_f64(props, "step")
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(1.0);
+    let val = prop_f64(props, "value")
+        .filter(|v| v.is_finite())
+        .unwrap_or(min)
+        .clamp(min, max);
     let disabled = prop_bool(props, "disabled").unwrap_or(false);
     let label = prop_str(props, "label").unwrap_or_default();
     let handler = prop_action(props, "onChange").or_else(|| prop_action(props, "onInput"));
@@ -1840,9 +1914,7 @@ function bump() { setCount(count + 1); }
         assert!(html.contains("eps-iui-tree"));
         assert!(html.contains("eps-iui-timeline"));
         assert!(html.contains(r#"data-action="open-file-ref""#));
-        assert!(
-            html.contains(r#"data-uri="epsilon://workspace/crates/epsilon-web-ui/src/lib.rs""#)
-        );
+        assert!(html.contains(r#"data-uri="epsilon://ws/crates/epsilon-web-ui/src/lib.rs""#));
         assert!(html.contains(r#"src="https://example.com/ok.png""#));
         assert!(
             !html.contains("style="),
@@ -1851,11 +1923,11 @@ function bump() { setCount(count + 1); }
     }
 
     #[test]
-    fn html_sandbox_defaults_closed_and_opt_in_forbids_allow_same_origin() {
+    fn html_sandbox_defaults_closed_and_opt_in_forbids_srcdoc_and_allow_same_origin() {
         let src = ":::ui html title=\"Widget\"\n<div onclick=\"x()\">Hello</div><script>alert(1)</script>\n:::";
         let mut model = model_with_iui_message("m-sb", src);
 
-        // Default-closed: NO iframe yet, explicit opt-in button present.
+        // Default-closed: NO iframe, NO srcdoc, NO allow-same-origin, explicit opt-in button present.
         let v0 = model.iui_view();
         assert_eq!(v0.blocks.len(), 1);
         let html0 = render_iui_block_html(&v0.blocks[0]);
@@ -1863,22 +1935,103 @@ function bump() { setCount(count + 1); }
         assert!(html0.contains(r#"data-action="iui-sandbox-opt-in""#));
         assert!(html0.contains(r#"data-opted-in="true""#));
         assert!(!html0.contains("<iframe"));
+        assert!(!html0.contains("srcdoc"));
         assert!(!html0.contains("allow-same-origin"));
         assert!(!html0.contains("style="));
 
-        // Explicit opt-in -> renders strictly sandbox="allow-scripts" referrerpolicy="no-referrer", NEVER allow-same-origin!
+        // Explicit opt-in -> ADR 0026 §3 safe static preview card: ZERO srcdoc, ZERO allow-same-origin,
+        // ZERO inline script execution, escaped HTML source disclosure + Disable preview button.
         let _ = model.dispatch(UiIntent::IuiSetHtmlSandboxOptIn {
             block_id: "msg:m-sb:b0".to_owned(),
             opted_in: true,
         });
         let v1 = model.iui_view();
         let html1 = render_iui_block_html(&v1.blocks[0]);
-        assert!(html1.contains(r#"<iframe class="eps-iui-sandbox-frame" sandbox="allow-scripts" referrerpolicy="no-referrer""#));
+        assert!(!html1.contains("<iframe"));
+        assert!(!html1.contains("srcdoc"));
         assert!(!html1.contains("allow-same-origin"));
         assert!(!html1.contains("<script>alert(1)</script>"));
         assert!(html1.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-        assert!(html1.contains("Disable Sandbox"));
+        assert!(html1.contains(
+            "Sandboxed preview.localhost isolation required for live script execution; showing safe static view"
+        ));
+        assert!(html1.contains("Disable preview"));
+        assert!(html1.contains(r#"data-opted-in="false""#));
         assert!(!html1.contains("style="));
+    }
+
+    #[test]
+    fn primitive_html_sandbox_never_trusts_node_prop_without_block_opt_in() {
+        let mut props = BTreeMap::new();
+        props.insert(
+            "title".to_owned(),
+            RenderedPropDto::Value(IuiValueDto::String("Injected".to_owned())),
+        );
+        props.insert(
+            "html".to_owned(),
+            RenderedPropDto::Value(IuiValueDto::String("<script>alert(1)</script>".to_owned())),
+        );
+        props.insert(
+            "interactiveEnabled".to_owned(),
+            RenderedPropDto::Value(IuiValueDto::Bool(true)),
+        );
+        let ctx_closed = RenderCtx {
+            block_id: "msg:m-gate:b0",
+            html_sandbox_opted_in: false,
+            fallback_markdown: "Safe fallback",
+        };
+        let mut html = String::new();
+        render_element(
+            ctx_closed,
+            "n-1",
+            PrimitiveKindDto::HtmlSandbox,
+            &props,
+            &[],
+            0,
+            &mut html,
+        );
+        assert!(html.contains(DEFAULT_HTML_SANDBOX_OPT_IN_LABEL));
+        assert!(!html.contains("Disable preview"));
+        assert!(!html.contains("srcdoc"));
+        assert!(!html.contains("allow-same-origin"));
+        assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn slider_min_greater_than_max_normalizes_without_panic() {
+        let src = r#":::ui title="Slider Bounds"
+<Slider label="Bounded" min={200} value={300} />
+:::"#;
+        let model = model_with_iui_message("m-slider", src);
+        let html = render_iui_block_html(&model.iui_view().blocks[0]);
+        assert!(html.contains(r#"min="100" max="200""#));
+        assert!(html.contains(r#"value="200""#));
+        assert!(!html.contains("style="));
+    }
+
+    #[test]
+    fn chart_guards_against_huge_float_overflow() {
+        let mut props = BTreeMap::new();
+        props.insert(
+            "type".to_owned(),
+            RenderedPropDto::Value(IuiValueDto::String("bar".to_owned())),
+        );
+        props.insert(
+            "title".to_owned(),
+            RenderedPropDto::Value(IuiValueDto::String("Extreme".to_owned())),
+        );
+        props.insert(
+            "data".to_owned(),
+            RenderedPropDto::Value(IuiValueDto::Array(vec![
+                IuiValueDto::Number(-1e308),
+                IuiValueDto::Number(1e308),
+            ])),
+        );
+        let mut html = String::new();
+        render_chart(&props, &mut html);
+        assert!(html.contains("Chart values out of range"));
+        assert!(!html.contains("NaN"));
+        assert!(!html.contains("inf"));
     }
 
     #[test]
@@ -1888,7 +2041,10 @@ function bump() { setCount(count + 1); }
   <Text value="<script>alert(1)</script>" href="javascript:alert(1)" />
   <Button label="Evil Link" href="javascript:alert(2)" />
   <Image src="data:image/svg+xml;base64,PHN2Zz4=" alt="bad svg" />
+  <Image src="mailto:user@example.com" alt="bad mailto" />
   <FileChip path="../../etc/passwd" label="escape" />
+  <FileChip uri="epsilon://workspace/src/lib.rs" label="wrong authority" />
+  <FileChip uri="epsilon://ws/src/lib.rs#L10" label="valid ws" />
 </Card>
 :::"#;
         let model = model_with_iui_message("m-xss", src);
@@ -1898,9 +2054,12 @@ function bump() { setCount(count + 1); }
         assert!(!html.contains("javascript:"));
         assert!(!html.contains("<img "));
         assert!(!html.contains("image/svg+xml"));
+        assert!(!html.contains("mailto:"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("Image blocked: bad svg"));
-        assert!(!html.contains(r#"data-action="open-file-ref""#));
+        assert!(html.contains("Image blocked: bad mailto"));
+        assert!(!html.contains("epsilon://workspace/"));
+        assert!(html.contains(r#"data-uri="epsilon://ws/src/lib.rs#L10""#));
         assert!(!html.contains("style="));
     }
 }
