@@ -1,38 +1,80 @@
-# Epsilon iOS Companion (`dev.epsilon.companion`)
+# Epsilon Apple Apps (macOS 14+ & iOS 17+)
 
-Native SwiftUI companion app for iOS 17+ acting as a first-class `owner_device`
-Personal Mesh peer over embedded `iroh 1.7` QUIC (`/epsilon/rpc/1`) with a thin
-`/v2` Rendezvous fallback for sleeping nodes. Strictly three calm, high-signal
-tabs (`[D72]`, `[D81]`):
+Unified SwiftPM (`Package.swift`) and XcodeGen (`project.yml`) Apple workspace
+delivering native SwiftUI surfaces for macOS and iOS with zero third-party
+Swift packages (`[D72]`, `[D81]`):
 
-1. **Inbox**: live 5-tier Attention Inbox (`[D78]`) with on-device Ed25519
-   approval signing (`[D70]`), durable snooze, swarm/agent context handoff, and
-   automatic `/v2` `SignedApprovalDecision` offline-note fallback when a node is
-   asleep.
-2. **Chat**: multi-target 60fps streaming chat defaulting to Chief of Staff and
-   switchable via the Target Picker Pill to any Swarm Board or Agent session,
-   with mid-turn `Steer now` / `Queue next` + `Stop`, collapsed `[D77]`
-   execution trace, and seamless `/v2` `PendingIntent` offline notes when asleep.
-3. **Pulse**: interactive mesh nodes (with real Direct/Relay QUIC & RTT
-   telemetry), active swarms drilling into live `SwarmTree` agent hierarchies,
-   and tappable board highlights without raw hex PeerId walls.
+- **`EpsilonShared` (iOS 17+ & macOS 14+, Swift 6)**: shared wire and Inbox
+  models, `[D72]` `Theme` design tokens, `EpsilonTransport` protocol,
+  `UnixSocketRpcClient`, `@MainActor @Observable` `EpsilonStore`, and reusable
+  multiplatform views (`SharedInboxCardComponents`, `SharedAgentTreeRow`,
+  `SharedBoardMessageRow`, `SharedStatusBadges`, `SharedToolCallCardView`).
+- **`EpsilonMac` (`dev.epsilon.macos`, macOS 14+, Swift 6)**: native SwiftUI
+  macOS desktop app (`Epsilon.app`) with split workspace navigation, 5-tier
+  Attention Inbox with keyboard triage, `⌘K` Command Palette, live
+  `MenuBarExtra` popover, and bundled `UserNotifications`, connecting directly
+  to the local daemon over `~/.epsilon/daemon.sock`.
+- **`EpsilonCompanion` (`dev.epsilon.companion`, iOS 17+)**: native iOS
+  companion app acting as a first-class `owner_device` Personal Mesh peer over
+  embedded `iroh 1.7` QUIC (`/epsilon/rpc/1`, `EpsilonMobileFFI.xcframework`)
+  with a thin `/v2` Rendezvous fallback for sleeping nodes. Strictly three calm,
+  high-signal tabs:
+  1. **Inbox**: live 5-tier Attention Inbox (`[D78]`) with on-device Ed25519
+     approval signing (`[D70]`), durable snooze, swarm/agent context handoff,
+     and automatic `/v2` `SignedApprovalDecision` offline-note fallback when a
+     node is asleep.
+  2. **Chat**: multi-target 60fps streaming chat defaulting to Chief of Staff
+     and switchable via the Target Picker Pill to any Swarm Board or Agent
+     session, with mid-turn `Steer now` / `Queue next` + `Stop`, collapsed
+     `[D77]` execution trace, and seamless `/v2` `PendingIntent` offline notes
+     when asleep.
+  3. **Pulse**: interactive mesh nodes (with real Direct/Relay QUIC & RTT
+     telemetry), active swarms drilling into live `SwarmTree` agent
+     hierarchies, and tappable board highlights without raw hex PeerId walls.
 
-Built strictly with Apple system frameworks (`SwiftUI`, `Foundation`, `Network`,
-`Security`, `AVFoundation`, `PhotosUI`, `CoreImage`, `CoreFoundation`,
-`SystemConfiguration`, `CFNetwork`, `UIKit`, `libresolv`) and zero third-party
-Swift packages.
+Built strictly with Apple system frameworks (`SwiftUI`, `Foundation`, `AppKit`,
+`UserNotifications`, `Network`, `Security`, `AVFoundation`, `PhotosUI`,
+`CoreImage`, `CoreFoundation`, `SystemConfiguration`, `CFNetwork`, `UIKit`,
+`libresolv`) and zero third-party Swift packages.
 
 ## Prerequisites (macOS)
 
-- macOS with Xcode 15+ (iOS 17 SDK)
-- Rust toolchain with Apple iOS targets:
+- macOS 14+ with Xcode 15+ (macOS 14 SDK & iOS 17 SDK)
+- For iOS builds: Rust toolchain with Apple iOS targets:
   ```bash
   rustup target add aarch64-apple-ios aarch64-apple-ios-sim
   ```
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
-  to generate `EpsilonCompanion.xcodeproj` from `project.yml`.
+  to generate the Xcode project (`EpsilonApple.xcodeproj`) from `project.yml`.
 
-## Build & Run
+## Build & Run: macOS (`Epsilon.app`)
+
+1. **Build the signed `.app` bundle**:
+   ```bash
+   ./mobile/ios/scripts/build-macos.sh
+   ```
+   This compiles `EpsilonMac` in release mode, programmatically generates
+   `AppIcon.icns`, assembles `mobile/ios/dist/Epsilon.app`, validates
+   `Info.plist`, and ad-hoc signs the bundle.
+   - Pass `--debug` for faster local iteration.
+   - Pass `--install` to copy the built bundle cleanly to
+     `~/Applications/Epsilon.app`.
+   - Launch with `open mobile/ios/dist/Epsilon.app` (or from
+     `~/Applications/Epsilon.app`).
+
+2. **Direct SwiftPM build & unit tests**:
+   ```bash
+   cd mobile/ios
+   env -u SDKROOT -u DEVELOPER_DIR swift build
+   env -u SDKROOT -u DEVELOPER_DIR swift test
+   ```
+   **Nix dev-shell hygiene**: inside a Nix shell (`nix develop` / `tools/dev`),
+   Nix exports `SDKROOT`, `DEVELOPER_DIR`, and linker overrides that conflict
+   with Apple's system Swift toolchain. Always prefix direct `swift` commands
+   with `env -u SDKROOT -u DEVELOPER_DIR` (note that `scripts/build-macos.sh`
+   strips these variables automatically).
+
+## Build & Run: iOS Companion (`EpsilonCompanion`)
 
 1. **Build the Rust FFI XCFramework**:
    ```bash
@@ -48,12 +90,12 @@ Swift packages.
    ```bash
    cd mobile/ios
    xcodegen generate
-   open EpsilonCompanion.xcodeproj
+   open EpsilonApple.xcodeproj
    ```
 
 3. **Run on iOS Simulator or Device**:
    - Select the `EpsilonCompanion` scheme and an iOS 17+ Simulator or physical
-     iPhone.
+     iPhone (or select `EpsilonMac` to run the macOS app from Xcode).
    - Press `Cmd+R` to build and run.
    - For headless generic Simulator builds
      (`xcodebuild -destination 'generic/platform=iOS Simulator'`), target
