@@ -175,6 +175,30 @@ public struct InboxTierCounts: Sendable, Codable, Hashable {
 
     public static let empty = InboxTierCounts()
 
+    public static func compute(from items: [InboxProjectionItem]) -> InboxTierCounts {
+        var needsApproval = 0
+        var questions = 0
+        var alertsAndUpdates = 0
+        var snoozed = 0
+        var resolved = 0
+        for item in items {
+            switch item.tier {
+            case .needsApproval: needsApproval += 1
+            case .questions: questions += 1
+            case .alertsAndUpdates: alertsAndUpdates += 1
+            case .snoozed: snoozed += 1
+            case .resolved: resolved += 1
+            }
+        }
+        return InboxTierCounts(
+            needsApproval: needsApproval,
+            questions: questions,
+            alertsAndUpdates: alertsAndUpdates,
+            snoozed: snoozed,
+            resolved: resolved
+        )
+    }
+
     public func count(for tab: InboxFilterTab) -> Int {
         switch tab {
         case .allOpen: return allOpen
@@ -346,12 +370,30 @@ public struct InboxProjectionItem: Sendable, Codable, Hashable, Identifiable {
         return []
     }
 
+    public var isUrgent: Bool {
+        tier == .needsApproval || tier == .questions
+    }
+
     public var displayTitle: String {
         if !title.isEmpty { return title }
         if let firstLine = summary.split(separator: "\n", omittingEmptySubsequences: true).first {
             return String(firstLine.prefix(100))
         }
         return actionTargetId
+    }
+
+    /// Canonical Attention Inbox ordering: `(tier.rank asc, updatedAtMs desc, createdAtMs desc, id asc)`.
+    public static func canonicalSort(_ lhs: InboxProjectionItem, _ rhs: InboxProjectionItem) -> Bool {
+        if lhs.tier.rank != rhs.tier.rank {
+            return lhs.tier.rank < rhs.tier.rank
+        }
+        if lhs.updatedAtMs != rhs.updatedAtMs {
+            return lhs.updatedAtMs > rhs.updatedAtMs
+        }
+        if lhs.createdAtMs != rhs.createdAtMs {
+            return lhs.createdAtMs > rhs.createdAtMs
+        }
+        return lhs.id < rhs.id
     }
 }
 
@@ -381,6 +423,17 @@ public struct InboxProjectionSnapshot: Sendable, Codable, Hashable {
         self.cursor = cursor
         self.revision = revision
     }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedItems = try c.decodeIfPresent([InboxProjectionItem].self, forKey: .items) ?? []
+        self.items = decodedItems
+        self.generatedAtMs = try c.decodeIfPresent(UInt64.self, forKey: .generatedAtMs) ?? 0
+        self.counts = try c.decodeIfPresent(InboxTierCounts.self, forKey: .counts)
+            ?? InboxTierCounts.compute(from: decodedItems)
+        self.cursor = try c.decodeIfPresent(String.self, forKey: .cursor)
+        self.revision = try c.decodeIfPresent(UInt64.self, forKey: .revision) ?? 0
+    }
 }
 
 public struct InboxRemoteNodeStatus: Sendable, Codable, Hashable, Identifiable {
@@ -397,6 +450,29 @@ public struct InboxRemoteNodeStatus: Sendable, Codable, Hashable, Identifiable {
         case ok
         case itemCount = "item_count"
         case error
+    }
+
+    public init(
+        peerId: String,
+        nodeLabel: String,
+        ok: Bool,
+        itemCount: Int = 0,
+        error: String? = nil
+    ) {
+        self.peerId = peerId
+        self.nodeLabel = nodeLabel
+        self.ok = ok
+        self.itemCount = itemCount
+        self.error = error
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.peerId = try c.decode(String.self, forKey: .peerId)
+        self.nodeLabel = try c.decodeIfPresent(String.self, forKey: .nodeLabel) ?? peerId
+        self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        self.itemCount = try c.decodeIfPresent(Int.self, forKey: .itemCount) ?? 0
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
     }
 }
 
@@ -419,5 +495,25 @@ public struct InboxListResponse: Sendable, Codable, Hashable {
         case openAlertsCount = "open_alerts_count"
         case projection
         case remoteNodes = "remote_nodes"
+    }
+
+    public init(
+        localPeerId: String? = nil,
+        localNodeLabel: String? = nil,
+        pendingCount: Int? = nil,
+        openCardsCount: Int? = nil,
+        openDecisionsCount: Int? = nil,
+        openAlertsCount: Int? = nil,
+        projection: InboxProjectionSnapshot? = nil,
+        remoteNodes: [InboxRemoteNodeStatus]? = nil
+    ) {
+        self.localPeerId = localPeerId
+        self.localNodeLabel = localNodeLabel
+        self.pendingCount = pendingCount
+        self.openCardsCount = openCardsCount
+        self.openDecisionsCount = openDecisionsCount
+        self.openAlertsCount = openAlertsCount
+        self.projection = projection
+        self.remoteNodes = remoteNodes
     }
 }

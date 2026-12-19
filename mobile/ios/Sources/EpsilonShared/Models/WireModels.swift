@@ -82,6 +82,7 @@ public struct DaemonInfo: Sendable, Codable, Hashable {
     public let rpcProtocolMin: UInt32?
     public let rpcProtocolVersion: UInt32?
     public let capabilities: [String]?
+    public let hostLabel: String?
 
     enum CodingKeys: String, CodingKey {
         case daemonVersion = "daemon_version"
@@ -106,6 +107,7 @@ public struct DaemonInfo: Sendable, Codable, Hashable {
         case rpcProtocolMin = "rpc_protocol_min"
         case rpcProtocolVersion = "rpc_protocol_version"
         case capabilities
+        case hostLabel = "host_label"
     }
 }
 
@@ -184,6 +186,23 @@ public struct UserAgentStatusResponse: Sendable, Codable, Hashable {
         case initialized
         case userAgent = "user_agent"
     }
+
+    public init(initialized: Bool, userAgent: UserAgentRecord? = nil) {
+        self.initialized = initialized
+        self.userAgent = userAgent
+    }
+}
+
+public struct UserAgentInitResponse: Sendable, Codable, Hashable {
+    public let userAgent: UserAgentRecord
+
+    enum CodingKeys: String, CodingKey {
+        case userAgent = "user_agent"
+    }
+
+    public init(userAgent: UserAgentRecord) {
+        self.userAgent = userAgent
+    }
 }
 
 // MARK: - Sessions & Chat Entries
@@ -217,10 +236,55 @@ public struct SessionSummary: Sendable, Codable, Hashable, Identifiable {
         case createdAtMs = "created_at_ms"
     }
 
+    public init(
+        sessionId: String,
+        projectKey: String? = nil,
+        workspacePath: String? = nil,
+        title: String? = nil,
+        agentName: String? = nil,
+        swarmId: String? = nil,
+        state: String? = nil,
+        model: ModelConfig? = nil,
+        entriesCount: UInt64? = nil,
+        headId: String? = nil,
+        sessionPath: String? = nil,
+        createdAtMs: UInt64? = nil
+    ) {
+        self.sessionId = sessionId
+        self.projectKey = projectKey
+        self.workspacePath = workspacePath
+        self.title = title
+        self.agentName = agentName
+        self.swarmId = swarmId
+        self.state = state
+        self.model = model
+        self.entriesCount = entriesCount
+        self.headId = headId
+        self.sessionPath = sessionPath
+        self.createdAtMs = createdAtMs
+    }
+
     public var displayTitle: String {
         if let title, !title.isEmpty { return title }
         if let agentName, !agentName.isEmpty { return agentName }
         return sessionId
+    }
+
+    public func withState(_ newState: String) -> SessionSummary {
+        SessionSummary(
+            sessionId: sessionId,
+            projectKey: projectKey,
+            workspacePath: workspacePath,
+            title: title,
+            agentName: agentName,
+            swarmId: swarmId,
+            state: newState,
+            model: model,
+            entriesCount: entriesCount,
+            headId: headId,
+            sessionPath: sessionPath,
+            createdAtMs: createdAtMs
+        )
     }
 }
 
@@ -370,6 +434,7 @@ public struct SessionOpenResponse: Sendable, Codable, Hashable {
     public let session: SessionSummary?
     public let meta: JSONValue?
     public let entries: [SessionEntry]
+    public let activeBranch: [SessionEntry]?
     public let hasMore: Bool?
     public let latestSeq: UInt64?
     public let nextBeforeId: String?
@@ -377,10 +442,50 @@ public struct SessionOpenResponse: Sendable, Codable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case session, meta, entries
+        case activeBranch = "active_branch"
         case hasMore = "has_more"
         case latestSeq = "latest_seq"
         case nextBeforeId = "next_before_id"
         case totalEntries = "total_entries"
+    }
+
+    public init(
+        session: SessionSummary? = nil,
+        meta: JSONValue? = nil,
+        entries: [SessionEntry] = [],
+        activeBranch: [SessionEntry]? = nil,
+        hasMore: Bool? = nil,
+        latestSeq: UInt64? = nil,
+        nextBeforeId: String? = nil,
+        totalEntries: UInt64? = nil
+    ) {
+        self.session = session
+        self.meta = meta
+        self.entries = entries
+        self.activeBranch = activeBranch
+        self.hasMore = hasMore
+        self.latestSeq = latestSeq
+        self.nextBeforeId = nextBeforeId
+        self.totalEntries = totalEntries
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.session = try c.decodeIfPresent(SessionSummary.self, forKey: .session)
+        self.meta = try c.decodeIfPresent(JSONValue.self, forKey: .meta)
+        self.entries = try c.decodeIfPresent([SessionEntry].self, forKey: .entries) ?? []
+        self.activeBranch = try c.decodeIfPresent([SessionEntry].self, forKey: .activeBranch)
+        self.hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore)
+        self.latestSeq = try c.decodeIfPresent(UInt64.self, forKey: .latestSeq)
+        self.nextBeforeId = try c.decodeIfPresent(String.self, forKey: .nextBeforeId)
+        self.totalEntries = try c.decodeIfPresent(UInt64.self, forKey: .totalEntries)
+    }
+
+    public var displayEntries: [SessionEntry] {
+        if let activeBranch, !activeBranch.isEmpty {
+            return activeBranch
+        }
+        return entries
     }
 }
 
@@ -472,6 +577,25 @@ public struct SwarmMember: Sendable, Codable, Hashable, Identifiable {
         let lower = state.lowercased()
         return lower == "working" || lower == "waiting" || lower == "running" || lower == "active"
     }
+
+    public func withState(_ newState: String) -> SwarmMember {
+        SwarmMember(
+            name: name,
+            sessionId: sessionId,
+            state: newState,
+            model: model,
+            workspaceMode: workspaceMode,
+            workspacePath: workspacePath,
+            branch: branch,
+            spawnedBy: spawnedBy,
+            parent: parent,
+            depth: depth,
+            lastBoardSeq: lastBoardSeq,
+            hostPeer: hostPeer,
+            ephemeral: ephemeral,
+            dispatchEpoch: dispatchEpoch
+        )
+    }
 }
 
 public struct SwarmRoster: Sendable, Codable, Hashable, Identifiable {
@@ -514,6 +638,21 @@ public struct SwarmRoster: Sendable, Codable, Hashable, Identifiable {
     public var activeMemberCount: Int {
         members.values.filter(\.isActive).count
     }
+
+    public func withMemberState(name: String, state: String) -> SwarmRoster {
+        guard let existing = members[name] else { return self }
+        var updated = members
+        updated[name] = existing.withState(state)
+        return SwarmRoster(
+            swarmId: swarmId,
+            title: title,
+            baseRepoPath: baseRepoPath,
+            project: project,
+            members: updated,
+            stallTimeoutMs: stallTimeoutMs,
+            createdAtMs: createdAtMs
+        )
+    }
 }
 
 public struct SwarmListResponse: Sendable, Codable, Hashable {
@@ -529,6 +668,18 @@ public struct SwarmStatusResponse: Sendable, Codable, Hashable {
         case roster
         case lastBoardSeq = "last_board_seq"
         case sharedCachedContent = "shared_cached_content"
+    }
+
+    public var swarm: SwarmRoster { roster }
+
+    public init(
+        roster: SwarmRoster,
+        lastBoardSeq: UInt64? = nil,
+        sharedCachedContent: String? = nil
+    ) {
+        self.roster = roster
+        self.lastBoardSeq = lastBoardSeq
+        self.sharedCachedContent = sharedCachedContent
     }
 }
 
@@ -762,6 +913,31 @@ public struct MeshGatewayNode: Sendable, Codable, Hashable, Identifiable {
         self.swarms = try c.decodeIfPresent([SwarmRoster].self, forKey: .swarms) ?? []
         self.sessions = try c.decodeIfPresent([SessionSummary].self, forKey: .sessions) ?? []
     }
+
+    public func withUpdatedSwarm(_ updated: SwarmRoster) -> MeshGatewayNode {
+        let newSwarms = swarms.map { $0.swarmId == updated.swarmId ? updated : $0 }
+        return MeshGatewayNode(
+            peerId: peerId,
+            label: label,
+            isLocal: isLocal,
+            online: online,
+            healthState: healthState,
+            trustTier: trustTier,
+            rttMs: rttMs,
+            transportPath: transportPath,
+            activeAddr: activeAddr,
+            daemonVersion: daemonVersion,
+            protocolVersion: protocolVersion,
+            certExpiresAtMs: certExpiresAtMs,
+            lastRefreshedMs: lastRefreshedMs,
+            lastError: lastError,
+            lastErrorCode: lastErrorCode,
+            capabilities: capabilities,
+            projects: projects,
+            swarms: newSwarms,
+            sessions: sessions
+        )
+    }
 }
 
 public struct MeshPeerRecord: Sendable, Codable, Hashable, Identifiable {
@@ -792,6 +968,34 @@ public struct MeshPeerRecord: Sendable, Codable, Hashable, Identifiable {
         case daemonVersion = "daemon_version"
         case protocolVersion = "protocol_version"
         case certExpiresAtMs = "cert_expires_at_ms"
+    }
+
+    public init(
+        peerId: String,
+        label: String,
+        trustTier: String? = nil,
+        healthState: String? = nil,
+        rttMs: UInt64? = nil,
+        transportPath: String? = nil,
+        activeAddr: String? = nil,
+        relayUrl: String? = nil,
+        revoked: Bool = false,
+        daemonVersion: String? = nil,
+        protocolVersion: UInt32? = nil,
+        certExpiresAtMs: UInt64? = nil
+    ) {
+        self.peerId = peerId
+        self.label = label
+        self.trustTier = trustTier
+        self.healthState = healthState
+        self.rttMs = rttMs
+        self.transportPath = transportPath
+        self.activeAddr = activeAddr
+        self.relayUrl = relayUrl
+        self.revoked = revoked
+        self.daemonVersion = daemonVersion
+        self.protocolVersion = protocolVersion
+        self.certExpiresAtMs = certExpiresAtMs
     }
 
     public init(from decoder: any Decoder) throws {
