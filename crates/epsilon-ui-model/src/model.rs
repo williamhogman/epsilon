@@ -1022,6 +1022,7 @@ impl UiModel {
                         rec.last_seen_seq = env.seq;
                     }
                     rec.active = true;
+                    let prev_live = matches!(rec.phase, PeerStreamPhase::Live { .. });
                     rec.phase = PeerStreamPhase::Live {
                         transport_path: if peer_id.is_some() {
                             TransportPath::DirectQuic
@@ -1031,6 +1032,9 @@ impl UiModel {
                         rtt_ms: None,
                         last_seen_seq: rec.last_seen_seq,
                     };
+                    if !prev_live {
+                        self.state.dirty_mask |= DIRTY_HEADER;
+                    }
                 }
 
                 let mut transport =
@@ -1526,7 +1530,20 @@ impl UiModel {
                 self.state
                     .peer_subscriptions
                     .get(&key)
-                    .map(|r| r.phase.clone())
+                    .map(|r| match &r.phase {
+                        // Normalize `last_seen_seq` in header projection so 60fps token deltas
+                        // do not invalidate CONVERSATION_HEADER on every sequence tick.
+                        PeerStreamPhase::Live {
+                            transport_path,
+                            rtt_ms,
+                            ..
+                        } => PeerStreamPhase::Live {
+                            transport_path: *transport_path,
+                            rtt_ms: *rtt_ms,
+                            last_seen_seq: 0,
+                        },
+                        other => other.clone(),
+                    })
             })
             .unwrap_or(PeerStreamPhase::Idle);
 

@@ -4677,6 +4677,7 @@ impl WebUiState {
             }
             DaemonEvent::ThoughtDelta { session_id, delta } => {
                 if self.is_active_session(&session_id) {
+                    let state_changed = self.session_state != SessionState::Streaming;
                     self.session_state = SessionState::Streaming;
                     self.push_hot_patch(
                         crate::model::UiHotPatchKind::AssistantThought,
@@ -4693,6 +4694,9 @@ impl WebUiState {
                             user_toggled: false,
                         });
                     }
+                    if state_changed {
+                        self.dirty_mask |= DIRTY_HEADER | DIRTY_COMPOSER;
+                    }
                     if self.show_trace {
                         self.bump_transcript_version();
                         self.dirty_mask |= DIRTY_STREAM_TAIL;
@@ -4701,6 +4705,7 @@ impl WebUiState {
             }
             DaemonEvent::TurnTextDelta { session_id, delta } => {
                 if self.is_active_session(&session_id) {
+                    let state_changed = self.session_state != SessionState::Streaming;
                     self.session_state = SessionState::Streaming;
                     self.push_hot_patch(
                         crate::model::UiHotPatchKind::AssistantText,
@@ -4711,6 +4716,9 @@ impl WebUiState {
                     turn.text.push_str(&delta);
                     self.bump_transcript_version();
                     self.dirty_mask |= DIRTY_STREAM_TAIL;
+                    if state_changed {
+                        self.dirty_mask |= DIRTY_HEADER | DIRTY_COMPOSER;
+                    }
                 }
             }
             DaemonEvent::TurnCompleted {
