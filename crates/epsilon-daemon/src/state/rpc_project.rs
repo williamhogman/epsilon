@@ -8,10 +8,10 @@ use epsilon_core::{
     AgentLoop, AgentLoopConfig, CoreError, CoreResult, CreateProjectRequest, DEFAULT_MESH_SCOPE_ID,
     EffectiveProjectConfig, SwarmManager, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID,
     UpdateProjectRequest, build_user_agent_system_prompt_with_projects,
-    canonicalize_or_validate_git_remote,
-    chief_of_staff_boot_snapshot, constant_time_eq, is_ed25519_peer_id_hex,
-    load_effective_project_config, resolve_cross_node_project_slug, sign_backup_snapshot,
-    sign_epoch_fence, user_agent_to_agent_record, user_agent_to_scope_node, validate_project_slug,
+    canonicalize_or_validate_git_remote, chief_of_staff_boot_snapshot, constant_time_eq,
+    is_ed25519_peer_id_hex, load_effective_project_config, resolve_cross_node_project_slug,
+    sign_backup_snapshot, sign_epoch_fence, user_agent_to_agent_record, user_agent_to_scope_node,
+    validate_project_slug,
 };
 use epsilon_proto::{
     AgentLifecycleState, EpochFenceNotice, MemberState, NodeTrustTier, PeerId, ProjectRecord,
