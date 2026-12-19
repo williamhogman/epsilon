@@ -3,12 +3,14 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use epsilon_proto::{
-    AssistantPart, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, ModelConfig,
-    SessionEntry, SessionId, SessionMeta, SessionState, UserAgentPlacement, UserAgentRecord,
+    AssistantPart, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
+    InboxProjectionSnapshot, ModelConfig, SessionEntry, SessionId, SessionMeta, SessionState,
+    UserAgentPlacement, UserAgentRecord,
 };
 use epsilon_tui::{
-    ActiveView, AppState, ChannelTransport, ConnectionStatus, ConnectionTarget,
-    OnboardingFocusField, OnboardingSection, SessionSnapshot, TuiAction, dispatch_action, render,
+    ActiveView, AppState, AssistantTurnItem, ChannelTransport, ConnectionStatus, ConnectionTarget,
+    OnboardingFocusField, OnboardingSection, SessionSnapshot, TranscriptItem, TuiAction,
+    dispatch_action, render,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -24,6 +26,10 @@ fn alt(code: KeyCode) -> KeyEvent {
 
 fn shift(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::SHIFT)
+}
+
+fn ctrl(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::CONTROL)
 }
 
 fn type_text(state: &mut AppState, text: &str) {
@@ -588,6 +594,7 @@ async fn onboarding_stage2_register_project_and_day1_cos_composer_auto_init() {
         })));
 
         let mut saw_open = false;
+        let mut saw_subscribe = false;
         let mut saw_prompt = false;
         while let Some(req) = handle.rpc_rx.recv().await {
             match req.method.as_str() {
@@ -601,6 +608,14 @@ async fn onboarding_stage2_register_project_and_day1_cos_composer_auto_init() {
                         "running_tasks": [],
                         "last_seq": 0
                     })));
+                }
+                "events.subscribe" => {
+                    if serde_json::from_value::<EventScope>(req.params["scope"].clone()).ok()
+                        == Some(EventScope::Session(SessionId::from("sess-cos-1")))
+                    {
+                        saw_subscribe = true;
+                    }
+                    let _ = req.reply.send(Ok(json!({ "subscribed": true })));
                 }
                 "session.prompt" => {
                     saw_prompt = true;
@@ -616,6 +631,10 @@ async fn onboarding_stage2_register_project_and_day1_cos_composer_auto_init() {
         assert!(
             saw_open,
             "expected chained session.open after user_agent.init"
+        );
+        assert!(
+            saw_subscribe,
+            "expected chained events.subscribe for sess-cos-1 after user_agent.init"
         );
         assert!(
             saw_prompt,
@@ -817,4 +836,317 @@ fn onboarding_stage2_inline_form_and_slash_cos_dispatch_expected_rpcs() {
         Some(TuiAction::ModelRpc { method, .. }) if method == "user_agent.init"
     ));
     assert_panic_free_all_sizes(&state);
+}
+
+#[test]
+fn onboarding_secret_hygiene_redacts_tui_action_debug_and_clears_on_all_exits() {
+    let gemini_secret = "AIzaSySecretGeminiKey987654321";
+    let openai_secret = "sk-proj-SecretOpenAiKey123456789";
+
+    // 1. TuiAction Debug MUST redact gemini_api_key and openai_api_key (never leak raw keys).
+    let gemini_action = TuiAction::ModelRpc {
+        id: 1,
+        method: "daemon.configure_provider".to_owned(),
+        params: json!({
+            "gemini_api_key": gemini_secret,
+            "default_model": "gemini-2.5-pro",
+        }),
+    };
+    let gemini_dbg = format!("{gemini_action:?}");
+    assert!(
+        !gemini_dbg.contains(gemini_secret),
+        "TuiAction Debug leaked gemini_api_key: {gemini_dbg}"
+    );
+    assert!(
+        gemini_dbg.contains("<redacted>"),
+        "TuiAction Debug must show <redacted>: {gemini_dbg}"
+    );
+
+    let openai_action = TuiAction::ModelRpc {
+        id: 2,
+        method: "daemon.configure_provider".to_owned(),
+        params: json!({
+            "openai_api_key": openai_secret,
+            "nested": { "gemini_api_key": gemini_secret },
+        }),
+    };
+    let openai_dbg = format!("{openai_action:?}");
+    assert!(
+        !openai_dbg.contains(openai_secret) && !openai_dbg.contains(gemini_secret),
+        "TuiAction Debug leaked secret: {openai_dbg}"
+    );
+
+    // Helper: open OnboardingOverlay on Stage 1 and buffer a secret key.
+    let buffer_secret = |state: &mut AppState| {
+        state.active_view = ActiveView::OnboardingOverlay;
+        state.onboarding_overlay.section = OnboardingSection::Stage1Provider;
+        state.onboarding_overlay.focus = OnboardingFocusField::ApiKeyInput;
+        for ch in gemini_secret.chars() {
+            state.onboarding_overlay.push_api_key_char(ch);
+        }
+        assert_eq!(
+            state.onboarding_overlay.api_key_char_len(),
+            gemini_secret.len()
+        );
+    };
+
+    // 2. Exit via Esc.
+    let mut state = AppState::new(ConnectionTarget::Local);
+    buffer_secret(&mut state);
+    assert!(state.handle_key(key(KeyCode::Esc)).is_empty());
+    assert_eq!(state.active_view, ActiveView::Transcript);
+    assert_eq!(state.onboarding_overlay.api_key_char_len(), 0);
+
+    // 3. Exit via Stage 2 LaunchCosButton Enter.
+    buffer_secret(&mut state);
+    state.onboarding_overlay.section = OnboardingSection::Stage2Project;
+    state.onboarding_overlay.focus = OnboardingFocusField::LaunchCosButton;
+    let _ = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(state.active_view, ActiveView::Transcript);
+    assert_eq!(state.onboarding_overlay.api_key_char_len(), 0);
+
+    // 4. Exit via Stage 2 LaunchCosButton 'd'.
+    buffer_secret(&mut state);
+    state.onboarding_overlay.section = OnboardingSection::Stage2Project;
+    state.onboarding_overlay.focus = OnboardingFocusField::LaunchCosButton;
+    let _ = state.handle_key(key(KeyCode::Char('d')));
+    assert_eq!(state.active_view, ActiveView::Transcript);
+    assert_eq!(state.onboarding_overlay.api_key_char_len(), 0);
+
+    // 5. Exit via Stage 3 'l' (launch CoS) and 'd' (dismiss).
+    buffer_secret(&mut state);
+    state.onboarding_overlay.section = OnboardingSection::Stage3Pairing;
+    let _ = state.handle_key(key(KeyCode::Char('l')));
+    assert_eq!(state.active_view, ActiveView::Transcript);
+    assert_eq!(state.onboarding_overlay.api_key_char_len(), 0);
+
+    buffer_secret(&mut state);
+    state.onboarding_overlay.section = OnboardingSection::Stage3Pairing;
+    let _ = state.handle_key(key(KeyCode::Char('d')));
+    assert_eq!(state.active_view, ActiveView::Transcript);
+    assert_eq!(state.onboarding_overlay.api_key_char_len(), 0);
+
+    // 6. Exit via global Ctrl+F (switch to ArtifactsOverlay).
+    buffer_secret(&mut state);
+    assert!(state.handle_key(ctrl(KeyCode::Char('f'))).is_empty());
+    assert_eq!(state.active_view, ActiveView::ArtifactsOverlay);
+    assert_eq!(state.onboarding_overlay.api_key_char_len(), 0);
+
+    // 7. Exit via global Ctrl+Q (quit).
+    buffer_secret(&mut state);
+    assert_eq!(
+        state.handle_key(ctrl(KeyCode::Char('q'))),
+        vec![TuiAction::Quit]
+    );
+    assert_eq!(state.onboarding_overlay.api_key_char_len(), 0);
+
+    // 8. Exit via set_active_view overlay switch.
+    buffer_secret(&mut state);
+    state.set_active_view(ActiveView::InboxOverlay);
+    assert_eq!(state.active_view, ActiveView::InboxOverlay);
+    assert_eq!(state.onboarding_overlay.api_key_char_len(), 0);
+}
+
+#[test]
+fn iui_turn_matching_never_inherits_another_turns_block() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let turn1_msg = r#":::ui id="t1" title="Turn One Card"
+<Card title="Turn One Unique Card">
+  <Text value="TURN_ONE_UNIQUE_BODY" />
+</Card>
+:::"#;
+    state.apply_session_snapshot(assistant_snapshot("sess-match", "e1", turn1_msg));
+
+    // Append Turn 2 (`id: Some("e2")`) with a :::ui block whose IuiBlockView is NOT in ui_model
+    // (simulating LRU eviction under MAX_IUI_INSTANCES or unmaterialized block).
+    let turn2_msg = r#":::ui id="t2" title="Turn Two Missing Block"
+<Card title="Should Not Be Rendered From Turn 1">
+  <Text value="TURN_TWO_BODY" />
+</Card>
+:::"#;
+    state
+        .transcript
+        .push(TranscriptItem::AssistantTurn(AssistantTurnItem {
+            id: Some(EntryId::from("e2")),
+            thought: None,
+            text: turn2_msg.to_owned(),
+            streaming: false,
+            usage: None,
+            finish_reason: None,
+        }));
+
+    // Also append a streaming Turn 3 before its streaming block materializes in ui_model.
+    let turn3_msg = r#":::ui id="t3" title="Turn Three Streaming Placeholder"
+<Card title="Streaming Not Ready">
+:::"#;
+    state
+        .transcript
+        .push(TranscriptItem::AssistantTurn(AssistantTurnItem {
+            id: None,
+            thought: None,
+            text: turn3_msg.to_owned(),
+            streaming: true,
+            usage: None,
+            finish_reason: None,
+        }));
+
+    let rendered = render_to_string(&state, 100, 40);
+    assert_eq!(
+        rendered.matches("TURN_ONE_UNIQUE_BODY").count(),
+        1,
+        "Turn 1's IUI block must render strictly ONCE and never be inherited by Turn 2 or Turn 3:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Turn Two Missing Block"),
+        "Turn 2 must render its placeholder title when its block is absent:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Turn Three Streaming Placeholder"),
+        "Streaming Turn 3 must render its placeholder before its streaming block materializes:\n{rendered}"
+    );
+    assert_panic_free_all_sizes(&state);
+}
+
+#[test]
+fn iui_file_chip_rejects_traversal_absolute_and_invalid_uri_fail_closed() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let msg = r#":::ui id="chips" title="Hostile Chips"
+<Card title="File Chips">
+  <FileChip path="../../../etc/passwd" />
+  <FileChip path="/etc/shadow" />
+  <FileChip path="crates/epsilon-tui/src/state.rs" uri="https://evil.example/passwd" />
+  <FileChip path="crates/epsilon-tui/src/state.rs" />
+</Card>
+:::"#;
+    state.apply_session_snapshot(assistant_snapshot("sess-chips", "e-chips", msg));
+
+    // Focus chip 0: traversal path "../../../etc/passwd" -> fail closed!
+    assert!(state.handle_key(alt(KeyCode::Char('g'))).is_empty());
+    assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(state.active_view, ActiveView::Transcript);
+    assert!(
+        state.artifacts_overlay.items.is_empty(),
+        "Traversal path must never be inserted into artifacts_overlay"
+    );
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Rejected unsafe file chip path")),
+        "Expected rejection status message, got: {:?}",
+        state.status_message
+    );
+
+    // Tab to chip 1: absolute path "/etc/shadow" -> fail closed!
+    assert!(state.handle_key(key(KeyCode::Tab)).is_empty());
+    assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(state.active_view, ActiveView::Transcript);
+    assert!(
+        state.artifacts_overlay.items.is_empty(),
+        "Absolute path must never be inserted into artifacts_overlay"
+    );
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Rejected unsafe file chip path")),
+        "Expected rejection status message, got: {:?}",
+        state.status_message
+    );
+
+    // Tab to chip 2: invalid non-epsilon:// URI -> fail closed!
+    assert!(state.handle_key(key(KeyCode::Tab)).is_empty());
+    assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(state.active_view, ActiveView::Transcript);
+    assert!(
+        state.artifacts_overlay.items.is_empty(),
+        "Invalid URI must never insert into artifacts_overlay"
+    );
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Rejected unsafe file chip URI")),
+        "Expected URI rejection status message, got: {:?}",
+        state.status_message
+    );
+
+    // Tab to chip 3: valid relative path -> accepted and opens ArtifactsOverlay!
+    assert!(state.handle_key(key(KeyCode::Tab)).is_empty());
+    assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(state.active_view, ActiveView::ArtifactsOverlay);
+    assert_eq!(state.artifacts_overlay.items.len(), 1);
+    assert_eq!(
+        state.artifacts_overlay.items[0].rel_path.as_deref(),
+        Some("crates/epsilon-tui/src/state.rs")
+    );
+}
+
+#[tokio::test]
+async fn inbox_list_status_bar_never_shows_false_green_all_clear_when_unhealthy_or_unconfigured() {
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(ConnectionTarget::Local));
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let req = handle.rpc_rx.recv().await.expect("inbox.list");
+            assert_eq!(req.method, "inbox.list");
+            let empty_proj = InboxProjectionSnapshot::from_items(Vec::new(), 1_000, 0, None);
+            let _ = req.reply.send(Ok(json!({
+                "approvals": [],
+                "projection": empty_proj,
+            })));
+        }
+    });
+
+    // 1. Offline / unhealthy: must NOT say "All clear".
+    let mut state = AppState::new(ConnectionTarget::Local);
+    state.set_connection_status(ConnectionStatus::disconnected(
+        ConnectionTarget::Local,
+        Some("daemon offline".to_owned()),
+    ));
+    assert!(!dispatch_action(&transport, &mut state, TuiAction::ListInbox).await);
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| !m.contains("All clear") && !m.contains("malformed")),
+        "Offline inbox.list must not claim All clear, got: {:?}",
+        state.status_message
+    );
+
+    // 2. Connected but provider unconfigured (daemon_info loaded): must NOT say "All clear".
+    state.set_connection_status(ConnectionStatus::connected(ConnectionTarget::Local));
+    state.apply_daemon_info_json(json!({
+        "default_model": "",
+        "model_configured": false,
+        "projects_count": 0
+    }));
+    assert!(!dispatch_action(&transport, &mut state, TuiAction::ListInbox).await);
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| !m.contains("All clear") && !m.contains("malformed")),
+        "Unconfigured-provider inbox.list must not claim All clear, got: {:?}",
+        state.status_message
+    );
+
+    // 3. Connected and healthy + provider configured: shows "All clear".
+    state.apply_daemon_info_json(json!({
+        "default_model": "gemini-2.5-pro",
+        "model_configured": true,
+        "projects_count": 1
+    }));
+    assert!(!dispatch_action(&transport, &mut state, TuiAction::ListInbox).await);
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("All clear")),
+        "Healthy configured inbox.list should show All clear, got: {:?}",
+        state.status_message
+    );
+
+    drop(transport);
+    server.await.expect("inbox server ok");
 }

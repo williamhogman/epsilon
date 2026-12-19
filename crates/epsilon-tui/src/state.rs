@@ -274,7 +274,7 @@ pub enum ExternalArtifactTool {
 }
 
 /// Typed user-intent actions returned by [`AppState::handle_key`] for deterministic testing.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum TuiAction {
     SendPrompt {
         session_id: Option<SessionId>,
@@ -424,9 +424,300 @@ pub enum TuiAction {
         method: String,
         params: Value,
     },
+    /// Subscribe to sequenced daemon events for `scope` resuming after `after_seq`.
+    SubscribeEvents {
+        scope: EventScope,
+        after_seq: u64,
+    },
+    /// Unsubscribe from sequenced daemon events for `scope`.
+    UnsubscribeEvents {
+        scope: EventScope,
+    },
     /// Refresh `daemon.info` readiness snapshot into `ui_model`.
     FetchDaemonInfo,
     Quit,
+}
+
+fn redact_sensitive_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if matches!(k.as_str(), "gemini_api_key" | "openai_api_key") {
+                    out.insert(k.clone(), Value::String("<redacted>".to_owned()));
+                } else {
+                    out.insert(k.clone(), redact_sensitive_json(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_sensitive_json).collect()),
+        other => other.clone(),
+    }
+}
+
+impl std::fmt::Debug for TuiAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SendPrompt {
+                session_id,
+                mode,
+                text,
+            } => f
+                .debug_struct("SendPrompt")
+                .field("session_id", session_id)
+                .field("mode", mode)
+                .field("text", text)
+                .finish(),
+            Self::Cancel { session_id } => f
+                .debug_struct("Cancel")
+                .field("session_id", session_id)
+                .finish(),
+            Self::SwitchBranch {
+                session_id,
+                target_entry_id,
+            } => f
+                .debug_struct("SwitchBranch")
+                .field("session_id", session_id)
+                .field("target_entry_id", target_entry_id)
+                .finish(),
+            Self::Compact { session_id, focus } => f
+                .debug_struct("Compact")
+                .field("session_id", session_id)
+                .field("focus", focus)
+                .finish(),
+            Self::SetModel { session_id, model } => f
+                .debug_struct("SetModel")
+                .field("session_id", session_id)
+                .field("model", model)
+                .finish(),
+            Self::ListModels => f.write_str("ListModels"),
+            Self::ListProjects => f.write_str("ListProjects"),
+            Self::GetProject { slug } => f.debug_struct("GetProject").field("slug", slug).finish(),
+            Self::UserAgentStatus { open } => f
+                .debug_struct("UserAgentStatus")
+                .field("open", open)
+                .finish(),
+            Self::SwitchSession { session_id } => f
+                .debug_struct("SwitchSession")
+                .field("session_id", session_id)
+                .finish(),
+            Self::OpenTree { session_id } => f
+                .debug_struct("OpenTree")
+                .field("session_id", session_id)
+                .finish(),
+            Self::OpenSwarm { swarm_id } => f
+                .debug_struct("OpenSwarm")
+                .field("swarm_id", swarm_id)
+                .finish(),
+            Self::OpenSessions => f.write_str("OpenSessions"),
+            Self::PostBoard { swarm_id, body } => f
+                .debug_struct("PostBoard")
+                .field("swarm_id", swarm_id)
+                .field("body", body)
+                .finish(),
+            Self::RefreshGateway { refresh_remote } => f
+                .debug_struct("RefreshGateway")
+                .field("refresh_remote", refresh_remote)
+                .finish(),
+            Self::ListInbox => f.write_str("ListInbox"),
+            Self::ApproveInbox {
+                approval_id,
+                for_swarm,
+                peer_id,
+            } => f
+                .debug_struct("ApproveInbox")
+                .field("approval_id", approval_id)
+                .field("for_swarm", for_swarm)
+                .field("peer_id", peer_id)
+                .finish(),
+            Self::DenyInbox {
+                approval_id,
+                reason,
+                peer_id,
+            } => f
+                .debug_struct("DenyInbox")
+                .field("approval_id", approval_id)
+                .field("reason", reason)
+                .field("peer_id", peer_id)
+                .finish(),
+            Self::PromoteSession {
+                session_id,
+                swarm_id,
+                project,
+            } => f
+                .debug_struct("PromoteSession")
+                .field("session_id", session_id)
+                .field("swarm_id", swarm_id)
+                .field("project", project)
+                .finish(),
+            Self::ListAgents {
+                kind,
+                swarm_id,
+                project,
+            } => f
+                .debug_struct("ListAgents")
+                .field("kind", kind)
+                .field("swarm_id", swarm_id)
+                .field("project", project)
+                .finish(),
+            Self::GetAgent { agent_id } => f
+                .debug_struct("GetAgent")
+                .field("agent_id", agent_id)
+                .finish(),
+            Self::AgentTree { swarm_id } => f
+                .debug_struct("AgentTree")
+                .field("swarm_id", swarm_id)
+                .finish(),
+            Self::SpawnAgent {
+                name,
+                kind,
+                swarm_id,
+                project,
+                workspace_mode,
+                skills,
+                model,
+                pin,
+                brief,
+                persistent,
+            } => f
+                .debug_struct("SpawnAgent")
+                .field("name", name)
+                .field("kind", kind)
+                .field("swarm_id", swarm_id)
+                .field("project", project)
+                .field("workspace_mode", workspace_mode)
+                .field("skills", skills)
+                .field("model", model)
+                .field("pin", pin)
+                .field("brief", brief)
+                .field("persistent", persistent)
+                .finish(),
+            Self::ListCards {
+                swarm_id,
+                open_only,
+            } => f
+                .debug_struct("ListCards")
+                .field("swarm_id", swarm_id)
+                .field("open_only", open_only)
+                .finish(),
+            Self::ShowCard { card_id, swarm_id } => f
+                .debug_struct("ShowCard")
+                .field("card_id", card_id)
+                .field("swarm_id", swarm_id)
+                .finish(),
+            Self::AskCard {
+                swarm_id,
+                prompt,
+                choices,
+                to,
+            } => f
+                .debug_struct("AskCard")
+                .field("swarm_id", swarm_id)
+                .field("prompt", prompt)
+                .field("choices", choices)
+                .field("to", to)
+                .finish(),
+            Self::RespondCard {
+                card_id,
+                swarm_id,
+                text,
+                selected_choices,
+                action,
+            } => f
+                .debug_struct("RespondCard")
+                .field("card_id", card_id)
+                .field("swarm_id", swarm_id)
+                .field("text", text)
+                .field("selected_choices", selected_choices)
+                .field("action", action)
+                .finish(),
+            Self::RespondInbox {
+                card_id,
+                swarm_id,
+                peer_id,
+                selected_choice,
+                answer,
+                action,
+                body,
+                from,
+                delegated_by,
+            } => f
+                .debug_struct("RespondInbox")
+                .field("card_id", card_id)
+                .field("swarm_id", swarm_id)
+                .field("peer_id", peer_id)
+                .field("selected_choice", selected_choice)
+                .field("answer", answer)
+                .field("action", action)
+                .field("body", body)
+                .field("from", from)
+                .field("delegated_by", delegated_by)
+                .finish(),
+            Self::TriageInbox {
+                card_id,
+                snoozed_until_ms,
+                wake_on_activity,
+                peer_id,
+            } => f
+                .debug_struct("TriageInbox")
+                .field("card_id", card_id)
+                .field("snoozed_until_ms", snoozed_until_ms)
+                .field("wake_on_activity", wake_on_activity)
+                .field("peer_id", peer_id)
+                .finish(),
+            Self::ListBoardThreads {
+                swarm_id,
+                open_only,
+            } => f
+                .debug_struct("ListBoardThreads")
+                .field("swarm_id", swarm_id)
+                .field("open_only", open_only)
+                .finish(),
+            Self::ListBoardEntries {
+                swarm_id,
+                thread_id,
+                open_only,
+            } => f
+                .debug_struct("ListBoardEntries")
+                .field("swarm_id", swarm_id)
+                .field("thread_id", thread_id)
+                .field("open_only", open_only)
+                .finish(),
+            Self::CopyText { text, label } => f
+                .debug_struct("CopyText")
+                .field("text", text)
+                .field("label", label)
+                .finish(),
+            Self::OpenArtifactExternal {
+                item,
+                tool,
+                read_only,
+            } => f
+                .debug_struct("OpenArtifactExternal")
+                .field("item", item)
+                .field("tool", tool)
+                .field("read_only", read_only)
+                .finish(),
+            Self::ModelRpc { id, method, params } => f
+                .debug_struct("ModelRpc")
+                .field("id", id)
+                .field("method", method)
+                .field("params", &redact_sensitive_json(params))
+                .finish(),
+            Self::SubscribeEvents { scope, after_seq } => f
+                .debug_struct("SubscribeEvents")
+                .field("scope", scope)
+                .field("after_seq", after_seq)
+                .finish(),
+            Self::UnsubscribeEvents { scope } => f
+                .debug_struct("UnsubscribeEvents")
+                .field("scope", scope)
+                .finish(),
+            Self::FetchDaemonInfo => f.write_str("FetchDaemonInfo"),
+            Self::Quit => f.write_str("Quit"),
+        }
+    }
 }
 
 /// UTF-8-safe multi-line composer buffer with cursor navigation.
@@ -1339,7 +1630,7 @@ pub struct OnboardingOverlayState {
     pub section: OnboardingSection,
     pub focus: OnboardingFocusField,
     pub provider: OnboardingProviderChoice,
-    api_key_input: String,
+    api_key_input: Vec<char>,
     pub default_model_input: String,
     pub project_slug_input: String,
     pub project_path_input: String,
@@ -1363,10 +1654,16 @@ impl std::fmt::Debug for OnboardingOverlayState {
     }
 }
 
+impl Drop for OnboardingOverlayState {
+    fn drop(&mut self) {
+        self.clear_sensitive();
+    }
+}
+
 impl OnboardingOverlayState {
     #[must_use]
     pub fn api_key_char_len(&self) -> usize {
-        self.api_key_input.chars().count()
+        self.api_key_input.len()
     }
 
     pub fn push_api_key_char(&mut self, c: char) {
@@ -1374,15 +1671,32 @@ impl OnboardingOverlayState {
     }
 
     pub fn pop_api_key_char(&mut self) {
+        if let Some(last) = self.api_key_input.last_mut() {
+            *last = '\0';
+            std::hint::black_box(last as *mut char);
+        }
         self.api_key_input.pop();
     }
 
     pub fn clear_sensitive(&mut self) {
+        self.api_key_input.fill('\0');
+        std::hint::black_box(self.api_key_input.as_slice());
         self.api_key_input.clear();
     }
 
     fn take_api_key(&mut self) -> String {
-        std::mem::take(&mut self.api_key_input)
+        let slice = self.api_key_input.as_slice();
+        let start = slice
+            .iter()
+            .position(|c| !c.is_whitespace())
+            .unwrap_or(slice.len());
+        let end = slice
+            .iter()
+            .rposition(|c| !c.is_whitespace())
+            .map_or(start, |idx| idx + 1);
+        let out: String = slice[start..end].iter().copied().collect();
+        self.clear_sensitive();
+        out
     }
 
     #[must_use]
@@ -2898,6 +3212,7 @@ impl AppState {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
         {
+            self.onboarding_overlay.clear_sensitive();
             return vec![TuiAction::Quit];
         }
 
@@ -2906,11 +3221,11 @@ impl AppState {
             && matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F'))
         {
             if self.active_view == ActiveView::ArtifactsOverlay {
-                self.active_view = ActiveView::Transcript;
+                self.set_active_view(ActiveView::Transcript);
             } else {
                 self.sync_artifacts_from_sources();
                 self.artifacts_overlay.status_message = None;
-                self.active_view = ActiveView::ArtifactsOverlay;
+                self.set_active_view(ActiveView::ArtifactsOverlay);
             }
             return Vec::new();
         }
@@ -5442,7 +5757,7 @@ impl AppState {
             && self.ui_model.state().artifact_drawer.open
         {
             self.sync_artifacts_from_sources();
-            self.active_view = ActiveView::ArtifactsOverlay;
+            self.set_active_view(ActiveView::ArtifactsOverlay);
         }
         if let Some(banner) = self.ui_model.state().status_banner.clone() {
             self.set_status_message(banner.clone());
@@ -5459,6 +5774,14 @@ impl AppState {
                 } => {
                     actions.push(TuiAction::ModelRpc { id, method, params });
                 }
+                UiEffect::SubscribeEvents {
+                    scope, after_seq, ..
+                } => {
+                    actions.push(TuiAction::SubscribeEvents { scope, after_seq });
+                }
+                UiEffect::UnsubscribeEvents { scope, .. } => {
+                    actions.push(TuiAction::UnsubscribeEvents { scope });
+                }
                 UiEffect::CopyToClipboard { text } => {
                     actions.push(TuiAction::CopyText {
                         text,
@@ -5467,12 +5790,30 @@ impl AppState {
                 }
                 UiEffect::RequestFilePreview { .. } => {
                     self.sync_artifacts_from_sources();
-                    self.active_view = ActiveView::ArtifactsOverlay;
+                    self.set_active_view(ActiveView::ArtifactsOverlay);
                 }
                 _ => {}
             }
         }
         actions
+    }
+
+    /// Transition `active_view` to `next`, always clearing sensitive onboarding inputs
+    /// whenever leaving [`ActiveView::OnboardingOverlay`] (`[D59]`).
+    pub fn set_active_view(&mut self, next: ActiveView) {
+        if self.active_view == ActiveView::OnboardingOverlay
+            && next != ActiveView::OnboardingOverlay
+        {
+            self.onboarding_overlay.clear_sensitive();
+        }
+        self.active_view = next;
+    }
+
+    /// Close [`ActiveView::OnboardingOverlay`] back to [`ActiveView::Transcript`], always
+    /// zeroing and clearing any sensitive onboarding credentials (`[D59]`).
+    fn close_onboarding_overlay(&mut self) {
+        self.onboarding_overlay.clear_sensitive();
+        self.active_view = ActiveView::Transcript;
     }
 
     /// Resolve the active onboarding tab from `onboarding_overlay.section` and `onboarding.stage`.
@@ -5836,8 +6177,33 @@ impl AppState {
     }
 
     fn open_iui_file_chip(&mut self, path: Option<&str>, uri: Option<&str>) {
+        let validated_uri = match uri {
+            Some(raw_uri) => match parse_epsilon_uri(raw_uri) {
+                Ok(_) => Some(raw_uri),
+                Err(reason) => {
+                    self.set_status_message(format!("Rejected unsafe file chip URI: {reason}"));
+                    return;
+                }
+            },
+            None => None,
+        };
+        let validated_path = match path {
+            Some(raw_path) => match validate_artifact_rel_path(raw_path) {
+                Ok(clean) => Some(clean),
+                Err(reason) => {
+                    self.set_status_message(format!("Rejected unsafe file chip path: {reason}"));
+                    return;
+                }
+            },
+            None => None,
+        };
+        if validated_uri.is_none() && validated_path.is_none() {
+            self.set_status_message("Rejected file chip: missing path and URI");
+            return;
+        }
+
         self.sync_artifacts_from_sources();
-        if let Some(target) = uri.or(path)
+        if let Some(target) = validated_uri.or(validated_path.as_deref())
             && let Some(pos) = self.artifacts_overlay.items.iter().position(|item| {
                 item.uri == target
                     || item.filename == target
@@ -5846,22 +6212,23 @@ impl AppState {
             })
         {
             self.artifacts_overlay.selected = pos;
-        } else if let Some(target_path) = path {
+        } else if let Some(target_path) = validated_path {
             let next_idx = self.artifacts_overlay.items.len() + 1;
             let filename = target_path
                 .rsplit('/')
                 .next()
                 .filter(|s| !s.is_empty())
-                .unwrap_or(target_path)
+                .unwrap_or(&target_path)
                 .to_owned();
+            let resolved_uri = validated_uri
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("epsilon://workspace/local/{target_path}"));
             self.artifacts_overlay.items.push(TuiArtifactItem {
                 index: next_idx,
-                uri: uri
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("epsilon://workspace/local/{target_path}")),
+                uri: resolved_uri,
                 title: filename.clone(),
                 filename,
-                rel_path: Some(target_path.to_owned()),
+                rel_path: Some(target_path),
                 media_type: "text/plain".to_owned(),
                 size_bytes: None,
                 line_start: None,
@@ -5877,7 +6244,7 @@ impl AppState {
             self.artifacts_overlay.selected = self.artifacts_overlay.items.len() - 1;
         }
         self.iui_focus.exit();
-        self.active_view = ActiveView::ArtifactsOverlay;
+        self.set_active_view(ActiveView::ArtifactsOverlay);
     }
 
     fn handle_onboarding_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
@@ -5893,8 +6260,7 @@ impl AppState {
 
         // Esc always closes the onboarding overlay cleanly and clears any buffered API key.
         if key.code == KeyCode::Esc {
-            self.onboarding_overlay.clear_sensitive();
-            self.active_view = ActiveView::Transcript;
+            self.close_onboarding_overlay();
             return Vec::new();
         }
 
@@ -5953,8 +6319,7 @@ impl AppState {
                     actions
                 }
                 KeyCode::Char('d') => {
-                    self.onboarding_overlay.clear_sensitive();
-                    self.active_view = ActiveView::Transcript;
+                    self.close_onboarding_overlay();
                     self.dispatch_ui_intent(UiIntent::DismissOnboarding)
                 }
                 _ => Vec::new(),
@@ -6006,8 +6371,7 @@ impl AppState {
                         self.dispatch_ui_intent(UiIntent::ReloadDaemonConfig)
                     }
                     KeyCode::Char('d') if !ctrl && !alt => {
-                        self.onboarding_overlay.clear_sensitive();
-                        self.active_view = ActiveView::Transcript;
+                        self.close_onboarding_overlay();
                         self.dispatch_ui_intent(UiIntent::DismissOnboarding)
                     }
                     _ => Vec::new(),
@@ -6052,8 +6416,7 @@ impl AppState {
                         self.dispatch_ui_intent(UiIntent::ReloadDaemonConfig)
                     }
                     KeyCode::Char('d') if !ctrl && !alt => {
-                        self.onboarding_overlay.clear_sensitive();
-                        self.active_view = ActiveView::Transcript;
+                        self.close_onboarding_overlay();
                         self.dispatch_ui_intent(UiIntent::DismissOnboarding)
                     }
                     _ => Vec::new(),
@@ -6067,8 +6430,7 @@ impl AppState {
     }
 
     fn submit_onboarding_provider_keys(&mut self) -> Vec<TuiAction> {
-        let raw_key = self.onboarding_overlay.take_api_key();
-        let trimmed_key = raw_key.trim().to_owned();
+        let trimmed_key = self.onboarding_overlay.take_api_key();
         let model = self
             .onboarding_overlay
             .default_model_input
@@ -6166,14 +6528,14 @@ impl AppState {
                 },
                 OnboardingFocusField::LaunchCosButton => match key.code {
                     KeyCode::Enter | KeyCode::Char(' ') => {
-                        self.active_view = ActiveView::Transcript;
+                        self.close_onboarding_overlay();
                         self.set_status_message("Launching Chief of Staff...");
                         self.dispatch_ui_intent(UiIntent::LaunchChiefOfStaff {
                             initial_prompt: None,
                         })
                     }
                     KeyCode::Char('d') if !ctrl && !alt => {
-                        self.active_view = ActiveView::Transcript;
+                        self.close_onboarding_overlay();
                         self.dispatch_ui_intent(UiIntent::DismissOnboarding)
                     }
                     _ => Vec::new(),
@@ -6237,14 +6599,14 @@ impl AppState {
                 self.dispatch_ui_intent(UiIntent::CancelMobilePairingV3 { session_id: sid })
             }
             KeyCode::Char('l') => {
-                self.active_view = ActiveView::Transcript;
+                self.close_onboarding_overlay();
                 self.set_status_message("Launching Chief of Staff...");
                 self.dispatch_ui_intent(UiIntent::LaunchChiefOfStaff {
                     initial_prompt: None,
                 })
             }
             KeyCode::Char('d') => {
-                self.active_view = ActiveView::Transcript;
+                self.close_onboarding_overlay();
                 self.dispatch_ui_intent(UiIntent::DismissOnboarding)
             }
             _ => Vec::new(),

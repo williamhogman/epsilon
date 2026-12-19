@@ -537,21 +537,21 @@ fn find_iui_block_for_turn<'a>(
     turn: &AssistantTurnItem,
     block_index: usize,
 ) -> Option<&'a IuiBlockView> {
-    if turn.streaming
-        && let Some(b) = blocks
+    if turn.streaming {
+        blocks
             .iter()
             .find(|b| b.streaming && b.block_index == block_index)
-    {
-        return Some(b);
-    }
-    if let Some(entry_id) = &turn.id
-        && let Some(b) = blocks.iter().find(|b| {
-            b.message_id.as_deref() == Some(entry_id.as_str()) && b.block_index == block_index
+    } else if let Some(entry_id) = &turn.id {
+        blocks.iter().find(|b| {
+            !b.streaming
+                && b.message_id.as_deref() == Some(entry_id.as_str())
+                && b.block_index == block_index
         })
-    {
-        return Some(b);
+    } else {
+        blocks
+            .iter()
+            .find(|b| !b.streaming && b.message_id.is_none() && b.block_index == block_index)
     }
-    blocks.iter().find(|b| b.block_index == block_index)
 }
 
 fn push_markdown_text_lines(lines: &mut Vec<Line<'static>>, text: &str, trailing_cursor: bool) {
