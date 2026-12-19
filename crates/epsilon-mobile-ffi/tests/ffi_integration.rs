@@ -2465,14 +2465,63 @@ fn c_abi_symbol_parity_and_ios_invariants_hold_mechanically() {
         swift_syms.is_subset(&header_syms),
         "every Swift EpsilonFFI.swift C-ABI symbol must exist in the C header"
     );
+    // Bug #16 retired the dead `epsilon_mobile_parse_cos_messages` Swift wrapper in favor of
+    // unified `epsilon_ui_*` TranscriptSnapshot projections; verify all other legacy symbols
+    // remain bound in EpsilonFFI.swift and `parse_cos_messages` stays retired from Swift.
+    let active_legacy_syms: BTreeSet<String> = legacy_header_syms
+        .iter()
+        .filter(|s| s.as_str() != "epsilon_mobile_parse_cos_messages")
+        .cloned()
+        .collect();
     assert!(
-        legacy_header_syms.is_subset(&swift_syms),
-        "all 21 legacy C-ABI symbols must remain bound in Swift EpsilonFFI.swift"
+        active_legacy_syms.is_subset(&swift_syms),
+        "all active legacy C-ABI symbols must remain bound in Swift EpsilonFFI.swift; missing: {:?}",
+        active_legacy_syms
+            .difference(&swift_syms)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !swift_syms.contains("epsilon_mobile_parse_cos_messages"),
+        "retired Bug #16 symbol epsilon_mobile_parse_cos_messages must not be rebound in EpsilonFFI.swift"
+    );
+    assert!(
+        swift_syms.contains("epsilon_mobile_mesh_attach_ui_model"),
+        "EpsilonFFI.swift must bind epsilon_mobile_mesh_attach_ui_model"
     );
 
-    // Mechanically verify ZERO Swift urgencyRank drift & ZERO native Swift crypto across mobile/ios/**.
-    let ios_sources = repo_root.join("mobile/ios/Sources/EpsilonCompanion");
-    let mut stack = vec![ios_sources];
+    let ui_bridge_swift = std::fs::read_to_string(
+        repo_root.join("mobile/ios/Sources/EpsilonShared/FFI/UiModelFFIBridge.swift"),
+    )
+    .expect("read UiModelFFIBridge.swift");
+    let ui_swift_syms = extract_prefixed(&ui_bridge_swift, "epsilon_ui_", &|line| {
+        let t = line.trim_start();
+        !t.starts_with("//") && t.contains('(')
+    });
+    assert_eq!(
+        ui_header_syms, ui_swift_syms,
+        "UiModelFFIBridge.swift must bind all 9 epsilon_ui_* C-ABI symbols"
+    );
+
+    let local_transport_swift = std::fs::read_to_string(
+        repo_root.join("mobile/ios/Sources/EpsilonShared/Transport/RustLocalDaemonTransport.swift"),
+    )
+    .expect("read RustLocalDaemonTransport.swift");
+    let local_swift_syms =
+        extract_prefixed(&local_transport_swift, "epsilon_local_daemon_", &|line| {
+            let t = line.trim_start();
+            !t.starts_with("//") && t.contains('(')
+        });
+    assert_eq!(
+        local_header_syms, local_swift_syms,
+        "RustLocalDaemonTransport.swift must bind all 4 epsilon_local_daemon_* C-ABI symbols"
+    );
+
+    // Mechanically verify ZERO Swift urgencyRank/canonicalSort drift & ZERO native Swift crypto across mobile/ios/**.
+    let mut stack = vec![
+        repo_root.join("mobile/ios/Sources/EpsilonCompanion"),
+        repo_root.join("mobile/ios/Sources/EpsilonShared"),
+        repo_root.join("mobile/ios/Sources/EpsilonMac"),
+    ];
     let mut checked_swift_files = 0usize;
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).expect("read iOS dir") {
