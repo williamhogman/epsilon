@@ -7,12 +7,17 @@ use epsilon_proto::{
     InboxTier, MemberState, PromptMode, SessionState, SystemNoticeKind, WorkspaceMode,
     is_forbidden_bidi_or_invisible,
 };
+use epsilon_ui_model::{IuiBlockView, IuiTextSegment, split_iui_segments};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 
+use crate::iui_render::{IuiRenderFocus, render_iui_block_lines, render_iui_placeholder_lines};
+use crate::onboarding_render::{
+    push_onboarding_empty_transcript_lines, render_inbox_empty_state, render_onboarding_overlay,
+};
 use crate::state::{
     ActiveView, AppState, AssistantTurnItem, BashBlockItem, ImageMarkerItem, SwarmBoardTab,
     TranscriptItem, TuiArtifactItem, member_state_label, session_state_label, thinking_level_label,
@@ -92,6 +97,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         ActiveView::SessionsOverlay => render_sessions_overlay(frame, area, state),
         ActiveView::InboxOverlay => render_inbox_overlay(frame, area, state),
         ActiveView::ArtifactsOverlay => render_artifacts_overlay(frame, area, state),
+        ActiveView::OnboardingOverlay => render_onboarding_overlay(frame, area, state),
     }
 }
 
@@ -148,12 +154,23 @@ fn render_connection_banner(frame: &mut Frame<'_>, area: Rect, state: &AppState)
             )
         }
         ConnectionStatus::Disconnected { target, reason } => {
+            let onboarding = state.ui_model.onboarding_view();
+            let cli_hint = onboarding
+                .offline_recovery
+                .as_ref()
+                .map(|r| format!(" · run `{}`", sanitize_tui_single_line(&r.cli_hint)))
+                .unwrap_or_default();
             let suffix = reason
                 .as_deref()
                 .map(|r| format!(": {r}"))
                 .unwrap_or_default();
             (
-                format!(" Disconnected from {}{} ", target.short_label(), suffix),
+                format!(
+                    " Disconnected from {}{}{} ",
+                    target.short_label(),
+                    suffix,
+                    cli_hint
+                ),
                 Style::default()
                     .fg(Color::White)
                     .bg(Color::Red)
@@ -175,20 +192,20 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             .as_ref()
             .map(|m| m.workspace_path.as_str())
             .unwrap_or("no session attached");
-        lines.push(Line::from(Span::styled(
-            format!("epsilon — {project}"),
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(Line::from(Span::styled(
-            "Type a prompt, /tree, /swarm, /sessions, or /compact.",
-            Style::default().fg(Color::DarkGray),
-        )));
+        let onboarding = state.ui_model.onboarding_view();
+        push_onboarding_empty_transcript_lines(
+            &mut lines,
+            &onboarding,
+            state.ui_model.state().daemon_info.is_some(),
+            project,
+            area.width as usize,
+        );
     } else {
         for (idx, item) in state.transcript.iter().enumerate() {
             if idx > 0 {
                 lines.push(Line::default());
             }
-            push_transcript_item_lines(&mut lines, item, state);
+            push_transcript_item_lines(&mut lines, item, state, area.width);
         }
     }
 
@@ -210,6 +227,7 @@ fn push_transcript_item_lines(
     lines: &mut Vec<Line<'static>>,
     item: &TranscriptItem,
     state: &AppState,
+    available_width: u16,
 ) {
     match item {
         TranscriptItem::UserMessage { text, mode, .. } => {
@@ -250,7 +268,7 @@ fn push_transcript_item_lines(
             push_inline_artifact_badges_line(lines, &state.inline_badges_for_text(text));
         }
         TranscriptItem::AssistantTurn(turn) => {
-            push_assistant_turn_lines(lines, turn);
+            push_assistant_turn_lines(lines, turn, state, available_width);
             push_inline_artifact_badges_line(lines, &state.inline_badges_for_text(&turn.text));
         }
         TranscriptItem::CardRef {
@@ -410,7 +428,12 @@ fn push_transcript_item_lines(
     }
 }
 
-fn push_assistant_turn_lines(lines: &mut Vec<Line<'static>>, turn: &AssistantTurnItem) {
+fn push_assistant_turn_lines(
+    lines: &mut Vec<Line<'static>>,
+    turn: &AssistantTurnItem,
+    state: &AppState,
+    available_width: u16,
+) {
     if let Some(thought) = &turn.thought {
         let count = thought.text.lines().count().max(1);
         let thought_style = Style::default()
@@ -435,44 +458,134 @@ fn push_assistant_turn_lines(lines: &mut Vec<Line<'static>>, turn: &AssistantTur
         }
     }
 
-    let mut in_code_fence = false;
     if !turn.text.is_empty() {
-        let raw_lines: Vec<&str> = turn.text.split('\n').collect();
-        let last_idx = raw_lines.len().saturating_sub(1);
-        for (idx, raw) in raw_lines.into_iter().enumerate() {
-            let mut spans = Vec::new();
-            if raw.trim_start().starts_with("```") {
-                in_code_fence = !in_code_fence;
-                spans.push(Span::styled(
-                    raw.to_owned(),
-                    Style::default().fg(Color::DarkGray),
-                ));
-            } else if in_code_fence {
-                spans.push(Span::styled(
-                    raw.to_owned(),
-                    Style::default().fg(Color::Green),
-                ));
-            } else if raw.starts_with('#') {
-                spans.push(Span::styled(
-                    raw.to_owned(),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            } else {
-                spans.extend(render_inline_code_spans(raw));
-            }
+        let segments = split_iui_segments(&turn.text);
+        let has_iui = segments
+            .iter()
+            .any(|seg| matches!(seg, IuiTextSegment::IuiBlock { .. }));
 
-            if turn.streaming && idx == last_idx {
-                spans.push(Span::styled("▍", Style::default().fg(Color::Cyan)));
+        if !has_iui {
+            push_markdown_text_lines(lines, &turn.text, turn.streaming);
+        } else {
+            let iui_view = state.ui_model.iui_view();
+            let focus = IuiRenderFocus {
+                focused_block_id: if state.iui_focus.active {
+                    state.iui_focus.focused_block_id.as_deref()
+                } else {
+                    None
+                },
+                focused_node_id: if state.iui_focus.active {
+                    state.iui_focus.focused_node_id.as_deref()
+                } else {
+                    None
+                },
+                editing_input_buffer: if state.iui_focus.active && state.iui_focus.editing_input {
+                    Some(state.iui_focus.input_buffer.as_str())
+                } else {
+                    None
+                },
+            };
+            let last_seg = segments.len().saturating_sub(1);
+            for (seg_idx, seg) in segments.into_iter().enumerate() {
+                let is_last = seg_idx == last_seg;
+                match seg {
+                    IuiTextSegment::Markdown { text } => {
+                        push_markdown_text_lines(lines, &text, turn.streaming && is_last);
+                    }
+                    IuiTextSegment::IuiBlock {
+                        block_index,
+                        title,
+                        is_html_sandbox,
+                        ..
+                    } => {
+                        if let Some(block_view) =
+                            find_iui_block_for_turn(&iui_view.blocks, turn, block_index)
+                        {
+                            lines.extend(render_iui_block_lines(
+                                block_view,
+                                available_width,
+                                focus,
+                                &state.iui_focus.collapsible_overrides,
+                            ));
+                        } else {
+                            lines.extend(render_iui_placeholder_lines(
+                                title.as_deref(),
+                                is_html_sandbox,
+                                available_width,
+                            ));
+                        }
+                        if turn.streaming && is_last {
+                            lines.push(Line::from(Span::styled(
+                                "▍",
+                                Style::default().fg(Color::Cyan),
+                            )));
+                        }
+                    }
+                }
             }
-            lines.push(Line::from(spans));
         }
     } else if turn.streaming {
         lines.push(Line::from(Span::styled(
             "▍",
             Style::default().fg(Color::Cyan),
         )));
+    }
+}
+
+fn find_iui_block_for_turn<'a>(
+    blocks: &'a [IuiBlockView],
+    turn: &AssistantTurnItem,
+    block_index: usize,
+) -> Option<&'a IuiBlockView> {
+    if turn.streaming {
+        blocks
+            .iter()
+            .find(|b| b.streaming && b.block_index == block_index)
+    } else if let Some(entry_id) = &turn.id {
+        blocks.iter().find(|b| {
+            !b.streaming
+                && b.message_id.as_deref() == Some(entry_id.as_str())
+                && b.block_index == block_index
+        })
+    } else {
+        blocks
+            .iter()
+            .find(|b| !b.streaming && b.message_id.is_none() && b.block_index == block_index)
+    }
+}
+
+fn push_markdown_text_lines(lines: &mut Vec<Line<'static>>, text: &str, trailing_cursor: bool) {
+    let mut in_code_fence = false;
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let last_idx = raw_lines.len().saturating_sub(1);
+    for (idx, raw) in raw_lines.into_iter().enumerate() {
+        let mut spans = Vec::new();
+        if raw.trim_start().starts_with("```") {
+            in_code_fence = !in_code_fence;
+            spans.push(Span::styled(
+                raw.to_owned(),
+                Style::default().fg(Color::DarkGray),
+            ));
+        } else if in_code_fence {
+            spans.push(Span::styled(
+                raw.to_owned(),
+                Style::default().fg(Color::Green),
+            ));
+        } else if raw.starts_with('#') {
+            spans.push(Span::styled(
+                raw.to_owned(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.extend(render_inline_code_spans(raw));
+        }
+
+        if trailing_cursor && idx == last_idx {
+            spans.push(Span::styled("▍", Style::default().fg(Color::Cyan)));
+        }
+        lines.push(Line::from(spans));
     }
 }
 
@@ -620,12 +733,20 @@ fn render_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             width: area.width,
             height: 1,
         };
-        let hint = if state.is_busy() {
-            " Enter: follow-up | Alt+Enter/Ctrl+S: steer | Esc: cancel "
+        let hint_owned = if let Some((idx, total)) = state.iui_focus_progress() {
+            if state.iui_focus.editing_input {
+                format!(" [IUI Input {idx}/{total}] Type text | Enter: commit | Esc: done ")
+            } else {
+                format!(
+                    " [IUI Focus {idx}/{total}] Tab/Shift+Tab: next | Enter/Space: activate | ←/→: adjust | Esc: exit "
+                )
+            }
+        } else if state.is_busy() {
+            " Enter: follow-up | Alt+Enter/Ctrl+S: steer | Esc: cancel ".to_owned()
         } else {
-            ""
+            String::new()
         };
-        let sep_line = build_hairline(area.width as usize, hint);
+        let sep_line = build_hairline(area.width as usize, &hint_owned);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 sep_line,
@@ -1398,13 +1519,13 @@ fn render_inbox_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let visible = state.inbox_overlay.visible_items();
     if visible.is_empty() {
         let active = state.active_agents_count();
-        let calm = format!("All clear — {active} agents active");
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                calm,
-                Style::default().fg(Color::Green),
-            ))),
+        let onboarding = state.ui_model.onboarding_view();
+        render_inbox_empty_state(
+            frame,
             list_area,
+            &onboarding,
+            active,
+            state.ui_model.state().daemon_info.is_some(),
         );
     } else if list_area.width > 0 && list_area.height > 0 {
         let selected_idx = state
@@ -1591,7 +1712,7 @@ fn count_wrapped_lines(lines: &[Line<'_>], width: u16) -> usize {
         .sum()
 }
 
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     if area.width == 0 || area.height == 0 {
         return Rect::default();
     }
@@ -1730,14 +1851,14 @@ pub fn sanitize_tui_text(raw: &str) -> String {
     out
 }
 
-fn sanitize_tui_single_line(raw: &str) -> String {
+pub(crate) fn sanitize_tui_single_line(raw: &str) -> String {
     sanitize_tui_text(raw)
         .chars()
         .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
         .collect()
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }

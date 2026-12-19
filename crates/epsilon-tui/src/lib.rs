@@ -4,6 +4,8 @@
 //! This crate holds zero authoritative session state: every view is derived deterministically
 //! from daemon RPC snapshots and sequenced [`epsilon_proto::EventEnvelope`] streams.
 
+pub mod iui_render;
+pub mod onboarding_render;
 pub mod render;
 pub mod runner;
 pub mod state;
@@ -21,7 +23,8 @@ pub use runner::{
 pub use state::{
     ActiveView, AppState, ArtifactsOverlay, ArtifactsOverlayState, AssistantTurnItem,
     BashBlockItem, ComposerState, DEFAULT_SNOOZE_DURATION_MS, DiscoveredModel,
-    ExternalArtifactTool, ImageMarkerItem, InboxOverlayState, PromptTemplate,
+    ExternalArtifactTool, ImageMarkerItem, InboxOverlayState, IuiFocusState, OnboardingFocusField,
+    OnboardingOverlayState, OnboardingProviderChoice, OnboardingSection, PromptTemplate,
     RemoteInboxNodeStatus, SessionSnapshot, SessionSummary, SessionsOverlayState, SwarmBoardTab,
     SwarmOverlayState, SwarmSnapshot, SwarmTreeRow, ThoughtBlock, TranscriptItem, TreeOverlayState,
     TreeRow, TuiAction, TuiArtifactItem, TuiSnapshot, extract_epsilon_uris, parse_thinking_level,
