@@ -7,7 +7,7 @@ use epsilon_bus::Ed25519Verifier;
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, CoreError, CoreResult, CreateProjectRequest, DEFAULT_MESH_SCOPE_ID,
     SwarmManager, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UpdateProjectRequest,
-    build_user_agent_system_prompt, canonicalize_or_validate_git_remote,
+    build_user_agent_system_prompt_with_projects, canonicalize_or_validate_git_remote,
     chief_of_staff_boot_snapshot, constant_time_eq, is_ed25519_peer_id_hex,
     resolve_cross_node_project_slug, sign_backup_snapshot, sign_epoch_fence,
     user_agent_to_agent_record, user_agent_to_scope_node, validate_project_slug,
@@ -261,7 +261,7 @@ impl DaemonState {
         let model = params
             .model
             .map(ModelInput::into_config)
-            .unwrap_or_else(|| self.config.default_model.clone());
+            .unwrap_or_else(|| self.default_model());
         validate_model_config_rpc(&model)?;
         let record = self
             .user_agent_store
@@ -351,7 +351,8 @@ impl DaemonState {
             );
             loop_cfg.agent_name = "user-agent".to_owned();
             loop_cfg.swarm_id = None;
-            loop_cfg.system_instruction = Some(build_user_agent_system_prompt(&updated));
+            loop_cfg.system_instruction =
+                Some(self.build_live_user_agent_system_prompt(&updated).await);
             let mut reloaded = AgentLoop::load(self.agent_deps(), loop_cfg)
                 .await
                 .map_err(map_core_err)?;
@@ -608,7 +609,8 @@ impl DaemonState {
             );
             loop_cfg.agent_name = "user-agent".to_owned();
             loop_cfg.swarm_id = None;
-            loop_cfg.system_instruction = Some(build_user_agent_system_prompt(&updated));
+            loop_cfg.system_instruction =
+                Some(self.build_live_user_agent_system_prompt(&updated).await);
             let mut reloaded = AgentLoop::load(self.agent_deps(), loop_cfg)
                 .await
                 .map_err(map_core_err)?;
@@ -827,6 +829,22 @@ impl DaemonState {
             "mode": mode,
             "was_running": was_running,
         }))
+    }
+
+    /// Build the Chief of Staff system prompt enriched with deterministic live workspace ground
+    /// truth (0-project onboarding guidance vs sorted list of registered projects).
+    pub(super) async fn build_live_user_agent_system_prompt(
+        &self,
+        record: &UserAgentRecord,
+    ) -> String {
+        let projects = self
+            .project_store
+            .lock()
+            .await
+            .list()
+            .await
+            .unwrap_or_default();
+        build_user_agent_system_prompt_with_projects(record, &projects)
     }
 
     /// Mirror a created or updated [`ProjectRecord`] into the unified [`ScopeStore`] (`OPP-03`, ADR 0021).

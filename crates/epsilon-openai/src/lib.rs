@@ -13,8 +13,8 @@ pub use auth::{
 };
 pub use client::{
     BackgroundResponseHandle, BackgroundResponseObserver, DEFAULT_MAX_POLLS, DEFAULT_POLL_INTERVAL,
-    FileBackgroundResponseStore, OpenAiClient, PendingBackgroundResponse, RetryPolicy,
-    is_retryable_status, parse_retry_after,
+    FileBackgroundResponseStore, OpenAiClient, OpenAiModelInfo, PendingBackgroundResponse,
+    RetryPolicy, is_retryable_status, parse_retry_after,
 };
 pub use sse::{MAX_SSE_EVENT_BYTES, SseFrame, SseParser};
 pub use wire::{

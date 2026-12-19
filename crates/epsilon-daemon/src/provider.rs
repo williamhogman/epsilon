@@ -10,9 +10,10 @@
 //! - Missing credentials for the selected provider fail closed with a clear, actionable
 //!   `CoreError::Model` naming the required environment variables (`PR-08`).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 
 use async_trait::async_trait;
 use epsilon_core::{CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest};
@@ -20,6 +21,232 @@ use epsilon_gemini::{GeminiAuth, GeminiClient, RetryPolicy as GeminiRetryPolicy}
 use epsilon_openai::{
     ENV_OPENAI_API_KEY, OpenAiAuth, OpenAiClient, RetryPolicy as OpenAiRetryPolicy,
 };
+use epsilon_proto::ModelConfig;
+
+use crate::state::DEFAULT_MODEL_NAME;
+
+/// Default OpenAI model automatically selected when OpenAI is the ONLY configured provider and
+/// the user did not pin an explicit `--model` or `EPSILON_MODEL` / `EPSILON_DEFAULT_MODEL`.
+pub const DEFAULT_OPENAI_FALLBACK_MODEL: &str = "gpt-5";
+
+/// Primary environment variable for setting the daemon default model.
+pub const ENV_EPSILON_MODEL: &str = "EPSILON_MODEL";
+
+/// Secondary environment variable alias for setting the daemon default model.
+pub const ENV_EPSILON_DEFAULT_MODEL: &str = "EPSILON_DEFAULT_MODEL";
+
+/// Pure environment lookup overlay merging process environment variables with `<home_dir>/daemon.env`
+/// without mutating process-global state (zero `unsafe std::env::set_var`).
+#[derive(Debug, Clone, Copy)]
+pub struct EnvOverlay<'a> {
+    file_env: &'a BTreeMap<String, String>,
+    prefer_file: bool,
+}
+
+impl<'a> EnvOverlay<'a> {
+    /// Construct an overlay over `file_env`.
+    ///
+    /// When `prefer_file` is `false` (default), explicit non-empty process environment variables
+    /// win over `daemon.env` entries while `daemon.env` fills all unset keys. When `prefer_file`
+    /// is `true`, non-empty `daemon.env` entries win over process environment variables.
+    pub const fn new(file_env: &'a BTreeMap<String, String>, prefer_file: bool) -> Self {
+        Self {
+            file_env,
+            prefer_file,
+        }
+    }
+
+    /// Look up `key` against the live process environment and `daemon.env` overlay.
+    pub fn lookup(&self, key: &str) -> Option<String> {
+        self.lookup_with(key, |k| std::env::var(k).ok())
+    }
+
+    /// Deterministic lookup accepting an injectable process-env closure (ideal for hermetic tests).
+    pub fn lookup_with<F>(&self, key: &str, process_lookup: F) -> Option<String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let non_empty = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+        if self.prefer_file {
+            non_empty(self.file_env.get(key).cloned()).or_else(|| non_empty(process_lookup(key)))
+        } else {
+            non_empty(process_lookup(key)).or_else(|| non_empty(self.file_env.get(key).cloned()))
+        }
+    }
+
+    /// Resolve optional `EPSILON_MODEL` / `EPSILON_DEFAULT_MODEL` override from the overlay.
+    pub fn model_override(&self) -> Option<String> {
+        self.model_override_with(|k| std::env::var(k).ok())
+    }
+
+    /// Deterministic `EPSILON_MODEL` / `EPSILON_DEFAULT_MODEL` resolution for hermetic tests.
+    pub fn model_override_with<F>(&self, process_lookup: F) -> Option<String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        self.lookup_with(ENV_EPSILON_MODEL, &process_lookup)
+            .or_else(|| self.lookup_with(ENV_EPSILON_DEFAULT_MODEL, &process_lookup))
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty())
+    }
+}
+
+/// Resolved default model and provider readiness derived from configured backends and pins.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderReadiness {
+    pub default_model: ModelConfig,
+    pub default_provider: ModelProvider,
+    pub model_configured: bool,
+    pub model_auth_error: Option<String>,
+}
+
+/// Resolve the effective `default_model` and exact readiness status for `default_model`'s provider.
+///
+/// Rules:
+/// 1. When `default_model_explicit` is `true`, preserve `base_default_model` verbatim.
+/// 2. Otherwise, if `env_model_override` (`EPSILON_MODEL` / `EPSILON_DEFAULT_MODEL`) is non-empty,
+///    select `ModelConfig::new(env_model_override)`.
+/// 3. Otherwise, if Gemini is NOT configured and OpenAI IS configured, select
+///    `ModelConfig::new(DEFAULT_OPENAI_FALLBACK_MODEL)` so OpenAI-only setups work on Turn 1.
+/// 4. Otherwise, keep `base_default_model`.
+/// 5. `model_configured` is `true` strictly when `default_model`'s actual provider is configured!
+pub fn resolve_provider_readiness(
+    base_default_model: &ModelConfig,
+    default_model_explicit: bool,
+    env_model_override: Option<&str>,
+    gemini_configured: bool,
+    gemini_error: Option<&str>,
+    openai_configured: bool,
+    openai_error: Option<&str>,
+) -> ProviderReadiness {
+    let default_model = if default_model_explicit {
+        base_default_model.clone()
+    } else if let Some(override_name) = env_model_override.map(str::trim).filter(|s| !s.is_empty())
+    {
+        ModelConfig::new(override_name)
+    } else if !gemini_configured && openai_configured {
+        ModelConfig::new(DEFAULT_OPENAI_FALLBACK_MODEL)
+    } else {
+        base_default_model.clone()
+    };
+
+    let default_provider = provider_for_model(&default_model.model);
+    let (model_configured, model_auth_error) = match default_provider {
+        ModelProvider::Gemini => {
+            if gemini_configured {
+                (true, None)
+            } else if openai_configured {
+                let detail = gemini_error
+                    .unwrap_or("set GEMINI_API_KEY or GOOGLE_API_KEY, or configure gcloud ADC");
+                (
+                    false,
+                    Some(format!(
+                        "default model '{}' requires Gemini credentials ({detail}); OpenAI is configured — restart with `--model {}` or set {ENV_EPSILON_MODEL}={}",
+                        default_model.model,
+                        DEFAULT_OPENAI_FALLBACK_MODEL,
+                        DEFAULT_OPENAI_FALLBACK_MODEL
+                    )),
+                )
+            } else {
+                (
+                    false,
+                    Some(format_no_providers_error(gemini_error, openai_error)),
+                )
+            }
+        }
+        ModelProvider::OpenAi => {
+            if openai_configured {
+                (true, None)
+            } else if gemini_configured {
+                let detail = openai_error.unwrap_or("set OPENAI_API_KEY");
+                (
+                    false,
+                    Some(format!(
+                        "default model '{}' requires OpenAI credentials ({detail}); Gemini is configured — restart with `--model {}` or set {ENV_EPSILON_MODEL}={}",
+                        default_model.model, DEFAULT_MODEL_NAME, DEFAULT_MODEL_NAME
+                    )),
+                )
+            } else {
+                (
+                    false,
+                    Some(format_no_providers_error(gemini_error, openai_error)),
+                )
+            }
+        }
+    };
+
+    ProviderReadiness {
+        default_model,
+        default_provider,
+        model_configured,
+        model_auth_error,
+    }
+}
+
+fn format_no_providers_error(gemini_error: Option<&str>, openai_error: Option<&str>) -> String {
+    let gemini_detail =
+        gemini_error.unwrap_or("set GEMINI_API_KEY or GOOGLE_API_KEY, or configure gcloud ADC");
+    let openai_detail = openai_error.unwrap_or("set OPENAI_API_KEY");
+    format!(
+        "no model providers configured (Gemini: {gemini_detail}; OpenAI: {openai_detail}); run `epsilon setup` or set GEMINI_API_KEY / GOOGLE_API_KEY / OPENAI_API_KEY"
+    )
+}
+
+/// Hot-swappable provider & default-model runtime snapshot held inside `DaemonState`.
+#[derive(Clone)]
+pub struct ProviderRuntimeState {
+    pub model: Arc<dyn ModelClient>,
+    pub gemini_client: Option<Arc<GeminiClient>>,
+    pub openai_client: Option<Arc<OpenAiClient>>,
+    pub gemini_configured: bool,
+    pub openai_configured: bool,
+    pub gemini_error: Option<String>,
+    pub openai_error: Option<String>,
+    pub default_model: ModelConfig,
+    pub model_auth_error: Option<String>,
+    pub env_file_loaded: bool,
+}
+
+impl fmt::Debug for ProviderRuntimeState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderRuntimeState")
+            .field("gemini_configured", &self.gemini_configured)
+            .field("openai_configured", &self.openai_configured)
+            .field("default_model", &self.default_model)
+            .field("model_configured", &self.model_auth_error.is_none())
+            .field("env_file_loaded", &self.env_file_loaded)
+            .finish()
+    }
+}
+
+/// Delegating [`ModelClient`] that snapshots the active backend from a shared `RwLock` on every
+/// turn so `daemon.reload_config` updates BOTH existing and new sessions with zero daemon restart
+/// and without ever holding the lock across an `.await`.
+#[derive(Clone)]
+pub struct ReloadableModelClient {
+    runtime: Arc<StdRwLock<ProviderRuntimeState>>,
+}
+
+impl ReloadableModelClient {
+    /// Wrap a shared [`ProviderRuntimeState`] lock.
+    pub fn new(runtime: Arc<StdRwLock<ProviderRuntimeState>>) -> Self {
+        Self { runtime }
+    }
+}
+
+#[async_trait]
+impl ModelClient for ReloadableModelClient {
+    async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+        let active: Arc<dyn ModelClient> = {
+            let guard = self
+                .runtime
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(&guard.model)
+        };
+        active.stream_turn(req).await
+    }
+}
 
 /// Native model provider selected for a `ModelRequest` (`ADR 0013`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -171,6 +398,43 @@ impl MultiProviderModelClient {
     /// `0600`+`fsync` persistence for OpenAI `background: true` `response_id`s under `home_dir`.
     pub fn from_env_with_home_dir(home_dir: &Path) -> MultiProviderEnvInit {
         Self::from_env_inner(Some(home_dir.join("openai_background_responses.json")))
+    }
+
+    /// Initialize both native provider clients using an [`EnvOverlay`] merging process env vars
+    /// with `file_env` (loaded from `<home_dir>/daemon.env`) without mutating process env vars.
+    pub fn from_env_with_overlay(
+        file_env: &BTreeMap<String, String>,
+        prefer_file: bool,
+        home_dir: Option<&Path>,
+    ) -> MultiProviderEnvInit {
+        let overlay = EnvOverlay::new(file_env, prefer_file);
+        let default_gcloud_dir = overlay
+            .lookup("HOME")
+            .map(|home| PathBuf::from(home).join(".config").join("gcloud"));
+        let pending_responses_path =
+            home_dir.map(|dir| dir.join("openai_background_responses.json"));
+        Self::from_auth_for_daemon(
+            GeminiAuth::from_env_with_paths(|k| overlay.lookup(k), default_gcloud_dir.as_deref()),
+            OpenAiAuth::from_env_lookup(|k| overlay.lookup(k)),
+            pending_responses_path,
+        )
+    }
+
+    /// Deterministic lookup-based initialization for hermetic tests (ignores host process env
+    /// unless delegated by `lookup` and takes an explicit optional `default_gcloud_dir`).
+    pub fn from_lookup_for_daemon<F>(
+        lookup: F,
+        default_gcloud_dir: Option<&Path>,
+        pending_responses_path: Option<PathBuf>,
+    ) -> MultiProviderEnvInit
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::from_auth_for_daemon(
+            GeminiAuth::from_env_with_paths(&lookup, default_gcloud_dir),
+            OpenAiAuth::from_env_lookup(&lookup),
+            pending_responses_path,
+        )
     }
 
     /// Initialize daemon-managed Gemini and OpenAI clients from resolved auth values with
@@ -578,5 +842,161 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         server.await.expect("server join");
+    }
+
+    #[test]
+    fn env_overlay_precedence_and_model_override_resolution() {
+        let mut file_env = BTreeMap::new();
+        file_env.insert("OPENAI_API_KEY".to_owned(), "sk-from-file".to_owned());
+        file_env.insert("GEMINI_API_KEY".to_owned(), "gem-from-file".to_owned());
+        file_env.insert("EPSILON_DEFAULT_MODEL".to_owned(), "gpt-5-mini".to_owned());
+
+        let mut proc_env = BTreeMap::new();
+        proc_env.insert("OPENAI_API_KEY".to_owned(), "sk-from-proc".to_owned());
+        proc_env.insert("GEMINI_API_KEY".to_owned(), "   ".to_owned());
+        let proc_lookup = |k: &str| proc_env.get(k).cloned();
+
+        // prefer_file = false: non-empty process env wins; empty process env falls back to file.
+        let startup = EnvOverlay::new(&file_env, false);
+        assert_eq!(
+            startup
+                .lookup_with("OPENAI_API_KEY", proc_lookup)
+                .as_deref(),
+            Some("sk-from-proc")
+        );
+        assert_eq!(
+            startup
+                .lookup_with("GEMINI_API_KEY", proc_lookup)
+                .as_deref(),
+            Some("gem-from-file")
+        );
+        assert_eq!(
+            startup.model_override_with(proc_lookup).as_deref(),
+            Some("gpt-5-mini")
+        );
+
+        // prefer_file = true: non-empty file env wins.
+        let prefer = EnvOverlay::new(&file_env, true);
+        assert_eq!(
+            prefer.lookup_with("OPENAI_API_KEY", proc_lookup).as_deref(),
+            Some("sk-from-file")
+        );
+
+        // EPSILON_MODEL takes precedence over EPSILON_DEFAULT_MODEL.
+        file_env.insert("EPSILON_MODEL".to_owned(), "gpt-5".to_owned());
+        let with_primary = EnvOverlay::new(&file_env, false);
+        assert_eq!(
+            with_primary.model_override_with(proc_lookup).as_deref(),
+            Some("gpt-5")
+        );
+    }
+
+    #[test]
+    fn resolve_provider_readiness_handles_openai_only_and_explicit_mismatch() {
+        let base = ModelConfig::new(DEFAULT_MODEL_NAME);
+
+        // 1. Neither configured -> gemini-4-neon, not ready, mentions both providers + epsilon setup.
+        let none = resolve_provider_readiness(&base, false, None, false, None, false, None);
+        assert_eq!(none.default_model.model, DEFAULT_MODEL_NAME);
+        assert_eq!(none.default_provider, ModelProvider::Gemini);
+        assert!(!none.model_configured);
+        let none_err = none.model_auth_error.expect("error");
+        assert!(none_err.contains("GEMINI_API_KEY"));
+        assert!(none_err.contains("GOOGLE_API_KEY"));
+        assert!(none_err.contains("OPENAI_API_KEY"));
+        assert!(none_err.contains("epsilon setup"));
+
+        // 2. OpenAI-only without explicit pin -> automatically selects DEFAULT_OPENAI_FALLBACK_MODEL!
+        let openai_auto = resolve_provider_readiness(&base, false, None, false, None, true, None);
+        assert_eq!(
+            openai_auto.default_model.model,
+            DEFAULT_OPENAI_FALLBACK_MODEL
+        );
+        assert_eq!(openai_auto.default_provider, ModelProvider::OpenAi);
+        assert!(openai_auto.model_configured);
+        assert!(openai_auto.model_auth_error.is_none());
+
+        // 3. OpenAI-only WITH explicit Gemini pin -> NOT configured, actionable mismatch error!
+        let openai_pinned_gemini =
+            resolve_provider_readiness(&base, true, None, false, Some("missing adc"), true, None);
+        assert_eq!(openai_pinned_gemini.default_model.model, DEFAULT_MODEL_NAME);
+        assert_eq!(openai_pinned_gemini.default_provider, ModelProvider::Gemini);
+        assert!(!openai_pinned_gemini.model_configured);
+        let mismatch = openai_pinned_gemini
+            .model_auth_error
+            .expect("mismatch error");
+        assert!(mismatch.contains(DEFAULT_MODEL_NAME));
+        assert!(mismatch.contains("Gemini"));
+        assert!(mismatch.contains("OpenAI is configured"));
+        assert!(mismatch.contains(DEFAULT_OPENAI_FALLBACK_MODEL));
+
+        // 4. Gemini-only WITH explicit OpenAI pin -> NOT configured, actionable mismatch error!
+        let pinned_gpt = ModelConfig::new("gpt-5");
+        let gemini_pinned_openai =
+            resolve_provider_readiness(&pinned_gpt, true, None, true, None, false, None);
+        assert_eq!(gemini_pinned_openai.default_model.model, "gpt-5");
+        assert_eq!(gemini_pinned_openai.default_provider, ModelProvider::OpenAi);
+        assert!(!gemini_pinned_openai.model_configured);
+        let mismatch2 = gemini_pinned_openai
+            .model_auth_error
+            .expect("mismatch error");
+        assert!(mismatch2.contains("gpt-5"));
+        assert!(mismatch2.contains("OpenAI"));
+        assert!(mismatch2.contains("Gemini is configured"));
+
+        // 5. Env override selects OpenAI model when not explicitly pinned.
+        let env_gpt =
+            resolve_provider_readiness(&base, false, Some("gpt-5-mini"), true, None, true, None);
+        assert_eq!(env_gpt.default_model.model, "gpt-5-mini");
+        assert_eq!(env_gpt.default_provider, ModelProvider::OpenAi);
+        assert!(env_gpt.model_configured);
+    }
+
+    #[tokio::test]
+    async fn reloadable_model_client_picks_up_swapped_backend_for_existing_handles() {
+        let initial_backend = RecordingModelClient::new("v1");
+        let runtime = Arc::new(StdRwLock::new(ProviderRuntimeState {
+            model: Arc::clone(&initial_backend) as Arc<dyn ModelClient>,
+            gemini_client: None,
+            openai_client: None,
+            gemini_configured: true,
+            openai_configured: false,
+            gemini_error: None,
+            openai_error: Some("missing OPENAI_API_KEY".to_owned()),
+            default_model: ModelConfig::new(DEFAULT_MODEL_NAME),
+            model_auth_error: None,
+            env_file_loaded: false,
+        }));
+        let reloadable = ReloadableModelClient::new(Arc::clone(&runtime));
+
+        let mut s1 = reloadable
+            .stream_turn(sample_request(DEFAULT_MODEL_NAME))
+            .await
+            .expect("v1 turn");
+        assert_eq!(
+            s1.next().await.unwrap().unwrap(),
+            ModelStreamEvent::TextDelta {
+                text: "v1".to_owned(),
+                thought_signature: None
+            }
+        );
+
+        let updated_backend = RecordingModelClient::new("v2-reloaded");
+        {
+            let mut guard = runtime.write().unwrap();
+            guard.model = Arc::clone(&updated_backend) as Arc<dyn ModelClient>;
+        }
+
+        let mut s2 = reloadable
+            .stream_turn(sample_request("gpt-5"))
+            .await
+            .expect("v2 turn");
+        assert_eq!(
+            s2.next().await.unwrap().unwrap(),
+            ModelStreamEvent::TextDelta {
+                text: "v2-reloaded".to_owned(),
+                thought_signature: None
+            }
+        );
     }
 }

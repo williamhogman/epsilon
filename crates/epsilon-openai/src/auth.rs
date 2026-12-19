@@ -100,6 +100,13 @@ impl OpenAiAuth {
         }
     }
 
+    /// Build `GET {base}/v1/models` URL.
+    pub fn models_url(&self, base_url_override: Option<&str>) -> CoreResult<Url> {
+        let base = self.effective_base_url(base_url_override)?;
+        let url_str = format!("{}/models", responses_api_root(&base));
+        parse_endpoint_url(&url_str, "OpenAI models endpoint", &self.api_key)
+    }
+
     /// Build `POST {base}/v1/responses` URL.
     pub fn responses_url(&self, base_url_override: Option<&str>) -> CoreResult<Url> {
         let base = self.effective_base_url(base_url_override)?;
@@ -267,6 +274,10 @@ mod tests {
             auth.responses_url(None).expect("responses url").as_str(),
             "https://api.openai.com/v1/responses"
         );
+        assert_eq!(
+            auth.models_url(None).expect("models url").as_str(),
+            "https://api.openai.com/v1/models"
+        );
         let debug_str = format!("{auth:?}");
         assert!(!debug_str.contains("sk-test-secret-123"));
         assert!(debug_str.contains("[REDACTED]"));
@@ -277,6 +288,10 @@ mod tests {
         assert_eq!(
             custom.responses_url(None).expect("responses url").as_str(),
             "https://proxy.example.com/v1/responses"
+        );
+        assert_eq!(
+            custom.models_url(None).expect("models url").as_str(),
+            "https://proxy.example.com/v1/models"
         );
     }
 

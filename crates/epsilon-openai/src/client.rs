@@ -44,6 +44,22 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Default maximum poll attempts for Persistent / background mode responses (proposed operational default).
 pub const DEFAULT_MAX_POLLS: usize = 1800;
 
+/// Model metadata entry returned by OpenAI `GET /v1/models`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenAiModelInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiListModelsResponse {
+    #[serde(default)]
+    data: Vec<OpenAiModelInfo>,
+}
+
 /// Handle returned by [`OpenAiClient::create_background_response`] for persisted polling and resume (`[D48]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundResponseHandle {
@@ -646,6 +662,23 @@ impl OpenAiClient {
             read_json_response(response, self.auth.secret(), "OpenAI background response").await?;
         obj.validated_id()?;
         Ok(obj)
+    }
+
+    /// List available models exposed by the configured OpenAI endpoint (`GET /v1/models`).
+    pub async fn list_models(&self) -> CoreResult<Vec<OpenAiModelInfo>> {
+        let url = self.auth.models_url(self.base_url_override.as_deref())?;
+        let response = self
+            .execute_request(
+                Method::GET,
+                url,
+                "application/json",
+                None,
+                true, // Safe idempotent GET read.
+            )
+            .await?;
+        let list: OpenAiListModelsResponse =
+            read_json_response(response, self.auth.secret(), "OpenAI list models").await?;
+        Ok(list.data)
     }
 
     /// Fetch an existing OpenAI response by `response_id` (`GET /v1/responses/{id}`, `[D48]`).
