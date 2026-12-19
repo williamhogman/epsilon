@@ -2,12 +2,14 @@ use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use crate::card::Card;
 use crate::health::{
     AgentHealthSnapshot, FaultClass, ForensicCaptureStatus, StuckRecoveryStage,
     SubprocessStuckReport,
 };
 use crate::model::TokenUsage;
 use crate::rpc::EventScope;
+use crate::scope::ScopeId;
 use crate::session::{EntryId, SessionEntry, SessionId, SessionState};
 use crate::swarm::{BoardMessage, MemberState, SwarmId};
 use crate::task::{ScheduleId, TaskId, TaskInfo};
@@ -47,6 +49,7 @@ const KNOWN_DAEMON_EVENT_TYPES: &[&str] = &[
     "subprocess_stuck_detected",
     "stuck_recovery_stage_changed",
     "turn_retry_scheduled",
+    "card_upserted",
 ];
 
 /// Typed real-time events streamed by the daemon over RPC (ADR 0005, ADR 0010, ADR 0024).
@@ -156,6 +159,10 @@ pub enum DaemonEvent {
         attempt: u32,
         backoff_ms: u64,
         clear_partial_draft: bool,
+    },
+    CardUpserted {
+        scope_id: ScopeId,
+        card: Box<Card>,
     },
     /// Forward-compatible fallback for unrecognized future daemon event variants (ADR 0024).
     Unknown {
@@ -282,6 +289,10 @@ enum KnownDaemonEventRef<'a> {
         backoff_ms: &'a u64,
         clear_partial_draft: &'a bool,
     },
+    CardUpserted {
+        scope_id: &'a ScopeId,
+        card: &'a Card,
+    },
 }
 
 #[derive(Deserialize)]
@@ -402,6 +413,10 @@ enum KnownDaemonEvent {
         backoff_ms: u64,
         #[serde(default)]
         clear_partial_draft: bool,
+    },
+    CardUpserted {
+        scope_id: ScopeId,
+        card: Box<Card>,
     },
 }
 
@@ -565,6 +580,9 @@ impl From<KnownDaemonEvent> for DaemonEvent {
                 backoff_ms,
                 clear_partial_draft,
             },
+            KnownDaemonEvent::CardUpserted { scope_id, card } => {
+                Self::CardUpserted { scope_id, card }
+            }
         }
     }
 }
@@ -748,6 +766,11 @@ impl Serialize for DaemonEvent {
                 attempt,
                 backoff_ms,
                 clear_partial_draft,
+            }
+            .serialize(serializer),
+            Self::CardUpserted { scope_id, card } => KnownDaemonEventRef::CardUpserted {
+                scope_id,
+                card: card.as_ref(),
             }
             .serialize(serializer),
             Self::Unknown {

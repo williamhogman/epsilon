@@ -7,20 +7,28 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use epsilon_proto::{
-    AgentKind, AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, AssistantPart, BashArgs,
+    AgentKind, AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, ArtifactGetParams,
+    ArtifactReadParams, ArtifactReadResponse, ArtifactReadSlice, AssistantPart, BashArgs,
     BoardEntry, BoardEntryKind, BoardMessage, CoreTool, CrossNodeBudgetSummary, DaemonEvent,
-    EntryId, EntryKind, EventEnvelope, EventScope, GatewayNodeSnapshot, InboundPolicyConfig,
+    EntryId, EntryKind, EpsilonUri, EventEnvelope, EventScope, FileAnchor, FileReadParams,
+    FileReadResponse, FileRef, FileRootRef, GatewayNodeSnapshot, InboundPolicyConfig,
     InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts,
-    MemberState, MeshGatewaySnapshot, ModelConfig, NodeHealthState, NodeTrustTier, PeerId,
-    PeerRecord, ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest, RpcResponse,
-    ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, SignedNodeCert, StreamChannel,
-    SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState,
-    ThinkingLevel, TokenUsage, ToolCall, ToolResult, TransportPath, UserAgentRecord, ViewImageArgs,
-    WorkspaceMode,
+    LiveFileSnapshotHint, LiveFileStatus, MemberState, MeshGatewaySnapshot, ModelConfig,
+    NodeHealthState, NodeTrustTier, PeerId, PeerRecord, ProjectRecord, ProjectSlug, PromptMode,
+    RpcId, RpcOutcome, RpcRequest, RpcResponse, ScopeId, ServerFrame, SessionEntry, SessionId,
+    SessionMeta, SessionState, Sha256Digest, SignedNodeCert, StreamChannel, SwarmId, SwarmMember,
+    SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage,
+    ToolCall, ToolResult, TransportPath, UserAgentRecord, ViewImageArgs, WorkspaceMode,
+    parse_epsilon_uri,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::artifact_render::{ArtifactFormatKind, detect_preview_kind};
+use crate::artifact_state::{
+    ArtifactBoardFilter, ArtifactDrawerState, ArtifactPreviewMode, ArtifactTabItem,
+    TurnArtifactItem, WebArtifactFileSummary,
+};
 use crate::commands::{
     PaletteAction, build_palette_items, filter_slash_commands, parse_thinking_level,
     parse_toggle_arg,
@@ -434,6 +442,12 @@ pub enum WebCardKind {
     Artifact {
         artifact_kind: String,
         preview: String,
+        path: Option<String>,
+        files: Vec<WebArtifactFileSummary>,
+        is_snapshot: bool,
+        short_sha: Option<String>,
+        node_label: Option<String>,
+        pinned: bool,
     },
     Alert {
         severity: String,
@@ -520,6 +534,7 @@ pub struct CachedSessionTranscript {
     pub divergent_branch: Option<DivergentBranchNotice>,
     pub remote_context: Option<RemoteSessionContext>,
     pub transcript_version: u64,
+    pub turn_artifacts: Vec<TurnArtifactItem>,
 }
 
 /// Rendered assistant turn item.
@@ -878,6 +893,22 @@ enum PendingRequest {
         workspace_path: String,
         title: Option<String>,
     },
+    ArtifactCardShow {
+        card_id: String,
+        scope_id: Option<String>,
+        request_gen: u64,
+    },
+    ArtifactRead {
+        card_id: String,
+        tab_index: usize,
+        method: &'static str,
+        request_gen: u64,
+    },
+    FileRead {
+        rel_path: String,
+        tab_index: usize,
+        request_gen: u64,
+    },
 }
 
 impl PendingRequest {
@@ -926,6 +957,9 @@ impl PendingRequest {
             Self::AgentList => "agent.list",
             Self::AgentTree => "agent.tree",
             Self::AgentSpawn { .. } => "agent.spawn",
+            Self::ArtifactCardShow { .. } => "card.show",
+            Self::ArtifactRead { method, .. } => method,
+            Self::FileRead { .. } => "file.read",
         }
     }
 
@@ -990,7 +1024,10 @@ impl PendingRequest {
             | Self::PolicyGet
             | Self::MeshBudgetSummary
             | Self::AgentList
-            | Self::AgentTree => false,
+            | Self::AgentTree
+            | Self::ArtifactCardShow { .. }
+            | Self::ArtifactRead { .. }
+            | Self::FileRead { .. } => false,
         }
     }
 }
@@ -1145,6 +1182,18 @@ pub struct WebUiState {
     /// Monotonic version bumped whenever WASM programmatically mutates `composer_text`
     /// (e.g. slash completion or submit clear), so `DIRTY_COMPOSER` preserves unsaved typing.
     pub composer_text_version: u64,
+    /// Slide-over Split-Pane File & Artifact Viewer Drawer state.
+    pub artifact_drawer: ArtifactDrawerState,
+    /// Monotonic generation bumped on every drawer open, tab selection, or close to
+    /// reject stale in-flight `card.show` / `artifact.*` / `file.read` responses/errors.
+    drawer_request_gen: u64,
+    /// Target 0-based tab index preserved while an uncached multi-file bundle is awaiting
+    /// `card.show` metadata so `/2`..`/N` URIs land on the requested tab instead of clamping to 0.
+    drawer_pending_tab: Option<usize>,
+    /// Deduplicated Turn Artifact Strip entries for the active session.
+    pub turn_artifacts: Vec<TurnArtifactItem>,
+    /// Chronological Swarm Board filter (`All | OpenCards | Artifacts`).
+    pub board_artifact_filter: ArtifactBoardFilter,
 }
 
 impl Default for WebUiState {
@@ -1269,7 +1318,18 @@ impl WebUiState {
             transcript_version: 1,
             next_transcript_version: 2,
             composer_text_version: 1,
+            artifact_drawer: ArtifactDrawerState::default(),
+            drawer_request_gen: 0,
+            drawer_pending_tab: None,
+            turn_artifacts: Vec::new(),
+            board_artifact_filter: ArtifactBoardFilter::All,
         }
+    }
+
+    fn bump_drawer_request_gen(&mut self) -> u64 {
+        self.drawer_request_gen = self.drawer_request_gen.wrapping_add(1);
+        self.drawer_pending_tab = None;
+        self.drawer_request_gen
     }
 
     fn bump_transcript_version(&mut self) {
@@ -1314,6 +1374,7 @@ impl WebUiState {
             divergent_branch: self.divergent_branch.clone(),
             remote_context: self.remote_session_view.clone(),
             transcript_version: self.transcript_version,
+            turn_artifacts: self.turn_artifacts.clone(),
         };
         self.insert_session_cache(entry);
     }
@@ -1350,6 +1411,7 @@ impl WebUiState {
         self.divergent_branch = cached.divergent_branch;
         self.remote_session_view = cached.remote_context;
         self.transcript_version = cached.transcript_version;
+        self.turn_artifacts = cached.turn_artifacts;
         self.session_loading = false;
         self.loading_older_entries = false;
         Some(cached.latest_seq)
@@ -2083,6 +2145,7 @@ impl WebUiState {
                         self.transcript.clear();
                         self.tree_entries.clear();
                         self.rendered_entry_ids.clear();
+                        self.turn_artifacts.clear();
                         self.session_total_entries = 0;
                         self.has_older_entries = false;
                         self.oldest_entry_id = None;
@@ -2603,6 +2666,7 @@ impl WebUiState {
                     self.transcript.clear();
                     self.tree_entries.clear();
                     self.rendered_entry_ids.clear();
+                    self.turn_artifacts.clear();
                     self.session_total_entries = 0;
                     self.has_older_entries = false;
                     self.oldest_entry_id = None;
@@ -2817,6 +2881,7 @@ impl WebUiState {
                             self.transcript.clear();
                             self.tree_entries.clear();
                             self.rendered_entry_ids.clear();
+                            self.turn_artifacts.clear();
                             self.session_total_entries = 0;
                             self.has_older_entries = false;
                             self.oldest_entry_id = None;
@@ -2863,6 +2928,7 @@ impl WebUiState {
                             self.transcript.clear();
                             self.tree_entries.clear();
                             self.rendered_entry_ids.clear();
+                            self.turn_artifacts.clear();
                             self.session_total_entries = 0;
                             self.has_older_entries = false;
                             self.oldest_entry_id = None;
@@ -3627,6 +3693,45 @@ impl WebUiState {
                 if !trimmed.is_empty() && !self.expanded_task_log_ids.remove(trimmed) {
                     self.expanded_task_log_ids.insert(trimmed.to_owned());
                 }
+            }
+            UiEvent::OpenFileRef { uri, title } => {
+                self.handle_open_file_ref(uri, title, transport);
+                self.dirty_mask |= DIRTY_SHELL | DIRTY_WORKSPACE;
+            }
+            UiEvent::OpenArtifactCard {
+                card_id,
+                scope_id,
+                item_idx,
+            } => {
+                let tab_index = item_idx.unwrap_or(0);
+                self.open_artifact_card_in_drawer(
+                    card_id,
+                    scope_id,
+                    tab_index,
+                    None,
+                    None,
+                    (None, None),
+                    transport,
+                );
+                self.dirty_mask |= DIRTY_SHELL | DIRTY_WORKSPACE;
+            }
+            UiEvent::CloseArtifactDrawer => {
+                self.bump_drawer_request_gen();
+                self.artifact_drawer.close();
+                self.dirty_mask |= DIRTY_SHELL | DIRTY_WORKSPACE;
+            }
+            UiEvent::SelectArtifactTab { index } => {
+                self.handle_select_artifact_tab(index, transport);
+                self.dirty_mask |= DIRTY_SHELL | DIRTY_WORKSPACE;
+            }
+            UiEvent::SetArtifactPreviewMode { mode } => {
+                self.artifact_drawer.mode = ArtifactPreviewMode::parse_str(&mode);
+                self.refresh_artifact_tab_preview_urls();
+                self.dirty_mask |= DIRTY_SHELL | DIRTY_WORKSPACE;
+            }
+            UiEvent::SetBoardArtifactFilter { filter } => {
+                self.board_artifact_filter = ArtifactBoardFilter::parse_str(&filter);
+                self.dirty_mask |= DIRTY_WORKSPACE;
             }
             UiEvent::DisconnectRendezvous => {
                 self.rendezvous_pairing = None;
@@ -4728,7 +4833,7 @@ impl WebUiState {
                             self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
                         }
                     }
-                    EventScope::Global => {}
+                    EventScope::Global | EventScope::Scope(_) => {}
                 }
             }
             DaemonEvent::TaskExited { task } => {
@@ -4741,6 +4846,9 @@ impl WebUiState {
                 if self.active_modal == ActiveModal::Tasks {
                     self.dirty_mask |= DIRTY_MODAL;
                 }
+            }
+            DaemonEvent::CardUpserted { scope_id, card } => {
+                self.handle_card_upserted(scope_id.as_str(), card.as_ref());
             }
             DaemonEvent::ScheduleFired { .. }
             | DaemonEvent::AgentHealthUpdated { .. }
@@ -5302,6 +5410,7 @@ impl WebUiState {
                     self.transcript.clear();
                     self.tree_entries.clear();
                     self.rendered_entry_ids.clear();
+                    self.turn_artifacts.clear();
                     self.pending_session_title = None;
                     self.session_loading = false;
                     self.bump_transcript_version();
@@ -5788,6 +5897,69 @@ impl WebUiState {
                         );
                         err_dirty |= DIRTY_WORKSPACE;
                     }
+                    Some(PendingRequest::ArtifactCardShow {
+                        card_id,
+                        request_gen,
+                        ..
+                    }) => {
+                        if *request_gen == self.drawer_request_gen
+                            && self.artifact_drawer.open
+                            && self.artifact_drawer.card_id.as_deref() == Some(card_id.as_str())
+                            && self.artifact_drawer.content_text.is_none()
+                            && self.artifact_drawer.content_data_uri.is_none()
+                            && !self.has_pending_artifact_read_for(card_id, *request_gen)
+                        {
+                            self.artifact_drawer.loading = false;
+                            self.artifact_drawer.error = Some(format!(
+                                "Failed to load artifact ({}): {safe_err}",
+                                err.code
+                            ));
+                            err_dirty |= DIRTY_SHELL | DIRTY_WORKSPACE;
+                        }
+                    }
+                    Some(PendingRequest::ArtifactRead {
+                        card_id,
+                        tab_index,
+                        request_gen,
+                        ..
+                    }) => {
+                        let tab_matches = self.artifact_drawer.active_tab == *tab_index
+                            || self.drawer_pending_tab == Some(*tab_index);
+                        if *request_gen == self.drawer_request_gen
+                            && self.artifact_drawer.open
+                            && self.artifact_drawer.card_id.as_deref() == Some(card_id.as_str())
+                            && tab_matches
+                        {
+                            self.artifact_drawer.loading = false;
+                            if self.artifact_drawer.content_text.is_none()
+                                && self.artifact_drawer.content_data_uri.is_none()
+                            {
+                                self.artifact_drawer.error = Some(format!(
+                                    "Failed to read artifact ({}): {safe_err}",
+                                    err.code
+                                ));
+                            }
+                            err_dirty |= DIRTY_SHELL | DIRTY_WORKSPACE;
+                        }
+                    }
+                    Some(PendingRequest::FileRead {
+                        rel_path,
+                        tab_index,
+                        request_gen,
+                    }) if *request_gen == self.drawer_request_gen
+                        && self.artifact_drawer.open
+                        && self.artifact_drawer.active_tab == *tab_index
+                        && self
+                            .artifact_drawer
+                            .active_item()
+                            .and_then(|t| t.rel_path.as_deref())
+                            == Some(rel_path.as_str()) =>
+                    {
+                        self.artifact_drawer.loading = false;
+                        self.artifact_drawer.error =
+                            Some(format!("Failed to read file ({}): {safe_err}", err.code));
+                        err_dirty |= DIRTY_SHELL | DIRTY_WORKSPACE;
+                    }
                     _ => {}
                 }
                 // Background/optional RPCs fail quietly into the diagnostics log instead of
@@ -5805,6 +5977,9 @@ impl WebUiState {
                             | PendingRequest::MeshStatus
                             | PendingRequest::PolicyGet
                             | PendingRequest::MeshBudgetSummary
+                            | PendingRequest::ArtifactCardShow { .. }
+                            | PendingRequest::ArtifactRead { .. }
+                            | PendingRequest::FileRead { .. }
                             | PendingRequest::SessionOpen {
                                 is_prefetch: true,
                                 ..
@@ -6179,6 +6354,36 @@ impl WebUiState {
                     Some(PendingRequest::Prompt | PendingRequest::Compact) => {
                         self.dirty_mask |= DIRTY_COMPOSER | DIRTY_HEADER;
                     }
+                    Some(PendingRequest::ArtifactCardShow {
+                        card_id,
+                        scope_id,
+                        request_gen,
+                    }) => {
+                        self.apply_artifact_card_show_payload(
+                            &card_id,
+                            scope_id.as_deref(),
+                            request_gen,
+                            &val,
+                        );
+                        self.dirty_mask |= DIRTY_SHELL | DIRTY_WORKSPACE;
+                    }
+                    Some(PendingRequest::ArtifactRead {
+                        card_id,
+                        tab_index,
+                        request_gen,
+                        ..
+                    }) => {
+                        self.apply_artifact_read_payload(&card_id, tab_index, request_gen, &val);
+                        self.dirty_mask |= DIRTY_SHELL | DIRTY_WORKSPACE;
+                    }
+                    Some(PendingRequest::FileRead {
+                        rel_path,
+                        tab_index,
+                        request_gen,
+                    }) => {
+                        self.apply_file_read_payload(&rel_path, tab_index, request_gen, &val);
+                        self.dirty_mask |= DIRTY_SHELL | DIRTY_WORKSPACE;
+                    }
                     Some(PendingRequest::BoardPost) if self.active_view == WebView::Swarm => {
                         self.dirty_mask |= DIRTY_WORKSPACE;
                     }
@@ -6416,6 +6621,7 @@ impl WebUiState {
                 self.next_transcript_version = self.next_transcript_version.wrapping_add(1);
                 v
             },
+            turn_artifacts: scratch.turn_artifacts,
         };
         if latest_seq > self.after_seq(&EventScope::Session(sid.clone())) {
             self.last_seq_by_scope
@@ -7747,6 +7953,7 @@ impl WebUiState {
     fn rebuild_transcript_from_tree(&mut self) {
         self.transcript.clear();
         self.rendered_entry_ids.clear();
+        self.turn_artifacts.clear();
         self.total_usage = TokenUsage::default();
         self.bump_transcript_version();
         if let Some(meta) = &self.session_meta {
@@ -7910,6 +8117,25 @@ impl WebUiState {
                     id: Some(entry.id.clone()),
                     reason: reason.clone(),
                 });
+            }
+            EntryKind::CardRef {
+                scope_id,
+                card_id,
+                tool_call_id,
+                title,
+                media_type,
+                file_count,
+                ..
+            } => {
+                self.upsert_turn_artifact_from_card_ref(
+                    card_id,
+                    scope_id.as_str(),
+                    title.as_deref(),
+                    media_type.as_deref(),
+                    *file_count,
+                    tool_call_id.as_deref(),
+                    Some(entry.id.as_str()),
+                );
             }
         }
     }
@@ -8217,6 +8443,1178 @@ impl WebUiState {
         });
         serde_json::to_string_pretty(&snapshot).unwrap_or_else(|_| "{}".to_owned())
     }
+
+    // ---- File & Artifact Presentation Drawer / Turn Strip / Live Card Upsert ----
+
+    fn find_cached_card(&self, card_id: &str) -> Option<&WebCardView> {
+        self.inbox_cards
+            .iter()
+            .find(|c| c.card_id == card_id)
+            .or_else(|| self.board_cards.iter().find(|c| c.card_id == card_id))
+    }
+
+    fn has_pending_artifact_read_for(&self, card_id: &str, request_gen: u64) -> bool {
+        self.pending_requests.values().any(|pending| {
+            matches!(
+                pending,
+                PendingRequest::ArtifactRead {
+                    card_id: pending_id,
+                    request_gen: pending_gen,
+                    ..
+                } if pending_id == card_id && *pending_gen == request_gen
+            )
+        })
+    }
+
+    fn active_workspace_file_root(&self) -> Option<FileRootRef> {
+        if let Some(sid) = self.active_session_id.clone() {
+            return Some(FileRootRef::SessionWorkspace { session_id: sid });
+        }
+        if let Some(slug) = self
+            .swarm_roster
+            .as_ref()
+            .and_then(|r| r.project.clone())
+            .or_else(|| self.projects.first().map(|p| p.slug.clone()))
+        {
+            return Some(FileRootRef::Project { slug });
+        }
+        None
+    }
+
+    fn handle_open_file_ref<T: WebTransport>(
+        &mut self,
+        uri: String,
+        title: Option<String>,
+        transport: &mut T,
+    ) {
+        match parse_epsilon_uri(&uri) {
+            Err(err) => {
+                self.bump_drawer_request_gen();
+                self.artifact_drawer = ArtifactDrawerState {
+                    open: true,
+                    uri: Some(uri.clone()),
+                    card_id: None,
+                    scope_id: None,
+                    title: title.unwrap_or(uri),
+                    tabs: Vec::new(),
+                    active_tab: 0,
+                    mode: ArtifactPreviewMode::Rendered,
+                    loading: false,
+                    error: Some(format!("Invalid file/artifact URI: {err}")),
+                    content_text: None,
+                    content_data_uri: None,
+                    truncated: false,
+                    total_lines: None,
+                    drift_status: None,
+                };
+            }
+            Ok(EpsilonUri::Artifact {
+                card_id,
+                item_idx,
+                scope_id,
+                anchor,
+            }) => {
+                let tab_index = item_idx.map(|i| i.saturating_sub(1) as usize).unwrap_or(0);
+                let line_range = extract_line_anchor(anchor.as_ref());
+                self.open_artifact_card_in_drawer(
+                    card_id,
+                    scope_id.map(|s| s.as_str().to_owned()),
+                    tab_index,
+                    title,
+                    Some(uri),
+                    line_range,
+                    transport,
+                );
+            }
+            Ok(EpsilonUri::Workspace {
+                rel_path,
+                rev,
+                anchor,
+            }) => {
+                let request_gen = self.bump_drawer_request_gen();
+                let line_range = extract_line_anchor(anchor.as_ref());
+                let Some(root) = self.active_workspace_file_root() else {
+                    self.artifact_drawer = ArtifactDrawerState {
+                        open: true,
+                        uri: Some(uri.clone()),
+                        card_id: None,
+                        scope_id: None,
+                        title: title.unwrap_or_else(|| rel_path.clone()),
+                        tabs: Vec::new(),
+                        active_tab: 0,
+                        mode: ArtifactPreviewMode::Rendered,
+                        loading: false,
+                        error: Some(
+                            "No active session or project workspace available to read live file."
+                                .to_owned(),
+                        ),
+                        content_text: None,
+                        content_data_uri: None,
+                        truncated: false,
+                        total_lines: None,
+                        drift_status: None,
+                    };
+                    return;
+                };
+
+                let filename = rel_path
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&rel_path)
+                    .to_owned();
+                let media_type = infer_media_type_from_filename(&filename).to_owned();
+                let file_url = build_files_api_url(&root, &rel_path, rev.as_deref());
+                let tab = ArtifactTabItem {
+                    title: title.clone().unwrap_or_else(|| filename.clone()),
+                    filename: filename.clone(),
+                    media_type,
+                    size_bytes: None,
+                    sha256: None,
+                    rel_path: Some(rel_path.clone()),
+                    node_label: self.local_node_label.clone(),
+                    is_snapshot: false,
+                    line_start: line_range.0,
+                    line_end: line_range.1,
+                    preview_url: None,
+                    download_url: Some(file_url.clone()),
+                    raw_url: Some(file_url),
+                };
+
+                self.artifact_drawer = ArtifactDrawerState {
+                    open: true,
+                    uri: Some(uri),
+                    card_id: None,
+                    scope_id: None,
+                    title: title.unwrap_or_else(|| rel_path.clone()),
+                    tabs: vec![tab],
+                    active_tab: 0,
+                    mode: ArtifactPreviewMode::Rendered,
+                    loading: true,
+                    error: None,
+                    content_text: None,
+                    content_data_uri: None,
+                    truncated: false,
+                    total_lines: None,
+                    drift_status: None,
+                };
+
+                let snapshot_hint = rev.as_ref().map(|r| LiveFileSnapshotHint {
+                    git_rev: Some(r.clone()),
+                    ..Default::default()
+                });
+                let params = FileReadParams {
+                    file: FileRef {
+                        origin_peer: None,
+                        node_label: self.local_node_label.clone(),
+                        root,
+                        rel_path: rel_path.clone(),
+                        anchor,
+                        snapshot_hint,
+                    },
+                    slice: ArtifactReadSlice::Bytes {
+                        offset: 0,
+                        max_bytes: 512 * 1024,
+                    },
+                    if_none_match: None,
+                    allow_git_fallback: rev.is_some(),
+                };
+                if let Ok(params_val) = serde_json::to_value(params) {
+                    let req = self.alloc_request(
+                        "file.read",
+                        params_val,
+                        PendingRequest::FileRead {
+                            rel_path,
+                            tab_index: 0,
+                            request_gen,
+                        },
+                    );
+                    let _ = transport.enqueue_request(req);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_artifact_card_in_drawer<T: WebTransport>(
+        &mut self,
+        card_id: String,
+        scope_id: Option<String>,
+        tab_index: usize,
+        title_override: Option<String>,
+        uri_override: Option<String>,
+        line_range: (Option<u32>, Option<u32>),
+        transport: &mut T,
+    ) {
+        let request_gen = self.bump_drawer_request_gen();
+        let cached = self.find_cached_card(&card_id).cloned();
+        let mode = self.artifact_drawer.mode;
+        let resolved_scope = scope_id.or_else(|| {
+            cached
+                .as_ref()
+                .and_then(|c| c.swarm_id.as_ref().map(|s| s.as_str().to_owned()))
+        });
+
+        let (drawer_title, mut tabs) = if let Some(ref card) = cached {
+            let t = title_override
+                .or_else(|| (!card.title.is_empty()).then(|| card.title.clone()))
+                .unwrap_or_else(|| card_id.clone());
+            let built = build_artifact_tabs_from_card(card, resolved_scope.as_deref(), mode);
+            (t, built)
+        } else {
+            let idx_1based = (tab_index + 1) as u32;
+            let (dl, prev) =
+                build_artifact_urls(&card_id, idx_1based, resolved_scope.as_deref(), mode);
+            let placeholder = ArtifactTabItem {
+                title: title_override.clone().unwrap_or_else(|| card_id.clone()),
+                filename: format!("{card_id}.bin"),
+                media_type: "application/octet-stream".to_owned(),
+                size_bytes: None,
+                sha256: None,
+                rel_path: None,
+                node_label: None,
+                is_snapshot: true,
+                line_start: line_range.0,
+                line_end: line_range.1,
+                preview_url: Some(prev),
+                download_url: Some(dl.clone()),
+                raw_url: Some(dl),
+            };
+            (
+                title_override.unwrap_or_else(|| card_id.clone()),
+                vec![placeholder],
+            )
+        };
+
+        let clamped_tab = if tabs.is_empty() {
+            0
+        } else {
+            tab_index.min(tabs.len() - 1)
+        };
+        if let Some(active) = tabs.get_mut(clamped_tab) {
+            if line_range.0.is_some() {
+                active.line_start = line_range.0;
+            }
+            if line_range.1.is_some() {
+                active.line_end = line_range.1;
+            }
+        }
+
+        // Preserve requested multi-file tab index until `card.show` returns real tabs.
+        let effective_target_tab = if cached.is_none() {
+            self.drawer_pending_tab = Some(tab_index);
+            tab_index
+        } else {
+            self.drawer_pending_tab = None;
+            clamped_tab
+        };
+
+        let canonical_uri = uri_override.unwrap_or_else(|| match resolved_scope.as_deref() {
+            Some(scope) if !scope.is_empty() => {
+                format!("epsilon://artifact/{card_id}?scope={scope}")
+            }
+            _ => format!("epsilon://artifact/{card_id}"),
+        });
+
+        self.artifact_drawer = ArtifactDrawerState {
+            open: true,
+            uri: Some(canonical_uri),
+            card_id: Some(card_id.clone()),
+            scope_id: resolved_scope.clone(),
+            title: drawer_title,
+            tabs,
+            active_tab: clamped_tab,
+            mode,
+            loading: true,
+            error: None,
+            content_text: None,
+            content_data_uri: None,
+            truncated: false,
+            total_lines: None,
+            drift_status: None,
+        };
+
+        if cached.is_none() {
+            let mut show_params = json!({ "card_id": card_id });
+            if let Some(ref scope) = resolved_scope
+                && let Some(obj) = show_params.as_object_mut()
+            {
+                obj.insert("scope_id".to_owned(), Value::String(scope.clone()));
+            }
+            let show_req = self.alloc_request(
+                "card.show",
+                show_params,
+                PendingRequest::ArtifactCardShow {
+                    card_id: card_id.clone(),
+                    scope_id: resolved_scope.clone(),
+                    request_gen,
+                },
+            );
+            let _ = transport.enqueue_request(show_req);
+        }
+
+        self.enqueue_active_artifact_tab_read(effective_target_tab, request_gen, transport);
+    }
+
+    fn enqueue_active_artifact_tab_read<T: WebTransport>(
+        &mut self,
+        target_tab_index: usize,
+        request_gen: u64,
+        transport: &mut T,
+    ) {
+        let active_tab = self
+            .artifact_drawer
+            .tabs
+            .get(target_tab_index)
+            .or_else(|| self.artifact_drawer.active_item())
+            .cloned();
+        let scope_typed = self
+            .artifact_drawer
+            .scope_id
+            .as_deref()
+            .and_then(|s| ScopeId::new(s).ok());
+
+        if let Some(card_id) = self.artifact_drawer.card_id.clone() {
+            if let Some(sha) = active_tab
+                .as_ref()
+                .and_then(|t| t.sha256.as_deref())
+                .and_then(|s| Sha256Digest::parse(s).ok())
+            {
+                let params = ArtifactReadParams {
+                    sha256: sha,
+                    slice: ArtifactReadSlice::Bytes {
+                        offset: 0,
+                        max_bytes: 512 * 1024,
+                    },
+                    scope_id: scope_typed,
+                    project: None,
+                    origin_peer: None,
+                };
+                if let Ok(params_val) = serde_json::to_value(params) {
+                    let req = self.alloc_request(
+                        "artifact.read",
+                        params_val,
+                        PendingRequest::ArtifactRead {
+                            card_id,
+                            tab_index: target_tab_index,
+                            method: "artifact.read",
+                            request_gen,
+                        },
+                    );
+                    let _ = transport.enqueue_request(req);
+                }
+            } else {
+                let item_idx = (target_tab_index + 1) as u32;
+                let params = ArtifactGetParams {
+                    sha256: None,
+                    card_id: Some(card_id.clone()),
+                    item_idx: Some(item_idx),
+                    scope_id: scope_typed,
+                    project: None,
+                    origin_peer: None,
+                    slice: Some(ArtifactReadSlice::Bytes {
+                        offset: 0,
+                        max_bytes: 512 * 1024,
+                    }),
+                };
+                if let Ok(params_val) = serde_json::to_value(params) {
+                    let req = self.alloc_request(
+                        "artifact.get",
+                        params_val,
+                        PendingRequest::ArtifactRead {
+                            card_id,
+                            tab_index: target_tab_index,
+                            method: "artifact.get",
+                            request_gen,
+                        },
+                    );
+                    let _ = transport.enqueue_request(req);
+                }
+            }
+            return;
+        }
+
+        if let Some(tab) = active_tab
+            && let Some(rel_path) = tab.rel_path
+            && let Some(root) = self.active_workspace_file_root()
+        {
+            let params = FileReadParams {
+                file: FileRef {
+                    origin_peer: None,
+                    node_label: self.local_node_label.clone(),
+                    root,
+                    rel_path: rel_path.clone(),
+                    anchor: None,
+                    snapshot_hint: None,
+                },
+                slice: ArtifactReadSlice::Bytes {
+                    offset: 0,
+                    max_bytes: 512 * 1024,
+                },
+                if_none_match: None,
+                allow_git_fallback: false,
+            };
+            if let Ok(params_val) = serde_json::to_value(params) {
+                let req = self.alloc_request(
+                    "file.read",
+                    params_val,
+                    PendingRequest::FileRead {
+                        rel_path,
+                        tab_index: target_tab_index,
+                        request_gen,
+                    },
+                );
+                let _ = transport.enqueue_request(req);
+            }
+        }
+    }
+
+    fn handle_select_artifact_tab<T: WebTransport>(&mut self, index: usize, transport: &mut T) {
+        if index >= self.artifact_drawer.tabs.len() {
+            return;
+        }
+        let request_gen = self.bump_drawer_request_gen();
+        self.artifact_drawer.active_tab = index;
+        self.artifact_drawer.content_text = None;
+        self.artifact_drawer.content_data_uri = None;
+        self.artifact_drawer.error = None;
+        self.artifact_drawer.drift_status = None;
+        self.artifact_drawer.total_lines = None;
+        self.artifact_drawer.truncated = false;
+        self.artifact_drawer.loading = true;
+        self.enqueue_active_artifact_tab_read(index, request_gen, transport);
+    }
+
+    fn refresh_artifact_tab_preview_urls(&mut self) {
+        let Some(card_id) = self.artifact_drawer.card_id.clone() else {
+            return;
+        };
+        let scope = self.artifact_drawer.scope_id.as_deref();
+        let mode = self.artifact_drawer.mode;
+        for (i, tab) in self.artifact_drawer.tabs.iter_mut().enumerate() {
+            let (dl, prev) = build_artifact_urls(&card_id, (i + 1) as u32, scope, mode);
+            tab.preview_url = Some(prev);
+            if tab.download_url.is_none() {
+                tab.download_url = Some(dl.clone());
+            }
+            if tab.raw_url.is_none() {
+                tab.raw_url = Some(dl);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_turn_artifact_from_card_ref(
+        &mut self,
+        card_id: &str,
+        scope_id: &str,
+        title: Option<&str>,
+        media_type: Option<&str>,
+        file_count: Option<u32>,
+        tool_call_id: Option<&str>,
+        entry_id: Option<&str>,
+    ) {
+        let cached = self.find_cached_card(card_id).cloned();
+        let mut is_snapshot = false;
+        let mut short_sha = None;
+        let mut node_label = None;
+        let mut filename = title.unwrap_or(card_id).to_owned();
+        let mut resolved_title = title.unwrap_or(card_id).to_owned();
+        let mut resolved_media = media_type.unwrap_or("application/octet-stream").to_owned();
+        let mut resolved_count = file_count.unwrap_or(1).max(1);
+
+        if let Some(ref card) = cached {
+            if !card.title.is_empty() && title.is_none() {
+                resolved_title = card.title.clone();
+            }
+            if let WebCardKind::Artifact {
+                ref artifact_kind,
+                ref path,
+                ref files,
+                is_snapshot: snap,
+                short_sha: ref sha,
+                node_label: ref nl,
+                ..
+            } = card.kind
+            {
+                is_snapshot = snap;
+                short_sha = sha.clone();
+                node_label = nl.clone().or_else(|| card.node_label.clone());
+                if media_type.is_none() && !artifact_kind.is_empty() {
+                    resolved_media = artifact_kind.clone();
+                }
+                if !files.is_empty() {
+                    resolved_count = resolved_count.max(files.len() as u32);
+                    if !files[0].filename.is_empty() {
+                        filename = files[0].filename.clone();
+                    }
+                } else if let Some(p) = path.as_deref()
+                    && let Some(base) = p.rsplit('/').next().filter(|s| !s.is_empty())
+                {
+                    filename = base.to_owned();
+                }
+            }
+        }
+
+        let uri = format!("epsilon://artifact/{card_id}?scope={scope_id}");
+        if let Some(existing) = self
+            .turn_artifacts
+            .iter_mut()
+            .find(|item| item.card_id == card_id && item.scope_id == scope_id)
+        {
+            if !resolved_title.is_empty() {
+                existing.title = resolved_title;
+            }
+            if !resolved_media.is_empty() {
+                existing.media_type = resolved_media;
+            }
+            if !filename.is_empty() {
+                existing.filename = filename;
+            }
+            existing.file_count = existing.file_count.max(resolved_count);
+            if is_snapshot {
+                existing.is_snapshot = true;
+            }
+            if short_sha.is_some() {
+                existing.short_sha = short_sha;
+            }
+            if node_label.is_some() {
+                existing.node_label = node_label;
+            }
+            if let Some(tc) = tool_call_id {
+                existing.tool_call_id = Some(tc.to_owned());
+            }
+            if let Some(eid) = entry_id {
+                existing.entry_id = Some(eid.to_owned());
+            }
+            existing.uri = uri;
+        } else {
+            self.turn_artifacts.push(TurnArtifactItem {
+                card_id: card_id.to_owned(),
+                scope_id: scope_id.to_owned(),
+                title: resolved_title,
+                media_type: resolved_media,
+                filename,
+                file_count: resolved_count,
+                is_snapshot,
+                node_label,
+                short_sha,
+                uri,
+                tool_call_id: tool_call_id.map(str::to_owned),
+                entry_id: entry_id.map(str::to_owned),
+            });
+        }
+    }
+
+    fn upsert_card_into_caches(&mut self, scope_id: Option<&str>, card: WebCardView) {
+        if let Some(existing) = self
+            .inbox_cards
+            .iter_mut()
+            .find(|c| c.card_id == card.card_id)
+        {
+            *existing = card.clone();
+        } else {
+            self.inbox_cards.push(card.clone());
+        }
+
+        let matches_active_swarm = scope_id.is_some_and(|scope| {
+            self.active_swarm_id.as_ref().is_some_and(|sw| {
+                sw.as_str() == scope
+                    || format!("swarm-{}", sw.as_str()) == scope
+                    || format!("swarm:{}", sw.as_str()) == scope
+            })
+        }) || card
+            .swarm_id
+            .as_ref()
+            .is_some_and(|sw| self.active_swarm_id.as_ref() == Some(sw));
+
+        if matches_active_swarm {
+            if let Some(existing) = self
+                .board_cards
+                .iter_mut()
+                .find(|c| c.card_id == card.card_id)
+            {
+                *existing = card;
+            } else {
+                self.board_cards.push(card);
+            }
+        }
+    }
+
+    fn handle_card_upserted(&mut self, scope_id: &str, card: &epsilon_proto::Card) {
+        let Ok(val) = serde_json::to_value(card) else {
+            return;
+        };
+        let Some(parsed) = parse_web_card_value(&val) else {
+            return;
+        };
+        self.upsert_card_into_caches(Some(scope_id), parsed.clone());
+
+        if let WebCardKind::Artifact {
+            ref artifact_kind,
+            ref path,
+            ref files,
+            is_snapshot,
+            ref short_sha,
+            ref node_label,
+            ..
+        } = parsed.kind
+        {
+            let matches_existing = self
+                .turn_artifacts
+                .iter()
+                .any(|item| item.card_id == parsed.card_id);
+            let matches_active_session = self.active_session_id.as_ref().is_some_and(|sid| {
+                sid.as_str() == scope_id
+                    || format!("session-{}", sid.as_str()) == scope_id
+                    || format!("session:{}", sid.as_str()) == scope_id
+            });
+            let matches_active_swarm = self.active_swarm_id.as_ref().is_some_and(|sw| {
+                sw.as_str() == scope_id
+                    || format!("swarm-{}", sw.as_str()) == scope_id
+                    || format!("swarm:{}", sw.as_str()) == scope_id
+            });
+
+            if matches_existing || matches_active_session || matches_active_swarm {
+                let filename = files
+                    .first()
+                    .map(|f| f.filename.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        path.as_deref()
+                            .and_then(|p| p.rsplit('/').next())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| {
+                        if parsed.title.is_empty() {
+                            parsed.card_id.clone()
+                        } else {
+                            parsed.title.clone()
+                        }
+                    });
+                let file_count = (files.len() as u32).max(1);
+                let uri = format!("epsilon://artifact/{}?scope={scope_id}", parsed.card_id);
+
+                if let Some(existing) = self
+                    .turn_artifacts
+                    .iter_mut()
+                    .find(|item| item.card_id == parsed.card_id)
+                {
+                    if !parsed.title.is_empty() {
+                        existing.title = parsed.title.clone();
+                    }
+                    if !artifact_kind.is_empty() {
+                        existing.media_type = artifact_kind.clone();
+                    }
+                    existing.filename = filename;
+                    existing.file_count = existing.file_count.max(file_count);
+                    existing.is_snapshot = is_snapshot;
+                    existing.short_sha = short_sha.clone();
+                    existing.node_label = node_label.clone().or_else(|| parsed.node_label.clone());
+                } else {
+                    self.turn_artifacts.push(TurnArtifactItem {
+                        card_id: parsed.card_id.clone(),
+                        scope_id: scope_id.to_owned(),
+                        title: if parsed.title.is_empty() {
+                            parsed.card_id.clone()
+                        } else {
+                            parsed.title.clone()
+                        },
+                        media_type: artifact_kind.clone(),
+                        filename,
+                        file_count,
+                        is_snapshot,
+                        node_label: node_label.clone().or_else(|| parsed.node_label.clone()),
+                        short_sha: short_sha.clone(),
+                        uri,
+                        tool_call_id: None,
+                        entry_id: None,
+                    });
+                }
+            }
+
+            if self.artifact_drawer.open
+                && self.artifact_drawer.card_id.as_deref() == Some(parsed.card_id.as_str())
+            {
+                self.refresh_drawer_metadata_from_card(&parsed, Some(scope_id));
+            }
+        }
+
+        self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_SHELL;
+    }
+
+    fn refresh_drawer_metadata_from_card(&mut self, card: &WebCardView, scope_id: Option<&str>) {
+        if !card.title.is_empty() {
+            self.artifact_drawer.title = card.title.clone();
+        }
+        let scope = scope_id.or(self.artifact_drawer.scope_id.as_deref());
+        let old_active_anchor = self
+            .artifact_drawer
+            .active_item()
+            .map(|t| (t.line_start, t.line_end))
+            .unwrap_or((None, None));
+        let mut new_tabs = build_artifact_tabs_from_card(card, scope, self.artifact_drawer.mode);
+        if !new_tabs.is_empty() {
+            let desired_tab = self
+                .drawer_pending_tab
+                .take()
+                .unwrap_or(self.artifact_drawer.active_tab);
+            let clamped = desired_tab.min(new_tabs.len() - 1);
+            if let Some(active) = new_tabs.get_mut(clamped) {
+                if active.line_start.is_none() {
+                    active.line_start = old_active_anchor.0;
+                }
+                if active.line_end.is_none() {
+                    active.line_end = old_active_anchor.1;
+                }
+            }
+            self.artifact_drawer.tabs = new_tabs;
+            self.artifact_drawer.active_tab = clamped;
+        }
+    }
+
+    fn apply_artifact_card_show_payload(
+        &mut self,
+        card_id: &str,
+        scope_id: Option<&str>,
+        request_gen: u64,
+        val: &Value,
+    ) {
+        let card_val = val.get("card").unwrap_or(val);
+        let Some(parsed) = parse_web_card_value(card_val) else {
+            return;
+        };
+        self.upsert_card_into_caches(scope_id, parsed.clone());
+
+        if request_gen == self.drawer_request_gen
+            && self.artifact_drawer.open
+            && self.artifact_drawer.card_id.as_deref() == Some(card_id)
+        {
+            self.refresh_drawer_metadata_from_card(&parsed, scope_id);
+            // If no binary read is pending and drawer is still empty, fall back to inline preview.
+            if self.artifact_drawer.content_text.is_none()
+                && self.artifact_drawer.content_data_uri.is_none()
+                && !self.has_pending_artifact_read_for(card_id, request_gen)
+                && let WebCardKind::Artifact { ref preview, .. } = parsed.kind
+                && !preview.is_empty()
+            {
+                self.artifact_drawer.content_text = Some(preview.clone());
+                self.artifact_drawer.total_lines = Some(preview.lines().count() as u32);
+                self.artifact_drawer.loading = false;
+                self.artifact_drawer.error = None;
+            }
+        }
+    }
+
+    fn apply_artifact_read_payload(
+        &mut self,
+        card_id: &str,
+        tab_index: usize,
+        request_gen: u64,
+        val: &Value,
+    ) {
+        let pending_placeholder = self.drawer_pending_tab == Some(tab_index);
+        if request_gen != self.drawer_request_gen
+            || !self.artifact_drawer.open
+            || self.artifact_drawer.card_id.as_deref() != Some(card_id)
+            || (!pending_placeholder && self.artifact_drawer.active_tab != tab_index)
+        {
+            return;
+        }
+        let Ok(resp) = serde_json::from_value::<ArtifactReadResponse>(val.clone()) else {
+            self.artifact_drawer.loading = false;
+            self.artifact_drawer.error =
+                Some("Malformed artifact.read / artifact.get response.".to_owned());
+            return;
+        };
+
+        let media_type = if !resp.meta.detected_media_type.trim().is_empty() {
+            resp.meta.detected_media_type.clone()
+        } else if !resp.meta.declared_media_type.trim().is_empty() {
+            resp.meta.declared_media_type.clone()
+        } else {
+            infer_media_type_from_filename(&resp.meta.filename).to_owned()
+        };
+        let tab_slot = if pending_placeholder { 0 } else { tab_index };
+        let filename = if resp.meta.filename.is_empty() {
+            self.artifact_drawer
+                .tabs
+                .get(tab_slot)
+                .map(|t| t.filename.clone())
+                .unwrap_or_else(|| format!("{card_id}.bin"))
+        } else {
+            resp.meta.filename.clone()
+        };
+
+        let scope = self.artifact_drawer.scope_id.as_deref();
+        let (dl_url, prev_url) = build_artifact_urls(
+            card_id,
+            (tab_index + 1) as u32,
+            scope,
+            self.artifact_drawer.mode,
+        );
+        if let Some(tab) = self.artifact_drawer.tabs.get_mut(tab_slot) {
+            tab.filename = filename.clone();
+            if tab.title.is_empty() || tab.title == card_id {
+                tab.title = filename.clone();
+            }
+            tab.media_type = media_type.clone();
+            tab.size_bytes = Some(resp.total_bytes.max(resp.meta.size_bytes));
+            tab.sha256 = Some(resp.sha256.as_str().to_owned());
+            tab.is_snapshot = true;
+            tab.download_url = Some(dl_url.clone());
+            tab.raw_url = Some(dl_url);
+            tab.preview_url = Some(prev_url);
+        }
+
+        populate_drawer_content_from_b64(
+            &mut self.artifact_drawer,
+            &media_type,
+            &filename,
+            &resp.data_b64,
+            !resp.eof,
+            resp.total_lines,
+        );
+    }
+
+    fn apply_file_read_payload(
+        &mut self,
+        rel_path: &str,
+        tab_index: usize,
+        request_gen: u64,
+        val: &Value,
+    ) {
+        if request_gen != self.drawer_request_gen
+            || !self.artifact_drawer.open
+            || self.artifact_drawer.active_tab != tab_index
+            || self
+                .artifact_drawer
+                .active_item()
+                .and_then(|t| t.rel_path.as_deref())
+                != Some(rel_path)
+        {
+            return;
+        }
+        let Ok(resp) = serde_json::from_value::<FileReadResponse>(val.clone()) else {
+            self.artifact_drawer.loading = false;
+            self.artifact_drawer.error = Some("Malformed file.read response.".to_owned());
+            return;
+        };
+
+        self.artifact_drawer.drift_status = match &resp.status {
+            LiveFileStatus::Fresh => None,
+            LiveFileStatus::Drifted { .. } => Some("drifted".to_owned()),
+            LiveFileStatus::HistoricalGit { resolved_git_rev } => {
+                let short = resolved_git_rev.get(0..8).unwrap_or(resolved_git_rev);
+                Some(format!("historical_git:{short}"))
+            }
+            LiveFileStatus::SnapshotFallback => Some("snapshot_fallback".to_owned()),
+            LiveFileStatus::Missing => {
+                self.artifact_drawer.loading = false;
+                self.artifact_drawer.error =
+                    Some(format!("File '{rel_path}' is missing in workspace."));
+                self.artifact_drawer.drift_status = Some("missing".to_owned());
+                return;
+            }
+        };
+
+        let filename = rel_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(rel_path)
+            .to_owned();
+        let media_type = resp
+            .media_type
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| infer_media_type_from_filename(&filename).to_owned());
+
+        if let Some(tab) = self.artifact_drawer.tabs.get_mut(tab_index) {
+            tab.media_type = media_type.clone();
+            tab.size_bytes = Some(resp.total_bytes);
+            if let Some(ref sha) = resp.sha256 {
+                tab.sha256 = Some(sha.as_str().to_owned());
+            }
+        }
+
+        if resp.not_modified {
+            self.artifact_drawer.loading = false;
+            self.artifact_drawer.error = None;
+            return;
+        }
+
+        populate_drawer_content_from_b64(
+            &mut self.artifact_drawer,
+            &media_type,
+            &filename,
+            &resp.data_b64,
+            !resp.eof,
+            resp.total_lines,
+        );
+    }
+}
+
+fn extract_line_anchor(anchor: Option<&FileAnchor>) -> (Option<u32>, Option<u32>) {
+    match anchor {
+        Some(FileAnchor::LineRange {
+            start_line,
+            end_line,
+            ..
+        }) => (Some(*start_line), Some(*end_line)),
+        _ => (None, None),
+    }
+}
+
+fn percent_encode_query_component(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn build_files_api_url(root: &FileRootRef, rel_path: &str, rev: Option<&str>) -> String {
+    let mut url = match root {
+        FileRootRef::Project { slug } => format!(
+            "/api/files?root_kind=project&slug={}&path={}",
+            percent_encode_query_component(slug.as_str()),
+            percent_encode_query_component(rel_path)
+        ),
+        FileRootRef::SwarmWorktree { swarm_id, member } => format!(
+            "/api/files?root_kind=swarm_worktree&swarm_id={}&member={}&path={}",
+            percent_encode_query_component(swarm_id.as_str()),
+            percent_encode_query_component(member),
+            percent_encode_query_component(rel_path)
+        ),
+        FileRootRef::SessionWorkspace { session_id } => format!(
+            "/api/files?root_kind=session_workspace&session_id={}&path={}",
+            percent_encode_query_component(session_id.as_str()),
+            percent_encode_query_component(rel_path)
+        ),
+    };
+    if let Some(r) = rev {
+        url.push_str("&rev=");
+        url.push_str(&percent_encode_query_component(r));
+    }
+    url
+}
+
+fn build_artifact_urls(
+    card_id: &str,
+    idx_1based: u32,
+    scope_id: Option<&str>,
+    mode: ArtifactPreviewMode,
+) -> (String, String) {
+    let enc_card = percent_encode_query_component(card_id);
+    let scope_suffix = scope_id
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("scope={}", percent_encode_query_component(s)));
+    let download_url = match &scope_suffix {
+        Some(sc) => format!("/api/artifacts/{enc_card}/{idx_1based}?{sc}"),
+        None => format!("/api/artifacts/{enc_card}/{idx_1based}"),
+    };
+    let mode_param = if mode == ArtifactPreviewMode::SandboxedInteractive {
+        "interactive"
+    } else {
+        "static"
+    };
+    let preview_url = match &scope_suffix {
+        Some(sc) => {
+            format!("/api/artifacts/{enc_card}/{idx_1based}/preview?mode={mode_param}&{sc}")
+        }
+        None => format!("/api/artifacts/{enc_card}/{idx_1based}/preview?mode={mode_param}"),
+    };
+    (download_url, preview_url)
+}
+
+fn infer_media_type_from_filename(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "md" | "markdown" => "text/markdown",
+        "org" => "text/org",
+        "html" | "htm" => "text/html",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "diff" | "patch" => "text/x-diff",
+        "json" => "application/json",
+        "toml" => "application/toml",
+        "xml" => "application/xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "hpp" | "sh"
+        | "yaml" | "yml" | "css" | "sql" | "nix" | "txt" | "log" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+fn build_artifact_tabs_from_card(
+    card: &WebCardView,
+    scope_id: Option<&str>,
+    mode: ArtifactPreviewMode,
+) -> Vec<ArtifactTabItem> {
+    let WebCardKind::Artifact {
+        ref artifact_kind,
+        ref path,
+        ref files,
+        is_snapshot,
+        ref node_label,
+        ..
+    } = card.kind
+    else {
+        return Vec::new();
+    };
+
+    if !files.is_empty() {
+        return files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let (dl, prev) = build_artifact_urls(&card.card_id, (i + 1) as u32, scope_id, mode);
+                ArtifactTabItem {
+                    title: if f.title.is_empty() {
+                        f.filename.clone()
+                    } else {
+                        f.title.clone()
+                    },
+                    filename: f.filename.clone(),
+                    media_type: if f.media_type.is_empty() {
+                        infer_media_type_from_filename(&f.filename).to_owned()
+                    } else {
+                        f.media_type.clone()
+                    },
+                    size_bytes: f.size_bytes,
+                    sha256: f.sha256.clone(),
+                    rel_path: f.rel_path.clone(),
+                    node_label: f
+                        .node_label
+                        .clone()
+                        .or_else(|| node_label.clone())
+                        .or_else(|| card.node_label.clone()),
+                    is_snapshot: f.is_snapshot,
+                    line_start: f.line_start,
+                    line_end: f.line_end,
+                    preview_url: Some(prev),
+                    download_url: Some(dl.clone()),
+                    raw_url: Some(dl),
+                }
+            })
+            .collect();
+    }
+
+    let filename = path
+        .as_deref()
+        .and_then(|p| p.rsplit('/').next())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if card.title.is_empty() {
+                format!("{}.bin", card.card_id)
+            } else {
+                card.title.clone()
+            }
+        });
+    let (dl, prev) = build_artifact_urls(&card.card_id, 1, scope_id, mode);
+    vec![ArtifactTabItem {
+        title: if card.title.is_empty() {
+            filename.clone()
+        } else {
+            card.title.clone()
+        },
+        filename: filename.clone(),
+        media_type: if artifact_kind.is_empty() || artifact_kind == "preview" {
+            infer_media_type_from_filename(&filename).to_owned()
+        } else {
+            artifact_kind.clone()
+        },
+        size_bytes: None,
+        sha256: None,
+        rel_path: path.clone(),
+        node_label: node_label.clone().or_else(|| card.node_label.clone()),
+        is_snapshot,
+        line_start: None,
+        line_end: None,
+        preview_url: Some(prev),
+        download_url: Some(dl.clone()),
+        raw_url: Some(dl),
+    }]
+}
+
+fn populate_drawer_content_from_b64(
+    drawer: &mut ArtifactDrawerState,
+    media_type: &str,
+    filename: &str,
+    data_b64: &str,
+    truncated: bool,
+    total_lines: Option<u32>,
+) {
+    let decoded = match epsilon_crypto::decode_base64(data_b64) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            drawer.loading = false;
+            drawer.error = Some(format!("Failed to decode base64 payload: {err}"));
+            return;
+        }
+    };
+
+    drawer.truncated = truncated;
+    drawer.loading = false;
+    drawer.error = None;
+
+    match detect_preview_kind(media_type, filename) {
+        ArtifactFormatKind::Image => {
+            let effective_mime = if media_type.starts_with("image/") {
+                media_type
+            } else {
+                infer_media_type_from_filename(filename)
+            };
+            if let Some(data_uri) = build_safe_image_data_uri(effective_mime, data_b64) {
+                drawer.content_data_uri = Some(data_uri);
+                drawer.content_text = None;
+                drawer.total_lines = None;
+            } else {
+                drawer.content_data_uri = None;
+                drawer.content_text = None;
+                drawer.error = Some("Unsupported or unsafe raster image payload.".to_owned());
+            }
+        }
+        ArtifactFormatKind::Binary => {
+            if !decoded.contains(&0)
+                && let Ok(text) = String::from_utf8(decoded)
+            {
+                drawer.total_lines = total_lines.or_else(|| Some(text.lines().count() as u32));
+                drawer.content_text = Some(text);
+                drawer.content_data_uri = None;
+            } else {
+                drawer.content_text = None;
+                drawer.content_data_uri = None;
+                drawer.total_lines = total_lines;
+            }
+        }
+        _ => {
+            let text = String::from_utf8(decoded)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            drawer.total_lines = total_lines.or_else(|| Some(text.lines().count() as u32));
+            drawer.content_text = Some(text);
+            drawer.content_data_uri = None;
+        }
+    }
 }
 
 fn summarize_entry_kind(kind: &EntryKind) -> (&'static str, String) {
@@ -8253,6 +9651,9 @@ fn summarize_entry_kind(kind: &EntryKind) -> (&'static str, String) {
             "cancelled",
             reason.clone().unwrap_or_else(|| "cancelled".to_owned()),
         ),
+        EntryKind::CardRef { card_id, title, .. } => {
+            ("artifact", title.clone().unwrap_or_else(|| card_id.clone()))
+        }
     }
 }
 
@@ -8325,6 +9726,12 @@ pub(crate) fn parse_web_card_value(val: &Value) -> Option<WebCardView> {
     let title = obj
         .get("title")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("kind")
+                .and_then(|k| k.get("title"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("")
         .to_owned();
     let status = obj
@@ -8530,23 +9937,112 @@ pub(crate) fn parse_web_card_value(val: &Value) -> Option<WebCardView> {
                 findings,
             }
         }
-        "artifact" => WebCardKind::Artifact {
-            artifact_kind: kind_obj
+        "artifact" => {
+            let primary_ref = kind_obj
+                .get("reference")
+                .map(parse_presentation_ref_summary);
+            let files = kind_obj
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(parse_web_artifact_file_summary)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
+            // GAP-3: always preserve `path` even when `preview` is present; fall back to
+            // `reference.rel_path` or `files[0].rel_path` when top-level `path` is absent.
+            let path = kind_obj
+                .get("path")
+                .or_else(|| obj.get("path"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| primary_ref.as_ref().and_then(|r| r.rel_path.clone()))
+                .or_else(|| files.first().and_then(|f| f.rel_path.clone()));
+
+            let artifact_kind = kind_obj
                 .get("artifact_kind")
                 .or_else(|| kind_obj.get("media_type"))
                 .or_else(|| kind_obj.get("format"))
                 .and_then(Value::as_str)
-                .unwrap_or("preview")
-                .to_owned(),
-            preview: kind_obj
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    primary_ref
+                        .as_ref()
+                        .map(|r| r.media_type.clone())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    files
+                        .first()
+                        .map(|f| f.media_type.clone())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "preview".to_owned());
+
+            let preview = kind_obj
                 .get("preview")
                 .or_else(|| kind_obj.get("body"))
-                .or_else(|| kind_obj.get("path"))
-                .or_else(|| kind_obj.get("title"))
                 .and_then(Value::as_str)
-                .unwrap_or(&title)
-                .to_owned(),
-        },
+                .unwrap_or("")
+                .to_owned();
+
+            let full_sha = kind_obj
+                .get("sha256")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| primary_ref.as_ref().and_then(|r| r.sha256.clone()))
+                .or_else(|| files.first().and_then(|f| f.sha256.clone()));
+
+            let short_sha = kind_obj
+                .get("short_sha")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    full_sha
+                        .as_deref()
+                        .and_then(|s| s.get(0..6))
+                        .map(str::to_owned)
+                });
+
+            let is_snapshot = kind_obj
+                .get("is_snapshot")
+                .and_then(Value::as_bool)
+                .or_else(|| primary_ref.as_ref().map(|r| r.is_snapshot))
+                .or_else(|| files.first().map(|f| f.is_snapshot))
+                .unwrap_or(full_sha.is_some());
+
+            let artifact_node_label = kind_obj
+                .get("node_label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| primary_ref.as_ref().and_then(|r| r.node_label.clone()))
+                .or_else(|| files.first().and_then(|f| f.node_label.clone()))
+                .or_else(|| node_label.clone());
+
+            let pinned = kind_obj
+                .get("pinned")
+                .or_else(|| obj.get("pinned"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            WebCardKind::Artifact {
+                artifact_kind,
+                preview,
+                path,
+                files,
+                is_snapshot,
+                short_sha,
+                node_label: artifact_node_label,
+                pinned,
+            }
+        }
         "alert" => WebCardKind::Alert {
             severity: kind_obj
                 .get("severity")
@@ -8604,6 +10100,210 @@ pub(crate) fn parse_web_card_value(val: &Value) -> Option<WebCardView> {
         response_summary,
         created_at_ms,
         updated_at_ms,
+    })
+}
+
+fn parse_anchor_lines(val: Option<&Value>) -> (Option<u32>, Option<u32>) {
+    let Some(obj) = val.and_then(Value::as_object) else {
+        return (None, None);
+    };
+    let start = obj
+        .get("start_line")
+        .or_else(|| obj.get("line_start"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let end = obj
+        .get("end_line")
+        .or_else(|| obj.get("line_end"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    (start, end)
+}
+
+fn parse_presentation_ref_summary(val: &Value) -> WebArtifactFileSummary {
+    let ref_kind = val
+        .get("ref_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let live_obj = match ref_kind.as_str() {
+        "live" => Some(val.get("file").unwrap_or(val)),
+        "hybrid" => val.get("live").or_else(|| val.get("file")),
+        _ => val.get("file").or_else(|| val.get("live")),
+    };
+    let snap_obj = match ref_kind.as_str() {
+        "artifact" | "snapshot" => Some(val.get("artifact").unwrap_or(val)),
+        "hybrid" => val.get("snapshot").or_else(|| val.get("artifact")),
+        _ => val.get("artifact").or_else(|| val.get("snapshot")),
+    };
+
+    let rel_path = live_obj
+        .and_then(|o| o.get("rel_path").or_else(|| o.get("path")))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let sha256 = snap_obj
+        .and_then(|o| o.get("sha256"))
+        .or_else(|| val.get("sha256"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let size_bytes = snap_obj
+        .and_then(|o| o.get("size_bytes"))
+        .or_else(|| val.get("size_bytes"))
+        .and_then(Value::as_u64);
+
+    let media_type = snap_obj
+        .and_then(|o| o.get("media_type"))
+        .or_else(|| val.get("media_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    let filename = snap_obj
+        .and_then(|o| o.get("filename"))
+        .or_else(|| val.get("filename"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            rel_path
+                .as_deref()
+                .and_then(|p| p.rsplit('/').next())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+
+    let node_label = live_obj
+        .and_then(|o| o.get("node_label"))
+        .or_else(|| snap_obj.and_then(|o| o.get("node_label")))
+        .or_else(|| val.get("node_label"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+
+    let (line_start, line_end) = parse_anchor_lines(
+        live_obj
+            .and_then(|o| o.get("anchor"))
+            .or_else(|| val.get("anchor")),
+    );
+
+    let is_snapshot =
+        matches!(ref_kind.as_str(), "artifact" | "snapshot" | "hybrid") || sha256.is_some();
+
+    WebArtifactFileSummary {
+        title: filename.clone(),
+        filename,
+        media_type,
+        size_bytes,
+        sha256,
+        rel_path,
+        is_snapshot,
+        node_label,
+        line_start,
+        line_end,
+    }
+}
+
+fn parse_web_artifact_file_summary(val: &Value) -> Option<WebArtifactFileSummary> {
+    let obj = val.as_object()?;
+    if let Some(ref_val) = obj.get("reference") {
+        let mut summary = parse_presentation_ref_summary(ref_val);
+        if let Some(t) = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            summary.title = t.to_owned();
+        }
+        if summary.filename.is_empty() {
+            summary.filename = summary.title.clone();
+        }
+        if summary.title.is_empty() {
+            summary.title = summary.filename.clone();
+        }
+        if summary.media_type.is_empty()
+            && let Some(mt) = obj
+                .get("media_type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        {
+            summary.media_type = mt.trim().to_owned();
+        }
+        if summary.media_type.is_empty() && !summary.filename.is_empty() {
+            summary.media_type = infer_media_type_from_filename(&summary.filename).to_owned();
+        }
+        return Some(summary);
+    }
+
+    // Flat summary object fallback
+    let rel_path = obj
+        .get("rel_path")
+        .or_else(|| obj.get("path"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let filename = obj
+        .get("filename")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            rel_path
+                .as_deref()
+                .and_then(|p| p.rsplit('/').next())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            obj.get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })?;
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| filename.clone());
+    let media_type = obj
+        .get("media_type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| infer_media_type_from_filename(&filename).to_owned());
+    let sha256 = obj
+        .get("sha256")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let is_snapshot = obj
+        .get("is_snapshot")
+        .and_then(Value::as_bool)
+        .unwrap_or(sha256.is_some());
+    let node_label = obj
+        .get("node_label")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let (line_start, line_end) = parse_anchor_lines(Some(val));
+
+    Some(WebArtifactFileSummary {
+        title,
+        filename,
+        media_type,
+        size_bytes: obj.get("size_bytes").and_then(Value::as_u64),
+        sha256,
+        rel_path,
+        is_snapshot,
+        node_label,
+        line_start,
+        line_end,
     })
 }
 
@@ -9896,5 +11596,645 @@ mod state_engine_tests {
             }),
             "resubscribe_after_reconnect must not locally subscribe a remote session_id"
         );
+    }
+
+    #[test]
+    fn parse_web_card_value_artifact_v2_preserves_path_and_parses_presented_files() {
+        let sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        // GAP-3: path preserved even when preview is present, plus hybrid PresentedFile bundle
+        let val = json!({
+            "card_id": "art_gap3test",
+            "author": "agent-1",
+            "title": "Design Spec",
+            "state": "open",
+            "kind": {
+                "card_kind": "artifact",
+                "title": "Design Spec",
+                "media_type": "text/markdown",
+                "path": "docs/spec.md",
+                "preview": "# Summary\nAll good.",
+                "pinned": true,
+                "files": [
+                    {
+                        "title": "spec.md",
+                        "disposition": "primary",
+                        "reference": {
+                            "ref_kind": "hybrid",
+                            "live": {
+                                "node_label": "orcrist",
+                                "root": { "root_kind": "project", "slug": "epsilon" },
+                                "rel_path": "docs/spec.md",
+                                "anchor": { "anchor_kind": "line_range", "start_line": 10, "end_line": 20 }
+                            },
+                            "snapshot": {
+                                "sha256": sha,
+                                "size_bytes": 2048,
+                                "media_type": "text/markdown",
+                                "filename": "spec.md"
+                            }
+                        }
+                    },
+                    {
+                        "title": "metrics.csv",
+                        "filename": "metrics.csv",
+                        "media_type": "text/csv",
+                        "size_bytes": 512,
+                        "rel_path": "out/metrics.csv",
+                        "is_snapshot": false
+                    }
+                ]
+            }
+        });
+
+        let parsed = parse_web_card_value(&val).expect("parsed artifact v2 card");
+        let WebCardKind::Artifact {
+            artifact_kind,
+            preview,
+            path,
+            files,
+            is_snapshot,
+            short_sha,
+            node_label,
+            pinned,
+        } = parsed.kind
+        else {
+            panic!("expected WebCardKind::Artifact");
+        };
+        assert_eq!(artifact_kind, "text/markdown");
+        assert_eq!(preview, "# Summary\nAll good.");
+        assert_eq!(path.as_deref(), Some("docs/spec.md"));
+        assert!(is_snapshot);
+        assert_eq!(short_sha.as_deref(), Some("a1b2c3"));
+        assert_eq!(node_label.as_deref(), Some("orcrist"));
+        assert!(pinned);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].filename, "spec.md");
+        assert_eq!(files[0].sha256.as_deref(), Some(sha));
+        assert_eq!(files[0].line_start, Some(10));
+        assert_eq!(files[0].line_end, Some(20));
+        assert_eq!(files[1].filename, "metrics.csv");
+        assert_eq!(files[1].rel_path.as_deref(), Some("out/metrics.csv"));
+        assert!(!files[1].is_snapshot);
+
+        // Also verifies fallback path extraction from nested `reference.file.rel_path` when top-level path absent
+        let nested_ref = json!({
+            "card_id": "art_nested",
+            "kind": {
+                "card_kind": "artifact",
+                "title": "Live Code",
+                "media_type": "text/plain",
+                "preview": "fn main() {}",
+                "reference": {
+                    "ref_kind": "live",
+                    "file": {
+                        "rel_path": "src/main.rs",
+                        "node_label": "local"
+                    }
+                }
+            }
+        });
+        let parsed2 = parse_web_card_value(&nested_ref).expect("parsed nested ref card");
+        let WebCardKind::Artifact {
+            path: p2,
+            is_snapshot: snap2,
+            ..
+        } = parsed2.kind
+        else {
+            panic!("expected artifact");
+        };
+        assert_eq!(p2.as_deref(), Some("src/main.rs"));
+        assert!(!snap2);
+    }
+
+    #[test]
+    fn card_ref_folds_deduplicated_turn_artifacts_and_clears_on_session_switch() {
+        let mut state = WebUiState::new();
+        // Pre-seed inbox card so CardRef enriches metadata from inbox_cards.
+        let sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        state.inbox_cards.push(
+            parse_web_card_value(&json!({
+                "card_id": "art_turn1",
+                "title": "Audit Report",
+                "kind": {
+                    "card_kind": "artifact",
+                    "title": "Audit Report",
+                    "media_type": "text/markdown",
+                    "reference": {
+                        "ref_kind": "artifact",
+                        "sha256": sha,
+                        "size_bytes": 100,
+                        "media_type": "text/markdown",
+                        "filename": "audit.md"
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+
+        let make_card_ref = |id: &str, tc: Option<&str>| SessionEntry {
+            id: EntryId::from(id),
+            parent_id: None,
+            ts_ms: 100,
+            kind: EntryKind::CardRef {
+                scope_id: ScopeId::new("session-s1").unwrap(),
+                card_id: "art_turn1".to_owned(),
+                role: Default::default(),
+                tool_call_id: tc.map(str::to_owned),
+                title: Some("Audit Report".to_owned()),
+                media_type: Some("text/markdown".to_owned()),
+                file_count: Some(2),
+            },
+            idempotency_key: None,
+        };
+
+        let meta1 = SessionMeta {
+            session_id: SessionId::from("s1"),
+            project_key: "proj".to_owned(),
+            workspace_path: "/tmp/ws".to_owned(),
+            title: Some("S1".to_owned()),
+            model: ModelConfig::new(DEFAULT_MODEL_NAME),
+            created_at_ms: 1,
+            head_id: None,
+            swarm_id: None,
+            agent_name: None,
+            is_reflector: false,
+            direnv_mode: None,
+        };
+        // Duplicate CardRef for same (card_id, scope_id) deduplicates cleanly.
+        state.hydrate_session(
+            meta1,
+            SessionState::Idle,
+            vec![
+                make_card_ref("e1", Some("tc-1")),
+                make_card_ref("e2", Some("tc-1")),
+            ],
+            2,
+        );
+        assert_eq!(state.turn_artifacts.len(), 1);
+        let item = &state.turn_artifacts[0];
+        assert_eq!(item.card_id, "art_turn1");
+        assert_eq!(item.scope_id, "session-s1");
+        assert_eq!(item.uri, "epsilon://artifact/art_turn1?scope=session-s1");
+        assert_eq!(item.tool_call_id.as_deref(), Some("tc-1"));
+        assert_eq!(item.file_count, 2);
+        assert!(item.is_snapshot);
+        assert_eq!(item.short_sha.as_deref(), Some("a1b2c3"));
+
+        // Switching to a new session clears turn_artifacts.
+        let meta2 = SessionMeta {
+            session_id: SessionId::from("s2"),
+            project_key: "proj".to_owned(),
+            workspace_path: "/tmp/ws".to_owned(),
+            title: Some("S2".to_owned()),
+            model: ModelConfig::new(DEFAULT_MODEL_NAME),
+            created_at_ms: 2,
+            head_id: None,
+            swarm_id: None,
+            agent_name: None,
+            is_reflector: false,
+            direnv_mode: None,
+        };
+        state.hydrate_session(meta2, SessionState::Idle, Vec::new(), 1);
+        assert!(state.turn_artifacts.is_empty());
+    }
+
+    #[test]
+    fn card_upserted_updates_inbox_turn_artifacts_and_open_drawer() {
+        let mut state = WebUiState::new();
+        state.active_session_id = Some(SessionId::from("sess-live"));
+        state.artifact_drawer.open = true;
+        state.artifact_drawer.card_id = Some("art_live1".to_owned());
+
+        let sha =
+            Sha256Digest::parse("a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90")
+                .unwrap();
+        let card = epsilon_proto::Card {
+            card_id: "art_live1".to_owned(),
+            swarm_id: SwarmId::from("sw-1"),
+            scope_id: Some(ScopeId::new("sess-live").unwrap()),
+            seq: 1,
+            thread_id: None,
+            parent_card_id: None,
+            from: "worker-1".to_owned(),
+            to: Vec::new(),
+            title: Some("Updated Dashboard".to_owned()),
+            kind: epsilon_proto::CardKind::Artifact {
+                title: "Updated Dashboard".to_owned(),
+                media_type: "text/html".to_owned(),
+                path: Some("out/dash.html".to_owned()),
+                preview: None,
+                reference: Some(epsilon_proto::FilePresentationRef::artifact(
+                    epsilon_proto::ArtifactRef {
+                        sha256: sha,
+                        size_bytes: 512,
+                        media_type: "text/html".to_owned(),
+                        filename: "dash.html".to_owned(),
+                        origin_peer: None,
+                        preview_sha256: None,
+                        preview_media_type: None,
+                    },
+                )),
+                files: Vec::new(),
+                source_session_id: None,
+                source_entry_id: None,
+                pinned: false,
+            },
+            state: epsilon_proto::CardLifecycleState::Open,
+            responses: Vec::new(),
+            created_at_ms: 100,
+            expires_at_ms: None,
+            delegated_by: None,
+        };
+
+        let env = EventEnvelope {
+            scope: EventScope::Global,
+            seq: 1,
+            event: DaemonEvent::CardUpserted {
+                scope_id: ScopeId::new("sess-live").unwrap(),
+                card: Box::new(card),
+            },
+        };
+        assert!(state.apply_event_envelope(env));
+        assert!(state.inbox_cards.iter().any(|c| c.card_id == "art_live1"));
+        assert_eq!(state.turn_artifacts.len(), 1);
+        assert_eq!(state.turn_artifacts[0].title, "Updated Dashboard");
+        assert_eq!(state.artifact_drawer.title, "Updated Dashboard");
+        assert_eq!(state.artifact_drawer.tabs.len(), 1);
+        assert_eq!(state.artifact_drawer.tabs[0].filename, "dash.html");
+    }
+
+    #[test]
+    fn drawer_ui_events_emit_typed_rpcs_fail_closed_on_bad_uri_and_fold_responses() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // 1. Malformed URI -> fail-closed error, ZERO RPCs emitted.
+        state.handle_ui_event(
+            UiEvent::OpenFileRef {
+                uri: "epsilon://ws/../etc/passwd".to_owned(),
+                title: Some("Evil".to_owned()),
+            },
+            &mut transport,
+        );
+        assert!(state.artifact_drawer.open);
+        assert!(!state.artifact_drawer.loading);
+        assert!(state.artifact_drawer.error.is_some());
+        assert!(transport.drain_outgoing_requests().is_empty());
+
+        // 2. Workspace URI with no active session/project -> fail-closed error, ZERO RPCs.
+        state.handle_ui_event(
+            UiEvent::OpenFileRef {
+                uri: "epsilon://ws/src/main.rs#L10-L20".to_owned(),
+                title: None,
+            },
+            &mut transport,
+        );
+        assert!(!state.artifact_drawer.loading);
+        assert!(state.artifact_drawer.error.is_some());
+        assert!(transport.drain_outgoing_requests().is_empty());
+
+        // 3. Workspace URI with active session -> emits file.read RPC and folds FileReadResponse.
+        state.active_session_id = Some(SessionId::from("sess-42"));
+        state.handle_ui_event(
+            UiEvent::OpenFileRef {
+                uri: "epsilon://ws/src/main.rs#L10-L20".to_owned(),
+                title: Some("main.rs".to_owned()),
+            },
+            &mut transport,
+        );
+        assert!(state.artifact_drawer.loading);
+        assert_eq!(state.artifact_drawer.tabs[0].preview_url, None);
+        assert_eq!(
+            state.artifact_drawer.tabs[0].download_url.as_deref(),
+            Some("/api/files?root_kind=session_workspace&session_id=sess-42&path=src%2Fmain.rs")
+        );
+        assert_eq!(state.artifact_drawer.tabs[0].line_start, Some(10));
+        assert_eq!(state.artifact_drawer.tabs[0].line_end, Some(20));
+
+        let reqs = transport.drain_outgoing_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "file.read");
+
+        let file_resp = FileReadResponse {
+            status: LiveFileStatus::Drifted {
+                current_sha256: Sha256Digest::parse(
+                    "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+                )
+                .unwrap(),
+                current_git_rev: None,
+            },
+            not_modified: false,
+            media_type: Some("text/plain".to_owned()),
+            is_binary: false,
+            etag: Some("\"etag-1\"".to_owned()),
+            sha256: None,
+            data_b64: "Zm4gbWFpbigpIHt9Cg==".to_owned(), // "fn main() {}\n"
+            offset: 0,
+            total_bytes: 13,
+            eof: true,
+            total_lines: Some(1),
+        };
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            reqs[0].id.clone(),
+            serde_json::to_value(file_resp).unwrap(),
+        )));
+        assert!(!state.artifact_drawer.loading);
+        assert_eq!(state.artifact_drawer.error, None);
+        assert_eq!(
+            state.artifact_drawer.content_text.as_deref(),
+            Some("fn main() {}\n")
+        );
+        assert_eq!(
+            state.artifact_drawer.drift_status.as_deref(),
+            Some("drifted")
+        );
+
+        // 4. OpenArtifactCard (uncached) -> emits card.show + artifact.get, folds raster image + preview mode toggle.
+        state.handle_ui_event(
+            UiEvent::OpenArtifactCard {
+                card_id: "art_img1".to_owned(),
+                scope_id: Some("sw-1".to_owned()),
+                item_idx: Some(0),
+            },
+            &mut transport,
+        );
+        let art_reqs = transport.drain_outgoing_requests();
+        assert_eq!(art_reqs.len(), 2);
+        assert_eq!(art_reqs[0].method, "card.show");
+        assert_eq!(art_reqs[1].method, "artifact.get");
+
+        // Switch preview mode -> updates preview_url query parameter
+        state.handle_ui_event(
+            UiEvent::SetArtifactPreviewMode {
+                mode: "interactive".to_owned(),
+            },
+            &mut transport,
+        );
+        assert_eq!(
+            state.artifact_drawer.mode,
+            ArtifactPreviewMode::SandboxedInteractive
+        );
+        assert!(
+            state.artifact_drawer.tabs[0]
+                .preview_url
+                .as_deref()
+                .unwrap()
+                .contains("?mode=interactive")
+        );
+
+        // Fold artifact.get raster PNG payload (1x1 transparent PNG)
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let sha =
+            Sha256Digest::parse("11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff")
+                .unwrap();
+        let art_resp = ArtifactReadResponse {
+            sha256: sha.clone(),
+            meta: epsilon_proto::ArtifactBlobMeta {
+                sha256: sha,
+                size_bytes: 67,
+                declared_media_type: "image/png".to_owned(),
+                detected_media_type: "image/png".to_owned(),
+                filename: "pixel.png".to_owned(),
+                created_at_ms: 1,
+                retention: Default::default(),
+                provenance: Default::default(),
+                chunk_hashes: Vec::new(),
+                preview_sha256: None,
+                preview_media_type: None,
+                labels: BTreeMap::new(),
+            },
+            data_b64: png_b64.to_owned(),
+            offset: 0,
+            total_bytes: 67,
+            eof: true,
+            total_lines: None,
+        };
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            art_reqs[1].id.clone(),
+            serde_json::to_value(art_resp).unwrap(),
+        )));
+        assert!(!state.artifact_drawer.loading);
+        assert!(
+            state
+                .artifact_drawer
+                .content_data_uri
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+        );
+
+        // 5. SelectArtifactTab + CloseArtifactDrawer + SetBoardArtifactFilter
+        state.artifact_drawer.tabs.push(ArtifactTabItem {
+            title: "second.md".to_owned(),
+            filename: "second.md".to_owned(),
+            media_type: "text/markdown".to_owned(),
+            ..Default::default()
+        });
+        state.handle_ui_event(UiEvent::SelectArtifactTab { index: 1 }, &mut transport);
+        assert_eq!(state.artifact_drawer.active_tab, 1);
+        assert!(state.artifact_drawer.loading);
+        assert_eq!(state.artifact_drawer.content_data_uri, None);
+        let tab_reqs = transport.drain_outgoing_requests();
+        assert_eq!(tab_reqs.len(), 1);
+        assert_eq!(tab_reqs[0].method, "artifact.get");
+
+        state.handle_ui_event(
+            UiEvent::SetBoardArtifactFilter {
+                filter: "artifacts".to_owned(),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.board_artifact_filter, ArtifactBoardFilter::Artifacts);
+
+        state.handle_ui_event(UiEvent::CloseArtifactDrawer, &mut transport);
+        assert!(!state.artifact_drawer.open);
+        assert!(!state.artifact_drawer.loading);
+    }
+
+    #[test]
+    fn uncached_multifile_artifact_uri_preserves_target_item_index_and_rejects_stale_responses() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.active_session_id = Some(SessionId::from("sess-race"));
+
+        // 1. Open uncached multi-file bundle at 1-based index `/2` (tab 1)
+        state.handle_ui_event(
+            UiEvent::OpenFileRef {
+                uri: "epsilon://artifact/art_bundle01/2?scope=swarm-1#L5-L9".to_owned(),
+                title: None,
+            },
+            &mut transport,
+        );
+        let reqs = transport.drain_outgoing_requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "card.show");
+        assert_eq!(reqs[1].method, "artifact.get");
+        assert_eq!(
+            reqs[1].params["item_idx"].as_u64(),
+            Some(2),
+            "uncached /2 URI must request item_idx=2, not 1"
+        );
+
+        // card.show returns 2-file bundle including a Live entry with explicit media_type
+        let sha1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let sha2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let show_payload = json!({
+            "card": {
+                "card_id": "art_bundle01",
+                "swarm_id": "swarm-1",
+                "from": "agent",
+                "title": "Build Bundle",
+                "status": "open",
+                "created_at_ms": 10,
+                "updated_at_ms": 10,
+                "kind": {
+                    "kind": "artifact",
+                    "artifact_kind": "text/plain",
+                    "preview": "bundle",
+                    "files": [
+                        {
+                            "title": "Makefile",
+                            "media_type": "text/x-makefile",
+                            "reference": {
+                                "ref_kind": "live",
+                                "file": {
+                                    "root": { "root_kind": "project", "slug": "demo" },
+                                    "rel_path": "Makefile"
+                                }
+                            }
+                        },
+                        {
+                            "title": "report.md",
+                            "media_type": "text/markdown",
+                            "reference": {
+                                "ref_kind": "artifact",
+                                "artifact": {
+                                    "sha256": sha2,
+                                    "size_bytes": 12,
+                                    "media_type": "text/markdown",
+                                    "filename": "report.md"
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            reqs[0].id.clone(),
+            show_payload,
+        )));
+        assert_eq!(state.artifact_drawer.tabs.len(), 2);
+        assert_eq!(
+            state.artifact_drawer.active_tab, 1,
+            "drawer must activate requested tab 1 after card.show"
+        );
+        assert_eq!(
+            state.artifact_drawer.tabs[0].media_type, "text/x-makefile",
+            "PresentedFile::media_type must be preserved for Live references"
+        );
+        assert_eq!(state.artifact_drawer.tabs[1].line_start, Some(5));
+        assert_eq!(state.artifact_drawer.tabs[1].line_end, Some(9));
+
+        // artifact.get for item 2 completes cleanly into tab 1
+        let item2_resp = ArtifactReadResponse {
+            sha256: Sha256Digest::parse(sha2).unwrap(),
+            meta: epsilon_proto::ArtifactBlobMeta {
+                sha256: Sha256Digest::parse(sha2).unwrap(),
+                size_bytes: 12,
+                declared_media_type: "text/markdown".to_owned(),
+                detected_media_type: "text/markdown".to_owned(),
+                filename: "report.md".to_owned(),
+                created_at_ms: 1,
+                retention: Default::default(),
+                provenance: Default::default(),
+                chunk_hashes: Vec::new(),
+                preview_sha256: None,
+                preview_media_type: None,
+                labels: BTreeMap::new(),
+            },
+            data_b64: epsilon_crypto::encode_base64(b"# Report Item 2"),
+            offset: 0,
+            total_bytes: 15,
+            eof: true,
+            total_lines: Some(1),
+        };
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            reqs[1].id.clone(),
+            serde_json::to_value(item2_resp).unwrap(),
+        )));
+        assert_eq!(
+            state.artifact_drawer.content_text.as_deref(),
+            Some("# Report Item 2")
+        );
+
+        // 2. Stale file.read race: open same rel_path at old rev, then reopen at HEAD;
+        //    stale old-rev response & error must NOT overwrite HEAD content.
+        let old_rev = sha1;
+        state.handle_ui_event(
+            UiEvent::OpenFileRef {
+                uri: format!("epsilon://ws/src/lib.rs?rev={old_rev}"),
+                title: None,
+            },
+            &mut transport,
+        );
+        let stale_req = transport.drain_outgoing_requests().pop().unwrap();
+
+        state.handle_ui_event(
+            UiEvent::OpenFileRef {
+                uri: "epsilon://ws/src/lib.rs".to_owned(),
+                title: None,
+            },
+            &mut transport,
+        );
+        let fresh_req = transport.drain_outgoing_requests().pop().unwrap();
+
+        let fresh_resp = FileReadResponse {
+            status: LiveFileStatus::Fresh,
+            not_modified: false,
+            media_type: Some("text/x-rust".to_owned()),
+            is_binary: false,
+            etag: None,
+            sha256: None,
+            data_b64: epsilon_crypto::encode_base64(b"// HEAD content"),
+            offset: 0,
+            total_bytes: 15,
+            eof: true,
+            total_lines: Some(1),
+        };
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            fresh_req.id.clone(),
+            serde_json::to_value(fresh_resp).unwrap(),
+        )));
+        assert_eq!(
+            state.artifact_drawer.content_text.as_deref(),
+            Some("// HEAD content")
+        );
+
+        // Late arrival of stale old-rev response must be ignored!
+        let stale_resp = FileReadResponse {
+            status: LiveFileStatus::HistoricalGit {
+                resolved_git_rev: old_rev.to_owned(),
+            },
+            not_modified: false,
+            media_type: Some("text/x-rust".to_owned()),
+            is_binary: false,
+            etag: None,
+            sha256: None,
+            data_b64: epsilon_crypto::encode_base64(b"// STALE old rev"),
+            offset: 0,
+            total_bytes: 16,
+            eof: true,
+            total_lines: Some(1),
+        };
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            stale_req.id.clone(),
+            serde_json::to_value(stale_resp).unwrap(),
+        )));
+        assert_eq!(
+            state.artifact_drawer.content_text.as_deref(),
+            Some("// HEAD content"),
+            "stale file.read response must not overwrite newer drawer request"
+        );
+        assert_eq!(state.artifact_drawer.drift_status, None);
     }
 }

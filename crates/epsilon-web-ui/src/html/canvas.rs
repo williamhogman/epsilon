@@ -6,9 +6,10 @@ use std::fmt::Write as _;
 
 use epsilon_proto::{MemberState, PromptMode, SessionState, TaskState};
 
+use crate::artifact_state::TurnArtifactItem;
 use crate::commands::filter_slash_commands;
 use crate::html::{
-    active_member_branch, connection_pill, escape_html, format_compact_tokens,
+    active_member_branch, artifact_drawer, connection_pill, escape_html, format_compact_tokens,
     format_transport_chip, format_usage, short_path, short_peer_id, swarm_inbox,
 };
 use crate::icons;
@@ -51,7 +52,7 @@ pub(crate) fn render_streaming_tail_article(state: &WebUiState, out: &mut String
                 .find(|e| e.id.as_str() == eid && e.ts_ms > 0)
                 .map(|e| e.ts_ms)
         });
-        render_transcript_item(idx, item, ts_ms, state.show_trace, out);
+        render_transcript_item(idx, item, ts_ms, state.show_trace, &[], out);
     }
 }
 
@@ -77,6 +78,7 @@ pub(crate) fn render_slash_menu_inner(state: &WebUiState, out: &mut String) {
 }
 
 pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
+    out.push_str(r#"<div class="eps-workspace-shell">"#);
     out.push_str(r#"<div class="eps-workspace" id="eps-main-content" tabindex="-1">"#);
     out.push_str(r#"<div class="eps-region-slot" data-region="header">"#);
     render_header(state, out);
@@ -117,6 +119,8 @@ pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
         }
     }
 
+    out.push_str("</div>");
+    artifact_drawer::render_artifact_drawer(state, out);
     out.push_str("</div>");
 }
 
@@ -960,12 +964,17 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
         .filter(|e| e.ts_ms > 0)
         .map(|e| (e.id.as_str(), e.ts_ms))
         .collect();
+    let artifacts_by_turn = build_turn_artifact_map(state);
     if state.transcript.is_empty() && !state.is_session_busy() {
         render_empty_transcript(out);
     } else if state.show_trace {
         for (idx, item) in state.transcript.iter().enumerate() {
             let ts_ms = item_entry_id(item).and_then(|eid| entry_ts.get(eid).copied());
-            render_transcript_item(idx, item, ts_ms, true, out);
+            let turn_arts = artifacts_by_turn
+                .get(&idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            render_transcript_item(idx, item, ts_ms, true, turn_arts, out);
         }
         if state.is_session_busy()
             && !matches!(
@@ -1026,7 +1035,11 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
                     }
                     if !turn.text.is_empty() {
                         activity.flush(out, None);
-                        render_transcript_item(idx, item, ts_ms, false, out);
+                        let turn_arts = artifacts_by_turn
+                            .get(&idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        render_transcript_item(idx, item, ts_ms, false, turn_arts, out);
                         if is_tail && turn.streaming {
                             tail_is_streaming_text = true;
                         }
@@ -1039,7 +1052,7 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
                 | WebTranscriptItem::TurnError { .. }
                 | WebTranscriptItem::Cancelled { .. } => {
                     activity.flush(out, None);
-                    render_transcript_item(idx, item, ts_ms, false, out);
+                    render_transcript_item(idx, item, ts_ms, false, &[], out);
                 }
             }
         }
@@ -1106,11 +1119,52 @@ fn render_empty_transcript(out: &mut String) {
     out.push_str("</div></div>");
 }
 
+fn build_turn_artifact_map(state: &WebUiState) -> BTreeMap<usize, Vec<TurnArtifactItem>> {
+    let mut by_turn: BTreeMap<usize, Vec<TurnArtifactItem>> = BTreeMap::new();
+    if state.turn_artifacts.is_empty() {
+        return by_turn;
+    }
+
+    let mut by_entry_id: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut latest_completed_idx: Option<usize> = None;
+
+    for (idx, item) in state.transcript.iter().enumerate() {
+        if let WebTranscriptItem::AssistantTurn(turn) = item {
+            let rendered = state.show_trace || !turn.text.is_empty();
+            if !rendered {
+                continue;
+            }
+            if let Some(eid) = &turn.id {
+                by_entry_id.insert(eid.as_str(), idx);
+            }
+            if !turn.streaming {
+                latest_completed_idx = Some(idx);
+            }
+        }
+    }
+
+    for art in &state.turn_artifacts {
+        let matched = art
+            .entry_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|eid| by_entry_id.get(eid).copied())
+            .or(latest_completed_idx);
+        if let Some(target_idx) = matched {
+            by_turn.entry(target_idx).or_default().push(art.clone());
+        }
+    }
+
+    by_turn
+}
+
 fn render_transcript_item(
     idx: usize,
     item: &WebTranscriptItem,
     ts_ms: Option<u64>,
     show_trace: bool,
+    turn_artifacts: &[TurnArtifactItem],
     out: &mut String,
 ) {
     let item_id_attr = match item_entry_id(item) {
@@ -1268,6 +1322,10 @@ fn render_transcript_item(
                 out.push_str(
                     r#"<div class="eps-streaming-placeholder"><span class="eps-dot dot-pulse"></span><span>Working…</span></div>"#,
                 );
+            }
+
+            if !turn_artifacts.is_empty() {
+                artifact_drawer::render_turn_artifact_strip(turn_artifacts, out);
             }
 
             if show_trace && let Some(usage) = &turn.usage {
@@ -2141,6 +2199,88 @@ mod tests {
         assert!(html.contains(r#"data-action="open-modal" data-modal="pair_mobile""#));
         assert!(html.contains(r#"eps-header-pill eps-diag-quick-btn"#));
         assert!(html.contains("<span>Diagnostics</span>"));
+        assert!(!html.contains("style="));
+    }
+
+    #[test]
+    fn turn_artifacts_attach_by_entry_id_and_fallback_to_latest_completed_assistant_turn() {
+        use crate::artifact_state::{ArtifactDrawerState, ArtifactTabItem, TurnArtifactItem};
+
+        let mut state = WebUiState::new();
+        state.transcript = vec![
+            WebTranscriptItem::AssistantTurn(AssistantTurnView {
+                id: Some(EntryId::from("e-turn-1")),
+                thought: None,
+                text: "First reply".to_owned(),
+                rendered_prose_html: None,
+                streaming: false,
+                usage: None,
+                finish_reason: None,
+            }),
+            WebTranscriptItem::AssistantTurn(AssistantTurnView {
+                id: Some(EntryId::from("e-turn-2")),
+                thought: None,
+                text: "Second reply".to_owned(),
+                rendered_prose_html: None,
+                streaming: false,
+                usage: None,
+                finish_reason: None,
+            }),
+        ];
+        state.turn_artifacts = vec![
+            TurnArtifactItem {
+                card_id: "art-first".to_owned(),
+                scope_id: "solo-1".to_owned(),
+                title: "First Diff".to_owned(),
+                media_type: "text/x-diff".to_owned(),
+                filename: "first.diff".to_owned(),
+                file_count: 1,
+                is_snapshot: true,
+                node_label: None,
+                short_sha: Some("112233".to_owned()),
+                uri: "epsilon://artifact/art-first".to_owned(),
+                tool_call_id: None,
+                entry_id: Some("e-turn-1".to_owned()),
+            },
+            TurnArtifactItem {
+                card_id: "art-unmatched".to_owned(),
+                scope_id: "solo-1".to_owned(),
+                title: "Latest Report".to_owned(),
+                media_type: "text/markdown".to_owned(),
+                filename: "report.md".to_owned(),
+                file_count: 2,
+                is_snapshot: false,
+                node_label: Some("orcrist".to_owned()),
+                short_sha: None,
+                uri: "epsilon://artifact/art-unmatched".to_owned(),
+                tool_call_id: None,
+                entry_id: None,
+            },
+        ];
+        state.artifact_drawer = ArtifactDrawerState {
+            open: true,
+            title: "Latest Report".to_owned(),
+            tabs: vec![ArtifactTabItem {
+                title: "Latest Report".to_owned(),
+                filename: "report.md".to_owned(),
+                media_type: "text/markdown".to_owned(),
+                ..Default::default()
+            }],
+            content_text: Some("# Summary".to_owned()),
+            ..Default::default()
+        };
+
+        let mut html = String::new();
+        render_workspace(&state, &mut html);
+
+        assert!(html.contains(r#"<div class="eps-workspace-shell">"#));
+        assert!(html.contains(r#"<aside class="eps-artifact-drawer""#));
+        let pos_turn_1 = html.find("First reply").expect("turn 1");
+        let pos_art_1 = html.find("First Diff").expect("art 1");
+        let pos_turn_2 = html.find("Second reply").expect("turn 2");
+        let pos_art_2 = html.find("Latest Report").expect("art 2");
+        assert!(pos_turn_1 < pos_art_1 && pos_art_1 < pos_turn_2);
+        assert!(pos_turn_2 < pos_art_2);
         assert!(!html.contains("style="));
     }
 }

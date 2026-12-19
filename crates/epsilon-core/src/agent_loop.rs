@@ -6,9 +6,9 @@ use std::task::{Context, Poll, Waker};
 
 use epsilon_proto::{
     AssistantPart, BashArgs, CoreTool, DaemonEvent, DirenvMode, DrainInterruptPhase, EntryId,
-    EntryKind, ImageAttachment, ModelConfig, PromptMode, SessionEntry, SessionId, SessionMeta,
-    SessionState, SwarmId, SystemNoticeKind, TaskInfo, TokenUsage, ToolCall, ToolResult,
-    ViewImageArgs,
+    EntryKind, ImageAttachment, ModelConfig, PromptMode, ScopeId, SessionEntry, SessionId,
+    SessionMeta, SessionState, SwarmId, SystemNoticeKind, TaskInfo, TokenUsage, ToolCall,
+    ToolResult, ViewImageArgs,
 };
 use futures::channel::mpsc::UnboundedSender;
 use futures::future::FusedFuture;
@@ -82,6 +82,9 @@ pub struct AgentLoopConfig {
     /// Optional swarm ID injected into `bash` as `$EPSILON_SWARM`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_id: Option<SwarmId>,
+    /// Optional scope ID injected into `bash` as `$EPSILON_SCOPE` (Spec §4.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<ScopeId>,
     /// Optional system instruction sent with every `ModelRequest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_instruction: Option<String>,
@@ -113,6 +116,7 @@ impl AgentLoopConfig {
             socket_path: socket_path.into(),
             agent_name: "solo".to_owned(),
             swarm_id: None,
+            scope_id: None,
             system_instruction: None,
             bash_tail_max_bytes: DEFAULT_BASH_TAIL_MAX_BYTES,
             view_image_max_bytes: DEFAULT_VIEW_IMAGE_MAX_BYTES,
@@ -120,6 +124,12 @@ impl AgentLoopConfig {
             is_reflector: false,
             direnv_mode: None,
         }
+    }
+
+    /// Builder helper setting `scope_id` injected into `bash` as `$EPSILON_SCOPE`.
+    pub fn with_scope_id(mut self, scope_id: ScopeId) -> Self {
+        self.scope_id = Some(scope_id);
+        self
     }
 }
 
@@ -142,6 +152,7 @@ enum QueuedInput {
 struct ControlState {
     steer_queue: VecDeque<QueuedInput>,
     follow_up_queue: VecDeque<QueuedInput>,
+    pending_card_refs: VecDeque<(Option<EntryId>, EntryKind)>,
     cancel_requested: bool,
     cancel_reason: Option<String>,
     /// True when cancellation is a Phase-2 drain interrupt (`F2-C8` Trace D): MUST NOT append
@@ -255,6 +266,13 @@ impl AgentControlHandle {
         }
     }
 
+    /// Enqueue a pointer-only `EntryKind::CardRef` to be appended by `AgentLoop` without
+    /// deadlocking while a tool call holds the session's agent mutex.
+    pub fn enqueue_card_ref(&self, entry_id: Option<EntryId>, kind: EntryKind) {
+        debug_assert!(matches!(kind, EntryKind::CardRef { .. }));
+        self.lock().pending_card_refs.push_back((entry_id, kind));
+    }
+
     /// Request explicit cancellation of the active turn / foreground tool, immediately waking
     /// any async waiters registered via [`Self::cancelled`].
     pub fn request_cancel(&self, reason: Option<String>) {
@@ -323,6 +341,11 @@ impl AgentControlHandle {
     fn drain_steer(&self) -> Vec<QueuedInput> {
         let mut guard = self.lock();
         guard.steer_queue.drain(..).collect()
+    }
+
+    fn drain_card_refs(&self) -> Vec<(Option<EntryId>, EntryKind)> {
+        let mut guard = self.lock();
+        guard.pending_card_refs.drain(..).collect()
     }
 
     fn pop_follow_up(&self) -> Option<QueuedInput> {
@@ -1279,6 +1302,7 @@ impl AgentLoop {
                         session_id: self.session_id.clone(),
                         result: tool_result,
                     });
+                    self.flush_pending_card_refs().await?;
 
                     if bash_cancelled || self.control.is_cancel_requested() {
                         let (reason, is_drain) = self
@@ -1313,6 +1337,8 @@ impl AgentLoop {
                 }
                 continue;
             }
+
+            self.flush_pending_card_refs().await?;
 
             // 3. No tool calls in this turn. Check steer queue first (urgent), else settle to Idle
             // and drain follow-up queue in FIFO order (PR-10).
@@ -1423,6 +1449,10 @@ impl AgentLoop {
         );
         if let Some(swarm_id) = &self.config.swarm_id {
             env.insert("EPSILON_SWARM".to_owned(), swarm_id.as_str().to_owned());
+        }
+        env.insert("EPSILON_TOOL_CALL_ID".to_owned(), call.id.clone());
+        if let Some(scope_id) = &self.config.scope_id {
+            env.insert("EPSILON_SCOPE".to_owned(), scope_id.as_str().to_owned());
         }
 
         let is_background = args.background.unwrap_or(false);
@@ -1773,6 +1803,7 @@ impl AgentLoop {
             mime_type: mime_type.to_owned(),
             base64_data,
             path: Some(resolved_path.clone()),
+            artifact_sha256: None,
         };
 
         ToolResult {
@@ -1942,6 +1973,32 @@ impl AgentLoop {
             entry: entry.clone(),
         });
         Ok(Some(entry))
+    }
+
+    /// Append a pointer-only `EntryKind::CardRef` directly to `session.jsonl` and `SessionTree`.
+    pub async fn append_card_ref(
+        &mut self,
+        entry_id: Option<EntryId>,
+        kind: EntryKind,
+    ) -> CoreResult<SessionEntry> {
+        if !matches!(kind, EntryKind::CardRef { .. }) {
+            return Err(CoreError::InvalidEntry(
+                "append_card_ref requires EntryKind::CardRef".to_owned(),
+            ));
+        }
+        let id = entry_id.unwrap_or_else(|| EntryId::from(self.deps.rng.next_id("ent")));
+        let parent_id = self.tree.head_id().cloned();
+        let ts_ms = self.deps.clock.now_ms();
+        self.append_entry_with_id(id, parent_id, ts_ms, kind).await
+    }
+
+    /// Drain any `EntryKind::CardRef` pointers queued on `AgentControlHandle` while a tool call
+    /// was running and persist them linearly onto the active branch.
+    pub async fn flush_pending_card_refs(&mut self) -> CoreResult<()> {
+        for (entry_id, kind) in self.control.drain_card_refs() {
+            self.append_card_ref(entry_id, kind).await?;
+        }
+        Ok(())
     }
 
     async fn append_entry_with_id(
@@ -2489,6 +2546,9 @@ pub fn repair_unmatched_tool_calls(
             | EntryKind::Cancelled { .. } => {
                 pending_calls.clear();
             }
+            EntryKind::CardRef { .. } => {
+                // Pointer-only artifact card anchor does not reset pending tool calls.
+            }
         }
     }
 
@@ -2682,6 +2742,10 @@ fn project_session_entries(projected: &[&SessionEntry]) -> Vec<ModelMessage> {
                         thought_signature: None,
                     }],
                 });
+            }
+            EntryKind::CardRef { .. } => {
+                // Pointer-only UI/session anchor; omitted from raw LLM prompt replay
+                // because the model already saw `epsilon show`'s stdout in `ToolResult`.
             }
         }
     }
@@ -4529,5 +4593,153 @@ mod tests {
             1,
             "iteration 1 tool call must NOT re-execute on retry"
         );
+    }
+
+    #[test]
+    fn bash_tool_injects_tool_call_id_and_scope_env_vars_and_flushes_card_refs() {
+        use epsilon_proto::CardRefRole;
+
+        let captured_env: Arc<Mutex<Option<BTreeMap<String, String>>>> = Arc::new(Mutex::new(None));
+        let control_slot: Arc<Mutex<Option<AgentControlHandle>>> = Arc::new(Mutex::new(None));
+
+        struct EnvCapturingProcess {
+            captured_env: Arc<Mutex<Option<BTreeMap<String, String>>>>,
+            control_slot: Arc<Mutex<Option<AgentControlHandle>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProcessRunner for EnvCapturingProcess {
+            async fn run_bash(
+                &self,
+                req: BashRunRequest,
+                _on_output: Option<UnboundedSender<BashOutputEvent>>,
+            ) -> CoreResult<crate::BashRunResult> {
+                *self.captured_env.lock().unwrap() = Some(req.env.clone());
+                if let Some(ctrl) = self.control_slot.lock().unwrap().as_ref() {
+                    ctrl.enqueue_card_ref(
+                        Some(EntryId::from("ent_cardref_1")),
+                        EntryKind::CardRef {
+                            scope_id: ScopeId::new("scope-alpha").unwrap(),
+                            card_id: "art_123".to_owned(),
+                            role: CardRefRole::Produced,
+                            tool_call_id: req.env.get("EPSILON_TOOL_CALL_ID").cloned(),
+                            title: Some("report.md".to_owned()),
+                            media_type: Some("text/markdown".to_owned()),
+                            file_count: Some(1),
+                        },
+                    );
+                }
+                Ok(crate::BashRunResult {
+                    exit_code: Some(0),
+                    tail_output: "shown: art_123\n".to_owned(),
+                    truncated: false,
+                    spilled_log_path: None,
+                    backgrounded_task: None,
+                    cancelled: false,
+                    direnv_notice: None,
+                })
+            }
+
+            async fn spawn_background(&self, _req: BashRunRequest) -> CoreResult<TaskInfo> {
+                unreachable!()
+            }
+            async fn task_status(&self, _task_id: &epsilon_proto::TaskId) -> CoreResult<TaskInfo> {
+                unreachable!()
+            }
+            async fn send_input(
+                &self,
+                _task_id: &epsilon_proto::TaskId,
+                _input: &str,
+            ) -> CoreResult<()> {
+                unreachable!()
+            }
+            async fn kill_task(&self, _task_id: &epsilon_proto::TaskId) -> CoreResult<()> {
+                unreachable!()
+            }
+            async fn cancel_foreground(&self, _session_id: &SessionId) -> CoreResult<bool> {
+                Ok(false)
+            }
+        }
+
+        let model = Arc::new(ScriptedModel {
+            turns: Mutex::new(VecDeque::from(vec![
+                vec![
+                    Ok(ModelStreamEvent::ToolCall(make_bash_call(
+                        "call_show_42",
+                        "epsilon show report.md",
+                    ))),
+                    Ok(ModelStreamEvent::Done {
+                        usage: None,
+                        finish_reason: Some("STOP".to_owned()),
+                    }),
+                ],
+                vec![
+                    Ok(ModelStreamEvent::TextDelta {
+                        text: "Done".to_owned(),
+                        thought_signature: None,
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        usage: None,
+                        finish_reason: Some("STOP".to_owned()),
+                    }),
+                ],
+            ])),
+        });
+        let process = Arc::new(EnvCapturingProcess {
+            captured_env: Arc::clone(&captured_env),
+            control_slot: Arc::clone(&control_slot),
+        });
+        let deps = AgentRuntimeDeps {
+            clock: Arc::new(StubClock),
+            rng: Arc::new(StubRng(std::sync::atomic::AtomicU64::new(1))),
+            fs: Arc::new(StubFs::default()),
+            process,
+            model,
+        };
+        let cfg = AgentLoopConfig::new("/sess.jsonl", "/repo", "/state/logs", "/state/daemon.sock")
+            .with_scope_id(ScopeId::new("scope-alpha").unwrap());
+        let mut agent = futures::executor::block_on(AgentLoop::create(
+            deps,
+            cfg,
+            Some(SessionId::from("sess_env_test")),
+            "proj",
+            ModelConfig::new("gemini-2.5-pro"),
+            None,
+        ))
+        .expect("create agent");
+        *control_slot.lock().unwrap() = Some(agent.control_handle());
+
+        futures::executor::block_on(agent.submit_prompt("show report", PromptMode::Normal))
+            .expect("turn succeeds");
+
+        let env = captured_env.lock().unwrap().clone().expect("bash invoked");
+        assert_eq!(
+            env.get("EPSILON_TOOL_CALL_ID").map(String::as_str),
+            Some("call_show_42")
+        );
+        assert_eq!(
+            env.get("EPSILON_SCOPE").map(String::as_str),
+            Some("scope-alpha")
+        );
+        let branch = agent.tree().active_branch().expect("active branch");
+        let card_refs: Vec<_> = branch
+            .into_iter()
+            .filter(|e| matches!(e.kind, EntryKind::CardRef { .. }))
+            .collect();
+        assert_eq!(card_refs.len(), 1);
+        assert_eq!(card_refs[0].id.as_str(), "ent_cardref_1");
+        if let EntryKind::CardRef {
+            scope_id,
+            card_id,
+            tool_call_id,
+            ..
+        } = &card_refs[0].kind
+        {
+            assert_eq!(scope_id.as_str(), "scope-alpha");
+            assert_eq!(card_id, "art_123");
+            assert_eq!(tool_call_id.as_deref(), Some("call_show_42"));
+        } else {
+            panic!("expected CardRef");
+        }
     }
 }

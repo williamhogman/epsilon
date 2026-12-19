@@ -10,16 +10,18 @@
 use std::fmt::Write as _;
 
 use epsilon_proto::{
-    ApprovalRecord, ApprovalStatus, BoardEntryKind, InboxItemKind, InboxProjectionItem, InboxTier,
-    MemberState, PeerId, TaskInfo, TaskState,
+    ApprovalRecord, ApprovalStatus, BoardEntryKind, BoardMessage, InboxItemKind,
+    InboxProjectionItem, InboxTier, MemberState, PeerId, TaskInfo, TaskState,
 };
 
+use crate::artifact_state::ArtifactBoardFilter;
+use crate::html::artifact_drawer::{format_bytes, format_provenance_badge};
 use crate::html::{
     approval_status_badge, escape_html, is_urgent_board_body, member_dot_class, member_state_label,
     trust_tier_class, trust_tier_label,
 };
 use crate::icons;
-use crate::markdown::{escape_html_attr, push_escaped, render_markdown, strip_ansi};
+use crate::markdown::{escape_html_attr, render_markdown, strip_ansi};
 use crate::state::{
     SwarmTreeRow, WebCardKind, WebCardStatus, WebCardView, WebUiState, is_member_active,
     truncate_single_line,
@@ -77,13 +79,90 @@ fn human_item_node_label<'a>(
     None
 }
 
-fn looks_like_markdown_report(body: &str) -> bool {
-    body.contains('\n')
-        || body.contains("```")
-        || body.contains("**")
-        || body.starts_with("# ")
-        || body.starts_with("## ")
-        || body.starts_with("- ")
+fn card_sort_ts(card: &WebCardView) -> u64 {
+    if card.created_at_ms > 0 {
+        card.created_at_ms
+    } else {
+        card.updated_at_ms
+    }
+}
+
+/// Highlight `@mention` tokens in already-escaped HTML produced by [`render_markdown`],
+/// strictly skipping HTML tag markup and skipping inside `<code>`, `<pre>`, `<a>`, and `<button>`.
+fn highlight_mentions_in_html(html: &str, out: &mut String) {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut skip_depth: usize = 0;
+
+    while i < len {
+        if bytes[i] == b'<' {
+            let start = i;
+            let mut end = i + 1;
+            while end < len && bytes[end] != b'>' {
+                end += 1;
+            }
+            if end < len {
+                end += 1;
+            }
+            let tag = &html[start..end];
+            let inner = tag.trim_start_matches('<').trim_end_matches('>').trim();
+            let is_closing = inner.starts_with('/');
+            let tag_name = inner
+                .trim_start_matches('/')
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            if tag_name.eq_ignore_ascii_case("code")
+                || tag_name.eq_ignore_ascii_case("pre")
+                || tag_name.eq_ignore_ascii_case("a")
+                || tag_name.eq_ignore_ascii_case("button")
+            {
+                if is_closing {
+                    skip_depth = skip_depth.saturating_sub(1);
+                } else if !inner.ends_with('/') {
+                    skip_depth = skip_depth.saturating_add(1);
+                }
+            }
+            out.push_str(tag);
+            i = end;
+            continue;
+        }
+
+        if skip_depth == 0 && bytes[i] == b'@' {
+            let preceded_by_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'-');
+            if !preceded_by_ident {
+                let start = i + 1;
+                let mut end = start;
+                while end < len
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || bytes[end] == b'_'
+                        || bytes[end] == b'-')
+                {
+                    end += 1;
+                }
+                if end > start {
+                    out.push_str(r#"<span class="eps-inline-mention">"#);
+                    out.push_str(&html[i..end]);
+                    out.push_str("</span>");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        let ch_len = html[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&html[i..i + ch_len]);
+        i += ch_len;
+    }
+}
+
+fn render_board_markdown_with_mentions(body: &str, out: &mut String) {
+    let rendered = render_markdown(body);
+    highlight_mentions_in_html(&rendered, out);
 }
 
 fn format_duration_ms(ms: u64) -> String {
@@ -892,155 +971,297 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
         out.push_str("</div>");
     }
 
-    if !state.board_cards.is_empty() {
-        let is_remote_board_read_only = state.is_active_swarm_read_only();
-        out.push_str(r#"<div class="eps-center-group">"#);
-        let _ = write!(
-            out,
-            r#"<div class="eps-group-head"><span>Cards</span><span class="eps-group-count eps-tabular">{}</span></div>"#,
-            state.board_cards.len()
-        );
-        render_web_card_list(
-            &state.board_cards,
-            &state.inbox_card_errors,
-            is_remote_board_read_only,
-            out,
-        );
-        out.push_str("</div>");
-    }
+    let is_remote_board_read_only = state.is_active_swarm_read_only();
+    let non_artifact_cards: Vec<WebCardView> = state
+        .board_cards
+        .iter()
+        .filter(|c| !matches!(c.kind, WebCardKind::Artifact { .. }))
+        .cloned()
+        .collect();
+    let open_non_artifact_cards: Vec<WebCardView> = non_artifact_cards
+        .iter()
+        .filter(|c| c.status == WebCardStatus::Open)
+        .cloned()
+        .collect();
+    let mut artifact_cards: Vec<&WebCardView> = state
+        .board_cards
+        .iter()
+        .filter(|c| matches!(c.kind, WebCardKind::Artifact { .. }))
+        .collect();
+    artifact_cards.sort_by(|a, b| {
+        card_sort_ts(a)
+            .cmp(&card_sort_ts(b))
+            .then_with(|| a.card_id.cmp(&b.card_id))
+    });
 
-    out.push_str(r#"<div class="eps-center-group">"#);
-    let total_msgs = state.board_messages.len();
+    // Crisp filter bar: [All | Open Cards | Artifacts (N)]
+    let filter = state.board_artifact_filter;
+    let all_active = filter == ArtifactBoardFilter::All;
+    let open_active = filter == ArtifactBoardFilter::OpenCards;
+    let art_active = filter == ArtifactBoardFilter::Artifacts;
     let _ = write!(
         out,
-        r#"<div class="eps-group-head"><span>Discussion &amp; Reports</span><span class="eps-group-count eps-tabular">{total_msgs}</span></div>"#
+        r#"<div class="eps-board-filter-bar" role="group" aria-label="Filter swarm board"><button type="button" class="eps-board-filter-btn{}" data-action="set-board-artifact-filter" data-filter="all" aria-pressed="{}">All</button><button type="button" class="eps-board-filter-btn{}" data-action="set-board-artifact-filter" data-filter="open_cards" aria-pressed="{}">Open Cards</button><button type="button" class="eps-board-filter-btn{}" data-action="set-board-artifact-filter" data-filter="artifacts" aria-pressed="{}">Artifacts ({})</button></div>"#,
+        if all_active { " is-active" } else { "" },
+        if all_active { "true" } else { "false" },
+        if open_active { " is-active" } else { "" },
+        if open_active { "true" } else { "false" },
+        if art_active { " is-active" } else { "" },
+        if art_active { "true" } else { "false" },
+        artifact_cards.len(),
     );
 
-    if state.swarm_loading && state.board_messages.is_empty() {
-        render_loading_skeleton("Loading swarm board", 4, out);
-    } else if state.board_messages.is_empty() {
-        out.push_str(
-            r#"<div class="eps-empty">No board messages yet. Mention an agent with <code>@name</code> below.</div>"#,
-        );
-    } else {
-        // Windowed latest-N rendering (default 40, WUI-P0-04) so giant boards stay <2,500 DOM nodes.
-        let visible_limit = state.board_visible_limit.max(1);
-        let start_idx = total_msgs.saturating_sub(visible_limit);
-        let visible_msgs = &state.board_messages[start_idx..];
-        let remaining = start_idx;
-
-        if remaining > 0 {
+    match filter {
+        ArtifactBoardFilter::OpenCards => {
+            out.push_str(r#"<div class="eps-center-group">"#);
             let _ = write!(
                 out,
-                r#"<div class="eps-board-load-more-wrap"><button type="button" class="eps-board-load-more" data-action="load-more-board">Load earlier ({remaining} remaining)</button></div>"#
+                r#"<div class="eps-group-head"><span>Open Cards</span><span class="eps-group-count eps-tabular">{}</span></div>"#,
+                open_non_artifact_cards.len()
             );
-        }
-
-        out.push_str(
-            r#"<ol class="eps-board-list eps-board-list-wide" role="log" aria-live="polite" aria-label="Swarm board messages">"#,
-        );
-        for msg in visible_msgs {
-            let view = state.board_message_view(msg.seq);
-            let is_urgent = is_urgent_board_body(&msg.body);
-            let urgent_cls = if is_urgent { " is-urgent" } else { "" };
-            let _ = write!(
-                out,
-                r#"<li class="eps-board-msg{urgent_cls}" data-seq="{}">"#,
-                msg.seq
-            );
-            out.push_str(r#"<div class="eps-board-head">"#);
-
-            // Author + Board v2 delegated_by provenance (`WUI-P0-15`)
-            let delegated_by = view
-                .and_then(|v| v.delegated_by.as_deref())
-                .or(msg.delegated_by.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if delegated_by.is_some() {
-                render_provenance_badge(Some(&msg.from), delegated_by, out);
+            if open_non_artifact_cards.is_empty() {
+                out.push_str(r#"<div class="eps-empty">No open cards on this board.</div>"#);
             } else {
-                let _ = write!(
+                render_web_card_list(
+                    &open_non_artifact_cards,
+                    &state.inbox_card_errors,
+                    is_remote_board_read_only,
                     out,
-                    r#"<strong class="eps-board-author">{}</strong>"#,
-                    escape_html(&msg.from)
                 );
             }
-
-            // Board v2 kind, resolved, and thread_id badges (`WUI-P0-15`)
-            if let Some(v) = view {
-                if let Some((kind_lbl, kind_cls)) = board_kind_badge(v.kind) {
-                    let _ = write!(
-                        out,
-                        r#"<span class="eps-chip {kind_cls}">{kind_lbl}</span>"#
-                    );
-                }
-                if v.is_resolved {
-                    out.push_str(r#"<span class="eps-chip eps-chip-ok">Resolved</span>"#);
-                }
-                if let Some(tid) = v
-                    .thread_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let esc_tid = escape_html(tid);
-                    let _ = write!(
-                        out,
-                        r#"<span class="eps-chip eps-chip-mono eps-chip-subtle" title="Thread {esc_tid}">thread:{esc_tid}</span>"#
-                    );
-                }
-            }
-
-            if is_urgent {
-                out.push_str(r#"<span class="eps-chip eps-chip-err">urgent</span>"#);
-            }
-
-            let _ = write!(
-                out,
-                r#"<span class="eps-board-seq eps-tabular">#{}</span>"#,
-                msg.seq
-            );
-
-            // Timestamp (`WUI-P1-15`)
-            let ts_ms = view
-                .map(|v| v.ts_ms)
-                .filter(|&t| t > 0)
-                .unwrap_or(msg.ts_ms);
-            render_time_el(ts_ms, out);
-
-            // Copy button (`WUI-P0-12`, `WUI-P1-15`)
-            let copy_attr = escape_html_attr(&msg.body);
-            let _ = write!(
-                out,
-                r#"<button type="button" class="eps-msg-copy-btn eps-msg-copy" data-action="copy-text" data-copy-target="board" data-copy-text="{copy_attr}" title="Copy message" aria-label="Copy message">{}<span>Copy</span></button></div>"#,
-                icons::COPY
-            );
-
-            if !msg.mentions.is_empty() {
-                out.push_str(r#"<div class="eps-board-mentions">"#);
-                for target in &msg.mentions {
-                    let _ = write!(
-                        out,
-                        r#"<span class="eps-chip eps-chip-accent eps-mention">@{}</span>"#,
-                        escape_html(target)
-                    );
-                }
-                out.push_str("</div>");
-            }
-            if looks_like_markdown_report(&msg.body) {
-                out.push_str(r#"<div class="eps-board-body eps-prose">"#);
-                out.push_str(&render_markdown(&msg.body));
-                out.push_str("</div>");
-            } else {
-                out.push_str(r#"<div class="eps-board-body">"#);
-                render_board_body_with_mentions(&msg.body, out);
-                out.push_str("</div>");
-            }
-            out.push_str("</li>");
+            out.push_str("</div>");
         }
-        out.push_str("</ol>");
+        ArtifactBoardFilter::Artifacts => {
+            out.push_str(r#"<div class="eps-center-group">"#);
+            let _ = write!(
+                out,
+                r#"<div class="eps-group-head"><span>Artifacts</span><span class="eps-group-count eps-tabular">{}</span></div>"#,
+                artifact_cards.len()
+            );
+            if state.swarm_loading && artifact_cards.is_empty() {
+                render_loading_skeleton("Loading swarm artifacts", 3, out);
+            } else if artifact_cards.is_empty() {
+                out.push_str(
+                    r#"<div class="eps-empty">No artifacts shared on this board yet.</div>"#,
+                );
+            } else {
+                out.push_str(
+                    r#"<ol class="eps-board-list eps-board-list-wide" role="log" aria-live="polite" aria-label="Swarm board artifacts">"#,
+                );
+                for card in &artifact_cards {
+                    let opts = CardRenderOpts {
+                        read_only: is_remote_board_read_only,
+                        card_error: lookup_web_card_error(card, &state.inbox_card_errors),
+                        ..CardRenderOpts::default()
+                    };
+                    render_web_card(card, 0, opts, out);
+                }
+                out.push_str("</ol>");
+            }
+            out.push_str("</div>");
+        }
+        ArtifactBoardFilter::All => {
+            // Non-artifact open cards remain in the top section; CardKind::Artifact cards
+            // are NEVER hoisted above messages and instead merge chronologically inline below.
+            if !open_non_artifact_cards.is_empty() {
+                out.push_str(r#"<div class="eps-center-group">"#);
+                let _ = write!(
+                    out,
+                    r#"<div class="eps-group-head"><span>Open Cards</span><span class="eps-group-count eps-tabular">{}</span></div>"#,
+                    open_non_artifact_cards.len()
+                );
+                render_web_card_list(
+                    &open_non_artifact_cards,
+                    &state.inbox_card_errors,
+                    is_remote_board_read_only,
+                    out,
+                );
+                out.push_str("</div>");
+            }
+
+            let closed_non_artifact_cards: Vec<&WebCardView> = state
+                .board_cards
+                .iter()
+                .filter(|c| {
+                    !matches!(c.kind, WebCardKind::Artifact { .. })
+                        && c.status != WebCardStatus::Open
+                })
+                .collect();
+
+            enum BoardStreamItem<'a> {
+                Message(&'a BoardMessage, u64),
+                Card(&'a WebCardView, u64),
+            }
+            impl<'a> BoardStreamItem<'a> {
+                fn sort_key(&self) -> (u64, u8, u64, &'a str) {
+                    match self {
+                        Self::Message(msg, ts) => (*ts, 0, msg.seq, ""),
+                        Self::Card(card, ts) => (*ts, 1, 0, card.card_id.as_str()),
+                    }
+                }
+            }
+
+            let mut stream: Vec<BoardStreamItem<'_>> = Vec::with_capacity(
+                state.board_messages.len() + artifact_cards.len() + closed_non_artifact_cards.len(),
+            );
+            for msg in &state.board_messages {
+                let ts_ms = state
+                    .board_message_view(msg.seq)
+                    .map(|v| v.ts_ms)
+                    .filter(|&t| t > 0)
+                    .unwrap_or(msg.ts_ms);
+                stream.push(BoardStreamItem::Message(msg, ts_ms));
+            }
+            for card in &artifact_cards {
+                stream.push(BoardStreamItem::Card(card, card_sort_ts(card)));
+            }
+            for card in &closed_non_artifact_cards {
+                stream.push(BoardStreamItem::Card(card, card_sort_ts(card)));
+            }
+            stream.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+
+            out.push_str(r#"<div class="eps-center-group">"#);
+            let total_entries = stream.len();
+            let _ = write!(
+                out,
+                r#"<div class="eps-group-head"><span>Discussion &amp; Reports</span><span class="eps-group-count eps-tabular">{total_entries}</span></div>"#
+            );
+
+            if state.swarm_loading && stream.is_empty() {
+                render_loading_skeleton("Loading swarm board", 4, out);
+            } else if stream.is_empty() {
+                out.push_str(
+                    r#"<div class="eps-empty">No board messages yet. Mention an agent with <code>@name</code> below.</div>"#,
+                );
+            } else {
+                // Windowed latest-N rendering (default 40, WUI-P0-04) so giant boards stay <2,500 DOM nodes.
+                let visible_limit = state.board_visible_limit.max(1);
+                let start_idx = total_entries.saturating_sub(visible_limit);
+                let visible_items = &stream[start_idx..];
+                let remaining = start_idx;
+
+                if remaining > 0 {
+                    let _ = write!(
+                        out,
+                        r#"<div class="eps-board-load-more-wrap"><button type="button" class="eps-board-load-more" data-action="load-more-board">Load earlier ({remaining} remaining)</button></div>"#
+                    );
+                }
+
+                out.push_str(
+                    r#"<ol class="eps-board-list eps-board-list-wide" role="log" aria-live="polite" aria-label="Swarm board messages">"#,
+                );
+                for entry in visible_items {
+                    match entry {
+                        BoardStreamItem::Message(msg, ts_ms) => {
+                            let view = state.board_message_view(msg.seq);
+                            let is_urgent = is_urgent_board_body(&msg.body);
+                            let urgent_cls = if is_urgent { " is-urgent" } else { "" };
+                            let _ = write!(
+                                out,
+                                r#"<li class="eps-board-msg{urgent_cls}" data-seq="{}">"#,
+                                msg.seq
+                            );
+                            out.push_str(r#"<div class="eps-board-head">"#);
+
+                            // Author + Board v2 delegated_by provenance (`WUI-P0-15`)
+                            let delegated_by = view
+                                .and_then(|v| v.delegated_by.as_deref())
+                                .or(msg.delegated_by.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if delegated_by.is_some() {
+                                render_provenance_badge(Some(&msg.from), delegated_by, out);
+                            } else {
+                                let _ = write!(
+                                    out,
+                                    r#"<strong class="eps-board-author">{}</strong>"#,
+                                    escape_html(&msg.from)
+                                );
+                            }
+
+                            // Board v2 kind, resolved, and thread_id badges (`WUI-P0-15`)
+                            if let Some(v) = view {
+                                if let Some((kind_lbl, kind_cls)) = board_kind_badge(v.kind) {
+                                    let _ = write!(
+                                        out,
+                                        r#"<span class="eps-chip {kind_cls}">{kind_lbl}</span>"#
+                                    );
+                                }
+                                if v.is_resolved {
+                                    out.push_str(
+                                        r#"<span class="eps-chip eps-chip-ok">Resolved</span>"#,
+                                    );
+                                }
+                                if let Some(tid) = v
+                                    .thread_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let esc_tid = escape_html(tid);
+                                    let _ = write!(
+                                        out,
+                                        r#"<span class="eps-chip eps-chip-mono eps-chip-subtle" title="Thread {esc_tid}">thread:{esc_tid}</span>"#
+                                    );
+                                }
+                            }
+
+                            if is_urgent {
+                                out.push_str(
+                                    r#"<span class="eps-chip eps-chip-err">urgent</span>"#,
+                                );
+                            }
+
+                            let _ = write!(
+                                out,
+                                r#"<span class="eps-board-seq eps-tabular">#{}</span>"#,
+                                msg.seq
+                            );
+
+                            // Timestamp (`WUI-P1-15`)
+                            render_time_el(*ts_ms, out);
+
+                            // Copy button (`WUI-P0-12`, `WUI-P1-15`)
+                            let copy_attr = escape_html_attr(&msg.body);
+                            let _ = write!(
+                                out,
+                                r#"<button type="button" class="eps-msg-copy-btn eps-msg-copy" data-action="copy-text" data-copy-target="board" data-copy-text="{copy_attr}" title="Copy message" aria-label="Copy message">{}<span>Copy</span></button></div>"#,
+                                icons::COPY
+                            );
+
+                            if !msg.mentions.is_empty() {
+                                out.push_str(r#"<div class="eps-board-mentions">"#);
+                                for target in &msg.mentions {
+                                    let _ = write!(
+                                        out,
+                                        r#"<span class="eps-chip eps-chip-accent eps-mention">@{}</span>"#,
+                                        escape_html(target)
+                                    );
+                                }
+                                out.push_str("</div>");
+                            }
+                            out.push_str(r#"<div class="eps-board-body eps-prose">"#);
+                            render_board_markdown_with_mentions(&msg.body, out);
+                            out.push_str("</div>");
+                            out.push_str("</li>");
+                        }
+                        BoardStreamItem::Card(card, _) => {
+                            let opts = CardRenderOpts {
+                                read_only: is_remote_board_read_only,
+                                card_error: lookup_web_card_error(card, &state.inbox_card_errors),
+                                ..CardRenderOpts::default()
+                            };
+                            render_web_card(card, 0, opts, out);
+                        }
+                    }
+                }
+                out.push_str("</ol>");
+            }
+            out.push_str("</div>");
+        }
     }
-    out.push_str("</div></section></main></div>");
+
+    out.push_str("</section></main></div>");
 
     // Docked Board composer with Jump-to-latest anchored inside `.eps-board-dock` (`WUI-P0-11`).
     let _ = write!(
@@ -1124,45 +1345,6 @@ fn render_board_composer(state: &WebUiState, board_swarm_key: &str, out: &mut St
     out.push_str(
         r#"<div class="eps-board-composer-row"><textarea name="board_text" class="eps-board-input" rows="1" aria-label="Post to swarm board" placeholder="Post to swarm board… (Enter to post, Shift+Enter for newline, @ to mention)"></textarea><button type="submit" class="eps-btn eps-btn-primary eps-btn-sm">Post</button></div></form>"#,
     );
-}
-
-fn render_board_body_with_mentions(body: &str, out: &mut String) {
-    let bytes = body.as_bytes();
-    let mut i = 0;
-    let mut plain_start = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'@' {
-            let preceded_by_ident = i > 0
-                && (bytes[i - 1].is_ascii_alphanumeric()
-                    || bytes[i - 1] == b'_'
-                    || bytes[i - 1] == b'-');
-            if !preceded_by_ident {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric()
-                        || bytes[end] == b'_'
-                        || bytes[end] == b'-')
-                {
-                    end += 1;
-                }
-                if end > start {
-                    push_escaped(out, &body[plain_start..i]);
-                    out.push_str(r#"<span class="eps-inline-mention">"#);
-                    push_escaped(out, &body[i..end]);
-                    out.push_str("</span>");
-                    i = end;
-                    plain_start = i;
-                    continue;
-                }
-            }
-        }
-        let ch_len = body[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
-    }
-    if plain_start < bytes.len() {
-        push_escaped(out, &body[plain_start..]);
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2236,13 +2418,112 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
         WebCardKind::Artifact {
             artifact_kind,
             preview,
+            path,
+            files,
+            is_snapshot,
+            short_sha,
+            node_label,
+            pinned,
         } => {
+            let scope_attr = card
+                .swarm_id
+                .as_ref()
+                .map(|s| format!(r#" data-scope-id="{}""#, escape_html_attr(s.as_str())))
+                .unwrap_or_default();
+            let prov = format_provenance_badge(
+                *is_snapshot,
+                node_label
+                    .as_deref()
+                    .or(opts.node_label)
+                    .or(card.node_label.as_deref()),
+                short_sha.as_deref(),
+            );
+
+            out.push_str(r#"<div class="eps-artifact-card">"#);
+            out.push_str(r#"<div class="eps-card-tags">"#);
             let _ = write!(
                 out,
-                r#"<div class="eps-card-tags"><span class="eps-chip eps-chip-subtle">{}</span></div><pre class="eps-card-preview">{}</pre>"#,
-                escape_html(artifact_kind),
-                escape_html(preview)
+                r#"<span class="eps-chip eps-chip-subtle">{}</span>"#,
+                escape_html(artifact_kind)
             );
+            let _ = write!(
+                out,
+                r#"<span class="eps-provenance-badge">{}</span>"#,
+                escape_html(&prov)
+            );
+            if *pinned {
+                out.push_str(r#"<span class="eps-chip eps-chip-accent">Pinned</span>"#);
+            }
+            if !opts.in_inbox {
+                out.push_str(
+                    r#"<span class="eps-artifact-info-badge">Informational · not in Inbox</span>"#,
+                );
+            }
+            out.push_str("</div>");
+
+            let display_path = path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    files.first().and_then(|f| {
+                        f.rel_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                (!f.filename.trim().is_empty()).then_some(f.filename.as_str())
+                            })
+                    })
+                });
+            if let Some(p) = display_path {
+                let _ = write!(
+                    out,
+                    r#"<div class="eps-artifact-card-path eps-mono">{}</div>"#,
+                    escape_html(p)
+                );
+            }
+
+            if !files.is_empty() {
+                out.push_str(r#"<div class="eps-artifact-file-chips">"#);
+                for (idx, file) in files.iter().enumerate() {
+                    let fname = if !file.filename.trim().is_empty() {
+                        file.filename.as_str()
+                    } else if !file.title.trim().is_empty() {
+                        file.title.as_str()
+                    } else {
+                        "file"
+                    };
+                    let _ = write!(
+                        out,
+                        r#"<button type="button" class="eps-file-chip" data-action="open-artifact-card" data-card-id="{cid}"{scope_attr} data-item-idx="{idx}"><span class="eps-file-chip-name">{}</span>"#,
+                        escape_html(fname)
+                    );
+                    if let Some(size) = file.size_bytes {
+                        let _ = write!(
+                            out,
+                            r#"<span class="eps-file-chip-meta eps-tabular">{}</span>"#,
+                            escape_html(&format_bytes(size))
+                        );
+                    }
+                    out.push_str("</button>");
+                }
+                out.push_str("</div>");
+            }
+
+            if !preview.trim().is_empty() {
+                let _ = write!(
+                    out,
+                    r#"<div class="eps-artifact-card-preview eps-prose{collapsed_cls}">{}</div>"#,
+                    render_markdown(preview)
+                );
+            }
+
+            let _ = write!(
+                out,
+                r#"<div class="eps-card-actions eps-artifact-card-actions"><button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="open-artifact-card" data-card-id="{cid}"{scope_attr} data-item-idx="0">Inspect ↗</button><button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="open-artifact-card" data-card-id="{cid}"{scope_attr} data-item-idx="0">Download ↓</button></div>"#
+            );
+            out.push_str("</div>");
         }
         WebCardKind::Alert { severity, message } => {
             let _ = write!(
@@ -3054,5 +3335,221 @@ mod tests {
         assert!(tree_html.contains("root prompt"));
         assert!(tree_html.contains(r#"data-action="switch-branch""#));
         assert!(tree_html.contains(r#"data-action="fork-branch""#));
+    }
+
+    #[test]
+    fn gap3_board_chronological_artifacts_filters_upgraded_card_and_short_markdown() {
+        use crate::artifact_state::{ArtifactBoardFilter, WebArtifactFileSummary};
+
+        let mut state = WebUiState::new();
+        let mut members = BTreeMap::new();
+        members.insert(
+            "eng".to_owned(),
+            make_member("eng", None, MemberState::Working, None),
+        );
+        let roster = SwarmRoster {
+            swarm_id: SwarmId::from("sw-art"),
+            title: "Artifact Swarm".to_owned(),
+            base_repo_path: "/tmp/repo".to_owned(),
+            project: None,
+            members,
+            stall_timeout_ms: None,
+            created_at_ms: 1,
+            archived: false,
+            archived_at_ms: None,
+        };
+        let board = vec![
+            BoardMessage {
+                seq: 1,
+                ts_ms: 1_750_000_010_000,
+                swarm_id: SwarmId::from("sw-art"),
+                from: "eng".to_owned(),
+                delegated_by: None,
+                mentions: vec!["reviewer".to_owned()],
+                body: "Check `card.rs` and @reviewer [spec](https://example.com/spec)".to_owned(),
+                op_id: None,
+                origin_peer: None,
+                lamport_ts: Some(1),
+            },
+            BoardMessage {
+                seq: 2,
+                ts_ms: 1_750_000_030_000,
+                swarm_id: SwarmId::from("sw-art"),
+                from: "reviewer".to_owned(),
+                delegated_by: None,
+                mentions: vec![],
+                body: "Looks clean after inspecting the diff!".to_owned(),
+                op_id: None,
+                origin_peer: None,
+                lamport_ts: Some(2),
+            },
+        ];
+        state.hydrate_swarm(roster, board, 2);
+        state.board_cards = vec![
+            WebCardView {
+                card_id: "card-q1".to_owned(),
+                parent_card_id: None,
+                thread_id: None,
+                swarm_id: Some(SwarmId::from("sw-art")),
+                peer_id: None,
+                node_label: None,
+                author: "eng".to_owned(),
+                delegated_by: None,
+                title: "Approve schema?".to_owned(),
+                status: WebCardStatus::Open,
+                kind: WebCardKind::Question {
+                    prompt: "Ship v2?".to_owned(),
+                    choices: vec![],
+                    multi_select: false,
+                    allow_freeform: true,
+                },
+                response_summary: None,
+                created_at_ms: 1_750_000_005_000,
+                updated_at_ms: 1_750_000_005_000,
+            },
+            WebCardView {
+                card_id: "art-mid".to_owned(),
+                parent_card_id: None,
+                thread_id: None,
+                swarm_id: Some(SwarmId::from("sw-art")),
+                peer_id: None,
+                node_label: Some("orcrist".to_owned()),
+                author: "eng".to_owned(),
+                delegated_by: None,
+                title: "Card v2 Protocol Diff".to_owned(),
+                status: WebCardStatus::Open,
+                kind: WebCardKind::Artifact {
+                    artifact_kind: "diff".to_owned(),
+                    preview: "Updated **canonical** tag `0x08`".to_owned(),
+                    path: Some("patches/card-v2.diff".to_owned()),
+                    files: vec![
+                        WebArtifactFileSummary {
+                            title: "Diff".to_owned(),
+                            filename: "card-v2.diff".to_owned(),
+                            media_type: "text/x-diff".to_owned(),
+                            size_bytes: Some(9_625),
+                            sha256: Some("c04f18aa".to_owned()),
+                            rel_path: Some("patches/card-v2.diff".to_owned()),
+                            is_snapshot: true,
+                            node_label: Some("orcrist".to_owned()),
+                            line_start: None,
+                            line_end: None,
+                        },
+                        WebArtifactFileSummary {
+                            title: "Notes".to_owned(),
+                            filename: "notes.md".to_owned(),
+                            media_type: "text/markdown".to_owned(),
+                            size_bytes: Some(512),
+                            sha256: None,
+                            rel_path: None,
+                            is_snapshot: true,
+                            node_label: None,
+                            line_start: None,
+                            line_end: None,
+                        },
+                    ],
+                    is_snapshot: true,
+                    short_sha: Some("c04f18".to_owned()),
+                    node_label: Some("orcrist".to_owned()),
+                    pinned: false,
+                },
+                response_summary: None,
+                created_at_ms: 1_750_000_020_000,
+                updated_at_ms: 1_750_000_020_000,
+            },
+        ];
+
+        // 1. Default All filter: non-artifact open card stays above, artifact merges chronologically
+        //    strictly between msg #1 (t=10s) and msg #2 (t=30s)!
+        let mut all_html = String::new();
+        render_swarm_board_canvas(&state, &mut all_html);
+        assert!(all_html.contains(r#"data-action="set-board-artifact-filter" data-filter="all" aria-pressed="true">All</button>"#));
+        assert!(all_html.contains(r#"data-action="set-board-artifact-filter" data-filter="artifacts" aria-pressed="false">Artifacts (1)</button>"#));
+
+        let pos_q1 = all_html.find("Approve schema?").expect("open card");
+        let pos_msg1 = all_html.find(r#"data-seq="1""#).expect("msg 1");
+        let pos_art = all_html.find("Card v2 Protocol Diff").expect("artifact");
+        let pos_msg2 = all_html.find(r#"data-seq="2""#).expect("msg 2");
+        assert!(
+            pos_q1 < pos_msg1 && pos_msg1 < pos_art && pos_art < pos_msg2,
+            "expected Open Card < msg #1 < chronological Artifact < msg #2"
+        );
+
+        // Short single-line markdown renders inline code, link, AND @mention highlight!
+        assert!(all_html.contains(r#"<code class="eps-inline-code">card.rs</code>"#));
+        assert!(all_html.contains(r#"class="eps-inline-mention">@reviewer</span>"#));
+        assert!(all_html.contains(r#"href="https://example.com/spec""#));
+
+        // Upgraded Artifact card renders path (not dropped!), provenance, bundled file chips,
+        // informational badge, markdown preview, and Inspect/Download actions.
+        assert!(all_html.contains("patches/card-v2.diff"));
+        assert!(
+            all_html
+                .contains(r#"<span class="eps-provenance-badge">snap · orcrist · c04f18</span>"#)
+        );
+        assert!(all_html.contains(
+            r#"<span class="eps-artifact-info-badge">Informational · not in Inbox</span>"#
+        ));
+        assert!(all_html.contains(r#"data-action="open-artifact-card" data-card-id="art-mid" data-scope-id="sw-art" data-item-idx="0""#));
+        assert!(all_html.contains(r#"data-action="open-artifact-card" data-card-id="art-mid" data-scope-id="sw-art" data-item-idx="1""#));
+        assert!(all_html.contains("<strong>canonical</strong>"));
+        assert!(all_html.contains("Inspect ↗"));
+        assert!(all_html.contains("Download ↓"));
+        assert!(!all_html.contains("style=\""));
+
+        // 2. OpenCards filter: shows non-artifact open card only, hides messages & artifacts.
+        state.board_artifact_filter = ArtifactBoardFilter::OpenCards;
+        let mut open_html = String::new();
+        render_swarm_board_canvas(&state, &mut open_html);
+        assert!(open_html.contains("Approve schema?"));
+        assert!(!open_html.contains("Card v2 Protocol Diff"));
+        assert!(!open_html.contains(r#"data-seq="1""#));
+
+        // 3. Artifacts filter: shows Artifact cards only, hides non-artifact open cards & messages.
+        state.board_artifact_filter = ArtifactBoardFilter::Artifacts;
+        let mut art_html = String::new();
+        render_swarm_board_canvas(&state, &mut art_html);
+        assert!(art_html.contains("Card v2 Protocol Diff"));
+        assert!(!art_html.contains("Approve schema?"));
+        assert!(!art_html.contains(r#"data-seq="1""#));
+
+        // 4. Resolved/closed non-artifact cards stay visible chronologically in `All`,
+        // while staying out of `Open Cards` and `Artifacts`.
+        state.board_cards.push(WebCardView {
+            card_id: "card-resolved-1".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from("sw-art")),
+            peer_id: None,
+            node_label: None,
+            author: "reviewer".to_owned(),
+            delegated_by: None,
+            title: "Resolved Approval Decision".to_owned(),
+            status: WebCardStatus::Resolved,
+            kind: WebCardKind::Approval {
+                approval_id: "apr-1".to_owned(),
+                requester_label: "reviewer".to_owned(),
+                project: "epsilon".to_owned(),
+                swarm_id: "sw-art".to_owned(),
+                op_summary: "Deploy schema".to_owned(),
+            },
+            response_summary: Some("Approved".to_owned()),
+            created_at_ms: 1_750_000_025_000,
+            updated_at_ms: 1_750_000_025_000,
+        });
+        state.board_artifact_filter = ArtifactBoardFilter::All;
+        let mut all_with_closed = String::new();
+        render_swarm_board_canvas(&state, &mut all_with_closed);
+        assert!(
+            all_with_closed.contains("Resolved Approval Decision"),
+            "resolved non-artifact cards must remain visible in All view"
+        );
+        state.board_artifact_filter = ArtifactBoardFilter::OpenCards;
+        let mut open_without_closed = String::new();
+        render_swarm_board_canvas(&state, &mut open_without_closed);
+        assert!(
+            !open_without_closed.contains("Resolved Approval Decision"),
+            "resolved non-artifact cards must not appear in Open Cards view"
+        );
     }
 }

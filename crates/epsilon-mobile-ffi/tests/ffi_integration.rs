@@ -739,6 +739,7 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
     let open_question = Card {
         card_id: "card-q1".to_owned(),
         swarm_id: SwarmId::from("sw-1"),
+        scope_id: None,
         seq: 1,
         from: hex_peer.clone(),
         delegated_by: None,
@@ -765,6 +766,7 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
     let resolved_card = Card {
         card_id: "card-done".to_owned(),
         swarm_id: SwarmId::from("sw-1"),
+        scope_id: None,
         seq: 2,
         from: "coordinator".to_owned(),
         delegated_by: None,
@@ -789,6 +791,7 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
     let dup_approval_card = Card {
         card_id: "card-appr-dup".to_owned(),
         swarm_id: SwarmId::from("sw-1"),
+        scope_id: None,
         seq: 3,
         from: "coordinator".to_owned(),
         delegated_by: None,
@@ -865,6 +868,7 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
         mixed_cards.push(Card {
             card_id: format!("open-{i:02}"),
             swarm_id: SwarmId::from("sw-1"),
+            scope_id: None,
             seq: i,
             from: "coord".to_owned(),
             delegated_by: None,
@@ -889,6 +893,7 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
         mixed_cards.push(Card {
             card_id: cid.clone(),
             swarm_id: SwarmId::from("sw-1"),
+            scope_id: None,
             seq: 100 + i,
             from: "coord".to_owned(),
             delegated_by: None,
@@ -920,6 +925,7 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
         mixed_cards.push(Card {
             card_id: format!("resolved-{i:03}"),
             swarm_id: SwarmId::from("sw-1"),
+            scope_id: None,
             seq: 200 + i,
             from: "coord".to_owned(),
             delegated_by: None,
@@ -1761,6 +1767,7 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
     let dup_approval_card = Card {
         card_id: "card-appr-dup".to_owned(),
         swarm_id: SwarmId::from("sw-1"),
+        scope_id: None,
         seq: 1,
         from: "chief-of-staff".to_owned(),
         delegated_by: Some("user".to_owned()),
@@ -1785,6 +1792,7 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
     let q_older = Card {
         card_id: "card-q-older".to_owned(),
         swarm_id: SwarmId::from("sw-1"),
+        scope_id: None,
         seq: 2,
         from: "chief-of-staff".to_owned(),
         delegated_by: Some("user".to_owned()),
@@ -1810,6 +1818,7 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
     let q_newer_woken = Card {
         card_id: "card-q-woken".to_owned(),
         swarm_id: SwarmId::from("sw-1"),
+        scope_id: None,
         seq: 3,
         from: "director".to_owned(),
         delegated_by: None,
@@ -1842,6 +1851,7 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
     let alert_card = Card {
         card_id: "card-alert-1".to_owned(),
         swarm_id: SwarmId::from("sw-1"),
+        scope_id: None,
         seq: 4,
         from: "self-reflect".to_owned(),
         delegated_by: None,
@@ -1863,6 +1873,7 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
     let snoozed_soon = Card {
         card_id: "card-snooze-soon".to_owned(),
         swarm_id: SwarmId::from("sw-1"),
+        scope_id: None,
         seq: 5,
         from: "director".to_owned(),
         delegated_by: None,
@@ -1884,6 +1895,7 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
     let snoozed_later = Card {
         card_id: "card-snooze-later".to_owned(),
         swarm_id: SwarmId::from("sw-1"),
+        scope_id: None,
         seq: 6,
         from: "director".to_owned(),
         delegated_by: None,
@@ -1906,6 +1918,7 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
     let resolved_older = Card {
         card_id: "card-res-older".to_owned(),
         swarm_id: SwarmId::from("sw-1"),
+        scope_id: None,
         seq: 7,
         from: "coord".to_owned(),
         delegated_by: None,
@@ -1928,6 +1941,7 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
     let resolved_newer = Card {
         card_id: "card-res-newer".to_owned(),
         swarm_id: SwarmId::from("sw-1"),
+        scope_id: None,
         seq: 8,
         from: "coord".to_owned(),
         delegated_by: None,

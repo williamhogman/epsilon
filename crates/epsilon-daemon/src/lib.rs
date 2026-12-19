@@ -3,6 +3,8 @@
 //! (ADR 0003..0009, ADR 0013, ADR 0016, PR-03..PR-09).
 
 pub mod agent_rpc;
+pub mod artifact_rpc;
+pub mod blob_store;
 pub mod board_v2;
 pub mod bus_rpc;
 pub mod card_rpc;
@@ -23,7 +25,12 @@ pub mod rendezvous_service;
 pub mod server;
 pub mod state;
 pub mod transfer;
+pub mod workspace_file;
 
+pub use blob_store::{
+    BlobPutResult, BlobSliceResult, BlobStore, BlobStoreError, DEFAULT_GC_CREATION_GRACE_MS,
+    DEFAULT_UPLOAD_IDLE_TIMEOUT_MS,
+};
 pub use bus_rpc::{DEFAULT_RENDEZVOUS_ANNOUNCE_TTL_MS, MAX_JOIN_CERT_TTL_MS};
 pub use client::{RpcClient, RpcClientError, RpcClientResult};
 pub use direnv::{
@@ -78,3 +85,4 @@ pub use transfer::{
     GIT_SYNC_STAGING_DIR, MAX_CONCURRENT_TRANSFERS, MAX_TRANSFER_CHUNK_BYTES,
     normalize_and_validate_git_branch, validate_git_ref,
 };
+pub use workspace_file::OsSafeFileReader;

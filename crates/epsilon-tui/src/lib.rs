@@ -9,17 +9,19 @@ pub mod runner;
 pub mod state;
 pub mod transport;
 
-pub use render::render;
+pub use render::{render, sanitize_tui_text};
 pub use runner::{
-    InputThreadGuard, RunnerError, TerminalGuard, dispatch_action, run_tui, run_tui_loop,
+    InputThreadGuard, RunnerError, TerminalGuard, build_external_artifact_command, dispatch_action,
+    run_suspended_external_command, run_tui, run_tui_loop, write_read_only_cache_file,
 };
 pub use state::{
-    ActiveView, AppState, AssistantTurnItem, BashBlockItem, ComposerState,
-    DEFAULT_SNOOZE_DURATION_MS, DiscoveredModel, ImageMarkerItem, InboxOverlayState,
-    PromptTemplate, RemoteInboxNodeStatus, SessionSnapshot, SessionSummary, SessionsOverlayState,
-    SwarmBoardTab, SwarmOverlayState, SwarmSnapshot, SwarmTreeRow, ThoughtBlock, TranscriptItem,
-    TreeOverlayState, TreeRow, TuiAction, TuiSnapshot, parse_thinking_level, parse_tool_toggle,
-    project_legacy_inbox_snapshot,
+    ActiveView, AppState, ArtifactsOverlay, ArtifactsOverlayState, AssistantTurnItem,
+    BashBlockItem, ComposerState, DEFAULT_SNOOZE_DURATION_MS, DiscoveredModel,
+    ExternalArtifactTool, ImageMarkerItem, InboxOverlayState, PromptTemplate,
+    RemoteInboxNodeStatus, SessionSnapshot, SessionSummary, SessionsOverlayState, SwarmBoardTab,
+    SwarmOverlayState, SwarmSnapshot, SwarmTreeRow, ThoughtBlock, TranscriptItem, TreeOverlayState,
+    TreeRow, TuiAction, TuiArtifactItem, TuiSnapshot, extract_epsilon_uris, parse_thinking_level,
+    parse_tool_toggle, project_legacy_inbox_snapshot,
 };
 pub use transport::{
     BoxFuture, ChannelTransport, ChannelTransportHandle, ConnectionStatus, ConnectionTarget,

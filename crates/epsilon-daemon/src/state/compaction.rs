@@ -359,6 +359,15 @@ pub(super) fn synthesize_lossless_compaction_summary(
                 "- [cancelled] {}",
                 truncate_utf8_chars(reason.as_deref().unwrap_or("cancelled"), 200)
             )),
+            EntryKind::CardRef {
+                scope_id,
+                card_id,
+                title,
+                ..
+            } => Some(format!(
+                "- [artifact] {} (epsilon://artifact/{card_id}?scope={scope_id})",
+                truncate_utf8_chars(title.as_deref().unwrap_or(card_id.as_str()), 160)
+            )),
         };
         if let Some(line) = item {
             lines.push(line);

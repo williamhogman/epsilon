@@ -5,6 +5,7 @@
 //! through [`escape_html`] (or [`crate::markdown::render_markdown`], which
 //! strictly escapes all untrusted text and allows zero raw HTML passthrough).
 
+pub mod artifact_drawer;
 pub mod canvas;
 pub mod diagnostics;
 pub mod sidebar;
@@ -45,11 +46,17 @@ pub fn render_app_html(state: &WebUiState) -> String {
     } else {
         ""
     };
+    let drawer_cls = if state.artifact_drawer.open {
+        " has-artifact-drawer"
+    } else {
+        ""
+    };
 
     let diag_open_attr = if state.diagnostics_open { "1" } else { "0" };
+    let drawer_open_attr = if state.artifact_drawer.open { "1" } else { "0" };
     let _ = write!(
         html,
-        r#"<div class="eps-shell {theme_class}{sidebar_cls}{diag_cls}" data-theme="{theme_attr}" data-diagnostics-open="{diag_open_attr}">"#
+        r#"<div class="eps-shell {theme_class}{sidebar_cls}{diag_cls}{drawer_cls}" data-theme="{theme_attr}" data-diagnostics-open="{diag_open_attr}" data-artifact-drawer-open="{drawer_open_attr}">"#
     );
 
     html.push_str(r#"<div class="eps-region-slot" data-region="sidebar">"#);
@@ -164,6 +171,7 @@ pub fn render_region_html(state: &WebUiState, region: u32) -> String {
                 "theme": theme,
                 "sidebar_open": state.sidebar_open,
                 "diagnostics_open": state.diagnostics_open,
+                "artifact_drawer_open": state.artifact_drawer.open,
                 "active_modal_kind": state.active_modal_slug(),
                 "active_view": view,
                 "swarm_tab": swarm_tab,

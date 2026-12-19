@@ -8,24 +8,38 @@
 //! zero-knowledge E2E encrypted rendezvous channels (`[D49]`, `[D52]`) share
 //! one client implementation.
 
+pub mod artifact_render;
+pub mod artifact_state;
 pub mod commands;
+pub mod csv;
 pub mod html;
 pub mod icons;
 pub mod markdown;
+pub mod org;
 pub mod rendezvous_crypto;
 pub mod state;
 pub mod transport;
 pub mod wasm_abi;
 
+pub use artifact_render::{ArtifactFormatKind, detect_preview_kind, render_artifact_preview_html};
+pub use artifact_state::{
+    ArtifactBoardFilter, ArtifactDrawerState, ArtifactPreviewMode, ArtifactTabItem,
+    TurnArtifactItem, WebArtifactFileSummary,
+};
 pub use commands::{
     PaletteAction, PaletteItem, SLASH_COMMANDS, SlashCommandSpec, build_palette_items,
     filter_slash_commands,
 };
+pub use csv::{
+    CsvTable, MAX_CSV_CELL_BYTES, MAX_CSV_COLS, MAX_CSV_INPUT_BYTES, MAX_CSV_ROWS,
+    is_cwe1236_formula_cell, parse_delimited, render_csv_html,
+};
 pub use html::{escape_html, render_app_html};
 pub use markdown::{
     MAX_INLINE_IMAGE_BASE64_BYTES, allowlisted_raster_mime, build_safe_image_data_uri,
-    highlight_code, is_safe_href, render_markdown, sanitize_inline_image_base64,
+    highlight_code, is_bidi_control, is_safe_href, render_markdown, sanitize_inline_image_base64,
 };
+pub use org::{MAX_ORG_LINES, render_org};
 pub use rendezvous_crypto::{
     AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadRendezvousCodec, ED25519_KEY_LEN, ED25519_SIGNATURE_LEN,
     MAX_NONCE_QUEUE_LEN, NonceProvider, QueuedNonceProvider, RendezvousWebTransport, SWARM_KEY_LEN,
@@ -1261,6 +1275,16 @@ mod tests {
                 "set_model_popover_open" => json!({ "type": tag, "open": true }),
                 "set_tasks_filter" => json!({ "type": tag, "filter": "failed" }),
                 "toggle_task_log" => json!({ "type": tag, "task_id": "task-1" }),
+                "open_file_ref" => {
+                    json!({ "type": tag, "uri": "epsilon://ws/README.md", "title": "README.md" })
+                }
+                "open_artifact_card" => {
+                    json!({ "type": tag, "card_id": "art-1", "scope_id": "scope-1", "item_idx": 0 })
+                }
+                "close_artifact_drawer" => json!({ "type": tag }),
+                "select_artifact_tab" => json!({ "type": tag, "index": 0 }),
+                "set_artifact_preview_mode" => json!({ "type": tag, "mode": "rendered" }),
+                "set_board_artifact_filter" => json!({ "type": tag, "filter": "artifacts" }),
                 "prefetch_session" => json!({ "type": tag, "session_id": "sess-1" }),
                 "switch_swarm_tab" => json!({ "type": tag, "tab": "board" }),
                 "fork_branch" => json!({ "type": tag, "target_id": "e1" }),
@@ -1965,8 +1989,9 @@ mod tests {
                     task_id: None,
                     image: Some(ImageAttachment {
                         mime_type: "image/png".to_owned(),
-                        base64_data: "iVBORw0K".to_owned(),
+                        base64_data: "iVBORw0KGgo=".to_owned(),
                         path: Some("shots/ui.png".to_owned()),
+                        artifact_sha256: None,
                     }),
                 },
             },
@@ -1991,6 +2016,7 @@ mod tests {
                         mime_type: "image/svg+xml".to_owned(),
                         base64_data: "PHN2Zz48L3N2Zz4=".to_owned(),
                         path: Some("evil.svg".to_owned()),
+                        artifact_sha256: None,
                     }),
                 },
             },
@@ -2015,13 +2041,14 @@ mod tests {
                         mime_type: "image/png".to_owned(),
                         base64_data: r#"AAAA" onerror="alert(1)"#.to_owned(),
                         path: Some("bad.png".to_owned()),
+                        artifact_sha256: None,
                     }),
                 },
             },
         ));
 
         let html = state.render_app_html();
-        assert!(html.contains(r#"src="data:image/png;base64,iVBORw0K""#));
+        assert!(html.contains(r#"src="data:image/png;base64,iVBORw0KGgo=""#));
         assert!(!html.contains("data:image/svg+xml"));
         assert!(!html.contains("onerror="));
         assert!(html.contains("evil.svg"));

@@ -249,6 +249,7 @@ pub fn extract_session_metrics_with_context(
             EntryKind::Cancelled { .. } => {
                 derived_outcome = SessionOutcome::Aborted;
             }
+            EntryKind::CardRef { .. } => {}
         }
     }
 

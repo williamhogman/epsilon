@@ -6,12 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use epsilon_core::{AuthorizedNode, CoreError, USER_AGENT_AGENT_ID};
+use epsilon_core::{AuthorizedNode, CoreError, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID};
 use epsilon_proto::{
-    DaemonEvent, DaemonRpcMethod, EventEnvelope, EventScope, InboundPolicyMode,
-    InboxProjectionSnapshot, InboxTier, InboxTierCounts, MeshErrorKind, NodeTrustTier, PeerId,
-    ProjectSlug, RpcAccessClass, RpcError, RpcRequest, RpcResponse, ScheduleId, SessionId, SwarmId,
-    TaskId,
+    CardKind, DaemonEvent, DaemonRpcMethod, EventEnvelope, EventScope, FileRootRef,
+    InboundPolicyMode, InboxProjectionSnapshot, InboxTier, InboxTierCounts, MeshErrorKind,
+    NodeTrustTier, PeerId, ProjectSlug, RpcAccessClass, RpcError, RpcRequest, RpcResponse,
+    ScheduleId, ScopeId, SessionId, Sha256Digest, SwarmId, TaskId,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -316,7 +316,7 @@ impl DaemonState {
                         format!("unknown RPC method '{method}'"),
                     )
                 })?;
-                self.dispatch_parsed_rpc_method(parsed, params, None, None)
+                self.dispatch_parsed_rpc_method(caller, parsed, params, None, None)
                     .await
             }
             RpcCallerContext::MeshPeer(peer) => {
@@ -399,7 +399,7 @@ impl DaemonState {
                                 .await?;
                         }
 
-                        self.dispatch_parsed_rpc_method(parsed, params, None, None)
+                        self.dispatch_parsed_rpc_method(caller, parsed, params, None, None)
                             .await
                     }
 
@@ -428,7 +428,7 @@ impl DaemonState {
                                 ));
                             }
                             return self
-                                .dispatch_parsed_rpc_method(parsed, params, None, None)
+                                .dispatch_parsed_rpc_method(caller, parsed, params, None, None)
                                 .await;
                         }
 
@@ -437,9 +437,10 @@ impl DaemonState {
                             reject_remote_forwarding_params(parsed, &params)?;
                         }
 
-                        // Special case: `card.triage` without `swarm_id` routes to inbox triage (OwnerAdmin)!
+                        // Special case: `card.triage` without `swarm_id` or `scope_id` routes to inbox triage (OwnerAdmin)!
                         if parsed == DaemonRpcMethod::CardTriage
                             && params.get("swarm_id").and_then(Value::as_str).is_none()
+                            && params.get("scope_id").and_then(Value::as_str).is_none()
                         {
                             if tier != NodeTrustTier::OwnerDevice {
                                 return Err(mesh_rpc_error(
@@ -458,7 +459,7 @@ impl DaemonState {
                                 .await?;
                             }
                             return self
-                                .dispatch_parsed_rpc_method(parsed, params, None, None)
+                                .dispatch_parsed_rpc_method(caller, parsed, params, None, None)
                                 .await;
                         }
 
@@ -495,6 +496,15 @@ impl DaemonState {
                                             | DaemonRpcMethod::TransferAbort
                                     ) {
                                         self.check_transfer_owner(caller_peer, &params).await?;
+                                    } else if parsed == DaemonRpcMethod::ArtifactPutChunk {
+                                        let _ = self
+                                            .check_artifact_upload_owner(
+                                                caller_peer,
+                                                tier,
+                                                &params,
+                                                false,
+                                            )
+                                            .await?;
                                     } else if parsed == DaemonRpcMethod::TransferBegin
                                         && let Some(ws) =
                                             params.get("workspace").and_then(Value::as_str)
@@ -566,6 +576,7 @@ impl DaemonState {
                         }
 
                         self.dispatch_parsed_rpc_method(
+                            caller,
                             parsed,
                             params,
                             Some(caller_peer.clone()),
@@ -599,7 +610,7 @@ impl DaemonState {
                         }
 
                         let mut value = self
-                            .dispatch_parsed_rpc_method(parsed, params, None, None)
+                            .dispatch_parsed_rpc_method(caller, parsed, params, None, None)
                             .await?;
 
                         // SEC-11: Redact pinned UserAgent session from `session.list` &
@@ -621,6 +632,65 @@ impl DaemonState {
                         let effective_local_inbox = parsed == DaemonRpcMethod::InboxList;
                         if effective_local_inbox {
                             force_bool_param(&mut params, "include_remote", false)?;
+                        }
+
+                        // SEC-10: remote artifact reads MUST NOT bounce to a 3rd peer via `origin_peer`.
+                        if matches!(
+                            parsed,
+                            DaemonRpcMethod::ArtifactStat
+                                | DaemonRpcMethod::ArtifactGet
+                                | DaemonRpcMethod::ArtifactRead
+                        ) && params.get("origin_peer").is_some_and(|v| !v.is_null())
+                        {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::ProxyHopLimit,
+                                format!(
+                                    "remote '{}' cannot specify 'origin_peer' (SEC-10 hop_count == 0)",
+                                    parsed.as_method_name()
+                                ),
+                            ));
+                        }
+
+                        // Spec §5.2: Per-peer-tier live workspace `file.{stat,read,diff}` policy.
+                        if matches!(
+                            parsed,
+                            DaemonRpcMethod::FileStat
+                                | DaemonRpcMethod::FileRead
+                                | DaemonRpcMethod::FileDiff
+                        ) {
+                            match tier {
+                                NodeTrustTier::EphemeralVm => {
+                                    return Err(mesh_rpc_error(
+                                        MeshErrorKind::AuthDenied,
+                                        format!(
+                                            "ephemeral_vm peer '{caller_peer}' is hard-denied live workspace method '{}'",
+                                            parsed.as_method_name()
+                                        ),
+                                    ));
+                                }
+                                NodeTrustTier::DevServer => {
+                                    let target_project = self
+                                        .require_file_root_project_param(
+                                            &params,
+                                            tier,
+                                            allowed_scope.as_ref(),
+                                        )
+                                        .await?;
+                                    let policy =
+                                        self.load_inbound_policy_config().await.map_err(|err| {
+                                            mesh_rpc_error(
+                                                MeshErrorKind::PolicyDenied,
+                                                format!("failed to load inbound policy: {err}"),
+                                            )
+                                        })?;
+                                    evaluate_dev_server_inbound_policy(
+                                        &policy,
+                                        caller_peer,
+                                        &target_project,
+                                    )?;
+                                }
+                                NodeTrustTier::OwnerDevice => {}
+                            }
                         }
 
                         // SEC-04 / SEC-06: MCP read restrictions.
@@ -670,7 +740,7 @@ impl DaemonState {
                         let mut value = if effective_local_inbox {
                             Box::pin(self.rpc_inbox_list_local(params)).await?
                         } else {
-                            self.dispatch_parsed_rpc_method(parsed, params, None, None)
+                            self.dispatch_parsed_rpc_method(caller, parsed, params, None, None)
                                 .await?
                         };
 
@@ -780,6 +850,33 @@ impl DaemonState {
                     redact_user_agent_and_approvals: tier != NodeTrustTier::OwnerDevice,
                 })
             }
+            EventScope::Scope(scope_id) => {
+                if tier != NodeTrustTier::OwnerDevice && self.is_user_agent_scope(scope_id).await {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!(
+                            "{tier} peer '{caller_peer}' is not authorized to subscribe to UserAgent scope '{scope_id}' (SEC-11)"
+                        ),
+                    ));
+                }
+                if let Some(ref allowed) = allowed_scope {
+                    let authorized = self
+                        .scope_project_for(scope_id)
+                        .await
+                        .is_some_and(|slug| allowed.contains(&slug));
+                    if !authorized {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "{tier} peer '{caller_peer}' is not authorized to subscribe to scope '{scope_id}'"
+                            ),
+                        ));
+                    }
+                }
+                Ok(EventFilterPolicy {
+                    redact_user_agent_and_approvals: tier != NodeTrustTier::OwnerDevice,
+                })
+            }
         }
     }
 
@@ -796,6 +893,18 @@ impl DaemonState {
             && (message.from == USER_AGENT_AGENT_ID
                 || message.body.contains("\"approval_id\"")
                 || message.body.contains("approval_request"))
+        {
+            return false;
+        }
+        if let EventScope::Scope(ref sc) = env.scope
+            && self.is_user_agent_scope(sc).await
+        {
+            return false;
+        }
+        if let DaemonEvent::CardUpserted { scope_id, card, .. } = &env.event
+            && (self.is_user_agent_scope(scope_id).await
+                || card.from == USER_AGENT_AGENT_ID
+                || matches!(card.kind, CardKind::Approval { .. }))
         {
             return false;
         }
@@ -1288,13 +1397,237 @@ impl DaemonState {
             | DaemonRpcMethod::SwarmModel
             | DaemonRpcMethod::SwarmSetModel
             | DaemonRpcMethod::BoardPost
-            | DaemonRpcMethod::BoardResolve
-            | DaemonRpcMethod::CardAsk
-            | DaemonRpcMethod::CardPost
-            | DaemonRpcMethod::CardRespond
+            | DaemonRpcMethod::BoardResolve => {
+                self.require_swarm_project_param(params, tier).await?
+            }
+            DaemonRpcMethod::CardAsk | DaemonRpcMethod::CardPost => {
+                let scope_proj = self.require_card_scope_project_param(params, tier).await?;
+                self.check_optional_attach_to_session(caller_peer, tier, params, allowed)
+                    .await?;
+                scope_proj
+            }
+            DaemonRpcMethod::CardRespond
             | DaemonRpcMethod::CardResolve
             | DaemonRpcMethod::CardCancel
-            | DaemonRpcMethod::CardTriage => self.require_swarm_project_param(params, tier).await?,
+            | DaemonRpcMethod::CardTriage => {
+                self.require_card_scope_project_param(params, tier).await?
+            }
+            DaemonRpcMethod::ArtifactPublish => {
+                let source = params.get("source").ok_or_else(|| {
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "artifact.publish requires 'source' object",
+                    )
+                })?;
+                match source.get("source_kind").and_then(Value::as_str) {
+                    Some("workspace_file") => {
+                        let root_val =
+                            source
+                                .get("file")
+                                .and_then(|f| f.get("root"))
+                                .ok_or_else(|| {
+                                    RpcError::new(
+                                        RpcError::INVALID_PARAMS,
+                                        "artifact.publish workspace_file requires 'file.root'",
+                                    )
+                                })?;
+                        let root: FileRootRef =
+                            serde_json::from_value(root_val.clone()).map_err(|err| {
+                                RpcError::new(
+                                    RpcError::INVALID_PARAMS,
+                                    format!("invalid file.root: {err}"),
+                                )
+                            })?;
+                        let resolved = self.resolve_file_root(&root).await?;
+                        if resolved.is_user_agent && tier != NodeTrustTier::OwnerDevice {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "{tier} peer is forbidden from publishing UserAgent files (SEC-11)"
+                                ),
+                            ));
+                        }
+                        let root_proj = resolved.project.ok_or_else(|| {
+                            mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "{tier} peer cannot publish artifact from root without a registered project"
+                                ),
+                            )
+                        })?;
+                        if let Some(prov_proj_str) = params
+                            .get("provenance")
+                            .and_then(|p| p.get("project"))
+                            .and_then(Value::as_str)
+                        {
+                            let prov_proj = ProjectSlug::parse(prov_proj_str)
+                                .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                            if prov_proj != root_proj {
+                                return Err(mesh_rpc_error(
+                                    MeshErrorKind::AuthDenied,
+                                    format!(
+                                        "artifact.publish provenance project '{prov_proj}' does not match file root project '{root_proj}'"
+                                    ),
+                                ));
+                            }
+                        }
+                        root_proj
+                    }
+                    Some("inline_base64") => {
+                        self.resolve_artifact_provenance_project(params, tier)
+                            .await?
+                    }
+                    _ => {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "artifact.publish 'source.source_kind' must be 'workspace_file' or 'inline_base64'",
+                        ));
+                    }
+                }
+            }
+            DaemonRpcMethod::ArtifactPutBegin => {
+                self.resolve_artifact_provenance_project(params, tier)
+                    .await?
+            }
+            DaemonRpcMethod::ArtifactPutChunk => self
+                .check_artifact_upload_owner(caller_peer, tier, params, true)
+                .await?
+                .ok_or_else(|| {
+                    mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!("{tier} peer upload has no bound registered project"),
+                    )
+                })?,
+            DaemonRpcMethod::ArtifactPin | DaemonRpcMethod::ArtifactUnpin => {
+                let sha_str = params
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("{} requires string 'sha256'", method.as_method_name()),
+                        )
+                    })?;
+                let sha = Sha256Digest::parse(sha_str)
+                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                let uniform_deny = || {
+                    mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!("{tier} peer is not authorized for artifact '{sha}'"),
+                    )
+                };
+                let meta = self
+                    .blob_store()
+                    .stat(&sha)
+                    .await
+                    .map_err(crate::artifact_rpc::map_blob_store_err)?
+                    .ok_or_else(uniform_deny)?;
+                if meta.provenance.is_user_agent && tier != NodeTrustTier::OwnerDevice {
+                    return Err(uniform_deny());
+                }
+                let proj = meta.provenance.project.ok_or_else(uniform_deny)?;
+                if let Some(allowed_set) = allowed
+                    && !allowed_set.contains(&proj)
+                {
+                    return Err(uniform_deny());
+                }
+                proj
+            }
+            DaemonRpcMethod::CardPromote => {
+                let src_str = params
+                    .get("source_scope_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "card.promote requires string 'source_scope_id'",
+                        )
+                    })?;
+                let dst_str = params
+                    .get("target_scope_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "card.promote requires string 'target_scope_id'",
+                        )
+                    })?;
+                let src_scope = ScopeId::new(src_str)
+                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                let dst_scope = ScopeId::new(dst_str)
+                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                if tier != NodeTrustTier::OwnerDevice
+                    && (self.is_user_agent_scope(&src_scope).await
+                        || self.is_user_agent_scope(&dst_scope).await)
+                {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!("{tier} peer is forbidden from UserAgent card.promote (SEC-11)"),
+                    ));
+                }
+                let src_proj = self.scope_project_for(&src_scope).await.ok_or_else(|| {
+                    mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!("{tier} peer is not authorized for source scope '{src_scope}'"),
+                    )
+                })?;
+                if let Some(allowed_set) = allowed
+                    && !allowed_set.contains(&src_proj)
+                {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!(
+                            "{tier} peer '{caller_peer}' is not authorized for source project '{src_proj}'"
+                        ),
+                    ));
+                }
+                let dst_proj = self.scope_project_for(&dst_scope).await.ok_or_else(|| {
+                    mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!("{tier} peer is not authorized for target scope '{dst_scope}'"),
+                    )
+                })?;
+                self.check_optional_attach_to_session(caller_peer, tier, params, allowed)
+                    .await?;
+                dst_proj
+            }
+            DaemonRpcMethod::CardCite => {
+                let sess_proj = self.require_session_project_param(params, tier).await?;
+                let sc_str = params
+                    .get("scope_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "card.cite requires string 'scope_id'",
+                        )
+                    })?;
+                let scope_id = ScopeId::new(sc_str)
+                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                if tier != NodeTrustTier::OwnerDevice && self.is_user_agent_scope(&scope_id).await {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!("{tier} peer is forbidden from citing UserAgent cards (SEC-11)"),
+                    ));
+                }
+                if let Some(allowed_set) = allowed {
+                    let src_proj = self.scope_project_for(&scope_id).await.ok_or_else(|| {
+                        mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!("{tier} peer is not authorized for scope '{scope_id}'"),
+                        )
+                    })?;
+                    if !allowed_set.contains(&src_proj) {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "{tier} peer '{caller_peer}' is not authorized for cited project '{src_proj}'"
+                            ),
+                        ));
+                    }
+                }
+                sess_proj
+            }
             DaemonRpcMethod::SessionCreate => {
                 let ws = params
                     .get("workspace_path")
@@ -1589,6 +1922,244 @@ impl DaemonState {
         Ok((active.owner_project.clone(), active.canon_workspace.clone()))
     }
 
+    async fn check_optional_attach_to_session(
+        &self,
+        caller_peer: &PeerId,
+        tier: NodeTrustTier,
+        params: &Value,
+        allowed: Option<&BTreeSet<ProjectSlug>>,
+    ) -> Result<(), RpcError> {
+        let Some(raw) = params.get("attach_to_session") else {
+            return Ok(());
+        };
+        if raw.is_null() {
+            return Ok(());
+        }
+        let sid_str = raw.as_str().ok_or_else(|| {
+            RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "'attach_to_session' must be a string session_id",
+            )
+        })?;
+        validate_id_slug("attach_to_session", sid_str)?;
+        let sid = SessionId::from(sid_str);
+        let sess_proj = self.require_project_for_session_id(&sid, tier).await?;
+        if let Some(allowed_set) = allowed
+            && !allowed_set.contains(&sess_proj)
+        {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!(
+                    "{tier} peer '{caller_peer}' is not authorized to attach to session '{sid}'"
+                ),
+            ));
+        }
+        if tier == NodeTrustTier::DevServer {
+            let policy = self.load_inbound_policy_config().await.map_err(|err| {
+                mesh_rpc_error(
+                    MeshErrorKind::PolicyDenied,
+                    format!("failed to load inbound policy: {err}"),
+                )
+            })?;
+            evaluate_dev_server_inbound_policy(&policy, caller_peer, &sess_proj)?;
+        }
+        Ok(())
+    }
+
+    async fn check_artifact_upload_owner(
+        &self,
+        caller_peer: &PeerId,
+        tier: NodeTrustTier,
+        params: &Value,
+        require_project: bool,
+    ) -> Result<Option<ProjectSlug>, RpcError> {
+        let upload_id = params
+            .get("upload_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "artifact.put_chunk requires string 'upload_id'",
+                )
+            })?;
+        let uploads = self.active_artifact_uploads_map().lock().await;
+        let Some(auth) = uploads.get(upload_id) else {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("peer '{caller_peer}' is not authorized to access upload '{upload_id}'"),
+            ));
+        };
+        if auth.owner_peer.as_ref() != Some(caller_peer) {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("peer '{caller_peer}' is not the owner of upload '{upload_id}'"),
+            ));
+        }
+        if auth.is_user_agent && tier != NodeTrustTier::OwnerDevice {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("{tier} peer cannot upload UserAgent artifact (SEC-11)"),
+            ));
+        }
+        if require_project && auth.owner_project.is_none() {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("{tier} peer upload '{upload_id}' has no bound registered project"),
+            ));
+        }
+        Ok(auth.owner_project.clone())
+    }
+
+    async fn require_card_scope_project_param(
+        &self,
+        params: &Value,
+        tier: NodeTrustTier,
+    ) -> Result<ProjectSlug, RpcError> {
+        let swarm_opt = params
+            .get("swarm_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(SwarmId::from);
+        let scope_opt = match params.get("scope_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                Some(ScopeId::new(s).map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?)
+            }
+            Some(_) => {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "card mutation 'scope_id' must be a string",
+                ));
+            }
+        };
+        let (scope_id, _) = crate::card_rpc::resolve_card_scope(swarm_opt, scope_opt)?;
+        if tier != NodeTrustTier::OwnerDevice && self.is_user_agent_scope(&scope_id).await {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("{tier} peer is forbidden from mutating UserAgent scope (SEC-11)"),
+            ));
+        }
+        self.scope_project_for(&scope_id).await.ok_or_else(|| {
+            mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!(
+                    "{tier} peer is not authorized for scope '{scope_id}' (unknown or unassociated with a registered project)"
+                ),
+            )
+        })
+    }
+
+    async fn require_file_root_project_param(
+        &self,
+        params: &Value,
+        tier: NodeTrustTier,
+        allowed: Option<&BTreeSet<ProjectSlug>>,
+    ) -> Result<ProjectSlug, RpcError> {
+        let root_val = params
+            .get("file")
+            .and_then(|f| f.get("root"))
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "file RPC requires 'file.root' FileRootRef",
+                )
+            })?;
+        let root: FileRootRef = serde_json::from_value(root_val.clone()).map_err(|err| {
+            RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("invalid file.root: {err}"),
+            )
+        })?;
+        let resolved = self.resolve_file_root(&root).await?;
+        if resolved.is_user_agent && tier != NodeTrustTier::OwnerDevice {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("{tier} peer is forbidden from reading UserAgent files (SEC-11)"),
+            ));
+        }
+        let proj = resolved.project.ok_or_else(|| {
+            mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("{tier} peer is not authorized for file root without a registered project"),
+            )
+        })?;
+        if let Some(allowed_set) = allowed
+            && !allowed_set.contains(&proj)
+        {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("{tier} peer is not authorized for project '{proj}'"),
+            ));
+        }
+        Ok(proj)
+    }
+
+    async fn resolve_artifact_provenance_project(
+        &self,
+        params: &Value,
+        tier: NodeTrustTier,
+    ) -> Result<ProjectSlug, RpcError> {
+        let prov = params.get("provenance");
+        let is_ua_flag = prov
+            .and_then(|p| p.get("is_user_agent"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_ua_flag && tier != NodeTrustTier::OwnerDevice {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("{tier} peer cannot publish UserAgent artifacts (SEC-11)"),
+            ));
+        }
+        if let Some(sc_str) = prov.and_then(|p| p.get("scope_id")).and_then(Value::as_str) {
+            let sc =
+                ScopeId::new(sc_str).map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+            if tier != NodeTrustTier::OwnerDevice && self.is_user_agent_scope(&sc).await {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::AuthDenied,
+                    format!("{tier} peer cannot publish UserAgent artifacts (SEC-11)"),
+                ));
+            }
+            if let Some(proj) = self.scope_project_for(&sc).await {
+                if let Some(p_str) = prov.and_then(|p| p.get("project")).and_then(Value::as_str) {
+                    let explicit = ProjectSlug::parse(p_str)
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    if explicit != proj {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "artifact provenance project '{explicit}' conflicts with scope project '{proj}'"
+                            ),
+                        ));
+                    }
+                }
+                return Ok(proj);
+            }
+        }
+        if let Some(sid_str) = prov
+            .and_then(|p| p.get("session_id"))
+            .and_then(Value::as_str)
+        {
+            let sid = SessionId::from(sid_str);
+            return self.require_project_for_session_id(&sid, tier).await;
+        }
+        if let Some(sw_str) = prov.and_then(|p| p.get("swarm_id")).and_then(Value::as_str)
+            && !sw_str.trim().is_empty()
+        {
+            let sw = SwarmId::from(sw_str);
+            if let Some(proj) = self.swarm_project_for(&sw).await {
+                return Ok(proj);
+            }
+        }
+        if let Some(p_str) = prov.and_then(|p| p.get("project")).and_then(Value::as_str) {
+            return ProjectSlug::parse(p_str)
+                .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg));
+        }
+        Err(mesh_rpc_error(
+            MeshErrorKind::AuthDenied,
+            format!("{tier} peer artifact mutation requires a registered project in provenance"),
+        ))
+    }
+
     async fn require_swarm_project_param(
         &self,
         params: &Value,
@@ -1818,6 +2389,42 @@ impl DaemonState {
                     "non-owner peers are forbidden from reading pinned UserAgent agent",
                 ));
             }
+            DaemonRpcMethod::CardShow
+            | DaemonRpcMethod::CardGet
+            | DaemonRpcMethod::CardList
+            | DaemonRpcMethod::ArtifactStat
+            | DaemonRpcMethod::ArtifactGet
+            | DaemonRpcMethod::ArtifactRead
+            | DaemonRpcMethod::ArtifactList => {
+                if let Some(sc) = params.get("scope_id").and_then(Value::as_str)
+                    && (sc == USER_AGENT_SCOPE_ID || sc == ua_sid.as_str())
+                {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        "non-owner peers are forbidden from reading UserAgent scope (SEC-11)",
+                    ));
+                }
+                if params.get("session_id").and_then(Value::as_str) == Some(ua_sid.as_str()) {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        "non-owner peers are forbidden from reading UserAgent artifacts (SEC-11)",
+                    ));
+                }
+            }
+            DaemonRpcMethod::FileStat | DaemonRpcMethod::FileRead | DaemonRpcMethod::FileDiff => {
+                if let Some(root_sid) = params
+                    .get("file")
+                    .and_then(|f| f.get("root"))
+                    .and_then(|r| r.get("session_id"))
+                    .and_then(Value::as_str)
+                    && root_sid == ua_sid.as_str()
+                {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        "non-owner peers are forbidden from reading UserAgent workspace files (SEC-11)",
+                    ));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1889,6 +2496,26 @@ impl DaemonState {
                     });
                 }
             }
+            DaemonRpcMethod::CardList => {
+                if let Some(arr) = value.get_mut("cards").and_then(Value::as_array_mut) {
+                    arr.retain(|item| {
+                        let sc = item.get("scope_id").and_then(Value::as_str);
+                        let from = item.get("from").and_then(Value::as_str);
+                        sc != Some(USER_AGENT_SCOPE_ID)
+                            && sc != Some(ua_str)
+                            && from != Some(USER_AGENT_AGENT_ID)
+                    });
+                    let count = arr.len();
+                    let open_count = arr
+                        .iter()
+                        .filter(|item| item.get("state").and_then(Value::as_str) == Some("open"))
+                        .count();
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("count".to_owned(), json!(count));
+                        obj.insert("open_count".to_owned(), json!(open_count));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1953,22 +2580,29 @@ impl DaemonState {
                 }
             }
             DaemonRpcMethod::CardShow | DaemonRpcMethod::CardGet => {
-                let swarm_id_str =
-                    params
-                        .get("swarm_id")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            deny(format!(
-                                "{} requires explicit string 'swarm_id' for scoped {tier} peer",
-                                method.as_method_name()
-                            ))
-                        })?;
-                validate_id_slug("swarm_id", swarm_id_str)?;
-                let swarm_id = SwarmId::from(swarm_id_str);
-                match self.swarm_project_for(&swarm_id).await {
+                let swarm_opt = params
+                    .get("swarm_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(SwarmId::from);
+                let scope_opt = params
+                    .get("scope_id")
+                    .and_then(Value::as_str)
+                    .map(|s| {
+                        ScopeId::new(s).map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))
+                    })
+                    .transpose()?;
+                let (scope_id, _) = crate::card_rpc::resolve_card_scope(swarm_opt, scope_opt)
+                    .map_err(|_| {
+                        deny(format!(
+                            "{} requires explicit string 'swarm_id' or 'scope_id' for scoped {tier} peer",
+                            method.as_method_name()
+                        ))
+                    })?;
+                match self.scope_project_for(&scope_id).await {
                     Some(slug) if allowed.contains(&slug) => Ok(()),
                     _ => Err(deny(format!(
-                        "{tier} peer is not authorized to read swarm '{swarm_id}'"
+                        "{tier} peer is not authorized to read scope '{scope_id}'"
                     ))),
                 }
             }
@@ -1994,6 +2628,76 @@ impl DaemonState {
                         }
                     }
                 }
+                if let Some(scope_val) = params.get("scope_id")
+                    && !scope_val.is_null()
+                {
+                    let scope_str = scope_val.as_str().ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "card.list 'scope_id' must be a string",
+                        )
+                    })?;
+                    let scope_id = ScopeId::new(scope_str)
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    match self.scope_project_for(&scope_id).await {
+                        Some(slug) if allowed.contains(&slug) => {}
+                        _ => {
+                            return Err(deny(format!(
+                                "{tier} peer is not authorized to read scope '{scope_id}'"
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            DaemonRpcMethod::ArtifactStat
+            | DaemonRpcMethod::ArtifactGet
+            | DaemonRpcMethod::ArtifactRead
+            | DaemonRpcMethod::ArtifactList => {
+                check_optional_project_param(params, method.as_method_name(), tier, allowed)?;
+                if let Some(scope_val) = params.get("scope_id")
+                    && !scope_val.is_null()
+                {
+                    let scope_str = scope_val.as_str().ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("{} 'scope_id' must be a string", method.as_method_name()),
+                        )
+                    })?;
+                    let scope_id = ScopeId::new(scope_str)
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    match self.scope_project_for(&scope_id).await {
+                        Some(slug) if allowed.contains(&slug) => {}
+                        _ => {
+                            return Err(deny(format!(
+                                "{tier} peer is not authorized to read artifacts in scope '{scope_id}'"
+                            )));
+                        }
+                    }
+                }
+                if let Some(sid_val) = params.get("session_id")
+                    && !sid_val.is_null()
+                {
+                    let sid_str = sid_val.as_str().ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("{} 'session_id' must be a string", method.as_method_name()),
+                        )
+                    })?;
+                    validate_id_slug("session_id", sid_str)?;
+                    let sid = SessionId::from(sid_str);
+                    if !self.is_session_in_allowed_projects(&sid, allowed).await {
+                        return Err(deny(format!(
+                            "{tier} peer is not authorized for session '{sid}'"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            DaemonRpcMethod::FileStat | DaemonRpcMethod::FileRead | DaemonRpcMethod::FileDiff => {
+                let _ = self
+                    .require_file_root_project_param(params, tier, Some(allowed))
+                    .await?;
                 Ok(())
             }
             DaemonRpcMethod::AgentList
@@ -2173,11 +2877,28 @@ impl DaemonState {
             DaemonRpcMethod::CardList => {
                 let allowed_swarms = self.allowed_swarm_id_strings(allowed).await;
                 if let Some(arr) = value.get_mut("cards").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("swarm_id")
+                    let mut kept = Vec::with_capacity(arr.len());
+                    for item in std::mem::take(arr) {
+                        let by_swarm = item
+                            .get("swarm_id")
                             .and_then(Value::as_str)
-                            .is_some_and(|sw| allowed_swarms.contains(sw))
-                    });
+                            .is_some_and(|sw| allowed_swarms.contains(sw));
+                        let by_scope = if by_swarm {
+                            true
+                        } else if let Some(sc_str) = item.get("scope_id").and_then(Value::as_str)
+                            && let Ok(sc) = ScopeId::new(sc_str)
+                        {
+                            self.scope_project_for(&sc)
+                                .await
+                                .is_some_and(|slug| allowed.contains(&slug))
+                        } else {
+                            false
+                        };
+                        if by_scope {
+                            kept.push(item);
+                        }
+                    }
+                    *arr = kept;
                     let count = arr.len();
                     let open_count = arr
                         .iter()
@@ -2701,6 +3422,7 @@ fn event_session_id(event: &DaemonEvent) -> Option<&SessionId> {
         | DaemonEvent::StuckRecoveryStageChanged { session_id, .. }
         | DaemonEvent::TurnRetryScheduled { session_id, .. } => Some(session_id),
         DaemonEvent::TaskExited { task } => Some(&task.session_id),
+        DaemonEvent::CardUpserted { .. } => None,
         DaemonEvent::BoardPosted { .. }
         | DaemonEvent::MemberStateChanged { .. }
         | DaemonEvent::SnapshotCatchUp { .. }

@@ -861,6 +861,9 @@ pub fn build_system_prompt(input: &SystemPromptInput<'_>) -> String {
     out.push_str(
         "Use `bash` for file inspection/editing (prefer `epsilon patch` for exact multi-line edits: `epsilon patch --stdin <<'PATCH'` with raw `FILE: <path>` / `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` blocks, or `--file <path> --old <old> --new <new>` / JSON `--stdin`), git, builds, tests, `epsilon mcp`, `epsilon task`, `epsilon schedule`, `epsilon swarm`, and `epsilon board` commands (use `epsilon board post --file -` with a single-quoted heredoc so backticks and quotes never expand in the shell).\n",
     );
+    out.push_str(
+        "To show deliverables to the user (reports, HTML/charts/images, CSV/XLSX, diffs, or requested code ranges), run `epsilon show <path[:start-end]>... [--title \"...\"]` (or `... | epsilon show --stdin --name <file>`; add `--board` for Swarm Board cards, `--to @user` only if owner attention is required) and paste the printed `ref:` link in your reply. For casual live code citations without snapshotting, use `[label](epsilon://ws/<rel_path>#L<start>-L<end>)`. Bundle related files in one command; do NOT call `epsilon show` for routine intermediate files you merely read or edited.\n",
+    );
 
     // Discovered AGENTS.md files in exact deterministic order (repo-relative inside workspace).
     if !input.discovery.agents_docs.is_empty() {
@@ -1309,6 +1312,9 @@ mod tests {
                 prefix_a.starts_with(
                     "You are epsilon, a deterministic coding agent.\n\n## Core Tools\n"
                 )
+            );
+            assert!(
+                prefix_a.contains("run `epsilon show <path[:start-end]>... [--title \"...\"]`")
             );
             assert!(prefix_a.contains("### /home/dev/.config/epsilon/AGENTS.md\n"));
             assert!(prefix_a.contains("### AGENTS.md\n"));

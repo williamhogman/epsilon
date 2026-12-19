@@ -1,9 +1,14 @@
 //! Interactive `crossterm` + `ratatui` terminal runner with panic-safe RAII
 //! terminal cleanup and async `tokio::select!` RPC event loop (ADR 0005, ADR 0010).
 
-use std::io::{self, Stdout};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Stdout, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -16,7 +21,7 @@ use epsilon_proto::{
     AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, BoardMessage, BoardThreadSummary,
     Card, EventScope, InboxItem, InboxProjectionSnapshot, MeshGatewaySnapshot, ModelConfig,
     ProjectRecord, ProjectSlug, ResolvedBoardEntry, ServerFrame, SessionEntry, SessionId,
-    SwarmRoster, UserAgentRecord,
+    SwarmRoster, UserAgentRecord, validate_artifact_filename,
 };
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -27,8 +32,8 @@ use tracing::{debug, warn};
 
 use crate::render::render;
 use crate::state::{
-    AppState, DiscoveredModel, RemoteInboxNodeStatus, SessionSnapshot, SessionSummary,
-    SwarmSnapshot, TuiAction, project_legacy_inbox_snapshot,
+    AppState, DiscoveredModel, ExternalArtifactTool, RemoteInboxNodeStatus, SessionSnapshot,
+    SessionSummary, SwarmSnapshot, TuiAction, TuiArtifactItem, project_legacy_inbox_snapshot,
 };
 use crate::transport::{ConnectionStatus, TransportError, TransportEvent, TuiTransport};
 
@@ -39,11 +44,82 @@ pub enum RunnerError {
     Io(#[from] io::Error),
 }
 
-/// Panic-safe RAII guard that enters raw mode + alternate screen and restores the
-/// terminal unconditionally on normal exit, error return, or stack unwind.
+/// Pure state machine governing suspendable [`TerminalGuard`] lifecycle transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TerminalLifecycle {
+    suspended: bool,
+    restored: bool,
+}
+
+impl TerminalLifecycle {
+    const fn active() -> Self {
+        Self {
+            suspended: false,
+            restored: false,
+        }
+    }
+
+    const fn is_suspended(self) -> bool {
+        self.suspended
+    }
+
+    const fn is_restored(self) -> bool {
+        self.restored
+    }
+
+    fn suspend_with<F>(&mut self, leave_tui_mode: F) -> Result<(), RunnerError>
+    where
+        F: FnOnce() -> io::Result<()>,
+    {
+        if self.restored {
+            return Err(RunnerError::Io(io::Error::other(
+                "cannot suspend terminal guard after permanent restore",
+            )));
+        }
+        if self.suspended {
+            return Ok(());
+        }
+        leave_tui_mode()?;
+        self.suspended = true;
+        Ok(())
+    }
+
+    fn resume_with<F>(&mut self, enter_tui_mode: F) -> Result<(), RunnerError>
+    where
+        F: FnOnce() -> io::Result<()>,
+    {
+        if self.restored {
+            return Err(RunnerError::Io(io::Error::other(
+                "cannot resume terminal guard after permanent restore",
+            )));
+        }
+        if !self.suspended {
+            return Ok(());
+        }
+        enter_tui_mode()?;
+        self.suspended = false;
+        Ok(())
+    }
+
+    fn restore_with<F>(&mut self, cleanup: F)
+    where
+        F: FnOnce(),
+    {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        self.suspended = false;
+        cleanup();
+    }
+}
+
+/// Panic-safe, suspendable RAII guard that enters raw mode + alternate screen, supports
+/// temporary [`Self::suspend`] / [`Self::resume`] handoffs to `$PAGER`/`$EDITOR`, and restores
+/// the terminal unconditionally on normal exit, error return, or stack unwind.
 pub struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
-    restored: bool,
+    lifecycle: TerminalLifecycle,
 }
 
 impl TerminalGuard {
@@ -67,7 +143,7 @@ impl TerminalGuard {
         };
         Ok(Self {
             terminal,
-            restored: false,
+            lifecycle: TerminalLifecycle::active(),
         })
     }
 
@@ -75,15 +151,61 @@ impl TerminalGuard {
         &mut self.terminal
     }
 
-    /// Explicitly restore the terminal to normal mode. Safe to call multiple times.
+    /// Returns `true` while the terminal is temporarily suspended for `$PAGER` / `$EDITOR`.
+    pub fn is_suspended(&self) -> bool {
+        self.lifecycle.is_suspended()
+    }
+
+    /// Returns `true` once [`Self::restore`] has permanently restored the terminal.
+    pub fn is_restored(&self) -> bool {
+        self.lifecycle.is_restored()
+    }
+
+    /// Temporarily leave raw mode and the alternate screen without permanently marking the guard
+    /// restored, so [`Self::resume`] can re-enter cleanly after `$PAGER`/`$EDITOR` exits.
+    pub fn suspend(&mut self) -> Result<(), RunnerError> {
+        let terminal = &mut self.terminal;
+        self.lifecycle.suspend_with(|| {
+            disable_raw_mode()?;
+            execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+            terminal.show_cursor()?;
+            Ok(())
+        })
+    }
+
+    /// Re-enter raw mode + alternate screen and clear the ratatui buffer after [`Self::suspend`].
+    pub fn resume(&mut self) -> Result<(), RunnerError> {
+        let terminal = &mut self.terminal;
+        self.lifecycle.resume_with(|| {
+            enable_raw_mode()?;
+            if let Err(err) = execute!(terminal.backend_mut(), EnterAlternateScreen) {
+                let _ = disable_raw_mode();
+                return Err(err);
+            }
+            if let Err(err) = terminal.hide_cursor() {
+                let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+                let _ = disable_raw_mode();
+                return Err(err);
+            }
+            if let Err(err) = terminal.clear() {
+                let _ = terminal.show_cursor();
+                let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+                let _ = disable_raw_mode();
+                return Err(err);
+            }
+            Ok(())
+        })
+    }
+
+    /// Explicitly restore the terminal to normal mode permanently. Safe to call multiple times
+    /// (including while suspended or during stack unwind).
     pub fn restore(&mut self) {
-        if self.restored {
-            return;
-        }
-        self.restored = true;
-        let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
-        let _ = self.terminal.show_cursor();
+        let terminal = &mut self.terminal;
+        self.lifecycle.restore_with(|| {
+            let _ = disable_raw_mode();
+            let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+            let _ = terminal.show_cursor();
+        });
     }
 }
 
@@ -143,6 +265,11 @@ impl InputThreadGuard {
         Ok(Self::new(shutdown, handle))
     }
 
+    /// Returns `true` if the reader thread handle is currently live.
+    pub fn is_running(&self) -> bool {
+        self.handle.is_some()
+    }
+
     /// Explicitly signal shutdown and join the input thread. Safe to call multiple times.
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
@@ -150,6 +277,175 @@ impl InputThreadGuard {
             let _ = handle.join();
         }
     }
+
+    /// Stop any running input reader thread and spawn a fresh one (used after [`TerminalGuard::resume`]).
+    pub fn respawn(&mut self, input_tx: mpsc::UnboundedSender<Event>) -> Result<(), RunnerError> {
+        self.stop();
+        *self = Self::spawn(input_tx)?;
+        Ok(())
+    }
+}
+
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically write an immutable snapshot or remote `[orcrist]` preview cache file with strict
+/// read-only permissions (`0o400` on Unix) so `$PAGER`/`$EDITOR` cannot silently mutate a remote
+/// or content-addressed artifact in-place.
+pub fn write_read_only_cache_file(dir: &Path, filename: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    validate_artifact_filename(filename).map_err(|msg| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid read-only cache filename: {msg}"),
+        )
+    })?;
+
+    fs::create_dir_all(dir)?;
+
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".eps-ro-cache.tmp.{}.{seq}", std::process::id());
+    let tmp_path = dir.join(&tmp_name);
+    let final_path = dir.join(filename);
+
+    let write_res = (|| -> io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        #[cfg(not(unix))]
+        {
+            let mut perms = file.metadata()?.permissions();
+            perms.set_readonly(true);
+            file.set_permissions(perms)?;
+        }
+        drop(file);
+
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(final_path)
+}
+
+/// Build an external `$PAGER` / `$EDITOR` invocation for `item` at `target_path`, enforcing
+/// read-only flags whenever the artifact is a remote `[orcrist]` file or immutable snapshot.
+pub fn build_external_artifact_command(
+    item: &TuiArtifactItem,
+    tool: ExternalArtifactTool,
+    target_path: &Path,
+) -> (String, Vec<String>) {
+    let raw_cmd = match tool {
+        ExternalArtifactTool::Pager => std::env::var("PAGER").ok(),
+        ExternalArtifactTool::Editor => std::env::var("EDITOR").ok(),
+    };
+    let default_bin = match tool {
+        ExternalArtifactTool::Pager => "less",
+        ExternalArtifactTool::Editor => "vi",
+    };
+    build_external_artifact_command_from_spec(
+        item,
+        tool,
+        target_path,
+        raw_cmd.as_deref(),
+        default_bin,
+    )
+}
+
+/// Pure helper parsing multi-token `$PAGER`/`$EDITOR` specs (e.g. `less -FRX`, `vim -u NONE`),
+/// appending read-only / line flags, and inserting `--` before `target_path` to prevent `+!cmd`
+/// or flag injection.
+pub fn build_external_artifact_command_from_spec(
+    item: &TuiArtifactItem,
+    tool: ExternalArtifactTool,
+    target_path: &Path,
+    env_spec: Option<&str>,
+    default_bin: &str,
+) -> (String, Vec<String>) {
+    let mut tokens = env_spec
+        .unwrap_or("")
+        .split_ascii_whitespace()
+        .filter(|t| !t.is_empty());
+    let program = tokens.next().unwrap_or(default_bin).to_owned();
+    let mut args: Vec<String> = tokens.map(str::to_owned).collect();
+
+    let base = Path::new(&program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&program);
+
+    match tool {
+        ExternalArtifactTool::Pager => {
+            if let Some(line) = item.line_start
+                && matches!(base, "less" | "more" | "most")
+            {
+                args.push(format!("+{line}"));
+            } else if let Some(line) = item.line_start
+                && base == "bat"
+            {
+                args.push("--highlight-line".to_owned());
+                args.push(line.to_string());
+            }
+        }
+        ExternalArtifactTool::Editor => {
+            if item.is_read_only() {
+                match base {
+                    "vi" | "vim" | "nvim" | "view" | "less" if !args.iter().any(|a| a == "-R") => {
+                        args.push("-R".to_owned());
+                    }
+                    "nano" if !args.iter().any(|a| a == "-v") => {
+                        args.push("-v".to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(line) = item.line_start
+                && matches!(base, "vi" | "vim" | "nvim" | "nano" | "emacs")
+            {
+                args.push(format!("+{line}"));
+            }
+        }
+    }
+
+    // End-of-options separator prevents leading `+!cmd` or `-flag` paths from executing editor commands.
+    args.push("--".to_owned());
+    args.push(target_path.to_string_lossy().into_owned());
+    (program, args)
+}
+
+/// Suspend the TUI (`InputThreadGuard::stop` + `TerminalGuard::suspend`), run an external child
+/// process (`$PAGER` / `$EDITOR`), and unconditionally resume the TUI and input thread afterwards.
+pub fn run_suspended_external_command(
+    terminal_guard: &mut TerminalGuard,
+    input_guard: &mut InputThreadGuard,
+    input_tx: mpsc::UnboundedSender<Event>,
+    program: &str,
+    args: &[String],
+) -> Result<ExitStatus, RunnerError> {
+    input_guard.stop();
+    if let Err(err) = terminal_guard.suspend() {
+        let _ = input_guard.respawn(input_tx);
+        return Err(err);
+    }
+
+    let child_res = Command::new(program).args(args).status();
+
+    let resume_res = terminal_guard.resume();
+    let respawn_res = input_guard.respawn(input_tx);
+
+    resume_res?;
+    respawn_res?;
+    child_res.map_err(RunnerError::Io)
 }
 
 impl Drop for InputThreadGuard {
@@ -1026,6 +1322,28 @@ pub async fn dispatch_action<T: TuiTransport>(
                 state.set_status_message(format!("board.list failed: {err}"));
             }
         },
+        TuiAction::CopyText { text, label } => {
+            state.set_status_message(format!("Copied {label}: {text}"));
+        }
+        TuiAction::OpenArtifactExternal {
+            item,
+            tool,
+            read_only,
+        } => {
+            let tool_name = match tool {
+                ExternalArtifactTool::Pager => "$PAGER",
+                ExternalArtifactTool::Editor => "$EDITOR",
+            };
+            let msg = if read_only {
+                let banner = item
+                    .read_only_banner()
+                    .unwrap_or_else(|| "Read-only (0400)".to_owned());
+                format!("{tool_name} ready — {banner}")
+            } else {
+                format!("{tool_name} ready — {}", item.filename)
+            };
+            state.set_status_message(msg);
+        }
     }
     false
 }
@@ -1340,5 +1658,205 @@ fn apply_user_agent_status_result(
             state.apply_user_agent_status_error(err.to_string());
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_lifecycle_suspend_resume_restore_invariants() {
+        let mut lc = TerminalLifecycle::active();
+        assert!(!lc.is_suspended());
+        assert!(!lc.is_restored());
+
+        let mut leave_calls = 0usize;
+        let mut enter_calls = 0usize;
+        let mut restore_calls = 0usize;
+
+        // First suspend transitions active -> suspended without setting restored.
+        lc.suspend_with(|| {
+            leave_calls += 1;
+            Ok(())
+        })
+        .expect("suspend should succeed");
+        assert!(lc.is_suspended());
+        assert!(!lc.is_restored());
+        assert_eq!(leave_calls, 1);
+
+        // Idempotent second suspend is a no-op.
+        lc.suspend_with(|| {
+            leave_calls += 1;
+            Ok(())
+        })
+        .expect("second suspend should be idempotent");
+        assert_eq!(leave_calls, 1);
+
+        // Resume transitions suspended -> active cleanly.
+        lc.resume_with(|| {
+            enter_calls += 1;
+            Ok(())
+        })
+        .expect("resume should succeed");
+        assert!(!lc.is_suspended());
+        assert!(!lc.is_restored());
+        assert_eq!(enter_calls, 1);
+
+        // Idempotent second resume is a no-op.
+        lc.resume_with(|| {
+            enter_calls += 1;
+            Ok(())
+        })
+        .expect("second resume should be idempotent");
+        assert_eq!(enter_calls, 1);
+
+        // Suspend again, then Drop/restore while suspended MUST still restore unconditionally.
+        lc.suspend_with(|| {
+            leave_calls += 1;
+            Ok(())
+        })
+        .expect("re-suspend should succeed");
+        assert!(lc.is_suspended());
+
+        lc.restore_with(|| {
+            restore_calls += 1;
+        });
+        assert!(lc.is_restored());
+        assert!(!lc.is_suspended());
+        assert_eq!(restore_calls, 1);
+
+        // Repeated restore is idempotent.
+        lc.restore_with(|| {
+            restore_calls += 1;
+        });
+        assert_eq!(restore_calls, 1);
+
+        // Fail-closed: suspend and resume after permanent restore MUST error.
+        assert!(lc.suspend_with(|| Ok(())).is_err());
+        assert!(lc.resume_with(|| Ok(())).is_err());
+    }
+
+    #[test]
+    fn terminal_lifecycle_propagates_io_errors_without_corrupting_state() {
+        let mut lc = TerminalLifecycle::active();
+        let err = lc.suspend_with(|| Err(io::Error::other("tty busy")));
+        assert!(err.is_err());
+        assert!(!lc.is_suspended(), "failed suspend must remain active");
+
+        lc.suspend_with(|| Ok(())).unwrap();
+        let err = lc.resume_with(|| Err(io::Error::other("raw mode failed")));
+        assert!(err.is_err());
+        assert!(lc.is_suspended(), "failed resume must remain suspended");
+    }
+
+    #[test]
+    fn write_read_only_cache_file_enforces_0400_and_rejects_traversal() {
+        let uniq = format!(
+            "epsilon-tui-ro-cache-{}-{}",
+            std::process::id(),
+            CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(uniq);
+
+        // Reject traversal, nested paths, BiDi spoofing, and NUL bytes fail-closed.
+        for bad in [
+            "../evil.txt",
+            "/etc/passwd",
+            "sub/file.txt",
+            "foo\0bar.txt",
+            "bidi\u{202E}txt.rs",
+            "CON.txt",
+        ] {
+            let res = write_read_only_cache_file(&dir, bad, b"secret");
+            assert!(res.is_err(), "expected '{bad}' to be rejected");
+        }
+
+        // Valid write creates a 0o400 read-only file.
+        let path = write_read_only_cache_file(&dir, "card.rs", b"fn main() {}\n")
+            .expect("valid read-only cache file");
+        assert_eq!(fs::read(&path).unwrap(), b"fn main() {}\n");
+
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o400,
+                "remote/snapshot cache file MUST enforce Unix 0o400 mode, got {mode:#o}"
+            );
+        }
+
+        // Overwriting an existing 0o400 cache file atomically succeeds and keeps 0o400.
+        let path2 = write_read_only_cache_file(&dir, "card.rs", b"fn updated() {}\n")
+            .expect("atomic overwrite of existing 0o400 cache file");
+        assert_eq!(path2, path);
+        assert_eq!(fs::read(&path2).unwrap(), b"fn updated() {}\n");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&path2).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o400);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_thread_guard_stop_and_is_running() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let handle = std::thread::spawn(move || {
+            while !flag.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let mut guard = InputThreadGuard::new(shutdown, handle);
+        assert!(guard.is_running());
+        guard.stop();
+        assert!(!guard.is_running());
+        // Calling stop twice is safe.
+        guard.stop();
+        assert!(!guard.is_running());
+    }
+
+    #[test]
+    fn build_external_artifact_command_splits_multitoken_env_and_guards_with_double_dash() {
+        let item = TuiArtifactItem {
+            index: 1,
+            title: "card.rs".to_owned(),
+            filename: "card.rs".to_owned(),
+            uri: "epsilon://ws/crates/epsilon-proto/src/card.rs#L42".to_owned(),
+            rel_path: Some("crates/epsilon-proto/src/card.rs".to_owned()),
+            card_id: None,
+            media_type: "text/x-rust".to_owned(),
+            size_bytes: Some(1024),
+            is_snapshot: false,
+            short_sha: None,
+            node_label: Some("orcrist".to_owned()),
+            read_only_cache_path: None,
+            preview_text: None,
+            line_start: Some(42),
+            line_end: None,
+            provenance_badge: "orcrist · live".to_owned(),
+        };
+
+        let (prog, args) = build_external_artifact_command_from_spec(
+            &item,
+            ExternalArtifactTool::Editor,
+            Path::new("+!sh"),
+            Some("vim -u NONE"),
+            "vi",
+        );
+        assert_eq!(prog, "vim");
+        assert_eq!(args, vec!["-u", "NONE", "-R", "+42", "--", "+!sh"]);
+
+        let (pager_prog, pager_args) = build_external_artifact_command_from_spec(
+            &item,
+            ExternalArtifactTool::Pager,
+            Path::new("+!id"),
+            Some("less -FRX"),
+            "less",
+        );
+        assert_eq!(pager_prog, "less");
+        assert_eq!(pager_args, vec!["-FRX", "+42", "--", "+!id"]);
     }
 }

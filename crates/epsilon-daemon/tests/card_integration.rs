@@ -299,6 +299,11 @@ async fn card_lifecycle_all_kinds_nesting_and_fail_closed_validation() {
                     media_type: "text/x-diff".to_owned(),
                     path: Some("docs/adr/0020.md".to_owned()),
                     preview: Some("+ADR 0020".to_owned()),
+                    reference: None,
+                    files: Vec::new(),
+                    source_session_id: None,
+                    source_entry_id: None,
+                    pinned: false,
                 }
             }),
         )

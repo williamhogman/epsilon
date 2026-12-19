@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use http::header::{AUTHORIZATION, COOKIE, ORIGIN};
+use http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
 use http::{HeaderMap, Uri};
 use rand::RngCore;
 use subtle::ConstantTimeEq;
@@ -109,6 +109,17 @@ pub enum OriginError {
     MalformedOrigin,
     #[error("cross-origin WebSocket upgrade rejected: {0}")]
     OriginNotAllowed(String),
+}
+
+/// HTTP `Host` header allowlist validation failures (`GAP-4` DNS rebinding defense).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HostError {
+    #[error("missing Host header")]
+    MissingHost,
+    #[error("malformed Host header")]
+    MalformedHost,
+    #[error("disallowed Host header: {0}")]
+    HostNotAllowed(String),
 }
 
 fn extract_session_cookie(headers: &HeaderMap) -> Result<Option<String>, AuthError> {
@@ -261,6 +272,68 @@ pub fn validate_ws_origin(headers: &HeaderMap, bound_port: u16) -> Result<(), Or
     Err(OriginError::OriginNotAllowed(origin.to_owned()))
 }
 
+fn extract_single_host(headers: &HeaderMap) -> Result<&str, HostError> {
+    let mut hosts = headers.get_all(HOST).iter();
+    let Some(raw) = hosts.next() else {
+        return Err(HostError::MissingHost);
+    };
+    // Reject duplicate Host headers fail-closed.
+    if hosts.next().is_some() {
+        return Err(HostError::MalformedHost);
+    }
+    let host = raw.to_str().map_err(|_| HostError::MalformedHost)?;
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return Err(HostError::MalformedHost);
+    }
+    Ok(host)
+}
+
+/// Strictly validate the HTTP `Host` header against the main loopback listener (`GAP-4`).
+///
+/// Allows ONLY exact `127.0.0.1:<port>` or `localhost:<port>` (ASCII case-insensitive
+/// hostname; bare `127.0.0.1` / `localhost` ONLY when `bound_port == 80`).
+/// Rejects missing, duplicate, malformed, DNS-rebinding, subdomain (including
+/// `preview.localhost:<port>`), and wrong-port `Host` headers fail-closed.
+pub fn validate_host_header(headers: &HeaderMap, bound_port: u16) -> Result<(), HostError> {
+    let host = extract_single_host(headers)?;
+    let lower = host.to_ascii_lowercase();
+
+    let allowed_ip = format!("127.0.0.1:{bound_port}");
+    let allowed_localhost = format!("localhost:{bound_port}");
+    if lower == allowed_ip || lower == allowed_localhost {
+        return Ok(());
+    }
+    if bound_port == 80 && (lower == "127.0.0.1" || lower == "localhost") {
+        return Ok(());
+    }
+    Err(HostError::HostNotAllowed(host.to_owned()))
+}
+
+/// Strictly validate the HTTP `Host` header for the isolated `preview.localhost` listener (`GAP-4`).
+///
+/// Allows ONLY `preview.localhost:<preview_port>` (ASCII case-insensitive; bare
+/// `preview.localhost` ONLY when `preview_port == 80`).
+pub fn validate_preview_host_header(
+    headers: &HeaderMap,
+    preview_port: u16,
+) -> Result<(), HostError> {
+    let host = extract_single_host(headers)?;
+    let lower = host.to_ascii_lowercase();
+
+    let allowed = format!("preview.localhost:{preview_port}");
+    if lower == allowed {
+        return Ok(());
+    }
+    if preview_port == 80 && lower == "preview.localhost" {
+        return Ok(());
+    }
+    Err(HostError::HostNotAllowed(host.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use http::HeaderValue;
@@ -301,6 +374,94 @@ mod tests {
         );
         assert!(validate_ws_origin(&make_headers("https://evil.example"), 7878).is_err());
         assert!(validate_ws_origin(&make_headers("null"), 7878).is_err());
+        assert!(validate_ws_origin(&make_headers("http://preview.localhost:7878"), 7878).is_err());
+        assert!(validate_ws_origin(&make_headers("http://preview.localhost:9999"), 7878).is_err());
+    }
+
+    #[test]
+    fn host_header_validation_enforces_strict_loopback_and_preview_allowlists() {
+        let make_host = |val: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(HOST, HeaderValue::from_str(val).unwrap());
+            h
+        };
+
+        // Main listener allowlist
+        assert!(validate_host_header(&make_host("127.0.0.1:7878"), 7878).is_ok());
+        assert!(validate_host_header(&make_host("localhost:7878"), 7878).is_ok());
+        assert!(validate_host_header(&make_host("LOCALHOST:7878"), 7878).is_ok());
+        assert!(validate_host_header(&make_host("127.0.0.1"), 80).is_ok());
+        assert!(validate_host_header(&make_host("LocalHost"), 80).is_ok());
+
+        // Main listener rejections
+        assert_eq!(
+            validate_host_header(&HeaderMap::new(), 7878),
+            Err(HostError::MissingHost)
+        );
+        assert_eq!(
+            validate_host_header(&make_host(""), 7878),
+            Err(HostError::MalformedHost)
+        );
+        assert_eq!(
+            validate_host_header(&make_host("localhost:7878/evil"), 7878),
+            Err(HostError::MalformedHost)
+        );
+        assert_eq!(
+            validate_host_header(&make_host("127.0.0.1"), 7878),
+            Err(HostError::HostNotAllowed("127.0.0.1".to_owned()))
+        );
+        assert_eq!(
+            validate_host_header(&make_host("localhost"), 7878),
+            Err(HostError::HostNotAllowed("localhost".to_owned()))
+        );
+        for bad in [
+            "evil.com",
+            "evil.com:7878",
+            "127.0.0.1.evil.com:7878",
+            "localhost.evil.com:7878",
+            "preview.localhost:7878",
+            "127.0.0.1:9999",
+            "localhost:9999",
+            "[::1]:7878",
+        ] {
+            assert_eq!(
+                validate_host_header(&make_host(bad), 7878),
+                Err(HostError::HostNotAllowed(bad.to_owned())),
+                "expected HostNotAllowed for {bad:?}"
+            );
+        }
+
+        // Duplicate Host header -> MalformedHost
+        let mut dup = HeaderMap::new();
+        dup.append(HOST, HeaderValue::from_static("127.0.0.1:7878"));
+        dup.append(HOST, HeaderValue::from_static("127.0.0.1:7878"));
+        assert_eq!(
+            validate_host_header(&dup, 7878),
+            Err(HostError::MalformedHost)
+        );
+
+        // Preview listener allowlist
+        assert!(validate_preview_host_header(&make_host("preview.localhost:51234"), 51234).is_ok());
+        assert!(validate_preview_host_header(&make_host("PREVIEW.LOCALHOST:51234"), 51234).is_ok());
+        assert!(validate_preview_host_header(&make_host("preview.localhost"), 80).is_ok());
+        assert_eq!(
+            validate_preview_host_header(&HeaderMap::new(), 51234),
+            Err(HostError::MissingHost)
+        );
+        for bad in [
+            "127.0.0.1:51234",
+            "localhost:51234",
+            "preview.localhost",
+            "preview.localhost:9999",
+            "evil.preview.localhost:51234",
+            "evil.com:51234",
+        ] {
+            assert_eq!(
+                validate_preview_host_header(&make_host(bad), 51234),
+                Err(HostError::HostNotAllowed(bad.to_owned())),
+                "expected preview HostNotAllowed for {bad:?}"
+            );
+        }
     }
 
     #[test]

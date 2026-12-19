@@ -748,6 +748,28 @@ pub enum UiEvent {
     ToggleTaskLog {
         task_id: String,
     },
+    OpenFileRef {
+        uri: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    OpenArtifactCard {
+        card_id: String,
+        #[serde(default)]
+        scope_id: Option<String>,
+        #[serde(default)]
+        item_idx: Option<usize>,
+    },
+    CloseArtifactDrawer,
+    SelectArtifactTab {
+        index: usize,
+    },
+    SetArtifactPreviewMode {
+        mode: String,
+    },
+    SetBoardArtifactFilter {
+        filter: String,
+    },
     DisconnectRendezvous,
     ConnectionChanged {
         status: ConnectionStatus,

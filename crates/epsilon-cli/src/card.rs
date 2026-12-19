@@ -91,9 +91,15 @@ pub enum CardCommands {
     },
     /// Post a typed extensible Card (`question`, `handoff`, `review`, `artifact`, `alert`, `custom`, `approval`).
     Post {
-        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        /// Target swarm ID (defaults to `$EPSILON_SWARM` when `--scope` is omitted).
         #[arg(long, value_name = "ID")]
         swarm: Option<String>,
+        /// Optional generalized target scope ID (`ScopeId`, Spec §3.3).
+        #[arg(long, value_name = "ID")]
+        scope: Option<String>,
+        /// Attach one or more workspace files (`PATH[:START[-END]]`) as CAS-backed `CardKind::Artifact` entries (repeatable).
+        #[arg(long = "attach", value_name = "PATH[:START[-END]]")]
+        attach: Vec<String>,
         /// Sender name (defaults to `$EPSILON_AGENT`, else `user`).
         #[arg(long, value_name = "NAME")]
         from: Option<String>,
@@ -732,6 +738,8 @@ pub async fn run_card_command(
         }
         CardCommands::Post {
             swarm,
+            scope,
+            attach,
             from,
             delegated_by,
             kind,
@@ -746,7 +754,21 @@ pub async fn run_card_command(
             timeout,
             body,
         } => {
-            let swarm_id = resolve_swarm_id(swarm)?;
+            let (resolved_scope, resolved_swarm) = if let Some(ref sc_raw) = scope {
+                let sc = epsilon_proto::ScopeId::new(sc_raw.trim()).map_err(CliError::Usage)?;
+                if let Some(ref sw_raw) = swarm
+                    && sw_raw.trim() != sc.as_str()
+                {
+                    return Err(CliError::Usage(format!(
+                        "conflicting `--scope {sc_raw}` and `--swarm {sw_raw}`"
+                    )));
+                }
+                (sc, swarm.as_deref().map(|s| SwarmId::from(s.trim())))
+            } else {
+                let sw = resolve_swarm_id(swarm)?;
+                let sc = epsilon_proto::ScopeId::new(sw.as_str()).map_err(CliError::Usage)?;
+                (sc, Some(sw))
+            };
             let sender = from
                 .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
                 .unwrap_or_else(|| "user".to_owned());
@@ -756,20 +778,42 @@ pub async fn run_card_command(
             };
 
             let body_text = body.join(" ");
-            let card_kind = build_card_kind_from_cli(
-                kind.as_deref(),
-                data_json.as_deref(),
-                type_tag.as_deref(),
-                title.as_deref(),
-                &body_text,
-            )?;
+            let card_kind = if !attach.is_empty() {
+                if let Some(ref k) = kind
+                    && !k.eq_ignore_ascii_case("artifact")
+                {
+                    return Err(CliError::Usage(format!(
+                        "`--attach` is only supported with `--kind artifact` (got `--kind {k}`)"
+                    )));
+                }
+                crate::commands::show::build_attached_artifact_card_kind(
+                    client,
+                    &attach,
+                    &resolved_scope,
+                    &sender,
+                    title.as_deref(),
+                    (!body_text.trim().is_empty()).then_some(body_text.as_str()),
+                )
+                .await?
+            } else {
+                build_card_kind_from_cli(
+                    kind.as_deref(),
+                    data_json.as_deref(),
+                    type_tag.as_deref(),
+                    title.as_deref(),
+                    &body_text,
+                )?
+            };
 
             let mut params = json!({
-                "swarm_id": swarm_id,
+                "scope_id": resolved_scope,
                 "from": sender,
                 "kind": card_kind,
             });
             if let Some(obj) = params.as_object_mut() {
+                if let Some(ref sw) = resolved_swarm {
+                    obj.insert("swarm_id".to_owned(), json!(sw));
+                }
                 if !to.is_empty() {
                     obj.insert("to".to_owned(), json!(to));
                 }
@@ -801,7 +845,9 @@ pub async fn run_card_command(
                 .to_owned();
 
             if wait {
-                return finish_await_output(client, &swarm_id, &card_id, timeout_dur, json_out)
+                let await_sw =
+                    resolved_swarm.unwrap_or_else(|| SwarmId::from(resolved_scope.as_str()));
+                return finish_await_output(client, &await_sw, &card_id, timeout_dur, json_out)
                     .await;
             }
 
@@ -1243,6 +1289,11 @@ fn build_card_kind_from_cli(
             media_type: "text/markdown".to_owned(),
             path: None,
             preview: Some(body_text.to_owned()),
+            reference: None,
+            files: Vec::new(),
+            source_session_id: None,
+            source_entry_id: None,
+            pinned: false,
         }),
         "alert" => Ok(CardKind::Alert {
             severity: AlertSeverity::Warning,

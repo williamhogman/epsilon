@@ -20,6 +20,7 @@ pub mod mesh;
 pub mod project;
 pub mod reflection;
 pub mod retry;
+pub mod safe_file;
 pub mod safety;
 pub mod scheduler;
 pub mod scope;
@@ -150,6 +151,12 @@ pub use reflection::{
 pub use retry::{
     RetryConfig, RetryDecision, RetryEngine, RetryFaultClass, SideEffectCommitPhase,
     classify_provider_error, compute_equal_jitter_delay_ms,
+};
+pub use safe_file::{
+    MAX_RASTER_IMAGE_PIXELS, SafeFileError, SafeFileReader, SafeFileSlice, SafeFileStat,
+    SecretDenialTier, check_raster_image_dimensions, check_tier0_and_tier1_rel_path,
+    check_tier0_root_path, normalize_segment_for_denylist, scan_content_for_secrets,
+    sniff_media_type,
 };
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};

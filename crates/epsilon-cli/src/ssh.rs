@@ -1304,6 +1304,7 @@ pub fn adapt_event_for_tui(mut env: EventEnvelope) -> EventEnvelope {
                     }
                 }
             }
+            EventScope::Scope(_) => {}
             EventScope::Global => {
                 let sessions = daemon_list_to_tui_summaries(snapshot);
                 let tui_snap = TuiSnapshot {

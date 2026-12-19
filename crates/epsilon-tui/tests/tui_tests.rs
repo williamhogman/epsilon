@@ -340,6 +340,7 @@ fn streaming_turn_bash_chunks_thoughts_toggle_and_no_double_count() {
                         mime_type: "image/png".to_owned(),
                         base64_data: "AAAA".to_owned(),
                         path: Some("docs/diagram.png".to_owned()),
+                        artifact_sha256: None,
                     }),
                 },
             },
@@ -3672,6 +3673,7 @@ async fn tui_wires_unified_agent_card_and_board_v2_threads_rpcs_and_renders() {
     let sample_card = Card {
         card_id: "card-1".to_owned(),
         swarm_id: SwarmId::from("sw-42"),
+        scope_id: None,
         seq: 5,
         from: "chief-of-staff".to_owned(),
         delegated_by: Some("user".to_owned()),

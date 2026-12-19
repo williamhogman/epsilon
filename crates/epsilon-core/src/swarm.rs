@@ -3570,6 +3570,7 @@ impl SwarmManager {
                     let card = Card {
                         card_id: entry_id.clone(),
                         swarm_id: entry.swarm_id.clone(),
+                        scope_id: epsilon_proto::ScopeId::new(entry.swarm_id.as_str()).ok(),
                         seq: entry.seq,
                         from: entry.from.clone(),
                         delegated_by: entry.delegated_by.clone(),
@@ -3614,6 +3615,7 @@ impl SwarmManager {
                         let card = Card {
                             card_id: entry_id.clone(),
                             swarm_id: entry.swarm_id.clone(),
+                            scope_id: epsilon_proto::ScopeId::new(entry.swarm_id.as_str()).ok(),
                             seq: entry.seq,
                             from: entry.from.clone(),
                             delegated_by: entry.delegated_by.clone(),

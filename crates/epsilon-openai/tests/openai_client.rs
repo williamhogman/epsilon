@@ -404,6 +404,7 @@ fn wire_request_roundtrips_history_tool_results_images_and_reasoning_signatures(
                         mime_type: "image/png".to_owned(),
                         base64_data: "AAAA".to_owned(),
                         path: Some("a.png".to_owned()),
+                        artifact_sha256: None,
                     }),
                 ],
             },
@@ -439,6 +440,7 @@ fn wire_request_roundtrips_history_tool_results_images_and_reasoning_signatures(
                         mime_type: "image/jpeg".to_owned(),
                         base64_data: "BBBB".to_owned(),
                         path: Some("shot.png".to_owned()),
+                        artifact_sha256: None,
                     }),
                 })],
             },
@@ -1655,11 +1657,13 @@ fn wire_tool_batch_keeps_function_call_outputs_contiguous_and_deduplicates_proje
         mime_type: "image/png".to_owned(),
         base64_data: "iVBORw0KGgoAAAANSUhEUg==".to_owned(),
         path: Some("screen.png".to_owned()),
+        artifact_sha256: None,
     };
     let standalone_img = ImageAttachment {
         mime_type: "image/jpeg".to_owned(),
         base64_data: "/9j/4AAQSkZJRg==".to_owned(),
         path: Some("extra.jpg".to_owned()),
+        artifact_sha256: None,
     };
 
     // Exact batch shape emitted by AgentLoop::project_model_request():

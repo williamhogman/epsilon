@@ -2113,6 +2113,7 @@ fn parses_card_snooze_and_remote_card_respond_and_formats_node_label() {
     let card = Card {
         card_id: "card-7".to_owned(),
         swarm_id: SwarmId::from("sw-1"),
+        scope_id: None,
         seq: 2,
         from: "chief-of-staff".to_owned(),
         delegated_by: Some("user".to_owned()),
