@@ -1,0 +1,549 @@
+import Foundation
+import Testing
+@testable import EpsilonShared
+
+private func loadUiModelGoldenFixture(_ name: String) throws -> Data {
+    guard let url = Bundle.module.url(
+        forResource: name,
+        withExtension: "json",
+        subdirectory: "Fixtures/ui_model_sections"
+    ) else {
+        throw CocoaError(.fileNoSuchFile)
+    }
+    return try Data(contentsOf: url)
+}
+
+// MARK: - 1. Golden JSON Schema Parity (ALL 18 Fixtures — Runs in FFI & Nix Sandbox Modes)
+
+@Suite("UiModel 18 Golden JSON Section Fixtures")
+struct UiModelGoldenFixtureTests {
+    @Test("All 18 golden ui_model_sections JSON fixtures decode cleanly with verified fields")
+    func decodeAll18GoldenSectionFixtures() throws {
+        let decoder = JSONDecoder()
+
+        // 1. agents_roster.json
+        let agentsRoster = try decoder.decode(AgentsRosterViewDTO.self, from: try loadUiModelGoldenFixture("agents_roster"))
+        #expect(agentsRoster.statusFilter == "all")
+        #expect(agentsRoster.activeCount == 0)
+        #expect(agentsRoster.rows.isEmpty)
+
+        // 2. board.json
+        let board = try decoder.decode(BoardViewDTO.self, from: try loadUiModelGoldenFixture("board"))
+        #expect(board.artifactFilter == "all")
+        #expect(board.visibleLimit == 40)
+        #expect(board.writability.isWritable)
+
+        // 3. composer.json
+        let composer = try decoder.decode(ComposerViewDTO.self, from: try loadUiModelGoldenFixture("composer"))
+        #expect(composer.text == "/in")
+        #expect(composer.textVersion == 1)
+        #expect(composer.busy == true)
+        #expect(composer.writability.isWritable)
+
+        // 4. conversation_header.json
+        let header = try decoder.decode(ConversationHeaderViewDTO.self, from: try loadUiModelGoldenFixture("conversation_header"))
+        #expect(header.sessionId == "sess-golden")
+        #expect(header.sessionState == "streaming")
+        #expect(header.modelConfig.model == "gemini-4-neon")
+        #expect(header.availableModels.contains("gemini-2.5-pro"))
+        #expect(header.targetNode == .local)
+        #expect(header.streamPhase.phase == "live")
+        #expect(header.streamPhase.lastSeenSeq == 1)
+        #expect(header.writability.isWritable)
+
+        // 5. diagnostics.json
+        let diag = try decoder.decode(DiagnosticsViewDTO.self, from: try loadUiModelGoldenFixture("diagnostics"))
+        #expect(diag.connection.isConnected)
+        #expect(diag.open == false)
+        #expect(diag.snapshotJson.contains("connected"))
+
+        // 6. file_drawer.json
+        let fileDrawer = try decoder.decode(FileDrawerViewDTO.self, from: try loadUiModelGoldenFixture("file_drawer"))
+        #expect(fileDrawer.drawer.open == true)
+        #expect(fileDrawer.drawer.mode == "rendered")
+        #expect(fileDrawer.drawer.totalLines == 2)
+        #expect(fileDrawer.drawer.uri?.contains("crates/epsilon-ui-model/src/lib.rs") == true)
+
+        // 7. inbox.json
+        let inbox = try decoder.decode(InboxViewDTO.self, from: try loadUiModelGoldenFixture("inbox"))
+        #expect(inbox.badgeCount == 2)
+        #expect(inbox.revision == 7)
+        #expect(inbox.counts.needsApproval == 1)
+        #expect(inbox.counts.questions == 1)
+        #expect(inbox.counts.resolved == 1)
+        #expect(inbox.visibleItems.map(\.id) == ["appr-1", "q-1"])
+        #expect(inbox.visibleItems[0].tier == .needsApproval)
+        #expect(inbox.visibleItems[1].tier == .questions)
+
+        // 8. inspector.json
+        let inspector = try decoder.decode(InspectorViewDTO.self, from: try loadUiModelGoldenFixture("inspector"))
+        #expect(inspector.tab == "board")
+        #expect(inspector.treeRows.count == 1)
+        #expect(inspector.treeRows[0].entryId == "e-1")
+        #expect(inspector.treeRows[0].kindBadge == "user")
+
+        // 9. modal.json
+        let modal = try decoder.decode(ModalViewDTO.self, from: try loadUiModelGoldenFixture("modal"))
+        #expect(modal.activeModal == "none")
+        #expect(modal.tasksFilter == "all")
+        #expect(modal.treeRows.count == 1)
+
+        // 10. palette.json
+        let palette = try decoder.decode(PaletteViewDTO.self, from: try loadUiModelGoldenFixture("palette"))
+        #expect(palette.open == false)
+        #expect(palette.query == "")
+
+        // 11. shell_chrome.json
+        let shell = try decoder.decode(ShellChromeViewDTO.self, from: try loadUiModelGoldenFixture("shell_chrome"))
+        #expect(shell.layoutMode == "desktop_three_pane")
+        #expect(shell.route.route == "session")
+        #expect(shell.route.sessionId == "sess-golden")
+        #expect(shell.inboxBadgeCount == 2)
+        #expect(shell.fileDrawerOpen == true)
+        #expect(shell.revision == 13)
+
+        // 12. sidebar_tree.json
+        let sidebar = try decoder.decode(SidebarTreeViewDTO.self, from: try loadUiModelGoldenFixture("sidebar_tree"))
+        #expect(sidebar.inboxBadgeCount == 2)
+        #expect(sidebar.activeAgentsCount == 0)
+
+        // 13. slash_menu.json
+        let slash = try decoder.decode(SlashMenuViewDTO.self, from: try loadUiModelGoldenFixture("slash_menu"))
+        #expect(slash.visible == true)
+        #expect(slash.items.map(\.name) == ["/thinking", "/inbox"])
+
+        // 14. streaming_tail.json
+        let tail = try decoder.decode(StreamingTailViewDTO.self, from: try loadUiModelGoldenFixture("streaming_tail"))
+        #expect(tail.streaming == true)
+        #expect(tail.sessionId == "sess-golden")
+        #expect(tail.markdownSplit.frozenBlocks.count == 1)
+        #expect(tail.markdownSplit.activeTail == "Streaming tail...")
+        #expect(tail.turn?.streaming == true)
+
+        // 15. toasts.json
+        let toasts = try decoder.decode(ToastsViewDTO.self, from: try loadUiModelGoldenFixture("toasts"))
+        #expect(toasts.active == nil)
+
+        // 16. transcript.json
+        let transcript = try decoder.decode(TranscriptSnapshotDTO.self, from: try loadUiModelGoldenFixture("transcript"))
+        #expect(transcript.sessionId == "sess-golden")
+        #expect(transcript.transcriptVersion == 4)
+        #expect(transcript.items.count == 2)
+        if case .userMessage(let id, let text, _) = transcript.items[0] {
+            #expect(id == "e-1")
+            #expect(text == "Summarize the unified UI model status.")
+        } else {
+            Issue.record("Expected userMessage at transcript.items[0]")
+        }
+        if case .assistantTurn(let turn) = transcript.items[1] {
+            #expect(turn.streaming == true)
+            #expect(turn.text.contains("Unified UI model is active."))
+        } else {
+            Issue.record("Expected assistantTurn at transcript.items[1]")
+        }
+
+        // 17. ui_update.json
+        let update = try decoder.decode(UiUpdateDTO.self, from: try loadUiModelGoldenFixture("ui_update"))
+        #expect(update.dirty.contains(.voiceBar))
+        #expect(update.effects.count == 1)
+        #expect(update.effects[0].effect == "voice")
+        #expect(update.effects[0].command?["effect"] == .string("open_duplex_session"))
+
+        // 18. voice_bar.json
+        let voice = try decoder.decode(VoiceBarViewDTO.self, from: try loadUiModelGoldenFixture("voice_bar"))
+        #expect(voice.visible == true)
+        #expect(voice.active == true)
+        #expect(voice.phase.phase == "live")
+        #expect(voice.phase.provider == "openai-realtime")
+        #expect(voice.phase.sampleRateHz == 24000)
+        #expect(voice.phase.partialUserTranscript == "Check inbox")
+    }
+}
+
+// MARK: - 2. Live Rust UiModelFFIBridge C-ABI Integration Tests
+
+#if canImport(EpsilonMobileFFI)
+@Suite("Live Rust UiModelFFIBridge C-ABI Integration Tests")
+struct UiModelLiveFFITests {
+    @Test("Bootstrap emits canonical RPC + Global Subscribe effects and all 17 sections read cleanly")
+    func bootstrapAndReadAll17Sections() throws {
+        let model = try UiModelFFIBridge(capabilities: .macOS(), nowMs: 1_700_000_000_000)
+        let update = try model.bootstrap()
+
+        #expect(update.dirty == .allSections)
+        let methods = Set(update.effects.compactMap(\.method))
+        #expect(methods.contains("inbox.list"))
+        #expect(methods.contains("mesh.gateway.snapshot"))
+        #expect(methods.contains("project.list"))
+        #expect(methods.contains("user_agent.status"))
+        #expect(update.effects.contains(where: { $0.effect == "subscribe_events" && $0.scope == .global }))
+
+        // Verify ALL 17 sections deserialize cleanly across the live Rust C-ABI
+        let shell = try model.readShellChrome()
+        #expect(shell.layoutMode == "desktop_three_pane")
+        _ = try model.readSidebarTree()
+        _ = try model.readInbox()
+        _ = try model.readConversationHeader()
+        _ = try model.readTranscript()
+        _ = try model.readStreamingTail()
+        _ = try model.readComposer()
+        _ = try model.readSlashMenu()
+        _ = try model.readBoard()
+        _ = try model.readAgentsRoster()
+        _ = try model.readInspector()
+        _ = try model.readFileDrawer()
+        _ = try model.readPalette()
+        _ = try model.readModal()
+        _ = try model.readDiagnostics()
+        _ = try model.readVoiceBar()
+        _ = try model.readToasts()
+    }
+
+    @Test("5-tier Inbox ordering obeys Rust L0 cmp_inbox_projection_items and deterministic snooze clock (Bug #3)")
+    func fiveTierInboxOrderingThroughRustFFI() throws {
+        let nowMs: UInt64 = 1_700_000_000_000
+        let model = try UiModelFFIBridge(capabilities: .macOS(), nowMs: nowMs)
+        _ = try model.dispatchUiEvent(.object(["type": .string("open_inbox")]))
+        let boot = try model.bootstrap()
+        guard let inboxReqId = boot.effects.first(where: { $0.method == "inbox.list" })?.id else {
+            Issue.record("Expected inbox.list effect from bootstrap")
+            return
+        }
+
+        // Feed daemon L0-ordered projection items across approvals + questions + snooze via logical clock
+        let l0Items: [JSONValue] = [
+            .object([
+                "id": .string("appr-urgent"),
+                "approval_id": .string("appr-urgent"),
+                "tier": .string("needs_approval"),
+                "title": .string("Soonest Expiry"),
+                "summary": .string(""),
+                "status": .string("open"),
+                "created_at_ms": .uint(1000),
+                "updated_at_ms": .uint(1000),
+                "expires_at_ms": .uint(500_000),
+                "wake_on_activity": .bool(false),
+            ]),
+            .object([
+                "id": .string("appr-later"),
+                "approval_id": .string("appr-later"),
+                "tier": .string("needs_approval"),
+                "title": .string("Later Expiry"),
+                "summary": .string(""),
+                "status": .string("open"),
+                "created_at_ms": .uint(1000),
+                "updated_at_ms": .uint(5000),
+                "expires_at_ms": .uint(900_000),
+                "wake_on_activity": .bool(false),
+            ]),
+            .object([
+                "id": .string("q-oldest"),
+                "card_id": .string("q-oldest"),
+                "card_kind": .string("question"),
+                "tier": .string("questions"),
+                "title": .string("Oldest Question"),
+                "summary": .string(""),
+                "status": .string("open"),
+                "created_at_ms": .uint(1000),
+                "updated_at_ms": .uint(1000),
+                "wake_on_activity": .bool(false),
+            ]),
+            .object([
+                "id": .string("q-newer"),
+                "card_id": .string("q-newer"),
+                "card_kind": .string("question"),
+                "tier": .string("questions"),
+                "title": .string("Newer Question"),
+                "summary": .string(""),
+                "status": .string("open"),
+                "created_at_ms": .uint(2000),
+                "updated_at_ms": .uint(2000),
+                "wake_on_activity": .bool(false),
+            ]),
+        ]
+
+        let applyUpdate = try model.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("response"),
+                "id": .uint(inboxReqId),
+                "result": .object([
+                    "projection": .object([
+                        "items": .array(l0Items),
+                        "generated_at_ms": .uint(nowMs),
+                        "revision": .uint(1),
+                    ]),
+                ]),
+            ]),
+        ]))
+        #expect(applyUpdate.dirty.contains(.inbox))
+
+        let inbox = try model.readInbox()
+        // Rust preserves L0 order verbatim (never clobbered newest-first!)
+        #expect(inbox.visibleItems.map(\.id) == ["appr-urgent", "appr-later", "q-oldest", "q-newer"])
+        #expect(inbox.badgeCount == 4)
+
+        // Snooze uses UiModel's injected logical clock `nowMs` deterministically
+        let snzUpd = try model.dispatchIntent(.object([
+            "intent": .string("snooze_inbox_item"),
+            "card_id": .string("q-oldest"),
+            "duration_ms": .uint(3_600_000),
+        ]))
+        let triageEff = snzUpd.effects.first(where: { $0.effect == "rpc_call" && $0.method == "inbox.triage" })
+        #expect(triageEff?.params?["snoozed_until_ms"]?.uint64Value == nowMs + 3_600_000)
+    }
+
+    @Test("ADR 0024 fail-closed EphemeralVm and revoked peer writability via live Rust C-ABI (Bug #2)")
+    func ephemeralVmAndRevokedWritabilityFailClosed() throws {
+        let model = try UiModelFFIBridge(capabilities: .iOS(), nowMs: 1_700_000_000_000)
+        let boot = try model.bootstrap()
+        guard let gwReqId = boot.effects.first(where: { $0.method == "mesh.gateway.snapshot" })?.id else {
+            Issue.record("Expected gateway effect from bootstrap")
+            return
+        }
+
+        let localPeer = "0000000000000000000000000000000000000000000000000000000000000000"
+        let devPeer = "1111111111111111111111111111111111111111111111111111111111111111"
+        let vmPeer = "2222222222222222222222222222222222222222222222222222222222222222"
+        let revokedPeer = "3333333333333333333333333333333333333333333333333333333333333333"
+
+        _ = try model.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("response"),
+                "id": .uint(gwReqId),
+                "result": .object([
+                    "local_peer_id": .string(localPeer),
+                    "generated_at_ms": .uint(1_700_000_000_000),
+                    "nodes": .array([
+                        .object([
+                            "peer_id": .string(devPeer),
+                            "label": .string("dev-box"),
+                            "trust_tier": .string("dev_server"),
+                            "is_local": .bool(false),
+                            "online": .bool(true),
+                            "health_state": .string("online"),
+                            "swarms": .array([
+                                .object([
+                                    "swarm_id": .string("sw-dev"),
+                                    "title": .string("Dev Swarm"),
+                                    "base_repo_path": .string("/repo"),
+                                    "created_at_ms": .uint(1000),
+                                    "members": .object([:]),
+                                ]),
+                            ]),
+                        ]),
+                        .object([
+                            "peer_id": .string(vmPeer),
+                            "label": .string("ephem-vm"),
+                            "trust_tier": .string("ephemeral_vm"),
+                            "is_local": .bool(false),
+                            "online": .bool(true),
+                            "health_state": .string("online"),
+                            "swarms": .array([
+                                .object([
+                                    "swarm_id": .string("sw-vm"),
+                                    "title": .string("VM Swarm"),
+                                    "base_repo_path": .string("/repo"),
+                                    "created_at_ms": .uint(1000),
+                                    "members": .object([:]),
+                                ]),
+                            ]),
+                        ]),
+                        .object([
+                            "peer_id": .string(revokedPeer),
+                            "label": .string("revoked-box"),
+                            "trust_tier": .string("dev_server"),
+                            "is_local": .bool(false),
+                            "online": .bool(true),
+                            "health_state": .string("revoked"),
+                            "swarms": .array([]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ]))
+
+        let diag = try model.readDiagnostics()
+        let peerById = Dictionary(uniqueKeysWithValues: diag.peers.map { ($0.peerId, $0) })
+        #expect(peerById[devPeer]?.writable == true)
+        #expect(peerById[vmPeer]?.writable == false)
+        #expect(peerById[revokedPeer]?.writable == false)
+
+        // Opening the EphemeralVm swarm must mark BoardView fail-closed read-only!
+        _ = try model.dispatchUiEvent(.object([
+            "type": .string("open_swarm"),
+            "swarm_id": .string("sw-vm"),
+            "host_peer": .string(vmPeer),
+        ]))
+        let board = try model.readBoard()
+        #expect(board.writability.isWritable == false)
+        #expect(board.writability.reason?.reason == "ephemeral_vm_read_only")
+    }
+
+    @Test("60fps zero-JSON hot-patch delta draining + canonical user/assistant transcript folding (Bug #1)")
+    func hotPatchDrainingAndTranscriptFolding() throws {
+        let model = try UiModelFFIBridge(capabilities: .macOS(), nowMs: 1_700_000_000_000)
+        let openUpdate = try model.dispatchUiEvent(.object([
+            "type": .string("open_session"),
+            "session_id": .string("sess-hot"),
+        ]))
+        guard let openReqId = openUpdate.effects.first(where: { $0.method == "session.open" })?.id else {
+            Issue.record("Expected session.open effect")
+            return
+        }
+
+        // Feed historical user + assistant entries (Bug #1 previously dropped all assistant turns!)
+        _ = try model.applyWire(.object([
+            "input": .string("server_frame"),
+            "frame": .object([
+                "frame": .string("response"),
+                "id": .uint(openReqId),
+                "result": .object([
+                    "session": .object([
+                        "session_id": .string("sess-hot"),
+                        "title": .string("Hot Patch Test"),
+                        "workspace_path": .string("/tmp"),
+                        "state": .string("idle"),
+                    ]),
+                    "entries": .array([
+                        .object([
+                            "id": .string("e-user"),
+                            "ts_ms": .uint(100),
+                            "kind": .object(["type": .string("user_message"), "text": .string("Explain ADR 0025"), "mode": .string("follow_up")]),
+                        ]),
+                        .object([
+                            "id": .string("e-asst"),
+                            "parent_id": .string("e-user"),
+                            "ts_ms": .uint(200),
+                            "kind": .object([
+                                "type": .string("assistant_turn"),
+                                "parts": .array([
+                                    .object(["kind": .string("text"), "text": .string("All 4 clients share one pure-Rust model.")]),
+                                ]),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ]))
+
+        let transcript = try model.readTranscript()
+        #expect(transcript.items.count == 2)
+        if case .userMessage(let uid, let utext, _) = transcript.items[0] {
+            #expect(uid == "e-user")
+            #expect(utext == "Explain ADR 0025")
+        } else {
+            Issue.record("Expected userMessage at index 0")
+        }
+        if case .assistantTurn(let aturn) = transcript.items[1] {
+            #expect(aturn.id == "e-asst")
+            #expect(aturn.text == "All 4 clients share one pure-Rust model.")
+        } else {
+            Issue.record("Expected assistantTurn at index 1")
+        }
+
+        // Stream batched 60fps deltas and drain via zero-JSON flat binary slice
+        let streamUpdate = try model.applyWireBatch([
+            .object([
+                "input": .string("server_frame"),
+                "frame": .object([
+                    "frame": .string("event"),
+                    "seq": .uint(1),
+                    "scope": .object(["kind": .string("session"), "id": .string("sess-hot")]),
+                    "event": .object(["type": .string("turn_started"), "session_id": .string("sess-hot")]),
+                ]),
+            ]),
+            .object([
+                "input": .string("server_frame"),
+                "frame": .object([
+                    "frame": .string("event"),
+                    "seq": .uint(2),
+                    "scope": .object(["kind": .string("session"), "id": .string("sess-hot")]),
+                    "event": .object(["type": .string("thought_delta"), "session_id": .string("sess-hot"), "delta": .string("Planning...")]),
+                ]),
+            ]),
+            .object([
+                "input": .string("server_frame"),
+                "frame": .object([
+                    "frame": .string("event"),
+                    "seq": .uint(3),
+                    "scope": .object(["kind": .string("session"), "id": .string("sess-hot")]),
+                    "event": .object(["type": .string("turn_text_delta"), "session_id": .string("sess-hot"), "delta": .string("Hello ")]),
+                ]),
+            ]),
+            .object([
+                "input": .string("server_frame"),
+                "frame": .object([
+                    "frame": .string("event"),
+                    "seq": .uint(4),
+                    "scope": .object(["kind": .string("session"), "id": .string("sess-hot")]),
+                    "event": .object(["type": .string("turn_text_delta"), "session_id": .string("sess-hot"), "delta": .string("world!")]),
+                ]),
+            ]),
+        ])
+        #expect(streamUpdate.dirty.contains(.streamingTail))
+
+        let drained = model.drainHotPatches()
+        #expect(drained.contains(where: { $0.kind == .assistantThought && $0.chunk == "Planning..." }))
+        let textCombined = drained.filter { $0.kind == .assistantText }.map(\.chunk).joined()
+        #expect(textCombined == "Hello world!")
+
+        // Second drain must be empty!
+        #expect(model.drainHotPatches().isEmpty)
+
+        let tail = try model.readStreamingTail()
+        #expect(tail.streaming == true)
+        #expect(tail.turn?.text == "Hello world!")
+    }
+
+    @Test("Full-duplex Voice state machine transitions through live Rust C-ABI")
+    func duplexVoiceStateTransitions() throws {
+        let model = try UiModelFFIBridge(capabilities: .iOS(), nowMs: 1_700_000_000_000)
+
+        let startUpd = try model.dispatchIntent(.object([
+            "intent": .string("start_voice_session"),
+            "target": .object(["kind": .string("chief_of_staff")]),
+            "provider_hint": .string("openai-realtime"),
+        ]))
+        #expect(startUpd.dirty.contains(.voiceBar))
+        #expect(startUpd.effects.contains(where: {
+            $0.effect == "voice" && $0.command?["effect"] == .string("open_duplex_session")
+        }))
+
+        var voice = try model.readVoiceBar()
+        #expect(voice.visible == true)
+        #expect(voice.phase.phase == "connecting")
+
+        _ = try model.applyWire(.object([
+            "input": .string("voice_host"),
+            "event": .object([
+                "event": .string("session_ready"),
+                "session_id": .string("voice-live-1"),
+                "sample_rate_hz": .uint(24000),
+                "provider": .string("openai-realtime"),
+            ]),
+        ]))
+        voice = try model.readVoiceBar()
+        #expect(voice.active == true)
+        #expect(voice.phase.phase == "live")
+        #expect(voice.phase.sessionId == "voice-live-1")
+        #expect(voice.phase.micMuted == false)
+
+        _ = try model.dispatchIntent(.object([
+            "intent": .string("set_voice_mic_muted"),
+            "muted": .bool(true),
+        ]))
+        voice = try model.readVoiceBar()
+        #expect(voice.phase.micMuted == true)
+
+        let stopUpd = try model.dispatchIntent(.object(["intent": .string("stop_voice_session")]))
+        #expect(stopUpd.effects.contains(where: {
+            $0.effect == "voice" && $0.command?["effect"] == .string("close_duplex_session")
+        }))
+        voice = try model.readVoiceBar()
+        #expect(voice.active == false)
+        #expect(voice.phase.phase == "idle")
+    }
+}
+#endif

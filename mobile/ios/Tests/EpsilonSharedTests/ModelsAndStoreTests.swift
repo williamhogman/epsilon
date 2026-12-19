@@ -250,7 +250,7 @@ struct StorePeerWritabilityTests {
     @MainActor
     @Test("isPeerWritable matches canonical rules across local, trust tiers, health states, and revocation")
     func peerWritabilityMatrix() {
-        let store = EpsilonStore(transport: MockTransport(), periodicRefreshIntervalSeconds: 0)
+        let store = EpsilonStore(transport: MockTransport())
         store.localPeerId = "peer-local-mac"
 
         store.meshNodes = [
@@ -353,60 +353,60 @@ struct StorePeerWritabilityTests {
     }
 }
 
-// MARK: - 3. AgentTreeBuilder Tests
+// MARK: - 3. AgentTreeNode Tests (Bug #12: Peer-Scoped IDs + Rust Row Order Preservation)
 
-@Suite("Models AgentTreeBuilder Tests")
-struct ModelsAgentTreeBuilderTests {
-    @Test("Builds Depth 0 -> Depth 1 -> Depth 2 hierarchy with active-first sorting and bubbling")
-    func depthHierarchyAndActiveFirstSorting() {
-        let roster = SwarmRoster(
-            swarmId: "macos-app-build",
-            title: "Build Swarm",
-            members: [
-                "coordinator": SwarmMember(name: "coordinator", sessionId: "s0", state: "working", depth: 0),
-                "dir-idle": SwarmMember(name: "dir-idle", sessionId: "s1", state: "stopped", parent: "coordinator", depth: 1),
-                "dir-bubbling": SwarmMember(name: "dir-bubbling", sessionId: "s2", state: "stopped", parent: "coordinator", depth: 1),
-                "dir-waiting": SwarmMember(name: "dir-waiting", sessionId: "s3", state: "waiting", parent: "coordinator", depth: 1),
-                "dir-working": SwarmMember(name: "dir-working", sessionId: "s4", state: "working", parent: "coordinator", depth: 1),
-                "dir-killed": SwarmMember(name: "dir-killed", sessionId: "s5", state: "killed", parent: "coordinator", depth: 1),
-                "eng-active-child": SwarmMember(name: "eng-active-child", sessionId: "s6", state: "working", spawnedBy: "dir-bubbling", depth: 2),
-                "eng-stopped-child": SwarmMember(name: "eng-stopped-child", sessionId: "s7", state: "stopped", parent: "dir-idle", depth: 2),
-            ]
+@Suite("Models AgentTreeNode Tests")
+struct ModelsAgentTreeNodeTests {
+    @Test("Assembles Depth 0 -> Depth 1 -> Depth 2 hierarchy preserving Rust row order and peer-scoped IDs")
+    func depthHierarchyRustOrderAndPeerScopedIds() {
+        let rows: [SwarmTreeRowDTO] = [
+            SwarmTreeRowDTO(name: "coordinator", sessionId: "s0", state: "waiting", model: nil, workspaceMode: nil, branch: nil, parent: nil, spawnedBy: nil, hostPeer: nil, depth: 0, prefix: "", isSelected: false),
+            SwarmTreeRowDTO(name: "dir-alpha", sessionId: "s1", state: "stopped", model: nil, workspaceMode: nil, branch: nil, parent: "coordinator", spawnedBy: nil, hostPeer: nil, depth: 1, prefix: "├─ ", isSelected: false),
+            SwarmTreeRowDTO(name: "eng-active-child", sessionId: "s2", state: "working", model: nil, workspaceMode: nil, branch: nil, parent: nil, spawnedBy: "dir-alpha", hostPeer: nil, depth: 2, prefix: "│  └─ ", isSelected: false),
+            SwarmTreeRowDTO(name: "dir-beta", sessionId: "s3", state: "working", model: nil, workspaceMode: nil, branch: nil, parent: "coordinator", spawnedBy: nil, hostPeer: nil, depth: 1, prefix: "└─ ", isSelected: false),
+        ]
+
+        let localRoots = AgentTreeNode.fromRustRows(
+            swarmId: "shared-swarm",
+            peerId: "peer-local",
+            nodeLabel: "mac",
+            rows: rows
+        )
+        let remoteRoots = AgentTreeNode.fromRustRows(
+            swarmId: "shared-swarm",
+            peerId: "peer-remote",
+            nodeLabel: "orcrist",
+            rows: rows
         )
 
-        let roots = AgentTreeBuilder.buildTree(roster: roster, peerId: "local", nodeLabel: "mac")
-        #expect(roots.count == 1)
-        let root = roots[0]
+        #expect(localRoots.count == 1)
+        let root = localRoots[0]
         #expect(root.member.name == "coordinator")
         #expect(root.effectiveDepth == 0)
-        #expect(root.subtreeCount == 8)
+        #expect(root.subtreeCount == 4)
+        // Exact Rust row order preserved (no Swift re-sorting!)
+        #expect(root.children.map(\.member.name) == ["dir-alpha", "dir-beta"])
+        #expect(root.children[0].hasActiveDescendant == true)
+        #expect(root.children[0].children[0].member.name == "eng-active-child")
+        #expect(root.children[0].children[0].effectiveDepth == 2)
 
-        let dirNames = root.children.map(\.member.name)
-        // Active subtrees first: working, waiting, stopped-with-working-descendant (bubbled!), then inactive: stopped, killed
-        #expect(dirNames == ["dir-working", "dir-waiting", "dir-bubbling", "dir-idle", "dir-killed"])
-
-        let bubbling = root.children[2]
-        #expect(bubbling.hasActiveDescendant == true)
-        #expect(bubbling.children.count == 1)
-        #expect(bubbling.children[0].member.name == "eng-active-child")
-        #expect(bubbling.children[0].effectiveDepth == 2)
+        // Bug #12: peerId included in node identity so cross-node swarms never collide
+        #expect(localRoots[0].id == "peer-local:shared-swarm:coordinator")
+        #expect(remoteRoots[0].id == "peer-remote:shared-swarm:coordinator")
+        #expect(localRoots[0].id != remoteRoots[0].id)
     }
 
     @Test("Cycle resilience prevents infinite recursion and preserves every member")
     func cycleResiliencePreservesAllNodes() {
-        let roster = SwarmRoster(
-            swarmId: "cycle-swarm",
-            title: "Cycle Test",
-            members: [
-                "alpha": SwarmMember(name: "alpha", sessionId: "sa", state: "working", parent: "beta", depth: 0),
-                "beta": SwarmMember(name: "beta", sessionId: "sb", state: "waiting", parent: "alpha", depth: 1),
-                "x": SwarmMember(name: "x", sessionId: "sx", state: "stopped", parent: "z", depth: 0),
-                "y": SwarmMember(name: "y", sessionId: "sy", state: "stopped", parent: "x", depth: 1),
-                "z": SwarmMember(name: "z", sessionId: "sz", state: "stopped", parent: "y", depth: 2),
-            ]
-        )
+        let rows: [SwarmTreeRowDTO] = [
+            SwarmTreeRowDTO(name: "alpha", sessionId: "sa", state: "working", model: nil, workspaceMode: nil, branch: nil, parent: "beta", spawnedBy: nil, hostPeer: nil, depth: 0, prefix: "", isSelected: false),
+            SwarmTreeRowDTO(name: "beta", sessionId: "sb", state: "waiting", model: nil, workspaceMode: nil, branch: nil, parent: "alpha", spawnedBy: nil, hostPeer: nil, depth: 1, prefix: "", isSelected: false),
+            SwarmTreeRowDTO(name: "x", sessionId: "sx", state: "stopped", model: nil, workspaceMode: nil, branch: nil, parent: "z", spawnedBy: nil, hostPeer: nil, depth: 0, prefix: "", isSelected: false),
+            SwarmTreeRowDTO(name: "y", sessionId: "sy", state: "stopped", model: nil, workspaceMode: nil, branch: nil, parent: "x", spawnedBy: nil, hostPeer: nil, depth: 1, prefix: "", isSelected: false),
+            SwarmTreeRowDTO(name: "z", sessionId: "sz", state: "stopped", model: nil, workspaceMode: nil, branch: nil, parent: "y", spawnedBy: nil, hostPeer: nil, depth: 2, prefix: "", isSelected: false),
+        ]
 
-        let roots = AgentTreeBuilder.buildTree(roster: roster, peerId: "local", nodeLabel: "mac")
+        let roots = AgentTreeNode.fromRustRows(swarmId: "cycle-swarm", peerId: "local", nodeLabel: "mac", rows: rows)
         let allNames = Set(roots.flatMap { $0.flattened().map(\.member.name) })
         #expect(allNames == Set(["alpha", "beta", "x", "y", "z"]))
         #expect(roots.reduce(0) { $0 + $1.subtreeCount } == 5)
@@ -418,18 +418,19 @@ struct ModelsAgentTreeBuilderTests {
 @Suite("EpsilonStore Attention Inbox Tests")
 struct StoreInboxTests {
     @MainActor
-    @Test("Canonical inbox sorting and urgent arrival notification callback semantics")
-    func canonicalSortingAndUrgentNotifications() async throws {
+    @Test("Preserves daemon/Rust L0 inbox ordering verbatim (Bug #3) and urgent arrival notification semantics")
+    func canonicalOrderPreservationAndUrgentNotifications() async throws {
         let mock = MockTransport()
-        let store = EpsilonStore(transport: mock, periodicRefreshIntervalSeconds: 0)
+        let store = EpsilonStore(transport: mock)
 
+        // Pre-ordered by daemon L0 `cmp_inbox_projection_items`:
+        // soonest-expiring approval first, oldest question first, alert, then resolved.
         let initialItems = [
-            InboxProjectionItem(id: "res-1", tier: .resolved, title: "Done", createdAtMs: 500, updatedAtMs: 900),
+            InboxProjectionItem(id: "app-expiring-soon", tier: .needsApproval, title: "Expiring Soon", createdAtMs: 100, updatedAtMs: 200, expiresAtMs: 5000),
+            InboxProjectionItem(id: "app-expiring-later", tier: .needsApproval, title: "Expiring Later", createdAtMs: 300, updatedAtMs: 900, expiresAtMs: 9000),
             InboxProjectionItem(id: "q-old", tier: .questions, title: "Old Q", createdAtMs: 100, updatedAtMs: 200),
-            InboxProjectionItem(id: "app-b", tier: .needsApproval, title: "Approval B", createdAtMs: 100, updatedAtMs: 300),
-            InboxProjectionItem(id: "app-a", tier: .needsApproval, title: "Approval A", createdAtMs: 100, updatedAtMs: 300),
-            InboxProjectionItem(id: "app-newest", tier: .needsApproval, title: "Approval Newest", createdAtMs: 50, updatedAtMs: 400),
             InboxProjectionItem(id: "alert-1", tier: .alertsAndUpdates, title: "Alert", createdAtMs: 200, updatedAtMs: 200),
+            InboxProjectionItem(id: "res-1", tier: .resolved, title: "Done", createdAtMs: 500, updatedAtMs: 900),
         ]
 
         try await mock.setResponse(
@@ -445,9 +446,9 @@ struct StoreInboxTests {
             notifiedBatches.append(items.map(\.id))
         }
 
-        // 1. Initial load: sorted canonically, NO urgent notification fired
+        // 1. Initial load: exact L0 order preserved (NO Swift newest-first clobbering!), NO urgent notification fired
         await store.refreshInbox()
-        #expect(store.inboxItems.map(\.id) == ["app-newest", "app-a", "app-b", "q-old", "alert-1", "res-1"])
+        #expect(store.inboxItems.map(\.id) == ["app-expiring-soon", "app-expiring-later", "q-old", "alert-1", "res-1"])
         #expect(notifiedBatches.isEmpty)
         #expect(store.localPeerId == "peer-local")
 
@@ -490,7 +491,7 @@ struct StoreInboxTests {
     @Test("Remote vs local inbox actions include or omit peer_id and track busy/error state")
     func remoteAndLocalInboxRouting() async throws {
         let mock = MockTransport()
-        let store = EpsilonStore(transport: mock, periodicRefreshIntervalSeconds: 0)
+        let store = EpsilonStore(transport: mock)
         store.localPeerId = "peer-local"
         store.meshNodes = [
             MeshGatewayNode(peerId: "peer-local", label: "mac", isLocal: true, online: true, trustTier: "owner_device"),
@@ -593,10 +594,10 @@ struct StoreInboxTests {
     }
 
     @MainActor
-    @Test("discussWithChiefOfStaff initializes uninitialized Chief of Staff, opens session, and sends contextual prompt")
-    func discussWithChiefOfStaffInitializesAndPrompts() async throws {
+    @Test("discussWithChiefOfStaff initializes Chief of Staff, opens session, and prefills editable composerDraft WITHOUT auto-sending (Bug #13)")
+    func discussWithChiefOfStaffPrefillsComposerWithoutAutoSending() async throws {
         let mock = MockTransport()
-        let store = EpsilonStore(transport: mock, periodicRefreshIntervalSeconds: 0)
+        let store = EpsilonStore(transport: mock)
         store.localPeerId = "peer-local"
 
         try await mock.setResponse(
@@ -637,27 +638,25 @@ struct StoreInboxTests {
         #expect(store.userAgent?.sessionId == uaRecord.sessionId)
         #expect(store.activeSessionId == uaRecord.sessionId)
 
+        // Bug #13: MUST NOT auto-send `session.prompt` without user confirmation!
         let calls = await mock.recordedCalls
-        #expect(calls.map(\.method) == ["user_agent.status", "user_agent.init", "session.open", "session.prompt"])
+        #expect(calls.map(\.method) == ["user_agent.status", "user_agent.init", "session.open"])
         let initCall = calls[1]
         #expect(initCall.params["server_id"] == .string("local"))
 
-        let promptCall = calls[3]
-        #expect(promptCall.params["session_id"] == .string(uaRecord.sessionId))
-        #expect(promptCall.params["mode"] == .string("follow_up"))
-        let promptText = promptCall.params["text"]?.stringValue ?? ""
-        #expect(promptText.contains("Should we merge PR #42?"))
-        #expect(promptText.contains("card:hyperrepo:op-42"))
-        #expect(promptText.contains("orcrist"))
-        #expect(promptText.contains("hyperrepo"))
-        #expect(promptText.contains("All tests green except flaky benchmark."))
+        // Editable `composerDraft` is prefilled with full discussion context
+        #expect(store.composerDraft.contains("Should we merge PR #42?"))
+        #expect(store.composerDraft.contains("op-42"))
+        #expect(store.composerDraft.contains("orcrist"))
+        #expect(store.composerDraft.contains("hyperrepo"))
+        #expect(store.composerDraft.contains("All tests green except flaky benchmark."))
     }
 
     @MainActor
     @Test("discussWithChiefOfStaff fails closed and never prompts a previously open worker session when openChiefOfStaff fails")
     func discussWithChiefOfStaffFailsClosedOnError() async throws {
         let mock = MockTransport()
-        let store = EpsilonStore(transport: mock, periodicRefreshIntervalSeconds: 0)
+        let store = EpsilonStore(transport: mock)
         store.localPeerId = "peer-local"
 
         // Pre-existing active unrelated worker session
@@ -702,7 +701,7 @@ struct StoreRemoteSwarmProxyTests {
     @Test("openSwarm on remote peer uses mesh.gateway.proxy and falls back from board.list to board.tail")
     func remoteSwarmProxyAndBoardFallback() async throws {
         let mock = MockTransport()
-        let store = EpsilonStore(transport: mock, periodicRefreshIntervalSeconds: 0)
+        let store = EpsilonStore(transport: mock)
         store.localPeerId = "peer-local"
         store.meshNodes = [
             MeshGatewayNode(peerId: "peer-local", label: "mac", isLocal: true, online: true, trustTier: "owner_device"),
@@ -784,7 +783,7 @@ struct StoreRemoteSwarmProxyTests {
     @Test("postBoardMessage and sendPrompt are blocked on offline/ephemeral/read-only peers with zero RPCs")
     func readOnlyPeerBlocksMutations() async {
         let mock = MockTransport()
-        let store = EpsilonStore(transport: mock, periodicRefreshIntervalSeconds: 0)
+        let store = EpsilonStore(transport: mock)
         store.localPeerId = "peer-local"
         store.meshNodes = [
             MeshGatewayNode(peerId: "peer-ephemeral", label: "ci-vm", isLocal: false, online: true, trustTier: "ephemeral_vm"),
@@ -827,7 +826,7 @@ struct StoreLiveEventHandlingTests {
     @Test("Handles turn lifecycle, thought/text deltas, capped bash chunks, entry dedup, turn error, board_posted, and member_state_changed")
     func fullLiveEventSequence() async throws {
         let mock = MockTransport()
-        let store = EpsilonStore(transport: mock, periodicRefreshIntervalSeconds: 0)
+        let store = EpsilonStore(transport: mock)
         store.activeSessionPeerId = "local"
         store.activeSessionId = "sess-live"
         store.activeSessionSummary = SessionSummary(sessionId: "sess-live", title: "Live", state: "idle")
@@ -1024,6 +1023,42 @@ struct StoreLiveEventHandlingTests {
         #expect(store.meshNodes[0].swarms[0].members["eng"]?.state == "working")
         // Remote node sharing the same swarm_id must NOT be mutated by local daemon event
         #expect(store.meshNodes[1].swarms[0].members["eng"]?.state == "stopped")
+
+        // Bug #7: local `board_posted` must NOT leak into a same-named remote swarm!
+        store.activeSwarmPeerId = "peer-remote"
+        store.activeSwarmId = "sw-1"
+        store.boardMessages = []
+        await store.handleEvent(EventEnvelope(
+            seq: 20,
+            scope: .swarm("sw-1"),
+            event: .object([
+                "type": .string("board_posted"),
+                "message": .object([
+                    "id": .string("msg-local-leak"),
+                    "swarm_id": .string("sw-1"),
+                    "seq": .uint(10),
+                    "from": .string("coordinator"),
+                    "body": .string("Local message must not leak into remote sw-1"),
+                    "ts_ms": .uint(1000),
+                ]),
+            ])
+        ))
+        #expect(store.boardMessages.isEmpty)
+
+        // Bug #9: duplicate sequence numbers (`seq <= prev`) must be dropped cleanly
+        store.activeSessionPeerId = "local"
+        store.activeSessionId = "sess-live"
+        store.streamingAssistantText = ""
+        await store.handleEvent(EventEnvelope(
+            seq: 1,
+            scope: .session("sess-live"),
+            event: .object([
+                "type": .string("turn_text_delta"),
+                "session_id": .string("sess-live"),
+                "delta": .string("DUPLICATE"),
+            ])
+        ))
+        #expect(store.streamingAssistantText.isEmpty)
     }
 }
 
@@ -1035,7 +1070,7 @@ struct StoreLifecycleAndRefreshTests {
     @Test("refreshAll isolates partial RPC failures so remaining state populates cleanly")
     func refreshAllPartialFailureIsolation() async throws {
         let mock = MockTransport()
-        let store = EpsilonStore(transport: mock, periodicRefreshIntervalSeconds: 0)
+        let store = EpsilonStore(transport: mock)
 
         try await mock.setFixture(for: "daemon.info", data: try loadGoldenFixture("daemon_info"))
         await mock.setError(for: "project.list", message: "project store locked")
@@ -1082,7 +1117,7 @@ struct StoreLifecycleAndRefreshTests {
         try await mock.setFixture(for: "mesh.budget.summary", data: try loadGoldenFixture("mesh_budget_summary"))
         try await mock.setFixture(for: "inbox.list", data: try loadGoldenFixture("inbox_list"))
 
-        let store = EpsilonStore(transport: mock, periodicRefreshIntervalSeconds: 0)
+        let store = EpsilonStore(transport: mock)
 
         await store.start()
         // Second start() must be a safe no-op

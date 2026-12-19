@@ -578,6 +578,143 @@ final class ChatThreadState {
             return noteText == normalized || normalized.contains(noteText)
         }
     }
+
+    /// Project Rust `UiModel`'s canonical `TranscriptSnapshotDTO` into committed thread messages,
+    /// preserving all user turns, assistant turns, bash tool cards, and system notices (Bug #1 fix).
+    func applyTranscriptSnapshot(_ snapshot: TranscriptSnapshotDTO, senderLabel: String) {
+        var projected: [ChatMessage] = []
+        projected.reserveCapacity(snapshot.items.count)
+        var pendingTrace: [LiveTraceStep] = []
+
+        for (idx, item) in snapshot.items.enumerated() {
+            switch item {
+            case .userMessage(let id, let text, _):
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                projected.append(
+                    ChatMessage(
+                        id: id ?? "user-\(idx)",
+                        role: .user,
+                        senderLabel: nil,
+                        rawText: text,
+                        tsMs: 0
+                    )
+                )
+
+            case .bashBlock(let block):
+                let summary = block.outputSummary ?? block.command
+                pendingTrace.append(
+                    LiveTraceStep(
+                        id: block.callId,
+                        kind: block.isError ? .error : .tool,
+                        label: "bash",
+                        summary: summary,
+                        detail: block.stdout.isEmpty ? block.stderr : block.stdout,
+                        isRunning: block.running,
+                        isError: block.isError
+                    )
+                )
+
+            case .assistantTurn(let turn):
+                if turn.streaming {
+                    if !turn.text.isEmpty {
+                        appendTextDelta(turn.text)
+                    }
+                    continue
+                }
+                let trimmed = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty || !pendingTrace.isEmpty else { continue }
+                let traceForTurn = pendingTrace
+                pendingTrace.removeAll()
+                projected.append(
+                    ChatMessage(
+                        id: turn.id ?? "assistant-\(idx)",
+                        role: .assistant,
+                        senderLabel: senderLabel,
+                        rawText: turn.text,
+                        tsMs: 0,
+                        stepCount: traceForTurn.count,
+                        trace: traceForTurn
+                    )
+                )
+
+            case .systemNotice(let id, _, let source, let body):
+                guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                projected.append(
+                    ChatMessage(
+                        id: id ?? "notice-\(idx)",
+                        role: .system,
+                        senderLabel: source.isEmpty ? nil : source,
+                        rawText: body,
+                        tsMs: 0
+                    )
+                )
+
+            case .compaction(let id, let summary, _):
+                guard !summary.isEmpty else { continue }
+                projected.append(
+                    ChatMessage(
+                        id: id ?? "compaction-\(idx)",
+                        role: .system,
+                        senderLabel: "Compaction",
+                        rawText: summary,
+                        tsMs: 0
+                    )
+                )
+
+            case .cancelled(let id, let reason):
+                projected.append(
+                    ChatMessage(
+                        id: id ?? "cancelled-\(idx)",
+                        role: .system,
+                        senderLabel: "Cancelled",
+                        rawText: reason ?? "Turn cancelled",
+                        tsMs: 0
+                    )
+                )
+
+            case .turnError(let message):
+                projected.append(
+                    ChatMessage(
+                        id: "error-\(idx)",
+                        role: .system,
+                        senderLabel: "Error",
+                        rawText: message,
+                        tsMs: 0
+                    )
+                )
+
+            case .branchSummary, .modelChange, .imageAttachment, .unknown:
+                break
+            }
+        }
+
+        if !projected.isEmpty {
+            committedMessages = projected
+            for msg in projected {
+                reconcileOfflineNotes(againstText: msg.rawText)
+            }
+        }
+        hasLoadedHistory = true
+    }
+
+    /// Consume coalesced 60fps zero-JSON streaming deltas drained from `UiModelFFIBridge`.
+    func applyHotPatches(_ patches: [HotPatchDelta]) {
+        for patch in patches {
+            switch patch.kind {
+            case .assistantText:
+                appendTextDelta(patch.chunk)
+            case .assistantThought:
+                appendThoughtDelta(patch.chunk)
+            case .bashStdout:
+                appendBashOutput(callId: patch.targetId, channel: "stdout", chunk: patch.chunk)
+            case .bashStderr:
+                appendBashOutput(callId: patch.targetId, channel: "stderr", chunk: patch.chunk)
+            case .resetDraft:
+                resetToIdle()
+            }
+        }
+    }
 }
 
 // MARK: - LRU Multi-Target Thread Store (Max 16 Threads)

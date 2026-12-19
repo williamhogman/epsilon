@@ -40,19 +40,28 @@ public struct TokenUsage: Sendable, Codable, Hashable {
     public let promptTokens: UInt64?
     public let outputTokens: UInt64?
     public let cachedTokens: UInt64?
+    public let thoughtTokens: UInt64?
     public let totalTokens: UInt64?
 
     enum CodingKeys: String, CodingKey {
         case promptTokens = "prompt_tokens"
         case outputTokens = "output_tokens"
         case cachedTokens = "cached_tokens"
+        case thoughtTokens = "thought_tokens"
         case totalTokens = "total_tokens"
     }
 
-    public init(promptTokens: UInt64? = nil, outputTokens: UInt64? = nil, cachedTokens: UInt64? = nil, totalTokens: UInt64? = nil) {
+    public init(
+        promptTokens: UInt64? = nil,
+        outputTokens: UInt64? = nil,
+        cachedTokens: UInt64? = nil,
+        thoughtTokens: UInt64? = nil,
+        totalTokens: UInt64? = nil
+    ) {
         self.promptTokens = promptTokens
         self.outputTokens = outputTokens
         self.cachedTokens = cachedTokens
+        self.thoughtTokens = thoughtTokens
         self.totalTokens = totalTokens
     }
 }

@@ -203,7 +203,7 @@ public enum ServerFrame: Sendable, Equatable {
 }
 
 /// Shared multiplatform transport protocol implemented by:
-/// - macOS: `UnixSocketRpcClient` (`AF_UNIX` `~/.epsilon/daemon.sock`)
+/// - macOS: `RustLocalDaemonTransport` (Rust `EpsilonLocalDaemonClient` over `~/.epsilon/daemon.sock`)
 /// - iOS: `EpsilonCompanion` iroh QUIC / Rendezvous bridge
 /// - Tests: deterministic mock transports
 public protocol EpsilonTransport: Sendable {

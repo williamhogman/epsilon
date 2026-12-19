@@ -5,11 +5,10 @@ struct ChatComposerView: View {
     @Bindable var store: EpsilonStore
     let placeholderTarget: String
 
-    @State private var draftText: String = ""
     @State private var streamingDeliveryMode: String = "follow_up"
 
     private var trimmedDraft: String {
-        draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        store.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var canSend: Bool {
@@ -17,8 +16,8 @@ struct ChatComposerView: View {
     }
 
     private var editorHeight: CGFloat {
-        let explicitLines = draftText.split(separator: "\n", omittingEmptySubsequences: false).count
-        let wrappedEstimate = max(1, Int(ceil(Double(draftText.count) / 72.0)))
+        let explicitLines = store.composerDraft.split(separator: "\n", omittingEmptySubsequences: false).count
+        let wrappedEstimate = max(1, Int(ceil(Double(store.composerDraft.count) / 72.0)))
         let lines = max(explicitLines, wrappedEstimate)
         let computed = CGFloat(lines) * 20 + 24
         return min(140, max(48, computed))
@@ -77,7 +76,8 @@ struct ChatComposerView: View {
             Image(systemName: "lock.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.statusWarn)
-            Text("This remote session is read-only or its peer node is currently offline.")
+            Text(store.conversationHeader?.writability.readOnlyMessage
+                 ?? "This remote session is read-only or its peer node is currently offline.")
                 .font(.caption)
                 .foregroundStyle(Theme.textSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -149,7 +149,7 @@ struct ChatComposerView: View {
     private var composerBox: some View {
         HStack(alignment: .bottom, spacing: Theme.Spacing.sm) {
             ZStack(alignment: .topLeading) {
-                TextEditor(text: $draftText)
+                TextEditor(text: $store.composerDraft)
                     .font(.body)
                     .foregroundStyle(store.isActiveSessionWritable ? Theme.textPrimary : Theme.textMuted)
                     .scrollContentBackground(.hidden)
@@ -158,7 +158,7 @@ struct ChatComposerView: View {
                     .frame(minHeight: 48, idealHeight: editorHeight, maxHeight: 140)
                     .disabled(!store.isActiveSessionWritable)
 
-                if draftText.isEmpty {
+                if store.composerDraft.isEmpty {
                     Text("Message \(placeholderTarget)… (⌘↩ to send, ⇧↩ for newline)")
                         .font(.body)
                         .foregroundStyle(Theme.textMuted)
@@ -200,13 +200,13 @@ struct ChatComposerView: View {
         guard store.isActiveSessionWritable, !payload.isEmpty else { return }
         let targetSessionId = store.activeSessionId
         let sendMode = store.isSessionStreaming ? streamingDeliveryMode : "follow_up"
-        draftText = ""
+        store.composerDraft = ""
         Task {
             await store.sendPrompt(text: payload, mode: sendMode)
             if store.sessionError != nil,
                store.activeSessionId == targetSessionId,
-               draftText.isEmpty {
-                draftText = payload
+               store.composerDraft.isEmpty {
+                store.composerDraft = payload
             }
         }
     }
