@@ -260,18 +260,39 @@ final class MeshConnectionManager {
     /// Parses and validates a `#fragment`-only `epsilon-pair://v2#...` URI via Rust FFI,
     /// persists `MeshOwnerCredentialsV2` strictly in Keychain (`ThisDeviceOnly`), applies it
     /// to `EpsilonMeshFFI`, and resumes the `iroh` endpoint.
-    func pair(withURI rawURI: String) async throws -> MeshIdentitySummary {
+    /// Safe non-secret preview for either `epsilon-pair://v3#...` (primary) or `epsilon-pair://v2#...` (offline fallback).
+    enum PairingPreview: Sendable, Equatable {
+        case v3(MeshPairingV3PreviewDTO)
+        case v2(MeshPairingV2Preview)
+    }
+
+    func previewPairingURI(_ rawURI: String) async throws -> PairingPreview {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("epsilon-pair://v3#") {
+            let preview = try await EpsilonMeshFFI.parsePairingUriV3(trimmed)
+            return .v3(preview)
+        }
+        if trimmed.hasPrefix("epsilon-pair://v2#") {
+            let preview = try await EpsilonMeshFFI.parsePairingUriV2(trimmed)
+            return .v2(preview)
+        }
+        // Fail closed via Rust v3 validator so v1, ?query, and malformed URIs return canonical error.
+        _ = try await EpsilonMeshFFI.parsePairingUriV3(trimmed)
+        throw EpsilonFFIError.ffiError(code: "invalid_pairing_uri", message: "Unsupported pairing URI version.")
+    }
+
+    func pair(
+        withURI rawURI: String,
+        deviceLabel: String? = nil
+    ) async throws -> (summary: MeshIdentitySummary, sasCode: String?) {
         if isPreviewMode {
             if let existing = identitySummary {
-                return existing
+                return (existing, nil)
             }
             throw EpsilonFFIError.ffiError(code: "preview", message: "Pairing disabled in preview.")
         }
 
-        // 1. Fail-closed preview validation in Rust before extracting or saving anything.
-        _ = try await EpsilonMeshFFI.parsePairingUriV2(rawURI)
-        let credsJSON = try MeshPairingV2Codec.extractCredentialsJSON(from: rawURI)
-
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
         if mesh == nil {
             await bootstrap()
         }
@@ -279,11 +300,38 @@ final class MeshConnectionManager {
             throw EpsilonFFIError.handleClosed
         }
 
-        // 2. Apply credentials fail-closed in Rust (verifies Root CA, owner_device depth-0 cert
+        let credsJSON: String
+        let sasCode: String?
+
+        if trimmed.hasPrefix("epsilon-pair://v3#") {
+            // 1. Fail-closed preview validation in Rust before dialing QUIC `/epsilon/pair/1`.
+            _ = try await EpsilonMeshFFI.parsePairingUriV3(trimmed)
+
+            // 2. Execute live 1-way ephemeral v3 QUIC pairing handshake (`ALPN_PAIR_V1`).
+            let resolvedLabel = deviceLabel ?? UIDevice.current.name
+            let joinResult = try await client.pairV3Join(
+                uri: trimmed,
+                deviceLabel: resolvedLabel,
+                timeoutMs: 120_000
+            )
+            credsJSON = try joinResult.buildMeshOwnerCredentialsV2JSON()
+            sasCode = joinResult.sasCode
+        } else if trimmed.hasPrefix("epsilon-pair://v2#") {
+            // Offline fallback: `#fragment`-only `epsilon-pair://v2#` credentials bundle.
+            _ = try await EpsilonMeshFFI.parsePairingUriV2(trimmed)
+            credsJSON = try MeshPairingV2Codec.extractCredentialsJSON(from: trimmed)
+            sasCode = nil
+        } else {
+            // Fail closed in Rust (rejects v1, ?query, raw JSON).
+            _ = try await EpsilonMeshFFI.parsePairingUriV3(trimmed)
+            throw EpsilonFFIError.ffiError(code: "invalid_pairing_uri", message: "Unsupported pairing URI.")
+        }
+
+        // 3. Apply credentials fail-closed in Rust (verifies Root CA, owner_device depth-0 cert
         //    bound to local owner_peer_id, non-expiry, peer certs, and Rendezvous config).
         let summary = try await client.applyCredentials(credsJSON)
 
-        // 3. Persist ONLY after Rust validation succeeds.
+        // 4. Persist ONLY after Rust validation succeeds.
         try keychain.saveMeshCredentialsV2(credsJSON)
         try? keychain.deleteActivePairingURI()
 
@@ -295,7 +343,7 @@ final class MeshConnectionManager {
             _ = try await client.resume()
             self.isRunning = true
         }
-        return summary
+        return (summary, sasCode)
     }
 
     /// Unpairs the device: disconnects peers, suspends `iroh::Endpoint`, wipes Keychain v2

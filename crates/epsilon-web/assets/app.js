@@ -37,6 +37,11 @@
   const DIRTY_DIAGNOSTICS = 1 << 8;
   const DIRTY_SHELL = 1 << 9;
   const DIRTY_COMPOSER = 1 << 10;
+  const DIRTY_INBOX = 1 << 11;
+  const DIRTY_FILE_DRAWER = 1 << 14;
+  const DIRTY_TOASTS = 1 << 16;
+  const DIRTY_IUI = 1 << 17;
+  const DIRTY_ONBOARDING = 1 << 18;
 
   // Region selector constants matching crates/epsilon-web-ui/src/html/mod.rs
   const REGION_SIDEBAR = 1;
@@ -51,6 +56,7 @@
   const REGION_SHELL_META = 10;
   const REGION_STREAM_ARTICLE = 11;
   const REGION_COMPOSER = 12;
+  const REGION_IUI = 13;
 
   let wasm = null;
   let ws = null;
@@ -87,6 +93,8 @@
   let prefetchTimerId = null;
   let lastPrefetchHoverSid = null;
   let offlineNoticeTimerId = null;
+  let pairingV3PollTimerId = null;
+  let activePairingV3SessionId = null;
 
   // History / Hash navigation state (WUI-P0-05)
   let initialBootHash = window.location.hash || "";
@@ -1649,6 +1657,38 @@
       }
     }
 
+    // Fast path 0: Surgical in-place IUI reactive patch (zero transcript flicker, preserves slider/input focus)
+    if (
+      (mask & DIRTY_IUI) &&
+      (mask & ~(DIRTY_IUI | DIRTY_TOASTS | DIRTY_HEADER)) === 0
+    ) {
+      if (patchIuiBlocksInPlace()) {
+        if (mask & (DIRTY_TOASTS | DIRTY_HEADER)) {
+          const hdr = root.querySelector('[data-region="header"]');
+          if (hdr) {
+            const nextHdrHtml = renderRegionStr(REGION_HEADER);
+            if (lastRegionHtml.get(REGION_HEADER) !== nextHdrHtml) {
+              hdr.innerHTML = nextHdrHtml;
+              lastRegionHtml.set(REGION_HEADER, nextHdrHtml);
+            }
+          }
+        }
+        return;
+      }
+      mask |= DIRTY_TRANSCRIPT;
+    }
+
+    // Expand Layer-5 onboarding / inbox / file-drawer dirty bits onto Web DOM regions
+    if (mask & DIRTY_ONBOARDING) {
+      mask |= DIRTY_SIDEBAR | DIRTY_HEADER | DIRTY_MODAL | DIRTY_COMPOSER;
+    }
+    if (mask & (DIRTY_INBOX | DIRTY_FILE_DRAWER)) {
+      mask |= DIRTY_WORKSPACE;
+    }
+    if (mask & DIRTY_TOASTS) {
+      mask |= DIRTY_HEADER;
+    }
+
     // Fast path 1: Active streaming delta (plus optional composer busy toggle on TurnStarted)
     if (mask === DIRTY_STREAM_TAIL || mask === (DIRTY_STREAM_TAIL | DIRTY_COMPOSER)) {
       if (currentSessionId) transcriptDomCache.delete(currentSessionId);
@@ -1805,6 +1845,13 @@
     const prevArtifactDrawerOpen = currentArtifactDrawerOpen;
     const nextArtifactDrawerOpen = Boolean(meta.artifact_drawer_open);
     const artifactDrawerChanged = prevArtifactDrawerOpen !== nextArtifactDrawerOpen;
+
+    if ((mask & DIRTY_ONBOARDING) && (nextView === "inbox" || meta.is_empty)) {
+      mask |= DIRTY_WORKSPACE | DIRTY_TRANSCRIPT;
+    }
+    if (mask & DIRTY_IUI) {
+      mask |= DIRTY_TRANSCRIPT;
+    }
 
     lastShellMeta = meta;
     currentSessionId = nextSessionId;
@@ -2152,6 +2199,7 @@
 
     syncInertAndOverlayFocus();
     syncHistoryHash(meta);
+    syncPairingV3Polling(meta);
 
     if (focusComposerAfterSwitch && !lastOverlayActive) {
       focusComposerAfterSwitch = false;
@@ -2171,9 +2219,142 @@
     if (typeof wasm.has_outgoing === "function" && wasm.has_outgoing() === 0) return;
     const len = wasm.take_outgoing_json();
     const ptr = wasm.last_outgoing_ptr();
-    const requests = JSON.parse(readBuffer(ptr, len));
+    const raw = readBuffer(ptr, len);
+    if (typeof wasm.clear_last_outgoing === "function") {
+      wasm.clear_last_outgoing();
+    }
+    const requests = JSON.parse(raw);
     for (const req of requests) {
       ws.send(JSON.stringify(req));
+    }
+  }
+
+  function patchIuiBlocksInPlace() {
+    if (!wasm) return false;
+    let blocksMap = null;
+    try {
+      blocksMap = JSON.parse(renderRegionStr(REGION_IUI));
+    } catch (_) {
+      return false;
+    }
+    if (!blocksMap || typeof blocksMap !== "object") return false;
+    const entries = Object.entries(blocksMap);
+    if (entries.length === 0) return false;
+
+    const activeEl = document.activeElement;
+    let savedIuiFocus = null;
+    if (
+      activeEl &&
+      activeEl.dataset &&
+      activeEl.dataset.iuiBlock &&
+      activeEl.dataset.iuiNode
+    ) {
+      savedIuiFocus = {
+        block: activeEl.dataset.iuiBlock,
+        node: activeEl.dataset.iuiNode,
+        selStart:
+          typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null,
+        selEnd:
+          typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null,
+      };
+    }
+
+    let patchedAny = false;
+    for (const [blockId, nextHtml] of entries) {
+      const target = root.querySelector(
+        `[data-iui-block-root="${CSS.escape(blockId)}"]`
+      );
+      if (!target) return false;
+      if (target.outerHTML !== nextHtml) {
+        const tpl = document.createElement("template");
+        tpl.innerHTML = nextHtml;
+        const nextNode = tpl.content.firstElementChild;
+        if (nextNode) {
+          target.replaceWith(nextNode);
+          patchedAny = true;
+        }
+      }
+    }
+
+    if (patchedAny) {
+      lastRegionHtml.delete(REGION_TRANSCRIPT);
+      lastRegionHtml.delete(REGION_STREAM_TAIL);
+      if (currentSessionId) transcriptDomCache.delete(currentSessionId);
+    }
+
+    if (savedIuiFocus) {
+      const nextCtrl = root.querySelector(
+        `[data-iui-block="${CSS.escape(savedIuiFocus.block)}"][data-iui-node="${CSS.escape(savedIuiFocus.node)}"]`
+      );
+      if (nextCtrl && typeof nextCtrl.focus === "function") {
+        nextCtrl.focus({ preventScroll: true });
+        if (
+          savedIuiFocus.selStart !== null &&
+          typeof nextCtrl.setSelectionRange === "function"
+        ) {
+          try {
+            nextCtrl.setSelectionRange(savedIuiFocus.selStart, savedIuiFocus.selEnd);
+          } catch (_) {
+            // Range/checkbox inputs do not support setSelectionRange.
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  function syncPairingV3Polling(meta) {
+    const sid = meta && meta.pairing_v3_session_id ? String(meta.pairing_v3_session_id) : null;
+    const st = meta && meta.pairing_v3_state ? String(meta.pairing_v3_state) : "";
+    const isTerminal =
+      st === "completed" || st === "expired" || st === "cancelled" || st === "rejected";
+    if (!sid || isTerminal || !isWsConnected()) {
+      if (pairingV3PollTimerId !== null) {
+        window.clearInterval(pairingV3PollTimerId);
+        pairingV3PollTimerId = null;
+      }
+      activePairingV3SessionId = null;
+      return;
+    }
+    if (activePairingV3SessionId === sid && pairingV3PollTimerId !== null) {
+      return;
+    }
+    if (pairingV3PollTimerId !== null) {
+      window.clearInterval(pairingV3PollTimerId);
+    }
+    activePairingV3SessionId = sid;
+    pairingV3PollTimerId = window.setInterval(() => {
+      if (!activePairingV3SessionId || !isWsConnected()) {
+        window.clearInterval(pairingV3PollTimerId);
+        pairingV3PollTimerId = null;
+        activePairingV3SessionId = null;
+        return;
+      }
+      dispatchUiIntent(
+        {
+          intent: "poll_mobile_pairing_v3",
+          session_id: activePairingV3SessionId,
+        },
+        true
+      );
+    }, 2500);
+  }
+
+  function flushHostEffects() {
+    if (!wasm || typeof wasm.take_host_effects_json !== "function") return;
+    const len = wasm.take_host_effects_json();
+    if (len <= 2) return;
+    const ptr = wasm.last_host_effects_ptr();
+    let effects = [];
+    try {
+      effects = JSON.parse(readBuffer(ptr, len));
+    } catch (_) {
+      return;
+    }
+    for (const eff of effects) {
+      if (eff && eff.effect === "copy_to_clipboard" && typeof eff.text === "string") {
+        writeClipboardText(eff.text).catch(() => {});
+      }
     }
   }
 
@@ -2185,7 +2366,65 @@
     }
     // Send outgoing RPCs BEFORE touching the DOM so network latency overlaps rendering (NET-1/UX-1).
     flushOutgoing();
+    flushHostEffects();
     applyDirtyRegions(preserveDrafts);
+  }
+
+  function dispatchUiIntent(intentPayload, preserveDrafts = false, isSecret = false) {
+    if (!wasm || typeof wasm.handle_ui_intent !== "function") return;
+    const serialized = JSON.stringify(intentPayload);
+    const rc = isSecret
+      ? callWithSecretString(wasm.handle_ui_intent, serialized)
+      : callWithString(wasm.handle_ui_intent, serialized);
+    if (rc < 0) {
+      console.error("epsilon WASM handle_ui_intent failed", rc);
+    }
+    flushOutgoing();
+    flushHostEffects();
+    applyDirtyRegions(preserveDrafts);
+  }
+
+  function parseIuiArg(raw) {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (trimmed === "") return "";
+    if (trimmed === "true") return true;
+    if (trimmed === "false") return false;
+    if (trimmed === "null") return null;
+    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n)) return n;
+    }
+    return raw;
+  }
+
+  function dispatchIuiControlInteraction(el, value) {
+    if (!el || !el.dataset) return;
+    const blockId = el.dataset.iuiBlock || "";
+    if (!blockId) return;
+    const handler = el.dataset.iuiHandler || "";
+    const stateKey = el.dataset.iuiStateKey || "";
+    if (handler) {
+      dispatchUiIntent(
+        {
+          intent: "iui_dispatch_event",
+          block_id: blockId,
+          handler_name: handler,
+          arg: value,
+        },
+        true
+      );
+    } else if (stateKey) {
+      dispatchUiIntent(
+        {
+          intent: "iui_set_state",
+          block_id: blockId,
+          key: stateKey,
+          value,
+        },
+        true
+      );
+    }
   }
 
   function autoCloseCompactSidebar() {
@@ -2659,6 +2898,91 @@
       window.location.reload();
       return;
     }
+    if (action === "iui-event") {
+      const arg =
+        typeof btn.dataset.iuiArg === "string" ? parseIuiArg(btn.dataset.iuiArg) : null;
+      dispatchIuiControlInteraction(btn, arg);
+      return;
+    }
+    if (action === "iui-sandbox-opt-in") {
+      const blockId = btn.dataset.iuiBlock || "";
+      if (!blockId) return;
+      dispatchUiIntent(
+        {
+          intent: "iui_set_html_sandbox_opt_in",
+          block_id: blockId,
+          opted_in: btn.dataset.optedIn === "true",
+        },
+        true
+      );
+      return;
+    }
+    if (action === "onboarding-retry-connect") {
+      scheduleReconnect(true);
+      return;
+    }
+    if (action === "onboarding-reload-config") {
+      dispatchUiIntent({ intent: "reload_daemon_config" }, true);
+      return;
+    }
+    if (action === "onboarding-start-pair-v3") {
+      dispatchUiIntent(
+        {
+          intent: "start_mobile_pairing_v3",
+          label: "WebUI",
+          include_qr_svg: true,
+          include_qr_utf8: false,
+        },
+        true
+      );
+      return;
+    }
+    if (action === "onboarding-poll-pair-v3") {
+      const sid = btn.dataset.sessionId || activePairingV3SessionId || "";
+      if (!sid) return;
+      dispatchUiIntent(
+        {
+          intent: "poll_mobile_pairing_v3",
+          session_id: sid,
+        },
+        true
+      );
+      return;
+    }
+    if (action === "onboarding-cancel-pair-v3") {
+      const sid = btn.dataset.sessionId || activePairingV3SessionId || "";
+      dispatchUiIntent(
+        {
+          intent: "cancel_mobile_pairing_v3",
+          session_id: sid,
+        },
+        true
+      );
+      return;
+    }
+    if (action === "onboarding-launch-cos") {
+      const prompt = btn.dataset.prompt || null;
+      if (lastShellMeta && lastShellMeta.active_modal_kind) {
+        dispatchUiEvent({ type: "close_modal" }, true);
+      }
+      dispatchUiIntent(
+        {
+          intent: "launch_chief_of_staff",
+          initial_prompt: prompt,
+        },
+        false
+      );
+      return;
+    }
+    if (action === "onboarding-dismiss") {
+      dispatchUiIntent({ intent: "dismiss_onboarding" }, true);
+      return;
+    }
+    if (action === "onboarding-reopen") {
+      dispatchUiIntent({ intent: "reopen_onboarding" }, true);
+      dispatchUiEvent({ type: "open_modal", modal: "onboarding" }, true);
+      return;
+    }
     if (action === "dismiss-js-offline") {
       clearTransientBanner("eps-js-offline-banner");
       return;
@@ -3073,10 +3397,39 @@
     }
   });
 
-  // Select & checkbox changes (Model / Thinking / Board Urgent)
+  // Track the latest live-dispatched value for `<Input>` / `<Slider>` controls so the trailing
+  // browser `change` event on blur/mouseup does not double-fire `dispatchIuiControlInteraction`.
+  const lastIuiLiveValue = new Map();
+  function iuiControlKey(el) {
+    return `${el.dataset.iuiBlock || ""}\0${el.dataset.iuiNode || ""}`;
+  }
+
+  // Select & checkbox changes (Model / Thinking / Board Urgent / IUI controls)
   root.addEventListener("change", (ev) => {
     const target = ev.target;
     if (!target) return;
+
+    if (target.dataset && target.dataset.iuiControl) {
+      const ctrl = target.dataset.iuiControl;
+      if (ctrl === "toggle" || ctrl === "checkbox") {
+        dispatchIuiControlInteraction(target, Boolean(target.checked));
+      } else if (ctrl === "slider" || ctrl === "input") {
+        const val =
+          ctrl === "slider" || target.type === "number"
+            ? (Number.isFinite(Number(target.value)) ? Number(target.value) : 0)
+            : target.value;
+        const key = iuiControlKey(target);
+        if (lastIuiLiveValue.has(key) && Object.is(lastIuiLiveValue.get(key), val)) {
+          lastIuiLiveValue.delete(key);
+          return;
+        }
+        lastIuiLiveValue.delete(key);
+        dispatchIuiControlInteraction(target, val);
+      } else {
+        dispatchIuiControlInteraction(target, target.value);
+      }
+      return;
+    }
 
     if (target.matches && target.matches('input[name="urgent"]')) {
       saveBoardDraftFrom(target.closest(".eps-board-dock") || root, currentBoardKey);
@@ -3095,10 +3448,23 @@
     }
   });
 
-  // Live input handling (composer auto-resize, / slash menu, Command Palette, Board drafts/@mention, Agents filter)
+  // Live input handling (composer auto-resize, / slash menu, Command Palette, Board drafts/@mention, Agents filter, IUI sliders/inputs)
   root.addEventListener("input", (ev) => {
     const target = ev.target;
     if (!target) return;
+    if (
+      target.dataset &&
+      (target.dataset.iuiControl === "slider" || target.dataset.iuiControl === "input")
+    ) {
+      const val =
+        target.dataset.iuiControl === "slider" || target.type === "number"
+          ? (Number.isFinite(Number(target.value)) ? Number(target.value) : 0)
+          : target.value;
+      if (lastIuiLiveValue.size > 256) lastIuiLiveValue.clear();
+      lastIuiLiveValue.set(iuiControlKey(target), val);
+      dispatchIuiControlInteraction(target, val);
+      return;
+    }
     if (target.name === "prompt" && target.tagName === "TEXTAREA") {
       autoResizeTextarea(target);
       const val = target.value;
@@ -3264,6 +3630,42 @@
           title: titleInput && titleInput.value.trim() ? titleInput.value : null,
           project: projInput && projInput.value.trim() ? projInput.value : null,
         });
+      }
+    } else if (action === "onboarding-configure-provider") {
+      const gemInput = form.querySelector('input[name="gemini_api_key"]');
+      const oaiInput = form.querySelector('input[name="openai_api_key"]');
+      const modelInput = form.querySelector('[name="default_model"]');
+      const geminiKey = gemInput && gemInput.value.trim() ? gemInput.value.trim() : null;
+      const openaiKey = oaiInput && oaiInput.value.trim() ? oaiInput.value.trim() : null;
+      const defaultModel =
+        modelInput && modelInput.value.trim() ? modelInput.value.trim() : null;
+      // CRITICAL SECURITY: clear secret inputs immediately so raw API keys never linger in DOM.
+      if (gemInput) gemInput.value = "";
+      if (oaiInput) oaiInput.value = "";
+      dispatchUiIntent(
+        {
+          intent: "configure_provider_keys",
+          gemini_api_key: geminiKey,
+          openai_api_key: openaiKey,
+          default_model: defaultModel,
+        },
+        true,
+        true
+      );
+    } else if (action === "onboarding-register-project") {
+      const slugInput = form.querySelector('input[name="slug"]');
+      const repoInput = form.querySelector('input[name="repo_path"]');
+      const titleInput = form.querySelector('input[name="title"]');
+      if (slugInput && repoInput && slugInput.value.trim() && repoInput.value.trim()) {
+        dispatchUiIntent(
+          {
+            intent: "register_first_project",
+            slug: slugInput.value.trim(),
+            repo_path: repoInput.value.trim(),
+            title: titleInput && titleInput.value.trim() ? titleInput.value.trim() : null,
+          },
+          false
+        );
       }
     } else if (action === "pair-rendezvous") {
       const uriInput = form.querySelector('input[name="pairing_uri"]');

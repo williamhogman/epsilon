@@ -246,6 +246,10 @@ pub enum ActiveModal {
     SpawnAgent,
     /// Offline-branch reconciliation comparison modal.
     ReconcileBranch,
+    /// Register-first-project modal (`project.create`).
+    RegisterProject,
+    /// Interactive Stage 0–3 onboarding & provider setup modal.
+    Onboarding,
 }
 
 /// Visual color theme.

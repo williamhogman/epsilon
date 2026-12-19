@@ -5,12 +5,14 @@
   "connection": {
     "state": "connected"
   },
+  "daemon_connected": true,
   "diagnostics_open": false,
   "file_drawer_open": true,
+  "healthy": true,
   "inbox_badge_count": 2,
   "inspector_open": false,
   "layout_mode": "desktop_three_pane",
-  "revision": 13,
+  "revision": 14,
   "route": {
     "route": "session",
     "session_id": "sess-golden"

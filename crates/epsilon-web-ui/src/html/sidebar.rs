@@ -10,6 +10,10 @@ use epsilon_proto::{
     UserAgentPlacement,
 };
 
+use epsilon_ui_model::OnboardingView;
+#[cfg(test)]
+use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
+
 use crate::html::{
     escape_html, format_compact_tokens, format_concise_time, format_transport_chip,
     member_dot_class, member_state_label, session_dot_class, short_path,
@@ -21,7 +25,21 @@ use crate::transport::{ConnectionStatus, SwarmTab, ThemeMode, WebView};
 /// Minimal geometric mobile-device icon matching `icons.rs` stroke language.
 const MOBILE_ICON: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="1.8" width="7" height="12.4" rx="1.6"/><line x1="7.2" y1="11.6" x2="8.8" y2="11.6"/></svg>"#;
 
+#[cfg(test)]
 pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
+    let ob = derive_onboarding_view(
+        state,
+        SurfaceCapabilities::web(),
+        &OnboardingState::default(),
+    );
+    render_sidebar_with_onboarding(state, &ob, out);
+}
+
+pub(crate) fn render_sidebar_with_onboarding(
+    state: &WebUiState,
+    ob: &OnboardingView,
+    out: &mut String,
+) {
     let collapsed_attrs = if state.sidebar_open {
         ""
     } else {
@@ -56,6 +74,13 @@ pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<div class="eps-sidebar-primary">"#);
     render_user_agent_card(state, out);
     render_inbox_shortcut(state, out);
+    if !ob.onboarding_complete {
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-setup-pill" data-action="onboarding-reopen" title="Open progressive Setup Guide"><span>Setup Guide</span><span class="eps-chip eps-chip-accent eps-tabular">{}/{}</span></button>"#,
+            ob.completed_steps, ob.total_steps
+        );
+    }
     out.push_str("</div>");
 
     // Scrollable navigation body (keyboard-scrollable via tabindex="0", WUI-P1-19)
@@ -67,7 +92,7 @@ pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
         out.push_str(r#"<section class="eps-sidebar-section eps-projects">"#);
         let _ = write!(
             out,
-            r#"<div class="eps-section-head"><span>Projects</span><div class="eps-section-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-projects" title="Refresh projects" aria-label="Refresh projects">{}</button><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="open-modal" data-modal="new_swarm" title="New swarm in project" aria-label="New swarm in project">{}</button></div></div>"#,
+            r#"<div class="eps-section-head"><span>Projects</span><div class="eps-section-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-projects" title="Refresh projects" aria-label="Refresh projects">{}</button><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="open-modal" data-modal="register_project" title="Register project" aria-label="Register project">{}</button></div></div>"#,
             icons::REFRESH,
             icons::PLUS
         );

@@ -8,6 +8,7 @@
 pub mod artifact_drawer;
 pub mod canvas;
 pub mod diagnostics;
+pub mod onboarding;
 pub mod sidebar;
 pub mod swarm_inbox;
 
@@ -17,19 +18,40 @@ use epsilon_proto::{
     ApprovalStatus, MemberState, NodeHealthState, NodeTrustTier, SessionState, TokenUsage,
     TransportPath,
 };
+use epsilon_ui_model::{
+    IuiView, OnboardingState, OnboardingView, SurfaceCapabilities, UiModel, derive_onboarding_view,
+};
 
 use crate::commands::{PALETTE_MAX_ITEMS, build_palette_items, count_palette_matches};
 use crate::icons;
-use crate::rendezvous_crypto::render_pairing_qr_svg;
+use crate::iui_render;
 use crate::state::WebUiState;
 use crate::transport::{ActiveModal, ConnectionStatus, SwarmTab, ThemeMode, WebView};
 
 pub use crate::markdown::escape_html;
 
+/// Render the full minimalist 2-pane WebUI application directly from canonical Layer-5 [`UiModel`]
+/// (including live [`IuiView`] and [`OnboardingView`] projections).
+pub fn render_model_app_html(model: &UiModel) -> String {
+    let iui = model.iui_view();
+    let ob = model.onboarding_view();
+    render_app_html_with_views(model.state(), &iui, &ob)
+}
+
 /// Render the full minimalist 2-pane WebUI application into an HTML string (`#235`, `[D72]`).
 /// The permanent right-hand inspector sidebar is retired so center workspaces (CoS chat,
 /// Swarm Chat/Board/Agents, global Attention Inbox) enjoy full width.
 pub fn render_app_html(state: &WebUiState) -> String {
+    let iui = IuiView::default();
+    let ob = derive_onboarding_view(
+        state,
+        SurfaceCapabilities::web(),
+        &OnboardingState::default(),
+    );
+    render_app_html_with_views(state, &iui, &ob)
+}
+
+fn render_app_html_with_views(state: &WebUiState, iui: &IuiView, ob: &OnboardingView) -> String {
     let mut html = String::with_capacity(8192);
     let (theme_class, theme_attr) = match state.theme {
         ThemeMode::Dark => ("theme-dark", "dark"),
@@ -60,11 +82,11 @@ pub fn render_app_html(state: &WebUiState) -> String {
     );
 
     html.push_str(r#"<div class="eps-region-slot" data-region="sidebar">"#);
-    render_sidebar_region(state, &mut html);
+    render_sidebar_region(state, ob, &mut html);
     html.push_str("</div>");
 
     html.push_str(r#"<div class="eps-region-slot" data-region="workspace">"#);
-    canvas::render_workspace(state, &mut html);
+    canvas::render_workspace_with_views(state, iui, ob, &mut html);
     html.push_str("</div>");
 
     html.push_str(r#"<div class="eps-region-slot" data-region="diagnostics">"#);
@@ -74,7 +96,7 @@ pub fn render_app_html(state: &WebUiState) -> String {
     html.push_str("</div>");
 
     html.push_str(r#"<div class="eps-region-slot" data-region="modal">"#);
-    render_active_modal(state, &mut html);
+    render_active_modal(state, ob, &mut html);
     html.push_str("</div>");
 
     html.push_str("</div>");
@@ -94,17 +116,41 @@ pub const REGION_HEADER: u32 = 9;
 pub const REGION_SHELL_META: u32 = 10;
 pub const REGION_STREAM_ARTICLE: u32 = 11;
 pub const REGION_COMPOSER: u32 = 12;
+pub const REGION_IUI: u32 = 13;
+
+/// Render a single targeted HTML region (or JSON payload for `REGION_SHELL_META`/`REGION_IUI`)
+/// directly from canonical Layer-5 [`UiModel`].
+pub fn render_model_region_html(model: &UiModel, region: u32) -> String {
+    let iui = model.iui_view();
+    let ob = model.onboarding_view();
+    render_region_html_with_views(model.state(), &iui, &ob, region)
+}
 
 /// Render a single targeted HTML region (or shell metadata JSON for `REGION_SHELL_META`).
 /// Every dynamic value remains strictly escaped via `escape_html` / `render_markdown`.
 pub fn render_region_html(state: &WebUiState, region: u32) -> String {
+    let iui = IuiView::default();
+    let ob = derive_onboarding_view(
+        state,
+        SurfaceCapabilities::web(),
+        &OnboardingState::default(),
+    );
+    render_region_html_with_views(state, &iui, &ob, region)
+}
+
+fn render_region_html_with_views(
+    state: &WebUiState,
+    iui: &IuiView,
+    ob: &OnboardingView,
+    region: u32,
+) -> String {
     let mut out = String::with_capacity(2048);
     match region {
         REGION_SIDEBAR => {
-            render_sidebar_region(state, &mut out);
+            render_sidebar_region(state, ob, &mut out);
         }
         REGION_WORKSPACE => {
-            canvas::render_workspace(state, &mut out);
+            canvas::render_workspace_with_views(state, iui, ob, &mut out);
         }
         REGION_DIAGNOSTICS => {
             if state.diagnostics_open {
@@ -112,7 +158,7 @@ pub fn render_region_html(state: &WebUiState, region: u32) -> String {
             }
         }
         REGION_MODAL => {
-            render_active_modal(state, &mut out);
+            render_active_modal(state, ob, &mut out);
         }
         REGION_PALETTE_LIST => {
             render_palette_list_inner(state, &mut out);
@@ -121,19 +167,22 @@ pub fn render_region_html(state: &WebUiState, region: u32) -> String {
             canvas::render_slash_menu_inner(state, &mut out);
         }
         REGION_STREAM_TAIL => {
-            canvas::render_streaming_tail_prose(state, &mut out);
+            canvas::render_streaming_tail_prose_with_iui(state, iui, &mut out);
         }
         REGION_STREAM_ARTICLE => {
-            canvas::render_streaming_tail_article(state, &mut out);
+            canvas::render_streaming_tail_article_with_iui(state, iui, &mut out);
         }
         REGION_COMPOSER => {
-            canvas::render_composer_dock(state, &mut out);
+            canvas::render_composer_dock_with_onboarding(state, ob, &mut out);
         }
         REGION_TRANSCRIPT => {
-            canvas::render_transcript_stream_pub(state, &mut out);
+            canvas::render_transcript_stream_with_views(state, iui, ob, &mut out);
         }
         REGION_HEADER => {
-            canvas::render_header_and_banners(state, &mut out);
+            canvas::render_header_and_banners_with_onboarding(state, ob, &mut out);
+        }
+        REGION_IUI => {
+            out = iui_render::render_iui_blocks_json(iui);
         }
         REGION_SHELL_META => {
             let theme = match state.theme {
@@ -185,6 +234,11 @@ pub fn render_region_html(state: &WebUiState, region: u32) -> String {
                 "show_trace": state.show_trace,
                 "has_older_entries": state.has_older_entries,
                 "is_empty": state.transcript.is_empty() && !state.is_session_busy() && !state.session_loading,
+                "onboarding_stage": ob.stage_index,
+                "onboarding_visible": ob.visible,
+                "onboarding_healthy": ob.healthy,
+                "pairing_v3_session_id": ob.pairing.session_id,
+                "pairing_v3_state": ob.pairing.state,
             });
             out = meta.to_string();
         }
@@ -195,25 +249,27 @@ pub fn render_region_html(state: &WebUiState, region: u32) -> String {
 
 /// Render the sidebar region with its mobile overlay scrim and always-mounted `<aside>`
 /// so desktop collapse transitions and `<= 1024px` drawer scrims work cleanly (`WUI-P0-02`, `WUI-P1-05`).
-fn render_sidebar_region(state: &WebUiState, out: &mut String) {
+fn render_sidebar_region(state: &WebUiState, ob: &OnboardingView, out: &mut String) {
     out.push_str(
         r#"<div class="eps-sidebar-backdrop" data-action="close-sidebar" aria-hidden="true"></div>"#,
     );
-    sidebar::render_sidebar(state, out);
+    sidebar::render_sidebar_with_onboarding(state, ob, out);
 }
 
-fn render_active_modal(state: &WebUiState, out: &mut String) {
+fn render_active_modal(state: &WebUiState, ob: &OnboardingView, out: &mut String) {
     match state.active_modal {
         ActiveModal::None => {}
         ActiveModal::CommandPalette => render_command_palette(state, out),
         ActiveModal::NewSession => render_new_session_modal(state, out),
         ActiveModal::NewSwarm => render_new_swarm_modal(state, out),
         ActiveModal::PromoteSession => render_promote_session_modal(state, out),
-        ActiveModal::PairMobile => render_pair_mobile_modal(state, out),
+        ActiveModal::PairMobile => onboarding::render_pair_mobile_v3_modal(state, ob, out),
         ActiveModal::Branches => swarm_inbox::render_branches_modal(state, out),
         ActiveModal::Tasks => swarm_inbox::render_tasks_modal(state, out),
         ActiveModal::SpawnAgent => render_spawn_agent_modal(state, out),
         ActiveModal::ReconcileBranch => render_reconcile_branch_modal(state, out),
+        ActiveModal::RegisterProject => onboarding::render_register_project_modal(state, ob, out),
+        ActiveModal::Onboarding => onboarding::render_onboarding_modal(state, ob, out),
     }
 }
 
@@ -595,52 +651,6 @@ fn render_promote_session_modal(state: &WebUiState, out: &mut String) {
     );
 }
 
-fn render_pair_mobile_modal(state: &WebUiState, out: &mut String) {
-    let modal_kind = state.active_modal_slug();
-    let _ = write!(
-        out,
-        r#"<div class="eps-modal-backdrop" data-action="close-modal" data-modal-kind="{modal_kind}"><div class="eps-modal eps-modal-wide" role="dialog" aria-modal="true" aria-labelledby="eps-modal-title-pair-mobile" data-modal-kind="{modal_kind}" data-stop-propagation="true">"#
-    );
-    let _ = write!(
-        out,
-        r#"<div class="eps-modal-head"><h3 id="eps-modal-title-pair-mobile">Pair Mobile / Rendezvous</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
-        icons::CLOSE
-    );
-    out.push_str(r#"<div class="eps-modal-body" tabindex="0">"#);
-    if let Some(pair) = &state.rendezvous_pairing {
-        let short_hash = &pair.swarm_id_hash[..pair.swarm_id_hash.len().min(16)];
-        let qr_svg = render_pairing_qr_svg(&pair.swarm_id_hash, pair.target_peer_id.as_str());
-        let _ = write!(
-            out,
-            r#"<div class="eps-pair-status"><div class="eps-pair-status-meta"><span class="eps-zk-badge"><span class="eps-dot"></span>Zero-Knowledge Rendezvous</span><div class="eps-pair-row"><strong>URL:</strong> <span>{}</span></div><div class="eps-pair-row"><strong>Swarm:</strong> <span>{}</span></div><div class="eps-pair-row"><strong>Target Peer:</strong> <span>{}</span></div><div class="eps-pair-row"><strong>Routing Hash:</strong> <code>{}…</code></div><div class="eps-pair-row eps-muted">SwarmKey is held strictly in WASM memory (never rendered in DOM).</div><button type="button" class="eps-btn eps-btn-ghost" data-action="disconnect-rendezvous">Clear Pairing</button></div><div class="eps-pair-qr-wrap">{qr_svg}</div></div>"#,
-            escape_html(&pair.rendezvous_url),
-            escape_html(pair.swarm_id.as_str()),
-            escape_html(pair.target_peer_id.as_str()),
-            escape_html(short_hash),
-        );
-    }
-    out.push_str(r#"<form class="eps-modal-form" data-action="pair-rendezvous">"#);
-    out.push_str(
-        r#"<label class="eps-field" for="eps-pair-uri"><span>Pairing URI <em class="eps-muted">(#fragment only: epsilon-pair://v1#...)</em></span><input id="eps-pair-uri" type="password" name="pairing_uri" class="eps-input" autocomplete="off" spellcheck="false" placeholder="epsilon-pair://v1#url=...&amp;swarm=...&amp;target=...&amp;key=..." /></label>"#,
-    );
-    out.push_str(r#"<div class="eps-pair-divider eps-muted">Or enter manual fields</div>"#);
-    out.push_str(
-        r#"<label class="eps-field" for="eps-pair-url"><span>Rendezvous URL</span><input id="eps-pair-url" type="text" name="rendezvous_url" class="eps-input" autocomplete="off" placeholder="https://rendezvous.example.invalid" /></label>"#,
-    );
-    out.push_str(
-        r#"<label class="eps-field" for="eps-pair-swarm-id"><span>Swarm ID</span><input id="eps-pair-swarm-id" type="text" name="swarm_id" class="eps-input" autocomplete="off" placeholder="sw-alpha" /></label>"#,
-    );
-    out.push_str(
-        r#"<label class="eps-field" for="eps-pair-target-peer"><span>Target Peer ID</span><input id="eps-pair-target-peer" type="text" name="target_peer_id" class="eps-input" autocomplete="off" placeholder="peer-id" /></label>"#,
-    );
-    out.push_str(
-        r#"<label class="eps-field" for="eps-pair-swarm-key"><span>SwarmKey (64 lowercase hex)</span><input id="eps-pair-swarm-key" type="password" name="swarm_key_hex" class="eps-input" autocomplete="off" spellcheck="false" placeholder="64 lowercase hex characters" /></label>"#,
-    );
-    out.push_str(
-        r#"<div class="eps-modal-actions"><button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button><button type="submit" class="eps-btn eps-btn-primary">Pair Zero-Knowledge</button></div></form></div></div></div>"#,
-    );
-}
-
 // -----------------------------------------------------------------------------
 
 // -----------------------------------------------------------------------------
@@ -887,6 +897,8 @@ mod tests {
             (ActiveModal::SpawnAgent, "spawn_agent", true),
             (ActiveModal::PairMobile, "pair_mobile", true),
             (ActiveModal::ReconcileBranch, "reconcile_branch", false),
+            (ActiveModal::RegisterProject, "register_project", false),
+            (ActiveModal::Onboarding, "onboarding", true),
         ];
 
         for (modal, slug, expect_wide) in modals {

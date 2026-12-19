@@ -338,60 +338,157 @@ struct InboxView: View {
         }
     }
 
+    private var isDeviceUnpaired: Bool {
+        if !store.isPaired {
+            return true
+        }
+        if let onboarding = store.onboardingView,
+           (!onboarding.devicePaired || onboarding.emptyState.kind == "device_unpaired")
+        {
+            return true
+        }
+        return false
+    }
+
+    /// Strict anti-false-green gate: green `"All clear"` may ONLY render when paired AND healthy.
+    private var isHealthyEmptyStateAllowed: Bool {
+        guard store.isPaired, let onboarding = store.onboardingView else {
+            return false
+        }
+        return onboarding.healthy
+            && onboarding.emptyState.kind != "daemon_offline"
+            && onboarding.emptyState.kind != "device_unpaired"
+    }
+
     private var emptyStateView: some View {
         ScrollView {
-            VStack(spacing: Theme.Spacing.md) {
-                Image(systemName: emptyStateSymbol)
-                    .font(.largeTitle)
-                    .foregroundStyle(emptyStateTint)
-                    .accessibilityHidden(true)
+            if isDeviceUnpaired {
+                VStack(spacing: Theme.Spacing.lg) {
+                    if let onboarding = store.onboardingView {
+                        OnboardingStageView(
+                            onboarding: onboarding,
+                            isCompactIOS: true,
+                            callbacks: store.onboardingCallbacks
+                        )
+                    } else {
+                        VStack(spacing: Theme.Spacing.md) {
+                            Image(systemName: "iphone.gen3.radiowaves.left.and.right")
+                                .font(.largeTitle)
+                                .foregroundStyle(Theme.accent)
+                                .accessibilityHidden(true)
 
-                Text(emptyStateTitle)
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
+                            Text("Pair this device")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
 
-                Text(emptyStateSubtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, Theme.Spacing.xl)
+                            Text("Scan the pairing QR code from Epsilon on your Mac to securely triage approvals, questions, and alerts.")
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.textSecondary)
+                                .multilineTextAlignment(.center)
 
-                if filter == .needsYou && store.inbox.tierCounts.snoozed > 0 {
-                    Button {
-                        store.triggerSelectionHaptic()
-                        filter = .snoozed
-                    } label: {
-                        Text("\(store.inbox.tierCounts.snoozed) snoozed")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Theme.textSecondary)
-                            .padding(.horizontal, Theme.Spacing.md)
-                            .padding(.vertical, Theme.Spacing.xs)
-                            .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+                            Button {
+                                store.triggerSelectionHaptic()
+                                store.isConnectionSheetPresented = true
+                            } label: {
+                                Label("Pair This Device", systemImage: "qrcode.viewfinder")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Theme.accentText)
+                                    .padding(.horizontal, Theme.Spacing.xl)
+                                    .frame(minHeight: Theme.minTapTarget)
+                                    .background(Theme.accentSolid)
+                                    .clipShape(
+                                        RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(Theme.Spacing.lg)
+                        .companionCard()
                     }
-                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, Theme.Spacing.lg)
+                .padding(.top, Theme.Spacing.xl)
+            } else if !isHealthyEmptyStateAllowed {
+                VStack(spacing: Theme.Spacing.lg) {
+                    if let onboarding = store.onboardingView {
+                        OnboardingStageView(
+                            onboarding: onboarding,
+                            isCompactIOS: true,
+                            callbacks: store.onboardingCallbacks
+                        )
+                    } else {
+                        VStack(spacing: Theme.Spacing.md) {
+                            Image(systemName: "bolt.slash.circle.fill")
+                                .font(.largeTitle)
+                                .foregroundStyle(Theme.statusWarn)
+                                .accessibilityHidden(true)
 
-                if !store.isPaired {
-                    Button {
-                        store.triggerSelectionHaptic()
-                        store.isConnectionSheetPresented = true
-                    } label: {
-                        Text("Pair Device")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.accentText)
-                            .padding(.horizontal, Theme.Spacing.xl)
-                            .frame(minHeight: Theme.minTapTarget)
-                            .background(Theme.accentSolid)
-                            .clipShape(
-                                RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
-                            )
+                            Text("Paired node offline")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(Theme.textPrimary)
+
+                            Text("Your paired computer is currently unreachable. Pull to refresh or tap Reconnect once it is back online.")
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.textSecondary)
+                                .multilineTextAlignment(.center)
+
+                            Button {
+                                store.triggerSelectionHaptic()
+                                Task { await store.requestRefresh() }
+                            } label: {
+                                Label("Reconnect", systemImage: "arrow.clockwise")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Theme.accentText)
+                                    .padding(.horizontal, Theme.Spacing.xl)
+                                    .frame(minHeight: Theme.minTapTarget)
+                                    .background(Theme.accentSolid)
+                                    .clipShape(
+                                        RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(Theme.Spacing.lg)
+                        .companionCard()
                     }
-                    .buttonStyle(.plain)
-                    .padding(.top, Theme.Spacing.xs)
                 }
+                .padding(.horizontal, Theme.Spacing.lg)
+                .padding(.top, Theme.Spacing.xl)
+            } else {
+                VStack(spacing: Theme.Spacing.md) {
+                    Image(systemName: emptyStateSymbol)
+                        .font(.largeTitle)
+                        .foregroundStyle(emptyStateTint)
+                        .accessibilityHidden(true)
+
+                    Text(emptyStateTitle)
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+
+                    Text(emptyStateSubtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, Theme.Spacing.xl)
+
+                    if filter == .needsYou && store.inbox.tierCounts.snoozed > 0 {
+                        Button {
+                            store.triggerSelectionHaptic()
+                            filter = .snoozed
+                        } label: {
+                            Text("\(store.inbox.tierCounts.snoozed) snoozed")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Theme.textSecondary)
+                                .padding(.horizontal, Theme.Spacing.md)
+                                .padding(.vertical, Theme.Spacing.xs)
+                                .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 96)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 96)
         }
         .refreshable {
             await store.requestRefresh()
@@ -429,9 +526,7 @@ struct InboxView: View {
     private var emptyStateSubtitle: String {
         switch filter {
         case .needsYou:
-            return store.isPaired
-                ? "No open approvals, questions, or alerts right now."
-                : "Pair your iPhone with your daemon to triage approvals and cards."
+            return "No open approvals, questions, or alerts right now."
         case .snoozed:
             return "Snoozed items return automatically when their timer expires or new activity arrives."
         case .resolved:

@@ -1,0 +1,1139 @@
+//! Pure thin Web HTML renderer for canonical Layer-5 [`OnboardingView`] Stages 0–3,
+//! Living Guide setup panel/modal, Register Project modal, v3 QR Mobile Pairing modal,
+//! and calm non-lying empty states (`ADR 0025`, `ADR 0017`).
+//!
+//! Security & Correctness Invariants:
+//! - Strictly reads `OnboardingView` from `epsilon_ui_model::UiModel` (zero duplicated
+//!   readiness, stage progression, or empty-state logic).
+//! - Password-masked API key inputs (`type="password"`, `autocomplete="off"`) are ALWAYS
+//!   rendered with empty `value=""` and NEVER echo secrets in DOM, attributes, or errors.
+//! - Real ISO/IEC 18004 `qr_svg` from `PairingV3View` passes a strict fail-closed SVG
+//!   allowlist (`is_safe_qr_svg`) before embedding — zero scripts, zero event handlers,
+//!   zero inline `style=""` attributes.
+//! - NEVER renders false-green `"All clear"` unless `onboarding.empty_state.kind == EmptyStateKind::InboxAllClear`.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use epsilon_ui_model::{
+    EmptyStateKind, OnboardingStage, OnboardingStepStatus, OnboardingView, PairingV3View,
+    StarterAction,
+};
+
+use crate::html::{escape_html, format_concise_time};
+use crate::icons;
+use crate::markdown::escape_html_attr;
+use crate::state::{FALLBACK_MODELS, WebUiState};
+
+/// Strict allowlist of SVG attribute names permitted on daemon-generated ISO/IEC 18004 QR SVGs.
+const ALLOWED_QR_SVG_ATTRS: [&str; 12] = [
+    "class",
+    "xmlns",
+    "viewBox",
+    "width",
+    "height",
+    "shape-rendering",
+    "role",
+    "aria-label",
+    "fill",
+    "x",
+    "y",
+    "d",
+];
+
+fn is_safe_qr_attr_value(val: &str) -> bool {
+    if val.bytes().any(|b| {
+        b == b'<' || b == b'>' || b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+    }) {
+        return false;
+    }
+    let lower = val.to_ascii_lowercase();
+    for forbidden in [
+        "javascript:",
+        "vbscript:",
+        "data:",
+        "url(",
+        "expression(",
+        "&#",
+    ] {
+        if lower.contains(forbidden) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_qr_svg_attrs(mut rest: &str, self_closing: bool) -> Option<&str> {
+    let mut seen_mask: u16 = 0;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if self_closing {
+            if let Some(after) = rest.strip_prefix("/>") {
+                return Some(after);
+            }
+        } else if let Some(after) = rest.strip_prefix('>') {
+            return Some(after);
+        }
+
+        // Parse strict attribute name.
+        let name_end = rest
+            .bytes()
+            .position(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':'))
+            .unwrap_or(rest.len());
+        if name_end == 0 {
+            return None;
+        }
+        let name = &rest[..name_end];
+        let attr_idx = ALLOWED_QR_SVG_ATTRS.iter().position(|&a| a == name)?;
+        let bit = 1u16 << attr_idx;
+        if (seen_mask & bit) != 0 {
+            return None;
+        }
+        seen_mask |= bit;
+        rest = &rest[name_end..];
+
+        // Allow optional ASCII whitespace around `=`.
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        rest = rest.strip_prefix('=')?;
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+
+        // Require quoted attribute value (`"..."` or `'...'`).
+        let quote = rest.as_bytes().first().copied()?;
+        if quote != b'"' && quote != b'\'' {
+            return None;
+        }
+        rest = &rest[1..];
+        let val_end = rest.bytes().position(|b| b == quote)?;
+        let val = &rest[..val_end];
+        if !is_safe_qr_attr_value(val) {
+            return None;
+        }
+        rest = &rest[val_end + 1..];
+
+        // Require whitespace before next attribute or tag terminator.
+        let valid_sep = if self_closing {
+            rest.starts_with("/>")
+                || rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_whitespace())
+        } else {
+            rest.starts_with('>')
+                || rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_whitespace())
+        };
+        if !valid_sep {
+            return None;
+        }
+    }
+}
+
+/// Fail-closed structural tag + attribute allowlist validator for daemon-generated
+/// ISO/IEC 18004 QR SVGs (`epsilon_proto::qr::QrCode::to_svg`).
+///
+/// Enforces:
+/// - Single `<svg ...>` root with matching `</svg>` at end (no nested `<svg>` or trailing markup).
+/// - Strictly self-closing `<rect .../>` and `<path .../>` children only (zero comments, CDATA,
+///   text nodes, scripts, foreignObject, image, use, animate, or style tags).
+/// - Strict attribute name allowlist (handling whitespace around `=`) and safe value validation.
+#[must_use]
+pub(crate) fn is_safe_qr_svg(svg: &str) -> bool {
+    let trimmed = svg.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 * 1024 {
+        return false;
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
+    {
+        return false;
+    }
+
+    // Must start with `<svg` followed by ASCII whitespace or `>`.
+    let Some(after_svg_tag) = trimmed.strip_prefix("<svg") else {
+        return false;
+    };
+    if !after_svg_tag
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+    {
+        return false;
+    }
+    let Some(mut rest) = parse_qr_svg_attrs(after_svg_tag, false) else {
+        return false;
+    };
+
+    // Only self-closing `<rect .../>` and `<path .../>` children allowed before closing `</svg>`.
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if rest == "</svg>" {
+            return true;
+        }
+        let child_after = if let Some(r) = rest.strip_prefix("<rect") {
+            r
+        } else if let Some(r) = rest.strip_prefix("<path") {
+            r
+        } else {
+            return false;
+        };
+        if !child_after.starts_with("/>")
+            && !child_after
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            return false;
+        }
+        let Some(next) = parse_qr_svg_attrs(child_after, true) else {
+            return false;
+        };
+        rest = next;
+    }
+}
+
+/// Render a calm Stage 0 offline/reconnecting banner with actionable recovery controls.
+pub(crate) fn render_stage0_offline_banner(onboarding: &OnboardingView, out: &mut String) {
+    let Some(rec) = &onboarding.offline_recovery else {
+        return;
+    };
+    let headline = if rec.reconnect_attempt > 0 {
+        format!(
+            "Daemon offline — reconnecting (attempt #{})",
+            rec.reconnect_attempt
+        )
+    } else {
+        onboarding.empty_state.title.clone()
+    };
+    out.push_str(r#"<div class="eps-banner eps-banner-warn eps-ob-offline-banner" role="status">"#);
+    let _ = write!(
+        out,
+        r#"<div class="eps-ob-offline-copy"><strong>{}</strong><span class="eps-ob-offline-sub">Run <code class="eps-inline-code">{}</code> or retry connection.</span></div>"#,
+        escape_html(&headline),
+        escape_html(&rec.cli_hint)
+    );
+    out.push_str(r#"<div class="eps-ob-offline-actions">"#);
+    out.push_str(
+        r#"<button type="button" class="eps-btn eps-btn-xs eps-btn-primary" data-action="onboarding-retry-connect">Retry Connection</button>"#,
+    );
+    out.push_str(
+        r#"<button type="button" class="eps-banner-link" data-action="onboarding-reopen">Setup Guide</button>"#,
+    );
+    out.push_str(
+        r#"<button type="button" class="eps-banner-link" data-action="open-diagnostics">Diagnostics</button>"#,
+    );
+    out.push_str("</div></div>");
+}
+
+/// Render the canonical Living Guide Onboarding Stage 0–3 card (used inline in empty Day-1
+/// workspace and inside `ActiveModal::Onboarding`).
+pub(crate) fn render_onboarding_panel(
+    state: &WebUiState,
+    onboarding: &OnboardingView,
+    in_modal: bool,
+    out: &mut String,
+) {
+    let container_cls = if in_modal {
+        "eps-ob-panel is-modal"
+    } else {
+        "eps-ob-panel is-inline"
+    };
+    let _ = write!(
+        out,
+        r#"<section class="{container_cls}" data-onboarding-stage="{}" aria-label="Setup Guide">"#,
+        onboarding.stage_index
+    );
+
+    // Header + progress pill + Dismiss button (when inline)
+    out.push_str(r#"<div class="eps-ob-head"><div class="eps-ob-head-left">"#);
+    let _ = write!(
+        out,
+        r#"<span class="eps-ob-brand">{}</span><div><h2 class="eps-ob-title">Getting started with epsilon</h2><p class="eps-ob-subtitle">Step {} of {} · {}</p></div></div>"#,
+        icons::BRAND_MARK,
+        (onboarding.stage_index + 1).min(onboarding.total_steps),
+        onboarding.total_steps,
+        escape_html(stage_headline(onboarding.stage))
+    );
+    out.push_str(r#"<div class="eps-ob-head-right">"#);
+    let _ = write!(
+        out,
+        r#"<span class="eps-chip eps-chip-accent eps-tabular">{}/{} complete</span>"#,
+        onboarding.completed_steps, onboarding.total_steps
+    );
+    if !in_modal && onboarding.stage != OnboardingStage::Stage0ConnectionHealth {
+        out.push_str(
+            r#"<button type="button" class="eps-btn eps-btn-xs eps-btn-ghost" data-action="onboarding-dismiss">Dismiss</button>"#,
+        );
+    }
+    out.push_str("</div></div>");
+
+    // 4-step progress checklist driven strictly by `onboarding.steps`
+    out.push_str(r#"<ol class="eps-ob-steps" aria-label="Onboarding steps">"#);
+    for step in &onboarding.steps {
+        let (st_cls, badge_cls, badge_lbl) = match step.status {
+            OnboardingStepStatus::Done => ("is-done", "eps-chip-ok", "Done"),
+            OnboardingStepStatus::ActionNeeded => ("is-current", "eps-chip-warn", "Action needed"),
+            OnboardingStepStatus::Ready => ("is-ready", "eps-chip-accent", "Ready"),
+            OnboardingStepStatus::Locked => ("is-locked", "eps-chip-subtle", "Waiting"),
+        };
+        let _ = write!(
+            out,
+            r#"<li class="eps-ob-step {st_cls}" data-step-index="{}"><div class="eps-ob-step-top"><span class="eps-ob-step-num eps-tabular">{}</span><strong class="eps-ob-step-title">{}</strong><span class="eps-chip {badge_cls}">{badge_lbl}</span></div><p class="eps-ob-step-detail">{}</p></li>"#,
+            step.stage_index,
+            step.stage_index + 1,
+            escape_html(&step.title),
+            escape_html(&step.detail)
+        );
+    }
+    out.push_str("</ol>");
+
+    // Active stage interactive card
+    out.push_str(r#"<div class="eps-ob-stage-body">"#);
+    match onboarding.stage {
+        OnboardingStage::Stage0ConnectionHealth => {
+            render_stage0_card(onboarding, out);
+        }
+        OnboardingStage::Stage1ProviderSetup => {
+            render_stage1_provider_card(state, onboarding, in_modal, out);
+        }
+        OnboardingStage::Stage2FirstWorkspace => {
+            render_stage2_workspace_card(state, onboarding, in_modal, out);
+        }
+        OnboardingStage::Stage3PairAndLaunch => {
+            render_stage3_pair_and_launch_card(state, onboarding, out);
+        }
+    }
+    out.push_str("</div>");
+
+    // Quick secondary access to Provider Config & Pairing when past Stage 1
+    if in_modal && onboarding.stage != OnboardingStage::Stage1ProviderSetup && onboarding.healthy {
+        out.push_str(
+            r#"<details class="eps-ob-secondary-disclosure"><summary>Provider credentials &amp; default model</summary><div class="eps-ob-secondary-body">"#,
+        );
+        render_stage1_provider_card(state, onboarding, true, out);
+        out.push_str("</div></details>");
+    }
+
+    out.push_str("</section>");
+}
+
+fn stage_headline(stage: OnboardingStage) -> &'static str {
+    match stage {
+        OnboardingStage::Stage0ConnectionHealth => "Daemon connection health",
+        OnboardingStage::Stage1ProviderSetup => "Configure a model provider",
+        OnboardingStage::Stage2FirstWorkspace => "Register your first workspace",
+        OnboardingStage::Stage3PairAndLaunch => "Pair mobile & launch Chief of Staff",
+    }
+}
+
+fn render_stage0_card(onboarding: &OnboardingView, out: &mut String) {
+    out.push_str(r#"<div class="eps-ob-card eps-ob-stage0">"#);
+    let _ = write!(
+        out,
+        r#"<h3>{}</h3><p class="eps-ob-card-desc">{}</p>"#,
+        escape_html(&onboarding.empty_state.title),
+        escape_html(&onboarding.empty_state.subtitle)
+    );
+    if let Some(rec) = &onboarding.offline_recovery {
+        out.push_str(r#"<dl class="eps-ob-meta-grid">"#);
+        let _ = write!(
+            out,
+            r#"<div><dt>Socket</dt><dd><code class="eps-inline-code">{}</code></dd></div>"#,
+            escape_html(&rec.socket_path)
+        );
+        let _ = write!(
+            out,
+            r#"<div><dt>Start locally</dt><dd><code class="eps-inline-code">{}</code></dd></div>"#,
+            escape_html(&rec.cli_hint)
+        );
+        if rec.reconnect_attempt > 0 {
+            let _ = write!(
+                out,
+                r#"<div><dt>Reconnect attempts</dt><dd class="eps-tabular">{}</dd></div>"#,
+                rec.reconnect_attempt
+            );
+        }
+        if let Some(err) = rec.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
+            let _ = write!(
+                out,
+                r#"<div class="eps-ob-meta-full"><dt>Last error</dt><dd class="eps-ob-error-text">{}</dd></div>"#,
+                escape_html(err)
+            );
+        }
+        out.push_str("</dl>");
+    }
+    out.push_str(r#"<div class="eps-ob-actions">"#);
+    out.push_str(
+        r#"<button type="button" class="eps-btn eps-btn-primary" data-action="onboarding-retry-connect">Retry Connection</button>"#,
+    );
+    out.push_str(
+        r#"<button type="button" class="eps-btn eps-btn-ghost" data-action="open-diagnostics">Inspect Diagnostics</button>"#,
+    );
+    out.push_str("</div></div>");
+}
+
+fn render_stage1_provider_card(
+    state: &WebUiState,
+    onboarding: &OnboardingView,
+    in_modal: bool,
+    out: &mut String,
+) {
+    let r = &onboarding.readiness;
+    out.push_str(r#"<div class="eps-ob-card eps-ob-stage1">"#);
+    out.push_str(
+        r#"<h3>Connect a model provider</h3><p class="eps-ob-card-desc">Save a Gemini or OpenAI API key to your local daemon (<code class="eps-inline-code">mode 0600</code>). Keys are sent over your local loopback daemon connection and never stored in browser storage or DOM.</p>"#,
+    );
+
+    // Live readiness badges
+    out.push_str(r#"<div class="eps-ob-readiness-row" role="status">"#);
+    let (gem_cls, gem_lbl) = if r.gemini_configured {
+        ("eps-chip-ok", "Gemini · Ready")
+    } else {
+        ("eps-chip-warn", "Gemini · Missing key")
+    };
+    let (oai_cls, oai_lbl) = if r.openai_configured {
+        ("eps-chip-ok", "OpenAI · Ready")
+    } else {
+        ("eps-chip-subtle", "OpenAI · Missing key")
+    };
+    let _ = write!(
+        out,
+        r#"<span class="eps-chip {gem_cls}">{gem_lbl}</span><span class="eps-chip {oai_cls}">{oai_lbl}</span>"#
+    );
+    if !r.default_model.trim().is_empty() {
+        let _ = write!(
+            out,
+            r#"<span class="eps-chip eps-chip-accent">Default: {}</span>"#,
+            escape_html(&r.default_model)
+        );
+    }
+    if !r.env_file_path.trim().is_empty() {
+        let loaded_lbl = if r.env_file_loaded {
+            "loaded"
+        } else {
+            "not created yet"
+        };
+        let _ = write!(
+            out,
+            r#"<span class="eps-chip eps-chip-subtle" title="{}">daemon.env ({loaded_lbl})</span>"#,
+            escape_html_attr(&r.env_file_path)
+        );
+    }
+    out.push_str("</div>");
+
+    // Live feedback / errors
+    if let Some(status) = r
+        .last_reload_status
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let _ = write!(
+            out,
+            r#"<div class="eps-ob-feedback is-ok" role="status">{}</div>"#,
+            escape_html(status)
+        );
+    }
+    for err_opt in [
+        r.last_reload_error.as_deref(),
+        r.model_auth_error.as_deref(),
+        r.gemini_error.as_deref(),
+        r.openai_error.as_deref(),
+    ] {
+        if let Some(err) = err_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = write!(
+                out,
+                r#"<div class="eps-ob-feedback is-err" role="alert">{}</div>"#,
+                escape_html(err)
+            );
+            break;
+        }
+    }
+
+    let id_prefix = if in_modal { "modal" } else { "inline" };
+    // Provider key entry form (STRICTLY password-masked, autocomplete="off", empty value="")
+    out.push_str(
+        r#"<form class="eps-modal-form eps-ob-form" data-action="onboarding-configure-provider" autocomplete="off">"#,
+    );
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-ob-{id_prefix}-gemini-key"><span>Gemini API Key <em class="eps-muted">(GEMINI_API_KEY)</em></span><input id="eps-ob-{id_prefix}-gemini-key" type="password" name="gemini_api_key" class="eps-input" value="" autocomplete="off" spellcheck="false" placeholder="AIza…" /></label>"#,
+    );
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-ob-{id_prefix}-openai-key"><span>OpenAI API Key <em class="eps-muted">(OPENAI_API_KEY, optional)</em></span><input id="eps-ob-{id_prefix}-openai-key" type="password" name="openai_api_key" class="eps-input" value="" autocomplete="off" spellcheck="false" placeholder="sk-…" /></label>"#,
+    );
+
+    // Default model selector seeded from available_models + FALLBACK_MODELS + readiness.default_model
+    let mut model_choices: BTreeSet<&str> = BTreeSet::new();
+    if !r.default_model.trim().is_empty() {
+        model_choices.insert(r.default_model.trim());
+    }
+    for m in &state.available_models {
+        if !m.trim().is_empty() {
+            model_choices.insert(m.trim());
+        }
+    }
+    for m in FALLBACK_MODELS {
+        model_choices.insert(m);
+    }
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-ob-{id_prefix}-default-model"><span>Default Model</span><select id="eps-ob-{id_prefix}-default-model" name="default_model" class="eps-input">"#,
+    );
+    for m in model_choices {
+        let selected = if m == r.default_model.trim() {
+            " selected"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            r#"<option value="{}"{selected}>{}</option>"#,
+            escape_html_attr(m),
+            escape_html(m)
+        );
+    }
+    out.push_str("</select></label>");
+
+    let busy_attr = if r.reload_in_flight { " disabled" } else { "" };
+    let save_lbl = if r.reload_in_flight {
+        "Verifying…"
+    } else {
+        "Save & Verify"
+    };
+    let reload_lbl = if r.reload_in_flight {
+        "Reloading…"
+    } else {
+        "Reload daemon.env & Re-check"
+    };
+    let _ = write!(
+        out,
+        r#"<div class="eps-ob-actions"><button type="submit" class="eps-btn eps-btn-primary"{busy_attr}>{save_lbl}</button><button type="button" class="eps-btn eps-btn-ghost" data-action="onboarding-reload-config"{busy_attr}>{reload_lbl}</button></div></form>"#
+    );
+    out.push_str("</div>");
+}
+
+fn render_stage2_workspace_card(
+    state: &WebUiState,
+    onboarding: &OnboardingView,
+    in_modal: bool,
+    out: &mut String,
+) {
+    out.push_str(r#"<div class="eps-ob-card eps-ob-stage2">"#);
+    out.push_str(
+        r#"<h3>Register your first project</h3><p class="eps-ob-card-desc">Point epsilon at a local git repository to unlock isolated worktrees, multi-agent swarms, and artifact drawers.</p>"#,
+    );
+    let id_prefix = if in_modal { "modal" } else { "inline" };
+    render_register_project_form_inner(state, false, id_prefix, out);
+
+    if !onboarding.starter_actions.is_empty() {
+        out.push_str(r#"<div class="eps-ob-starters-wrap"><span class="eps-ob-starters-label">Or start right away</span><div class="eps-ob-starters">"#);
+        render_starter_action_buttons(&onboarding.starter_actions, out);
+        out.push_str("</div></div>");
+    }
+    out.push_str("</div>");
+}
+
+fn render_stage3_pair_and_launch_card(
+    _state: &WebUiState,
+    onboarding: &OnboardingView,
+    out: &mut String,
+) {
+    out.push_str(r#"<div class="eps-ob-card eps-ob-stage3">"#);
+    out.push_str(
+        r#"<h3>Pair mobile &amp; launch Chief of Staff</h3><p class="eps-ob-card-desc">Your daemon and workspace are ready. Pair an iPhone or secondary device with a single-use <code class="eps-inline-code">epsilon-pair://v3#</code> QR code, or launch Chief of Staff now.</p>"#,
+    );
+
+    render_pairing_v3_section(&onboarding.pairing, onboarding.device_paired, out);
+
+    out.push_str(r#"<div class="eps-ob-actions eps-ob-stage3-cta">"#);
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-btn eps-btn-primary" data-action="onboarding-launch-cos">{}<span>Launch Chief of Staff</span></button>"#,
+        icons::SPARKLE
+    );
+    out.push_str(
+        r#"<button type="button" class="eps-btn eps-btn-ghost" data-action="open-modal" data-modal="new_swarm">New Swarm</button>"#,
+    );
+    out.push_str("</div></div>");
+}
+
+/// Render the real ISO/IEC 18004 QR v3 pairing section (`PairingV3View`).
+pub(crate) fn render_pairing_v3_section(
+    pairing: &PairingV3View,
+    device_paired: bool,
+    out: &mut String,
+) {
+    out.push_str(r#"<div class="eps-pair-v3">"#);
+
+    if device_paired {
+        out.push_str(
+            r#"<div class="eps-ob-feedback is-ok" role="status">Personal Mesh peer paired and ready.</div>"#,
+        );
+    }
+
+    if let Some(err) = pairing.error.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = write!(
+            out,
+            r#"<div class="eps-ob-feedback is-err" role="alert">{}</div>"#,
+            escape_html(err)
+        );
+    }
+
+    let has_active_session = pairing
+        .session_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    if has_active_session {
+        let sid = pairing.session_id.as_deref().unwrap_or("");
+        let sid_attr = escape_html_attr(sid);
+        let state_lbl = pairing
+            .state
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("pending");
+
+        out.push_str(r#"<div class="eps-pair-v3-active">"#);
+
+        // Real ISO/IEC 18004 SVG QR code from daemon (`mesh.pair.start`)
+        if let Some(svg) = pairing.qr_svg.as_deref().filter(|s| is_safe_qr_svg(s)) {
+            let _ = write!(out, r#"<div class="eps-pair-qr-wrap">{svg}</div>"#);
+        } else {
+            out.push_str(
+                r#"<div class="eps-pair-qr-wrap is-empty"><span class="eps-muted">QR ready on active session</span></div>"#,
+            );
+        }
+
+        out.push_str(r#"<div class="eps-pair-v3-meta">"#);
+        let _ = write!(
+            out,
+            r#"<div class="eps-pair-v3-badges"><span class="eps-chip eps-chip-accent">State: {}</span>"#,
+            escape_html(state_lbl)
+        );
+        if let Some(exp_ms) = pairing.expires_at_ms {
+            if let Some((iso, short)) = format_concise_time(exp_ms) {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-chip eps-chip-subtle">Expires <time datetime="{iso}">{short} UTC</time></span>"#
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-chip eps-chip-subtle eps-tabular">Expires @{exp_ms}ms</span>"#
+                );
+            }
+        }
+        out.push_str("</div>");
+
+        if let Some(sas) = pairing.sas_code.as_deref().filter(|s| !s.trim().is_empty()) {
+            let _ = write!(
+                out,
+                r#"<div class="eps-pair-sas"><span class="eps-muted">Confirm 6-digit code on mobile:</span><strong class="eps-pair-sas-code eps-tabular">{}</strong></div>"#,
+                escape_html(sas)
+            );
+        }
+
+        out.push_str(r#"<div class="eps-pair-v3-actions">"#);
+        if let Some(uri) = pairing
+            .pairing_uri
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let _ = write!(
+                out,
+                r#"<button type="button" class="eps-btn eps-btn-secondary eps-btn-sm" data-action="copy-text" data-copy-target="pairing" data-copy-text="{}">{}<span>Copy Pairing Link</span></button>"#,
+                escape_html_attr(uri),
+                icons::COPY
+            );
+        }
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-sm" data-action="onboarding-poll-pair-v3" data-session-id="{sid_attr}">Check Status</button>"#
+        );
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-sm" data-action="onboarding-cancel-pair-v3" data-session-id="{sid_attr}">Cancel Pairing</button>"#
+        );
+        out.push_str("</div></div></div>");
+    } else {
+        let busy_attr = if pairing.in_flight { " disabled" } else { "" };
+        let gen_lbl = if pairing.in_flight {
+            "Generating Pairing QR…"
+        } else {
+            "Generate Pairing QR"
+        };
+        let _ = write!(
+            out,
+            r#"<div class="eps-pair-v3-idle"><p class="eps-muted">Generate a single-use, short-lived <code class="eps-inline-code">epsilon-pair://v3#</code> QR code to scan with Epsilon iOS or another trusted device.</p><button type="button" class="eps-btn eps-btn-secondary" data-action="onboarding-start-pair-v3"{busy_attr}>{gen_lbl}</button></div>"#
+        );
+    }
+
+    out.push_str("</div>");
+}
+
+fn render_register_project_form_inner(
+    state: &WebUiState,
+    show_cancel: bool,
+    id_prefix: &str,
+    out: &mut String,
+) {
+    let default_repo = state
+        .session_meta
+        .as_ref()
+        .map(|m| m.workspace_path.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    out.push_str(r#"<form class="eps-modal-form eps-ob-form" data-action="onboarding-register-project" tabindex="0">"#);
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-proj-{id_prefix}-slug"><span>Project Slug</span><input id="eps-proj-{id_prefix}-slug" type="text" name="slug" class="eps-input" placeholder="e.g. epsilon" autocomplete="off" required /></label>"#,
+    );
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-proj-{id_prefix}-repo"><span>Repository Path</span><input id="eps-proj-{id_prefix}-repo" type="text" name="repo_path" class="eps-input" value="{}" placeholder="/path/to/local/git/repo" autocomplete="off" required /></label>"#,
+        escape_html_attr(default_repo)
+    );
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-proj-{id_prefix}-title"><span>Display Title <em class="eps-muted">(optional)</em></span><input id="eps-proj-{id_prefix}-title" type="text" name="title" class="eps-input" placeholder="e.g. Epsilon Core" autocomplete="off" /></label>"#,
+    );
+    out.push_str(r#"<div class="eps-modal-actions">"#);
+    if show_cancel {
+        out.push_str(
+            r#"<button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button>"#,
+        );
+    }
+    out.push_str(r#"<button type="submit" class="eps-btn eps-btn-primary">Register Project</button></div></form>"#);
+}
+
+/// Render starter action buttons from `OnboardingView::starter_actions` or `EmptyStateView::actions`.
+pub(crate) fn render_starter_action_buttons(actions: &[StarterAction], out: &mut String) {
+    for act in actions {
+        let cls = if act.primary {
+            "eps-btn eps-btn-primary eps-btn-sm"
+        } else {
+            "eps-btn eps-btn-secondary eps-btn-sm"
+        };
+        let label = escape_html(&act.label);
+        let desc_attr = escape_html_attr(&act.description);
+        match act.id.as_str() {
+            "reconnect_daemon" | "start_local_daemon" => {
+                let _ = write!(
+                    out,
+                    r#"<button type="button" class="{cls}" data-action="onboarding-retry-connect" title="{desc_attr}">{label}</button>"#
+                );
+            }
+            "configure_provider" => {
+                let _ = write!(
+                    out,
+                    r#"<button type="button" class="{cls}" data-action="onboarding-reopen" title="{desc_attr}">{label}</button>"#
+                );
+            }
+            "reload_daemon_config" => {
+                let _ = write!(
+                    out,
+                    r#"<button type="button" class="{cls}" data-action="onboarding-reload-config" title="{desc_attr}">{label}</button>"#
+                );
+            }
+            "register_project" => {
+                let _ = write!(
+                    out,
+                    r#"<button type="button" class="{cls}" data-action="open-modal" data-modal="register_project" title="{desc_attr}">{label}</button>"#
+                );
+            }
+            "pair_mobile_v3" | "scan_qr_v3" | "paste_pair_uri" => {
+                let _ = write!(
+                    out,
+                    r#"<button type="button" class="{cls}" data-action="open-modal" data-modal="pair_mobile" title="{desc_attr}">{label}</button>"#
+                );
+            }
+            _ => {
+                if let Some(prompt) = act.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let _ = write!(
+                        out,
+                        r#"<button type="button" class="{cls}" data-action="onboarding-launch-cos" data-prompt="{}" title="{desc_attr}">{label}</button>"#,
+                        escape_html_attr(prompt)
+                    );
+                } else {
+                    let _ = write!(
+                        out,
+                        r#"<button type="button" class="{cls}" data-action="onboarding-launch-cos" title="{desc_attr}">{label}</button>"#
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Render the canonical calm empty state for Inbox (NEVER false-green `"All clear"` when
+/// `!onboarding.healthy` or `!onboarding.ready_for_turns`!).
+pub(crate) fn render_canonical_inbox_empty_state(
+    state: &WebUiState,
+    onboarding: &OnboardingView,
+    out: &mut String,
+) {
+    let es = &onboarding.empty_state;
+    match es.kind {
+        EmptyStateKind::InboxAllClear => {
+            let active_agents = state.total_active_agents_count();
+            let title = match active_agents {
+                0 => "All clear — 0 agents active".to_owned(),
+                1 => "All clear — 1 agent active".to_owned(),
+                n => format!("All clear — {n} agents active"),
+            };
+            let snoozed = state.inbox_projection.counts.snoozed;
+            let snoozed_html = if snoozed > 0 {
+                format!(
+                    r#"<p class="eps-empty-snoozed eps-tabular">{snoozed} snoozed (wake-on-activity enabled)</p>"#
+                )
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                out,
+                r#"<div class="eps-empty eps-inbox-empty is-healthy"><span class="eps-empty-ico">{}</span><p class="eps-empty-title">{}</p>{snoozed_html}<p class="eps-empty-desc">Approvals, blocking Questions, and Alerts across your Personal Mesh land here when human judgment is needed.</p>"#,
+                icons::INBOX,
+                escape_html(&title)
+            );
+            if let Some(meta) = es.secondary_meta.as_deref().filter(|s| !s.is_empty()) {
+                let _ = write!(
+                    out,
+                    r#"<p class="eps-empty-meta">{}</p>"#,
+                    escape_html(meta)
+                );
+            }
+            out.push_str("</div>");
+        }
+        other => {
+            let tone_cls = match other {
+                EmptyStateKind::DaemonOffline => "is-offline",
+                EmptyStateKind::ProviderNotConfigured => "is-warn",
+                _ => "is-dayone",
+            };
+            let _ = write!(
+                out,
+                r#"<div class="eps-empty eps-inbox-empty {tone_cls}"><span class="eps-empty-ico">{}</span><p class="eps-empty-title">{}</p><p class="eps-empty-desc">{}</p>"#,
+                icons::INBOX,
+                escape_html(&es.title),
+                escape_html(&es.subtitle)
+            );
+            if let Some(meta) = es.secondary_meta.as_deref().filter(|s| !s.is_empty()) {
+                let _ = write!(
+                    out,
+                    r#"<p class="eps-empty-meta">{}</p>"#,
+                    escape_html(meta)
+                );
+            }
+            if !es.actions.is_empty() {
+                out.push_str(r#"<div class="eps-empty-cta-row">"#);
+                render_starter_action_buttons(&es.actions, out);
+                out.push_str("</div>");
+            }
+            out.push_str("</div>");
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Modals: Onboarding, RegisterProject, Upgraded PairMobile v3
+// -----------------------------------------------------------------------------
+
+pub(crate) fn render_onboarding_modal(
+    state: &WebUiState,
+    onboarding: &OnboardingView,
+    out: &mut String,
+) {
+    let modal_kind = state.active_modal_slug();
+    let _ = write!(
+        out,
+        r#"<div class="eps-modal-backdrop" data-action="close-modal" data-modal-kind="{modal_kind}"><div class="eps-modal eps-modal-wide eps-ob-modal" role="dialog" aria-modal="true" aria-labelledby="eps-modal-title-onboarding" data-modal-kind="{modal_kind}" data-stop-propagation="true">"#
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-modal-head"><h3 id="eps-modal-title-onboarding">Setup Guide</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
+        icons::CLOSE
+    );
+    out.push_str(r#"<div class="eps-modal-body" tabindex="0">"#);
+    render_onboarding_panel(state, onboarding, true, out);
+    out.push_str("</div></div></div>");
+}
+
+pub(crate) fn render_register_project_modal(
+    state: &WebUiState,
+    _onboarding: &OnboardingView,
+    out: &mut String,
+) {
+    let modal_kind = state.active_modal_slug();
+    let _ = write!(
+        out,
+        r#"<div class="eps-modal-backdrop" data-action="close-modal" data-modal-kind="{modal_kind}"><div class="eps-modal" role="dialog" aria-modal="true" aria-labelledby="eps-modal-title-register-project" data-modal-kind="{modal_kind}" data-stop-propagation="true">"#
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-modal-head"><h3 id="eps-modal-title-register-project">Register Project</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
+        icons::CLOSE
+    );
+    render_register_project_form_inner(state, true, "modal", out);
+    out.push_str("</div></div>");
+}
+
+pub(crate) fn render_pair_mobile_v3_modal(
+    state: &WebUiState,
+    onboarding: &OnboardingView,
+    out: &mut String,
+) {
+    let modal_kind = state.active_modal_slug();
+    let _ = write!(
+        out,
+        r#"<div class="eps-modal-backdrop" data-action="close-modal" data-modal-kind="{modal_kind}"><div class="eps-modal eps-modal-wide" role="dialog" aria-modal="true" aria-labelledby="eps-modal-title-pair-mobile" data-modal-kind="{modal_kind}" data-stop-propagation="true">"#
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-modal-head"><h3 id="eps-modal-title-pair-mobile">Pair Mobile Device</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
+        icons::CLOSE
+    );
+    out.push_str(r#"<div class="eps-modal-body" tabindex="0">"#);
+
+    render_pairing_v3_section(&onboarding.pairing, onboarding.device_paired, out);
+
+    if let Some(pair) = &state.rendezvous_pairing {
+        let short_hash = &pair.swarm_id_hash[..pair.swarm_id_hash.len().min(16)];
+        let _ = write!(
+            out,
+            r#"<div class="eps-pair-status"><div class="eps-pair-status-meta"><span class="eps-zk-badge"><span class="eps-dot"></span>Zero-Knowledge Rendezvous</span><div class="eps-pair-row"><strong>Swarm:</strong> <span>{}</span></div><div class="eps-pair-row"><strong>Target Peer:</strong> <span>{}</span></div><div class="eps-pair-row"><strong>Routing Hash:</strong> <code>{}…</code></div><button type="button" class="eps-btn eps-btn-ghost eps-btn-sm" data-action="disconnect-rendezvous">Clear Session</button></div></div>"#,
+            escape_html(pair.swarm_id.as_str()),
+            escape_html(pair.target_peer_id.as_str()),
+            escape_html(short_hash),
+        );
+    }
+
+    out.push_str(r#"<div class="eps-modal-actions eps-pair-v3-footer">"#);
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-btn eps-btn-primary" data-action="onboarding-launch-cos">{}<span>Launch Chief of Staff</span></button>"#,
+        icons::SPARKLE
+    );
+    out.push_str(
+        r#"<button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Done</button>"#,
+    );
+    out.push_str("</div></div></div></div>");
+}
+
+#[cfg(test)]
+mod tests {
+    use epsilon_proto::{RpcId, RpcResponse, ServerFrame};
+    use epsilon_ui_model::{
+        ConnectionStatus, DaemonInfoSnapshot, SurfaceCapabilities, UiEffect, UiIntent, UiModel,
+        UiWireInput,
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn stage0_offline_renders_recovery_card_and_never_all_clear() {
+        let mut model = UiModel::new(SurfaceCapabilities::web(), 1_700_000_000_000);
+        let _ = model.apply_wire(UiWireInput::ConnectionChanged {
+            peer_id: None,
+            status: ConnectionStatus::Disconnected {
+                reason: "socket closed".to_owned(),
+            },
+        });
+        let ob = model.onboarding_view();
+        assert_eq!(ob.stage, OnboardingStage::Stage0ConnectionHealth);
+        assert!(!ob.healthy);
+
+        let mut panel = String::new();
+        render_onboarding_panel(model.state(), &ob, false, &mut panel);
+        assert!(panel.contains("Daemon offline"));
+        assert!(panel.contains("epsilon daemon"));
+        assert!(panel.contains("Retry Connection"));
+        assert!(!panel.contains("All clear"));
+        assert!(!panel.contains("style="));
+
+        let mut inbox_empty = String::new();
+        render_canonical_inbox_empty_state(model.state(), &ob, &mut inbox_empty);
+        assert!(inbox_empty.contains("Daemon offline"));
+        assert!(!inbox_empty.contains("All clear"));
+        assert!(!inbox_empty.contains("style="));
+    }
+
+    #[test]
+    fn stage1_provider_form_masks_keys_never_leaks_secrets_and_shows_readiness() {
+        let mut model = UiModel::new(SurfaceCapabilities::web(), 1_700_000_000_000);
+        model.state_mut().connection = ConnectionStatus::Connected;
+        model.state_mut().daemon_info = Some(DaemonInfoSnapshot {
+            default_model: "gemini-2.5-pro".to_owned(),
+            model_configured: false,
+            model_auth_error: Some("missing GEMINI_API_KEY".to_owned()),
+            env_file_path: "/Users/dev/.epsilon/daemon.env".to_owned(),
+            ..DaemonInfoSnapshot::default()
+        });
+
+        let secret_key = "AIzaSySuperSecretKeyValue123456";
+        let _ = model.dispatch(UiIntent::ConfigureProviderKeys {
+            gemini_api_key: Some(secret_key.to_owned()),
+            openai_api_key: None,
+            default_model: Some("gemini-2.5-pro".to_owned()),
+        });
+
+        let ob = model.onboarding_view();
+        assert_eq!(ob.stage, OnboardingStage::Stage1ProviderSetup);
+
+        let mut html = String::new();
+        render_onboarding_panel(model.state(), &ob, false, &mut html);
+        assert!(html.contains(r#"type="password" name="gemini_api_key""#));
+        assert!(html.contains(r#"type="password" name="openai_api_key""#));
+        assert!(html.contains(r#"autocomplete="off""#));
+        assert!(html.contains("Gemini · Missing key"));
+        assert!(html.contains("Save &amp; Verify") || html.contains("Verifying…"));
+        assert!(html.contains("Reloading…") || html.contains("Reload daemon.env &amp; Re-check"));
+        assert!(
+            !html.contains(secret_key),
+            "secret API key MUST NEVER appear in DOM"
+        );
+        assert!(!html.contains("style="));
+    }
+
+    #[test]
+    fn stage2_register_project_form_and_starter_chips() {
+        let mut model = UiModel::new(SurfaceCapabilities::web(), 1_700_000_000_000);
+        model.state_mut().connection = ConnectionStatus::Connected;
+        model.state_mut().daemon_info = Some(DaemonInfoSnapshot {
+            default_model: "gemini-2.5-pro".to_owned(),
+            model_configured: true,
+            projects_count: 0,
+            ..DaemonInfoSnapshot::default()
+        });
+
+        let ob = model.onboarding_view();
+        assert_eq!(ob.stage, OnboardingStage::Stage2FirstWorkspace);
+
+        let mut html = String::new();
+        render_onboarding_panel(model.state(), &ob, false, &mut html);
+        assert!(html.contains(r#"data-action="onboarding-register-project""#));
+        assert!(html.contains(r#"name="slug""#));
+        assert!(html.contains(r#"name="repo_path""#));
+        assert!(html.contains("Register Project"));
+        assert!(html.contains("Meet Chief of Staff"));
+        assert!(!html.contains("style="));
+    }
+
+    #[test]
+    fn stage3_and_pair_mobile_modal_render_real_iso_svg_qr_and_retire_legacy_swarmkey_jargon() {
+        let mut model = UiModel::new(SurfaceCapabilities::web(), 1_700_000_000_000);
+        model.state_mut().connection = ConnectionStatus::Connected;
+        model.state_mut().daemon_info = Some(DaemonInfoSnapshot {
+            default_model: "gemini-2.5-pro".to_owned(),
+            model_configured: true,
+            projects_count: 1,
+            ..DaemonInfoSnapshot::default()
+        });
+
+        let upd = model.dispatch(UiIntent::StartMobilePairingV3 {
+            label: Some("WebUI".to_owned()),
+            include_qr_svg: true,
+            include_qr_utf8: false,
+        });
+        let rpc_id = upd
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                UiEffect::RpcCall { id, method, .. } if method == "mesh.pair.start" => Some(*id),
+                _ => None,
+            })
+            .expect("mesh.pair.start rpc");
+
+        let real_qr =
+            epsilon_proto::qr::QrCode::encode_auto(b"epsilon-pair://v3#s=sess-pair-1&k=deadbeef")
+                .expect("qr")
+                .to_svg(2);
+
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Response(RpcResponse::ok(
+                RpcId::Number(rpc_id),
+                json!({
+                    "session_id": "sess-pair-1",
+                    "pairing_uri": "epsilon-pair://v3#s=sess-pair-1&k=deadbeef",
+                    "qr_svg": real_qr,
+                    "host_peer_id": "peer-mac",
+                    "expires_at_ms": 1_700_000_300_000u64,
+                    "state": "pending"
+                }),
+            )),
+        });
+
+        let ob = model.onboarding_view();
+        assert_eq!(ob.stage, OnboardingStage::Stage3PairAndLaunch);
+        assert!(ob.pairing.qr_svg.is_some());
+
+        let mut modal_html = String::new();
+        render_pair_mobile_v3_modal(model.state(), &ob, &mut modal_html);
+        assert!(modal_html.contains(r#"<svg class="eps-pair-qr""#));
+        assert!(modal_html.contains("Copy Pairing Link"));
+        assert!(modal_html.contains(r#"data-action="onboarding-poll-pair-v3""#));
+        assert!(modal_html.contains(r#"data-action="onboarding-cancel-pair-v3""#));
+        assert!(modal_html.contains("Launch Chief of Staff"));
+        assert!(!modal_html.contains("SwarmKey (64 lowercase hex)"));
+        assert!(!modal_html.contains("style="));
+    }
+
+    #[test]
+    fn qr_svg_validator_rejects_xss_and_inline_styles() {
+        let valid = epsilon_proto::qr::QrCode::encode_auto(b"epsilon-pair://v3#test")
+            .unwrap()
+            .to_svg(2);
+        assert!(is_safe_qr_svg(&valid));
+
+        for bad in [
+            "<svg><script>alert(1)</script></svg>",
+            "<svg onload=\"alert(1)\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg onload = \"alert(1)\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg style=\"color:red\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg style = \"color:red\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg autofocus onfocus=\"alert(1)\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg tabindex=\"0\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg><foreignObject><div>xss</div></foreignObject></svg>",
+            "<svg><image href=\"https://evil.example/x.png\"/></svg>",
+            "<svg><use xlink:href=\"#x\"/></svg>",
+            "<svg><animate attributeName=\"x\"/></svg>",
+            "<svg><style>rect{fill:red}</style></svg>",
+            "<svg><!-- comment --><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg><![CDATA[x]]><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\"/></svg><svg viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg viewBox=\"0 0 10 10\"><svg viewBox=\"0 0 1 1\"></svg></svg>",
+            "<svg class=\"url(javascript:alert(1))\"><rect width=\"1\" height=\"1\"/></svg>",
+            "<svg><rect width=\"1\" height=\"1\"></rect></svg>",
+        ] {
+            assert!(
+                !is_safe_qr_svg(bad),
+                "expected malicious/invalid SVG to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn onboarding_form_ids_do_not_collide_between_inline_and_modal() {
+        let mut model = UiModel::new(SurfaceCapabilities::web(), 1_700_000_000_000);
+        model.state_mut().connection = ConnectionStatus::Connected;
+        model.state_mut().daemon_info = Some(DaemonInfoSnapshot {
+            default_model: "gemini-2.5-pro".to_owned(),
+            model_configured: false,
+            ..DaemonInfoSnapshot::default()
+        });
+        let ob = model.onboarding_view();
+        let mut inline_html = String::new();
+        let mut modal_html = String::new();
+        render_onboarding_panel(model.state(), &ob, false, &mut inline_html);
+        render_onboarding_panel(model.state(), &ob, true, &mut modal_html);
+
+        assert!(inline_html.contains(r#"id="eps-ob-inline-gemini-key""#));
+        assert!(modal_html.contains(r#"id="eps-ob-modal-gemini-key""#));
+        assert!(!inline_html.contains(r#"id="eps-ob-modal-gemini-key""#));
+        assert!(!modal_html.contains(r#"id="eps-ob-inline-gemini-key""#));
+    }
+}

@@ -35,6 +35,10 @@ final class CompanionStore {
     private(set) var composerView: ComposerViewDTO?
     private(set) var diagnosticsView: DiagnosticsViewDTO?
     private(set) var voiceBar: VoiceBarViewDTO?
+    private(set) var iuiView: IuiViewDTO?
+    private(set) var onboardingView: OnboardingViewDTO?
+    var pendingDeepLinkPairingURI: String?
+    private(set) var lastPairingSasCode: String?
 
     // MARK: - Projected Views & Swarm Tree Cache
 
@@ -258,6 +262,9 @@ final class CompanionStore {
         self.connectionManager = MeshConnectionManager(keychain: keychain, isPreviewMode: isPreviewMode)
         self.chatThreads = ChatThreadStore()
         bindConnectionCallbacks()
+        syncPairedPeersToUiModel(connectionManager.knownPeers, clearGatewayNodesWhenEmpty: true)
+        syncAggregateConnectionToUiModel()
+        self.iuiView = try? self.uiModel?.readIui()
     }
 
     private func bindConnectionCallbacks() {
@@ -292,6 +299,8 @@ final class CompanionStore {
             if activeChatTarget == nil, let peerId = activeNodePeerId {
                 activeChatTarget = .chiefOfStaff(nodePeerId: peerId)
             }
+            syncPairedPeersToUiModel(connectionManager.knownPeers, clearGatewayNodesWhenEmpty: !isPaired)
+            syncAggregateConnectionToUiModel()
             if isPaired {
                 await resumeAndHydrateActiveNode()
             }
@@ -343,28 +352,393 @@ final class CompanionStore {
         if dirty.contains(.voiceBar), let v = try? uiModel.readVoiceBar() {
             voiceBar = v
         }
+        if dirty.contains(.iui), let v = try? uiModel.readIui() {
+            iuiView = v
+        }
+        if dirty.contains(.onboarding), let v = try? uiModel.readOnboarding() {
+            onboardingView = v
+        }
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
         connectionManager.handleScenePhase(phase)
     }
 
-    // MARK: - Pairing & Unpairing (`epsilon-pair://v2#...`)
+    // MARK: - Thin IUI & Onboarding Helpers (ADR 0025, ADR 0026)
 
-    func pair(withURI rawURI: String) async throws {
+    func iuiBlocks(forMessageId messageId: String) -> [IuiBlockViewDTO] {
+        guard let view = iuiView else { return [] }
+        return view.blocks.filter { !$0.streaming && $0.messageId == messageId }
+    }
+
+    var streamingIuiBlocks: [IuiBlockViewDTO] {
+        guard let view = iuiView else { return [] }
+        return view.blocks.filter(\.streaming)
+    }
+
+    func iuiBlocksForSwarm(_ swarm: PulseSwarmView) -> [IuiBlockViewDTO] {
+        guard let view = iuiView, !view.blocks.isEmpty else { return [] }
+        let nodeId = swarm.nodePeerId ?? effectiveActiveNodePeerId ?? "local"
+        let sessionIds = Set(
+            swarmTree(nodePeerId: nodeId, swarmId: swarm.swarmId)
+                .flatMap { $0.flattened() }
+                .map(\.sessionId)
+        )
+        if let activeSid = view.sessionId, sessionIds.contains(activeSid) {
+            return view.blocks
+        }
+        return []
+    }
+
+    var iuiInteractionCallbacks: IuiInteractionCallbacks {
+        IuiInteractionCallbacks(
+            onSetState: { [weak self] blockId, key, value in
+                guard let self else { return }
+                self.dispatchUiModelIntent(.object([
+                    "intent": .string("iui_set_state"),
+                    "block_id": .string(blockId),
+                    "key": .string(key),
+                    "value": value,
+                ]))
+            },
+            onDispatchEvent: { [weak self] blockId, handlerName, arg in
+                guard let self else { return }
+                var obj: [String: JSONValue] = [
+                    "intent": .string("iui_dispatch_event"),
+                    "block_id": .string(blockId),
+                    "handler_name": .string(handlerName),
+                ]
+                if let arg { obj["arg"] = arg }
+                self.dispatchUiModelIntent(.object(obj))
+            },
+            onSetHtmlSandboxOptIn: { [weak self] blockId, optedIn in
+                guard let self else { return }
+                self.dispatchUiModelIntent(.object([
+                    "intent": .string("iui_set_html_sandbox_opt_in"),
+                    "block_id": .string(blockId),
+                    "opted_in": .bool(optedIn),
+                ]))
+            },
+            onOpenFile: { [weak self] path, line in
+                guard let self else { return }
+                var source: [String: JSONValue] = [
+                    "kind": .string("workspace_file"),
+                    "path": .string(path),
+                ]
+                if let line, line > 0 { source["line_anchor"] = .uint(UInt64(line)) }
+                self.dispatchUiModelIntent(.object([
+                    "intent": .string("open_artifact_source"),
+                    "source": .object(source),
+                ]))
+            }
+        )
+    }
+
+    var onboardingCallbacks: OnboardingCallbacks {
+        OnboardingCallbacks(
+            onReconnect: { [weak self] in
+                guard let self else { return }
+                Task { await self.requestRefresh() }
+            },
+            onOpenPairDevice: { [weak self] in
+                guard let self else { return }
+                self.isConnectionSheetPresented = true
+            },
+            onLaunchChiefOfStaff: { [weak self] _ in
+                guard let self else { return }
+                self.selectedTab = .cos
+            },
+            onDismissOnboarding: { [weak self] in
+                guard let self else { return }
+                self.dispatchUiModelIntent(.object(["intent": .string("dismiss_onboarding")]))
+            }
+        )
+    }
+
+    private func dispatchUiModelIntent(_ intent: JSONValue) {
+        guard let uiModel, let upd = try? uiModel.dispatchIntent(intent) else { return }
+        pullUiModelSections(upd.dirty)
+        let asyncEffects = applyImmediateUiEffects(upd.effects)
+        if !asyncEffects.isEmpty {
+            Task { @MainActor [weak self] in
+                await self?.executeUiEffects(asyncEffects, depth: 0)
+            }
+        }
+    }
+
+    /// Handles synchronous platform effects immediately (clipboard copy, haptics) and returns
+    /// remaining async effects (such as `rpc_call`) for background execution.
+    private func applyImmediateUiEffects(_ effects: [UiEffectDTO]) -> [UiEffectDTO] {
+        var remaining: [UiEffectDTO] = []
+        for effect in effects {
+            switch effect.effect {
+            case "copy_to_clipboard":
+                if let text = effect.text {
+                    PlatformClipboard.copy(text)
+                    statusNotice = "Copied to clipboard"
+                    selectionTick += 1
+                }
+            case "haptic_feedback":
+                selectionTick += 1
+            case "rpc_call":
+                remaining.append(effect)
+            default:
+                break
+            }
+        }
+        return remaining
+    }
+
+    private func executeUiEffects(_ effects: [UiEffectDTO], depth: Int) async {
+        guard depth < 4, !effects.isEmpty else { return }
+        for effect in effects {
+            switch effect.effect {
+            case "copy_to_clipboard":
+                if let text = effect.text {
+                    PlatformClipboard.copy(text)
+                    statusNotice = "Copied to clipboard"
+                    selectionTick += 1
+                }
+            case "haptic_feedback":
+                selectionTick += 1
+            case "rpc_call":
+                guard !isPreviewMode,
+                      let reqId = effect.id,
+                      let method = effect.method
+                else {
+                    continue
+                }
+                let params = effect.params ?? .object([:])
+                let timeoutMs = effect.timeoutMs ?? 15_000
+                guard let peerId = effect.targetPeer ?? effectiveActiveNodePeerId, !peerId.isEmpty else {
+                    if let uiModel,
+                       let upd = try? uiModel.applyWire(.object([
+                           "input": .string("rpc_transport_error"),
+                           "id": .uint(reqId),
+                           "code": .int(-32000),
+                           "message": .string("No paired mesh peer available."),
+                       ])) {
+                        pullUiModelSections(upd.dirty)
+                    }
+                    continue
+                }
+                do {
+                    let result = try await connectionManager.rpcCall(
+                        peerId: peerId,
+                        method: method,
+                        params: params,
+                        timeoutMs: timeoutMs
+                    )
+                    if let uiModel,
+                       let upd = try? uiModel.applyWire(.object([
+                           "input": .string("server_frame"),
+                           "frame": .object([
+                               "frame": .string("response"),
+                               "id": .uint(reqId),
+                               "result": result,
+                           ]),
+                       ])) {
+                        pullUiModelSections(upd.dirty)
+                        if !upd.effects.isEmpty {
+                            await executeUiEffects(upd.effects, depth: depth + 1)
+                        }
+                    }
+                } catch {
+                    if let uiModel,
+                       let upd = try? uiModel.applyWire(.object([
+                           "input": .string("rpc_transport_error"),
+                           "id": .uint(reqId),
+                           "code": .int(-32000),
+                           "message": .string(error.localizedDescription),
+                       ])) {
+                        pullUiModelSections(upd.dirty)
+                    }
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    // MARK: - Rust UiModel Aggregate Connectivity & Paired Peer Sync (ADR 0025)
+
+    private static func normalizeTrustTierForUiModel(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "owner_device", "owner_node", "trusted_mesh_host":
+            return "owner_device"
+        case "dev_server":
+            return "dev_server"
+        case "ephemeral_vm":
+            return "ephemeral_vm"
+        default:
+            return "owner_device"
+        }
+    }
+
+    private func buildMeshListPayload(from peers: [MeshPeerSummary]) -> JSONValue {
+        let records: [JSONValue] = peers.map { peer in
+            let tier = Self.normalizeTrustTierForUiModel(peer.trustTier)
+            let isRevoked = connectionManager.status(for: peer.peerId).isRevoked
+            var rec: [String: JSONValue] = [
+                "peer_id": .string(peer.peerId),
+                "label": .string(peer.label),
+                "trust_tier": .string(tier),
+                "can_enroll_ephemeral": .bool(false),
+                "cert": .object([
+                    "claims": .object([
+                        "cert_id": .string("keychain-\(peer.peerId)"),
+                        "peer_id": .string(peer.peerId),
+                        "label": .string(peer.label),
+                        "trust_tier": .string(tier),
+                        "issued_at_ms": .uint(peer.endpointEpochMs),
+                        "expires_at_ms": .uint(peer.certExpiresAtMs),
+                    ]),
+                    "issuer_public_key_hex": .string(""),
+                    "signature_hex": .string(""),
+                ]),
+                "direct_addrs": .array(peer.directAddrs.map { .string($0) }),
+                "revoked": .bool(isRevoked),
+                "paired_at_ms": .uint(peer.endpointEpochMs),
+            ]
+            if let relay = peer.relayUrl, !relay.isEmpty {
+                rec["relay_url"] = .string(relay)
+            }
+            return .object(rec)
+        }
+        return .object(["peers": .array(records)])
+    }
+
+    /// Feeds the current paired peer directory into Rust `UiModel` via `mesh.list` (and clears
+    /// stale `mesh_nodes` on unpair) so `onboardingView.devicePaired` is always authoritative.
+    private func syncPairedPeersToUiModel(
+        _ peers: [MeshPeerSummary],
+        clearGatewayNodesWhenEmpty: Bool = false
+    ) {
+        guard let uiModel else { return }
+        guard let reqUpd = try? uiModel.dispatchUiEvent(.object([
+            "type": .string("refresh_gateway"),
+            "refresh_remote": .bool(false),
+        ])) else {
+            return
+        }
+        var dirty = reqUpd.dirty
+        if let meshListReqId = reqUpd.effects.first(where: { $0.effect == "rpc_call" && $0.method == "mesh.list" })?.id {
+            if let upd = try? uiModel.applyWire(.object([
+                "input": .string("server_frame"),
+                "frame": .object([
+                    "frame": .string("response"),
+                    "id": .uint(meshListReqId),
+                    "result": buildMeshListPayload(from: peers),
+                ]),
+            ])) {
+                dirty.formUnion(upd.dirty)
+            }
+        }
+        if clearGatewayNodesWhenEmpty && peers.isEmpty,
+           let gwReqId = reqUpd.effects.first(where: { $0.effect == "rpc_call" && $0.method == "mesh.gateway.snapshot" })?.id {
+            let localPeerId = ownerIdentity?.peerId ?? "local"
+            if let upd = try? uiModel.applyWire(.object([
+                "input": .string("server_frame"),
+                "frame": .object([
+                    "frame": .string("response"),
+                    "id": .uint(gwReqId),
+                    "result": .object([
+                        "local_peer_id": .string(localPeerId),
+                        "nodes": .array([]),
+                    ]),
+                ]),
+            ])) {
+                dirty.formUnion(upd.dirty)
+            }
+        }
+        pullUiModelSections(dirty.union(.onboarding))
+    }
+
+    /// Syncs aggregate iOS mesh connectivity into Rust `UiModel` with `peer_id` omitted so
+    /// `state.connection` and `onboardingView.healthy` / `emptyState` stay exact.
+    private func syncAggregateConnectionToUiModel() {
+        guard let uiModel else { return }
+        let statusObj: JSONValue
+        if !isPaired {
+            statusObj = .object([
+                "state": .string("disconnected"),
+                "reason": .string("device not paired"),
+            ])
+        } else {
+            let peerStatuses = connectionManager.knownPeers.map { connectionManager.status(for: $0.peerId) }
+            let hasLivePeer = peerStatuses.contains(where: \.isLiveQuic)
+                || connectionManager.nodeStatuses.values.contains(where: \.isLiveQuic)
+            let hasDialingPeer = peerStatuses.contains(where: \.isDialing)
+                || connectionManager.nodeStatuses.values.contains(where: \.isDialing)
+            if hasLivePeer {
+                statusObj = .object(["state": .string("connected")])
+            } else if hasDialingPeer {
+                statusObj = .object(["state": .string("connecting")])
+            } else {
+                let reason: String
+                switch activeNodeStatus {
+                case .revoked(let detail):
+                    reason = detail ?? "device certificate revoked"
+                case .offlineNote:
+                    reason = "paired mesh node asleep (offline note mode)"
+                default:
+                    reason = connectionManager.lastError ?? "paired mesh node offline"
+                }
+                statusObj = .object([
+                    "state": .string("disconnected"),
+                    "reason": .string(reason),
+                ])
+            }
+        }
+
+        if let upd = try? uiModel.applyWire(.object([
+            "input": .string("connection_changed"),
+            "status": statusObj,
+        ])) {
+            pullUiModelSections(upd.dirty.union(.onboarding))
+        } else {
+            pullUiModelSections([.onboarding])
+        }
+    }
+
+    // MARK: - Pairing & Unpairing (`epsilon-pair://v3#...` primary, `v2#...` offline fallback)
+
+    func handleIncomingPairingURL(_ url: URL) {
+        let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.hasPrefix("epsilon-pair://v3#") || raw.hasPrefix("epsilon-pair://v2#") else {
+            return
+        }
+        pendingDeepLinkPairingURI = raw
+        isConnectionSheetPresented = true
+    }
+
+    func previewPairingURI(_ rawURI: String) async throws -> MeshConnectionManager.PairingPreview {
+        try await connectionManager.previewPairingURI(rawURI)
+    }
+
+    @discardableResult
+    func pair(withURI rawURI: String, deviceLabel: String? = nil) async throws -> String? {
         errorBanner = nil
         statusNotice = nil
-        let summary = try await connectionManager.pair(withURI: rawURI)
+        let (summary, sasCode) = try await connectionManager.pair(withURI: rawURI, deviceLabel: deviceLabel)
+        lastPairingSasCode = sasCode
         activeNodePeerId = summary.knownPeers.first?.peerId
         if let peerId = activeNodePeerId {
             activeChatTarget = .chiefOfStaff(nodePeerId: peerId)
         }
+        syncPairedPeersToUiModel(summary.knownPeers)
+        syncAggregateConnectionToUiModel()
         selectionTick += 1
         await resumeAndHydrateActiveNode()
+        syncAggregateConnectionToUiModel()
+        pullUiModelSections([.onboarding, .iui])
+        return sasCode
     }
 
     func unpairDevice() async {
         await connectionManager.unpair()
+        lastPairingSasCode = nil
+        pendingDeepLinkPairingURI = nil
         activeNodePeerId = nil
         activeChatTarget = nil
         inbox = .empty
@@ -372,6 +746,10 @@ final class CompanionStore {
         swarmTreesByKey.removeAll()
         chatThreads.resetAll()
         pendingActionItemIds.removeAll()
+        iuiView = nil
+        syncPairedPeersToUiModel([], clearGatewayNodesWhenEmpty: true)
+        syncAggregateConnectionToUiModel()
+        pullUiModelSections([.onboarding])
         errorBanner = nil
         statusNotice = nil
         selectionTick += 1
@@ -431,14 +809,19 @@ final class CompanionStore {
     private func connectAndHydrateNode(_ peerId: String) async {
         do {
             _ = try await connectionManager.connectPeer(peerId)
+            syncAggregateConnectionToUiModel()
             _ = try? await connectionManager.subscribeEvents(peerId: peerId, scope: .global)
             await hydrateNodeSnapshots(peerId: peerId)
+            syncAggregateConnectionToUiModel()
             errorBanner = nil
         } catch let err as EpsilonFFIError where err.isRevokedError {
+            syncPairedPeersToUiModel(connectionManager.knownPeers)
+            syncAggregateConnectionToUiModel()
             errorBanner = "This device was revoked by \(nodeLabel(for: peerId)). Re-pair with a fresh owner_device bundle."
             errorTick += 1
         } catch {
             // Node may be asleep; Offline Note mode remains usable cleanly without harsh failure.
+            syncAggregateConnectionToUiModel()
             await refreshPulseWithLocalNodeTelemetry()
         }
     }
@@ -485,12 +868,17 @@ final class CompanionStore {
             method: "user_agent.status",
             params: .object([:])
         )
-
-        let (rawInbox, rawGateway, rawProjects, rawSwarms, rawUA) = await (
-            inboxResult, gatewayResult, projectResult, swarmsResult, uaResult
+        async let meshListResult: JSONValue? = try? connectionManager.rpcCall(
+            peerId: peerId,
+            method: "mesh.list",
+            params: .object([:])
         )
 
-        // Feed bootstrap RPC responses into Rust `UiModel` so Sidebar, Inbox, and Diagnostics stay canonical.
+        let (rawInbox, rawGateway, rawProjects, rawSwarms, rawUA, rawMeshList) = await (
+            inboxResult, gatewayResult, projectResult, swarmsResult, uaResult, meshListResult
+        )
+
+        // Feed bootstrap RPC responses into Rust `UiModel` so Sidebar, Inbox, Onboarding, and Diagnostics stay canonical.
         func feedBootstrap(_ method: String, _ payload: JSONValue?) {
             guard let uiModel, let payload, let reqId = bootstrapReqIdByMethod[method] else { return }
             if let upd = try? uiModel.applyWire(.object([
@@ -506,9 +894,19 @@ final class CompanionStore {
         }
         feedBootstrap("inbox.list", rawInbox)
         feedBootstrap("mesh.gateway.snapshot", rawGateway)
+        let effectiveMeshList: JSONValue = {
+            if let rawMeshList,
+               let arr = rawMeshList.objectValue?["peers"]?.arrayValue ?? rawMeshList.arrayValue,
+               !arr.isEmpty {
+                return rawMeshList
+            }
+            return buildMeshListPayload(from: connectionManager.knownPeers)
+        }()
+        feedBootstrap("mesh.list", effectiveMeshList)
         feedBootstrap("project.list", rawProjects)
         feedBootstrap("swarm.list", rawSwarms)
         feedBootstrap("user_agent.status", rawUA)
+        pullUiModelSections([.onboarding])
 
         if let rawInbox {
             reprojectInbox(from: rawInbox)
@@ -689,7 +1087,7 @@ final class CompanionStore {
                    "result": raw
                ])
            ])) {
-            pullUiModelSections(applied.dirty)
+            pullUiModelSections(applied.dirty.union([.iui, .onboarding]))
             if let snapshot = try? uiModel.readTranscript() {
                 thread.applyTranscriptSnapshot(snapshot, senderLabel: senderLabel)
                 return
@@ -1302,7 +1700,11 @@ final class CompanionStore {
 
     private func handleMeshCallbackEvent(_ event: MeshCallbackEvent) {
         switch event {
-        case .connectionState:
+        case .connectionState(_, let state, _, _, _, _, _, _):
+            if state.lowercased() == "revoked" {
+                syncPairedPeersToUiModel(connectionManager.knownPeers)
+            }
+            syncAggregateConnectionToUiModel()
             Task { @MainActor in
                 await refreshPulseWithLocalNodeTelemetry()
             }
@@ -1519,6 +1921,8 @@ final class CompanionStore {
             )
             store.activeNodePeerId = orcristPeer
             store.activeChatTarget = .chiefOfStaff(nodePeerId: orcristPeer)
+            store.syncPairedPeersToUiModel(summary.knownPeers)
+            store.syncAggregateConnectionToUiModel()
         }
 
         store.inbox = MobileInboxProjection(

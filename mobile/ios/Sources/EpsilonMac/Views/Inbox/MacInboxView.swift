@@ -45,7 +45,17 @@ struct MacInboxView: View {
         store.filteredInboxItems(for: store.selectedInboxTab)
     }
 
+    private var isDaemonHealthy: Bool {
+        if let onboarding = store.onboardingView {
+            return onboarding.healthy && onboarding.emptyState.kind != "daemon_offline"
+        }
+        return store.connectionState.isConnected
+    }
+
     private var openSummaryText: String {
+        if !isDaemonHealthy {
+            return store.onboardingView?.emptyState.title ?? "Daemon offline — reconnect required"
+        }
         let open = store.inboxCounts.allOpen
         if open == 0 {
             return "All clear"
@@ -347,25 +357,74 @@ struct MacInboxView: View {
         }
     }
 
+    @ViewBuilder
     private var emptyStateView: some View {
-        let info = emptyStateContent(for: store.selectedInboxTab)
-        return VStack(spacing: Theme.Spacing.md) {
-            Image(systemName: info.symbol)
-                .font(.system(size: 30, weight: .light))
-                .foregroundStyle(Theme.textMuted)
+        if let onboarding = store.onboardingView,
+           (!onboarding.healthy || onboarding.emptyState.kind == "daemon_offline" || onboarding.visible)
+        {
+            ScrollView {
+                VStack(spacing: Theme.Spacing.lg) {
+                    OnboardingStageView(
+                        onboarding: onboarding,
+                        isCompactIOS: false,
+                        callbacks: store.onboardingCallbacks
+                    )
+                }
+                .padding(Theme.Spacing.xl)
+                .frame(maxWidth: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if !isDaemonHealthy {
+            VStack(spacing: Theme.Spacing.md) {
+                Image(systemName: "bolt.slash.circle")
+                    .font(.system(size: 30, weight: .light))
+                    .foregroundStyle(Theme.statusWarn)
 
-            Text(info.title)
-                .font(.headline)
-                .foregroundStyle(Theme.textPrimary)
+                Text("Epsilon daemon offline")
+                    .font(.headline)
+                    .foregroundStyle(Theme.textPrimary)
 
-            Text(info.subtitle)
-                .font(.callout)
-                .foregroundStyle(Theme.textSecondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 380)
+                Text("Start the local daemon with `epsilon daemon` or click Reconnect.")
+                    .font(.callout)
+                    .foregroundStyle(Theme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+
+                Button {
+                    Task { await store.reconnectDaemon() }
+                } label: {
+                    Label("Reconnect", systemImage: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.accentText)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Theme.accentSolid)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(Theme.Spacing.xl)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            let info = emptyStateContent(for: store.selectedInboxTab)
+            VStack(spacing: Theme.Spacing.md) {
+                Image(systemName: info.symbol)
+                    .font(.system(size: 30, weight: .light))
+                    .foregroundStyle(Theme.textMuted)
+
+                Text(info.title)
+                    .font(.headline)
+                    .foregroundStyle(Theme.textPrimary)
+
+                Text(info.subtitle)
+                    .font(.callout)
+                    .foregroundStyle(Theme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+            }
+            .padding(Theme.Spacing.xl)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(Theme.Spacing.xl)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func emptyStateContent(for tab: InboxFilterTab) -> (symbol: String, title: String, subtitle: String) {

@@ -106,6 +106,8 @@ struct SessionEntryRowView: View {
     let isSessionStreaming: Bool
     let isLatestAssistantTurn: Bool
     let assistantLabel: String
+    var iuiBlocks: [IuiBlockViewDTO] = []
+    var iuiCallbacks: IuiInteractionCallbacks = .noop
 
     var body: some View {
         switch item.payload {
@@ -118,7 +120,9 @@ struct SessionEntryRowView: View {
                 liveBashOutputs: liveBashOutputs,
                 isSessionStreaming: isSessionStreaming,
                 isLatestAssistantTurn: isLatestAssistantTurn,
-                assistantLabel: assistantLabel
+                assistantLabel: assistantLabel,
+                iuiBlocks: iuiBlocks,
+                iuiCallbacks: iuiCallbacks
             )
         case .orphanToolResult(let entry):
             OrphanToolResultRowView(entry: entry)
@@ -201,6 +205,8 @@ private struct AssistantTurnRowView: View {
     let isSessionStreaming: Bool
     let isLatestAssistantTurn: Bool
     let assistantLabel: String
+    let iuiBlocks: [IuiBlockViewDTO]
+    let iuiCallbacks: IuiInteractionCallbacks
 
     private var indexedParts: [(offset: Int, element: AssistantPart)] {
         Array((entry.kind.parts ?? []).enumerated())
@@ -232,12 +238,21 @@ private struct AssistantTurnRowView: View {
                     renderPart(part)
                 }
             } else if let text = entry.kind.text, !text.isEmpty {
-                CalmFormat.markdownText(text)
-                    .font(.body)
-                    .foregroundStyle(Theme.textPrimary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                let prose = iuiBlocks.isEmpty ? text : IuiProseDeduplicator.stripIuiFences(from: text)
+                if !prose.isEmpty {
+                    CalmFormat.markdownText(prose)
+                        .font(.body)
+                        .foregroundStyle(Theme.textPrimary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if !iuiBlocks.isEmpty {
+                ForEach(iuiBlocks) { block in
+                    EpsilonIuiView(block: block, callbacks: iuiCallbacks)
+                }
             }
 
             if let usage = entry.kind.usage, let total = usage.totalTokens, total > 0 {
@@ -269,12 +284,15 @@ private struct AssistantTurnRowView: View {
             }
         } else if lowerKind == "text" {
             if let text = part.text, !text.isEmpty {
-                CalmFormat.markdownText(text)
-                    .font(.body)
-                    .foregroundStyle(Theme.textPrimary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                let prose = iuiBlocks.isEmpty ? text : IuiProseDeduplicator.stripIuiFences(from: text)
+                if !prose.isEmpty {
+                    CalmFormat.markdownText(prose)
+                        .font(.body)
+                        .foregroundStyle(Theme.textPrimary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         } else if lowerKind == "tool_call" {
             let trimmedId = part.id?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -598,6 +616,8 @@ struct LiveStreamingDraftView: View {
     let unpairedLiveBashKeys: [String]
     let liveBashOutputs: [String: String]
     let isStreaming: Bool
+    var streamingIuiBlocks: [IuiBlockViewDTO] = []
+    var iuiCallbacks: IuiInteractionCallbacks = .noop
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
@@ -627,17 +647,27 @@ struct LiveStreamingDraftView: View {
                 ThoughtDisclosureBlock(text: thoughtText, isLive: isStreaming)
             }
 
-            if !assistantText.isEmpty {
-                CalmFormat.markdownText(assistantText)
+            let prose = streamingIuiBlocks.isEmpty
+                ? assistantText
+                : IuiProseDeduplicator.stripIuiFences(from: assistantText)
+
+            if !prose.isEmpty {
+                CalmFormat.markdownText(prose)
                     .font(.body)
                     .foregroundStyle(Theme.textPrimary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if isStreaming && thoughtText.isEmpty && unpairedLiveBashKeys.isEmpty {
+            } else if isStreaming && thoughtText.isEmpty && unpairedLiveBashKeys.isEmpty && streamingIuiBlocks.isEmpty {
                 Text("Thinking…")
                     .font(.callout)
                     .foregroundStyle(Theme.textMuted)
+            }
+
+            if !streamingIuiBlocks.isEmpty {
+                ForEach(streamingIuiBlocks) { block in
+                    EpsilonIuiView(block: block, callbacks: iuiCallbacks)
+                }
             }
 
             ForEach(unpairedLiveBashKeys, id: \.self) { key in

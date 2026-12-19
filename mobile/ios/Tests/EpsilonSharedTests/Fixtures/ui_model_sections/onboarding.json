@@ -1,0 +1,89 @@
+{
+  "completed_steps": 1,
+  "daemon_connected": true,
+  "device_paired": false,
+  "dismissed": false,
+  "empty_state": {
+    "actions": [
+      {
+        "description": "Save Gemini or OpenAI credentials to ~/.epsilon/daemon.env (mode 0600).",
+        "id": "configure_provider",
+        "label": "Add API Key",
+        "primary": true
+      },
+      {
+        "description": "Hot-reload credentials already written to daemon.env.",
+        "id": "reload_daemon_config",
+        "label": "Reload Config",
+        "primary": false
+      }
+    ],
+    "kind": "provider_not_configured",
+    "subtitle": "Configure a Gemini or OpenAI API key to run agent turns and Chief of Staff.",
+    "title": "Connect a model provider"
+  },
+  "healthy": true,
+  "onboarding_complete": false,
+  "pairing": {
+    "in_flight": false
+  },
+  "readiness": {
+    "default_model": "",
+    "default_provider": "",
+    "env_file_loaded": false,
+    "env_file_path": "",
+    "gemini_configured": false,
+    "model_configured": false,
+    "openai_configured": false,
+    "reload_in_flight": false
+  },
+  "ready_for_turns": false,
+  "stage": "stage1_provider_setup",
+  "stage_index": 1,
+  "starter_actions": [
+    {
+      "description": "Save Gemini or OpenAI credentials to ~/.epsilon/daemon.env (mode 0600).",
+      "id": "configure_provider",
+      "label": "Add API Key",
+      "primary": true
+    },
+    {
+      "description": "Hot-reload credentials already written to daemon.env.",
+      "id": "reload_daemon_config",
+      "label": "Reload Config",
+      "primary": false
+    }
+  ],
+  "steps": [
+    {
+      "action_id": "reconnect_daemon",
+      "detail": "Connected and healthy.",
+      "stage_index": 0,
+      "status": "done",
+      "title": "Connect to Epsilon daemon"
+    },
+    {
+      "action_id": "configure_provider",
+      "detail": "Add a Gemini or OpenAI API key to start agent turns.",
+      "stage_index": 1,
+      "status": "action_needed",
+      "title": "Connect a model provider"
+    },
+    {
+      "action_id": "register_project",
+      "detail": "Register a local repository or start a Chief of Staff session.",
+      "stage_index": 2,
+      "status": "locked",
+      "title": "Register your first workspace"
+    },
+    {
+      "action_id": "launch_cos",
+      "detail": "Start working with Chief of Staff or pair an iOS companion via QR.",
+      "stage_index": 3,
+      "status": "locked",
+      "title": "Launch Chief of Staff & pair mobile"
+    }
+  ],
+  "total_steps": 4,
+  "visible": true
+}

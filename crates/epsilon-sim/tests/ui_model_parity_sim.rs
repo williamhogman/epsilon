@@ -26,7 +26,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde_json::json;
 
-const ALL_SECTION_BITS: [DirtySections; 17] = [
+const ALL_SECTION_BITS: [DirtySections; 19] = [
     DirtySections::STREAMING_TAIL,
     DirtySections::PALETTE,
     DirtySections::SLASH_MENU,
@@ -44,6 +44,8 @@ const ALL_SECTION_BITS: [DirtySections; 17] = [
     DirtySections::FILE_DRAWER,
     DirtySections::VOICE_BAR,
     DirtySections::TOASTS,
+    DirtySections::IUI,
+    DirtySections::ONBOARDING,
 ];
 
 fn snapshot_all_sections(model: &UiModel) -> BTreeMap<u32, String> {
@@ -497,7 +499,9 @@ fn hot_patch_shadow_buffer_equals_final_transcript_over_500_streaming_deltas() {
                 UiHotPatchKind::AssistantText => shadow_text.push_str(&patch.chunk),
                 UiHotPatchKind::AssistantThought => shadow_thought.push_str(&patch.chunk),
                 UiHotPatchKind::BashStdout => shadow_stdout.push_str(&patch.chunk),
-                UiHotPatchKind::BashStderr | UiHotPatchKind::ResetDraft => {}
+                UiHotPatchKind::BashStderr
+                | UiHotPatchKind::ResetDraft
+                | UiHotPatchKind::IuiPatch => {}
             }
         }
     }

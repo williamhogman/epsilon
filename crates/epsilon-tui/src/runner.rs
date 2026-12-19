@@ -720,12 +720,46 @@ async fn handle_terminal_event<T: TuiTransport>(
     }
 }
 
-/// Dispatch one typed [`TuiAction`] over [`TuiTransport`] using the proposed JSON-RPC methods
-/// (ADR 0005, ADR 0010). Returns `true` if the TUI should quit.
+/// Dispatch one typed [`TuiAction`] (plus any follow-up actions emitted by chained `UiModel`
+/// RPC responses) over [`TuiTransport`] using the proposed JSON-RPC methods (ADR 0005, ADR 0010).
+/// Returns `true` if the TUI should quit.
 pub async fn dispatch_action<T: TuiTransport>(
     transport: &T,
     state: &mut AppState,
     action: TuiAction,
+) -> bool {
+    const MAX_CHAINED_MODEL_RPCS: usize = 8;
+    const MAX_DISPATCH_ACTIONS: usize = 32;
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(action);
+    let mut executed_model_rpcs = 0usize;
+    let mut executed_actions = 0usize;
+
+    while let Some(next_action) = queue.pop_front() {
+        if executed_actions >= MAX_DISPATCH_ACTIONS {
+            break;
+        }
+        if matches!(next_action, TuiAction::ModelRpc { .. }) {
+            if executed_model_rpcs >= MAX_CHAINED_MODEL_RPCS {
+                continue;
+            }
+            executed_model_rpcs += 1;
+        }
+        executed_actions += 1;
+        let mut follow_ups = Vec::new();
+        if dispatch_one_action(transport, state, next_action, &mut follow_ups).await {
+            return true;
+        }
+        queue.extend(follow_ups);
+    }
+    false
+}
+
+async fn dispatch_one_action<T: TuiTransport>(
+    transport: &T,
+    state: &mut AppState,
+    action: TuiAction,
+    follow_ups: &mut Vec<TuiAction>,
 ) -> bool {
     match action {
         TuiAction::Quit => return true,
@@ -1370,6 +1404,40 @@ pub async fn dispatch_action<T: TuiTransport>(
             };
             state.set_status_message(msg);
         }
+        TuiAction::ModelRpc { id, method, params } => {
+            let res = transport
+                .call(&method, params)
+                .await
+                .map_err(|e| e.to_string());
+            follow_ups.extend(state.apply_model_rpc_result(id, &method, res));
+        }
+        TuiAction::SubscribeEvents { scope, after_seq } => {
+            if let Err(err) = transport
+                .call(
+                    "events.subscribe",
+                    json!({ "scope": scope, "after_seq": after_seq }),
+                )
+                .await
+            {
+                state.set_status_message(format!("events.subscribe failed: {err}"));
+            }
+        }
+        TuiAction::UnsubscribeEvents { scope } => {
+            if let Err(err) = transport
+                .call("events.unsubscribe", json!({ "scope": scope }))
+                .await
+            {
+                debug!(error = %err, ?scope, "events.unsubscribe failed");
+            }
+        }
+        TuiAction::FetchDaemonInfo => match transport.call("daemon.info", json!({})).await {
+            Ok(val) => {
+                state.apply_daemon_info_json(val);
+            }
+            Err(err) => {
+                debug!(error = %err, "daemon.info RPC failed");
+            }
+        },
     }
     false
 }
@@ -1512,10 +1580,17 @@ fn apply_inbox_list_response(state: &mut AppState, val: Value) {
             counts.snoozed,
         ));
     } else {
-        state.set_status_message(format!(
-            "All clear — {} agents active",
-            state.active_agents_count()
-        ));
+        let onboarding = state.ui_model.onboarding_view();
+        if !onboarding.healthy
+            || (state.ui_model.state().daemon_info.is_some() && !onboarding.ready_for_turns)
+        {
+            state.set_status_message(onboarding.empty_state.title);
+        } else {
+            state.set_status_message(format!(
+                "All clear — {} agents active",
+                state.active_agents_count()
+            ));
+        }
     }
 }
 

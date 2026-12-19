@@ -26,6 +26,18 @@ struct SwarmDetailView: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                 summaryHeader
                 openBoardCTA
+                let swarmIuiBlocks = store.iuiBlocksForSwarm(swarm)
+                if !swarmIuiBlocks.isEmpty {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                        Text("Interactive Views")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textMuted)
+                            .textCase(.uppercase)
+                        ForEach(swarmIuiBlocks) { block in
+                            EpsilonIuiView(block: block, callbacks: store.iuiInteractionCallbacks)
+                        }
+                    }
+                }
                 agentTreeSection
             }
             .padding(.horizontal, Theme.Spacing.lg)
