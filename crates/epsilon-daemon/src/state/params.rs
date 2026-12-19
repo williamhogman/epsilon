@@ -440,6 +440,9 @@ pub(super) struct ProjectCreateParams {
     pub(super) reflection_policy: Option<ReflectionPolicy>,
     #[serde(default)]
     pub(super) direnv_mode: Option<DirenvMode>,
+    /// Explicitly trust repository-local `workspace.setup` hooks and `skills.paths` in `epsilon.toml`.
+    #[serde(default)]
+    pub(super) trust_repo_config: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -467,6 +470,14 @@ pub(super) struct ProjectUpdateParams {
     pub(super) default_model: Option<Option<ModelInput>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub(super) token_budget: Option<Option<TokenBudget>>,
+    #[serde(default)]
+    pub(super) max_total_tokens: Option<u64>,
+    #[serde(default)]
+    pub(super) max_prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub(super) max_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub(super) clear_budget: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub(super) mcp_config_path: Option<Option<String>>,
     #[serde(default)]

@@ -135,8 +135,9 @@ pub async fn hydrate_worktree(
         }
     }
 
-    // 2. `.epsilon/worktree.toml` (with `.epsilon/worktree.json` fallback).
-    let config = load_worktree_config(&canonical_main).await?;
+    // 2. `epsilon.toml` (untrusted hooks/skills fail closed unless explicitly trusted), falling
+    //    back to `.epsilon/worktree.toml` / `.epsilon/worktree.json`.
+    let config = load_worktree_config(&canonical_main, false).await?;
     if let Some(cfg) = config {
         for raw_rel in &cfg.copy {
             let rel_path = validate_hydration_rel_path(raw_rel)?;
@@ -342,7 +343,18 @@ async fn read_repo_config_file(
 
 async fn load_worktree_config(
     canonical_main: &Path,
+    trusted_repo: bool,
 ) -> CoreResult<Option<WorktreeHydrationConfig>> {
+    let project_toml_path = canonical_main.join(epsilon_core::PROJECT_CONFIG_FILENAME);
+    if let Some(raw) = read_repo_config_file(canonical_main, &project_toml_path).await? {
+        let cfg = epsilon_core::parse_project_config(&raw)?;
+        cfg.validate_untrusted_hooks_and_skills(trusted_repo)?;
+        return Ok(Some(WorktreeHydrationConfig {
+            copy: cfg.workspace.copy,
+            symlink: cfg.workspace.symlink,
+            setup: cfg.workspace.setup,
+        }));
+    }
     let toml_path = canonical_main.join(WORKTREE_TOML_REL_PATH);
     if let Some(raw) = read_repo_config_file(canonical_main, &toml_path).await? {
         return parse_worktree_toml(&raw).map(Some);
@@ -2036,6 +2048,47 @@ setup = ["printf '%s|%s' \"$EPSILON_WORKTREE_NAME\" \"$EPSILON_ROOT_PATH\" > .en
             "ALREADY_HERE",
             "existing destination must never be overwritten"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn untrusted_epsilon_toml_setup_hook_fails_closed_without_executing() {
+        let base = temp_test_dir("untrusted-epsilon-toml");
+        let repo = base.join("repo");
+        let wt = base.join("wt");
+        init_test_repo(&repo).await;
+        std::fs::create_dir_all(&wt).expect("mkdir wt");
+
+        std::fs::write(
+            repo.join("epsilon.toml"),
+            "schema_version = 1\n[workspace]\nsetup = [\"touch pwned.marker\"]\n",
+        )
+        .expect("write hostile epsilon.toml");
+
+        let err = hydrate_worktree(Path::new("git"), &repo, &wt, "w-untrusted")
+            .await
+            .expect_err("untrusted epsilon.toml setup hook must fail closed");
+        assert!(
+            err.to_string().contains("untrusted"),
+            "expected untrusted error, got: {err}"
+        );
+        assert!(
+            !wt.join("pwned.marker").exists(),
+            "setup hook must NEVER execute when untrusted"
+        );
+
+        // Clean epsilon.toml without setup/skills succeeds untrusted.
+        std::fs::write(
+            repo.join("epsilon.toml"),
+            "schema_version = 1\n[workspace]\ndefault_mode = \"worktree\"\ncopy = [\".env\"]\n",
+        )
+        .expect("write safe epsilon.toml");
+        std::fs::write(repo.join(".env"), "SAFE=1\n").expect("write .env");
+        let report = hydrate_worktree(Path::new("git"), &repo, &wt, "w-safe")
+            .await
+            .expect("safe epsilon.toml should hydrate cleanly");
+        assert_eq!(report.copied, vec![".env".to_owned()]);
 
         let _ = std::fs::remove_dir_all(&base);
     }

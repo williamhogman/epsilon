@@ -116,9 +116,9 @@ pub struct InboxArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum InboxCommands {
-    /// List inbound dispatch approval requests (`inbox.list`).
+    /// List the unified 5-tier Attention Inbox (Board Cards, alerts, and dispatch approvals).
     List {
-        /// Include already-decided and expired approval items in addition to pending items.
+        /// Include already-decided, resolved, and expired items in addition to open items.
         #[arg(long)]
         all: bool,
     },
@@ -228,7 +228,7 @@ pub async fn run_inbox_command(transport: &DaemonTransport, args: InboxArgs) -> 
 
     match args.command {
         InboxCommands::List { all } => {
-            let val = client
+            let mut val = client
                 .call(
                     "inbox.list",
                     json!({
@@ -238,53 +238,28 @@ pub async fn run_inbox_command(transport: &DaemonTransport, args: InboxArgs) -> 
                     }),
                 )
                 .await?;
+            // Fallback for older daemons that predate unified `projection` on `inbox.list`.
+            let fallback_cards: Vec<Value> = if val.get("projection").is_none() {
+                client
+                    .call("card.list", json!({ "open_only": !all }))
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("cards").and_then(Value::as_array).cloned())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             if json_out {
+                if !fallback_cards.is_empty()
+                    && let Some(obj) = val.as_object_mut()
+                    && !obj.contains_key("open_cards")
+                {
+                    obj.insert("open_cards".to_owned(), Value::Array(fallback_cards));
+                }
                 print_json(&val)?;
             } else {
-                let approvals: Vec<ApprovalRecord> = val
-                    .get("approvals")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                if !approvals.is_empty() {
-                    for rec in approvals {
-                        println!(
-                            "{}\t{}\t{}\t{}\t{}\t{}",
-                            rec.approval_id,
-                            rec.status,
-                            rec.requester_label,
-                            rec.project,
-                            rec.swarm_id,
-                            rec.op_summary
-                        );
-                    }
-                } else if let Some(proj) = val.get("projection").cloned().and_then(|v| {
-                    serde_json::from_value::<epsilon_proto::InboxProjectionSnapshot>(v).ok()
-                }) && !proj.items.is_empty()
-                {
-                    for item in &proj.items {
-                        let node_tag = item
-                            .node_label
-                            .as_deref()
-                            .or(remote_label)
-                            .map(|l| format!("[{l}] "))
-                            .unwrap_or_default();
-                        let delegated = item
-                            .delegated_by
-                            .as_deref()
-                            .map(|d| format!(" (delegated by {d})"))
-                            .unwrap_or_default();
-                        println!(
-                            "{node_tag}{}\t[{}]\t{}{delegated}\t{}",
-                            item.id,
-                            item.tier,
-                            item.from.as_deref().unwrap_or("-"),
-                            item.title,
-                        );
-                    }
-                } else {
-                    println!("no approval requests");
-                }
+                let rendered = format_attention_inbox_human(&val, &fallback_cards, remote_label);
+                println!("{rendered}");
             }
         }
         InboxCommands::Approve {
@@ -469,6 +444,130 @@ pub(crate) fn build_policy_set_params(args: &PolicySetArgs) -> CliResult<Value> 
         ));
     }
     Ok(Value::Object(obj))
+}
+
+/// Format the unified 5-tier Attention Inbox (Board Cards + dispatch approvals) sorted by
+/// canonical tier priority matching GUI semantics.
+pub(crate) fn format_attention_inbox_human(
+    val: &Value,
+    fallback_cards: &[Value],
+    remote_label: Option<&str>,
+) -> String {
+    use epsilon_proto::{InboxProjectionItem, InboxProjectionSnapshot, InboxTier};
+    use std::collections::BTreeSet;
+
+    let mut items: Vec<InboxProjectionItem> = val
+        .get("projection")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<InboxProjectionSnapshot>(v).ok())
+        .map(|p| p.items)
+        .unwrap_or_default();
+
+    let covered_approvals: BTreeSet<String> = items
+        .iter()
+        .filter_map(|it| it.approval_id.clone().or_else(|| Some(it.id.clone())))
+        .collect();
+
+    let approvals: Vec<ApprovalRecord> = val
+        .get("approvals")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    for rec in approvals {
+        if covered_approvals.contains(&rec.approval_id) {
+            continue;
+        }
+        let tier = if rec.status.to_string().eq_ignore_ascii_case("pending") {
+            InboxTier::NeedsApproval
+        } else {
+            InboxTier::Resolved
+        };
+        items.push(InboxProjectionItem {
+            id: rec.approval_id.clone(),
+            approval_id: Some(rec.approval_id),
+            tier,
+            project_slug: Some(rec.project),
+            swarm_id: Some(rec.swarm_id),
+            title: rec.op_summary,
+            from: Some(rec.requester_label),
+            status: rec.status.to_string(),
+            created_at_ms: rec.created_at_ms,
+            updated_at_ms: rec.created_at_ms,
+            ..InboxProjectionItem::default()
+        });
+    }
+
+    if items.is_empty() && !fallback_cards.is_empty() {
+        for card in fallback_cards {
+            let id = card
+                .get("card_id")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+                .to_owned();
+            let kind = card.get("kind").and_then(Value::as_str).unwrap_or("note");
+            let tier = match kind {
+                "approval" | "permission" => InboxTier::NeedsApproval,
+                "decision_request" | "question" => InboxTier::Questions,
+                _ => InboxTier::AlertsAndUpdates,
+            };
+            let title = card
+                .get("title")
+                .or_else(|| card.get("summary"))
+                .and_then(Value::as_str)
+                .unwrap_or("(untitled card)")
+                .to_owned();
+            let from = card.get("from").and_then(Value::as_str).map(str::to_owned);
+            let created_at_ms = card
+                .get("created_at_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            items.push(InboxProjectionItem {
+                id: id.clone(),
+                card_id: Some(id),
+                tier,
+                card_kind: Some(kind.to_owned()),
+                title,
+                from,
+                created_at_ms,
+                updated_at_ms: created_at_ms,
+                ..InboxProjectionItem::default()
+            });
+        }
+    }
+
+    if items.is_empty() {
+        return "attention inbox is empty".to_owned();
+    }
+
+    items.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
+
+    let mut lines = Vec::with_capacity(items.len());
+    for item in &items {
+        let node_tag = item
+            .node_label
+            .as_deref()
+            .or(remote_label)
+            .map(|l| format!("[{l}] "))
+            .unwrap_or_default();
+        let delegated = item
+            .delegated_by
+            .as_deref()
+            .map(|d| format!(" (delegated by {d})"))
+            .unwrap_or_default();
+        let status_suffix = if item.status.is_empty() {
+            String::new()
+        } else {
+            format!("\t{}", item.status)
+        };
+        lines.push(format!(
+            "{node_tag}{}\t[{}]{status_suffix}\t{}{delegated}\t{}",
+            item.id,
+            item.tier,
+            item.from.as_deref().unwrap_or("-"),
+            item.title,
+        ));
+    }
+    lines.join("\n")
 }
 
 fn print_policy_human(val: &Value) {

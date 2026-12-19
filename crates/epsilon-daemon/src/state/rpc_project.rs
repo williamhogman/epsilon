@@ -6,11 +6,12 @@ use std::sync::Arc;
 use epsilon_bus::Ed25519Verifier;
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, CoreError, CoreResult, CreateProjectRequest, DEFAULT_MESH_SCOPE_ID,
-    SwarmManager, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UpdateProjectRequest,
-    build_user_agent_system_prompt_with_projects, canonicalize_or_validate_git_remote,
+    EffectiveProjectConfig, SwarmManager, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID,
+    UpdateProjectRequest, build_user_agent_system_prompt_with_projects,
+    canonicalize_or_validate_git_remote,
     chief_of_staff_boot_snapshot, constant_time_eq, is_ed25519_peer_id_hex,
-    resolve_cross_node_project_slug, sign_backup_snapshot, sign_epoch_fence,
-    user_agent_to_agent_record, user_agent_to_scope_node, validate_project_slug,
+    load_effective_project_config, resolve_cross_node_project_slug, sign_backup_snapshot,
+    sign_epoch_fence, user_agent_to_agent_record, user_agent_to_scope_node, validate_project_slug,
 };
 use epsilon_proto::{
     AgentLifecycleState, EpochFenceNotice, MemberState, NodeTrustTier, PeerId, ProjectRecord,
@@ -35,9 +36,55 @@ impl DaemonState {
     pub(super) async fn rpc_project_create(&self, params: Value) -> Result<Value, RpcError> {
         let params: ProjectCreateParams = parse_params(params)?;
         validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
+
+        // Load checked-in `epsilon.toml` (with `.epsilon/worktree.toml` & `.epsilon/mcp.json`
+        // fallbacks) when `repo_path` exists. Symlink escapes, invalid `epsilon.toml`, and
+        // untrusted hooks/skills fail closed unless explicitly trusted.
+        let repo_root_path = std::path::Path::new(&params.repo_path);
+        let trust_repo_config = params.trust_repo_config.unwrap_or(false);
+        let effective_cfg = if self.fs.exists(&params.repo_path).await.unwrap_or(false) {
+            super::verify_repo_relative_path_contained(
+                repo_root_path,
+                epsilon_core::PROJECT_CONFIG_FILENAME,
+                epsilon_core::PROJECT_CONFIG_FILENAME,
+                true,
+            )
+            .map_err(map_core_err)?;
+            let eff = load_effective_project_config(self.fs.as_ref(), &params.repo_path)
+                .await
+                .map_err(map_core_err)?;
+            eff.validate_untrusted_hooks_and_skills(trust_repo_config)
+                .map_err(map_core_err)?;
+            if let Some(ref rel_mcp) = eff.mcp_config_path {
+                super::verify_repo_relative_path_contained(
+                    repo_root_path,
+                    rel_mcp,
+                    "mcp.config_path",
+                    false,
+                )
+                .map_err(map_core_err)?;
+            }
+            for rel_skill in &eff.skills_paths {
+                super::verify_repo_relative_path_contained(
+                    repo_root_path,
+                    rel_skill,
+                    "skills.paths",
+                    false,
+                )
+                .map_err(map_core_err)?;
+            }
+            eff
+        } else {
+            EffectiveProjectConfig::default()
+        };
+
         let title = match params.title {
             Some(t) => t,
-            None => params.slug.as_str().to_owned(),
+            None => effective_cfg
+                .project
+                .name
+                .clone()
+                .unwrap_or_else(|| params.slug.as_str().to_owned()),
         };
         let default_model = match params.default_model {
             Some(m) => {
@@ -45,13 +92,28 @@ impl DaemonState {
                 validate_model_config_rpc(&cfg)?;
                 Some(cfg)
             }
-            None => None,
+            None => match effective_cfg.project.default_model.as_deref() {
+                Some(m) => {
+                    let cfg = ModelInput::Name(m.to_owned()).into_config();
+                    validate_model_config_rpc(&cfg)?;
+                    Some(cfg)
+                }
+                None => None,
+            },
         };
+
+        let eff_max_total = params.max_total_tokens.or(effective_cfg.budget.max_tokens);
+        let eff_max_prompt = params
+            .max_prompt_tokens
+            .or(effective_cfg.budget.max_prompt_tokens);
+        let eff_max_output = params
+            .max_output_tokens
+            .or(effective_cfg.budget.max_output_tokens);
         let token_budget = match (
             params.token_budget,
-            params.max_total_tokens,
-            params.max_prompt_tokens,
-            params.max_output_tokens,
+            eff_max_total,
+            eff_max_prompt,
+            eff_max_output,
         ) {
             (Some(mut b), max_total, max_prompt, max_output) => {
                 if let Some(v) = max_total {
@@ -74,6 +136,40 @@ impl DaemonState {
             }),
         };
 
+        let validated_param_mcp = match params.mcp_config_path {
+            Some(raw) => {
+                let norm = super::validate_project_config_path_param(
+                    &raw,
+                    "mcp_config_path",
+                    Some(repo_root_path),
+                )
+                .map_err(map_core_err)?;
+                if norm.is_empty() { None } else { Some(norm) }
+            }
+            None => None,
+        };
+        let validated_param_skills = match params.skills_paths {
+            Some(paths) => {
+                let mut out = Vec::with_capacity(paths.len());
+                for raw in paths {
+                    let norm = super::validate_project_config_path_param(
+                        &raw,
+                        "skills_paths",
+                        Some(repo_root_path),
+                    )
+                    .map_err(map_core_err)?;
+                    if !norm.is_empty() {
+                        out.push(norm);
+                    }
+                }
+                Some(out)
+            }
+            None => None,
+        };
+
+        let mcp_config_path = validated_param_mcp.or(effective_cfg.mcp_config_path);
+        let skills_paths = validated_param_skills.unwrap_or(effective_cfg.skills_paths);
+
         let record = self
             .project_store
             .lock()
@@ -85,8 +181,8 @@ impl DaemonState {
                 canonical_git_remote: params.canonical_git_remote,
                 default_model,
                 token_budget,
-                mcp_config_path: params.mcp_config_path,
-                skills_paths: params.skills_paths.unwrap_or_default(),
+                mcp_config_path,
+                skills_paths,
                 reflection_policy: params.reflection_policy,
                 direnv_mode: params.direnv_mode,
             })
@@ -135,10 +231,85 @@ impl DaemonState {
             Some(None) => Some(None),
             None => None,
         };
-        let record = self
-            .project_store
-            .lock()
-            .await
+        let has_cap_override = params.max_total_tokens.is_some()
+            || params.max_prompt_tokens.is_some()
+            || params.max_output_tokens.is_some();
+        let store = self.project_store.lock().await;
+        let resolved_budget = if params.clear_budget == Some(true) {
+            Some(None)
+        } else if let Some(explicit_budget) = params.token_budget {
+            Some(explicit_budget.map(|mut b| {
+                if let Some(v) = params.max_total_tokens {
+                    b.max_total_tokens = Some(v);
+                }
+                if let Some(v) = params.max_prompt_tokens {
+                    b.max_prompt_tokens = Some(v);
+                }
+                if let Some(v) = params.max_output_tokens {
+                    b.max_output_tokens = Some(v);
+                }
+                b
+            }))
+        } else if has_cap_override {
+            let existing = store
+                .get(params.slug.as_str())
+                .await
+                .map_err(map_core_err)?;
+            let mut b = existing.token_budget.unwrap_or_default();
+            if let Some(v) = params.max_total_tokens {
+                b.max_total_tokens = Some(v);
+            }
+            if let Some(v) = params.max_prompt_tokens {
+                b.max_prompt_tokens = Some(v);
+            }
+            if let Some(v) = params.max_output_tokens {
+                b.max_output_tokens = Some(v);
+            }
+            Some(Some(b))
+        } else {
+            None
+        };
+        let effective_repo_for_paths = match params.repo_path.as_deref() {
+            Some(rp) => Some(std::path::PathBuf::from(rp)),
+            None => store
+                .get(params.slug.as_str())
+                .await
+                .ok()
+                .map(|r| std::path::PathBuf::from(r.repo_path)),
+        };
+        let validated_mcp_update = match params.mcp_config_path {
+            Some(Some(raw)) => {
+                let norm = super::validate_project_config_path_param(
+                    &raw,
+                    "mcp_config_path",
+                    effective_repo_for_paths.as_deref(),
+                )
+                .map_err(map_core_err)?;
+                Some(if norm.is_empty() { None } else { Some(norm) })
+            }
+            Some(None) => Some(None),
+            None => None,
+        };
+        let validated_skills_update = match params.skills_paths {
+            Some(paths) => {
+                let mut out = Vec::with_capacity(paths.len());
+                for raw in paths {
+                    let norm = super::validate_project_config_path_param(
+                        &raw,
+                        "skills_paths",
+                        effective_repo_for_paths.as_deref(),
+                    )
+                    .map_err(map_core_err)?;
+                    if !norm.is_empty() {
+                        out.push(norm);
+                    }
+                }
+                Some(out)
+            }
+            None => None,
+        };
+        let mcp_changed = validated_mcp_update.is_some();
+        let record = store
             .update(
                 params.slug.as_str(),
                 UpdateProjectRequest {
@@ -146,15 +317,20 @@ impl DaemonState {
                     repo_path: params.repo_path,
                     canonical_git_remote: params.canonical_git_remote,
                     default_model,
-                    token_budget: params.token_budget,
-                    mcp_config_path: params.mcp_config_path,
-                    skills_paths: params.skills_paths,
+                    token_budget: resolved_budget,
+                    mcp_config_path: validated_mcp_update,
+                    skills_paths: validated_skills_update,
                     reflection_policy: params.reflection_policy,
                     direnv_mode: params.direnv_mode,
                 },
             )
             .await
             .map_err(map_core_err)?;
+        drop(store);
+        if mcp_changed {
+            // Invalidate cached workspace MCP pools so updated `mcp_config_path` takes effect.
+            self.workspace_mcp_pools.lock().await.clear();
+        }
         self.mirror_project_to_scope_store(&record)
             .await
             .map_err(map_core_err)?;

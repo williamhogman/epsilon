@@ -2865,6 +2865,61 @@ impl DaemonState {
         )
     }
 
+    async fn resolve_workspace_mcp_config_path(
+        &self,
+        norm_workspace: &str,
+    ) -> CoreResult<std::path::PathBuf> {
+        // 1. Check registered ProjectRecord matching this workspace (or ancestor repo_path).
+        if let Ok(projects) = self.project_store.lock().await.list().await {
+            let matched = projects
+                .into_iter()
+                .filter(|p| {
+                    let repo = normalize_posix_path(&p.repo_path);
+                    norm_workspace == repo
+                        || norm_workspace
+                            .strip_prefix(&repo)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .max_by_key(|p| p.repo_path.len());
+            if let Some(proj) = matched
+                && let Some(raw_mcp) = proj.mcp_config_path.as_deref()
+            {
+                let trimmed = raw_mcp.trim();
+                if !trimmed.is_empty() {
+                    let p = std::path::Path::new(trimmed);
+                    if p.is_absolute() {
+                        return Ok(p.to_path_buf());
+                    }
+                    let rel = epsilon_core::validate_repo_rel_path(trimmed, "mcp_config_path")?;
+                    return verify_repo_relative_path_contained(
+                        std::path::Path::new(&proj.repo_path),
+                        &rel,
+                        "mcp_config_path",
+                        false,
+                    );
+                }
+            }
+        }
+
+        // 2. Check `<workspace>/epsilon.toml` `[mcp].config_path` (fail-closed on symlink escape,
+        //    schema errors, secret leaks, or path traversal).
+        let ws_path = std::path::Path::new(norm_workspace);
+        verify_repo_relative_path_contained(
+            ws_path,
+            epsilon_core::PROJECT_CONFIG_FILENAME,
+            epsilon_core::PROJECT_CONFIG_FILENAME,
+            true,
+        )?;
+        let eff =
+            epsilon_core::load_effective_project_config(self.fs.as_ref(), norm_workspace).await?;
+        if let Some(rel) = eff.mcp_config_path {
+            return verify_repo_relative_path_contained(ws_path, &rel, "mcp.config_path", false);
+        }
+
+        // 3. Default `.epsilon/mcp.json` fallback.
+        Ok(McpConfig::project_path(norm_workspace))
+    }
+
     async fn mcp_client_for(&self, workspace_path: Option<&str>) -> CoreResult<Arc<dyn McpClient>> {
         if let Some(client) = &self.injected_mcp {
             return Ok(Arc::clone(client));
@@ -2872,20 +2927,22 @@ impl DaemonState {
 
         if let Some(ws) = workspace_path.map(str::trim).filter(|s| !s.is_empty()) {
             let norm = normalize_posix_path(ws);
-            let mut pools = self.workspace_mcp_pools.lock().await;
-            if let Some(existing) = pools.get(&norm) {
-                let dyn_client: Arc<dyn McpClient> = existing.clone();
+            if let Some(existing) = self.workspace_mcp_pools.lock().await.get(&norm).cloned() {
+                let dyn_client: Arc<dyn McpClient> = existing;
                 return Ok(dyn_client);
             }
             let global_path = self.config.global_config_dir.join("mcp.json");
-            let project_path = McpConfig::project_path(&norm);
+            let project_path = self.resolve_workspace_mcp_config_path(&norm).await?;
             let cfg = McpConfig::load_merged_async(
                 Some(global_path.as_path()),
                 Some(project_path.as_path()),
             )
             .await?;
             let pool = Arc::new(McpPool::from_config(cfg));
-            pools.insert(norm, Arc::clone(&pool));
+            self.workspace_mcp_pools
+                .lock()
+                .await
+                .insert(norm, Arc::clone(&pool));
             let dyn_client: Arc<dyn McpClient> = pool;
             return Ok(dyn_client);
         }
@@ -3370,5 +3427,178 @@ fn sanitize_id_component(raw: &str) -> String {
         "session".to_owned()
     } else {
         out
+    }
+}
+
+/// Verify a repository-relative path stays strictly contained inside `repo_root`, rejecting
+/// path traversal, escaping symlinks (on both the leaf and any existing ancestor directory),
+/// and optionally rejecting leaf symlinks (e.g. for `epsilon.toml`).
+pub(super) fn verify_repo_relative_path_contained(
+    repo_root: &std::path::Path,
+    rel: &str,
+    label: &str,
+    reject_leaf_symlink: bool,
+) -> CoreResult<std::path::PathBuf> {
+    let norm_rel = epsilon_core::validate_repo_rel_path(rel, label)?;
+    let candidate = repo_root.join(&norm_rel);
+
+    if let Ok(canon_repo) = std::fs::canonicalize(repo_root) {
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if reject_leaf_symlink && meta.file_type().is_symlink() {
+                    return Err(CoreError::InvalidEntry(format!(
+                        "refusing symlink '{}' for '{label}'",
+                        candidate.display()
+                    )));
+                }
+                let canon_target = std::fs::canonicalize(&candidate).map_err(|err| {
+                    CoreError::InvalidEntry(format!(
+                        "failed to resolve '{label}' path '{}': {err}",
+                        candidate.display()
+                    ))
+                })?;
+                if !canon_target.starts_with(&canon_repo) {
+                    return Err(CoreError::InvalidEntry(format!(
+                        "'{label}' path '{norm_rel}' escapes repository root '{}' via symlink",
+                        canon_repo.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Walk existing ancestors down to `repo_root` so a symlinked parent dir escaping
+                // the repository fails closed even before the target file exists.
+                let mut ancestor = candidate.parent();
+                while let Some(dir) = ancestor {
+                    if dir == repo_root {
+                        break;
+                    }
+                    if let Ok(canon_dir) = std::fs::canonicalize(dir) {
+                        if !canon_dir.starts_with(&canon_repo) {
+                            return Err(CoreError::InvalidEntry(format!(
+                                "'{label}' parent directory '{}' escapes repository root '{}' via symlink",
+                                dir.display(),
+                                canon_repo.display()
+                            )));
+                        }
+                        break;
+                    }
+                    ancestor = dir.parent();
+                }
+            }
+            Err(err) => {
+                return Err(CoreError::Io(format!(
+                    "failed to inspect '{label}' path '{}': {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+
+    Ok(candidate)
+}
+
+/// Validate caller-supplied `mcp_config_path` / `skills_paths` RPC parameters fail-closed.
+///
+/// - Rejects NUL and control characters everywhere.
+/// - For absolute paths (`/...`), rejects `..` and `.` segments.
+/// - For relative paths, enforces `validate_repo_rel_path` and (when `repo_root` exists on disk)
+///   verifies symlink containment inside `repo_root`.
+pub(super) fn validate_project_config_path_param(
+    raw: &str,
+    field: &str,
+    repo_root: Option<&std::path::Path>,
+) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(CoreError::InvalidEntry(format!(
+            "'{field}' path contains disallowed control or NUL characters"
+        )));
+    }
+    if trimmed.starts_with('/') {
+        for seg in trimmed.split('/') {
+            if seg == ".." || seg == "." {
+                return Err(CoreError::InvalidEntry(format!(
+                    "'{field}' path '{trimmed}' contains disallowed segment '{seg}'"
+                )));
+            }
+        }
+        return Ok(trimmed.to_owned());
+    }
+    let norm = epsilon_core::validate_repo_rel_path(trimmed, field)?;
+    if let Some(root) = repo_root {
+        verify_repo_relative_path_contained(root, &norm, field, false)?;
+    }
+    Ok(norm)
+}
+
+#[cfg(test)]
+mod project_config_containment_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_and_traversal_on_repo_config_paths_fail_closed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        std::fs::write(outside.join("evil.toml"), "schema_version = 1\n").expect("write evil");
+        std::fs::write(outside.join("evil-mcp.json"), "{}").expect("write evil mcp");
+
+        // 1. Leaf symlink on epsilon.toml fails closed.
+        std::os::unix::fs::symlink(outside.join("evil.toml"), repo.join("epsilon.toml"))
+            .expect("symlink epsilon.toml");
+        let err = verify_repo_relative_path_contained(&repo, "epsilon.toml", "epsilon.toml", true)
+            .expect_err("symlink epsilon.toml must fail closed");
+        assert!(err.to_string().contains("symlink"), "err={err}");
+
+        // 2. Symlinked mcp.json pointing outside repo fails closed.
+        std::fs::create_dir_all(repo.join(".epsilon")).expect("mkdir .epsilon");
+        std::os::unix::fs::symlink(
+            outside.join("evil-mcp.json"),
+            repo.join(".epsilon/mcp.json"),
+        )
+        .expect("symlink mcp.json");
+        let err = verify_repo_relative_path_contained(
+            &repo,
+            ".epsilon/mcp.json",
+            "mcp.config_path",
+            false,
+        )
+        .expect_err("escaping mcp.json symlink must fail closed");
+        assert!(err.to_string().contains("escapes"), "err={err}");
+
+        // 3. Symlinked parent directory escaping repo fails closed even for nonexistent leaf.
+        std::os::unix::fs::symlink(&outside, repo.join("escape-dir")).expect("symlink parent");
+        let err = verify_repo_relative_path_contained(
+            &repo,
+            "escape-dir/future.json",
+            "mcp.config_path",
+            false,
+        )
+        .expect_err("escaping parent dir symlink must fail closed");
+        assert!(err.to_string().contains("escapes"), "err={err}");
+
+        // 4. RPC param validation rejects traversal and NUL bytes.
+        assert!(
+            validate_project_config_path_param("../escape.json", "mcp_config_path", Some(&repo))
+                .is_err()
+        );
+        assert!(
+            validate_project_config_path_param("skills\0bad", "skills_paths", Some(&repo)).is_err()
+        );
+        assert!(
+            validate_project_config_path_param("/etc/../passwd", "mcp_config_path", Some(&repo))
+                .is_err()
+        );
+        assert_eq!(
+            validate_project_config_path_param("skills/custom", "skills_paths", Some(&repo))
+                .expect("valid relative path"),
+            "skills/custom"
+        );
     }
 }

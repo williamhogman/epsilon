@@ -18,6 +18,7 @@ pub mod liveness;
 pub mod loop_detector;
 pub mod mesh;
 pub mod project;
+pub mod project_config;
 pub mod reflection;
 pub mod retry;
 pub mod safe_file;
@@ -132,6 +133,13 @@ pub use project::{
     CreateProjectRequest, ProjectStore, UpdateProjectRequest, aggregate_cross_node_budgets,
     canonicalize_or_validate_git_remote, normalize_git_remote, resolve_cross_node_project_slug,
     suggest_project_slug, validate_project_slug,
+};
+pub use project_config::{
+    BudgetSection, EffectiveProjectConfig, LEGACY_MCP_JSON_REL_PATH, LEGACY_WORKTREE_TOML_REL_PATH,
+    MAX_PROJECT_CONFIG_BYTES, McpSection, PROJECT_CONFIG_FILENAME, PROJECT_CONFIG_SCHEMA_VERSION,
+    ProjectConfig, ProjectConfigSource, ProjectSection, ProjectWorkspaceMode, SkillsSection,
+    SwarmsSection, WorkspaceSection, load_effective_project_config, parse_project_config,
+    render_default_epsilon_toml, resolve_effective_project_config, validate_repo_rel_path,
 };
 pub use reflection::{
     BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID, BoardEventSubscription, CacheHitQuantiles,

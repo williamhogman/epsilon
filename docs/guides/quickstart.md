@@ -72,9 +72,16 @@ Import `nixosModules.default` (alias `nixosModules.epsilon`) to run a hardened s
 }
 ```
 
-#### macOS `nix-darwin` (`darwinModules.default`)
+#### Native macOS `Epsilon.app` and `nix-darwin` (`darwinModules.default`)
 
-Import `darwinModules.default` on Apple Silicon macOS. Choose `launchdMode = "user-agent"` (recommended for interactive developer machines) or `"daemon"` (headless host), keeping `environmentFile` strictly outside `/nix/store`:
+On Apple Silicon macOS (`aarch64-darwin`), you can launch or install the native SwiftUI `Epsilon.app` client directly from the flake:
+
+```bash
+nix run .#epsilon-macos
+nix profile install .#epsilon-macos
+```
+
+With `nix-darwin`, import `darwinModules.default` and set `installMacApp = true` alongside the `launchd` daemon (`launchdMode = "user-agent"` for interactive developer machines or `"daemon"` for headless hosts):
 
 ```nix
 {
@@ -82,6 +89,7 @@ Import `darwinModules.default` on Apple Silicon macOS. Choose `launchdMode = "us
 
   services.epsilon = {
     enable = true;
+    installMacApp = true;
     launchdMode = "user-agent"; # or "daemon"
     model = "gemini-2.5-pro";
     # Mode 0600 runtime file outside /nix/store:
@@ -131,9 +139,71 @@ Pass the compiled asset explicitly with `--wasm`, or copy it next to your `epsil
 epsilon web --wasm target/wasm32-unknown-unknown/release/epsilon_web_ui.wasm --open
 ```
 
+## Guided onboarding (`epsilon setup`, `epsilon doctor`, `epsilon init`)
+
+The fastest path from install to a working session is the built-in onboarding trio:
+
+```bash
+# 1. Detect or save provider auth into mode-0600 ~/.epsilon/daemon.env and hot-reload the daemon
+epsilon setup
+
+# Non-interactive CI / script mode (uses exported GEMINI_API_KEY / OPENAI_API_KEY / gcloud ADC):
+export GEMINI_API_KEY="your-api-key"
+epsilon setup --non-interactive --model gemini-2.5-pro
+
+# 2. Scaffold a canonical checked-in epsilon.toml in your repository (no starter token cap)
+cd /path/to/your/repo
+epsilon init
+
+# 3. Auto-detect git root, slug, origin remote, and epsilon.toml to register the project
+epsilon project add
+
+# 4. Run strictly read-only diagnostics across daemon, env permissions, auth, git, mesh, and WebUI
+epsilon doctor
+```
+
+`epsilon setup` stores credentials atomically in `~/.epsilon/daemon.env` (mode `0600`, never echoing secret values) and invokes `daemon.reload_config` so a running daemon picks up changes immediately with zero restart.
+
+### Checked-in `epsilon.toml`
+
+`epsilon init` creates a canonical `epsilon.toml` (`schema_version = 1`, strict unknown-field rejection, zero secrets, backwards-compatible with `.epsilon/worktree.toml` and `.epsilon/mcp.json`):
+
+```toml
+schema_version = 1
+
+[project]
+slug = "my-repo"
+name = "My Repo"
+# default_model = "gemini-2.5-pro"
+
+[workspace]
+default_mode = "worktree"
+# copy = [".env.example"]
+# symlink = [".venv"]
+# setup = []
+
+[mcp]
+# config_path = ".epsilon/mcp.json"
+
+[skills]
+# paths = ["skills"]
+```
+
+Token budgets remain unset (unlimited) by default unless you explicitly add `[budget]` or update a project via `epsilon project update <slug> --max-tokens <N> --mcp-config <PATH> --skills-path <PATH>`.
+
+### Chief of Staff (`epsilon cos`)
+
+Use `epsilon cos` (backwards-compatible alias: `epsilon user-agent`) to coordinate across projects, swarms, and your Attention Inbox:
+
+```bash
+epsilon cos status
+epsilon cos ask "Which swarms have open questions in my inbox?"
+epsilon inbox list
+```
+
 ## Provider and model setup
 
-`epsilon` talks natively to Google Gemini (AI Studio or Vertex AI) and the OpenAI Responses API directly from your machine or dev VM. The daemon reads provider credentials from its process environment at startup.
+`epsilon` talks natively to Google Gemini (AI Studio or Vertex AI) and the OpenAI Responses API directly from your machine or dev VM. The daemon loads `~/.epsilon/daemon.env` (mode `0600`) plus its process environment at startup and supports zero-restart hot reload via `epsilon setup`.
 
 ### Gemini AI Studio
 
@@ -202,7 +272,9 @@ Key global flags and daemon controls:
 - `--home <DIR>` (or `EPSILON_HOME`): override `~/.epsilon` state directory.
 - `--sock <PATH>` (alias `--socket`, or `EPSILON_SOCK`): override the Unix socket path.
 - `--no-autostart`: fail closed instead of spawning a daemon when the socket is missing.
-- `epsilon daemon status`: inspect running daemon info, active default model, and uptime.
+- `epsilon daemon install [--service user|system]`: install and start a persistent daemon service (`systemd` on Linux; `launchd` LaunchAgent `~/Library/LaunchAgents/io.epsilon.daemon.plist` or LaunchDaemon on macOS).
+- `epsilon daemon uninstall [--purge-env]`: stop and remove the background service (preserving `~/.epsilon/daemon.env` unless `--purge-env`).
+- `epsilon daemon status`: inspect running daemon info, active default model, provider auth status, and counts.
 - `epsilon daemon stop [--drain]`: stop the daemon cleanly (add `--drain` to wait for in-flight turns and tasks).
 - `epsilon daemon upgrade [--binary <PATH>]`: gracefully drain, stop, and restart with a newly built binary.
 

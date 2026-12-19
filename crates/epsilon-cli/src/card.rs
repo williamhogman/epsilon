@@ -52,7 +52,7 @@ pub enum CardCommands {
         /// Sender name (defaults to `$EPSILON_AGENT`, else `user`).
         #[arg(long, value_name = "NAME")]
         from: Option<String>,
-        /// Honest non-impersonating delegator provenance (e.g. `--from chief-of-staff --delegated-by user`, `PR-08`).
+        /// Honest non-impersonating delegator provenance (e.g. `--from chief-of-staff --delegated-by user`).
         #[arg(long, value_name = "NAME")]
         delegated_by: Option<String>,
         /// Recipient(s) (defaults to `@user`); repeatable.
@@ -103,7 +103,7 @@ pub enum CardCommands {
         /// Sender name (defaults to `$EPSILON_AGENT`, else `user`).
         #[arg(long, value_name = "NAME")]
         from: Option<String>,
-        /// Honest non-impersonating delegator provenance (e.g. `--from chief-of-staff --delegated-by user`, `PR-08`).
+        /// Honest non-impersonating delegator provenance (e.g. `--from chief-of-staff --delegated-by user`).
         #[arg(long, value_name = "NAME")]
         delegated_by: Option<String>,
         /// Card kind (`question`, `handoff`, `review`, `artifact`, `alert`, `custom`, `approval`).
@@ -149,7 +149,7 @@ pub enum CardCommands {
         /// Responder name (defaults to `$EPSILON_AGENT`, else `user`).
         #[arg(long, value_name = "NAME")]
         from: Option<String>,
-        /// Honest non-impersonating delegator provenance (e.g. `--from chief-of-staff --delegated-by user`, `PR-08`).
+        /// Honest non-impersonating delegator provenance (e.g. `--from chief-of-staff --delegated-by user`).
         #[arg(long, value_name = "NAME")]
         delegated_by: Option<String>,
         /// Selected choice ID(s); repeatable.
@@ -164,13 +164,13 @@ pub enum CardCommands {
         /// Optional structured JSON response data.
         #[arg(long, value_name = "JSON")]
         data_json: Option<String>,
-        /// Target remote Personal Mesh peer by `PeerId` or node label (routes via `inbox.respond`, ADR 0021).
+        /// Target remote Personal Mesh peer by `PeerId` or node label.
         #[arg(long, value_name = "PEER_ID|LABEL")]
         node: Option<String>,
         /// Freeform response text.
         text: Vec<String>,
     },
-    /// Durably snooze or unsnooze a Card via `inbox.triage` (`CardTriageOp`, `OPP-06`, ADR 0021).
+    /// Durably snooze or unsnooze a Card via `inbox.triage`.
     Snooze {
         /// Target card ID.
         card_id: String,

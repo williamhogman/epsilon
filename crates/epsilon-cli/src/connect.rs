@@ -84,7 +84,7 @@ pub enum ConnectError {
     #[error("daemon RPC error: {0}")]
     Rpc(#[from] RpcClientError),
 
-    #[error("local daemon is not running at '{}' (pass --autostart or run `epsilon daemon`)", socket_path.display())]
+    #[error("local daemon is not running at '{}' (run `epsilon daemon`, or omit `--no-autostart`)", socket_path.display())]
     DaemonNotRunning { socket_path: PathBuf },
 
     #[error("failed to auto-start local daemon at '{}': {reason}", socket_path.display())]

@@ -6,6 +6,7 @@ mod daemon;
 mod gemini;
 pub mod service;
 mod session;
+mod setup;
 pub mod show;
 mod swarm;
 mod transfer;
@@ -39,6 +40,7 @@ use self::board_v2::run_board_v2_command;
 use self::daemon::run_daemon_command;
 use self::gemini::{run_cache_command, run_file_command, run_models_command, run_patch_command};
 use self::session::{run_mcp_command, run_schedule_command, run_session_command, run_task_command};
+use self::setup::{run_doctor_command, run_init_command, run_setup_command};
 use self::show::{run_artifact_command, run_show_command};
 use self::swarm::{run_project_command, run_swarm_command, run_user_agent_command};
 use self::transfer::{run_cp_command, run_git_sync_command};
@@ -135,6 +137,18 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
 
     match cli.command {
         None => run_tui_command(transport, TuiArgs::default()).await,
+        Some(Commands::Setup(args)) => {
+            transport.require_local("setup")?;
+            run_setup_command(&endpoints, args).await
+        }
+        Some(Commands::Doctor(args)) => {
+            transport.require_local("doctor")?;
+            run_doctor_command(&endpoints, args).await
+        }
+        Some(Commands::Init(args)) => {
+            transport.require_local("init")?;
+            run_init_command(args)
+        }
         Some(Commands::Status(args)) => {
             let conn = transport.connect().await?;
             crate::status::run_status_command(&conn, args).await
