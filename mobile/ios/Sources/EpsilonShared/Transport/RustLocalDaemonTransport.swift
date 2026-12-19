@@ -190,11 +190,20 @@ public actor RustLocalDaemonTransport: EpsilonTransport {
         reconnectTask?.cancel()
     }
 
-    /// Resolve `~/.epsilon/daemon.sock` (honoring `EPSILON_DAEMON_SOCK` when set).
+    /// Resolve `~/.epsilon/daemon.sock`, honoring `EPSILON_SOCK`, `EPSILON_DAEMON_SOCK`,
+    /// and `EPSILON_HOME` overrides in order of specificity.
     public nonisolated static func defaultSocketPath() -> String {
-        if let envPath = ProcessInfo.processInfo.environment["EPSILON_DAEMON_SOCK"],
-           !envPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return (envPath as NSString).expandingTildeInPath
+        let env = ProcessInfo.processInfo.environment
+        for key in ["EPSILON_SOCK", "EPSILON_DAEMON_SOCK"] {
+            if let envPath = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !envPath.isEmpty {
+                return (envPath as NSString).expandingTildeInPath
+            }
+        }
+        if let epsHome = env["EPSILON_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !epsHome.isEmpty {
+            let expanded = (epsHome as NSString).expandingTildeInPath
+            return (expanded as NSString).appendingPathComponent("daemon.sock")
         }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return (home as NSString).appendingPathComponent(".epsilon/daemon.sock")

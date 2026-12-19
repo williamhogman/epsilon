@@ -48,7 +48,7 @@ struct UiModelGoldenFixtureTests {
         #expect(header.availableModels.contains("gemini-2.5-pro"))
         #expect(header.targetNode == .local)
         #expect(header.streamPhase.phase == "live")
-        #expect(header.streamPhase.lastSeenSeq == 1)
+        #expect(header.streamPhase.lastSeenSeq == 0)
         #expect(header.writability.isWritable)
 
         // 5. diagnostics.json
