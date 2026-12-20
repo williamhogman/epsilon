@@ -254,8 +254,18 @@ pub fn derive_onboarding_view(
             .map(|d| d.swarms_count)
             .unwrap_or(0),
     );
+    let daemon_sessions_count = state
+        .daemon_info
+        .as_ref()
+        .map(|d| d.sessions_count)
+        .unwrap_or(0);
     let has_workspace = projects_count > 0 || swarms_count > 0;
-    let has_launched_cos_or_session = state.user_agent.is_some() || !state.sessions.is_empty();
+    let has_launched_cos_or_session = state.user_agent.is_some()
+        || !state.sessions.is_empty()
+        || daemon_sessions_count > 0
+        || swarms_count > 0;
+
+    let awaiting_initial_info = healthy && state.daemon_info.is_none();
 
     let stage = if !healthy {
         OnboardingStage::Stage0ConnectionHealth
@@ -284,8 +294,8 @@ pub fn derive_onboarding_view(
     };
 
     let onboarding_complete = stage3_done;
-    let visible =
-        state.active_modal == ActiveModal::Onboarding || (!ob.dismissed && !onboarding_complete);
+    let visible = state.active_modal == ActiveModal::Onboarding
+        || (!ob.dismissed && !onboarding_complete && !awaiting_initial_info);
 
     let offline_recovery = if !daemon_connected {
         let (reconnect_attempt, last_error) = match &state.connection {
@@ -381,15 +391,27 @@ fn build_readiness_view(state: &WebUiState, ob: &OnboardingState) -> OnboardingR
         } else {
             String::new()
         };
+        let gemini_configured = info.providers.gemini.configured
+            || (info.model_configured && default_provider == "gemini");
+        let openai_configured = info.providers.openai.configured
+            || (info.model_configured && default_provider == "openai");
         OnboardingReadinessView {
             default_model,
             default_provider,
             model_configured: info.model_configured,
             model_auth_error: info.model_auth_error.clone(),
-            gemini_configured: info.providers.gemini.configured,
-            gemini_error: info.providers.gemini.error.clone(),
-            openai_configured: info.providers.openai.configured,
-            openai_error: info.providers.openai.error.clone(),
+            gemini_configured,
+            gemini_error: if gemini_configured {
+                None
+            } else {
+                info.providers.gemini.error.clone()
+            },
+            openai_configured,
+            openai_error: if openai_configured {
+                None
+            } else {
+                info.providers.openai.error.clone()
+            },
             env_file_path: info.env_file_path.clone(),
             env_file_loaded: info.env_file_loaded,
             reload_in_flight: ob.reload_in_flight,
@@ -741,6 +763,10 @@ mod tests {
         assert!(!v_ios.device_paired);
         assert_eq!(v_ios.empty_state.kind, EmptyStateKind::DeviceUnpaired);
         assert_ne!(v_ios.empty_state.title, "All clear");
+        assert!(
+            v_ios.visible,
+            "unpaired iOS Stage 0 must remain visible even when daemon_info is None"
+        );
     }
 
     #[test]
@@ -806,5 +832,80 @@ mod tests {
             !view.onboarding_complete,
             "dismissing in Stage 1 must NOT falsely claim onboarding_complete == true"
         );
+    }
+
+    #[test]
+    fn no_premature_setup_guide_flash_before_daemon_info_arrives() {
+        let mut state = WebUiState::new();
+        state.connection = ConnectionStatus::Connected;
+        state.daemon_info = None;
+        let ob = OnboardingState::default();
+        let view = derive_onboarding_view(&state, SurfaceCapabilities::macos(), &ob);
+        assert!(
+            !view.visible,
+            "connected surface awaiting initial daemon.info must not flash Setup Guide"
+        );
+
+        // Explicit manual open via QR/Setup toolbar button still works.
+        state.active_modal = ActiveModal::Onboarding;
+        let manual = derive_onboarding_view(&state, SurfaceCapabilities::macos(), &ob);
+        assert!(manual.visible);
+    }
+
+    #[test]
+    fn gcloud_adc_daemon_info_without_providers_marks_gemini_configured_and_onboarding_complete() {
+        let mut state = WebUiState::new();
+        state.connection = ConnectionStatus::Connected;
+        // Mirrors live macOS daemon authenticated via gcloud ADC with empty daemon.env
+        // and no `providers` object in `daemon.info`.
+        state.daemon_info = Some(DaemonInfoSnapshot {
+            default_model: "gemini-4-neon".to_owned(),
+            model_configured: true,
+            model_auth_error: None,
+            sessions_count: 12,
+            swarms_count: 19,
+            projects_count: 3,
+            env_file_loaded: false,
+            ..DaemonInfoSnapshot::default()
+        });
+        let ob = OnboardingState::default();
+        let view = derive_onboarding_view(&state, SurfaceCapabilities::macos(), &ob);
+        assert_eq!(view.stage, OnboardingStage::Stage3PairAndLaunch);
+        assert!(view.readiness.model_configured);
+        assert!(view.readiness.gemini_configured);
+        assert_eq!(view.readiness.default_provider, "gemini");
+        assert!(view.onboarding_complete);
+        assert!(
+            !view.visible,
+            "existing gcloud ADC workspace must NOT show Setup Guide automatically"
+        );
+        assert_eq!(view.completed_steps, ONBOARDING_TOTAL_STEPS);
+
+        // Manual reopen via toolbar still opens the Setup / QR sheet cleanly.
+        state.active_modal = ActiveModal::Onboarding;
+        let manual = derive_onboarding_view(&state, SurfaceCapabilities::macos(), &ob);
+        assert!(manual.visible);
+    }
+
+    #[test]
+    fn openai_default_model_without_providers_object_derives_openai_configured() {
+        let mut state = WebUiState::new();
+        state.connection = ConnectionStatus::Connected;
+        state.daemon_info = Some(DaemonInfoSnapshot {
+            default_model: "gpt-5".to_owned(),
+            model_configured: true,
+            projects_count: 1,
+            sessions_count: 2,
+            ..DaemonInfoSnapshot::default()
+        });
+        let view = derive_onboarding_view(
+            &state,
+            SurfaceCapabilities::macos(),
+            &OnboardingState::default(),
+        );
+        assert!(view.readiness.openai_configured);
+        assert_eq!(view.readiness.default_provider, "openai");
+        assert!(view.onboarding_complete);
+        assert!(!view.visible);
     }
 }

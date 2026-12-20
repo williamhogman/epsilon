@@ -629,6 +629,8 @@ mod tests {
             model: None,
             swarm_id: Some(SwarmId::from("sw-alpha")),
             agent_name: Some("z-working".to_owned()),
+            project_key: None,
+            host_peer: None,
         });
         for i in 0..80 {
             state.sessions.push(WebSessionSummary {
@@ -643,6 +645,8 @@ mod tests {
                 model: None,
                 swarm_id: None,
                 agent_name: None,
+                project_key: None,
+                host_peer: None,
             });
         }
 

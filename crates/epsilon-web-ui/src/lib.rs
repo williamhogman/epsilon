@@ -971,6 +971,17 @@ mod tests {
     fn theme_toggle_and_view_switching_render_expected_classes() {
         let mut state = WebUiState::new();
         let mut transport = QueueTransport::default();
+        state.sessions.push(WebSessionSummary {
+            session_id: SessionId::from("sess-solo-theme"),
+            title: Some("Solo Thread".to_owned()),
+            workspace_path: "/tmp/solo".to_owned(),
+            state: SessionState::Idle,
+            model: None,
+            swarm_id: None,
+            agent_name: None,
+            project_key: None,
+            host_peer: None,
+        });
         assert!(state.render_app_html().contains("theme-dark"));
         state.handle_ui_event(UiEvent::ToggleTheme, &mut transport);
         assert!(state.render_app_html().contains("theme-light"));
@@ -1187,6 +1198,18 @@ mod tests {
                 "toggle_swarm_group" | "open_swarm" => {
                     json!({ "type": tag, "swarm_id": "swarm-1" })
                 }
+                "toggle_project_group" | "toggle_project_idle_swarms" => {
+                    json!({ "type": tag, "slug": "epsilon" })
+                }
+                "toggle_idle_projects" => json!({ "type": tag }),
+                "set_sidebar_filter_mode" => json!({ "type": tag, "mode": "active" }),
+                "set_sidebar_query" => json!({ "type": tag, "query": "epsilon" }),
+                "toggle_swarm_tree_node" => json!({
+                    "type": tag,
+                    "swarm_id": "swarm-1",
+                    "host_peer": null,
+                    "member_name": "coordinator"
+                }),
                 "kill_task" => json!({ "type": tag, "task_id": "task-1" }),
                 "set_model_name" => json!({ "type": tag, "model": "gemini-4-neon" }),
                 "set_thinking_level" => json!({ "type": tag, "level": "high" }),
@@ -2222,19 +2245,33 @@ mod tests {
             },
             &mut transport,
         );
+        let folded_html = state.render_app_html();
+        assert!(folded_html.contains("User Agent"));
+        assert!(folded_html.contains("home-box"));
+        // Idle project (0 active agents) is cleanly folded behind Idle Projects (1) by default.
+        assert!(folded_html.contains("Idle Projects (1)"));
+        assert!(!folded_html.contains("Epsilon Core"));
+        assert!(folded_html.contains("task-bg-1"));
+        assert!(folded_html.contains("cargo test --workspace"));
+        assert!(folded_html.contains(r#"data-action="kill-task""#));
+        assert!(
+            !folded_html.contains("style=\""),
+            "rendered HTML must never emit inline style attributes under strict CSP style-src 'self'"
+        );
+
+        // Expanding Idle Projects + opening the idle project reveals its title and token budget telemetry.
+        state.handle_ui_event(UiEvent::ToggleIdleProjects, &mut transport);
+        state.handle_ui_event(
+            UiEvent::ToggleProjectGroup {
+                slug: ProjectSlug::from("epsilon"),
+            },
+            &mut transport,
+        );
         let html = state.render_app_html();
-        assert!(html.contains("User Agent"));
-        assert!(html.contains("home-box"));
         assert!(html.contains("Epsilon Core"));
         assert!(html.contains("85%"));
         assert!(html.contains("is-warn"));
-        assert!(html.contains("task-bg-1"));
-        assert!(html.contains("cargo test --workspace"));
-        assert!(html.contains(r#"data-action="kill-task""#));
-        assert!(
-            !html.contains("style=\""),
-            "rendered HTML must never emit inline style attributes under strict CSP style-src 'self'"
-        );
+        assert!(!html.contains("style=\""));
 
         // Kill task emits exact `task.kill` RPC
         let _ = transport.drain_outgoing_requests();
@@ -3161,6 +3198,8 @@ mod tests {
             model: Some(ModelConfig::new("gemini-4-neon")),
             swarm_id: None,
             agent_name: None,
+            project_key: None,
+            host_peer: None,
         });
         state.hydrate_session(
             sample_meta("sess-solo-7", None),
@@ -3955,7 +3994,12 @@ mod tests {
         assert!(html.contains("ui-director"));
         assert!(html.contains(r#"data-host-peer="peer-server-remote""#));
 
-        // Collapsing local self-host does NOT collapse remote self-host!
+        // Toggling local (idle) self-host expands it via `expanded_idle_swarms` without
+        // affecting remote (active) self-host; collapsing remote self-host does NOT affect local!
+        let local_key = SwarmKey::local(SwarmId::from("self-host"));
+        let remote_key = SwarmKey::remote(remote_peer.clone(), SwarmId::from("self-host"));
+        assert!(state.is_swarm_collapsed(&local_key));
+        assert!(!state.is_swarm_collapsed(&remote_key));
         state.handle_ui_event(
             UiEvent::ToggleSwarmGroup {
                 swarm_id: "self-host".to_owned(),
@@ -3963,15 +4007,19 @@ mod tests {
             },
             &mut transport,
         );
-        assert!(
-            state
-                .collapsed_swarms
-                .contains(&SwarmKey::local(SwarmId::from("self-host")))
+        assert!(state.expanded_idle_swarms.contains(&local_key));
+        assert!(!state.is_swarm_collapsed(&local_key));
+        assert!(!state.collapsed_swarms.contains(&remote_key));
+        state.handle_ui_event(
+            UiEvent::ToggleSwarmGroup {
+                swarm_id: "self-host".to_owned(),
+                host_peer: Some(remote_peer.clone()),
+            },
+            &mut transport,
         );
-        assert!(!state.collapsed_swarms.contains(&SwarmKey::remote(
-            remote_peer.clone(),
-            SwarmId::from("self-host")
-        )));
+        assert!(state.collapsed_swarms.contains(&remote_key));
+        assert!(state.is_swarm_collapsed(&remote_key));
+        assert!(!state.is_swarm_collapsed(&local_key));
 
         // Opening remote self-host dispatches mesh.gateway.proxy (NOT local swarm.status)!
         state.handle_ui_event(
@@ -5071,6 +5119,8 @@ mod tests {
             state: SessionState::Streaming,
             swarm_id: None,
             agent_name: None,
+            project_key: None,
+            host_peer: None,
         });
         let html = state.render_app_html();
         assert!(html.contains("All clear — 1 agent active"));

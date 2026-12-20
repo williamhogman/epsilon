@@ -18,6 +18,14 @@ public enum Theme {
     public static let bgSurface = dynamicColor(lightHex: 0xFFFFFF, darkHex: 0x15171C)
     public static let bgElevated = dynamicColor(lightHex: 0xFFFFFF, darkHex: 0x1C1F26)
     public static let bgSubtle = dynamicColor(lightHex: 0xF3F1EC, darkHex: 0x181B22)
+    public static let bgHover = dynamicColor(
+        lightHex: 0x1C1917, lightAlpha: 0.045,
+        darkHex: 0xFFFFFF, darkAlpha: 0.055
+    )
+    public static let bgSelected = dynamicColor(
+        lightHex: 0x1C1917, lightAlpha: 0.08,
+        darkHex: 0xFFFFFF, darkAlpha: 0.10
+    )
 
     // MARK: - Hairlines & Borders
 
@@ -28,6 +36,14 @@ public enum Theme {
     public static let borderDefault = dynamicColor(
         lightHex: 0x1C1917, lightAlpha: 0.13,
         darkHex: 0xFFFFFF, darkAlpha: 0.12
+    )
+    public static let treeRail = dynamicColor(
+        lightHex: 0x1C1917, lightAlpha: 0.13,
+        darkHex: 0xFFFFFF, darkAlpha: 0.13
+    )
+    public static let treeRailStrong = dynamicColor(
+        lightHex: 0x1C1917, lightAlpha: 0.22,
+        darkHex: 0xFFFFFF, darkAlpha: 0.22
     )
 
     // MARK: - Typography
@@ -200,6 +216,49 @@ public struct HairlineDivider: View {
         Rectangle()
             .fill(color)
             .frame(height: 1.0 / max(displayScale, 1.0))
+    }
+}
+
+/// Subtle, reduce-motion-safe pulsing halo modifier for live `working` status indicators.
+public struct PulsingLiveHaloModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isPulsing = false
+
+    public let isActive: Bool
+    public let color: Color
+    public let size: CGFloat
+
+    public init(isActive: Bool, color: Color, size: CGFloat = 7) {
+        self.isActive = isActive
+        self.color = color
+        self.size = size
+    }
+
+    public func body(content: Content) -> some View {
+        ZStack {
+            if isActive && !reduceMotion {
+                Circle()
+                    .fill(color.opacity(isPulsing ? 0.0 : 0.34))
+                    .frame(width: size, height: size)
+                    .scaleEffect(isPulsing ? 2.15 : 1.0)
+                    .onAppear {
+                        withAnimation(.easeOut(duration: 1.5).repeatForever(autoreverses: false)) {
+                            isPulsing = true
+                        }
+                    }
+                    .onDisappear {
+                        isPulsing = false
+                    }
+            }
+            content
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+public extension View {
+    func pulsingLiveHalo(active: Bool, color: Color, size: CGFloat = 7) -> some View {
+        modifier(PulsingLiveHaloModifier(isActive: active, color: color, size: size))
     }
 }
 

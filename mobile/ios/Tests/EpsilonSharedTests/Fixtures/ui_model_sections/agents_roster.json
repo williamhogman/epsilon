@@ -1,8 +1,15 @@
 {
   "active_count": 0,
+  "hidden_retired_count": 0,
+  "killed_count": 0,
+  "max_depth": 0,
   "query": "",
   "rows": [],
   "show_retired": false,
   "status_filter": "all",
-  "total_count": 0
+  "stopped_count": 0,
+  "swarm_title": "",
+  "total_count": 0,
+  "waiting_count": 0,
+  "working_count": 0
 }

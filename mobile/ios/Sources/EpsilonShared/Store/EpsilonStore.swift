@@ -119,6 +119,19 @@ public final class EpsilonStore {
     public let transport: any EpsilonTransport
     public let uiModel: UiModelFFIBridge?
 
+    // MARK: - Cold-Boot Fallback Tree UI State (Used ONLY when Rust `sidebarTree == nil`)
+
+    private var fallbackFilterMode: SidebarFilterModeDTO = .active
+    private var fallbackShowIdleProjects: Bool = false
+    private var fallbackToggledProjectSlugs: Set<String> = []
+    private var fallbackShowIdleSwarmProjectSlugs: Set<String> = []
+    private var fallbackToggledSwarmKeys: Set<String> = []
+    private var fallbackShowRetiredSwarmKeys: Set<String> = []
+    private var fallbackCollapsedTreeNodes: Set<String> = []
+    private var fallbackAgentsShowRetired: Bool = false
+    private var fallbackAgentsQuery: String = ""
+    private var fallbackAgentsStatusFilter: String = "all"
+
     // MARK: - Private Lifecycle & Coalescing Bookkeeping
 
     @ObservationIgnored private var isStarted: Bool = false
@@ -132,6 +145,7 @@ public final class EpsilonStore {
     @ObservationIgnored private var seenUrgentInboxIds: Set<String> = []
     @ObservationIgnored private var lastComposerTextVersion: UInt64 = 0
     @ObservationIgnored private var lastSeenSeqByScope: [EventScope: UInt64] = [:]
+    @ObservationIgnored private var hasHydratedUiModelSidebar: Bool = false
 
     private static let maxLiveBashOutputBytes = 128 * 1024
 
@@ -384,6 +398,9 @@ public final class EpsilonStore {
 
     /// Bootstrap initial snapshots and single global event subscription cleanly.
     private func bootstrapViaUiModel() async {
+        // Mark UiModel connected immediately after `transport.connect()` succeeds so
+        // `awaiting_initial_info` prevents any Stage-0 Setup Guide flash before `daemon.info` lands.
+        syncConnectionStatusToUiModel(.connected(socketPath: daemonInfo?.socketPath ?? ""))
         if let uiModel, let update = try? uiModel.bootstrap() {
             // Subscribe once via Rust UiModel's canonical Global watermark effect.
             for effect in update.effects where effect.effect == "subscribe_events" {
@@ -494,6 +511,291 @@ public final class EpsilonStore {
             await openSession(peerId: peerId, sessionId: sessionId, title: title)
         case .project:
             break
+        }
+    }
+
+    // MARK: - Sidebar Tree & Swarm Org-Tree Delegation to Rust UiModel (Wave 1/2)
+
+    public func toggleProjectGroup(slug: String) {
+        if fallbackToggledProjectSlugs.contains(slug) {
+            fallbackToggledProjectSlugs.remove(slug)
+        } else {
+            fallbackToggledProjectSlugs.insert(slug)
+        }
+        guard let uiModel,
+              let update = try? uiModel.dispatchIntent(.object([
+                  "intent": .string("toggle_project_group"),
+                  "slug": .string(slug),
+              ])) else { return }
+        pullDirtySections(update.dirty.union([.sidebarTree, .agentsRoster]))
+    }
+
+    public func toggleIdleProjects() {
+        fallbackShowIdleProjects.toggle()
+        guard let uiModel,
+              let update = try? uiModel.dispatchIntent(.object([
+                  "intent": .string("toggle_idle_projects"),
+              ])) else { return }
+        pullDirtySections(update.dirty.union([.sidebarTree, .agentsRoster]))
+    }
+
+    public func setSidebarFilterMode(_ mode: SidebarFilterModeDTO) {
+        fallbackFilterMode = mode
+        if mode == .all {
+            fallbackShowIdleProjects = true
+        }
+        guard let uiModel,
+              let update = try? uiModel.dispatchIntent(.object([
+                  "intent": .string("set_sidebar_filter_mode"),
+                  "mode": .string(mode.rawValue),
+              ])) else { return }
+        pullDirtySections(update.dirty.union([.sidebarTree, .agentsRoster]))
+    }
+
+    public func setSidebarQuery(_ query: String) {
+        if sidebarSearchText != query {
+            sidebarSearchText = query
+        }
+        guard let uiModel,
+              let update = try? uiModel.dispatchIntent(.object([
+                  "intent": .string("set_sidebar_query"),
+                  "query": .string(query),
+              ])) else { return }
+        pullDirtySections(update.dirty.union([.sidebarTree, .agentsRoster]))
+    }
+
+    public func toggleProjectIdleSwarms(slug: String) {
+        if fallbackShowIdleSwarmProjectSlugs.contains(slug) {
+            fallbackShowIdleSwarmProjectSlugs.remove(slug)
+        } else {
+            fallbackShowIdleSwarmProjectSlugs.insert(slug)
+        }
+        guard let uiModel,
+              let update = try? uiModel.dispatchIntent(.object([
+                  "intent": .string("toggle_project_idle_swarms"),
+                  "slug": .string(slug),
+              ])) else { return }
+        pullDirtySections(update.dirty.union([.sidebarTree, .agentsRoster]))
+    }
+
+    public func toggleSwarmGroup(swarmId: String, hostPeer: String?) {
+        let normalizedPeer = hostPeer.flatMap { isRemotePeer($0) ? $0 : nil }
+        let key = "\(normalizedPeer ?? "local"):\(swarmId)"
+        if fallbackToggledSwarmKeys.contains(key) {
+            fallbackToggledSwarmKeys.remove(key)
+        } else {
+            fallbackToggledSwarmKeys.insert(key)
+        }
+        var ev: [String: JSONValue] = [
+            "type": .string("toggle_swarm_group"),
+            "swarm_id": .string(swarmId),
+        ]
+        if let normalizedPeer {
+            ev["host_peer"] = .string(normalizedPeer)
+        }
+        guard let uiModel,
+              let update = try? uiModel.dispatchUiEvent(.object(ev)) else { return }
+        pullDirtySections(update.dirty.union([.sidebarTree, .agentsRoster]))
+    }
+
+    public func toggleRetiredWorkers(swarmId: String, hostPeer: String?) {
+        let normalizedPeer = hostPeer.flatMap { isRemotePeer($0) ? $0 : nil }
+        let key = "\(normalizedPeer ?? "local"):\(swarmId)"
+        if fallbackShowRetiredSwarmKeys.contains(key) {
+            fallbackShowRetiredSwarmKeys.remove(key)
+        } else {
+            fallbackShowRetiredSwarmKeys.insert(key)
+        }
+        var ev: [String: JSONValue] = [
+            "type": .string("toggle_retired_workers"),
+            "swarm_id": .string(swarmId),
+        ]
+        if let normalizedPeer {
+            ev["host_peer"] = .string(normalizedPeer)
+        }
+        guard let uiModel,
+              let update = try? uiModel.dispatchUiEvent(.object(ev)) else { return }
+        pullDirtySections(update.dirty.union([.sidebarTree, .agentsRoster]))
+    }
+
+    public func toggleSwarmTreeNode(swarmId: String, hostPeer: String?, memberName: String) {
+        let normalizedPeer = hostPeer.flatMap { isRemotePeer($0) ? $0 : nil }
+        let nodeKey = "\(normalizedPeer ?? "local"):\(swarmId):\(memberName)"
+        if fallbackCollapsedTreeNodes.contains(nodeKey) {
+            fallbackCollapsedTreeNodes.remove(nodeKey)
+        } else {
+            fallbackCollapsedTreeNodes.insert(nodeKey)
+        }
+        var payload: [String: JSONValue] = [
+            "intent": .string("toggle_swarm_tree_node"),
+            "swarm_id": .string(swarmId),
+            "member_name": .string(memberName),
+        ]
+        if let normalizedPeer {
+            payload["host_peer"] = .string(normalizedPeer)
+        }
+        guard let uiModel,
+              let update = try? uiModel.dispatchIntent(.object(payload)) else { return }
+        pullDirtySections(update.dirty.union([.sidebarTree, .agentsRoster]))
+    }
+
+    public func toggleAgentsRetired() {
+        fallbackAgentsShowRetired.toggle()
+        guard let uiModel,
+              let update = try? uiModel.dispatchUiEvent(.object([
+                  "type": .string("toggle_agents_retired"),
+              ])) else { return }
+        pullDirtySections(update.dirty.union([.sidebarTree, .agentsRoster]))
+    }
+
+    public func setAgentsFilter(_ query: String) {
+        fallbackAgentsQuery = query
+        guard let uiModel,
+              let update = try? uiModel.dispatchUiEvent(.object([
+                  "type": .string("set_agents_filter"),
+                  "query": .string(query),
+              ])) else { return }
+        pullDirtySections(update.dirty.union([.agentsRoster]))
+    }
+
+    public func setAgentsStatusFilter(_ status: String) {
+        let normalized = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        fallbackAgentsStatusFilter = normalized.isEmpty ? "all" : normalized
+        guard let uiModel,
+              let update = try? uiModel.dispatchUiEvent(.object([
+                  "type": .string("set_agents_status_filter"),
+                  "status": .string(fallbackAgentsStatusFilter),
+              ])) else { return }
+        pullDirtySections(update.dirty.union([.agentsRoster]))
+    }
+
+    /// Canonical Sidebar Tree projection: strictly prefers Rust `sidebarTree` whenever hydrated,
+    /// with a seamless cold-boot fallback projection so the sidebar never flickers blank before
+    /// the first wire response arrives.
+    public var effectiveSidebarTree: SidebarTreeViewDTO {
+        if let canonical = sidebarTree {
+            let canonicalHasData = !canonical.projects.isEmpty
+                || !canonical.standaloneSwarms.isEmpty
+                || !canonical.soloSessions.isEmpty
+                || canonical.userAgent != nil
+            let localHasData = !projects.isEmpty || !allSwarms.isEmpty
+            if hasHydratedUiModelSidebar || canonicalHasData || !localHasData {
+                return canonical
+            }
+        }
+        return synthesizeFallbackSidebarTree()
+    }
+
+    /// Canonical Swarm Org-Tree roster projection for a swarm: strictly prefers Rust `agentsRoster`
+    /// when hydrated for `(swarmId, peerId)`, falling back to `effectiveSidebarTree` / `activeSwarmRoster`.
+    public func effectiveAgentsRoster(swarmId: String, peerId: String) -> AgentsRosterViewDTO? {
+        let normalizedHostPeer: String? = isRemotePeer(peerId) ? peerId : nil
+        if let roster = agentsRoster,
+           roster.swarmKey?.swarmId == swarmId,
+           roster.swarmKey?.hostPeer == normalizedHostPeer,
+           (!roster.rows.isEmpty || roster.totalCount > 0)
+        {
+            return roster
+        }
+
+        let activeHostPeer: String? = activeSwarmPeerId.flatMap { isRemotePeer($0) ? $0 : nil }
+        let liveRoster: SwarmRoster? = {
+            if let active = activeSwarmRoster,
+               active.swarmId == swarmId,
+               activeHostPeer == normalizedHostPeer
+            {
+                return active
+            }
+            return node(for: peerId)?.swarms.first(where: { $0.swarmId == swarmId })
+        }()
+
+        if let liveRoster {
+            return synthesizeFallbackAgentsRoster(
+                swarm: liveRoster,
+                peerId: peerId,
+                hostPeer: normalizedHostPeer
+            )
+        }
+
+        let sidebar = effectiveSidebarTree
+        let allSwarmNodes = sidebar.projects.flatMap(\.swarms) + sidebar.standaloneSwarms
+        if let match = allSwarmNodes.first(where: { $0.swarmId == swarmId && $0.hostPeer == normalizedHostPeer }) {
+            let maxDepth = match.visibleRows.map(\.depth).max() ?? 0
+            return AgentsRosterViewDTO(
+                swarmKey: match.key,
+                rows: match.visibleRows,
+                showRetired: match.showRetiredWorkers,
+                query: fallbackAgentsQuery,
+                statusFilter: fallbackAgentsStatusFilter,
+                activeCount: match.activeMemberCount,
+                totalCount: match.totalMemberCount,
+                swarmTitle: match.title,
+                projectSlug: match.project,
+                hostLabel: match.hostLabel,
+                workingCount: match.workingCount,
+                waitingCount: match.waitingCount,
+                stoppedCount: match.retiredCount,
+                killedCount: 0,
+                hiddenRetiredCount: match.hiddenRetiredCount,
+                maxDepth: maxDepth,
+                selectedMember: nil
+            )
+        }
+
+        return nil
+    }
+
+    /// Create a new standalone thread/session in the given project workspace and navigate directly into it.
+    public func createSession(inProject slug: String?, repoPath: String, title: String? = nil) async {
+        var params: [String: JSONValue] = [
+            "workspace_path": .string(repoPath),
+        ]
+        if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            params["title"] = .string(title.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let slug, !slug.isEmpty {
+            params["project_key"] = .string(slug)
+        }
+        do {
+            let raw = try await transport.call(method: "session.create", params: .object(params))
+            let sid = raw["session_id"]?.stringValue
+                ?? raw["session"]?["session_id"]?.stringValue
+                ?? raw["id"]?.stringValue
+            if let sid, !sid.isEmpty {
+                await navigate(to: .session(peerId: "local", sessionId: sid, title: title))
+                await refreshAll(refreshRemote: false)
+            }
+        } catch {
+            if !(error is CancellationError) {
+                lastError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Create a new agent swarm bound to a project and navigate directly into its workspace.
+    public func createSwarm(inProject slug: String?, repoPath: String, title: String) async {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var params: [String: JSONValue] = [
+            "title": .string(trimmed),
+            "base_repo_path": .string(repoPath),
+        ]
+        if let slug, !slug.isEmpty {
+            params["project"] = .string(slug)
+        }
+        do {
+            let raw = try await transport.call(method: "swarm.create", params: .object(params))
+            let swid = raw["swarm_id"]?.stringValue
+                ?? raw["roster"]?["swarm_id"]?.stringValue
+                ?? raw["id"]?.stringValue
+            if let swid, !swid.isEmpty {
+                await navigate(to: .swarm(peerId: "local", swarmId: swid))
+                await refreshAll(refreshRemote: false)
+            }
+        } catch {
+            if !(error is CancellationError) {
+                lastError = error.localizedDescription
+            }
         }
     }
 
@@ -837,10 +1139,18 @@ public final class EpsilonStore {
                 ev["host_peer"] = .string(peerId)
             }
             if let update = try? uiModel.dispatchUiEvent(.object(ev)) {
-                pullDirtySections(update.dirty)
+                pullDirtySections(update.dirty.union([.agentsRoster, .board, .sidebarTree]))
+                if !update.effects.isEmpty {
+                    await executeUiEffects(update.effects)
+                }
+            } else {
+                pullDirtySections([.agentsRoster, .board, .sidebarTree])
             }
         }
         await refreshActiveSwarm()
+        if uiModel != nil {
+            pullDirtySections([.agentsRoster, .sidebarTree])
+        }
     }
 
     public func refreshActiveSwarm() async {
@@ -1608,6 +1918,16 @@ public final class EpsilonStore {
         )
 
         var frames: [JSONValue] = []
+        // Ensure `connection_changed: connected` always precedes bootstrap snapshots so a configured
+        // Mac (e.g. gcloud ADC with `model_configured: true`) transitions straight to
+        // `onboardingComplete == true` / `visible == false` without flashing Stage 0.
+        if connectionState.isConnected || daemonInfo != nil || gateway != nil || projects != nil || userAgent != nil {
+            frames.append(.object([
+                "input": .string("connection_changed"),
+                "status": .object(["state": .string("connected")]),
+            ]))
+        }
+
         func enqueue(_ method: String, _ val: JSONValue?) {
             guard let val, let reqId = reqIdByMethod[method] else { return }
             frames.append(.object([
@@ -1620,19 +1940,33 @@ public final class EpsilonStore {
             ]))
         }
 
-        // Feed mesh.list BEFORE / alongside mesh.gateway.snapshot so Rust UiModel's DiagnosticsView
-        // and ConversationHeaderView/BoardView writability checks always observe peer revocations.
+        // Feed daemon.info, project.list, user_agent.status, and mesh.list alongside
+        // mesh.gateway.snapshot so OnboardingView, SidebarTreeView, and DiagnosticsView
+        // observe complete readiness and peer-revocation state atomically.
         if let daemonInfo { enqueue("daemon.info", try? JSONValue.from(daemonInfo)) }
+        if let projects { enqueue("project.list", try? JSONValue.from(projects)) }
+        if let userAgent { enqueue("user_agent.status", try? JSONValue.from(userAgent)) }
         if let meshList { enqueue("mesh.list", try? JSONValue.from(meshList)) }
         if let gateway { enqueue("mesh.gateway.snapshot", try? JSONValue.from(gateway)) }
         if let inbox { enqueue("inbox.list", try? JSONValue.from(inbox)) }
-        if let projects { enqueue("project.list", try? JSONValue.from(projects)) }
-        if let userAgent { enqueue("user_agent.status", try? JSONValue.from(userAgent)) }
 
         if !frames.isEmpty {
             _ = try? uiModel.applyWireBatch(frames)
+            if gateway != nil || projects != nil || userAgent != nil {
+                hasHydratedUiModelSidebar = true
+            }
         }
-        pullDirtySections([.shellChrome, .sidebarTree, .inbox, .diagnostics, .conversationHeader, .board, .iui, .onboarding])
+        pullDirtySections([
+            .shellChrome,
+            .sidebarTree,
+            .inbox,
+            .diagnostics,
+            .conversationHeader,
+            .board,
+            .agentsRoster,
+            .iui,
+            .onboarding,
+        ])
     }
 
     /// Project Rust `UiModel`'s canonical `TranscriptSnapshotDTO` into `SessionEntry` rows so
@@ -1956,6 +2290,509 @@ public final class EpsilonStore {
             startIdx = utf8.index(after: startIdx)
         }
         return String(combined[startIdx...])
+    }
+
+    // MARK: - Cold-Boot Fallback Projections (Used ONLY when Rust `sidebarTree` / `agentsRoster` is nil)
+
+    private func synthesizeFallbackSidebarTree() -> SidebarTreeViewDTO {
+        let trimmedQuery = sidebarSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasQuery = !trimmedQuery.isEmpty
+
+        let knownProjects = projects
+        let projectBySlug = Dictionary(
+            knownProjects.map { ($0.slug, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        // Build all swarm nodes from meshNodes
+        var swarmsByProject: [String: [SidebarSwarmNodeDTO]] = [:]
+        var standaloneSwarmsAll: [SidebarSwarmNodeDTO] = []
+
+        for pair in allSwarms {
+            let node = pair.node
+            let swarm = pair.swarm
+            let hostPeer: String? = node.isLocal ? nil : node.peerId
+            let swarmNode = buildFallbackSwarmNode(
+                swarm: swarm,
+                hostPeer: hostPeer,
+                hostLabel: node.isLocal ? nil : node.label,
+                query: trimmedQuery
+            )
+            let matchedSlug: String? = {
+                if let p = swarm.project, !p.isEmpty, projectBySlug[p] != nil {
+                    return p
+                }
+                if let repo = swarm.baseRepoPath, !repo.isEmpty,
+                   let found = knownProjects.first(where: { $0.repoPath == repo })
+                {
+                    return found.slug
+                }
+                return swarm.project.flatMap { $0.isEmpty ? nil : $0 }
+            }()
+
+            if let slug = matchedSlug, projectBySlug[slug] != nil {
+                swarmsByProject[slug, default: []].append(swarmNode)
+            } else {
+                standaloneSwarmsAll.append(swarmNode)
+            }
+        }
+
+        // Collect direct sessions grouped by project vs solo
+        var sessionsByProject: [String: [WebSessionSummaryDTO]] = [:]
+        var soloSessionsAll: [WebSessionSummaryDTO] = []
+        let uaSessionId = userAgent?.sessionId
+
+        for node in meshNodes {
+            let hostPeer: String? = node.isLocal ? nil : node.peerId
+            for session in node.sessions {
+                if let ua = uaSessionId, !ua.isEmpty, session.sessionId == ua { continue }
+                if let sw = session.swarmId, !sw.isEmpty { continue }
+                let dto = WebSessionSummaryDTO(
+                    sessionId: session.sessionId,
+                    title: session.title,
+                    workspacePath: session.workspacePath ?? "",
+                    state: session.state ?? "idle",
+                    model: session.model,
+                    swarmId: session.swarmId,
+                    agentName: session.agentName,
+                    projectKey: session.projectKey,
+                    hostPeer: hostPeer
+                )
+                let matchedSlug: String? = {
+                    if let key = session.projectKey, !key.isEmpty, projectBySlug[key] != nil {
+                        return key
+                    }
+                    if let ws = session.workspacePath, !ws.isEmpty,
+                       let found = knownProjects.first(where: { $0.repoPath == ws })
+                    {
+                        return found.slug
+                    }
+                    return nil
+                }()
+                if let slug = matchedSlug {
+                    sessionsByProject[slug, default: []].append(dto)
+                } else {
+                    soloSessionsAll.append(dto)
+                }
+            }
+        }
+
+        // Build project groups
+        var allProjectGroups: [SidebarProjectGroupDTO] = []
+        for project in knownProjects {
+            let allSwarmsForProj = swarmsByProject[project.slug] ?? []
+            let activeSwarms = allSwarmsForProj.filter(\.isActive)
+            let idleSwarms = allSwarmsForProj.filter { !$0.isActive }
+            let projSessions = sessionsByProject[project.slug] ?? []
+            let activeSessionCount = projSessions.filter { Self.isStreamingSessionState($0.state.lowercased()) }.count
+            let activeAgentCount = allSwarmsForProj.reduce(0) { $0 + $1.activeMemberCount }
+            let totalAgentCount = allSwarmsForProj.reduce(0) { $0 + $1.totalMemberCount }
+            let isIdle = activeAgentCount == 0 && activeSessionCount == 0 && activeSwarms.isEmpty
+
+            if hasQuery {
+                let projectMatches = project.slug.lowercased().contains(trimmedQuery)
+                    || project.displayTitle.lowercased().contains(trimmedQuery)
+                    || project.repoPath.lowercased().contains(trimmedQuery)
+                let matchingSwarms = allSwarmsForProj.filter { sw in
+                    sw.title.lowercased().contains(trimmedQuery)
+                        || sw.swarmId.lowercased().contains(trimmedQuery)
+                        || sw.visibleRows.contains(where: { $0.name.lowercased().contains(trimmedQuery) })
+                }
+                let matchingSessions = projSessions.filter { s in
+                    (s.title ?? s.sessionId).lowercased().contains(trimmedQuery)
+                }
+                if !projectMatches && matchingSwarms.isEmpty && matchingSessions.isEmpty {
+                    continue
+                }
+            }
+
+            let toggled = fallbackToggledProjectSlugs.contains(project.slug)
+            let collapsed = hasQuery ? false : (isIdle ? !toggled : toggled)
+            let showIdleSwarms = hasQuery || fallbackShowIdleSwarmProjectSlugs.contains(project.slug)
+            let hostingNodes = meshNodes.filter { $0.projects.contains(where: { $0.slug == project.slug }) }
+            let isRemoteOnly = !hostingNodes.isEmpty && hostingNodes.allSatisfy { !$0.isLocal }
+            let hostLabel = isRemoteOnly ? hostingNodes.first?.label : nil
+
+            let group = SidebarProjectGroupDTO(
+                slug: project.slug,
+                name: project.displayTitle,
+                isRemoteOnly: isRemoteOnly,
+                swarms: allSwarmsForProj,
+                crossNodeBudget: budgets.first(where: { $0.project == project.slug }),
+                repoPath: project.repoPath,
+                hostLabel: hostLabel,
+                sessions: projSessions,
+                activeSwarms: activeSwarms,
+                idleSwarms: idleSwarms,
+                activeAgentCount: activeAgentCount,
+                totalAgentCount: totalAgentCount,
+                activeSwarmCount: activeSwarms.count,
+                idleSwarmCount: idleSwarms.count,
+                activeSessionCount: activeSessionCount,
+                isIdle: isIdle,
+                collapsed: collapsed,
+                showIdleSwarms: showIdleSwarms
+            )
+            allProjectGroups.append(group)
+        }
+
+        let activeProjects = allProjectGroups.filter { !$0.isIdle }
+        let idleProjects = allProjectGroups.filter(\.isIdle)
+        let standaloneActive = standaloneSwarmsAll.filter(\.isActive)
+        let standaloneIdle = standaloneSwarmsAll.filter { !$0.isActive }
+        let filteredSolo = hasQuery
+            ? soloSessionsAll.filter { ($0.title ?? $0.sessionId).lowercased().contains(trimmedQuery) }
+            : soloSessionsAll
+
+        let onlineCount = meshNodes.filter(\.online).count
+        let totalActiveAgents = allProjectGroups.reduce(0) { $0 + $1.activeAgentCount }
+            + standaloneSwarmsAll.reduce(0) { $0 + $1.activeMemberCount }
+
+        let cosActive: Bool = {
+            guard isSessionStreaming else { return false }
+            if selection == .chiefOfStaff { return true }
+            if let ua = uaSessionId, !ua.isEmpty { return activeSessionId == ua }
+            return false
+        }()
+
+        return SidebarTreeViewDTO(
+            userAgent: userAgent,
+            projects: allProjectGroups,
+            standaloneSwarms: standaloneSwarmsAll,
+            soloSessions: filteredSolo,
+            reflectionSessions: [],
+            showReflections: false,
+            activeAgentsCount: totalActiveAgents,
+            inboxBadgeCount: unreadInboxCount,
+            meshNodesOnline: onlineCount,
+            meshNodesTotal: meshNodes.count,
+            activeProjects: activeProjects,
+            idleProjects: idleProjects,
+            idleProjectsCount: idleProjects.count,
+            showIdleProjects: hasQuery || fallbackFilterMode == .all || fallbackShowIdleProjects,
+            filterMode: fallbackFilterMode,
+            sidebarQuery: sidebarSearchText,
+            chiefOfStaffActive: cosActive,
+            standaloneActiveSwarms: standaloneActive,
+            standaloneIdleSwarms: standaloneIdle
+        )
+    }
+
+    private func buildFallbackSwarmNode(
+        swarm: SwarmRoster,
+        hostPeer: String?,
+        hostLabel: String?,
+        query: String
+    ) -> SidebarSwarmNodeDTO {
+        let keyStr = "\(hostPeer ?? "local"):\(swarm.swarmId)"
+        let showRetired = fallbackShowRetiredSwarmKeys.contains(keyStr)
+        let (rows, working, waiting, stopped, killed, hiddenRetired) = buildFallbackTreeRows(
+            swarm: swarm,
+            hostPeer: hostPeer,
+            showRetired: showRetired,
+            query: query,
+            statusFilter: "all"
+        )
+        let activeCount = swarm.activeMemberCount
+        let isActive = activeCount > 0
+        let toggled = fallbackToggledSwarmKeys.contains(keyStr)
+        let collapsed = !query.isEmpty ? false : (isActive ? toggled : !toggled)
+
+        return SidebarSwarmNodeDTO(
+            key: SwarmKeyDTO(hostPeer: hostPeer, swarmId: swarm.swarmId),
+            swarmId: swarm.swarmId,
+            hostPeer: hostPeer,
+            hostLabel: hostLabel,
+            title: swarm.title.isEmpty ? swarm.swarmId : swarm.title,
+            project: swarm.project,
+            activeMemberCount: activeCount,
+            totalMemberCount: swarm.members.count,
+            unreadMentions: 0,
+            collapsed: collapsed,
+            showRetiredWorkers: showRetired,
+            visibleRows: rows,
+            hiddenRetiredCount: hiddenRetired,
+            workingCount: working,
+            waitingCount: waiting,
+            retiredCount: stopped + killed,
+            isActive: isActive,
+            boardSeq: 0
+        )
+    }
+
+    private func synthesizeFallbackAgentsRoster(
+        swarm: SwarmRoster,
+        peerId: String,
+        hostPeer: String?
+    ) -> AgentsRosterViewDTO {
+        let (rows, working, waiting, stopped, killed, hiddenRetired) = buildFallbackTreeRows(
+            swarm: swarm,
+            hostPeer: hostPeer,
+            showRetired: fallbackAgentsShowRetired,
+            query: fallbackAgentsQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            statusFilter: fallbackAgentsStatusFilter
+        )
+        let maxDepth = rows.map(\.depth).max() ?? 0
+        return AgentsRosterViewDTO(
+            swarmKey: SwarmKeyDTO(hostPeer: hostPeer, swarmId: swarm.swarmId),
+            rows: rows,
+            showRetired: fallbackAgentsShowRetired,
+            query: fallbackAgentsQuery,
+            statusFilter: fallbackAgentsStatusFilter,
+            activeCount: swarm.activeMemberCount,
+            totalCount: swarm.members.count,
+            swarmTitle: swarm.title.isEmpty ? swarm.swarmId : swarm.title,
+            projectSlug: swarm.project,
+            hostLabel: isRemotePeer(peerId) ? (node(for: peerId)?.label ?? peerId) : nil,
+            workingCount: working,
+            waitingCount: waiting,
+            stoppedCount: stopped,
+            killedCount: killed,
+            hiddenRetiredCount: hiddenRetired,
+            maxDepth: maxDepth,
+            selectedMember: nil
+        )
+    }
+
+    private func buildFallbackTreeRows(
+        swarm: SwarmRoster,
+        hostPeer: String?,
+        showRetired: Bool,
+        query: String,
+        statusFilter: String
+    ) -> (rows: [SwarmTreeRowDTO], working: Int, waiting: Int, stopped: Int, killed: Int, hiddenRetired: Int) {
+        let members = Array(swarm.members.values)
+        let byName = Dictionary(
+            members.map { ($0.name, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var working = 0
+        var waiting = 0
+        var stopped = 0
+        var killed = 0
+        for m in members {
+            switch m.state.lowercased() {
+            case "working", "running", "active": working += 1
+            case "waiting", "stalled", "paused": waiting += 1
+            case "killed", "failed", "error": killed += 1
+            default: stopped += 1
+            }
+        }
+
+        var childrenByParent: [String: [SwarmMember]] = [:]
+        var roots: [SwarmMember] = []
+        for m in members {
+            let parentName = m.parent ?? m.spawnedBy
+            if let p = parentName, !p.isEmpty, p != m.name, byName[p] != nil {
+                childrenByParent[p, default: []].append(m)
+            } else {
+                roots.append(m)
+            }
+        }
+
+        let sortMembers: ([SwarmMember]) -> [SwarmMember] = { list in
+            list.sorted { lhs, rhs in
+                if lhs.name == "coordinator" && rhs.name != "coordinator" { return true }
+                if rhs.name == "coordinator" && lhs.name != "coordinator" { return false }
+                if lhs.isActive != rhs.isActive { return lhs.isActive }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+        }
+
+        func countDescendants(_ name: String, visited: inout Set<String>) -> (total: Int, active: Int) {
+            var total = 0
+            var active = 0
+            for child in childrenByParent[name] ?? [] {
+                guard !visited.contains(child.name) else { continue }
+                visited.insert(child.name)
+                total += 1
+                if child.isActive { active += 1 }
+                let sub = countDescendants(child.name, visited: &visited)
+                total += sub.total
+                active += sub.active
+            }
+            return (total, active)
+        }
+
+        func hasVisibleDescendant(_ name: String, visited: inout Set<String>) -> Bool {
+            for child in childrenByParent[name] ?? [] {
+                guard !visited.contains(child.name) else { continue }
+                visited.insert(child.name)
+                if child.isActive || hasVisibleDescendant(child.name, visited: &visited) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        var rawRows: [SwarmTreeRowDTO] = []
+        var visited = Set<String>()
+        var hiddenRetired = 0
+        let swarmKeyPrefix = "\(hostPeer ?? "local"):\(swarm.swarmId):"
+
+        func walk(_ member: SwarmMember, depth: Int) {
+            guard !visited.contains(member.name) else { return }
+            visited.insert(member.name)
+
+            let lowerState = member.state.lowercased()
+            let isRetired = !member.isActive && lowerState != "waiting" && lowerState != "stalled" && lowerState != "paused"
+            var descVis = Set<String>([member.name])
+            let keepsSubtreeVisible = hasVisibleDescendant(member.name, visited: &descVis)
+
+            if isRetired && !showRetired && depth > 0 && !keepsSubtreeVisible {
+                hiddenRetired += 1
+                return
+            }
+
+            let matchesStatus: Bool = {
+                switch statusFilter {
+                case "working", "active": return member.isActive
+                case "waiting": return ["waiting", "stalled", "paused"].contains(lowerState)
+                case "retired", "stopped": return isRetired
+                default: return true
+                }
+            }()
+
+            let matchesQuery = query.isEmpty
+                || member.name.lowercased().contains(query)
+                || lowerState.contains(query)
+                || (member.branch?.lowercased().contains(query) ?? false)
+                || (member.model?.model.lowercased().contains(query) ?? false)
+
+            let children = sortMembers(childrenByParent[member.name] ?? [])
+            var countVis = Set<String>([member.name])
+            let desc = countDescendants(member.name, visited: &countVis)
+            let isCollapsed = fallbackCollapsedTreeNodes.contains("\(swarmKeyPrefix)\(member.name)")
+
+            let roleLabel: String = {
+                if member.name == "coordinator" || depth == 0 { return "Coordinator" }
+                if !children.isEmpty || depth == 1 { return "Director" }
+                return "Worker"
+            }()
+
+            if matchesStatus && matchesQuery {
+                let isSelected = activeSessionId == member.sessionId
+                rawRows.append(SwarmTreeRowDTO(
+                    name: member.name,
+                    sessionId: member.sessionId,
+                    state: member.state,
+                    model: member.model,
+                    workspaceMode: member.workspaceMode,
+                    branch: member.branch,
+                    parent: member.parent,
+                    spawnedBy: member.spawnedBy,
+                    hostPeer: member.hostPeer ?? hostPeer,
+                    depth: depth,
+                    prefix: "",
+                    isSelected: isSelected,
+                    roleLabel: roleLabel,
+                    hasChildren: !children.isEmpty,
+                    isLastSibling: true,
+                    ancestorContinuations: [],
+                    activeDescendantCount: desc.active,
+                    totalDescendantCount: desc.total,
+                    unreadMentions: 0,
+                    isActive: member.isActive,
+                    isRetired: isRetired,
+                    isCollapsed: isCollapsed
+                ))
+            }
+
+            if !isCollapsed {
+                for child in children {
+                    walk(child, depth: depth + 1)
+                }
+            } else {
+                func markHiddenDescendants(_ parentName: String) {
+                    for child in childrenByParent[parentName] ?? [] {
+                        if visited.insert(child.name).inserted {
+                            markHiddenDescendants(child.name)
+                        }
+                    }
+                }
+                markHiddenDescendants(member.name)
+            }
+        }
+
+        for root in sortMembers(roots) {
+            walk(root, depth: 0)
+        }
+        for m in sortMembers(members) where !visited.contains(m.name) {
+            walk(m, depth: 0)
+        }
+
+        let finalized = Self.finalizeFallbackTreeTopology(rawRows)
+        return (finalized, working, waiting, stopped, killed, hiddenRetired)
+    }
+
+    /// Mirrors Rust `finalize_visible_tree_topology` strictly over the visible slice so fallback
+    /// tree rails also never dangle into hidden/collapsed nodes.
+    private static func finalizeFallbackTreeTopology(_ rows: [SwarmTreeRowDTO]) -> [SwarmTreeRowDTO] {
+        var result: [SwarmTreeRowDTO] = []
+        result.reserveCapacity(rows.count)
+        var stack: [(depth: Int, hasMore: Bool)] = []
+
+        for i in rows.indices {
+            let row = rows[i]
+            let depth = row.depth
+            while let last = stack.last, last.depth >= depth {
+                stack.removeLast()
+            }
+
+            var isLastSibling = true
+            if i + 1 < rows.count {
+                for j in (i + 1)..<rows.count {
+                    if rows[j].depth < depth { break }
+                    if rows[j].depth == depth {
+                        isLastSibling = false
+                        break
+                    }
+                }
+            }
+
+            var continuations = Array(repeating: false, count: depth)
+            for item in stack where item.depth < depth {
+                continuations[item.depth] = item.hasMore
+            }
+
+            var prefix = ""
+            if depth > 0 {
+                if continuations.count > 1 {
+                    for cont in continuations.dropFirst() {
+                        prefix += cont ? "│  " : "   "
+                    }
+                }
+                prefix += isLastSibling ? "└─ " : "├─ "
+            }
+
+            result.append(SwarmTreeRowDTO(
+                name: row.name,
+                sessionId: row.sessionId,
+                state: row.state,
+                model: row.model,
+                workspaceMode: row.workspaceMode,
+                branch: row.branch,
+                parent: row.parent,
+                spawnedBy: row.spawnedBy,
+                hostPeer: row.hostPeer,
+                depth: depth,
+                prefix: prefix,
+                isSelected: row.isSelected,
+                roleLabel: row.roleLabel,
+                hasChildren: row.hasChildren,
+                isLastSibling: isLastSibling,
+                ancestorContinuations: continuations,
+                activeDescendantCount: row.activeDescendantCount,
+                totalDescendantCount: row.totalDescendantCount,
+                unreadMentions: row.unreadMentions,
+                isActive: row.isActive,
+                isRetired: row.isRetired,
+                isCollapsed: row.isCollapsed
+            ))
+            stack.append((depth: depth, hasMore: !isLastSibling))
+        }
+        return result
     }
 }
 

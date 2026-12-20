@@ -85,12 +85,13 @@ pub use state::{
     QueuedPromptChip, RemoteInboxNodeStatus, RemoteSessionContext, RendezvousPairingView, SwarmKey,
     SwarmTreeRow, ThoughtBlockState, TreeNodeRow, WebCardChoice, WebCardKind, WebCardStatus,
     WebCardView, WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState,
-    extract_mentions, model_badges, thinking_level_label, truncate_single_line,
+    extract_mentions, finalize_visible_tree_topology, is_session_active, match_session_to_project,
+    model_badges, thinking_level_label, truncate_single_line,
 };
 pub use transport::{
     ActiveModal, ConnectionStatus, EnvelopeCodec, InboxFilter, InspectorTab, PlaintextJsonCodec,
-    QueueTransport, SwarmTab, ThemeMode, TransportError, TransportKind, UiEvent, WebAction,
-    WebTransport, WebView,
+    QueueTransport, SidebarFilterMode, SwarmTab, ThemeMode, TransportError, TransportKind, UiEvent,
+    WebAction, WebTransport, WebView,
 };
 pub use voice::{
     VoiceBarState, VoiceBarView, VoiceEffect, VoiceHostEvent, VoiceSessionPhase, VoiceTarget,

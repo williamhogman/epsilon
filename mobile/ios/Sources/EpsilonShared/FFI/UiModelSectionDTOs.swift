@@ -464,6 +464,11 @@ public struct ShellChromeViewDTO: Sendable, Codable, Equatable {
 
 // MARK: - 2. SidebarTreeView (sidebar_tree.json)
 
+public enum SidebarFilterModeDTO: String, Sendable, Codable, Hashable, CaseIterable {
+    case active
+    case all
+}
+
 public struct SwarmTreeRowDTO: Sendable, Codable, Hashable, Identifiable {
     public var id: String { "\(hostPeer ?? "local"):\(sessionId):\(name)" }
     public let name: String
@@ -478,6 +483,64 @@ public struct SwarmTreeRowDTO: Sendable, Codable, Hashable, Identifiable {
     public let depth: Int
     public let prefix: String
     public let isSelected: Bool
+    public let roleLabel: String
+    public let hasChildren: Bool
+    public let isLastSibling: Bool
+    public let ancestorContinuations: [Bool]
+    public let activeDescendantCount: Int
+    public let totalDescendantCount: Int
+    public let unreadMentions: Int
+    public let isActive: Bool
+    public let isRetired: Bool
+    public let isCollapsed: Bool
+
+    public init(
+        name: String,
+        sessionId: String,
+        state: String,
+        model: ModelConfig?,
+        workspaceMode: String?,
+        branch: String?,
+        parent: String?,
+        spawnedBy: String?,
+        hostPeer: String?,
+        depth: Int,
+        prefix: String,
+        isSelected: Bool,
+        roleLabel: String = "",
+        hasChildren: Bool = false,
+        isLastSibling: Bool = true,
+        ancestorContinuations: [Bool] = [],
+        activeDescendantCount: Int = 0,
+        totalDescendantCount: Int = 0,
+        unreadMentions: Int = 0,
+        isActive: Bool = false,
+        isRetired: Bool = false,
+        isCollapsed: Bool = false
+    ) {
+        self.name = name
+        self.sessionId = sessionId
+        self.state = state
+        self.model = model
+        self.workspaceMode = workspaceMode
+        self.branch = branch
+        self.parent = parent
+        self.spawnedBy = spawnedBy
+        self.hostPeer = hostPeer
+        self.depth = depth
+        self.prefix = prefix
+        self.isSelected = isSelected
+        self.roleLabel = roleLabel
+        self.hasChildren = hasChildren
+        self.isLastSibling = isLastSibling
+        self.ancestorContinuations = ancestorContinuations
+        self.activeDescendantCount = activeDescendantCount
+        self.totalDescendantCount = totalDescendantCount
+        self.unreadMentions = unreadMentions
+        self.isActive = isActive
+        self.isRetired = isRetired
+        self.isCollapsed = isCollapsed
+    }
 
     enum CodingKeys: String, CodingKey {
         case name, state, model, branch, parent, depth, prefix
@@ -486,6 +549,16 @@ public struct SwarmTreeRowDTO: Sendable, Codable, Hashable, Identifiable {
         case spawnedBy = "spawned_by"
         case hostPeer = "host_peer"
         case isSelected = "is_selected"
+        case roleLabel = "role_label"
+        case hasChildren = "has_children"
+        case isLastSibling = "is_last_sibling"
+        case ancestorContinuations = "ancestor_continuations"
+        case activeDescendantCount = "active_descendant_count"
+        case totalDescendantCount = "total_descendant_count"
+        case unreadMentions = "unread_mentions"
+        case isActive = "is_active"
+        case isRetired = "is_retired"
+        case isCollapsed = "is_collapsed"
     }
 }
 
@@ -504,6 +577,11 @@ public struct SidebarSwarmNodeDTO: Sendable, Codable, Equatable, Identifiable {
     public let showRetiredWorkers: Bool
     public let visibleRows: [SwarmTreeRowDTO]
     public let hiddenRetiredCount: Int
+    public let workingCount: Int
+    public let waitingCount: Int
+    public let retiredCount: Int
+    public let isActive: Bool
+    public let boardSeq: UInt64
 
     enum CodingKeys: String, CodingKey {
         case key, title, project, collapsed
@@ -516,6 +594,11 @@ public struct SidebarSwarmNodeDTO: Sendable, Codable, Equatable, Identifiable {
         case showRetiredWorkers = "show_retired_workers"
         case visibleRows = "visible_rows"
         case hiddenRetiredCount = "hidden_retired_count"
+        case workingCount = "working_count"
+        case waitingCount = "waiting_count"
+        case retiredCount = "retired_count"
+        case isActive = "is_active"
+        case boardSeq = "board_seq"
     }
 }
 
@@ -526,16 +609,40 @@ public struct SidebarProjectGroupDTO: Sendable, Codable, Equatable, Identifiable
     public let isRemoteOnly: Bool
     public let swarms: [SidebarSwarmNodeDTO]
     public let crossNodeBudget: ProjectBudgetSummary?
+    public let repoPath: String
+    public let hostLabel: String?
+    public let sessions: [WebSessionSummaryDTO]
+    public let activeSwarms: [SidebarSwarmNodeDTO]
+    public let idleSwarms: [SidebarSwarmNodeDTO]
+    public let activeAgentCount: Int
+    public let totalAgentCount: Int
+    public let activeSwarmCount: Int
+    public let idleSwarmCount: Int
+    public let activeSessionCount: Int
+    public let isIdle: Bool
+    public let collapsed: Bool
+    public let showIdleSwarms: Bool
 
     enum CodingKeys: String, CodingKey {
-        case slug, name, swarms
+        case slug, name, swarms, sessions, collapsed
         case isRemoteOnly = "is_remote_only"
         case crossNodeBudget = "cross_node_budget"
+        case repoPath = "repo_path"
+        case hostLabel = "host_label"
+        case activeSwarms = "active_swarms"
+        case idleSwarms = "idle_swarms"
+        case activeAgentCount = "active_agent_count"
+        case totalAgentCount = "total_agent_count"
+        case activeSwarmCount = "active_swarm_count"
+        case idleSwarmCount = "idle_swarm_count"
+        case activeSessionCount = "active_session_count"
+        case isIdle = "is_idle"
+        case showIdleSwarms = "show_idle_swarms"
     }
 }
 
 public struct WebSessionSummaryDTO: Sendable, Codable, Equatable, Identifiable {
-    public var id: String { sessionId }
+    public var id: String { hostPeer.map { "\($0):\(sessionId)" } ?? sessionId }
     public let sessionId: String
     public let title: String?
     public let workspacePath: String
@@ -543,6 +650,8 @@ public struct WebSessionSummaryDTO: Sendable, Codable, Equatable, Identifiable {
     public let model: ModelConfig?
     public let swarmId: String?
     public let agentName: String?
+    public let projectKey: String?
+    public let hostPeer: String?
 
     enum CodingKeys: String, CodingKey {
         case title, state, model
@@ -550,6 +659,8 @@ public struct WebSessionSummaryDTO: Sendable, Codable, Equatable, Identifiable {
         case workspacePath = "workspace_path"
         case swarmId = "swarm_id"
         case agentName = "agent_name"
+        case projectKey = "project_key"
+        case hostPeer = "host_peer"
     }
 }
 
@@ -564,6 +675,15 @@ public struct SidebarTreeViewDTO: Sendable, Codable, Equatable {
     public let inboxBadgeCount: Int
     public let meshNodesOnline: Int
     public let meshNodesTotal: Int
+    public let activeProjects: [SidebarProjectGroupDTO]
+    public let idleProjects: [SidebarProjectGroupDTO]
+    public let idleProjectsCount: Int
+    public let showIdleProjects: Bool
+    public let filterMode: SidebarFilterModeDTO
+    public let sidebarQuery: String
+    public let chiefOfStaffActive: Bool
+    public let standaloneActiveSwarms: [SidebarSwarmNodeDTO]
+    public let standaloneIdleSwarms: [SidebarSwarmNodeDTO]
 
     enum CodingKeys: String, CodingKey {
         case projects
@@ -576,6 +696,15 @@ public struct SidebarTreeViewDTO: Sendable, Codable, Equatable {
         case inboxBadgeCount = "inbox_badge_count"
         case meshNodesOnline = "mesh_nodes_online"
         case meshNodesTotal = "mesh_nodes_total"
+        case activeProjects = "active_projects"
+        case idleProjects = "idle_projects"
+        case idleProjectsCount = "idle_projects_count"
+        case showIdleProjects = "show_idle_projects"
+        case filterMode = "filter_mode"
+        case sidebarQuery = "sidebar_query"
+        case chiefOfStaffActive = "chief_of_staff_active"
+        case standaloneActiveSwarms = "standalone_active_swarms"
+        case standaloneIdleSwarms = "standalone_idle_swarms"
     }
 }
 
@@ -1092,6 +1221,16 @@ public struct AgentsRosterViewDTO: Sendable, Codable, Equatable {
     public let statusFilter: String
     public let activeCount: Int
     public let totalCount: Int
+    public let swarmTitle: String
+    public let projectSlug: String?
+    public let hostLabel: String?
+    public let workingCount: Int
+    public let waitingCount: Int
+    public let stoppedCount: Int
+    public let killedCount: Int
+    public let hiddenRetiredCount: Int
+    public let maxDepth: Int
+    public let selectedMember: String?
 
     enum CodingKeys: String, CodingKey {
         case rows, query
@@ -1100,6 +1239,16 @@ public struct AgentsRosterViewDTO: Sendable, Codable, Equatable {
         case statusFilter = "status_filter"
         case activeCount = "active_count"
         case totalCount = "total_count"
+        case swarmTitle = "swarm_title"
+        case projectSlug = "project_slug"
+        case hostLabel = "host_label"
+        case workingCount = "working_count"
+        case waitingCount = "waiting_count"
+        case stoppedCount = "stopped_count"
+        case killedCount = "killed_count"
+        case hiddenRetiredCount = "hidden_retired_count"
+        case maxDepth = "max_depth"
+        case selectedMember = "selected_member"
     }
 }
 

@@ -1176,3 +1176,371 @@ struct StoreLifecycleAndRefreshTests {
         #expect(store.connectionState == .disconnected)
     }
 }
+
+@Suite("Store Project-First Sidebar Tree & Org-Tree Tests")
+struct StoreSidebarAndOrgTreeTests {
+    @MainActor
+    @Test("effectiveSidebarTree groups swarms & sessions by project, folds idle projects, and responds to toggles & query")
+    func projectFirstSidebarTreeGroupingAndToggles() async {
+        let mock = MockTransport()
+        let store = EpsilonStore(transport: mock)
+
+        let activeProject = ProjectRecord(
+            slug: "epsilon",
+            title: "Epsilon",
+            repoPath: "/code/epsilon",
+            canonicalGitRemote: nil,
+            defaultModel: nil,
+            reflectionPolicy: nil,
+            skillsPaths: nil,
+            mcpConfigPath: nil,
+            createdAtMs: nil,
+            updatedAtMs: nil
+        )
+        let idleProject = ProjectRecord(
+            slug: "dormant",
+            title: "Dormant Notes",
+            repoPath: "/code/dormant",
+            canonicalGitRemote: nil,
+            defaultModel: nil,
+            reflectionPolicy: nil,
+            skillsPaths: nil,
+            mcpConfigPath: nil,
+            createdAtMs: nil,
+            updatedAtMs: nil
+        )
+        store.localProjects = [activeProject, idleProject]
+
+        let activeSwarm = SwarmRoster(
+            swarmId: "sw-live",
+            title: "UI Tree Craft",
+            baseRepoPath: "/code/epsilon",
+            project: "epsilon",
+            members: [
+                "coordinator": SwarmMember(
+                    name: "coordinator",
+                    sessionId: "sess-coord",
+                    state: "working",
+                    model: ModelConfig(model: "claude-sonnet-4"),
+                    workspaceMode: "inherit",
+                    branch: "main",
+                    spawnedBy: nil,
+                    parent: nil,
+                    depth: 0,
+                    hostPeer: nil
+                ),
+                "dir-a": SwarmMember(
+                    name: "dir-a",
+                    sessionId: "sess-dir-a",
+                    state: "working",
+                    model: ModelConfig(model: "claude-sonnet-4"),
+                    workspaceMode: "worktree",
+                    branch: "feat/tree",
+                    spawnedBy: "coordinator",
+                    parent: "coordinator",
+                    depth: 1,
+                    hostPeer: nil
+                ),
+                "eng-1": SwarmMember(
+                    name: "eng-1",
+                    sessionId: "sess-eng-1",
+                    state: "waiting",
+                    model: ModelConfig(model: "claude-sonnet-4"),
+                    workspaceMode: "worktree",
+                    branch: "feat/tree-ui",
+                    spawnedBy: "dir-a",
+                    parent: "dir-a",
+                    depth: 2,
+                    hostPeer: nil
+                ),
+                "eng-retired": SwarmMember(
+                    name: "eng-retired",
+                    sessionId: "sess-eng-ret",
+                    state: "stopped",
+                    model: ModelConfig(model: "claude-sonnet-4"),
+                    workspaceMode: "worktree",
+                    branch: "feat/old",
+                    spawnedBy: "dir-a",
+                    parent: "dir-a",
+                    depth: 2,
+                    hostPeer: nil
+                ),
+            ],
+            createdAtMs: 1000
+        )
+
+        let completedSwarm = SwarmRoster(
+            swarmId: "sw-done",
+            title: "Completed Cleanup",
+            baseRepoPath: "/code/epsilon",
+            project: "epsilon",
+            members: [
+                "coordinator": SwarmMember(
+                    name: "coordinator",
+                    sessionId: "sess-old-coord",
+                    state: "stopped",
+                    model: nil,
+                    workspaceMode: nil,
+                    branch: nil,
+                    spawnedBy: nil,
+                    parent: nil,
+                    depth: 0,
+                    hostPeer: nil
+                ),
+            ],
+            createdAtMs: 500
+        )
+
+        let localNode = MeshGatewayNode(
+            peerId: "local-peer",
+            label: "MacBook Pro",
+            isLocal: true,
+            online: true,
+            healthState: "healthy",
+            trustTier: "owner_device",
+            projects: [activeProject, idleProject],
+            swarms: [activeSwarm, completedSwarm],
+            sessions: [
+                SessionSummary(
+                    sessionId: "sess-proj-thread",
+                    projectKey: "epsilon",
+                    workspacePath: "/code/epsilon",
+                    title: "Design review",
+                    agentName: nil,
+                    swarmId: nil,
+                    state: "idle",
+                    model: nil,
+                    entriesCount: 4,
+                    headId: nil,
+                    sessionPath: nil,
+                    createdAtMs: 900
+                ),
+                SessionSummary(
+                    sessionId: "sess-solo",
+                    projectKey: nil,
+                    workspacePath: "/tmp/scratch",
+                    title: "Scratchpad",
+                    agentName: nil,
+                    swarmId: nil,
+                    state: "idle",
+                    model: nil,
+                    entriesCount: 1,
+                    headId: nil,
+                    sessionPath: nil,
+                    createdAtMs: 800
+                ),
+            ]
+        )
+        store.localPeerId = "local-peer"
+        store.meshNodes = [localNode]
+
+        let initial = store.effectiveSidebarTree
+        #expect(initial.filterMode == .active)
+        #expect(initial.activeProjects.count == 1)
+        #expect(initial.activeProjects[0].slug == "epsilon")
+        #expect(initial.activeProjects[0].activeSwarms.count == 1)
+        #expect(initial.activeProjects[0].idleSwarms.count == 1)
+        #expect(initial.activeProjects[0].sessions.count == 1)
+        #expect(initial.activeProjects[0].collapsed == false)
+        #expect(initial.activeProjects[0].showIdleSwarms == false)
+        #expect(initial.idleProjectsCount == 1)
+        #expect(initial.idleProjects[0].slug == "dormant")
+        #expect(initial.idleProjects[0].collapsed == true)
+        #expect(initial.showIdleProjects == false)
+        #expect(initial.soloSessions.count == 1)
+
+        // Verify tree topology rails without dangling continuations into hidden retired worker
+        let liveNode = initial.activeProjects[0].activeSwarms[0]
+        #expect(liveNode.hiddenRetiredCount == 1)
+        #expect(liveNode.visibleRows.map(\.name) == ["coordinator", "dir-a", "eng-1"])
+        #expect(liveNode.visibleRows[0].roleLabel == "Coordinator")
+        #expect(liveNode.visibleRows[1].roleLabel == "Director")
+        #expect(liveNode.visibleRows[2].roleLabel == "Worker")
+        #expect(liveNode.visibleRows[2].ancestorContinuations == [false, false])
+        #expect(liveNode.visibleRows[2].isLastSibling == true)
+
+        // Toggle project collapse, idle projects drawer, idle swarms, retired workers, and tree node collapse
+        store.toggleProjectGroup(slug: "epsilon")
+        #expect(store.effectiveSidebarTree.activeProjects[0].collapsed == true)
+        store.toggleProjectGroup(slug: "epsilon")
+        #expect(store.effectiveSidebarTree.activeProjects[0].collapsed == false)
+
+        store.toggleIdleProjects()
+        #expect(store.effectiveSidebarTree.showIdleProjects == true)
+
+        store.toggleProjectIdleSwarms(slug: "epsilon")
+        #expect(store.effectiveSidebarTree.activeProjects[0].showIdleSwarms == true)
+
+        store.toggleRetiredWorkers(swarmId: "sw-live", hostPeer: nil)
+        let withRetired = store.effectiveSidebarTree.activeProjects[0].activeSwarms[0]
+        #expect(withRetired.hiddenRetiredCount == 0)
+        #expect(withRetired.visibleRows.map(\.name) == ["coordinator", "dir-a", "eng-1", "eng-retired"])
+        #expect(withRetired.visibleRows[2].isLastSibling == false)
+        #expect(withRetired.visibleRows[3].isLastSibling == true)
+
+        // Collapse dir-a subtree via toggleSwarmTreeNode
+        store.toggleSwarmTreeNode(swarmId: "sw-live", hostPeer: nil, memberName: "dir-a")
+        let collapsedSubtree = store.effectiveSidebarTree.activeProjects[0].activeSwarms[0]
+        #expect(collapsedSubtree.visibleRows.map(\.name) == ["coordinator", "dir-a"])
+        #expect(collapsedSubtree.visibleRows[1].isCollapsed == true)
+        #expect(collapsedSubtree.visibleRows[1].totalDescendantCount == 2)
+
+        // Filter mode All vs Active + Query auto-expanding matching idle project
+        store.setSidebarFilterMode(.all)
+        #expect(store.effectiveSidebarTree.filterMode == .all)
+        store.setSidebarFilterMode(.active)
+        #expect(store.effectiveSidebarTree.filterMode == .active)
+
+        store.setSidebarQuery("dormant")
+        let searched = store.effectiveSidebarTree
+        #expect(searched.activeProjects.isEmpty)
+        #expect(searched.idleProjects.count == 1)
+        #expect(searched.idleProjects[0].collapsed == false)
+        #expect(searched.showIdleProjects == true)
+
+        store.setSidebarQuery("")
+        #expect(store.effectiveSidebarTree.activeProjects.count == 1)
+
+        // Verify effectiveAgentsRoster exposes working/waiting/stopped counts & tree node collapse
+        let roster = store.effectiveAgentsRoster(swarmId: "sw-live", peerId: "local-peer")
+        #expect(roster != nil)
+        #expect(roster?.workingCount == 2)
+        #expect(roster?.waitingCount == 1)
+        #expect(roster?.stoppedCount == 1)
+        #expect(roster?.rows.map(\.name) == ["coordinator", "dir-a"])
+
+        store.toggleSwarmTreeNode(swarmId: "sw-live", hostPeer: nil, memberName: "dir-a")
+        store.toggleAgentsRetired()
+        let expandedRoster = store.effectiveAgentsRoster(swarmId: "sw-live", peerId: "local-peer")
+        #expect(expandedRoster?.rows.map(\.name) == ["coordinator", "dir-a", "eng-1", "eng-retired"])
+
+        // Multi-node isolation: when local and remote swarms share identical `swarmId`,
+        // `effectiveAgentsRoster` must strictly match `(hostPeer, swarmId)` and never bleed `activeSwarmRoster` across peers.
+        let remoteSameIdSwarm = SwarmRoster(
+            swarmId: "sw-live",
+            title: "Remote UI Tree Craft",
+            baseRepoPath: "/srv/epsilon",
+            project: "epsilon",
+            members: [
+                "remote-coord": SwarmMember(
+                    name: "remote-coord",
+                    sessionId: "sess-rem-coord",
+                    state: "working",
+                    model: ModelConfig(model: "claude-sonnet-4"),
+                    workspaceMode: "inherit",
+                    branch: "main",
+                    spawnedBy: nil,
+                    parent: nil,
+                    depth: 0,
+                    hostPeer: "remote-peer-b"
+                ),
+            ],
+            createdAtMs: 2000
+        )
+        let remoteNode = MeshGatewayNode(
+            peerId: "remote-peer-b",
+            label: "Studio Server",
+            isLocal: false,
+            online: true,
+            healthState: "healthy",
+            trustTier: "dev_server",
+            projects: [],
+            swarms: [remoteSameIdSwarm],
+            sessions: []
+        )
+        store.meshNodes = [localNode, remoteNode]
+        store.activeSwarmRoster = activeSwarm
+        store.activeSwarmPeerId = "local-peer"
+        let remoteRoster = store.effectiveAgentsRoster(swarmId: "sw-live", peerId: "remote-peer-b")
+        #expect(remoteRoster?.swarmTitle == "Remote UI Tree Craft")
+        #expect(remoteRoster?.rows.map(\.name) == ["remote-coord"])
+    }
+
+    @MainActor
+    @Test("DaemonInfo round-trips gcloud ADC readiness fields and EpsilonStore marks configured Mac onboarding complete")
+    func daemonInfoRoundTripAndGcloudAdcOnboardingComplete() async throws {
+        let gcloudDaemonInfoJSON = """
+        {
+          "daemon_version": "0.1.0",
+          "pid": 4242,
+          "home_dir": "/Users/dev/.epsilon",
+          "socket_path": "/Users/dev/.epsilon/daemon.sock",
+          "default_model": { "model": "gemini-2.5-pro", "thinking_level": "medium" },
+          "default_model_name": "gemini-2.5-pro",
+          "default_provider": "vertex_adc",
+          "active_turns": 1,
+          "sessions_count": 12,
+          "swarms_count": 3,
+          "projects_count": 4,
+          "tasks_count": 0,
+          "running_tasks": 0,
+          "schedules_count": 1,
+          "latest_seq": 88,
+          "model_configured": true,
+          "providers": {
+            "gemini": { "configured": false, "error": "GEMINI_API_KEY not set (using gcloud ADC)" },
+            "openai": { "configured": false }
+          },
+          "env_file_path": "/Users/dev/.epsilon/.env",
+          "env_file_loaded": false,
+          "draining": false
+        }
+        """.data(using: .utf8)!
+
+        let decoded = try JSONDecoder().decode(DaemonInfo.self, from: gcloudDaemonInfoJSON)
+        #expect(decoded.modelConfigured == true)
+        #expect(decoded.projectsCount == 4)
+        #expect(decoded.sessionsCount == 12)
+        #expect(decoded.swarmsCount == 3)
+        #expect(decoded.defaultModelName == "gemini-2.5-pro")
+        #expect(decoded.defaultProvider == "vertex_adc")
+        #expect(decoded.providers?.gemini?.configured == false)
+        #expect(decoded.providers?.gemini?.error == "GEMINI_API_KEY not set (using gcloud ADC)")
+        #expect(decoded.providers?.openai?.configured == false)
+        #expect(decoded.envFilePath == "/Users/dev/.epsilon/.env")
+        #expect(decoded.envFileLoaded == false)
+
+        // Verify `JSONValue.from(daemonInfo)` preserves EVERY onboarding readiness field without stripping!
+        let roundTripped = try JSONValue.from(decoded)
+        #expect(roundTripped["model_configured"]?.boolValue == true)
+        #expect(roundTripped["projects_count"]?.uint64Value == 4)
+        #expect(roundTripped["sessions_count"]?.uint64Value == 12)
+        #expect(roundTripped["swarms_count"]?.uint64Value == 3)
+        #expect(roundTripped["default_model_name"]?.stringValue == "gemini-2.5-pro")
+        #expect(roundTripped["default_provider"]?.stringValue == "vertex_adc")
+        #expect(roundTripped["providers"]?["gemini"]?["configured"]?.boolValue == false)
+        #expect(roundTripped["providers"]?["openai"]?["configured"]?.boolValue == false)
+        #expect(roundTripped["env_file_path"]?.stringValue == "/Users/dev/.epsilon/.env")
+        #expect(roundTripped["env_file_loaded"]?.boolValue == false)
+
+        // Feed full bootstrap through EpsilonStore and verify configured gcloud ADC Mac never sticks on Setup Guide.
+        let mock = MockTransport()
+        try await mock.setFixture(for: "daemon.info", data: gcloudDaemonInfoJSON)
+        try await mock.setFixture(for: "project.list", data: try loadGoldenFixture("project_list"))
+        try await mock.setFixture(for: "user_agent.status", data: try loadGoldenFixture("user_agent_status"))
+        try await mock.setFixture(for: "mesh.list", data: try loadGoldenFixture("mesh_list"))
+        try await mock.setFixture(for: "mesh.status", data: try loadGoldenFixture("mesh_status"))
+        try await mock.setFixture(for: "mesh.gateway.snapshot", data: try loadGoldenFixture("mesh_gateway_snapshot"))
+        try await mock.setFixture(for: "mesh.budget.summary", data: try loadGoldenFixture("mesh_budget_summary"))
+        try await mock.setFixture(for: "inbox.list", data: try loadGoldenFixture("inbox_list"))
+
+        let store = EpsilonStore(transport: mock)
+        await store.start()
+        defer { Task { await store.stop() } }
+
+        #expect(store.daemonInfo?.modelConfigured == true)
+        #expect(store.daemonInfo?.projectsCount == 4)
+        #expect(store.daemonInfo?.sessionsCount == 12)
+        #expect(store.daemonInfo?.swarmsCount == 3)
+        #expect(store.daemonInfo?.providers?.gemini?.configured == false)
+        #expect(store.localProjects.count == 3)
+
+        // When the native Rust `UiModelFFIBridge` xcframework is linked, assert exact Rust L5 OnboardingView outcome.
+        if let onboarding = store.onboardingView {
+            #expect(onboarding.daemonConnected == true)
+            #expect(onboarding.readiness.modelConfigured == true)
+            #expect(onboarding.onboardingComplete == true)
+            #expect(onboarding.visible == false)
+        }
+    }
+}

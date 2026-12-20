@@ -31,8 +31,8 @@ use crate::artifact_state::{
     ArtifactTabItem, TurnArtifactItem, WebArtifactFileSummary, detect_preview_kind,
 };
 use crate::commands::{
-    PaletteAction, build_palette_items, filter_slash_commands, parse_thinking_level,
-    parse_toggle_arg,
+    PaletteAction, build_palette_items, filter_slash_commands, is_reflection_session,
+    parse_thinking_level, parse_toggle_arg,
 };
 use crate::remote_stream::{
     PeerSubscriptionKey, PeerSubscriptionRecord, ReadOnlyReason, RpcAccessClass, TargetNode,
@@ -40,8 +40,8 @@ use crate::remote_stream::{
 };
 use crate::sanitize::build_safe_image_data_uri;
 use crate::transport::{
-    ActiveModal, ConnectionStatus, InboxFilter, InspectorTab, SwarmTab, ThemeMode, UiEvent,
-    WebAction, WebTransport, WebView,
+    ActiveModal, ConnectionStatus, InboxFilter, InspectorTab, SidebarFilterMode, SwarmTab,
+    ThemeMode, UiEvent, WebAction, WebTransport, WebView,
 };
 use crate::voice::VoiceBarState;
 
@@ -54,6 +54,11 @@ pub const DEFAULT_BOARD_VISIBLE_LIMIT: usize = 40;
 /// Canonical definition of an active swarm member (`WUI-P1-02`): `Working | Waiting`.
 pub fn is_member_active(state: MemberState) -> bool {
     matches!(state, MemberState::Working | MemberState::Waiting)
+}
+
+/// Canonical definition of an active direct session: any state other than `Idle`.
+pub fn is_session_active(state: SessionState) -> bool {
+    !matches!(state, SessionState::Idle)
 }
 
 /// Sanitize raw daemon / provider / proxy error messages before surfacing them in the
@@ -296,6 +301,109 @@ pub struct WebSessionSummary {
     pub swarm_id: Option<SwarmId>,
     #[serde(default)]
     pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_peer: Option<PeerId>,
+}
+
+/// Deterministically match a direct session to a known project:
+/// 1. `session.project_key` matching a project's `slug` (exact match first, then lowercase).
+/// 2. `session.workspace_path` exact or path-prefix match against `project.repo_path`
+///    (trimmed of trailing `/`), preferring the longest `repo_path` and tie-breaking by `slug` asc.
+pub fn match_session_to_project(
+    session: &WebSessionSummary,
+    projects: &[ProjectRecord],
+) -> Option<ProjectSlug> {
+    if let Some(raw_key) = session.project_key.as_deref() {
+        let key = raw_key.trim();
+        if !key.is_empty() {
+            if let Some(exact) = projects.iter().find(|p| p.slug.as_str() == key) {
+                return Some(exact.slug.clone());
+            }
+            let key_lower = key.to_ascii_lowercase();
+            let mut ci_match: Option<&ProjectRecord> = None;
+            for p in projects {
+                if p.slug.as_str().to_ascii_lowercase() == key_lower
+                    && ci_match.is_none_or(|best| p.slug.as_str() < best.slug.as_str())
+                {
+                    ci_match = Some(p);
+                }
+            }
+            if let Some(matched) = ci_match {
+                return Some(matched.slug.clone());
+            }
+        }
+    }
+
+    let ws = session.workspace_path.trim().trim_end_matches('/');
+    if ws.is_empty() {
+        return None;
+    }
+    let mut best: Option<(&ProjectRecord, usize)> = None;
+    for p in projects {
+        let repo = p.repo_path.trim().trim_end_matches('/');
+        if repo.is_empty() {
+            continue;
+        }
+        let matches_path = ws == repo
+            || (ws.len() > repo.len()
+                && ws.starts_with(repo)
+                && ws.as_bytes().get(repo.len()) == Some(&b'/'));
+        if matches_path {
+            let replace = match best {
+                None => true,
+                Some((best_p, best_len)) => {
+                    repo.len() > best_len
+                        || (repo.len() == best_len && p.slug.as_str() < best_p.slug.as_str())
+                }
+            };
+            if replace {
+                best = Some((p, repo.len()));
+            }
+        }
+    }
+    best.map(|(p, _)| p.slug.clone())
+}
+
+fn parse_session_summary_value(
+    item: &Value,
+    host_peer: Option<PeerId>,
+) -> Option<WebSessionSummary> {
+    if let Ok(mut summary) = serde_json::from_value::<WebSessionSummary>(item.clone()) {
+        if summary
+            .project_key
+            .as_deref()
+            .is_some_and(|k| k.trim().is_empty())
+        {
+            summary.project_key = None;
+        }
+        summary.host_peer = host_peer;
+        return Some(summary);
+    }
+    let meta = item
+        .get("meta")
+        .and_then(|m| serde_json::from_value::<SessionMeta>(m.clone()).ok())?;
+    let state = item
+        .get("state")
+        .and_then(|s| serde_json::from_value::<SessionState>(s.clone()).ok())
+        .unwrap_or_default();
+    let project_key = if meta.project_key.trim().is_empty() {
+        None
+    } else {
+        Some(meta.project_key)
+    };
+    Some(WebSessionSummary {
+        session_id: meta.session_id,
+        title: meta.title,
+        workspace_path: meta.workspace_path,
+        state,
+        model: Some(meta.model),
+        swarm_id: meta.swarm_id,
+        agent_name: meta.agent_name,
+        project_key,
+        host_peer,
+    })
 }
 
 /// Node-scoped key uniquely identifying a local (`host_peer: None`) or remote
@@ -871,6 +979,84 @@ pub struct SwarmTreeRow {
     pub depth: usize,
     pub prefix: String,
     pub is_selected: bool,
+    #[serde(default)]
+    pub role_label: String,
+    #[serde(default)]
+    pub has_children: bool,
+    #[serde(default)]
+    pub is_last_sibling: bool,
+    #[serde(default)]
+    pub ancestor_continuations: Vec<bool>,
+    #[serde(default)]
+    pub active_descendant_count: usize,
+    #[serde(default)]
+    pub total_descendant_count: usize,
+    #[serde(default)]
+    pub unread_mentions: usize,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub is_retired: bool,
+    #[serde(default)]
+    pub is_collapsed: bool,
+}
+
+/// Recompute `is_last_sibling`, `ancestor_continuations` (exact length = `depth`),
+/// and Unicode box-drawing `prefix` (`├─ `, `└─ `, `│  `, `   `) strictly over the
+/// visible filtered/partitioned slice so tree rails never dangle into hidden or
+/// collapsed nodes.
+pub fn finalize_visible_tree_topology(rows: &mut [SwarmTreeRow]) {
+    let n = rows.len();
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for i in 0..n {
+        let depth = rows[i].depth;
+        while stack.last().is_some_and(|&(sd, _)| sd >= depth) {
+            stack.pop();
+        }
+
+        let mut is_last_sibling = true;
+        for next in &rows[i + 1..] {
+            if next.depth < depth {
+                break;
+            }
+            if next.depth == depth {
+                is_last_sibling = false;
+                break;
+            }
+        }
+
+        let mut ancestor_continuations = vec![false; depth];
+        for &(sd, has_more) in &stack {
+            if sd < depth {
+                ancestor_continuations[sd] = has_more;
+            }
+        }
+
+        let prefix = if depth == 0 {
+            String::new()
+        } else {
+            let mut p = String::with_capacity(depth * 4);
+            for &cont in ancestor_continuations.iter().skip(1) {
+                if cont {
+                    p.push_str("│  ");
+                } else {
+                    p.push_str("   ");
+                }
+            }
+            if is_last_sibling {
+                p.push_str("└─ ");
+            } else {
+                p.push_str("├─ ");
+            }
+            p
+        };
+
+        rows[i].is_last_sibling = is_last_sibling;
+        rows[i].ancestor_continuations = ancestor_continuations;
+        rows[i].prefix = prefix;
+
+        stack.push((depth, !is_last_sibling));
+    }
 }
 
 /// Pending RPC request category so responses automatically hydrate state.
@@ -1128,6 +1314,14 @@ pub struct WebUiState {
     pub swarms: Vec<WebSwarmSummary>,
     pub swarm_rosters: BTreeMap<SwarmKey, SwarmRoster>,
     pub collapsed_swarms: BTreeSet<SwarmKey>,
+    pub expanded_idle_swarms: BTreeSet<SwarmKey>,
+    pub collapsed_projects: BTreeSet<ProjectSlug>,
+    pub expanded_idle_projects: BTreeSet<ProjectSlug>,
+    pub show_idle_projects: bool,
+    pub sidebar_filter_mode: SidebarFilterMode,
+    pub sidebar_query: String,
+    pub show_idle_swarms: BTreeSet<ProjectSlug>,
+    pub collapsed_swarm_nodes: BTreeMap<SwarmKey, BTreeSet<String>>,
     pub active_swarm_id: Option<SwarmId>,
     pub active_swarm_host_peer: Option<PeerId>,
     pub swarm_roster: Option<SwarmRoster>,
@@ -1148,6 +1342,7 @@ pub struct WebUiState {
     pub local_peer_id: Option<PeerId>,
     pub local_node_label: Option<String>,
     pub mesh_nodes: Vec<GatewayNodeSnapshot>,
+    pub(crate) local_project_slugs: BTreeSet<ProjectSlug>,
     pub(crate) remote_project_slugs: BTreeSet<ProjectSlug>,
     pub mesh_peers: Vec<PeerRecord>,
     pub peer_labels: BTreeMap<PeerId, String>,
@@ -1310,6 +1505,14 @@ impl WebUiState {
             swarms: Vec::new(),
             swarm_rosters: BTreeMap::new(),
             collapsed_swarms: BTreeSet::new(),
+            expanded_idle_swarms: BTreeSet::new(),
+            collapsed_projects: BTreeSet::new(),
+            expanded_idle_projects: BTreeSet::new(),
+            show_idle_projects: false,
+            sidebar_filter_mode: SidebarFilterMode::Active,
+            sidebar_query: String::new(),
+            show_idle_swarms: BTreeSet::new(),
+            collapsed_swarm_nodes: BTreeMap::new(),
             active_swarm_id: None,
             active_swarm_host_peer: None,
             swarm_roster: None,
@@ -1328,6 +1531,7 @@ impl WebUiState {
             local_peer_id: None,
             local_node_label: None,
             mesh_nodes: Vec::new(),
+            local_project_slugs: BTreeSet::new(),
             remote_project_slugs: BTreeSet::new(),
             mesh_peers: Vec::new(),
             peer_labels: BTreeMap::new(),
@@ -2097,7 +2301,13 @@ impl WebUiState {
             | UiEvent::ToggleAgentsRetired
             | UiEvent::SetAgentsFilter { .. }
             | UiEvent::SetAgentsStatusFilter { .. } => Some(DIRTY_WORKSPACE),
-            UiEvent::ToggleReflections => Some(DIRTY_SIDEBAR),
+            UiEvent::ToggleReflections
+            | UiEvent::ToggleProjectGroup { .. }
+            | UiEvent::ToggleIdleProjects
+            | UiEvent::SetSidebarFilterMode { .. }
+            | UiEvent::SetSidebarQuery { .. }
+            | UiEvent::ToggleProjectIdleSwarms { .. } => Some(DIRTY_SIDEBAR),
+            UiEvent::ToggleSwarmTreeNode { .. } => Some(DIRTY_SIDEBAR | DIRTY_AGENTS_ROSTER),
             UiEvent::SetBoardUrgent { .. } | UiEvent::SetModelPopoverOpen { .. } => {
                 Some(DIRTY_NONE)
             }
@@ -2326,8 +2536,54 @@ impl WebUiState {
                 host_peer,
             } => {
                 let key = self.resolve_swarm_key(&SwarmId::from(swarm_id), host_peer);
-                if !self.collapsed_swarms.remove(&key) {
+                if self.is_swarm_idle_collapsed_by_default(&key) {
+                    if !self.expanded_idle_swarms.remove(&key) {
+                        self.expanded_idle_swarms.insert(key);
+                    }
+                } else if !self.collapsed_swarms.remove(&key) {
                     self.collapsed_swarms.insert(key);
+                }
+            }
+            UiEvent::ToggleProjectGroup { slug } => {
+                if self.is_project_idle(&slug) {
+                    if !self.expanded_idle_projects.remove(&slug) {
+                        self.expanded_idle_projects.insert(slug);
+                    }
+                } else if !self.collapsed_projects.remove(&slug) {
+                    self.collapsed_projects.insert(slug);
+                }
+            }
+            UiEvent::ToggleIdleProjects => {
+                if self.sidebar_filter_mode == SidebarFilterMode::All {
+                    self.sidebar_filter_mode = SidebarFilterMode::Active;
+                    self.show_idle_projects = false;
+                } else {
+                    self.show_idle_projects = !self.show_idle_projects;
+                }
+            }
+            UiEvent::SetSidebarFilterMode { mode } => {
+                self.sidebar_filter_mode = mode;
+            }
+            UiEvent::SetSidebarQuery { query } => {
+                self.sidebar_query = query;
+            }
+            UiEvent::ToggleProjectIdleSwarms { slug } => {
+                if !self.show_idle_swarms.remove(&slug) {
+                    self.show_idle_swarms.insert(slug);
+                }
+            }
+            UiEvent::ToggleSwarmTreeNode {
+                swarm_id,
+                host_peer,
+                member_name,
+            } => {
+                let trimmed = member_name.trim();
+                if !trimmed.is_empty() {
+                    let key = self.resolve_swarm_key(&SwarmId::from(swarm_id), host_peer);
+                    let entry = self.collapsed_swarm_nodes.entry(key).or_default();
+                    if !entry.remove(trimmed) {
+                        entry.insert(trimmed.to_owned());
+                    }
                 }
             }
             UiEvent::OpenUserAgent => {
@@ -5190,7 +5446,82 @@ impl WebUiState {
         let Some(roster) = &self.swarm_roster else {
             return Vec::new();
         };
-        self.build_swarm_tree_rows_for(roster)
+        let key = self
+            .active_swarm_key()
+            .filter(|k| k.swarm_id == roster.swarm_id)
+            .unwrap_or_else(|| SwarmKey::local(roster.swarm_id.clone()));
+        self.build_swarm_tree_rows_for_key(&key, roster)
+    }
+
+    /// True when a swarm has zero active members and is not the currently selected swarm
+    /// (so it defaults to collapsed in the sidebar unless explicitly expanded).
+    pub fn is_swarm_idle_collapsed_by_default(&self, key: &SwarmKey) -> bool {
+        self.swarm_active_member_count(key) == 0 && self.active_swarm_key().as_ref() != Some(key)
+    }
+
+    /// Canonical collapse state for a swarm group in the sidebar.
+    pub fn is_swarm_collapsed(&self, key: &SwarmKey) -> bool {
+        if self.is_swarm_idle_collapsed_by_default(key) {
+            !self.expanded_idle_swarms.contains(key)
+        } else {
+            self.collapsed_swarms.contains(key)
+        }
+    }
+
+    /// True when a project has zero active swarm members and zero active direct sessions.
+    pub fn is_project_idle(&self, slug: &ProjectSlug) -> bool {
+        let has_active_swarm = self.swarms.iter().any(|sw| {
+            sw.project.as_ref() == Some(slug) && self.swarm_active_member_count(&sw.key()) > 0
+        });
+        if has_active_swarm {
+            return false;
+        }
+        let mut worker_sids: BTreeSet<&str> = BTreeSet::new();
+        if let Some(ua) = &self.user_agent {
+            worker_sids.insert(ua.session_id.as_str());
+        }
+        for roster in self.swarm_rosters.values() {
+            for m in roster.members.values() {
+                worker_sids.insert(m.session_id.as_str());
+            }
+        }
+        let has_active_session = self.sessions.iter().any(|s| {
+            s.swarm_id.is_none()
+                && !worker_sids.contains(s.session_id.as_str())
+                && !is_reflection_session(s)
+                && is_session_active(s.state)
+                && match_session_to_project(s, &self.projects).as_ref() == Some(slug)
+        });
+        !has_active_session
+    }
+
+    /// Latest known board sequence number for a node-scoped swarm.
+    pub fn swarm_board_seq(&self, key: &SwarmKey, roster: Option<&SwarmRoster>) -> u64 {
+        let mut seq = roster
+            .map(|r| {
+                r.members
+                    .values()
+                    .map(|m| m.last_board_seq)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let scope = EventScope::Swarm(key.swarm_id.clone());
+        if key.host_peer.is_none() {
+            seq = seq.max(self.after_seq(&scope));
+        }
+        if let Some(sub) = self.peer_subscriptions.get(&PeerSubscriptionKey {
+            peer_id: key.host_peer.clone(),
+            scope,
+        }) {
+            seq = seq.max(sub.last_seen_seq);
+        }
+        if self.active_swarm_key().as_ref() == Some(key)
+            && let Some(max_msg_seq) = self.board_messages.iter().map(|m| m.seq).max()
+        {
+            seq = seq.max(max_msg_seq);
+        }
+        seq
     }
 
     /// Look up one canonical [`InboxProjectionItem`] by `id`, `card_id`, or `approval_id`.
@@ -5548,8 +5879,37 @@ impl WebUiState {
 
     /// Build deterministic hierarchical parent-child Swarm worker rows for any [`SwarmRoster`].
     pub fn build_swarm_tree_rows_for(&self, roster: &SwarmRoster) -> Vec<SwarmTreeRow> {
+        let key = self
+            .active_swarm_key()
+            .filter(|k| k.swarm_id == roster.swarm_id)
+            .unwrap_or_else(|| SwarmKey::local(roster.swarm_id.clone()));
+        self.build_swarm_tree_rows_for_key(&key, roster)
+    }
+
+    /// Build deterministic hierarchical parent-child Swarm worker rows for a specific
+    /// node-scoped [`SwarmKey`] and [`SwarmRoster`], respecting `collapsed_swarm_nodes`
+    /// and populating rich tree-rail topology (`role_label`, `has_children`,
+    /// `ancestor_continuations`, `total_descendant_count`, `active_descendant_count`,
+    /// `unread_mentions`, `is_collapsed`).
+    pub fn build_swarm_tree_rows_for_key(
+        &self,
+        key: &SwarmKey,
+        roster: &SwarmRoster,
+    ) -> Vec<SwarmTreeRow> {
+        self.build_swarm_tree_rows_with_depth(key, roster, true).0
+    }
+
+    /// Build deterministic swarm tree rows alongside the full-tree `max_depth`.
+    /// When `apply_collapse` is `false`, all collapsed subtrees are expanded (useful for
+    /// full-tree search and depth calculation).
+    pub fn build_swarm_tree_rows_with_depth(
+        &self,
+        key: &SwarmKey,
+        roster: &SwarmRoster,
+        apply_collapse: bool,
+    ) -> (Vec<SwarmTreeRow>, usize) {
         if roster.members.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
 
         let mut children: BTreeMap<Option<&str>, Vec<&SwarmMember>> = BTreeMap::new();
@@ -5578,13 +5938,65 @@ impl WebUiState {
             });
         }
 
-        let mut rows = Vec::with_capacity(roster.members.len());
-        let mut visited = BTreeSet::new();
+        struct NodeTreeStats<'a> {
+            member: &'a SwarmMember,
+            depth: usize,
+            total_descendants: usize,
+            active_descendants: usize,
+            ordered_children: Vec<&'a str>,
+        }
+
+        fn collect_stats<'a>(
+            member: &'a SwarmMember,
+            depth: usize,
+            children: &BTreeMap<Option<&'a str>, Vec<&'a SwarmMember>>,
+            visited: &mut BTreeSet<&'a str>,
+            stats: &mut BTreeMap<&'a str, NodeTreeStats<'a>>,
+            max_depth: &mut usize,
+        ) -> (usize, usize) {
+            if !visited.insert(member.name.as_str()) {
+                return (0, 0);
+            }
+            *max_depth = (*max_depth).max(depth);
+            let mut total_desc = 0usize;
+            let mut active_desc = 0usize;
+            let mut ordered_children = Vec::new();
+            if let Some(kids) = children.get(&Some(member.name.as_str())) {
+                for kid in kids {
+                    if !visited.contains(kid.name.as_str()) {
+                        ordered_children.push(kid.name.as_str());
+                        let (sub_total, sub_active) =
+                            collect_stats(kid, depth + 1, children, visited, stats, max_depth);
+                        total_desc += sub_total;
+                        active_desc += sub_active;
+                    }
+                }
+            }
+            stats.insert(
+                member.name.as_str(),
+                NodeTreeStats {
+                    member,
+                    depth,
+                    total_descendants: total_desc,
+                    active_descendants: active_desc,
+                    ordered_children,
+                },
+            );
+            let self_active = usize::from(is_member_active(member.state));
+            (1 + total_desc, self_active + active_desc)
+        }
+
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        let mut stats: BTreeMap<&str, NodeTreeStats<'_>> = BTreeMap::new();
+        let mut root_names: Vec<&str> = Vec::new();
+        let mut max_depth = 0usize;
 
         let roots = children.get(&None).cloned().unwrap_or_default();
-        for (idx, root) in roots.iter().enumerate() {
-            let is_last = idx + 1 == roots.len();
-            self.walk_swarm_tree(root, &children, 0, "", is_last, &mut visited, &mut rows);
+        for root in roots {
+            if !visited.contains(root.name.as_str()) {
+                root_names.push(root.name.as_str());
+                collect_stats(root, 0, &children, &mut visited, &mut stats, &mut max_depth);
+            }
         }
 
         // Cycle-safe fallback: if any members formed a pure parent cycle with no root,
@@ -5594,12 +6006,117 @@ impl WebUiState {
             .values()
             .filter(|m| !visited.contains(m.name.as_str()))
             .collect();
-        for (idx, member) in remaining.iter().enumerate() {
-            let is_last = idx + 1 == remaining.len();
-            self.walk_swarm_tree(member, &children, 0, "", is_last, &mut visited, &mut rows);
+        for member in remaining {
+            if !visited.contains(member.name.as_str()) {
+                root_names.push(member.name.as_str());
+                collect_stats(
+                    member,
+                    0,
+                    &children,
+                    &mut visited,
+                    &mut stats,
+                    &mut max_depth,
+                );
+            }
         }
 
-        rows
+        let collapsed_set = if apply_collapse {
+            self.collapsed_swarm_nodes.get(key)
+        } else {
+            None
+        };
+        let mentions_map = self.unread_mentions_by_swarm.get(key);
+
+        #[allow(clippy::too_many_arguments)]
+        fn emit_rows<'a>(
+            name: &'a str,
+            stats: &BTreeMap<&'a str, NodeTreeStats<'a>>,
+            max_depth: usize,
+            collapsed_set: Option<&BTreeSet<String>>,
+            mentions_map: Option<&BTreeMap<String, usize>>,
+            selected_member: Option<&str>,
+            rows: &mut Vec<SwarmTreeRow>,
+        ) {
+            let Some(node) = stats.get(name) else {
+                return;
+            };
+            let member = node.member;
+            let has_children = node.total_descendants > 0;
+            let is_active = is_member_active(member.state);
+            let is_retired = matches!(member.state, MemberState::Stopped | MemberState::Killed);
+            let is_collapsed = collapsed_set.is_some_and(|s| s.contains(member.name.as_str()));
+            let role_label = if node.depth == 0 || member.name == "coordinator" {
+                "Coordinator".to_owned()
+            } else if node.depth == 1
+                && (has_children
+                    || max_depth >= 2
+                    || member.name.to_ascii_lowercase().contains("director"))
+            {
+                "Director".to_owned()
+            } else {
+                "Worker".to_owned()
+            };
+            let unread_mentions = mentions_map
+                .and_then(|m| m.get(&member.name))
+                .copied()
+                .unwrap_or(0);
+
+            rows.push(SwarmTreeRow {
+                name: member.name.clone(),
+                session_id: member.session_id.clone(),
+                state: member.state,
+                model: member.model.clone(),
+                workspace_mode: member.workspace_mode,
+                branch: member.branch.clone(),
+                parent: member.parent.clone().or_else(|| member.spawned_by.clone()),
+                spawned_by: member.spawned_by.clone(),
+                host_peer: member.host_peer.clone(),
+                depth: node.depth,
+                prefix: String::new(),
+                is_selected: selected_member == Some(member.name.as_str()),
+                role_label,
+                has_children,
+                is_last_sibling: true,
+                ancestor_continuations: Vec::new(),
+                active_descendant_count: node.active_descendants,
+                total_descendant_count: node.total_descendants,
+                unread_mentions,
+                is_active,
+                is_retired,
+                is_collapsed,
+            });
+
+            if !is_collapsed {
+                for &child_name in &node.ordered_children {
+                    emit_rows(
+                        child_name,
+                        stats,
+                        max_depth,
+                        collapsed_set,
+                        mentions_map,
+                        selected_member,
+                        rows,
+                    );
+                }
+            }
+        }
+
+        let mut rows = Vec::with_capacity(roster.members.len());
+        let selected_member = self.selected_swarm_member.as_deref();
+        for root_name in root_names {
+            emit_rows(
+                root_name,
+                &stats,
+                max_depth,
+                collapsed_set,
+                mentions_map,
+                selected_member,
+                &mut rows,
+            );
+        }
+
+        finalize_visible_tree_topology(&mut rows);
+        (rows, max_depth)
     }
 
     /// Hydrate session state directly from a list of entries and metadata (also convenient for tests).
@@ -6699,26 +7216,12 @@ impl WebUiState {
             return;
         };
         let mut parsed = Vec::with_capacity(arr.len());
+        let mut seen_local = BTreeSet::new();
         for item in arr {
-            if let Ok(summary) = serde_json::from_value::<WebSessionSummary>(item.clone()) {
-                parsed.push(summary);
-            } else if let Some(meta) = item
-                .get("meta")
-                .and_then(|m| serde_json::from_value::<SessionMeta>(m.clone()).ok())
+            if let Some(summary) = parse_session_summary_value(item, None)
+                && seen_local.insert(summary.session_id.clone())
             {
-                let state = item
-                    .get("state")
-                    .and_then(|s| serde_json::from_value::<SessionState>(s.clone()).ok())
-                    .unwrap_or_default();
-                parsed.push(WebSessionSummary {
-                    session_id: meta.session_id,
-                    title: meta.title,
-                    workspace_path: meta.workspace_path,
-                    state,
-                    model: Some(meta.model),
-                    swarm_id: meta.swarm_id,
-                    agent_name: meta.agent_name,
-                });
+                parsed.push(summary);
             }
         }
         let has_unseen_swarm = parsed.iter().any(|s| {
@@ -6727,7 +7230,17 @@ impl WebUiState {
                 !self.swarms.iter().any(|existing| existing.key() == key)
             })
         });
-        self.sessions = parsed;
+        // Preserve remote sessions hydrated from `mesh.gateway.snapshot` while replacing local ones.
+        let mut merged = parsed;
+        let mut seen_remote = BTreeSet::new();
+        for existing in self.sessions.drain(..) {
+            if let Some(peer) = &existing.host_peer
+                && seen_remote.insert((peer.clone(), existing.session_id.clone()))
+            {
+                merged.push(existing);
+            }
+        }
+        self.sessions = merged;
         if has_unseen_swarm
             && !self
                 .pending_followups
@@ -6739,7 +7252,7 @@ impl WebUiState {
     }
 
     fn apply_session_create_payload(&mut self, val: &Value) {
-        if let Ok(summary) = serde_json::from_value::<WebSessionSummary>(val.clone()) {
+        if let Some(summary) = parse_session_summary_value(val, None) {
             let sid = summary.session_id.clone();
             let model = summary
                 .model
@@ -6747,7 +7260,7 @@ impl WebUiState {
                 .unwrap_or_else(|| self.model_config.clone());
             let meta = SessionMeta {
                 session_id: sid.clone(),
-                project_key: String::new(),
+                project_key: summary.project_key.clone().unwrap_or_default(),
                 workspace_path: summary.workspace_path.clone(),
                 title: summary.title.clone(),
                 model,
@@ -6758,7 +7271,11 @@ impl WebUiState {
                 is_reflector: false,
                 direnv_mode: None,
             };
-            if !self.sessions.iter().any(|s| s.session_id == sid) {
+            if !self
+                .sessions
+                .iter()
+                .any(|s| s.host_peer.is_none() && s.session_id == sid)
+            {
                 self.sessions.insert(0, summary);
             }
             self.hydrate_session(meta, SessionState::Idle, Vec::new(), 0);
@@ -7187,10 +7704,12 @@ impl WebUiState {
         };
         let mut merged = Vec::with_capacity(arr.len() + self.remote_project_slugs.len());
         let mut seen = BTreeSet::new();
+        self.local_project_slugs.clear();
         for item in arr {
             if let Ok(rec) = serde_json::from_value::<ProjectRecord>(item.clone())
                 && seen.insert(rec.slug.clone())
             {
+                self.local_project_slugs.insert(rec.slug.clone());
                 merged.push(rec);
             }
         }
@@ -7337,6 +7856,7 @@ impl WebUiState {
         for node in &snap.nodes {
             for proj in &node.projects {
                 if node.is_local {
+                    self.local_project_slugs.insert(proj.slug.clone());
                     if let Some(existing) = self.projects.iter_mut().find(|p| p.slug == proj.slug) {
                         *existing = proj.clone();
                     } else {
@@ -7383,6 +7903,20 @@ impl WebUiState {
                     self.swarms.push(summary);
                 }
                 self.swarm_rosters.insert(sw_key, roster.clone());
+            }
+
+            // Also ingest direct/solo sessions advertised on each gateway node,
+            // merging cleanly by `(host_peer, session_id)` without duplicates.
+            for session_val in &node.sessions {
+                if let Some(summary) = parse_session_summary_value(session_val, host_peer.clone()) {
+                    if let Some(existing) = self.sessions.iter_mut().find(|s| {
+                        s.host_peer == summary.host_peer && s.session_id == summary.session_id
+                    }) {
+                        *existing = summary;
+                    } else {
+                        self.sessions.push(summary);
+                    }
+                }
             }
         }
 
@@ -8573,63 +9107,6 @@ impl WebUiState {
                     children,
                     active_set,
                     head,
-                    depth + 1,
-                    &child_prefix,
-                    idx + 1 == kids.len(),
-                    visited,
-                    rows,
-                );
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk_swarm_tree<'a>(
-        &self,
-        member: &'a SwarmMember,
-        children: &BTreeMap<Option<&'a str>, Vec<&'a SwarmMember>>,
-        depth: usize,
-        ancestors_prefix: &str,
-        is_last: bool,
-        visited: &mut BTreeSet<&'a str>,
-        rows: &mut Vec<SwarmTreeRow>,
-    ) {
-        if !visited.insert(member.name.as_str()) {
-            return;
-        }
-        let prefix = if depth == 0 {
-            String::new()
-        } else {
-            let connector = if is_last { "└─ " } else { "├─ " };
-            format!("{ancestors_prefix}{connector}")
-        };
-        rows.push(SwarmTreeRow {
-            name: member.name.clone(),
-            session_id: member.session_id.clone(),
-            state: member.state,
-            model: member.model.clone(),
-            workspace_mode: member.workspace_mode,
-            branch: member.branch.clone(),
-            parent: member.parent.clone().or_else(|| member.spawned_by.clone()),
-            spawned_by: member.spawned_by.clone(),
-            host_peer: member.host_peer.clone(),
-            depth,
-            prefix,
-            is_selected: self.selected_swarm_member.as_deref() == Some(member.name.as_str()),
-        });
-
-        let child_prefix = if depth == 0 {
-            String::new()
-        } else if is_last {
-            format!("{ancestors_prefix}   ")
-        } else {
-            format!("{ancestors_prefix}│  ")
-        };
-        if let Some(kids) = children.get(&Some(member.name.as_str())) {
-            for (idx, kid) in kids.iter().enumerate() {
-                self.walk_swarm_tree(
-                    kid,
-                    children,
                     depth + 1,
                     &child_prefix,
                     idx + 1 == kids.len(),

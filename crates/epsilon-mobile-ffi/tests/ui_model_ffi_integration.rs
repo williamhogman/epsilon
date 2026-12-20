@@ -522,7 +522,9 @@ fn local_daemon_unix_socket_rpc_streaming_attach_and_safe_teardown_both_free_ord
         let batch = decode_hot_patches(unsafe { epsilon_ui_drain_hot_patches(ui_model) });
         drained.extend(batch);
         let combined: String = drained.iter().map(|p| p.2.as_str()).collect();
-        if combined == "Local Unix Stream!" && recorder.calls.load(Ordering::SeqCst) >= 1 {
+        if combined == "Local Unix Stream!"
+            && (*recorder.dirty_union.lock().unwrap() & DIRTY_STREAM_TAIL) != 0
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -1002,4 +1004,200 @@ fn pairing_uri_v3_ffi_parses_safe_preview_and_rejects_v1_and_query_params() {
     // SAFETY: valid NUL-terminated C string.
     let q_res = unsafe { take_json(epsilon_mobile_mesh_parse_pairing_uri_v3(with_q.as_ptr())) };
     assert_eq!(q_res["ok"], json!(false));
+}
+
+#[test]
+fn ffi_sidebar_project_first_and_org_tree_intents_roundtrip_deterministically() {
+    use epsilon_proto::{
+        GatewayNodeSnapshot, MemberState, MeshGatewaySnapshot, ModelConfig, NodeCapabilities,
+        NodeTrustTier, PeerId, ProjectRecord, SwarmId, SwarmMember, SwarmRoster, WorkspaceMode,
+    };
+    use epsilon_ui_model::SidebarFilterMode;
+    use std::collections::BTreeMap;
+
+    let handle = create_model(SurfaceCapabilities::macos(), 1_700_000_000_000);
+    // SAFETY: valid handle created above.
+    let boot = take_json(unsafe { epsilon_ui_bootstrap(handle) });
+    assert_eq!(boot["ok"], true);
+    let gw_id = boot["data"]["effects"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|e| e["method"] == "mesh.gateway.snapshot")
+                .and_then(|e| e["id"].as_u64())
+        })
+        .expect("mesh.gateway.snapshot id");
+
+    let mut members = BTreeMap::new();
+    for (name, sid, state, parent, depth) in [
+        ("coordinator", "s0", MemberState::Waiting, None, 0u32),
+        ("dir-a", "s1", MemberState::Working, Some("coordinator"), 1),
+        ("eng-1", "s2", MemberState::Working, Some("dir-a"), 2),
+        ("eng-old", "s3", MemberState::Stopped, Some("dir-a"), 2),
+    ] {
+        members.insert(
+            name.to_owned(),
+            SwarmMember {
+                name: name.to_owned(),
+                session_id: SessionId::from(sid),
+                state,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Worktree,
+                workspace_path: format!("/code/epsilon/{name}"),
+                branch: Some(format!("epsilon/{name}")),
+                spawned_by: parent.map(str::to_owned),
+                parent: parent.map(str::to_owned),
+                host_peer: None,
+                ephemeral: false,
+                depth,
+                last_board_seq: 9,
+                dispatch_epoch: 1,
+                fault_counters: Default::default(),
+                disposition: None,
+            },
+        );
+    }
+
+    let snap = MeshGatewaySnapshot {
+        local_peer_id: PeerId::from("peer-local"),
+        nodes: vec![GatewayNodeSnapshot {
+            peer_id: PeerId::from("peer-local"),
+            label: "Mac".to_owned(),
+            trust_tier: NodeTrustTier::OwnerDevice,
+            is_local: true,
+            online: true,
+            capabilities: NodeCapabilities::default(),
+            projects: vec![
+                ProjectRecord {
+                    slug: ProjectSlug::from("epsilon"),
+                    title: "Epsilon Core".to_owned(),
+                    repo_path: "/code/epsilon".to_owned(),
+                    canonical_git_remote: None,
+                    default_model: None,
+                    token_budget: None,
+                    mcp_config_path: None,
+                    skills_paths: Vec::new(),
+                    reflection_policy: Default::default(),
+                    direnv_mode: None,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                ProjectRecord {
+                    slug: ProjectSlug::from("idle-lab"),
+                    title: "Idle Lab".to_owned(),
+                    repo_path: "/code/idle-lab".to_owned(),
+                    canonical_git_remote: None,
+                    default_model: None,
+                    token_budget: None,
+                    mcp_config_path: None,
+                    skills_paths: Vec::new(),
+                    reflection_policy: Default::default(),
+                    direnv_mode: None,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+            ],
+            swarms: vec![SwarmRoster {
+                swarm_id: SwarmId::from("sw-craft"),
+                title: "UI Tree Craft".to_owned(),
+                base_repo_path: "/code/epsilon".to_owned(),
+                project: Some(ProjectSlug::from("epsilon")),
+                members,
+                stall_timeout_ms: None,
+                created_at_ms: 1,
+                archived: false,
+                archived_at_ms: None,
+            }],
+            sessions: vec![json!({
+                "session_id": "sess-eps-direct",
+                "title": "Direct Session",
+                "workspace_path": "/code/epsilon",
+                "state": "streaming",
+                "project_key": "epsilon"
+            })],
+            last_refreshed_ms: Some(10),
+            health_state: None,
+            transport_path: Default::default(),
+            rtt_ms: None,
+            active_addr: None,
+            daemon_version: None,
+            protocol_version: None,
+            cert_expires_at_ms: None,
+            last_error_code: None,
+            last_error: None,
+        }],
+        budgets: vec![],
+        pending_approvals_count: 0,
+    };
+
+    let _ = apply_wire(
+        handle,
+        &UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Response(RpcResponse::ok(
+                RpcId::from(gw_id),
+                serde_json::to_value(snap).unwrap(),
+            )),
+        },
+    );
+
+    let sb = read_section(handle, DIRTY_SIDEBAR);
+    assert_eq!(sb["active_projects"].as_array().unwrap().len(), 1);
+    assert_eq!(sb["active_projects"][0]["name"], json!("Epsilon Core"));
+    assert_eq!(sb["active_projects"][0]["active_agent_count"], json!(4));
+    assert_eq!(sb["idle_projects_count"], json!(1));
+    assert_eq!(sb["filter_mode"], json!("active"));
+    let vis_rows = sb["active_projects"][0]["active_swarms"][0]["visible_rows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(vis_rows.len(), 3);
+    assert_eq!(vis_rows[1]["role_label"], json!("Director"));
+    assert_eq!(vis_rows[2]["prefix"], json!("   └─ "));
+    assert_eq!(vis_rows[2]["ancestor_continuations"], json!([false, false]));
+
+    // Dispatch new intents across C-ABI
+    let u_node = dispatch_intent(
+        handle,
+        &UiIntent::ToggleSwarmTreeNode {
+            swarm_id: "sw-craft".to_owned(),
+            host_peer: None,
+            member_name: "dir-a".to_owned(),
+        },
+    );
+    let dirty_bits = u_node["dirty"].as_u64().unwrap() as u32;
+    assert_ne!(dirty_bits & DIRTY_SIDEBAR, 0);
+    assert_ne!(dirty_bits & DIRTY_AGENTS_ROSTER, 0);
+
+    let sb_after_collapse = read_section(handle, DIRTY_SIDEBAR);
+    let vis_collapsed = sb_after_collapse["active_projects"][0]["active_swarms"][0]["visible_rows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(vis_collapsed.len(), 2);
+    assert_eq!(vis_collapsed[1]["is_collapsed"], json!(true));
+    assert_eq!(vis_collapsed[1]["total_descendant_count"], json!(2));
+    assert_eq!(vis_collapsed[1]["active_descendant_count"], json!(1));
+
+    let _ = dispatch_intent(
+        handle,
+        &UiIntent::SetSidebarFilterMode {
+            mode: SidebarFilterMode::All,
+        },
+    );
+    let sb_all = read_section(handle, DIRTY_SIDEBAR);
+    assert_eq!(sb_all["filter_mode"], json!("all"));
+    assert_eq!(sb_all["show_idle_projects"], json!(true));
+
+    let _ = dispatch_intent(
+        handle,
+        &UiIntent::SetSidebarQuery {
+            query: "idle lab".to_owned(),
+        },
+    );
+    let sb_query = read_section(handle, DIRTY_SIDEBAR);
+    assert_eq!(sb_query["active_projects"].as_array().unwrap().len(), 0);
+    assert_eq!(sb_query["idle_projects"].as_array().unwrap().len(), 1);
+    assert_eq!(sb_query["idle_projects"][0]["collapsed"], json!(false));
+
+    // SAFETY: created above, freed once.
+    unsafe { epsilon_ui_free(handle) };
 }

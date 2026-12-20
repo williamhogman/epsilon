@@ -14,7 +14,7 @@ use epsilon_proto::{
     InboxProjectionItem, InboxTier, MemberState, PeerId, TaskInfo, TaskState,
 };
 
-use epsilon_ui_model::OnboardingView;
+use epsilon_ui_model::{AgentsRosterView, OnboardingView};
 #[cfg(test)]
 use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
 
@@ -22,7 +22,7 @@ use crate::artifact_state::ArtifactBoardFilter;
 use crate::html::artifact_drawer::{format_bytes, format_provenance_badge};
 use crate::html::{
     approval_status_badge, escape_html, is_urgent_board_body, member_dot_class, member_state_label,
-    onboarding, trust_tier_class, trust_tier_label,
+    onboarding, render_tree_guides, trust_tier_class, trust_tier_label,
 };
 use crate::icons;
 use crate::markdown::{escape_html_attr, render_markdown, strip_ansi};
@@ -252,15 +252,6 @@ const fn board_kind_badge(kind: BoardEntryKind) -> Option<(&'static str, &'stati
         BoardEntryKind::SystemAlert => Some(("Alert", "eps-chip-err")),
         BoardEntryKind::Card => Some(("Card", "eps-chip-accent")),
         BoardEntryKind::CardResponse => Some(("Resolution", "eps-chip-ok")),
-    }
-}
-
-const fn member_sort_rank(state: MemberState) -> u8 {
-    match state {
-        MemberState::Working => 0,
-        MemberState::Waiting => 1,
-        MemberState::Stopped => 2,
-        MemberState::Killed => 3,
     }
 }
 
@@ -1334,26 +1325,20 @@ fn render_board_composer(state: &WebUiState, board_swarm_key: &str, out: &mut St
 }
 
 // -----------------------------------------------------------------------------
-// 3. First-Class Center Tab: Swarm Agents
+// 3. First-Class Center Tab: Interactive Swarm Org-Tree (`AgentsRosterView`)
 // -----------------------------------------------------------------------------
 
-fn agent_matches_query(row: &SwarmTreeRow, query_lower: &str) -> bool {
-    if query_lower.is_empty() {
-        return true;
+fn role_badge_slug(role_label: &str) -> &'static str {
+    match role_label.to_ascii_lowercase().as_str() {
+        "coordinator" => "coordinator",
+        "director" => "director",
+        _ => "worker",
     }
-    row.name.to_ascii_lowercase().contains(query_lower)
-        || row.model.model.to_ascii_lowercase().contains(query_lower)
-        || member_state_label(row.state).contains(query_lower)
-        || row
-            .branch
-            .as_deref()
-            .is_some_and(|b| b.to_ascii_lowercase().contains(query_lower))
 }
 
-fn render_agent_row(
+fn render_org_tree_row(
     state: &WebUiState,
     row: &SwarmTreeRow,
-    roster_swarm_id: &epsilon_proto::SwarmId,
     roster_sid_esc: &str,
     active_host_attr: &str,
     out: &mut String,
@@ -1366,32 +1351,79 @@ fn render_agent_row(
     } else {
         ""
     };
-    let retired_cls = if !is_member_active(row.state) {
+    let retired_cls = if row.is_retired || !is_member_active(row.state) {
         " is-retired"
+    } else {
+        ""
+    };
+    let working_cls = if row.state == MemberState::Working {
+        " is-working"
     } else {
         ""
     };
     let dot_cls = member_dot_class(row.state);
     let state_lbl = member_state_label(row.state);
-    let unread = if let Some(key) = state.active_swarm_key() {
-        state.worker_unread_mentions_for_key(&key, &row.name)
+    let role_lbl = if row.role_label.trim().is_empty() {
+        "Worker"
     } else {
-        state.worker_unread_mentions(roster_swarm_id, &row.name)
+        row.role_label.as_str()
     };
+    let role_slug = role_badge_slug(role_lbl);
 
     let _ = write!(
         out,
-        r#"<li class="eps-worker-row {depth_cls}{sel_cls}{current_cls}{retired_cls}" data-depth="{}" data-member="{name}">"#,
+        r#"<li class="eps-org-node-li" role="treeitem" data-depth="{}" data-member="{name}">"#,
         row.depth
+    );
+
+    // Crisp CSS vector/hairline tree-rail connectors driven by canonical L5 topology
+    render_tree_guides(row, out);
+
+    // Interactive Org-Tree Node Card
+    let _ = write!(
+        out,
+        r#"<div class="eps-org-card eps-worker-row {depth_cls}{sel_cls}{current_cls}{retired_cls}{working_cls}" data-depth="{}" data-member="{name}">"#,
+        row.depth
+    );
+    out.push_str(r#"<div class="eps-worker-main">"#);
+    if row.has_children {
+        let chev_expanded = if row.is_collapsed { "false" } else { "true" };
+        let chev_ico = if row.is_collapsed {
+            icons::CHEVRON_RIGHT
+        } else {
+            icons::CHEVRON_DOWN
+        };
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-org-chevron" data-action="toggle-swarm-tree-node" data-swarm-id="{roster_sid_esc}"{active_host_attr} data-member="{name}" aria-expanded="{chev_expanded}" aria-label="Toggle {name} subtree">{chev_ico}</button>"#
+        );
+    }
+    let _ = write!(
+        out,
+        r#"<span class="eps-dot {dot_cls}" title="{state_lbl}" aria-hidden="true"></span><button type="button" class="eps-worker-name" data-action="jump-worker" data-swarm-id="{roster_sid_esc}"{active_host_attr} data-member="{name}" title="Open live transcript for @{name}"><span class="eps-at-prefix" aria-hidden="true">@</span>{name}</button>"#
     );
     let _ = write!(
         out,
-        r#"<div class="eps-worker-main"><span class="eps-dot {dot_cls}" title="{state_lbl}"></span><button type="button" class="eps-worker-name" data-action="jump-worker" data-swarm-id="{roster_sid_esc}"{active_host_attr} data-member="{name}" title="Open chat with {name}">{name}</button>"#
+        r#"<span class="eps-role-badge is-{role_slug}">{}</span>"#,
+        escape_html(role_lbl)
     );
-    if unread > 0 {
+    let _ = write!(
+        out,
+        r#"<span class="eps-depth-tag eps-tabular" title="Hierarchy depth">L{}</span>"#,
+        row.depth
+    );
+    if row.is_collapsed && row.total_descendant_count > 0 {
         let _ = write!(
             out,
-            r#"<span class="eps-unread-badge eps-tabular" title="{unread} unread mention(s)">@{unread}</span>"#
+            r#"<span class="eps-desc-pill eps-tabular" title="{} hidden ({} active)">+{}</span>"#,
+            row.total_descendant_count, row.active_descendant_count, row.total_descendant_count
+        );
+    }
+    if row.unread_mentions > 0 {
+        let _ = write!(
+            out,
+            r#"<span class="eps-unread-badge eps-tabular" title="{} unread mention(s)">@{}</span>"#,
+            row.unread_mentions, row.unread_mentions
         );
     }
     let _ = write!(
@@ -1399,6 +1431,7 @@ fn render_agent_row(
         r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-worker-jump" data-action="jump-worker" data-swarm-id="{roster_sid_esc}"{active_host_attr} data-member="{name}">Jump</button></div>"#
     );
 
+    // Calm metadata row: state, model, branch, workspace mode, remote node, subtree count
     out.push_str(r#"<div class="eps-worker-meta">"#);
     let _ = write!(
         out,
@@ -1411,21 +1444,18 @@ fn render_agent_row(
             escape_html(&row.model.model)
         );
     }
-    if let Some(agent_rec) = state.agents.iter().find(|a| a.session_id == row.session_id)
-        && let Some(wm) = agent_rec.workspace_mode
-    {
-        let _ = write!(
-            out,
-            r#"<span class="eps-worker-tag eps-tabular" title="Workspace mode">ws:{}</span>"#,
-            escape_html(wm.as_str())
-        );
-    }
+    let _ = write!(
+        out,
+        r#"<span class="eps-worker-tag eps-tabular" title="Workspace mode">ws:{}</span>"#,
+        escape_html(row.workspace_mode.as_str())
+    );
     if let Some(branch) = &row.branch
         && !branch.trim().is_empty()
     {
         let _ = write!(
             out,
-            r#"<span class="eps-worker-tag eps-worker-branch eps-tabular" title="Branch">{}</span>"#,
+            r#"<span class="eps-worker-tag eps-worker-branch eps-tabular" title="Git branch">{}<span>{}</span></span>"#,
+            icons::BRANCH,
             escape_html(branch)
         );
     }
@@ -1439,21 +1469,35 @@ fn render_agent_row(
             r#"<span class="eps-node-pill" title="Remote node {esc_label}">{esc_label}</span>"#
         );
     }
-    out.push_str("</div></li>");
+    if row.has_children && !row.is_collapsed && row.total_descendant_count > 0 {
+        let _ = write!(
+            out,
+            r#"<span class="eps-subtree-summary eps-tabular" title="Direct & nested reports">{}/{} active reports</span>"#,
+            row.active_descendant_count, row.total_descendant_count
+        );
+    }
+    out.push_str("</div></div></li>");
 }
 
 pub(crate) fn render_swarm_agents_canvas(state: &WebUiState, out: &mut String) {
+    let roster_view = crate::html::agents_roster_from_state(state);
+    render_swarm_agents_canvas_with_roster(state, &roster_view, out);
+}
+
+pub(crate) fn render_swarm_agents_canvas_with_roster(
+    state: &WebUiState,
+    roster_view: &AgentsRosterView,
+    out: &mut String,
+) {
     let is_remote = state.is_remote_swarm() || state.is_viewing_remote();
     out.push_str(
         r#"<div class="eps-scroll-area eps-center-scroll" data-scroll-key="agents" tabindex="0"><main class="eps-center-main eps-agents-canvas">"#,
     );
-    out.push_str(r#"<section class="eps-panel eps-swarm-agents" aria-label="Swarm Agents">"#);
+    out.push_str(r#"<section class="eps-panel eps-swarm-agents" aria-label="Swarm Org Tree">"#);
     out.push_str(
-        r#"<div class="eps-center-head"><div class="eps-panel-title-group"><h2>Swarm Agents</h2>"#,
+        r#"<div class="eps-center-head"><div class="eps-panel-title-group"><h2>Agent Org Tree</h2>"#,
     );
-    if let Some(roster) = &state.swarm_roster
-        && let Some(project) = &roster.project
-    {
+    if let Some(project) = &roster_view.project_slug {
         let _ = write!(
             out,
             r#"<span class="eps-chip eps-chip-accent eps-project-badge">[proj:{}]</span>"#,
@@ -1462,7 +1506,11 @@ pub(crate) fn render_swarm_agents_canvas(state: &WebUiState, out: &mut String) {
     }
     out.push_str(r#"</div><div class="eps-panel-actions">"#);
     if is_remote {
-        let peer_lbl = active_remote_peer_label(state).unwrap_or("remote");
+        let peer_lbl = roster_view
+            .host_label
+            .as_deref()
+            .or_else(|| active_remote_peer_label(state))
+            .unwrap_or("remote");
         let _ = write!(
             out,
             r#"<span class="eps-peer-badge" title="Spawning on remote peer swarms is disabled">[{}] read-only</span>"#,
@@ -1477,189 +1525,150 @@ pub(crate) fn render_swarm_agents_canvas(state: &WebUiState, out: &mut String) {
     }
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-swarm" title="Refresh agents" aria-label="Refresh agents">{}</button></div></div>"#,
+        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-swarm" title="Refresh org tree" aria-label="Refresh org tree">{}</button></div></div>"#,
         icons::REFRESH
     );
 
-    if state.swarm_loading
-        && state
-            .swarm_roster
+    if state.swarm_loading && roster_view.total_count == 0 {
+        render_loading_skeleton("Loading swarm org tree", 4, out);
+    } else if let Some(swarm_key) = &roster_view.swarm_key {
+        let retired_total = roster_view.stopped_count + roster_view.killed_count;
+        let roster_sid = escape_html(swarm_key.swarm_id.as_str());
+        let active_host_attr = swarm_key
+            .host_peer
             .as_ref()
-            .is_none_or(|r| r.members.is_empty())
-    {
-        render_loading_skeleton("Loading swarm agents", 4, out);
-    } else if let Some(roster) = &state.swarm_roster {
-        let rows = state.build_swarm_tree_rows();
-        let active_count = rows.iter().filter(|r| is_member_active(r.state)).count();
-        let retired_count = rows.len().saturating_sub(active_count);
+            .filter(|p| state.is_remote_peer(p))
+            .map(|p| format!(r#" data-host-peer="{}""#, escape_html(p.as_str())))
+            .unwrap_or_default();
 
-        out.push_str(r#"<div class="eps-swarm-meta"><div class="eps-swarm-meta-top">"#);
+        // Calm monochrome summary bar with live metric pills
+        out.push_str(
+            r#"<div class="eps-swarm-meta eps-org-summary"><div class="eps-swarm-meta-top">"#,
+        );
         let _ = write!(
             out,
-            r#"<strong class="eps-swarm-title">{}</strong><span class="eps-swarm-slug eps-tabular">{}</span>"#,
-            escape_html(&roster.title),
-            escape_html(roster.swarm_id.as_str())
+            r#"<strong class="eps-swarm-title">{}</strong><span class="eps-swarm-slug eps-tabular">{roster_sid}</span>"#,
+            escape_html(&roster_view.swarm_title),
         );
+        if roster_view.max_depth > 0 {
+            let _ = write!(
+                out,
+                r#"<span class="eps-depth-summary eps-tabular">{} levels</span>"#,
+                roster_view.max_depth + 1
+            );
+        }
         out.push_str("</div>");
         let _ = write!(
             out,
-            r#"<div class="eps-swarm-meta-sub" title="{active_count} active · {retired_count} retired"><span class="eps-tabular">{active_count} active</span><span class="eps-meta-sep" aria-hidden="true">·</span><span class="eps-tabular">{retired_count} retired</span><span class="eps-meta-sep" aria-hidden="true">·</span><span class="eps-tabular">{} total</span></div></div>"#,
-            rows.len()
+            r#"<div class="eps-swarm-meta-sub" title="{} active · {retired_total} retired"><span class="eps-tabular">{} active</span><span class="eps-meta-sep" aria-hidden="true">·</span><span class="eps-tabular">{retired_total} retired</span><span class="eps-meta-sep" aria-hidden="true">·</span><span class="eps-tabular">{} total</span></div>"#,
+            roster_view.active_count, roster_view.active_count, roster_view.total_count
         );
 
-        // Search + status filter toolbar (`WUI-P1-09`)
-        let status_filter = match state
-            .agents_status_filter
+        let status_filter = match roster_view
+            .status_filter
             .trim()
             .to_ascii_lowercase()
             .as_str()
         {
             "active" => "active",
+            "working" => "working",
+            "waiting" => "waiting",
             "retired" => "retired",
             _ => "all",
         };
-        let _ = write!(
-            out,
-            r#"<div class="eps-agents-toolbar"><input type="search" class="eps-input eps-agents-search" data-action="agents-filter" value="{}" aria-label="Filter agents" placeholder="Filter agents…" autocomplete="off" /><div class="eps-agents-filters" role="group" aria-label="Filter agents by status">"#,
-            escape_html(&state.agents_filter)
+
+        out.push_str(
+            r#"<div class="eps-org-metrics" role="group" aria-label="Filter org tree by live state">"#,
         );
-        for (status_key, label, count) in [
-            ("all", "All", rows.len()),
-            ("active", "Active", active_count),
-            ("retired", "Retired", retired_count),
+        for (status_key, label, count, dot_cls_opt) in [
+            ("all", "All", roster_view.total_count, None),
+            ("active", "Active", roster_view.active_count, None),
+            (
+                "working",
+                "Working",
+                roster_view.working_count,
+                Some(if roster_view.working_count > 0 {
+                    "eps-dot-working"
+                } else {
+                    "eps-dot-idle"
+                }),
+            ),
+            (
+                "waiting",
+                "Waiting",
+                roster_view.waiting_count,
+                Some(if roster_view.waiting_count > 0 {
+                    "eps-dot-waiting"
+                } else {
+                    "eps-dot-idle"
+                }),
+            ),
+            ("retired", "Retired", retired_total, Some("eps-dot-idle")),
         ] {
             let is_selected = status_filter == status_key;
             let active_cls = if is_selected { " is-active" } else { "" };
             let pressed = if is_selected { "true" } else { "false" };
             let _ = write!(
                 out,
-                r#"<button type="button" class="eps-agent-filter-chip{active_cls}" data-action="agents-status-filter" data-status="{status_key}" aria-pressed="{pressed}"><span>{label}</span><span class="eps-filter-count eps-tabular">{count}</span></button>"#
+                r#"<button type="button" class="eps-agent-filter-chip eps-metric-pill{active_cls}" data-action="agents-status-filter" data-status="{status_key}" aria-pressed="{pressed}">"#
+            );
+            if let Some(dot_cls) = dot_cls_opt {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-dot {dot_cls}" aria-hidden="true"></span>"#
+                );
+            }
+            let _ = write!(
+                out,
+                r#"<span>{label}</span><span class="eps-filter-count eps-tabular">{count}</span></button>"#
             );
         }
         out.push_str("</div></div>");
 
-        if !rows.is_empty() {
-            let query_lower = state.agents_filter.trim().to_ascii_lowercase();
-            let mut active_rows: Vec<&SwarmTreeRow> = rows
-                .iter()
-                .filter(|r| is_member_active(r.state) && agent_matches_query(r, &query_lower))
-                .collect();
-            let mut retired_rows: Vec<&SwarmTreeRow> = rows
-                .iter()
-                .filter(|r| !is_member_active(r.state) && agent_matches_query(r, &query_lower))
-                .collect();
+        // Search input + retired disclosure pill placed ABOVE the tree (`Δy = 0` on collapse)
+        out.push_str(r#"<div class="eps-agents-toolbar">"#);
+        let _ = write!(
+            out,
+            r#"<input type="search" class="eps-input eps-agents-search" data-action="agents-filter" value="{}" aria-label="Filter agents" placeholder="Filter by agent, role, model, or branch…" autocomplete="off" />"#,
+            escape_html(&roster_view.query)
+        );
+        if retired_total > 0
+            && status_filter != "retired"
+            && (roster_view.hidden_retired_count > 0 || roster_view.show_retired)
+        {
+            let (verb, count, aria_exp) = if roster_view.show_retired {
+                ("Hide", retired_total, "true")
+            } else {
+                ("Show", roster_view.hidden_retired_count, "false")
+            };
+            let _ = write!(
+                out,
+                r#"<button type="button" class="eps-retired-toggle eps-tabular" data-action="toggle-agents-retired" aria-expanded="{aria_exp}">{verb} {count} retired</button>"#
+            );
+        }
+        out.push_str("</div>");
 
-            // Sort active-first (`Working` -> `Waiting` -> `Stopped` -> `Killed`, then name) (`WUI-P1-09`)
-            active_rows.sort_by(|a, b| {
-                member_sort_rank(a.state)
-                    .cmp(&member_sort_rank(b.state))
-                    .then_with(|| a.name.cmp(&b.name))
-            });
-            retired_rows.sort_by(|a, b| {
-                member_sort_rank(a.state)
-                    .cmp(&member_sort_rank(b.state))
-                    .then_with(|| a.name.cmp(&b.name))
-            });
-
-            let roster_sid = escape_html(roster.swarm_id.as_str());
-            let active_host_attr = state
-                .active_swarm_host_peer
-                .as_ref()
-                .filter(|p| state.is_remote_peer(p))
-                .map(|p| format!(r#" data-host-peer="{}""#, escape_html(p.as_str())))
-                .unwrap_or_default();
-
-            match status_filter {
-                "active" => {
-                    if active_rows.is_empty() {
-                        out.push_str(r#"<div class="eps-empty">No matching active agents.</div>"#);
-                    } else {
-                        out.push_str(r#"<ul class="eps-worker-tree">"#);
-                        for row in active_rows {
-                            render_agent_row(
-                                state,
-                                row,
-                                &roster.swarm_id,
-                                &roster_sid,
-                                &active_host_attr,
-                                out,
-                            );
-                        }
-                        out.push_str("</ul>");
-                    }
-                }
-                "retired" => {
-                    if retired_rows.is_empty() {
-                        out.push_str(r#"<div class="eps-empty">No matching retired agents.</div>"#);
-                    } else {
-                        out.push_str(r#"<ul class="eps-worker-tree">"#);
-                        for row in retired_rows {
-                            render_agent_row(
-                                state,
-                                row,
-                                &roster.swarm_id,
-                                &roster_sid,
-                                &active_host_attr,
-                                out,
-                            );
-                        }
-                        out.push_str("</ul>");
-                    }
-                }
-                _ => {
-                    if active_rows.is_empty() && retired_rows.is_empty() {
-                        out.push_str(
-                            r#"<div class="eps-empty">No agents match your current filter.</div>"#,
-                        );
-                    } else {
-                        if !active_rows.is_empty() {
-                            out.push_str(r#"<ul class="eps-worker-tree">"#);
-                            for row in active_rows {
-                                render_agent_row(
-                                    state,
-                                    row,
-                                    &roster.swarm_id,
-                                    &roster_sid,
-                                    &active_host_attr,
-                                    out,
-                                );
-                            }
-                            out.push_str("</ul>");
-                        }
-                        if !retired_rows.is_empty() {
-                            // Decoupled toggle placed ABOVE retired sublist (`Δy = 0` on collapse, `WUI-P1-09`)
-                            let show_retired = state.agents_show_retired;
-                            let verb = if show_retired { "Hide" } else { "Show" };
-                            let aria_exp = if show_retired { "true" } else { "false" };
-                            let _ = write!(
-                                out,
-                                r#"<div class="eps-retired-toggle-wrap"><button type="button" class="eps-retired-toggle eps-tabular" data-action="toggle-agents-retired" aria-expanded="{aria_exp}">{verb} {} retired</button></div>"#,
-                                retired_rows.len()
-                            );
-                            if show_retired {
-                                out.push_str(
-                                    r#"<ul class="eps-worker-tree eps-worker-tree-retired">"#,
-                                );
-                                for row in retired_rows {
-                                    render_agent_row(
-                                        state,
-                                        row,
-                                        &roster.swarm_id,
-                                        &roster_sid,
-                                        &active_host_attr,
-                                        out,
-                                    );
-                                }
-                                out.push_str("</ul>");
-                            }
-                        }
-                    }
-                }
+        // Interactive Org-Tree driven directly from canonical `roster_view.rows`
+        if roster_view.rows.is_empty() {
+            let empty_msg = match status_filter {
+                "active" => "No matching active agents.",
+                "working" => "No working agents right now.",
+                "waiting" => "No waiting agents right now.",
+                "retired" => "No matching retired agents.",
+                _ if !roster_view.query.trim().is_empty() => "No agents match your current filter.",
+                _ => "No agents in this swarm yet.",
+            };
+            let _ = write!(out, r#"<div class="eps-empty">{empty_msg}</div>"#);
+        } else {
+            out.push_str(r#"<ul class="eps-org-tree eps-worker-tree" role="tree">"#);
+            for row in &roster_view.rows {
+                render_org_tree_row(state, row, &roster_sid, &active_host_attr, out);
             }
+            out.push_str("</ul>");
         }
     } else {
         out.push_str(
-            r#"<div class="eps-empty">Select a swarm from the sidebar to inspect its agents.</div>"#,
+            r#"<div class="eps-empty">Select a swarm from the sidebar to inspect its org tree.</div>"#,
         );
     }
 
@@ -3436,5 +3445,91 @@ mod tests {
             !open_without_closed.contains("Resolved Approval Decision"),
             "resolved non-artifact cards must not appear in Open Cards view"
         );
+    }
+
+    #[test]
+    fn org_tree_renders_css_rail_connectors_role_badges_metric_pills_and_node_collapse() {
+        use crate::transport::{PlaintextJsonCodec, QueueTransport, TransportKind, UiEvent};
+
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
+
+        let mut members = BTreeMap::new();
+        let mut coord = make_member("coordinator", None, MemberState::Working, None);
+        coord.branch = Some("main".to_owned());
+        members.insert("coordinator".to_owned(), coord);
+
+        let mut dir_a = make_member("dir-alpha", Some("coordinator"), MemberState::Working, None);
+        dir_a.branch = Some("feat/alpha".to_owned());
+        members.insert("dir-alpha".to_owned(), dir_a);
+
+        let mut worker_a1 = make_member("worker-a1", Some("dir-alpha"), MemberState::Working, None);
+        worker_a1.branch = Some("feat/a1".to_owned());
+        members.insert("worker-a1".to_owned(), worker_a1);
+
+        let worker_a2 = make_member("worker-a2", Some("dir-alpha"), MemberState::Waiting, None);
+        members.insert("worker-a2".to_owned(), worker_a2);
+
+        let dir_b = make_member("dir-beta", Some("coordinator"), MemberState::Waiting, None);
+        members.insert("dir-beta".to_owned(), dir_b);
+
+        let worker_b1 = make_member("worker-b1", Some("dir-beta"), MemberState::Waiting, None);
+        members.insert("worker-b1".to_owned(), worker_b1);
+
+        let roster = SwarmRoster {
+            swarm_id: SwarmId::from("sw-org"),
+            title: "Org Craft Swarm".to_owned(),
+            base_repo_path: "/tmp/repo".to_owned(),
+            project: Some(epsilon_proto::ProjectSlug::from("epsilon")),
+            members,
+            stall_timeout_ms: None,
+            created_at_ms: 1,
+            archived: false,
+            archived_at_ms: None,
+        };
+        state.hydrate_swarm(roster, vec![], 0);
+
+        let mut html = String::new();
+        render_swarm_agents_canvas(&state, &mut html);
+        assert!(!html.contains("style=\""));
+        // Metric pills + hierarchy depth summary
+        assert!(html.contains("3 levels"));
+        assert!(html.contains(r#"data-status="working""#));
+        assert!(html.contains(r#"data-status="waiting""#));
+        assert!(html.contains(r#"data-status="retired""#));
+        // CSS rail connectors: pipe (for dir-alpha's children because dir-beta follows!),
+        // blank (for dir-beta's child because dir-beta is last sibling!), mid, and last!
+        assert!(html.contains("eps-tree-rail is-pipe"));
+        assert!(html.contains("eps-tree-rail is-blank"));
+        assert!(html.contains("eps-tree-branch is-mid"));
+        assert!(html.contains("eps-tree-branch is-last"));
+        // Calm role badges, depth tags, git branch, and workspace mode
+        assert!(html.contains(r#"class="eps-role-badge is-coordinator">Coordinator</span>"#));
+        assert!(html.contains(r#"class="eps-role-badge is-director">Director</span>"#));
+        assert!(html.contains(r#"class="eps-role-badge is-worker">Worker</span>"#));
+        assert!(html.contains(">L0</span>"));
+        assert!(html.contains(">L1</span>"));
+        assert!(html.contains(">L2</span>"));
+        assert!(html.contains("feat/a1"));
+        assert!(html.contains("ws:worktree"));
+        assert!(html.contains(r#"data-action="toggle-swarm-tree-node""#));
+
+        // Collapsing `dir-alpha` hides its 2 workers and shows `+2` descendant pill
+        state.handle_ui_event(
+            UiEvent::ToggleSwarmTreeNode {
+                swarm_id: "sw-org".to_owned(),
+                host_peer: None,
+                member_name: "dir-alpha".to_owned(),
+            },
+            &mut transport,
+        );
+        let mut collapsed_html = String::new();
+        render_swarm_agents_canvas(&state, &mut collapsed_html);
+        assert!(!collapsed_html.contains("style=\""));
+        assert!(collapsed_html.contains("dir-alpha"));
+        assert!(!collapsed_html.contains("worker-a1"));
+        assert!(!collapsed_html.contains("worker-a2"));
+        assert!(collapsed_html.contains(">+2</span>"));
+        assert!(collapsed_html.contains("worker-b1"));
     }
 }

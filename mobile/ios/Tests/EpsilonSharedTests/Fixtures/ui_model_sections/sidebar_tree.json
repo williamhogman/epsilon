@@ -1,11 +1,20 @@
 {
   "active_agents_count": 0,
+  "active_projects": [],
+  "chief_of_staff_active": false,
+  "filter_mode": "active",
+  "idle_projects": [],
+  "idle_projects_count": 0,
   "inbox_badge_count": 2,
   "mesh_nodes_online": 0,
   "mesh_nodes_total": 0,
   "projects": [],
   "reflection_sessions": [],
+  "show_idle_projects": false,
   "show_reflections": false,
+  "sidebar_query": "",
   "solo_sessions": [],
+  "standalone_active_swarms": [],
+  "standalone_idle_swarms": [],
   "standalone_swarms": []
 }

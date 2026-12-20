@@ -31,6 +31,7 @@ final class CompanionStore {
     let uiModel: UiModelFFIBridge?
     private(set) var shellChrome: ShellChromeViewDTO?
     private(set) var sidebarTree: SidebarTreeViewDTO?
+    private(set) var agentsRoster: AgentsRosterViewDTO?
     private(set) var conversationHeader: ConversationHeaderViewDTO?
     private(set) var composerView: ComposerViewDTO?
     private(set) var diagnosticsView: DiagnosticsViewDTO?
@@ -340,6 +341,9 @@ final class CompanionStore {
         if dirty.contains(.sidebarTree), let v = try? uiModel.readSidebarTree() {
             sidebarTree = v
         }
+        if dirty.contains(.agentsRoster), let v = try? uiModel.readAgentsRoster() {
+            agentsRoster = v
+        }
         if dirty.contains(.conversationHeader), let v = try? uiModel.readConversationHeader() {
             conversationHeader = v
         }
@@ -453,6 +457,115 @@ final class CompanionStore {
                 self.dispatchUiModelIntent(.object(["intent": .string("dismiss_onboarding")]))
             }
         )
+    }
+
+    // MARK: - Project-First Sidebar Tree & Org-Tree Helpers (Wave 1/2)
+
+    func toggleProjectGroup(slug: String) {
+        dispatchUiModelIntent(.object([
+            "intent": .string("toggle_project_group"),
+            "slug": .string(slug),
+        ]))
+        pullUiModelSections([.sidebarTree, .agentsRoster])
+    }
+
+    func toggleIdleProjects() {
+        dispatchUiModelIntent(.object([
+            "intent": .string("toggle_idle_projects"),
+        ]))
+        pullUiModelSections([.sidebarTree])
+    }
+
+    func setSidebarFilterMode(_ mode: SidebarFilterModeDTO) {
+        dispatchUiModelIntent(.object([
+            "intent": .string("set_sidebar_filter_mode"),
+            "mode": .string(mode.rawValue),
+        ]))
+        pullUiModelSections([.sidebarTree])
+    }
+
+    func toggleProjectIdleSwarms(slug: String) {
+        dispatchUiModelIntent(.object([
+            "intent": .string("toggle_project_idle_swarms"),
+            "slug": .string(slug),
+        ]))
+        pullUiModelSections([.sidebarTree])
+    }
+
+    func toggleSwarmGroup(swarmId: String, hostPeer: String?) {
+        var ev: [String: JSONValue] = [
+            "type": .string("toggle_swarm_group"),
+            "swarm_id": .string(swarmId),
+        ]
+        if let hostPeer, !hostPeer.isEmpty {
+            ev["host_peer"] = .string(hostPeer)
+        }
+        dispatchUiModelEvent(.object(ev))
+        pullUiModelSections([.sidebarTree, .agentsRoster])
+    }
+
+    func toggleRetiredWorkers(swarmId: String, hostPeer: String?) {
+        var ev: [String: JSONValue] = [
+            "type": .string("toggle_retired_workers"),
+            "swarm_id": .string(swarmId),
+        ]
+        if let hostPeer, !hostPeer.isEmpty {
+            ev["host_peer"] = .string(hostPeer)
+        }
+        dispatchUiModelEvent(.object(ev))
+        pullUiModelSections([.sidebarTree, .agentsRoster])
+    }
+
+    func toggleSwarmTreeNode(swarmId: String, hostPeer: String?, memberName: String) {
+        var payload: [String: JSONValue] = [
+            "intent": .string("toggle_swarm_tree_node"),
+            "swarm_id": .string(swarmId),
+            "member_name": .string(memberName),
+        ]
+        if let hostPeer, !hostPeer.isEmpty {
+            payload["host_peer"] = .string(hostPeer)
+        }
+        dispatchUiModelIntent(.object(payload))
+        pullUiModelSections([.sidebarTree, .agentsRoster])
+    }
+
+    func toggleAgentsRetired() {
+        dispatchUiModelEvent(.object([
+            "type": .string("toggle_agents_retired"),
+        ]))
+        pullUiModelSections([.agentsRoster, .sidebarTree])
+    }
+
+    func openSwarmInUiModel(nodePeerId: String, swarmId: String) {
+        var ev: [String: JSONValue] = [
+            "type": .string("open_swarm"),
+            "swarm_id": .string(swarmId),
+        ]
+        if !nodePeerId.isEmpty && nodePeerId != "local" {
+            ev["host_peer"] = .string(nodePeerId)
+        }
+        dispatchUiModelEvent(.object(ev))
+        pullUiModelSections([.agentsRoster, .sidebarTree])
+    }
+
+    func sidebarSwarmNode(swarmId: String, hostPeer: String?) -> SidebarSwarmNodeDTO? {
+        guard let tree = sidebarTree else { return nil }
+        let allNodes = tree.projects.flatMap(\.swarms) + tree.standaloneSwarms
+        if let exact = allNodes.first(where: { $0.swarmId == swarmId && $0.hostPeer == hostPeer }) {
+            return exact
+        }
+        return allNodes.first(where: { $0.swarmId == swarmId })
+    }
+
+    private func dispatchUiModelEvent(_ event: JSONValue) {
+        guard let uiModel, let upd = try? uiModel.dispatchUiEvent(event) else { return }
+        pullUiModelSections(upd.dirty)
+        let asyncEffects = applyImmediateUiEffects(upd.effects)
+        if !asyncEffects.isEmpty {
+            Task { @MainActor [weak self] in
+                await self?.executeUiEffects(asyncEffects, depth: 0)
+            }
+        }
     }
 
     private func dispatchUiModelIntent(_ intent: JSONValue) {

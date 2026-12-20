@@ -68,21 +68,47 @@ public struct TokenUsage: Sendable, Codable, Hashable {
 
 // MARK: - Daemon Info
 
+public struct DaemonProviderStatus: Sendable, Codable, Hashable {
+    public let configured: Bool
+    public let error: String?
+
+    public init(configured: Bool = false, error: String? = nil) {
+        self.configured = configured
+        self.error = error
+    }
+}
+
+public struct DaemonProvidersInfo: Sendable, Codable, Hashable {
+    public let gemini: DaemonProviderStatus?
+    public let openai: DaemonProviderStatus?
+
+    public init(gemini: DaemonProviderStatus? = nil, openai: DaemonProviderStatus? = nil) {
+        self.gemini = gemini
+        self.openai = openai
+    }
+}
+
 public struct DaemonInfo: Sendable, Codable, Hashable {
     public let daemonVersion: String
     public let pid: UInt32?
     public let homeDir: String?
     public let socketPath: String?
     public let defaultModel: ModelConfig?
+    public let defaultModelName: String?
+    public let defaultProvider: String?
     public let activeTurns: UInt64?
     public let sessionsCount: UInt64?
     public let swarmsCount: UInt64?
+    public let projectsCount: UInt64?
     public let tasksCount: UInt64?
     public let runningTasks: UInt64?
     public let schedulesCount: UInt64?
     public let latestSeq: UInt64?
     public let modelConfigured: Bool?
     public let modelAuthError: String?
+    public let providers: DaemonProvidersInfo?
+    public let envFilePath: String?
+    public let envFileLoaded: Bool?
     public let draining: Bool?
     public let drainPhase: String?
     public let direnvAvailable: Bool?
@@ -99,15 +125,21 @@ public struct DaemonInfo: Sendable, Codable, Hashable {
         case homeDir = "home_dir"
         case socketPath = "socket_path"
         case defaultModel = "default_model"
+        case defaultModelName = "default_model_name"
+        case defaultProvider = "default_provider"
         case activeTurns = "active_turns"
         case sessionsCount = "sessions_count"
         case swarmsCount = "swarms_count"
+        case projectsCount = "projects_count"
         case tasksCount = "tasks_count"
         case runningTasks = "running_tasks"
         case schedulesCount = "schedules_count"
         case latestSeq = "latest_seq"
         case modelConfigured = "model_configured"
         case modelAuthError = "model_auth_error"
+        case providers
+        case envFilePath = "env_file_path"
+        case envFileLoaded = "env_file_loaded"
         case draining
         case drainPhase = "drain_phase"
         case direnvAvailable = "direnv_available"

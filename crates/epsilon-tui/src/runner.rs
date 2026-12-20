@@ -905,12 +905,41 @@ async fn dispatch_one_action<T: TuiTransport>(
                     .await;
             }
         }
-        TuiAction::OpenSessions => match transport.call("session.list", json!({})).await {
-            Ok(val) => apply_sessions_list_response(state, val),
-            Err(err) => {
-                state.set_status_message(format!("session.list failed: {err}"));
+        TuiAction::OpenSessions => {
+            match transport.call("session.list", json!({})).await {
+                Ok(val) => apply_sessions_list_response(state, val),
+                Err(err) => {
+                    state.set_status_message(format!("session.list failed: {err}"));
+                }
             }
-        },
+            if let Ok(val) = transport.call("project.list", json!({})).await
+                && let Some(projects) = parse_projects_list_value(&val)
+            {
+                state.apply_projects_list_quiet(projects);
+            }
+            if let Ok(val) = transport.call("swarm.list", json!({})).await {
+                let _ = state.apply_swarms_list_value(val);
+            }
+            if let Ok(val) = transport.mesh_gateway_snapshot(false).await
+                && let Ok(snap) = serde_json::from_value::<MeshGatewaySnapshot>(val)
+            {
+                state.apply_gateway_snapshot(snap);
+            }
+            if let Ok(val) = transport.call("user_agent.status", json!({})).await
+                && let Ok(rec) = parse_user_agent_status_value(val)
+            {
+                state.apply_user_agent_status_quiet(rec);
+            }
+            if let Ok(val) = transport.inbox_list(false).await {
+                let _ = state.apply_inbox_list_value(val);
+            }
+            if state.has_project_tree_data()
+                && state.sessions_overlay.mode == crate::state::SessionsNavigatorMode::ProjectTree
+            {
+                let count = state.project_tree_nav_rows().len();
+                state.sessions_overlay.clamp_tree_selection(count);
+            }
+        }
         TuiAction::PostBoard { swarm_id, body } => {
             let params = json!({
                 "swarm_id": swarm_id,
@@ -1666,20 +1695,20 @@ async fn switch_to_session<T: TuiTransport>(
     }
 }
 
+fn parse_projects_list_value(val: &Value) -> Option<Vec<ProjectRecord>> {
+    serde_json::from_value(val.clone()).ok().or_else(|| {
+        val.get("projects")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+    })
+}
+
 fn apply_projects_list_result(state: &mut AppState, res: Result<Value, TransportError>) {
     match res {
-        Ok(val) => {
-            let projects: Option<Vec<ProjectRecord>> =
-                serde_json::from_value(val.clone()).ok().or_else(|| {
-                    val.get("projects")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok())
-                });
-            match projects {
-                Some(list) => state.apply_projects_list(list),
-                None => state.apply_projects_list_error("malformed project.list payload"),
-            }
-        }
+        Ok(val) => match parse_projects_list_value(&val) {
+            Some(list) => state.apply_projects_list(list),
+            None => state.apply_projects_list_error("malformed project.list payload"),
+        },
         Err(err) => {
             state.apply_projects_list_error(err.to_string());
         }

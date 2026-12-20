@@ -7,7 +7,7 @@ use epsilon_proto::{
     InboxTier, MemberState, PromptMode, SessionState, SystemNoticeKind, WorkspaceMode,
     is_forbidden_bidi_or_invisible,
 };
-use epsilon_ui_model::{IuiBlockView, IuiTextSegment, split_iui_segments};
+use epsilon_ui_model::{IuiBlockView, IuiTextSegment, SidebarFilterMode, split_iui_segments};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -19,8 +19,9 @@ use crate::onboarding_render::{
     push_onboarding_empty_transcript_lines, render_inbox_empty_state, render_onboarding_overlay,
 };
 use crate::state::{
-    ActiveView, AppState, AssistantTurnItem, BashBlockItem, ImageMarkerItem, SwarmBoardTab,
-    TranscriptItem, TuiArtifactItem, member_state_label, session_state_label, thinking_level_label,
+    ActiveView, AppState, AssistantTurnItem, BashBlockItem, ImageMarkerItem, ProjectTreeNavRow,
+    SessionsNavigatorMode, SwarmBoardTab, TranscriptItem, TuiArtifactItem, member_state_label,
+    session_state_label, thinking_level_label,
 };
 use crate::transport::ConnectionStatus;
 
@@ -714,7 +715,7 @@ fn render_status_notice(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
     if let Some(msg) = &state.status_message {
         let para = Paragraph::new(Line::from(Span::styled(
-            format!(" {msg}"),
+            format!(" {}", sanitize_tui_single_line(msg)),
             Style::default().fg(Color::Yellow),
         )));
         frame.render_widget(para, area);
@@ -994,11 +995,21 @@ fn render_swarm_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
     frame.render_widget(Clear, modal);
 
+    let roster_view = state.ui_model.agents_roster_view();
     let title = match &state.swarm_overlay.roster {
-        Some(roster) => format!(
-            " Swarm: {} ({}) — Enter: inspect | Space: fold | m: post | Tab/Esc: close ",
-            roster.title, roster.swarm_id
-        ),
+        Some(roster) => {
+            let host_badge = roster_view
+                .host_label
+                .as_deref()
+                .map(|h| format!(" [{}]", sanitize_tui_single_line(h)))
+                .unwrap_or_default();
+            format!(
+                " Swarm: {} ({}){} — Enter: inspect | Space: fold | r: retired | m: post | Tab/Esc: close ",
+                sanitize_tui_single_line(&roster.title),
+                sanitize_tui_single_line(roster.swarm_id.as_str()),
+                host_badge
+            )
+        }
         None => " Swarm View — No active swarm | Tab/Esc: close ".to_owned(),
     };
     let block = Block::default()
@@ -1058,22 +1069,111 @@ fn render_swarm_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 }
 
+fn role_badge_from_label(role_label: &str) -> &'static str {
+    match role_label {
+        "Coordinator" => "[C]",
+        "Director" => "[D]",
+        "Worker" => "[W]",
+        _ => "[W]",
+    }
+}
+
+fn member_state_glyph(state: MemberState) -> (&'static str, Color) {
+    match state {
+        MemberState::Working => ("●", Color::Green),
+        MemberState::Waiting => ("◐", Color::Yellow),
+        MemberState::Stopped => ("○", Color::DarkGray),
+        MemberState::Killed => ("✕", Color::Red),
+    }
+}
+
+fn session_state_glyph(state: SessionState) -> (&'static str, Color) {
+    match state {
+        SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting => {
+            ("●", Color::Green)
+        }
+        SessionState::Waiting => ("◐", Color::Yellow),
+        SessionState::Idle => ("○", Color::DarkGray),
+    }
+}
+
 fn render_swarm_roster(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let Some(roster) = &state.swarm_overlay.roster else {
+    if state.swarm_overlay.roster.is_none() {
         frame.render_widget(
             Paragraph::new("No swarm members loaded.").style(Style::default().fg(Color::DarkGray)),
             area,
         );
         return;
+    }
+
+    let roster_view = state.ui_model.agents_roster_view();
+    let retired_total = roster_view.stopped_count + roster_view.killed_count;
+
+    let (summary_area, table_area) = if area.height >= 3 {
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(area);
+        (Some(parts[0]), parts[1])
+    } else {
+        (None, area)
     };
-    let tree_rows = state.swarm_tree_rows();
-    if tree_rows.is_empty() {
+
+    if let Some(s_area) = summary_area {
+        let retired_hint = if retired_total == 0 {
+            "[r: retired]".to_owned()
+        } else if roster_view.show_retired {
+            "[r: hide retired]".to_owned()
+        } else {
+            format!("[r: show +{} retired]", roster_view.hidden_retired_count)
+        };
+        let mut spans = vec![
+            Span::styled("● ", Style::default().fg(Color::Green)),
+            Span::styled(
+                format!("Working: {}", roster_view.working_count),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+            Span::styled("◐ ", Style::default().fg(Color::Yellow)),
+            Span::styled(
+                format!("Waiting: {}", roster_view.waiting_count),
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+            Span::styled("○ ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("Retired: {retired_total} "),
+                Style::default().fg(Color::Gray),
+            ),
+            Span::styled(retired_hint, Style::default().fg(Color::Cyan)),
+        ];
+        if let Some(host) = &roster_view.host_label {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("[node:{}]", sanitize_tui_single_line(host)),
+                Style::default().fg(Color::Magenta),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), s_area);
+    }
+
+    if roster_view.rows.is_empty() {
+        let msg = if roster_view.total_count > 0 && roster_view.hidden_retired_count > 0 {
+            format!(
+                "All {} member(s) retired — press 'r' to show retired.",
+                roster_view.hidden_retired_count
+            )
+        } else {
+            "No swarm members loaded.".to_owned()
+        };
         frame.render_widget(
-            Paragraph::new("No swarm members loaded.").style(Style::default().fg(Color::DarkGray)),
-            area,
+            Paragraph::new(msg).style(Style::default().fg(Color::DarkGray)),
+            table_area,
         );
         return;
     }
@@ -1087,96 +1187,114 @@ fn render_swarm_roster(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let selected = state
         .swarm_overlay
         .selected_member
-        .min(tree_rows.len().saturating_sub(1));
-    let body_viewport = (area.height.saturating_sub(1) as usize).max(1);
+        .min(roster_view.rows.len().saturating_sub(1));
+    let body_viewport = (table_area.height.saturating_sub(1) as usize).max(1);
     let scroll = selected.saturating_sub(body_viewport.saturating_sub(1));
 
-    let rows: Vec<Row<'static>> = tree_rows
+    let rows: Vec<Row<'static>> = roster_view
+        .rows
         .iter()
         .enumerate()
         .skip(scroll)
-        .filter_map(|(idx, tree_row)| {
-            let member = roster.members.get(&tree_row.name)?;
+        .map(|(idx, tree_row)| {
             let is_selected = idx == selected;
-            let state_color = match member.state {
-                MemberState::Working => Color::Green,
-                MemberState::Waiting => Color::Yellow,
-                MemberState::Stopped => Color::DarkGray,
-                MemberState::Killed => Color::Red,
-            };
-            let ws_mode = match member.workspace_mode {
+            let (state_glyph, state_color) = member_state_glyph(tree_row.state);
+            let role_badge = role_badge_from_label(&tree_row.role_label);
+            let ws_mode = match tree_row.workspace_mode {
                 WorkspaceMode::Inherit => "inherit",
                 WorkspaceMode::Worktree => "worktree",
                 WorkspaceMode::Fork => "fork",
                 WorkspaceMode::None => "none",
                 WorkspaceMode::Isolated => "isolated",
             };
-            let ws_label = match &member.branch {
-                Some(branch) => format!("{ws_mode}:{branch}"),
+            let ws_label = match &tree_row.branch {
+                Some(branch) => format!("{ws_mode}:{}", sanitize_tui_single_line(branch)),
                 None => ws_mode.to_owned(),
             };
-            let active_marker = if state.active_session_id.as_ref() == Some(&member.session_id) {
+            let active_marker = if state.active_session_id.as_ref() == Some(&tree_row.session_id) {
                 "*"
             } else {
                 " "
             };
             let fold_indicator = if tree_row.has_children {
-                if tree_row.collapsed { "▸ " } else { "▾ " }
+                if tree_row.is_collapsed {
+                    "▸ "
+                } else {
+                    "▾ "
+                }
             } else {
                 ""
             };
-            let collapsed_badge = if tree_row.collapsed && tree_row.descendant_count > 0 {
-                format!(" (+{})", tree_row.descendant_count)
+            let collapsed_count = if tree_row.is_collapsed {
+                if roster_view.show_retired {
+                    tree_row.total_descendant_count
+                } else if tree_row.active_descendant_count > 0 {
+                    tree_row.active_descendant_count
+                } else {
+                    tree_row.total_descendant_count
+                }
+            } else {
+                0
+            };
+            let collapsed_badge = if collapsed_count > 0 {
+                format!(" (+{collapsed_count})")
             } else {
                 String::new()
             };
-            let node_pill = match &member.host_peer {
-                Some(peer_id) => format!(" [node:{}]", state.peer_label(peer_id)),
+            let mention_badge = if tree_row.unread_mentions > 0 {
+                format!(" @{}", tree_row.unread_mentions)
+            } else {
+                String::new()
+            };
+            let node_pill = match &tree_row.host_peer {
+                Some(peer_id) => format!(
+                    " [node:{}]",
+                    sanitize_tui_single_line(&state.peer_label(peer_id))
+                ),
                 None => String::new(),
             };
             let agent_label = format!(
-                "{active_marker}{}{fold_indicator}{}{collapsed_badge}{node_pill}",
-                tree_row.prefix, tree_row.name
+                "{active_marker}{}{fold_indicator}{}{collapsed_badge}{node_pill} {role_badge}{mention_badge}",
+                tree_row.prefix,
+                sanitize_tui_single_line(&tree_row.name)
             );
+            let state_text = format!("{state_glyph} {}", member_state_label(tree_row.state));
             let row_style = if is_selected {
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Cyan)
                     .add_modifier(Modifier::BOLD)
+            } else if tree_row.is_retired {
+                Style::default().fg(Color::DarkGray)
             } else {
                 Style::default()
             };
             let state_cell = if is_selected {
-                Cell::from(member_state_label(member.state))
+                Cell::from(state_text)
             } else {
-                Cell::from(Span::styled(
-                    member_state_label(member.state),
-                    Style::default().fg(state_color),
-                ))
+                Cell::from(Span::styled(state_text, Style::default().fg(state_color)))
             };
-            Some(
-                Row::new(vec![
-                    Cell::from(agent_label),
-                    state_cell,
-                    Cell::from(member.model.model.clone()),
-                    Cell::from(ws_label),
-                ])
-                .style(row_style),
-            )
+            Row::new(vec![
+                Cell::from(agent_label),
+                state_cell,
+                Cell::from(sanitize_tui_single_line(&tree_row.model.model)),
+                Cell::from(ws_label),
+            ])
+            .style(row_style)
         })
         .collect();
 
     let table = Table::new(
         rows,
         [
-            Constraint::Percentage(34),
-            Constraint::Percentage(14),
-            Constraint::Percentage(26),
-            Constraint::Percentage(26),
+            Constraint::Percentage(42),
+            Constraint::Percentage(15),
+            Constraint::Percentage(22),
+            Constraint::Percentage(21),
         ],
     )
     .header(header);
-    frame.render_widget(table, area);
+    frame.render_widget(table, table_area);
 }
 
 fn render_swarm_board(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -1355,6 +1473,445 @@ fn render_swarm_board(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 }
 
 fn render_sessions_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    match state.sessions_overlay.mode {
+        SessionsNavigatorMode::ProjectTree => render_project_tree_overlay(frame, area, state),
+        SessionsNavigatorMode::FlatSessions => render_flat_sessions_overlay(frame, area, state),
+    }
+}
+
+fn render_project_tree_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let modal = centered_rect(90, 84, area);
+    if modal.width < 4 || modal.height < 3 {
+        return;
+    }
+    frame.render_widget(Clear, modal);
+
+    let sidebar = state.ui_model.sidebar_tree_view();
+    let filter_tag = match sidebar.filter_mode {
+        SidebarFilterMode::Active => "Active",
+        SidebarFilterMode::All => "All",
+    };
+    let title = format!(
+        " Workspaces [{filter_tag}] — Space/←→: fold | Enter: open | a: active/all | i: idle | r: retired | Esc: close "
+    );
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let nav_rows = state.project_tree_nav_rows();
+    if nav_rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No workspaces or sessions reported by daemon.")
+                .style(Style::default().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    }
+
+    let viewport = inner.height as usize;
+    let selected = state
+        .sessions_overlay
+        .tree_selected
+        .min(nav_rows.len().saturating_sub(1));
+    let scroll = selected.saturating_sub(viewport.saturating_sub(1));
+    let selected_style = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+
+    let lines: Vec<Line<'static>> = nav_rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let is_selected = idx == selected;
+            let cursor = if is_selected { "▸ " } else { "  " };
+            render_project_tree_row(row, cursor, is_selected, selected_style, state)
+        })
+        .collect();
+
+    let para = Paragraph::new(Text::from(lines)).scroll((scroll.min(u16::MAX as usize) as u16, 0));
+    frame.render_widget(para, inner);
+}
+
+fn render_project_tree_row(
+    row: &ProjectTreeNavRow,
+    cursor: &'static str,
+    is_selected: bool,
+    selected_style: Style,
+    state: &AppState,
+) -> Line<'static> {
+    match row {
+        ProjectTreeNavRow::ChiefOfStaff { active, .. } => {
+            let status_suffix = if *active { " ● active" } else { "" };
+            if is_selected {
+                Line::from(Span::styled(
+                    format!("{cursor}★ Chief of Staff{status_suffix}"),
+                    selected_style,
+                ))
+            } else {
+                let mut spans = vec![
+                    Span::raw(cursor),
+                    Span::styled(
+                        "★ Chief of Staff",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if *active {
+                    spans.push(Span::styled(
+                        " ● active",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                Line::from(spans)
+            }
+        }
+        ProjectTreeNavRow::AttentionInbox { badge_count } => {
+            let badge = if *badge_count > 0 {
+                format!(" ({badge_count})")
+            } else {
+                String::new()
+            };
+            if is_selected {
+                Line::from(Span::styled(
+                    format!("{cursor}▪ Attention Inbox{badge}"),
+                    selected_style,
+                ))
+            } else {
+                let mut spans = vec![
+                    Span::raw(cursor),
+                    Span::styled(
+                        "▪ Attention Inbox",
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if *badge_count > 0 {
+                    spans.push(Span::styled(
+                        badge,
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                Line::from(spans)
+            }
+        }
+        ProjectTreeNavRow::ProjectHeader {
+            name,
+            active_agent_count,
+            total_agent_count,
+            is_idle,
+            is_remote_only,
+            host_label,
+            collapsed,
+            ..
+        } => {
+            let chevron = if *collapsed { "▸" } else { "▾" };
+            let count_badge = if *is_idle {
+                if *total_agent_count > 0 {
+                    format!(" ({total_agent_count} idle)")
+                } else {
+                    " (idle)".to_owned()
+                }
+            } else {
+                format!(" ({active_agent_count} active)")
+            };
+            let remote_badge = match (is_remote_only, host_label) {
+                (_, Some(host)) => format!(" [{}]", sanitize_tui_single_line(host)),
+                (true, None) => " [remote]".to_owned(),
+                (false, None) => String::new(),
+            };
+            let clean_name = sanitize_tui_single_line(name);
+            if is_selected {
+                Line::from(Span::styled(
+                    format!("{cursor}{chevron} 📁 {clean_name}{count_badge}{remote_badge}"),
+                    selected_style,
+                ))
+            } else {
+                let name_style = if *is_idle {
+                    Style::default().fg(Color::Gray)
+                } else {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                };
+                let count_style = if *is_idle {
+                    Style::default().fg(Color::DarkGray)
+                } else {
+                    Style::default().fg(Color::Green)
+                };
+                let mut spans = vec![
+                    Span::raw(cursor),
+                    Span::styled(format!("{chevron} 📁 {clean_name}"), name_style),
+                    Span::styled(count_badge, count_style),
+                ];
+                if !remote_badge.is_empty() {
+                    spans.push(Span::styled(
+                        remote_badge,
+                        Style::default().fg(Color::Magenta),
+                    ));
+                }
+                Line::from(spans)
+            }
+        }
+        ProjectTreeNavRow::ProjectIdleSwarmsToggle {
+            count,
+            expanded,
+            connector,
+            ..
+        } => {
+            let chevron = if *expanded { "▾" } else { "▸" };
+            let text = format!("{cursor}  {connector}{chevron} Idle Swarms ({count})");
+            let style = if is_selected {
+                selected_style
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            Line::from(Span::styled(text, style))
+        }
+        ProjectTreeNavRow::SwarmHeader {
+            title,
+            host_label,
+            active_member_count,
+            total_member_count,
+            working_count,
+            waiting_count,
+            unread_mentions,
+            collapsed,
+            connector,
+            has_killed_member,
+            ..
+        } => {
+            let chevron = if *collapsed { "▸" } else { "▾" };
+            let (dot, dot_color) = if *working_count > 0 {
+                ("●", Color::Green)
+            } else if *waiting_count > 0 {
+                ("◐", Color::Yellow)
+            } else if *active_member_count == 0 && *has_killed_member {
+                ("✕", Color::Red)
+            } else {
+                ("○", Color::DarkGray)
+            };
+            let clean_title = sanitize_tui_single_line(title);
+            let counts = format!("{active_member_count}/{total_member_count}");
+            let mention_badge = if *unread_mentions > 0 {
+                format!(" @{unread_mentions}")
+            } else {
+                String::new()
+            };
+            let remote_badge = host_label
+                .as_deref()
+                .map(|h| format!(" [{}]", sanitize_tui_single_line(h)))
+                .unwrap_or_default();
+            let indent = if connector.is_empty() { "" } else { "  " };
+            if is_selected {
+                Line::from(Span::styled(
+                    format!(
+                        "{cursor}{indent}{connector}{chevron} {clean_title} {dot} {counts}{mention_badge}{remote_badge}"
+                    ),
+                    selected_style,
+                ))
+            } else {
+                let mut spans = vec![
+                    Span::raw(cursor),
+                    Span::styled(
+                        format!("{indent}{connector}"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        format!("{chevron} {clean_title} "),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
+                    Span::styled(counts, Style::default().fg(Color::Gray)),
+                ];
+                if !mention_badge.is_empty() {
+                    spans.push(Span::styled(
+                        mention_badge,
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                if !remote_badge.is_empty() {
+                    spans.push(Span::styled(
+                        remote_badge,
+                        Style::default().fg(Color::Magenta),
+                    ));
+                }
+                Line::from(spans)
+            }
+        }
+        ProjectTreeNavRow::SwarmAgent {
+            row: agent,
+            rail_prefix,
+            ..
+        } => {
+            let role = role_badge_from_label(&agent.role_label);
+            let (glyph, state_color) = member_state_glyph(agent.state);
+            let state_word = member_state_label(agent.state);
+            let fold_prefix = if agent.has_children && agent.is_collapsed {
+                "▸ "
+            } else {
+                ""
+            };
+            let collapsed_badge = if agent.is_collapsed && agent.total_descendant_count > 0 {
+                format!(" (+{})", agent.total_descendant_count)
+            } else {
+                String::new()
+            };
+            let active_star = if state.active_session_id.as_ref() == Some(&agent.session_id) {
+                "*"
+            } else {
+                ""
+            };
+            let clean_name = sanitize_tui_single_line(&agent.name);
+            let clean_model = sanitize_tui_single_line(&agent.model.model);
+            let model_suffix = if clean_model.is_empty() {
+                String::new()
+            } else {
+                format!("  {clean_model}")
+            };
+            let mention_badge = if agent.unread_mentions > 0 {
+                format!(" @{}", agent.unread_mentions)
+            } else {
+                String::new()
+            };
+            if is_selected {
+                Line::from(Span::styled(
+                    format!(
+                        "{cursor}  {rail_prefix}{fold_prefix}{role} {active_star}{clean_name}{collapsed_badge}  {glyph} {state_word}{model_suffix}{mention_badge}"
+                    ),
+                    selected_style,
+                ))
+            } else {
+                let name_style = if agent.is_retired {
+                    Style::default().fg(Color::DarkGray)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let mut spans = vec![
+                    Span::raw(cursor),
+                    Span::styled(
+                        format!("  {rail_prefix}{fold_prefix}"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(format!("{role} "), Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        format!("{active_star}{clean_name}{collapsed_badge}  "),
+                        name_style,
+                    ),
+                    Span::styled(
+                        format!("{glyph} {state_word}"),
+                        Style::default().fg(state_color),
+                    ),
+                ];
+                if !model_suffix.is_empty() {
+                    spans.push(Span::styled(
+                        model_suffix,
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                if !mention_badge.is_empty() {
+                    spans.push(Span::styled(
+                        mention_badge,
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                Line::from(spans)
+            }
+        }
+        ProjectTreeNavRow::RetiredWorkersToggle {
+            hidden_count,
+            rail_prefix,
+            ..
+        } => {
+            let text = format!("{cursor}  {rail_prefix}▸ +{hidden_count} retired (r to show)");
+            let style = if is_selected {
+                selected_style
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            Line::from(Span::styled(text, style))
+        }
+        ProjectTreeNavRow::DirectSession {
+            session,
+            is_active_session,
+            connector,
+        } => {
+            let (glyph, state_color) = session_state_glyph(session.state);
+            let title = session
+                .title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .or(session.agent_name.as_deref())
+                .unwrap_or(session.session_id.as_str());
+            let clean_title = sanitize_tui_single_line(title);
+            let star = if *is_active_session { "*" } else { "" };
+            let indent = if connector.is_empty() { "" } else { "  " };
+            let state_tag = format!("[{}]", session_state_label(session.state));
+            if is_selected {
+                Line::from(Span::styled(
+                    format!("{cursor}{indent}{connector}◇ {star}{clean_title} {glyph} {state_tag}"),
+                    selected_style,
+                ))
+            } else {
+                let title_style = if *is_active_session {
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                Line::from(vec![
+                    Span::raw(cursor),
+                    Span::styled(
+                        format!("{indent}{connector}"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled("◇ ", Style::default().fg(Color::Blue)),
+                    Span::styled(format!("{star}{clean_title} "), title_style),
+                    Span::styled(
+                        format!("{glyph} {state_tag}"),
+                        Style::default().fg(state_color),
+                    ),
+                ])
+            }
+        }
+        ProjectTreeNavRow::IdleProjectsToggle {
+            count,
+            expanded,
+            filter_mode: _,
+        } => {
+            let chevron = if *expanded { "▾" } else { "▸" };
+            let action_word = if *expanded { "collapse" } else { "expand" };
+            let text = format!(
+                "{cursor}{chevron} Idle Projects ({count}) [i: {action_word} | a: active/all]"
+            );
+            let style = if is_selected {
+                selected_style
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            Line::from(Span::styled(text, style))
+        }
+    }
+}
+
+fn render_flat_sessions_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let modal = centered_rect(88, 80, area);
     if modal.width < 4 || modal.height < 3 {
         return;
@@ -1362,7 +1919,7 @@ fn render_sessions_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
     frame.render_widget(Clear, modal);
 
     let block = Block::default()
-        .title(" Sessions (/sessions) — Enter: switch | Esc: close ")
+        .title(" Sessions (/sessions) — Enter: switch | v: tree | Esc: close ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(modal);

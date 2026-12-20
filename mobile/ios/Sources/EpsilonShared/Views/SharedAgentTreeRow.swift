@@ -230,3 +230,199 @@ private struct AgentMetadataWrapLayout: Layout {
         }
     }
 }
+
+/// Interactive, Linear/Codex-grade Org-Tree agent node card driven directly by Rust's enriched
+/// `SwarmTreeRowDTO` (`ancestorContinuations`, `isLastSibling`, `roleLabel`, `hasChildren`, `isCollapsed`).
+public struct SharedSwarmTreeRowCard: View {
+    public let row: SwarmTreeRowDTO
+    public let remoteNodeLabel: String?
+    public let isSelected: Bool
+    public let onToggleCollapse: (() -> Void)?
+    public let onOpenSession: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    public init(
+        row: SwarmTreeRowDTO,
+        remoteNodeLabel: String? = nil,
+        isSelected: Bool = false,
+        onToggleCollapse: (() -> Void)? = nil,
+        onOpenSession: @escaping () -> Void
+    ) {
+        self.row = row
+        self.remoteNodeLabel = remoteNodeLabel
+        self.isSelected = isSelected
+        self.onToggleCollapse = onToggleCollapse
+        self.onOpenSession = onOpenSession
+    }
+
+    private var trimmedModel: String? {
+        guard let model = row.model?.model.trimmingCharacters(in: .whitespacesAndNewlines),
+              !model.isEmpty else { return nil }
+        return model
+    }
+
+    private var trimmedBranch: String? {
+        guard let branch = row.branch?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !branch.isEmpty else { return nil }
+        return branch
+    }
+
+    private var trimmedWorkspaceMode: String? {
+        guard let mode = row.workspaceMode?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !mode.isEmpty,
+              mode.lowercased() != "inherit" else { return nil }
+        return mode
+    }
+
+    private var hasMetadata: Bool {
+        trimmedModel != nil
+            || trimmedBranch != nil
+            || trimmedWorkspaceMode != nil
+            || (remoteNodeLabel != nil && !(remoteNodeLabel?.isEmpty ?? true))
+    }
+
+    private var cardFill: Color {
+        if isSelected { return Theme.bgSelected }
+        if isHovered { return Theme.bgElevated }
+        return row.isRetired ? Theme.bgSubtle.opacity(0.65) : Theme.bgSurface
+    }
+
+    private var cardBorder: Color {
+        if isSelected { return Theme.borderDefault }
+        if isHovered { return Theme.borderDefault }
+        return row.isActive ? Theme.borderSubtle : Theme.borderSubtle.opacity(0.75)
+    }
+
+    public var body: some View {
+        HStack(spacing: 0) {
+            if row.depth > 0 {
+                SwarmTreeRailView(
+                    depth: row.depth,
+                    isLastSibling: row.isLastSibling,
+                    ancestorContinuations: row.ancestorContinuations,
+                    stepWidth: 20
+                )
+            }
+
+            HStack(alignment: .center, spacing: Theme.Spacing.sm) {
+                if row.hasChildren, let onToggleCollapse {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            onToggleCollapse()
+                        }
+                    } label: {
+                        Image(systemName: row.isCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(Theme.textMuted)
+                            .frame(width: 18, height: 18)
+                            .background(Theme.bgSubtle)
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(row.isCollapsed ? "Expand subtree" : "Collapse subtree")
+                }
+
+                Button(action: onOpenSession) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(alignment: .center, spacing: 7) {
+                            LiveStateDot(state: row.state, size: 7)
+
+                            Text("@\(row.name)")
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(row.isRetired ? Theme.textMuted : Theme.textPrimary)
+                                .lineLimit(1)
+
+                            AgentRoleBadge(roleLabel: row.roleLabel, depth: row.depth, compact: false)
+
+                            if row.isCollapsed && row.totalDescendantCount > 0 {
+                                Text("+\(row.totalDescendantCount) \(row.totalDescendantCount == 1 ? "agent" : "agents")")
+                                    .font(.caption2.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .epsilonCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            UnreadMentionsPill(count: row.unreadMentions)
+
+                            stateLabel
+
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(isHovered ? Theme.textPrimary : Theme.textMuted.opacity(0.65))
+                        }
+
+                        if hasMetadata {
+                            AgentMetadataWrapLayout(horizontalSpacing: 8, verticalSpacing: 4) {
+                                if let model = trimmedModel {
+                                    subtleChip(symbol: "cpu", text: model, monospaced: false)
+                                }
+                                if let branch = trimmedBranch {
+                                    subtleChip(symbol: "arrow.triangle.branch", text: branch, monospaced: true)
+                                }
+                                if let mode = trimmedWorkspaceMode {
+                                    subtleChip(symbol: "square.stack.3d.up", text: mode, monospaced: false)
+                                }
+                                if let remote = remoteNodeLabel, !remote.isEmpty {
+                                    subtleChip(symbol: "server.rack", text: remote, monospaced: false)
+                                }
+                            }
+                            .padding(.leading, 14)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .epsilonSurface(fill: cardFill, cornerRadius: 10, borderColor: cardBorder)
+            .padding(.vertical, 3)
+            #if os(macOS)
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.1)) {
+                    isHovered = hovering
+                }
+            }
+            #endif
+        }
+        .opacity(row.isRetired ? 0.78 : 1.0)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var stateLabel: some View {
+        let lower = row.state.lowercased()
+        let isWaiting = ["waiting", "stalled", "paused", "approval"].contains(lower)
+        let isFailed = ["killed", "failed", "error"].contains(lower)
+        let color: Color = {
+            if isWaiting { return Theme.statusWarn }
+            if isFailed { return Theme.statusError }
+            return Theme.textMuted
+        }()
+
+        return Text(lower.isEmpty ? "idle" : lower)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(color)
+            .lineLimit(1)
+    }
+
+    private func subtleChip(symbol: String, text: String, monospaced: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(Theme.textMuted)
+            Text(text)
+                .font(monospaced ? .caption2.monospaced() : .caption2)
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Theme.bgSubtle.opacity(0.85))
+        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+    }
+}
