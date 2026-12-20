@@ -314,3 +314,183 @@ public struct MemberStatePill: View {
         )
     }
 }
+
+/// Calm monochrome role indicator (`Coordinator`, `Director`, `Worker`) with compact glyph mode (`C`/`D`/`W`)
+/// for dense sidebar tree rows and full label mode for the Swarm Org-Tree canvas.
+public struct AgentRoleBadge: View {
+    public let roleLabel: String
+    public let depth: Int
+    public let compact: Bool
+
+    public init(roleLabel: String, depth: Int = 0, compact: Bool = false) {
+        self.roleLabel = roleLabel
+        self.depth = depth
+        self.compact = compact
+    }
+
+    private var resolvedRole: String {
+        let trimmed = roleLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        switch depth {
+        case 0: return "Coordinator"
+        case 1: return "Director"
+        default: return "Worker"
+        }
+    }
+
+    private var compactGlyph: String {
+        switch resolvedRole.lowercased() {
+        case "coordinator": return "C"
+        case "director": return "D"
+        default: return "W"
+        }
+    }
+
+    private var foreground: Color {
+        switch resolvedRole.lowercased() {
+        case "coordinator": return Theme.textPrimary
+        case "director": return Theme.textSecondary
+        default: return Theme.textMuted
+        }
+    }
+
+    private var fill: Color {
+        switch resolvedRole.lowercased() {
+        case "coordinator": return Theme.bgSelected
+        default: return Theme.bgSubtle
+        }
+    }
+
+    public var body: some View {
+        if compact {
+            Text(compactGlyph)
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .foregroundStyle(foreground)
+                .frame(width: 15, height: 15)
+                .background(fill)
+                .modifier(HairlineRoundedBorder(cornerRadius: 4, color: Theme.borderSubtle))
+                .accessibilityLabel(resolvedRole)
+        } else {
+            Text(resolvedRole)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(foreground)
+                .lineLimit(1)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .epsilonCapsule(fill: fill, borderColor: Theme.borderSubtle)
+                .accessibilityLabel(resolvedRole)
+        }
+    }
+}
+
+/// Crisp 1px hairline tree-connector view driven directly by Rust `SwarmTreeRowDTO`
+/// (`ancestorContinuations`, `depth`, `isLastSibling`) — zero dangling rails into hidden/collapsed nodes.
+public struct SwarmTreeRailView: View {
+    @Environment(\.displayScale) private var displayScale
+
+    public let depth: Int
+    public let isLastSibling: Bool
+    public let ancestorContinuations: [Bool]
+    public let stepWidth: CGFloat
+    public let railColor: Color
+    public let branchColor: Color
+
+    public init(
+        depth: Int,
+        isLastSibling: Bool,
+        ancestorContinuations: [Bool],
+        stepWidth: CGFloat = 14,
+        railColor: Color = Theme.treeRail,
+        branchColor: Color = Theme.treeRailStrong
+    ) {
+        self.depth = depth
+        self.isLastSibling = isLastSibling
+        self.ancestorContinuations = ancestorContinuations
+        self.stepWidth = stepWidth
+        self.railColor = railColor
+        self.branchColor = branchColor
+    }
+
+    public var totalWidth: CGFloat {
+        CGFloat(max(0, depth)) * stepWidth
+    }
+
+    public var body: some View {
+        if depth > 0 {
+            let strokeWidth = max(0.5, 1.0 / max(displayScale, 1.0))
+            Canvas { context, size in
+                let midY = size.height * 0.5
+                let cornerRadius = min(4.0, stepWidth * 0.32, midY * 0.5)
+
+                // Draw continuing vertical rails for ancestor levels (ancestorContinuations[1..<depth]).
+                if depth > 1 {
+                    for level in 1..<depth {
+                        let continues = level < ancestorContinuations.count && ancestorContinuations[level]
+                        guard continues else { continue }
+                        let x = CGFloat(level - 1) * stepWidth + stepWidth * 0.42
+                        var line = Path()
+                        line.move(to: CGPoint(x: x, y: 0))
+                        line.addLine(to: CGPoint(x: x, y: size.height))
+                        context.stroke(line, with: .color(railColor), lineWidth: strokeWidth)
+                    }
+                }
+
+                // Draw current row's branch connector (└─ for last sibling, ├─ for non-last).
+                let branchCol = depth - 1
+                let x = CGFloat(branchCol) * stepWidth + stepWidth * 0.42
+                let endX = CGFloat(depth) * stepWidth - 2.0
+
+                if !isLastSibling {
+                    // Full vertical line continuing down to next sibling
+                    var trunk = Path()
+                    trunk.move(to: CGPoint(x: x, y: 0))
+                    trunk.addLine(to: CGPoint(x: x, y: size.height))
+                    context.stroke(trunk, with: .color(railColor), lineWidth: strokeWidth)
+
+                    // Horizontal arm into node
+                    var arm = Path()
+                    arm.move(to: CGPoint(x: x, y: midY))
+                    arm.addLine(to: CGPoint(x: endX, y: midY))
+                    context.stroke(arm, with: .color(branchColor), lineWidth: strokeWidth)
+                } else {
+                    // Clean rounded L-corner (└─) terminating cleanly at midY
+                    var elbow = Path()
+                    elbow.move(to: CGPoint(x: x, y: 0))
+                    elbow.addLine(to: CGPoint(x: x, y: max(0, midY - cornerRadius)))
+                    elbow.addQuadCurve(
+                        to: CGPoint(x: min(endX, x + cornerRadius), y: midY),
+                        control: CGPoint(x: x, y: midY)
+                    )
+                    elbow.addLine(to: CGPoint(x: endX, y: midY))
+                    context.stroke(elbow, with: .color(branchColor), lineWidth: strokeWidth)
+                }
+            }
+            .frame(width: totalWidth)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Calm unread `@N` mention counter pill — hidden automatically when `count == 0`.
+public struct UnreadMentionsPill: View {
+    public let count: Int
+
+    public init(count: Int) {
+        self.count = count
+    }
+
+    public var body: some View {
+        if count > 0 {
+            Text("@\(count)")
+                .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(Theme.statusWarn)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .epsilonCapsule(
+                    fill: Theme.statusWarnSoft,
+                    borderColor: Theme.statusWarn.opacity(0.28)
+                )
+                .accessibilityLabel("\(count) unread mentions")
+        }
+    }
+}

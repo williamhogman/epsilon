@@ -49,11 +49,13 @@ use crate::state::{
     DaemonProvidersSnapshot, DiagnosticErrorEntry, DivergentBranchNotice, InboundPolicySnapshot,
     InboxFilterCounts, MeshStatusSnapshot, ProviderReadinessSnapshot, QueuedPromptChip,
     RemoteInboxNodeStatus, SwarmKey, SwarmTreeRow, TreeNodeRow, WebCardKind, WebCardView,
-    WebSessionSummary, WebTranscriptItem, WebUiState,
+    WebSessionSummary, WebTranscriptItem, WebUiState, finalize_visible_tree_topology,
+    is_session_active, match_session_to_project,
 };
 use crate::transport::{
     ActiveModal, ConnectionStatus, InboxFilter, InspectorTab, PlaintextJsonCodec, QueueTransport,
-    SwarmTab, ThemeMode, TransportKind, UiEvent, WebAction, WebTransport, WebView,
+    SidebarFilterMode, SwarmTab, ThemeMode, TransportKind, UiEvent, WebAction, WebTransport,
+    WebView,
 };
 use crate::voice::{VoiceBarView, VoiceEffect, VoiceHostEvent, VoiceTarget};
 
@@ -252,6 +254,23 @@ pub enum UiIntent {
     DismissOnboarding,
     /// Reopen the progressive onboarding guide.
     ReopenOnboarding,
+    /// Toggle project expand/collapse in the sidebar (active projects default expanded; idle default collapsed).
+    ToggleProjectGroup { slug: ProjectSlug },
+    /// Toggle visibility of folded idle projects in the sidebar.
+    ToggleIdleProjects,
+    /// Switch sidebar filter mode (`active` vs `all`).
+    SetSidebarFilterMode { mode: SidebarFilterMode },
+    /// Set deterministic client-side sidebar search filter query.
+    SetSidebarQuery { query: String },
+    /// Toggle visibility of idle swarms within a project group.
+    ToggleProjectIdleSwarms { slug: ProjectSlug },
+    /// Toggle node-level collapse inside the hierarchical Swarm Org-Tree visualization.
+    ToggleSwarmTreeNode {
+        swarm_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_peer: Option<PeerId>,
+        member_name: String,
+    },
 }
 
 /// Typed wire / host input fed into [`UiModel::apply_wire`].
@@ -397,6 +416,16 @@ pub struct SidebarSwarmNode {
     pub show_retired_workers: bool,
     pub visible_rows: Vec<SwarmTreeRow>,
     pub hidden_retired_count: usize,
+    #[serde(default)]
+    pub working_count: usize,
+    #[serde(default)]
+    pub waiting_count: usize,
+    #[serde(default)]
+    pub retired_count: usize,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub board_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -407,6 +436,32 @@ pub struct SidebarProjectGroup {
     pub swarms: Vec<SidebarSwarmNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_node_budget: Option<CrossNodeBudgetSummary>,
+    #[serde(default)]
+    pub repo_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_label: Option<String>,
+    #[serde(default)]
+    pub sessions: Vec<WebSessionSummary>,
+    #[serde(default)]
+    pub active_swarms: Vec<SidebarSwarmNode>,
+    #[serde(default)]
+    pub idle_swarms: Vec<SidebarSwarmNode>,
+    #[serde(default)]
+    pub active_agent_count: usize,
+    #[serde(default)]
+    pub total_agent_count: usize,
+    #[serde(default)]
+    pub active_swarm_count: usize,
+    #[serde(default)]
+    pub idle_swarm_count: usize,
+    #[serde(default)]
+    pub active_session_count: usize,
+    #[serde(default)]
+    pub is_idle: bool,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub show_idle_swarms: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -422,6 +477,24 @@ pub struct SidebarTreeView {
     pub inbox_badge_count: usize,
     pub mesh_nodes_online: usize,
     pub mesh_nodes_total: usize,
+    #[serde(default)]
+    pub active_projects: Vec<SidebarProjectGroup>,
+    #[serde(default)]
+    pub idle_projects: Vec<SidebarProjectGroup>,
+    #[serde(default)]
+    pub idle_projects_count: usize,
+    #[serde(default)]
+    pub show_idle_projects: bool,
+    #[serde(default)]
+    pub filter_mode: SidebarFilterMode,
+    #[serde(default)]
+    pub sidebar_query: String,
+    #[serde(default)]
+    pub chief_of_staff_active: bool,
+    #[serde(default)]
+    pub standalone_active_swarms: Vec<SidebarSwarmNode>,
+    #[serde(default)]
+    pub standalone_idle_swarms: Vec<SidebarSwarmNode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,6 +637,26 @@ pub struct AgentsRosterView {
     pub status_filter: String,
     pub active_count: usize,
     pub total_count: usize,
+    #[serde(default)]
+    pub swarm_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<ProjectSlug>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_label: Option<String>,
+    #[serde(default)]
+    pub working_count: usize,
+    #[serde(default)]
+    pub waiting_count: usize,
+    #[serde(default)]
+    pub stopped_count: usize,
+    #[serde(default)]
+    pub killed_count: usize,
+    #[serde(default)]
+    pub hidden_retired_count: usize,
+    #[serde(default)]
+    pub max_depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_member: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -828,24 +921,29 @@ impl UiModel {
     /// Dispatch a user or host [`UiIntent`] and return dirty sections, hot patches, and ordered effects.
     pub fn dispatch(&mut self, intent: UiIntent) -> UiUpdate {
         match intent {
-            UiIntent::Ui(ev) => {
-                let before_route = self.current_route();
-                let mut transport =
-                    QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
-                self.state.handle_ui_event(ev, &mut transport);
-                let after_route = self.current_route();
-                if self.layout_mode() == LayoutMode::CompactTabs && before_route != after_route {
-                    self.compact_nav_stack.push(before_route);
-                    if self.compact_nav_stack.len() > 16 {
-                        self.compact_nav_stack.remove(0);
-                    }
-                    self.compact_tab = Self::compact_tab_for_route(&after_route);
-                }
-                let effects = drain_transport_effects(&mut transport, None);
-                let raw_dirty = self.state.take_dirty_mask();
-                let dirty = Self::expand_dirty_mask(raw_dirty);
-                self.finish_update(dirty, effects)
+            UiIntent::Ui(ev) => self.dispatch_ui_event(ev),
+            UiIntent::ToggleProjectGroup { slug } => {
+                self.dispatch_ui_event(UiEvent::ToggleProjectGroup { slug })
             }
+            UiIntent::ToggleIdleProjects => self.dispatch_ui_event(UiEvent::ToggleIdleProjects),
+            UiIntent::SetSidebarFilterMode { mode } => {
+                self.dispatch_ui_event(UiEvent::SetSidebarFilterMode { mode })
+            }
+            UiIntent::SetSidebarQuery { query } => {
+                self.dispatch_ui_event(UiEvent::SetSidebarQuery { query })
+            }
+            UiIntent::ToggleProjectIdleSwarms { slug } => {
+                self.dispatch_ui_event(UiEvent::ToggleProjectIdleSwarms { slug })
+            }
+            UiIntent::ToggleSwarmTreeNode {
+                swarm_id,
+                host_peer,
+                member_name,
+            } => self.dispatch_ui_event(UiEvent::ToggleSwarmTreeNode {
+                swarm_id,
+                host_peer,
+                member_name,
+            }),
             UiIntent::SelectCompactTab { tab } => {
                 self.compact_tab = tab;
                 self.compact_nav_stack.clear();
@@ -1394,6 +1492,24 @@ impl UiModel {
         }
     }
 
+    fn dispatch_ui_event(&mut self, ev: UiEvent) -> UiUpdate {
+        let before_route = self.current_route();
+        let mut transport = QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
+        self.state.handle_ui_event(ev, &mut transport);
+        let after_route = self.current_route();
+        if self.layout_mode() == LayoutMode::CompactTabs && before_route != after_route {
+            self.compact_nav_stack.push(before_route);
+            if self.compact_nav_stack.len() > 16 {
+                self.compact_nav_stack.remove(0);
+            }
+            self.compact_tab = Self::compact_tab_for_route(&after_route);
+        }
+        let effects = drain_transport_effects(&mut transport, None);
+        let raw_dirty = self.state.take_dirty_mask();
+        let dirty = Self::expand_dirty_mask(raw_dirty);
+        self.finish_update(dirty, effects)
+    }
+
     /// Apply an inbound wire frame, transport status, logical clock tick, or host event.
     pub fn apply_wire(&mut self, input: UiWireInput) -> UiUpdate {
         match input {
@@ -1814,6 +1930,9 @@ impl UiModel {
     }
 
     pub fn sidebar_tree_view(&self) -> SidebarTreeView {
+        let query_lower = self.state.sidebar_query.trim().to_ascii_lowercase();
+        let has_query = !query_lower.is_empty();
+
         let mut swarm_by_project: BTreeMap<ProjectSlug, Vec<SidebarSwarmNode>> = BTreeMap::new();
         let mut standalone_swarms = Vec::new();
 
@@ -1825,13 +1944,40 @@ impl UiModel {
                         && self.state.active_swarm_key().as_ref() == Some(&key)
                 })
             });
+            let (working_count, waiting_count, retired_count, total_member_count) =
+                if let Some(r) = roster {
+                    let mut working = 0usize;
+                    let mut waiting = 0usize;
+                    let mut retired = 0usize;
+                    for m in r.members.values() {
+                        match m.state {
+                            epsilon_proto::MemberState::Working => working += 1,
+                            epsilon_proto::MemberState::Waiting => waiting += 1,
+                            epsilon_proto::MemberState::Stopped
+                            | epsilon_proto::MemberState::Killed => retired += 1,
+                        }
+                    }
+                    (working, waiting, retired, r.members.len())
+                } else {
+                    (0, 0, 0, sw.member_count)
+                };
+            let active_member_count = if roster.is_some() {
+                working_count + waiting_count
+            } else {
+                self.state.swarm_active_member_count(&key)
+            };
+            let is_active = active_member_count > 0;
+            let board_seq = self.state.swarm_board_seq(&key, roster);
+
             let (visible_rows, hidden_retired_count) = if let Some(r) = roster {
-                let all_rows = self.state.build_swarm_tree_rows_for(r);
-                let (vis, retired) = self.state.partition_swarm_tree_rows(&all_rows);
+                let all_rows = self.state.build_swarm_tree_rows_for_key(&key, r);
                 if self.state.show_retired_workers.contains(&key) {
                     (all_rows, 0)
                 } else {
-                    (vis.into_iter().cloned().collect::<Vec<_>>(), retired.len())
+                    let (vis, retired) = self.state.partition_swarm_tree_rows(&all_rows);
+                    let mut vis_owned: Vec<SwarmTreeRow> = vis.into_iter().cloned().collect();
+                    finalize_visible_tree_topology(&mut vis_owned);
+                    (vis_owned, retired.len())
                 }
             } else {
                 (Vec::new(), 0)
@@ -1851,18 +1997,23 @@ impl UiModel {
                     sw.title.clone()
                 },
                 project: sw.project.clone(),
-                active_member_count: self.state.swarm_active_member_count(&key),
-                total_member_count: sw.member_count,
+                active_member_count,
+                total_member_count,
                 unread_mentions: self
                     .state
                     .unread_mentions_by_swarm
                     .get(&key)
                     .map(|m| m.values().copied().sum())
                     .unwrap_or(0),
-                collapsed: self.state.collapsed_swarms.contains(&key),
+                collapsed: self.state.is_swarm_collapsed(&key),
                 show_retired_workers: self.state.show_retired_workers.contains(&key),
                 visible_rows,
                 hidden_retired_count,
+                working_count,
+                waiting_count,
+                retired_count,
+                is_active,
+                board_seq,
             };
             if let Some(proj) = &sw.project {
                 swarm_by_project.entry(proj.clone()).or_default().push(node);
@@ -1871,43 +2022,8 @@ impl UiModel {
             }
         }
 
-        let mut projects = Vec::new();
-        let mut seen_slugs = BTreeSet::new();
-        for p in &self.state.projects {
-            seen_slugs.insert(p.slug.clone());
-            let swarms = swarm_by_project.remove(&p.slug).unwrap_or_default();
-            projects.push(SidebarProjectGroup {
-                slug: p.slug.clone(),
-                name: p.slug.as_str().to_owned(),
-                is_remote_only: false,
-                swarms,
-                cross_node_budget: self.state.cross_node_budget(&p.slug).cloned(),
-            });
-        }
-        for slug in &self.state.remote_project_slugs {
-            if seen_slugs.insert(slug.clone()) {
-                let swarms = swarm_by_project.remove(slug).unwrap_or_default();
-                projects.push(SidebarProjectGroup {
-                    slug: slug.clone(),
-                    name: slug.as_str().to_owned(),
-                    is_remote_only: true,
-                    swarms,
-                    cross_node_budget: self.state.cross_node_budget(slug).cloned(),
-                });
-            }
-        }
-        for (slug, swarms) in swarm_by_project {
-            if seen_slugs.insert(slug.clone()) {
-                projects.push(SidebarProjectGroup {
-                    slug: slug.clone(),
-                    name: slug.as_str().to_owned(),
-                    is_remote_only: true,
-                    swarms,
-                    cross_node_budget: self.state.cross_node_budget(&slug).cloned(),
-                });
-            }
-        }
-
+        // Partition direct sessions: assign project-matched direct sessions into their
+        // `SidebarProjectGroup.sessions`, leaving ONLY unassigned direct sessions in `solo_sessions`.
         let mut worker_sids: BTreeSet<&str> = BTreeSet::new();
         if let Some(ua) = &self.state.user_agent {
             worker_sids.insert(ua.session_id.as_str());
@@ -1917,25 +2033,354 @@ impl UiModel {
                 worker_sids.insert(m.session_id.as_str());
             }
         }
+        if let Some(roster) = &self.state.swarm_roster {
+            for m in roster.members.values() {
+                worker_sids.insert(m.session_id.as_str());
+            }
+        }
 
+        let mut known_project_slugs: BTreeSet<ProjectSlug> =
+            self.state.projects.iter().map(|p| p.slug.clone()).collect();
+        for slug in &self.state.remote_project_slugs {
+            known_project_slugs.insert(slug.clone());
+        }
+        for slug in swarm_by_project.keys() {
+            known_project_slugs.insert(slug.clone());
+        }
+
+        let mut sessions_by_project: BTreeMap<ProjectSlug, Vec<WebSessionSummary>> =
+            BTreeMap::new();
         let mut solo_sessions = Vec::new();
         let mut reflection_sessions = Vec::new();
         for s in &self.state.sessions {
-            if worker_sids.contains(s.session_id.as_str()) {
+            if s.swarm_id.is_some() || worker_sids.contains(s.session_id.as_str()) {
                 continue;
             }
             if is_reflection_session(s) {
                 reflection_sessions.push(s.clone());
+                continue;
+            }
+            if let Some(matched_slug) = match_session_to_project(s, &self.state.projects)
+                && known_project_slugs.contains(&matched_slug)
+            {
+                sessions_by_project
+                    .entry(matched_slug)
+                    .or_default()
+                    .push(s.clone());
             } else {
                 solo_sessions.push(s.clone());
             }
         }
+        sort_sessions_canonical(&mut solo_sessions);
+        sort_sessions_canonical(&mut reflection_sessions);
+
+        // Helper to resolve remote host label for a remote-only project slug.
+        let remote_host_label_for_project =
+            |slug: &ProjectSlug, swarms: &[SidebarSwarmNode]| -> Option<String> {
+                for node in &self.state.mesh_nodes {
+                    if !node.is_local && node.projects.iter().any(|p| &p.slug == slug) {
+                        if !node.label.trim().is_empty() {
+                            return Some(node.label.clone());
+                        }
+                        if let Some(lbl) = self.state.peer_labels.get(&node.peer_id) {
+                            return Some(lbl.clone());
+                        }
+                    }
+                }
+                swarms.iter().find_map(|sw| sw.host_label.clone())
+            };
+
+        let build_project_group = |slug: ProjectSlug,
+                                   name: String,
+                                   repo_path: String,
+                                   is_remote_only: bool,
+                                   mut swarms: Vec<SidebarSwarmNode>,
+                                   mut sessions: Vec<WebSessionSummary>|
+         -> SidebarProjectGroup {
+            sort_swarm_nodes_canonical(&mut swarms);
+            sort_sessions_canonical(&mut sessions);
+
+            let host_label = if is_remote_only {
+                remote_host_label_for_project(&slug, &swarms)
+            } else {
+                None
+            };
+            let active_swarms: Vec<SidebarSwarmNode> =
+                swarms.iter().filter(|sw| sw.is_active).cloned().collect();
+            let idle_swarms: Vec<SidebarSwarmNode> =
+                swarms.iter().filter(|sw| !sw.is_active).cloned().collect();
+            let mut combined_swarms = Vec::with_capacity(active_swarms.len() + idle_swarms.len());
+            combined_swarms.extend(active_swarms.iter().cloned());
+            combined_swarms.extend(idle_swarms.iter().cloned());
+
+            let active_session_count = sessions
+                .iter()
+                .filter(|s| is_session_active(s.state))
+                .count();
+            let active_swarm_count = active_swarms.len();
+            let idle_swarm_count = idle_swarms.len();
+            let active_agent_count = combined_swarms
+                .iter()
+                .map(|sw| sw.active_member_count)
+                .sum::<usize>()
+                + active_session_count;
+            let total_agent_count = combined_swarms
+                .iter()
+                .map(|sw| sw.total_member_count)
+                .sum::<usize>()
+                + sessions.len();
+            let is_idle =
+                active_agent_count == 0 && active_swarm_count == 0 && active_session_count == 0;
+            let collapsed = if is_idle {
+                !self.state.expanded_idle_projects.contains(&slug)
+            } else {
+                self.state.collapsed_projects.contains(&slug)
+            };
+            let show_idle_swarms = self.state.show_idle_swarms.contains(&slug);
+
+            SidebarProjectGroup {
+                cross_node_budget: self.state.cross_node_budget(&slug).cloned(),
+                slug,
+                name,
+                is_remote_only,
+                swarms: combined_swarms,
+                repo_path,
+                host_label,
+                sessions,
+                active_swarms,
+                idle_swarms,
+                active_agent_count,
+                total_agent_count,
+                active_swarm_count,
+                idle_swarm_count,
+                active_session_count,
+                is_idle,
+                collapsed,
+                show_idle_swarms,
+            }
+        };
+
+        let mut all_projects = Vec::new();
+        let mut seen_slugs = BTreeSet::new();
+        for p in &self.state.projects {
+            if !seen_slugs.insert(p.slug.clone()) {
+                continue;
+            }
+            let swarms = swarm_by_project.remove(&p.slug).unwrap_or_default();
+            let sessions = sessions_by_project.remove(&p.slug).unwrap_or_default();
+            let is_remote_only = self.state.remote_project_slugs.contains(&p.slug)
+                && !self.state.local_project_slugs.contains(&p.slug);
+            let name = if p.title.trim().is_empty() {
+                p.slug.as_str().to_owned()
+            } else {
+                p.title.clone()
+            };
+            all_projects.push(build_project_group(
+                p.slug.clone(),
+                name,
+                p.repo_path.clone(),
+                is_remote_only,
+                swarms,
+                sessions,
+            ));
+        }
+        for slug in &self.state.remote_project_slugs {
+            if seen_slugs.insert(slug.clone()) {
+                let swarms = swarm_by_project.remove(slug).unwrap_or_default();
+                let sessions = sessions_by_project.remove(slug).unwrap_or_default();
+                all_projects.push(build_project_group(
+                    slug.clone(),
+                    slug.as_str().to_owned(),
+                    String::new(),
+                    true,
+                    swarms,
+                    sessions,
+                ));
+            }
+        }
+        for (slug, swarms) in swarm_by_project {
+            if seen_slugs.insert(slug.clone()) {
+                let sessions = sessions_by_project.remove(&slug).unwrap_or_default();
+                all_projects.push(build_project_group(
+                    slug.clone(),
+                    slug.as_str().to_owned(),
+                    String::new(),
+                    true,
+                    swarms,
+                    sessions,
+                ));
+            }
+        }
+
+        // Apply deterministic client-side sidebar search filter when `sidebar_query` is non-empty,
+        // auto-expanding matching projects and swarms so search finds idle projects & agents immediately.
+        let filter_swarm_for_query = |mut node: SidebarSwarmNode| -> Option<SidebarSwarmNode> {
+            if swarm_node_matches_header(&node, &query_lower) {
+                node.collapsed = false;
+                return Some(node);
+            }
+            let roster = self.state.swarm_rosters.get(&node.key).or_else(|| {
+                self.state.swarm_roster.as_ref().filter(|r| {
+                    r.swarm_id == node.key.swarm_id
+                        && self.state.active_swarm_key().as_ref() == Some(&node.key)
+                })
+            });
+            let full_rows = if let Some(r) = roster {
+                self.state
+                    .build_swarm_tree_rows_with_depth(&node.key, r, false)
+                    .0
+            } else {
+                node.visible_rows.clone()
+            };
+            let matched_rows = filter_rows_preserving_ancestors(&full_rows, &query_lower);
+            if matched_rows.is_empty() {
+                None
+            } else {
+                node.visible_rows = matched_rows;
+                node.hidden_retired_count = 0;
+                node.collapsed = false;
+                Some(node)
+            }
+        };
+
+        if has_query {
+            all_projects = all_projects
+                .into_iter()
+                .filter_map(|mut group| {
+                    if project_group_matches_header(&group, &query_lower) {
+                        group.collapsed = false;
+                        group.show_idle_swarms = true;
+                        for sw in &mut group.swarms {
+                            sw.collapsed = false;
+                        }
+                        for sw in &mut group.active_swarms {
+                            sw.collapsed = false;
+                        }
+                        for sw in &mut group.idle_swarms {
+                            sw.collapsed = false;
+                        }
+                        return Some(group);
+                    }
+                    let matched_swarms: Vec<SidebarSwarmNode> = group
+                        .swarms
+                        .into_iter()
+                        .filter_map(&filter_swarm_for_query)
+                        .collect();
+                    let matched_sessions: Vec<WebSessionSummary> = group
+                        .sessions
+                        .into_iter()
+                        .filter(|s| session_matches_query(s, &query_lower))
+                        .collect();
+                    if matched_swarms.is_empty() && matched_sessions.is_empty() {
+                        return None;
+                    }
+                    group.active_swarms = matched_swarms
+                        .iter()
+                        .filter(|sw| sw.is_active)
+                        .cloned()
+                        .collect();
+                    group.idle_swarms = matched_swarms
+                        .iter()
+                        .filter(|sw| !sw.is_active)
+                        .cloned()
+                        .collect();
+                    group.active_swarm_count = group.active_swarms.len();
+                    group.idle_swarm_count = group.idle_swarms.len();
+                    group.swarms = matched_swarms;
+                    group.sessions = matched_sessions;
+                    group.collapsed = false;
+                    group.show_idle_swarms = true;
+                    Some(group)
+                })
+                .collect();
+
+            standalone_swarms = standalone_swarms
+                .into_iter()
+                .filter_map(&filter_swarm_for_query)
+                .collect();
+            solo_sessions.retain(|s| session_matches_query(s, &query_lower));
+            reflection_sessions.retain(|s| session_matches_query(s, &query_lower));
+        }
+
+        let mut active_projects: Vec<SidebarProjectGroup> = all_projects
+            .iter()
+            .filter(|g| !g.is_idle)
+            .cloned()
+            .collect();
+        let mut idle_projects: Vec<SidebarProjectGroup> =
+            all_projects.iter().filter(|g| g.is_idle).cloned().collect();
+
+        active_projects.sort_by(|a, b| {
+            b.active_agent_count
+                .cmp(&a.active_agent_count)
+                .then_with(|| b.active_swarm_count.cmp(&a.active_swarm_count))
+                .then_with(|| b.active_session_count.cmp(&a.active_session_count))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
+        idle_projects.sort_by(|a, b| {
+            (b.swarms.len() + b.sessions.len())
+                .cmp(&(a.swarms.len() + a.sessions.len()))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
+
+        let mut projects = Vec::with_capacity(active_projects.len() + idle_projects.len());
+        projects.extend(active_projects.iter().cloned());
+        projects.extend(idle_projects.iter().cloned());
+        let idle_projects_count = idle_projects.len();
+
+        sort_swarm_nodes_canonical(&mut standalone_swarms);
+        let standalone_active_swarms: Vec<SidebarSwarmNode> = standalone_swarms
+            .iter()
+            .filter(|sw| sw.is_active)
+            .cloned()
+            .collect();
+        let standalone_idle_swarms: Vec<SidebarSwarmNode> = standalone_swarms
+            .iter()
+            .filter(|sw| !sw.is_active)
+            .cloned()
+            .collect();
+        let mut ordered_standalone =
+            Vec::with_capacity(standalone_active_swarms.len() + standalone_idle_swarms.len());
+        ordered_standalone.extend(standalone_active_swarms.iter().cloned());
+        ordered_standalone.extend(standalone_idle_swarms.iter().cloned());
+
+        let chief_of_staff_active = self.state.user_agent.as_ref().is_some_and(|ua| {
+            let active_is_ua = self.state.active_session_id.as_ref() == Some(&ua.session_id);
+            let active_busy = active_is_ua
+                && matches!(
+                    self.state.session_state,
+                    SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting
+                );
+            let summary_busy = self.state.sessions.iter().any(|s| {
+                s.session_id == ua.session_id
+                    && matches!(
+                        s.state,
+                        SessionState::Streaming
+                            | SessionState::RunningTool
+                            | SessionState::Compacting
+                    )
+            });
+            active_busy || summary_busy
+        });
 
         let mesh_nodes_online = self.state.mesh_nodes.iter().filter(|n| n.online).count();
+        let show_idle_projects = self.state.show_idle_projects
+            || self.state.sidebar_filter_mode == SidebarFilterMode::All
+            || has_query;
         SidebarTreeView {
             user_agent: self.state.user_agent.clone(),
             projects,
-            standalone_swarms,
+            standalone_swarms: ordered_standalone,
             solo_sessions,
             reflection_sessions,
             show_reflections: self.state.show_reflections,
@@ -1943,6 +2388,15 @@ impl UiModel {
             inbox_badge_count: self.state.inbox_projection.counts.all_open(),
             mesh_nodes_online,
             mesh_nodes_total: self.state.mesh_nodes.len(),
+            active_projects,
+            idle_projects,
+            idle_projects_count,
+            show_idle_projects,
+            filter_mode: self.state.sidebar_filter_mode,
+            sidebar_query: self.state.sidebar_query.clone(),
+            chief_of_staff_active,
+            standalone_active_swarms,
+            standalone_idle_swarms,
         }
     }
 
@@ -2153,36 +2607,84 @@ impl UiModel {
     }
 
     pub fn agents_roster_view(&self) -> AgentsRosterView {
-        let rows = self.state.build_swarm_tree_rows();
-        let active_count = rows
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.state,
-                    epsilon_proto::MemberState::Working | epsilon_proto::MemberState::Waiting
-                )
+        let swarm_key = self.state.active_swarm_key();
+        let roster = self.state.swarm_roster.as_ref().or_else(|| {
+            swarm_key
+                .as_ref()
+                .and_then(|k| self.state.swarm_rosters.get(k))
+        });
+
+        let summary_match = swarm_key
+            .as_ref()
+            .and_then(|k| self.state.swarms.iter().find(|s| s.key() == *k));
+
+        let swarm_title = roster
+            .filter(|r| !r.title.trim().is_empty())
+            .map(|r| r.title.clone())
+            .or_else(|| {
+                summary_match
+                    .filter(|s| !s.title.trim().is_empty())
+                    .map(|s| s.title.clone())
             })
-            .count();
-        let total_count = rows.len();
+            .or_else(|| swarm_key.as_ref().map(|k| k.swarm_id.as_str().to_owned()))
+            .unwrap_or_default();
+
+        let project_slug = roster
+            .and_then(|r| r.project.clone())
+            .or_else(|| summary_match.and_then(|s| s.project.clone()));
+
+        let host_label = swarm_key
+            .as_ref()
+            .and_then(|k| k.host_peer.as_ref())
+            .and_then(|p| self.state.peer_labels.get(p).cloned());
+
+        let mut working_count = 0usize;
+        let mut waiting_count = 0usize;
+        let mut stopped_count = 0usize;
+        let mut killed_count = 0usize;
+        if let Some(r) = roster {
+            for m in r.members.values() {
+                match m.state {
+                    epsilon_proto::MemberState::Working => working_count += 1,
+                    epsilon_proto::MemberState::Waiting => waiting_count += 1,
+                    epsilon_proto::MemberState::Stopped => stopped_count += 1,
+                    epsilon_proto::MemberState::Killed => killed_count += 1,
+                }
+            }
+        }
+        let active_count = working_count + waiting_count;
+        let total_count = roster.map(|r| r.members.len()).unwrap_or(0);
+
+        let (rows, max_depth) = if let Some(r) = roster {
+            let key = swarm_key
+                .clone()
+                .unwrap_or_else(|| SwarmKey::local(r.swarm_id.clone()));
+            self.state.build_swarm_tree_rows_with_depth(&key, r, true)
+        } else {
+            (Vec::new(), 0)
+        };
+
+        let status_filter = self.state.agents_status_filter.as_str();
+        let (retired_filtered, hidden_retired_count) =
+            if self.state.agents_show_retired || status_filter == "retired" {
+                (rows, 0)
+            } else {
+                let (vis, retired) = self.state.partition_swarm_tree_rows(&rows);
+                (vis.into_iter().cloned().collect::<Vec<_>>(), retired.len())
+            };
+
         let query_lower = self.state.agents_filter.trim().to_ascii_lowercase();
-        let filtered: Vec<SwarmTreeRow> = rows
+        let mut filtered: Vec<SwarmTreeRow> = retired_filtered
             .into_iter()
             .filter(|r| {
-                if !self.state.agents_show_retired
-                    && matches!(
+                if !query_lower.is_empty() && !swarm_row_matches_query(r, &query_lower) {
+                    return false;
+                }
+                match status_filter {
+                    "active" => matches!(
                         r.state,
-                        epsilon_proto::MemberState::Stopped | epsilon_proto::MemberState::Killed
-                    )
-                {
-                    return false;
-                }
-                if !query_lower.is_empty()
-                    && !r.name.to_ascii_lowercase().contains(&query_lower)
-                    && !r.model.model.to_ascii_lowercase().contains(&query_lower)
-                {
-                    return false;
-                }
-                match self.state.agents_status_filter.as_str() {
+                        epsilon_proto::MemberState::Working | epsilon_proto::MemberState::Waiting
+                    ),
                     "working" => r.state == epsilon_proto::MemberState::Working,
                     "waiting" => r.state == epsilon_proto::MemberState::Waiting,
                     "retired" => matches!(
@@ -2193,15 +2695,26 @@ impl UiModel {
                 }
             })
             .collect();
+        finalize_visible_tree_topology(&mut filtered);
 
         AgentsRosterView {
-            swarm_key: self.state.active_swarm_key(),
+            swarm_key,
             rows: filtered,
             show_retired: self.state.agents_show_retired,
             query: self.state.agents_filter.clone(),
             status_filter: self.state.agents_status_filter.clone(),
             active_count,
             total_count,
+            swarm_title,
+            project_slug,
+            host_label,
+            working_count,
+            waiting_count,
+            stopped_count,
+            killed_count,
+            hidden_retired_count,
+            max_depth,
+            selected_member: self.state.selected_swarm_member.clone(),
         }
     }
 
@@ -2955,6 +3468,141 @@ pub fn sort_inbox_snapshot(snapshot: &mut InboxProjectionSnapshot) {
         .items
         .sort_by(epsilon_proto::cmp_inbox_projection_items);
     snapshot.counts = InboxTierCounts::from_items(&snapshot.items);
+}
+
+fn session_state_rank(state: SessionState) -> u8 {
+    match state {
+        SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting => 0,
+        SessionState::Waiting => 1,
+        SessionState::Idle => 2,
+    }
+}
+
+fn sort_sessions_canonical(sessions: &mut [WebSessionSummary]) {
+    sessions.sort_by(|a, b| {
+        let a_label = a
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(a.session_id.as_str())
+            .to_ascii_lowercase();
+        let b_label = b
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(b.session_id.as_str())
+            .to_ascii_lowercase();
+        session_state_rank(a.state)
+            .cmp(&session_state_rank(b.state))
+            .then_with(|| a_label.cmp(&b_label))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+            .then_with(|| a.host_peer.cmp(&b.host_peer))
+    });
+}
+
+fn sort_swarm_nodes_canonical(nodes: &mut [SidebarSwarmNode]) {
+    nodes.sort_by(|a, b| {
+        b.is_active
+            .cmp(&a.is_active)
+            .then_with(|| b.active_member_count.cmp(&a.active_member_count))
+            .then_with(|| b.working_count.cmp(&a.working_count))
+            .then_with(|| b.unread_mentions.cmp(&a.unread_mentions))
+            .then_with(|| {
+                a.title
+                    .to_ascii_lowercase()
+                    .cmp(&b.title.to_ascii_lowercase())
+            })
+            .then_with(|| a.swarm_id.cmp(&b.swarm_id))
+            .then_with(|| a.host_peer.cmp(&b.host_peer))
+    });
+}
+
+fn member_state_str(state: epsilon_proto::MemberState) -> &'static str {
+    match state {
+        epsilon_proto::MemberState::Working => "working",
+        epsilon_proto::MemberState::Waiting => "waiting",
+        epsilon_proto::MemberState::Stopped => "stopped",
+        epsilon_proto::MemberState::Killed => "killed",
+    }
+}
+
+fn swarm_row_matches_query(row: &SwarmTreeRow, query_lower: &str) -> bool {
+    row.name.to_ascii_lowercase().contains(query_lower)
+        || member_state_str(row.state).contains(query_lower)
+        || row.model.model.to_ascii_lowercase().contains(query_lower)
+        || row.role_label.to_ascii_lowercase().contains(query_lower)
+        || row
+            .branch
+            .as_deref()
+            .is_some_and(|b| b.to_ascii_lowercase().contains(query_lower))
+}
+
+fn filter_rows_preserving_ancestors(rows: &[SwarmTreeRow], query_lower: &str) -> Vec<SwarmTreeRow> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut keep = vec![false; rows.len()];
+    let mut ancestors: Vec<(usize, usize)> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        while ancestors.last().is_some_and(|&(_, d)| d >= row.depth) {
+            ancestors.pop();
+        }
+        if swarm_row_matches_query(row, query_lower) {
+            keep[i] = true;
+            for &(anc_idx, _) in &ancestors {
+                keep[anc_idx] = true;
+            }
+        }
+        ancestors.push((i, row.depth));
+    }
+    let mut out: Vec<SwarmTreeRow> = rows
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| keep[*i])
+        .map(|(_, r)| r.clone())
+        .collect();
+    finalize_visible_tree_topology(&mut out);
+    out
+}
+
+fn swarm_node_matches_header(node: &SidebarSwarmNode, query_lower: &str) -> bool {
+    node.title.to_ascii_lowercase().contains(query_lower)
+        || node
+            .swarm_id
+            .as_str()
+            .to_ascii_lowercase()
+            .contains(query_lower)
+        || node
+            .host_label
+            .as_deref()
+            .is_some_and(|l| l.to_ascii_lowercase().contains(query_lower))
+        || node
+            .project
+            .as_ref()
+            .is_some_and(|p| p.as_str().to_ascii_lowercase().contains(query_lower))
+}
+
+fn session_matches_query(s: &WebSessionSummary, query_lower: &str) -> bool {
+    s.title
+        .as_deref()
+        .is_some_and(|t| t.to_ascii_lowercase().contains(query_lower))
+        || s.session_id
+            .as_str()
+            .to_ascii_lowercase()
+            .contains(query_lower)
+        || s.workspace_path.to_ascii_lowercase().contains(query_lower)
+        || s.project_key
+            .as_deref()
+            .is_some_and(|k| k.to_ascii_lowercase().contains(query_lower))
+}
+
+fn project_group_matches_header(g: &SidebarProjectGroup, query_lower: &str) -> bool {
+    g.name.to_ascii_lowercase().contains(query_lower)
+        || g.slug.as_str().to_ascii_lowercase().contains(query_lower)
+        || g.repo_path.to_ascii_lowercase().contains(query_lower)
+        || g.host_label
+            .as_deref()
+            .is_some_and(|l| l.to_ascii_lowercase().contains(query_lower))
 }
 
 #[allow(dead_code)]
@@ -3983,5 +4631,605 @@ mod tests {
                 "qr_utf8 must be cleared on terminal state '{terminal_state}'"
             );
         }
+    }
+
+    fn make_test_project(slug: &str, title: &str, repo_path: &str) -> ProjectRecord {
+        ProjectRecord {
+            slug: ProjectSlug::from(slug),
+            title: title.to_owned(),
+            repo_path: repo_path.to_owned(),
+            canonical_git_remote: None,
+            default_model: None,
+            token_budget: None,
+            mcp_config_path: None,
+            skills_paths: Vec::new(),
+            reflection_policy: Default::default(),
+            direnv_mode: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        }
+    }
+
+    fn make_test_member(
+        name: &str,
+        sid: &str,
+        state: MemberState,
+        parent: Option<&str>,
+        depth: u32,
+        host_peer: Option<PeerId>,
+    ) -> SwarmMember {
+        SwarmMember {
+            name: name.to_owned(),
+            session_id: SessionId::from(sid),
+            state,
+            model: ModelConfig::new("gemini-4-neon"),
+            workspace_mode: epsilon_proto::WorkspaceMode::Worktree,
+            workspace_path: format!("/tmp/work/{name}"),
+            branch: Some(format!("epsilon/{name}")),
+            spawned_by: parent.map(str::to_owned),
+            parent: parent.map(str::to_owned),
+            host_peer,
+            ephemeral: false,
+            depth,
+            last_board_seq: 0,
+            dispatch_epoch: 0,
+            fault_counters: Default::default(),
+            disposition: None,
+        }
+    }
+
+    #[test]
+    fn match_session_to_project_prefers_slug_then_longest_repo_path_with_tie_break() {
+        let projects = vec![
+            make_test_project("root-ws", "Root WS", "/Users/owner/code/"),
+            make_test_project("epsilon", "Epsilon", "/Users/owner/code/epsilon"),
+            make_test_project("epsilon-z", "Epsilon Z", "/Users/owner/code/epsilon"),
+            make_test_project("alpha", "Alpha", "/Users/owner/code/epsilon-other"),
+        ];
+
+        // 1. Exact project_key match
+        let s_key = WebSessionSummary {
+            session_id: SessionId::from("s1"),
+            title: Some("By key".to_owned()),
+            workspace_path: "/unrelated/path".to_owned(),
+            state: SessionState::Idle,
+            model: None,
+            swarm_id: None,
+            agent_name: None,
+            project_key: Some("alpha".to_owned()),
+            host_peer: None,
+        };
+        assert_eq!(
+            match_session_to_project(&s_key, &projects),
+            Some(ProjectSlug::from("alpha"))
+        );
+
+        // 2. Case-insensitive project_key match
+        let s_ci = WebSessionSummary {
+            project_key: Some("EPSILON".to_owned()),
+            ..s_key.clone()
+        };
+        assert_eq!(
+            match_session_to_project(&s_ci, &projects),
+            Some(ProjectSlug::from("epsilon"))
+        );
+
+        // 3. Longest repo_path prefix match + slug asc tie-break
+        let s_path = WebSessionSummary {
+            project_key: None,
+            workspace_path: "/Users/owner/code/epsilon/crates/epsilon-ui-model/".to_owned(),
+            ..s_key.clone()
+        };
+        assert_eq!(
+            match_session_to_project(&s_path, &projects),
+            Some(ProjectSlug::from("epsilon"))
+        );
+
+        // 4. Path boundary guard: `/Users/owner/code/epsilon-other` must NOT match `/Users/owner/code/epsilon`
+        let s_boundary = WebSessionSummary {
+            project_key: None,
+            workspace_path: "/Users/owner/code/epsilon-other/src".to_owned(),
+            ..s_key.clone()
+        };
+        assert_eq!(
+            match_session_to_project(&s_boundary, &projects),
+            Some(ProjectSlug::from("alpha"))
+        );
+
+        // 5. Unmatched returns None
+        let s_none = WebSessionSummary {
+            project_key: None,
+            workspace_path: "/var/tmp/scratch".to_owned(),
+            ..s_key
+        };
+        assert_eq!(match_session_to_project(&s_none, &projects), None);
+    }
+
+    #[test]
+    fn sidebar_project_first_hierarchy_filtering_folding_and_gateway_session_hydration() {
+        let mut model = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        let boot = model.bootstrap();
+        let gw_id = boot
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                UiEffect::RpcCall { id, method, .. } if method == "mesh.gateway.snapshot" => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("mesh.gateway.snapshot effect");
+
+        let local_peer = PeerId::from("peer-local");
+        let remote_peer = PeerId::from("peer-dev");
+
+        // Active local swarm on project `epsilon`
+        let mut active_members = BTreeMap::new();
+        active_members.insert(
+            "coordinator".to_owned(),
+            make_test_member(
+                "coordinator",
+                "s-coord",
+                MemberState::Waiting,
+                None,
+                0,
+                None,
+            ),
+        );
+        active_members.insert(
+            "dir-core".to_owned(),
+            make_test_member(
+                "dir-core",
+                "s-dir-core",
+                MemberState::Working,
+                Some("coordinator"),
+                1,
+                None,
+            ),
+        );
+        active_members.insert(
+            "eng-1".to_owned(),
+            make_test_member(
+                "eng-1",
+                "s-eng-1",
+                MemberState::Working,
+                Some("dir-core"),
+                2,
+                None,
+            ),
+        );
+        active_members.insert(
+            "eng-old".to_owned(),
+            make_test_member(
+                "eng-old",
+                "s-eng-old",
+                MemberState::Stopped,
+                Some("dir-core"),
+                2,
+                None,
+            ),
+        );
+        let local_active_swarm = SwarmRoster {
+            swarm_id: SwarmId::from("self-host"),
+            title: "Self Host Live".to_owned(),
+            base_repo_path: "/code/epsilon".to_owned(),
+            project: Some(ProjectSlug::from("epsilon")),
+            members: active_members,
+            stall_timeout_ms: None,
+            created_at_ms: 10,
+            archived: false,
+            archived_at_ms: None,
+        };
+
+        // Idle local swarm on project `epsilon`
+        let mut idle_members = BTreeMap::new();
+        idle_members.insert(
+            "coordinator".to_owned(),
+            make_test_member(
+                "coordinator",
+                "s-idle-coord",
+                MemberState::Stopped,
+                None,
+                0,
+                None,
+            ),
+        );
+        let local_idle_swarm = SwarmRoster {
+            swarm_id: SwarmId::from("old-sprint"),
+            title: "Old Sprint".to_owned(),
+            base_repo_path: "/code/epsilon".to_owned(),
+            project: Some(ProjectSlug::from("epsilon")),
+            members: idle_members,
+            stall_timeout_ms: None,
+            created_at_ms: 5,
+            archived: false,
+            archived_at_ms: None,
+        };
+
+        // Remote swarm sharing identical SwarmId `self-host` on remote-only project `remote-proj`
+        let mut remote_members = BTreeMap::new();
+        remote_members.insert(
+            "coordinator".to_owned(),
+            make_test_member(
+                "coordinator",
+                "s-rem-coord",
+                MemberState::Working,
+                None,
+                0,
+                Some(remote_peer.clone()),
+            ),
+        );
+        let remote_swarm = SwarmRoster {
+            swarm_id: SwarmId::from("self-host"),
+            title: "Remote Self Host".to_owned(),
+            base_repo_path: "/srv/remote-proj".to_owned(),
+            project: Some(ProjectSlug::from("remote-proj")),
+            members: remote_members,
+            stall_timeout_ms: None,
+            created_at_ms: 20,
+            archived: false,
+            archived_at_ms: None,
+        };
+
+        let snapshot = epsilon_proto::MeshGatewaySnapshot {
+            local_peer_id: local_peer.clone(),
+            nodes: vec![
+                GatewayNodeSnapshot {
+                    peer_id: local_peer,
+                    label: "MacBook".to_owned(),
+                    trust_tier: NodeTrustTier::OwnerDevice,
+                    is_local: true,
+                    online: true,
+                    capabilities: NodeCapabilities::default(),
+                    projects: vec![
+                        make_test_project("epsilon", "Epsilon Core", "/code/epsilon"),
+                        make_test_project("dormant", "Dormant Lab", "/code/dormant"),
+                    ],
+                    swarms: vec![local_active_swarm, local_idle_swarm],
+                    sessions: vec![
+                        json!({
+                            "session_id": "sess-proj-direct",
+                            "title": "Direct Epsilon Debug",
+                            "workspace_path": "/code/epsilon/crates",
+                            "state": "streaming",
+                            "project_key": "epsilon"
+                        }),
+                        json!({
+                            "session_id": "sess-dormant-idle",
+                            "title": "Old Notes",
+                            "workspace_path": "/code/dormant",
+                            "state": "idle"
+                        }),
+                        json!({
+                            "session_id": "sess-unassigned",
+                            "title": "Scratchpad",
+                            "workspace_path": "/tmp/scratch",
+                            "state": "idle"
+                        }),
+                    ],
+                    last_refreshed_ms: Some(100),
+                    health_state: None,
+                    transport_path: Default::default(),
+                    rtt_ms: None,
+                    active_addr: None,
+                    daemon_version: None,
+                    protocol_version: None,
+                    cert_expires_at_ms: None,
+                    last_error_code: None,
+                    last_error: None,
+                },
+                GatewayNodeSnapshot {
+                    peer_id: remote_peer.clone(),
+                    label: "dev-box".to_owned(),
+                    trust_tier: NodeTrustTier::DevServer,
+                    is_local: false,
+                    online: true,
+                    capabilities: NodeCapabilities::default(),
+                    projects: vec![make_test_project(
+                        "remote-proj",
+                        "Remote Engine",
+                        "/srv/remote-proj",
+                    )],
+                    swarms: vec![remote_swarm],
+                    sessions: vec![json!({
+                        "session_id": "sess-rem-direct",
+                        "title": "Remote Direct",
+                        "workspace_path": "/srv/remote-proj",
+                        "state": "idle",
+                        "project_key": "remote-proj"
+                    })],
+                    last_refreshed_ms: Some(200),
+                    health_state: None,
+                    transport_path: Default::default(),
+                    rtt_ms: None,
+                    active_addr: None,
+                    daemon_version: None,
+                    protocol_version: None,
+                    cert_expires_at_ms: None,
+                    last_error_code: None,
+                    last_error: None,
+                },
+            ],
+            budgets: vec![],
+            pending_approvals_count: 0,
+        };
+
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Response(RpcResponse::ok(
+                RpcId::from(gw_id),
+                serde_json::to_value(snapshot).unwrap(),
+            )),
+        });
+
+        // Re-applying gateway snapshot must NOT duplicate sessions!
+        let count_before = model.state().sessions.len();
+        assert_eq!(count_before, 4);
+
+        let sb = model.sidebar_tree_view();
+        assert_eq!(sb.filter_mode, SidebarFilterMode::Active);
+        assert!(!sb.show_idle_projects);
+        assert_eq!(sb.active_projects.len(), 2);
+        assert_eq!(sb.idle_projects.len(), 1);
+        assert_eq!(sb.idle_projects_count, 1);
+
+        // Active projects sorted by active_agent_count desc: epsilon (3 swarm + 1 direct = 4) > remote-proj (1)
+        assert_eq!(sb.active_projects[0].slug, ProjectSlug::from("epsilon"));
+        assert_eq!(sb.active_projects[0].name, "Epsilon Core");
+        assert_eq!(sb.active_projects[0].repo_path, "/code/epsilon");
+        assert_eq!(sb.active_projects[0].active_agent_count, 4);
+        assert_eq!(sb.active_projects[0].active_swarm_count, 1);
+        assert_eq!(sb.active_projects[0].idle_swarm_count, 1);
+        assert_eq!(sb.active_projects[0].active_session_count, 1);
+        assert!(!sb.active_projects[0].is_idle);
+        assert!(!sb.active_projects[0].collapsed);
+        assert_eq!(sb.active_projects[0].sessions.len(), 1);
+        assert_eq!(
+            sb.active_projects[0].sessions[0].session_id,
+            SessionId::from("sess-proj-direct")
+        );
+
+        // Idle swarm inside active project defaults collapsed
+        assert_eq!(sb.active_projects[0].idle_swarms.len(), 1);
+        assert!(sb.active_projects[0].idle_swarms[0].collapsed);
+        assert!(!sb.active_projects[0].active_swarms[0].collapsed);
+
+        // Remote-only project has is_remote_only == true and host_label == "dev-box"
+        assert_eq!(sb.active_projects[1].slug, ProjectSlug::from("remote-proj"));
+        assert!(sb.active_projects[1].is_remote_only);
+        assert_eq!(sb.active_projects[1].host_label.as_deref(), Some("dev-box"));
+        assert_eq!(sb.active_projects[1].sessions.len(), 1);
+
+        // Idle project defaults collapsed
+        assert_eq!(sb.idle_projects[0].slug, ProjectSlug::from("dormant"));
+        assert!(sb.idle_projects[0].is_idle);
+        assert!(sb.idle_projects[0].collapsed);
+
+        // solo_sessions contains ONLY unassigned direct sessions
+        assert_eq!(sb.solo_sessions.len(), 1);
+        assert_eq!(
+            sb.solo_sessions[0].session_id,
+            SessionId::from("sess-unassigned")
+        );
+
+        // ToggleProjectGroup on active project collapses it; on idle project expands it!
+        let u1 = model.dispatch(UiIntent::ToggleProjectGroup {
+            slug: ProjectSlug::from("epsilon"),
+        });
+        assert!(u1.dirty.contains(DirtySections::SIDEBAR_TREE));
+        assert!(model.sidebar_tree_view().active_projects[0].collapsed);
+
+        let _ = model.dispatch(UiIntent::ToggleProjectGroup {
+            slug: ProjectSlug::from("dormant"),
+        });
+        assert!(!model.sidebar_tree_view().idle_projects[0].collapsed);
+
+        // ToggleIdleProjects and SetSidebarFilterMode
+        let _ = model.dispatch(UiIntent::ToggleIdleProjects);
+        assert!(model.sidebar_tree_view().show_idle_projects);
+        let _ = model.dispatch(UiIntent::SetSidebarFilterMode {
+            mode: SidebarFilterMode::All,
+        });
+        assert_eq!(
+            model.sidebar_tree_view().filter_mode,
+            SidebarFilterMode::All
+        );
+        assert!(model.sidebar_tree_view().show_idle_projects);
+        let _ = model.dispatch(UiIntent::SetSidebarFilterMode {
+            mode: SidebarFilterMode::Active,
+        });
+        assert_eq!(
+            model.sidebar_tree_view().filter_mode,
+            SidebarFilterMode::Active
+        );
+
+        // ToggleProjectIdleSwarms
+        let _ = model.dispatch(UiIntent::ToggleProjectIdleSwarms {
+            slug: ProjectSlug::from("epsilon"),
+        });
+        assert!(model.sidebar_tree_view().active_projects[0].show_idle_swarms);
+
+        // SetSidebarQuery finds idle project & auto-expands it
+        let _ = model.dispatch(UiIntent::SetSidebarQuery {
+            query: "old notes".to_owned(),
+        });
+        let searched = model.sidebar_tree_view();
+        assert_eq!(searched.idle_projects.len(), 1);
+        assert_eq!(searched.idle_projects[0].slug, ProjectSlug::from("dormant"));
+        assert!(!searched.idle_projects[0].collapsed);
+        assert!(searched.show_idle_projects);
+        assert!(searched.active_projects.is_empty());
+        assert!(searched.solo_sessions.is_empty());
+
+        // Query matching only an active swarm inside `epsilon` must recompute `idle_swarm_count == 0`
+        let _ = model.dispatch(UiIntent::SetSidebarQuery {
+            query: "self-host".to_owned(),
+        });
+        let matched_active = model.sidebar_tree_view();
+        let eps_group = matched_active
+            .active_projects
+            .iter()
+            .find(|g| g.slug == ProjectSlug::from("epsilon"))
+            .expect("epsilon group must match self-host swarm");
+        assert_eq!(eps_group.active_swarm_count, 1);
+        assert_eq!(eps_group.idle_swarm_count, 0);
+        assert!(eps_group.idle_swarms.is_empty());
+
+        // Clear query restores previous view
+        let _ = model.dispatch(UiIntent::SetSidebarQuery {
+            query: String::new(),
+        });
+        assert_eq!(model.sidebar_tree_view().active_projects.len(), 2);
+    }
+
+    #[test]
+    fn swarm_tree_topology_retired_hiding_node_collapse_and_enriched_agents_roster() {
+        let mut model = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        let mut members = BTreeMap::new();
+        members.insert(
+            "coordinator".to_owned(),
+            make_test_member("coordinator", "s0", MemberState::Waiting, None, 0, None),
+        );
+        members.insert(
+            "dir-a".to_owned(),
+            make_test_member(
+                "dir-a",
+                "s1",
+                MemberState::Working,
+                Some("coordinator"),
+                1,
+                None,
+            ),
+        );
+        members.insert(
+            "eng-1".to_owned(),
+            make_test_member("eng-1", "s2", MemberState::Working, Some("dir-a"), 2, None),
+        );
+        members.insert(
+            "eng-2-ret".to_owned(),
+            make_test_member(
+                "eng-2-ret",
+                "s3",
+                MemberState::Stopped,
+                Some("dir-a"),
+                2,
+                None,
+            ),
+        );
+        members.insert(
+            "dir-b-ret".to_owned(),
+            make_test_member(
+                "dir-b-ret",
+                "s4",
+                MemberState::Killed,
+                Some("coordinator"),
+                1,
+                None,
+            ),
+        );
+        let roster = SwarmRoster {
+            swarm_id: SwarmId::from("sw-tree"),
+            title: "Org Tree Craft".to_owned(),
+            base_repo_path: "/code/epsilon".to_owned(),
+            project: Some(ProjectSlug::from("epsilon")),
+            members,
+            stall_timeout_ms: None,
+            created_at_ms: 1,
+            archived: false,
+            archived_at_ms: None,
+        };
+        model.state_mut().hydrate_swarm(roster, Vec::new(), 42);
+        model.state_mut().selected_swarm_member = Some("dir-a".to_owned());
+        model
+            .state_mut()
+            .unread_mentions_by_swarm
+            .entry(SwarmKey::local(SwarmId::from("sw-tree")))
+            .or_default()
+            .insert("dir-a".to_owned(), 3);
+
+        // Default AgentsRosterView hides retired workers and recomputes unbroken tree rails!
+        let roster_view = model.agents_roster_view();
+        assert_eq!(roster_view.swarm_title, "Org Tree Craft");
+        assert_eq!(roster_view.project_slug, Some(ProjectSlug::from("epsilon")));
+        assert_eq!(roster_view.working_count, 2);
+        assert_eq!(roster_view.waiting_count, 1);
+        assert_eq!(roster_view.stopped_count, 1);
+        assert_eq!(roster_view.killed_count, 1);
+        assert_eq!(roster_view.active_count, 3);
+        assert_eq!(roster_view.total_count, 5);
+        assert_eq!(roster_view.hidden_retired_count, 2);
+        assert_eq!(roster_view.max_depth, 2);
+        assert_eq!(roster_view.selected_member.as_deref(), Some("dir-a"));
+
+        // Visible rows: [coordinator, dir-a, eng-1] — NO dangling rails into hidden dir-b-ret or eng-2-ret!
+        let names: Vec<&str> = roster_view.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["coordinator", "dir-a", "eng-1"]);
+
+        assert_eq!(roster_view.rows[0].role_label, "Coordinator");
+        assert_eq!(
+            roster_view.rows[0].ancestor_continuations,
+            Vec::<bool>::new()
+        );
+        assert!(roster_view.rows[0].is_last_sibling);
+        assert_eq!(roster_view.rows[0].total_descendant_count, 4);
+        assert_eq!(roster_view.rows[0].active_descendant_count, 2);
+
+        assert_eq!(roster_view.rows[1].role_label, "Director");
+        assert_eq!(roster_view.rows[1].unread_mentions, 3);
+        assert!(roster_view.rows[1].is_last_sibling); // dir-b-ret is hidden!
+        assert_eq!(roster_view.rows[1].prefix, "└─ ");
+        assert_eq!(roster_view.rows[1].ancestor_continuations, vec![false]);
+
+        assert_eq!(roster_view.rows[2].role_label, "Worker");
+        assert!(roster_view.rows[2].is_last_sibling); // eng-2-ret is hidden!
+        assert_eq!(
+            roster_view.rows[2].ancestor_continuations,
+            vec![false, false]
+        );
+        assert_eq!(roster_view.rows[2].prefix, "   └─ "); // NO dangling │ rail!
+
+        // Collapse `dir-a` via ToggleSwarmTreeNode: hides eng-1, sets is_collapsed, keeps counts accurate!
+        let upd = model.dispatch(UiIntent::ToggleSwarmTreeNode {
+            swarm_id: "sw-tree".to_owned(),
+            host_peer: None,
+            member_name: "dir-a".to_owned(),
+        });
+        assert!(upd.dirty.contains(DirtySections::SIDEBAR_TREE));
+        assert!(upd.dirty.contains(DirtySections::AGENTS_ROSTER));
+
+        let collapsed_view = model.agents_roster_view();
+        let c_names: Vec<&str> = collapsed_view
+            .rows
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(c_names, vec!["coordinator", "dir-a"]);
+        assert!(collapsed_view.rows[1].is_collapsed);
+        assert!(collapsed_view.rows[1].has_children);
+        assert_eq!(collapsed_view.rows[1].total_descendant_count, 2);
+        assert_eq!(collapsed_view.rows[1].active_descendant_count, 1);
+
+        // Uncollapse `dir-a` and show retired: rails show │ continuation into dir-b-ret!
+        let _ = model.dispatch(UiIntent::ToggleSwarmTreeNode {
+            swarm_id: "sw-tree".to_owned(),
+            host_peer: None,
+            member_name: "dir-a".to_owned(),
+        });
+        let _ = model.dispatch(UiIntent::Ui(UiEvent::ToggleAgentsRetired));
+        let full_view = model.agents_roster_view();
+        assert_eq!(full_view.hidden_retired_count, 0);
+        let f_names: Vec<&str> = full_view.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            f_names,
+            vec!["coordinator", "dir-a", "eng-1", "eng-2-ret", "dir-b-ret"]
+        );
+        assert!(!full_view.rows[1].is_last_sibling);
+        assert_eq!(full_view.rows[1].prefix, "├─ ");
+        assert_eq!(full_view.rows[2].ancestor_continuations, vec![false, true]);
+        assert_eq!(full_view.rows[2].prefix, "│  ├─ ");
+        assert_eq!(full_view.rows[3].ancestor_continuations, vec![false, true]);
+        assert_eq!(full_view.rows[3].prefix, "│  └─ ");
+        assert!(full_view.rows[4].is_last_sibling);
+        assert_eq!(full_view.rows[4].prefix, "└─ ");
     }
 }

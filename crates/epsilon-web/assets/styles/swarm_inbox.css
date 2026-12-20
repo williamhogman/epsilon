@@ -313,10 +313,118 @@
    Nested Swarm Tree Rows
    ============================================================================ */
 
+/* ============================================================================
+   Interactive Swarm Org-Tree Visualization (Pure L5 `AgentsRosterView`)
+   ============================================================================ */
+
+.eps-org-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.eps-depth-summary {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.eps-org-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.eps-metric-pill {
+  height: 27px;
+  padding: 0 10px;
+  gap: 6px;
+}
+
+.eps-org-tree {
+  gap: 0;
+}
+
+.eps-org-node-li {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.eps-org-node-li > .eps-tree-guides {
+  --rail-w: 20px;
+}
+
+.eps-org-node-li > .eps-tree-guides .eps-tree-branch::after {
+  right: 0;
+}
+
+.eps-org-tree .eps-org-card.eps-worker-row {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 3px 0;
+  margin-left: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.eps-org-tree .eps-org-card.eps-worker-row::before,
+.eps-org-tree .eps-org-card.eps-worker-row::after {
+  content: none;
+  display: none;
+}
+
+.eps-org-tree .eps-org-card.eps-worker-row:hover {
+  border-color: var(--border-default);
+  background: var(--bg-elevated);
+}
+
+.eps-org-tree .eps-org-card.eps-worker-row.is-working {
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--border-subtle));
+}
+
+.eps-org-chevron {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.eps-org-chevron:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
 .eps-worker-row {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   padding: 8px 10px;
 }
 
@@ -344,14 +452,78 @@
   background: transparent;
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: 13px;
+  font-weight: 550;
+  letter-spacing: -0.008em;
   cursor: pointer;
   padding: 0;
   text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.eps-at-prefix {
+  color: var(--text-muted);
+  font-weight: 400;
+  margin-right: 1px;
+}
+
+.eps-role-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.eps-role-badge.is-coordinator {
+  color: var(--text-primary);
+  border-color: var(--border-default);
+}
+
+.eps-role-badge.is-director {
+  color: var(--text-secondary);
+  border-color: var(--border-default);
+}
+
+.eps-depth-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.eps-worker-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+}
+
+.eps-worker-branch .eps-ico {
+  width: 11px;
+  height: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.eps-subtree-summary {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--text-muted);
 }
 
 .eps-worker-name:hover {

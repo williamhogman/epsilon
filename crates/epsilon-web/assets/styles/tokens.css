@@ -27,6 +27,8 @@ html[data-theme="dark"],
   --border-subtle: rgba(255, 255, 255, 0.075);
   --border-default: rgba(255, 255, 255, 0.12);
   --border-strong: rgba(255, 255, 255, 0.20);
+  --tree-rail: rgba(255, 255, 255, 0.13);
+  --tree-rail-strong: rgba(255, 255, 255, 0.24);
 
   /* Luminous calm typography (WCAG AA >= 5.2:1 on all dark surfaces) */
   --text-primary: #ECEEF2;
@@ -105,6 +107,8 @@ html[data-theme="light"],
   --border-subtle: rgba(28, 25, 23, 0.08);
   --border-default: rgba(28, 25, 23, 0.13);
   --border-strong: rgba(28, 25, 23, 0.22);
+  --tree-rail: rgba(28, 25, 23, 0.14);
+  --tree-rail-strong: rgba(28, 25, 23, 0.26);
 
   /* Warm ink typography (WCAG AA >= 5.1:1 on all light surfaces) */
   --text-primary: #1C1917;
@@ -637,13 +641,16 @@ kbd {
 }
 
 .dot-working,
-.dot-pulse {
+.dot-pulse,
+.eps-dot-working {
   background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
   will-change: transform, opacity;
   animation: eps-pulse 2s var(--ease-out) infinite;
 }
 
-.dot-waiting {
+.dot-waiting,
+.eps-dot-waiting {
   background: var(--status-warn);
 }
 
@@ -652,9 +659,89 @@ kbd {
   background: var(--status-error);
 }
 
-.dot-muted {
+.dot-muted,
+.eps-dot-idle {
   background: var(--status-offline);
-  opacity: 0.7;
+  opacity: 0.65;
+}
+
+/* Calm live pulse dot (Chief of Staff / active swarm working indicator) */
+.eps-live-pulse {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-online);
+  box-shadow: 0 0 0 3px var(--status-online-soft);
+  flex-shrink: 0;
+  animation: eps-pulse 2s var(--ease-out) infinite;
+}
+
+.eps-presence-dot.is-working {
+  background: var(--status-online);
+  box-shadow: 0 0 0 2px var(--status-online-soft);
+  animation: eps-pulse 2s var(--ease-out) infinite;
+}
+
+/* ============================================================================
+   CSP-Clean Vector/Hairline CSS Tree-Rail Connectors (Sidebar & Org-Tree)
+   Driven strictly by canonical L5 `ancestor_continuations` + `is_last_sibling`
+   ============================================================================ */
+
+.eps-tree-guides {
+  display: inline-flex;
+  align-items: stretch;
+  align-self: stretch;
+  flex-shrink: 0;
+  pointer-events: none;
+  --rail-w: 14px;
+}
+
+.eps-tree-rail,
+.eps-tree-branch {
+  position: relative;
+  width: var(--rail-w);
+  flex-shrink: 0;
+}
+
+.eps-tree-rail.is-pipe::before {
+  content: "";
+  position: absolute;
+  left: calc(var(--rail-w) / 2);
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--tree-rail);
+}
+
+.eps-tree-branch::before {
+  content: "";
+  position: absolute;
+  left: calc(var(--rail-w) / 2);
+  top: 0;
+  width: 1px;
+  background: var(--tree-rail);
+}
+
+.eps-tree-branch.is-mid::before {
+  bottom: 0;
+}
+
+.eps-tree-branch.is-last::before {
+  bottom: 50%;
+}
+
+.eps-tree-branch::after {
+  content: "";
+  position: absolute;
+  left: calc(var(--rail-w) / 2);
+  top: calc(50% - 1px);
+  right: 1px;
+  height: 1px;
+  background: var(--tree-rail);
+}
+
+.eps-tree-branch.is-last::before {
+  border-bottom-left-radius: 4px;
 }
 
 @keyframes eps-pulse {

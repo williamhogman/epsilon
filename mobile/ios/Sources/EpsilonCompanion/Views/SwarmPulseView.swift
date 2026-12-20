@@ -9,6 +9,22 @@ import SwiftUI
 struct SwarmPulseView: View {
     @Bindable var store: CompanionStore
     @State private var selectedNodeFilterPeerId: String?
+    @State private var fallbackFilterMode: SidebarFilterModeDTO = .active
+    @State private var fallbackShowIdleProjects: Bool = false
+    @State private var fallbackCollapsedProjectSlugs: Set<String> = []
+    @State private var fallbackExpandedSwarmIds: Set<String> = []
+
+    private var hasHydratedSidebarTree: Bool {
+        guard let tree = store.sidebarTree else { return false }
+        return !tree.projects.isEmpty || !tree.standaloneSwarms.isEmpty || !tree.soloSessions.isEmpty
+    }
+
+    private var activeFilterMode: SidebarFilterModeDTO {
+        if hasHydratedSidebarTree, let tree = store.sidebarTree {
+            return tree.filterMode
+        }
+        return fallbackFilterMode
+    }
 
     private var filteredSwarms: [PulseSwarmView] {
         guard let filterId = selectedNodeFilterPeerId, !filterId.isEmpty else {
@@ -24,6 +40,10 @@ struct SwarmPulseView: View {
         Array(store.pulse.boardHighlights.prefix(5))
     }
 
+    private var hasWorkContent: Bool {
+        hasHydratedSidebarTree || !filteredSwarms.isEmpty || !store.pulse.projects.isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -34,8 +54,8 @@ struct SwarmPulseView: View {
                         nodesSection
                     }
 
-                    if !filteredSwarms.isEmpty || !store.pulse.projects.isEmpty {
-                        activeWorkSection
+                    if hasWorkContent {
+                        projectGroupedWorkSection
                     }
 
                     if !highlights.isEmpty {
@@ -43,8 +63,7 @@ struct SwarmPulseView: View {
                     }
 
                     if store.pulse.nodes.isEmpty
-                        && filteredSwarms.isEmpty
-                        && store.pulse.projects.isEmpty
+                        && !hasWorkContent
                         && highlights.isEmpty
                     {
                         emptyPulseState
@@ -229,21 +248,471 @@ struct SwarmPulseView: View {
         .accessibilityLabel("Node \(node.label), \(transportText)")
     }
 
-    // MARK: - Active Swarms & Projects
+    // MARK: - Project-First Hierarchical Work Section (Active | All)
 
-    private var activeWorkSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            Text("Active Swarms")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.textMuted)
-                .textCase(.uppercase)
+    private var projectGroupedWorkSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            HStack(alignment: .center) {
+                Text("Projects & Swarms")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textMuted)
+                    .textCase(.uppercase)
 
-            if !filteredSwarms.isEmpty {
+                Spacer()
+
+                filterModeSegmentedControl
+            }
+
+            if hasHydratedSidebarTree, let tree = store.sidebarTree {
+                canonicalSidebarTreeContent(tree)
+            } else {
+                pulseFallbackGroupedContent
+            }
+        }
+    }
+
+    private var filterModeSegmentedControl: some View {
+        HStack(spacing: 2) {
+            filterModePill(mode: .active, label: "Active")
+            filterModePill(mode: .all, label: "All")
+        }
+        .padding(2)
+        .companionSurface(fill: Theme.bgSurface, cornerRadius: 8, borderColor: Theme.borderSubtle)
+    }
+
+    private func filterModePill(mode: SidebarFilterModeDTO, label: String) -> some View {
+        let isSelected = activeFilterMode == mode
+        return Button {
+            store.triggerSelectionHaptic()
+            withAnimation(.easeInOut(duration: 0.16)) {
+                fallbackFilterMode = mode
+                if mode == .all { fallbackShowIdleProjects = true }
+                store.setSidebarFilterMode(mode)
+            }
+        } label: {
+            Text(label)
+                .font(.caption.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? Theme.textPrimary : Theme.textMuted)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isSelected ? Theme.bgSelected : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: Canonical Rust `SidebarTreeViewDTO` View
+
+    @ViewBuilder
+    private func canonicalSidebarTreeContent(_ tree: SidebarTreeViewDTO) -> some View {
+        let activeProjects = filterProjectsByNode(tree.activeProjects)
+        let idleProjects = filterProjectsByNode(tree.idleProjects)
+        let standalone = filterSwarmsByNode(
+            tree.filterMode == .all
+                ? (tree.standaloneActiveSwarms + tree.standaloneIdleSwarms)
+                : tree.standaloneActiveSwarms
+        )
+
+        if !activeProjects.isEmpty {
+            VStack(spacing: Theme.Spacing.sm) {
+                ForEach(activeProjects) { project in
+                    canonicalProjectCard(project, isMutedIdle: false)
+                }
+            }
+        }
+
+        if !standalone.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                Text("Standalone Swarms")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.textMuted)
+                    .textCase(.uppercase)
+
                 VStack(spacing: 0) {
-                    ForEach(Array(filteredSwarms.enumerated()), id: \.element.id) { index, swarm in
-                        if index > 0 {
-                            HairlineDivider()
+                    ForEach(Array(standalone.enumerated()), id: \.element.id) { index, swarm in
+                        if index > 0 { HairlineDivider() }
+                        canonicalSwarmNodeRow(swarm)
+                    }
+                }
+                .companionCard()
+            }
+        }
+
+        if tree.filterMode == .all {
+            if !idleProjects.isEmpty {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    Text("Idle Projects (\(idleProjects.count))")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.textMuted)
+                        .textCase(.uppercase)
+
+                    VStack(spacing: Theme.Spacing.sm) {
+                        ForEach(idleProjects) { project in
+                            canonicalProjectCard(project, isMutedIdle: true)
                         }
+                    }
+                }
+            }
+        } else if tree.idleProjectsCount > 0 {
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                Button {
+                    store.triggerSelectionHaptic()
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        store.toggleIdleProjects()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: tree.showIdleProjects ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Theme.textMuted)
+                        Text("Idle Projects (\(tree.idleProjectsCount))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textMuted)
+                        Spacer()
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if tree.showIdleProjects {
+                    VStack(spacing: Theme.Spacing.sm) {
+                        ForEach(idleProjects) { project in
+                            canonicalProjectCard(project, isMutedIdle: true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func canonicalProjectCard(_ project: SidebarProjectGroupDTO, isMutedIdle: Bool) -> some View {
+        let isExpanded = !project.collapsed
+        let displayedSwarms: [SidebarSwarmNodeDTO] = {
+            if project.showIdleSwarms || isMutedIdle {
+                return project.activeSwarms + project.idleSwarms
+            }
+            return project.activeSwarms
+        }()
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                store.triggerSelectionHaptic()
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    store.toggleProjectGroup(slug: project.slug)
+                }
+            } label: {
+                HStack(spacing: Theme.Spacing.sm) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Theme.textMuted)
+                        .frame(width: 14)
+
+                    Image(systemName: isExpanded ? "folder.fill" : "folder")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(isMutedIdle ? Theme.textMuted : Theme.textSecondary)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(project.name.isEmpty ? project.slug : project.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isMutedIdle ? Theme.textSecondary : Theme.textPrimary)
+                            .lineLimit(1)
+
+                        if let host = project.hostLabel, project.isRemoteOnly, !host.isEmpty {
+                            Text(host)
+                                .font(.caption2)
+                                .foregroundStyle(Theme.textMuted)
+                        }
+                    }
+
+                    Spacer(minLength: 6)
+
+                    if project.activeAgentCount > 0 {
+                        HStack(spacing: 5) {
+                            LiveStateDot(state: "working", size: 6.5)
+                            Text("\(project.activeAgentCount) active")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+                    } else if !project.swarms.isEmpty {
+                        Text("\(project.swarms.count) \(project.swarms.count == 1 ? "swarm" : "swarms")")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Theme.textMuted)
+                    }
+                }
+                .padding(.horizontal, Theme.Spacing.md)
+                .padding(.vertical, 12)
+                .frame(minHeight: Theme.minTapTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                if !displayedSwarms.isEmpty {
+                    HairlineDivider()
+
+                    VStack(spacing: 0) {
+                        ForEach(Array(displayedSwarms.enumerated()), id: \.element.id) { index, swarm in
+                            if index > 0 { HairlineDivider().padding(.leading, Theme.Spacing.md) }
+                            canonicalSwarmNodeRow(swarm)
+                        }
+                    }
+                }
+
+                if !project.idleSwarms.isEmpty && !isMutedIdle {
+                    HairlineDivider()
+                    Button {
+                        store.triggerSelectionHaptic()
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            store.toggleProjectIdleSwarms(slug: project.slug)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: project.showIdleSwarms ? "chevron.up" : "clock.arrow.circlepath")
+                                .font(.caption2)
+                            Text(
+                                project.showIdleSwarms
+                                    ? "Hide completed swarms"
+                                    : "\(project.idleSwarms.count) completed \(project.idleSwarms.count == 1 ? "swarm" : "swarms")"
+                            )
+                            .font(.caption.weight(.medium))
+                            Spacer()
+                        }
+                        .foregroundStyle(Theme.textMuted)
+                        .padding(.horizontal, Theme.Spacing.md)
+                        .padding(.vertical, 9)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .companionCard(fill: isMutedIdle ? Theme.bgSubtle.opacity(0.6) : Theme.bgSurface)
+    }
+
+    private func canonicalSwarmNodeRow(_ swarm: SidebarSwarmNodeDTO) -> some View {
+        let pulseTarget = pulseView(for: swarm)
+        let previewRows = Array(swarm.visibleRows.prefix(4))
+        let swarmState: String = {
+            if swarm.workingCount > 0 { return "working" }
+            if swarm.waitingCount > 0 { return "waiting" }
+            return swarm.isActive ? "working" : "stopped"
+        }()
+
+        return VStack(alignment: .leading, spacing: 0) {
+            NavigationLink(value: pulseTarget) {
+                HStack(spacing: Theme.Spacing.sm) {
+                    LiveStateDot(state: swarmState, size: 7.5)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(swarm.title.isEmpty ? swarm.swarmId : swarm.title)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+
+                        Text("\(swarm.activeMemberCount)/\(swarm.totalMemberCount) active\(swarm.waitingCount > 0 ? " · \(swarm.waitingCount) waiting" : "")")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    UnreadMentionsPill(count: swarm.unreadMentions)
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.textMuted)
+                }
+                .padding(.horizontal, Theme.Spacing.md)
+                .padding(.vertical, 10)
+                .frame(minHeight: Theme.minTapTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !swarm.collapsed && !previewRows.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(previewRows) { row in
+                        inlineAgentPreviewRow(row, swarm: swarm)
+                    }
+                    if swarm.visibleRows.count > previewRows.count {
+                        NavigationLink(value: pulseTarget) {
+                            Text("+\(swarm.visibleRows.count - previewRows.count) more agents in Org Tree…")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(Theme.textMuted)
+                                .padding(.leading, 26)
+                                .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, Theme.Spacing.md)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    private func inlineAgentPreviewRow(_ row: SwarmTreeRowDTO, swarm: SidebarSwarmNodeDTO) -> some View {
+        let peerId = row.hostPeer ?? swarm.hostPeer ?? store.effectiveActiveNodePeerId ?? "local"
+        return Button {
+            store.triggerSelectionHaptic()
+            store.selectChatTarget(
+                .agentSession(
+                    nodePeerId: peerId,
+                    swarmId: swarm.swarmId,
+                    agentName: row.name,
+                    sessionId: row.sessionId
+                ),
+                switchToChatTab: true
+            )
+        } label: {
+            HStack(spacing: 0) {
+                if row.depth > 0 {
+                    SwarmTreeRailView(
+                        depth: row.depth,
+                        isLastSibling: row.isLastSibling,
+                        ancestorContinuations: row.ancestorContinuations,
+                        stepWidth: 14
+                    )
+                }
+
+                HStack(spacing: 6) {
+                    LiveStateDot(state: row.state, size: 6)
+                    AgentRoleBadge(roleLabel: row.roleLabel, depth: row.depth, compact: true)
+                    Text("@\(row.name)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(row.isRetired ? Theme.textMuted : Theme.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    UnreadMentionsPill(count: row.unreadMentions)
+                }
+                .padding(.vertical, 4)
+                .padding(.leading, 4)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func pulseView(for swarm: SidebarSwarmNodeDTO) -> PulseSwarmView {
+        if let existing = store.pulse.swarms.first(where: { $0.swarmId == swarm.swarmId }) {
+            return existing
+        }
+        return PulseSwarmView(
+            swarmId: swarm.swarmId,
+            label: swarm.title.isEmpty ? swarm.swarmId : swarm.title,
+            projectSlug: swarm.project,
+            nodePeerId: swarm.hostPeer ?? store.effectiveActiveNodePeerId,
+            coordinatorSessionId: swarm.visibleRows.first(where: { $0.depth == 0 })?.sessionId,
+            status: swarm.isActive ? "working" : "idle",
+            memberCount: swarm.totalMemberCount,
+            activeWorkers: swarm.workingCount,
+            openCards: 0,
+            stalledCount: swarm.waitingCount
+        )
+    }
+
+    private func filterProjectsByNode(_ projects: [SidebarProjectGroupDTO]) -> [SidebarProjectGroupDTO] {
+        guard let filterId = selectedNodeFilterPeerId, !filterId.isEmpty else { return projects }
+        return projects.filter { project in
+            project.swarms.isEmpty || project.swarms.contains(where: { ($0.hostPeer ?? store.effectiveActiveNodePeerId) == filterId })
+        }
+    }
+
+    private func filterSwarmsByNode(_ swarms: [SidebarSwarmNodeDTO]) -> [SidebarSwarmNodeDTO] {
+        guard let filterId = selectedNodeFilterPeerId, !filterId.isEmpty else { return swarms }
+        return swarms.filter { ($0.hostPeer ?? store.effectiveActiveNodePeerId) == filterId }
+    }
+
+    // MARK: Fallback Grouping by `projectSlug` from `store.pulse`
+
+    private struct PulseProjectGroup: Identifiable {
+        var id: String { slug }
+        let slug: String
+        let label: String
+        let swarms: [PulseSwarmView]
+        let spendUsd: Double?
+        let openCards: Int
+
+        var activeWorkers: Int { swarms.reduce(0) { $0 + $1.activeWorkers } }
+        var isIdle: Bool { activeWorkers == 0 && swarms.allSatisfy { $0.status.lowercased() != "working" && $0.activeWorkers == 0 } }
+    }
+
+    private var groupedPulseProjects: (active: [PulseProjectGroup], idle: [PulseProjectGroup], standalone: [PulseSwarmView]) {
+        var swarmsBySlug: [String: [PulseSwarmView]] = [:]
+        var standalone: [PulseSwarmView] = []
+
+        for swarm in filteredSwarms {
+            if let slug = swarm.projectSlug, !slug.isEmpty {
+                swarmsBySlug[slug, default: []].append(swarm)
+            } else {
+                standalone.append(swarm)
+            }
+        }
+
+        var groups: [PulseProjectGroup] = []
+        var seenSlugs = Set<String>()
+
+        for project in store.pulse.projects {
+            seenSlugs.insert(project.slug)
+            groups.append(PulseProjectGroup(
+                slug: project.slug,
+                label: project.label.isEmpty ? project.slug : project.label,
+                swarms: swarmsBySlug[project.slug] ?? [],
+                spendUsd: project.spendUsd,
+                openCards: project.openCards
+            ))
+        }
+
+        for (slug, swarms) in swarmsBySlug where !seenSlugs.contains(slug) {
+            groups.append(PulseProjectGroup(
+                slug: slug,
+                label: slug,
+                swarms: swarms,
+                spendUsd: nil,
+                openCards: swarms.reduce(0) { $0 + $1.openCards }
+            ))
+        }
+
+        groups.sort { lhs, rhs in
+            if lhs.activeWorkers != rhs.activeWorkers { return lhs.activeWorkers > rhs.activeWorkers }
+            return lhs.label.localizedCaseInsensitiveCompare(rhs.label) == .orderedAscending
+        }
+
+        return (
+            active: groups.filter { !$0.isIdle },
+            idle: groups.filter(\.isIdle),
+            standalone: standalone
+        )
+    }
+
+    @ViewBuilder
+    private var pulseFallbackGroupedContent: some View {
+        let grouped = groupedPulseProjects
+
+        if !grouped.active.isEmpty {
+            VStack(spacing: Theme.Spacing.sm) {
+                ForEach(grouped.active) { group in
+                    fallbackProjectCard(group, isMutedIdle: false)
+                }
+            }
+        }
+
+        if !grouped.standalone.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                Text("Standalone Swarms")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.textMuted)
+                    .textCase(.uppercase)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(grouped.standalone.enumerated()), id: \.element.id) { index, swarm in
+                        if index > 0 { HairlineDivider() }
                         NavigationLink(value: swarm) {
                             swarmRow(swarm)
                         }
@@ -252,44 +721,145 @@ struct SwarmPulseView: View {
                 }
                 .companionCard()
             }
+        }
 
-            if !store.pulse.projects.isEmpty {
-                Text("Projects")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.textMuted)
-                    .textCase(.uppercase)
-                    .padding(.top, Theme.Spacing.xs)
+        if fallbackFilterMode == .all {
+            if !grouped.idle.isEmpty {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    Text("Idle Projects (\(grouped.idle.count))")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.textMuted)
+                        .textCase(.uppercase)
 
-                VStack(spacing: 0) {
-                    ForEach(Array(store.pulse.projects.enumerated()), id: \.element.id) { index, project in
-                        if index > 0 {
-                            HairlineDivider()
+                    VStack(spacing: Theme.Spacing.sm) {
+                        ForEach(grouped.idle) { group in
+                            fallbackProjectCard(group, isMutedIdle: true)
                         }
-                        projectRow(project)
                     }
                 }
-                .companionCard()
+            }
+        } else if !grouped.idle.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                Button {
+                    store.triggerSelectionHaptic()
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        fallbackShowIdleProjects.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: fallbackShowIdleProjects ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Theme.textMuted)
+                        Text("Idle Projects (\(grouped.idle.count))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textMuted)
+                        Spacer()
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if fallbackShowIdleProjects {
+                    VStack(spacing: Theme.Spacing.sm) {
+                        ForEach(grouped.idle) { group in
+                            fallbackProjectCard(group, isMutedIdle: true)
+                        }
+                    }
+                }
             }
         }
     }
 
-    private func swarmRow(_ swarm: PulseSwarmView) -> some View {
-        HStack(spacing: Theme.Spacing.md) {
-            Circle()
-                .fill(swarm.stalledCount > 0 ? Theme.statusWarn : (swarm.activeWorkers > 0 ? Theme.statusOnline : Theme.statusOffline))
-                .frame(width: 9, height: 9)
+    private func fallbackProjectCard(_ group: PulseProjectGroup, isMutedIdle: Bool) -> some View {
+        let isExpanded = !fallbackCollapsedProjectSlugs.contains(group.slug) && !isMutedIdle
+            || (isMutedIdle && fallbackExpandedSwarmIds.contains(group.slug))
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: Theme.Spacing.xs) {
-                    Text(swarm.label)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                store.triggerSelectionHaptic()
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    if isMutedIdle {
+                        if fallbackExpandedSwarmIds.contains(group.slug) {
+                            fallbackExpandedSwarmIds.remove(group.slug)
+                        } else {
+                            fallbackExpandedSwarmIds.insert(group.slug)
+                        }
+                    } else {
+                        if fallbackCollapsedProjectSlugs.contains(group.slug) {
+                            fallbackCollapsedProjectSlugs.remove(group.slug)
+                        } else {
+                            fallbackCollapsedProjectSlugs.insert(group.slug)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: Theme.Spacing.sm) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Theme.textMuted)
+                        .frame(width: 14)
+
+                    Image(systemName: isExpanded ? "folder.fill" : "folder")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(isMutedIdle ? Theme.textMuted : Theme.textSecondary)
+
+                    Text(group.label)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                    if let slug = swarm.projectSlug, !slug.isEmpty {
-                        Text(slug)
-                            .font(.caption2.weight(.medium))
+                        .foregroundStyle(isMutedIdle ? Theme.textSecondary : Theme.textPrimary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 6)
+
+                    if group.activeWorkers > 0 {
+                        HStack(spacing: 5) {
+                            LiveStateDot(state: "working", size: 6.5)
+                            Text("\(group.activeWorkers) active")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+                    } else if let spend = group.spendUsd {
+                        Text(String(format: "$%.2f", spend))
+                            .font(.caption.monospacedDigit().weight(.medium))
                             .foregroundStyle(Theme.textMuted)
                     }
                 }
+                .padding(.horizontal, Theme.Spacing.md)
+                .padding(.vertical, 12)
+                .frame(minHeight: Theme.minTapTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded && !group.swarms.isEmpty {
+                HairlineDivider()
+                VStack(spacing: 0) {
+                    ForEach(Array(group.swarms.enumerated()), id: \.element.id) { index, swarm in
+                        if index > 0 { HairlineDivider().padding(.leading, Theme.Spacing.md) }
+                        NavigationLink(value: swarm) {
+                            swarmRow(swarm)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .companionCard(fill: isMutedIdle ? Theme.bgSubtle.opacity(0.6) : Theme.bgSurface)
+    }
+
+    private func swarmRow(_ swarm: PulseSwarmView) -> some View {
+        let dotState = swarm.stalledCount > 0 ? "waiting" : (swarm.activeWorkers > 0 ? "working" : "stopped")
+        return HStack(spacing: Theme.Spacing.md) {
+            LiveStateDot(state: dotState, size: 7.5)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(swarm.label)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
                 Text("\(swarm.activeWorkers) working · \(swarm.memberCount) members\(swarm.openCards > 0 ? " · \(swarm.openCards) open" : "")")
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
@@ -298,34 +868,13 @@ struct SwarmPulseView: View {
             Spacer()
 
             Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(Theme.textMuted)
         }
         .padding(.horizontal, Theme.Spacing.md)
-        .padding(.vertical, 12)
+        .padding(.vertical, 11)
         .frame(minHeight: Theme.minTapTarget)
         .contentShape(Rectangle())
-    }
-
-    private func projectRow(_ project: PulseProjectView) -> some View {
-        HStack(spacing: Theme.Spacing.md) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(project.label)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                Text("\(project.activeSwarms) active · \(project.openCards) open cards")
-                    .font(.caption)
-                    .foregroundStyle(Theme.textSecondary)
-            }
-            Spacer()
-            if let spend = project.spendUsd {
-                Text(String(format: "$%.2f", spend))
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .foregroundStyle(Theme.textSecondary)
-            }
-        }
-        .padding(.horizontal, Theme.Spacing.md)
-        .padding(.vertical, 12)
     }
 
     // MARK: - Interactive Board Highlights

@@ -26,6 +26,13 @@ struct UiModelGoldenFixtureTests {
         #expect(agentsRoster.statusFilter == "all")
         #expect(agentsRoster.activeCount == 0)
         #expect(agentsRoster.rows.isEmpty)
+        #expect(agentsRoster.swarmTitle == "")
+        #expect(agentsRoster.workingCount == 0)
+        #expect(agentsRoster.waitingCount == 0)
+        #expect(agentsRoster.stoppedCount == 0)
+        #expect(agentsRoster.killedCount == 0)
+        #expect(agentsRoster.hiddenRetiredCount == 0)
+        #expect(agentsRoster.maxDepth == 0)
 
         // 2. board.json
         let board = try decoder.decode(BoardViewDTO.self, from: try loadUiModelGoldenFixture("board"))
@@ -108,6 +115,15 @@ struct UiModelGoldenFixtureTests {
         let sidebar = try decoder.decode(SidebarTreeViewDTO.self, from: try loadUiModelGoldenFixture("sidebar_tree"))
         #expect(sidebar.inboxBadgeCount == 2)
         #expect(sidebar.activeAgentsCount == 0)
+        #expect(sidebar.filterMode == .active)
+        #expect(sidebar.showIdleProjects == false)
+        #expect(sidebar.idleProjectsCount == 0)
+        #expect(sidebar.sidebarQuery == "")
+        #expect(sidebar.chiefOfStaffActive == false)
+        #expect(sidebar.activeProjects.isEmpty)
+        #expect(sidebar.idleProjects.isEmpty)
+        #expect(sidebar.standaloneActiveSwarms.isEmpty)
+        #expect(sidebar.standaloneIdleSwarms.isEmpty)
 
         // 13. slash_menu.json
         let slash = try decoder.decode(SlashMenuViewDTO.self, from: try loadUiModelGoldenFixture("slash_menu"))
@@ -180,6 +196,173 @@ struct UiModelGoldenFixtureTests {
         #expect(onboarding.steps.count == 4)
         #expect(onboarding.emptyState.kind == "provider_not_configured")
         #expect(onboarding.emptyState.title != "All clear")
+    }
+
+    @Test("Enriched project-first SidebarTreeViewDTO and tree-rail AgentsRosterViewDTO decode cleanly")
+    func decodeEnrichedProjectFirstSidebarAndOrgTreeDTOs() throws {
+        let decoder = JSONDecoder()
+
+        let sidebarJSON = """
+        {
+          "projects": [],
+          "standalone_swarms": [],
+          "solo_sessions": [],
+          "reflection_sessions": [],
+          "show_reflections": false,
+          "active_agents_count": 3,
+          "inbox_badge_count": 1,
+          "mesh_nodes_online": 2,
+          "mesh_nodes_total": 2,
+          "active_projects": [
+            {
+              "slug": "epsilon",
+              "name": "Epsilon Core",
+              "is_remote_only": false,
+              "repo_path": "/code/epsilon",
+              "sessions": [
+                {
+                  "session_id": "sess-direct-1",
+                  "title": "Direct Fix",
+                  "workspace_path": "/code/epsilon",
+                  "state": "streaming",
+                  "project_key": "epsilon"
+                }
+              ],
+              "swarms": [],
+              "active_swarms": [
+                {
+                  "key": { "swarm_id": "ui-tree-craft" },
+                  "swarm_id": "ui-tree-craft",
+                  "title": "UI Tree Craft",
+                  "project": "epsilon",
+                  "active_member_count": 2,
+                  "total_member_count": 3,
+                  "unread_mentions": 1,
+                  "collapsed": false,
+                  "show_retired_workers": false,
+                  "hidden_retired_count": 1,
+                  "working_count": 1,
+                  "waiting_count": 1,
+                  "retired_count": 1,
+                  "is_active": true,
+                  "board_seq": 12,
+                  "visible_rows": [
+                    {
+                      "name": "coordinator",
+                      "session_id": "s0",
+                      "state": "waiting",
+                      "depth": 0,
+                      "prefix": "",
+                      "is_selected": false,
+                      "role_label": "Coordinator",
+                      "has_children": true,
+                      "is_last_sibling": true,
+                      "ancestor_continuations": [],
+                      "active_descendant_count": 1,
+                      "total_descendant_count": 2,
+                      "unread_mentions": 0,
+                      "is_active": true,
+                      "is_retired": false,
+                      "is_collapsed": false
+                    },
+                    {
+                      "name": "dir-ui",
+                      "session_id": "s1",
+                      "state": "working",
+                      "parent": "coordinator",
+                      "depth": 1,
+                      "prefix": "└─ ",
+                      "is_selected": true,
+                      "role_label": "Director",
+                      "has_children": true,
+                      "is_last_sibling": true,
+                      "ancestor_continuations": [false],
+                      "active_descendant_count": 1,
+                      "total_descendant_count": 1,
+                      "unread_mentions": 1,
+                      "is_active": true,
+                      "is_retired": false,
+                      "is_collapsed": true
+                    }
+                  ]
+                }
+              ],
+              "idle_swarms": [],
+              "active_agent_count": 3,
+              "total_agent_count": 4,
+              "active_swarm_count": 1,
+              "idle_swarm_count": 0,
+              "active_session_count": 1,
+              "is_idle": false,
+              "collapsed": false,
+              "show_idle_swarms": false
+            }
+          ],
+          "idle_projects": [],
+          "idle_projects_count": 0,
+          "show_idle_projects": false,
+          "filter_mode": "active",
+          "sidebar_query": "",
+          "chief_of_staff_active": true,
+          "standalone_active_swarms": [],
+          "standalone_idle_swarms": []
+        }
+        """
+
+        let sidebar = try decoder.decode(SidebarTreeViewDTO.self, from: Data(sidebarJSON.utf8))
+        #expect(sidebar.filterMode == .active)
+        #expect(sidebar.chiefOfStaffActive == true)
+        #expect(sidebar.activeProjects.count == 1)
+        let proj = sidebar.activeProjects[0]
+        #expect(proj.name == "Epsilon Core")
+        #expect(proj.repoPath == "/code/epsilon")
+        #expect(proj.sessions.count == 1)
+        #expect(proj.sessions[0].projectKey == "epsilon")
+        #expect(proj.activeSwarms.count == 1)
+        let sw = proj.activeSwarms[0]
+        #expect(sw.isActive == true)
+        #expect(sw.boardSeq == 12)
+        #expect(sw.workingCount == 1)
+        #expect(sw.waitingCount == 1)
+        #expect(sw.retiredCount == 1)
+        #expect(sw.visibleRows.count == 2)
+        #expect(sw.visibleRows[1].roleLabel == "Director")
+        #expect(sw.visibleRows[1].isCollapsed == true)
+        #expect(sw.visibleRows[1].ancestorContinuations == [false])
+        #expect(sw.visibleRows[1].unreadMentions == 1)
+
+        let rosterJSON = """
+        {
+          "swarm_key": { "swarm_id": "ui-tree-craft" },
+          "rows": [],
+          "show_retired": false,
+          "query": "",
+          "status_filter": "all",
+          "active_count": 2,
+          "total_count": 3,
+          "swarm_title": "UI Tree Craft",
+          "project_slug": "epsilon",
+          "host_label": "dev-box",
+          "working_count": 1,
+          "waiting_count": 1,
+          "stopped_count": 1,
+          "killed_count": 0,
+          "hidden_retired_count": 1,
+          "max_depth": 2,
+          "selected_member": "dir-ui"
+        }
+        """
+        let roster = try decoder.decode(AgentsRosterViewDTO.self, from: Data(rosterJSON.utf8))
+        #expect(roster.swarmTitle == "UI Tree Craft")
+        #expect(roster.projectSlug == "epsilon")
+        #expect(roster.hostLabel == "dev-box")
+        #expect(roster.workingCount == 1)
+        #expect(roster.waitingCount == 1)
+        #expect(roster.stoppedCount == 1)
+        #expect(roster.killedCount == 0)
+        #expect(roster.hiddenRetiredCount == 1)
+        #expect(roster.maxDepth == 2)
+        #expect(roster.selectedMember == "dir-ui")
     }
 }
 
@@ -1099,6 +1282,35 @@ struct UiModelLiveFFITests {
         #expect(afterUnpair.devicePaired == false)
         #expect(afterUnpair.healthy == false)
         #expect(afterUnpair.emptyState.kind == "device_unpaired")
+    }
+
+    @Test("Sidebar filter mode, query, project collapse, and org-tree node collapse roundtrip across Rust FFI")
+    func sidebarAndOrgTreeIntentsRoundtripOverFFI() throws {
+        let model = try UiModelFFIBridge(capabilities: .macOS(), nowMs: 1_700_000_000_000)
+
+        let modeUpd = try model.dispatchIntent(.object([
+            "intent": .string("set_sidebar_filter_mode"),
+            "mode": .string("all"),
+        ]))
+        #expect(modeUpd.dirty.contains(.sidebarTree))
+        let sbAll = try model.readSidebarTree()
+        #expect(sbAll.filterMode == .all)
+        #expect(sbAll.showIdleProjects == true)
+
+        let qUpd = try model.dispatchIntent(.object([
+            "intent": .string("set_sidebar_query"),
+            "query": .string("epsilon"),
+        ]))
+        #expect(qUpd.dirty.contains(.sidebarTree))
+        #expect(try model.readSidebarTree().sidebarQuery == "epsilon")
+
+        let nodeUpd = try model.dispatchIntent(.object([
+            "intent": .string("toggle_swarm_tree_node"),
+            "swarm_id": .string("sw-1"),
+            "member_name": .string("dir-a"),
+        ]))
+        #expect(nodeUpd.dirty.contains(.sidebarTree))
+        #expect(nodeUpd.dirty.contains(.agentsRoster))
     }
 }
 #endif

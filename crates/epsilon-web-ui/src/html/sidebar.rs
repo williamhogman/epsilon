@@ -1,25 +1,25 @@
-//! Calm minimalist left navigation sidebar: User Agent, Attention Inbox,
-//! Projects & Swarms, Solo Sessions, quiet Devices strip, and minimal footer
-//! with on-demand Diagnostics status pill and Light/Dark toggle (`[D72]`).
+//! Calm minimalist left navigation sidebar driven directly by canonical Layer-5
+//! [`SidebarTreeView`]: pinned Chief of Staff & Attention Inbox, compact search +
+//! Active/All filter bar, Project-first hierarchical Swarm & Agent tree with CSS
+//! tree-rail connectors, Idle Projects folding drawer, unassigned Solo Sessions,
+//! quiet Devices strip, and minimal footer (`[D72]`).
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use epsilon_proto::{
-    CrossNodeBudgetSummary, MemberState, NodeHealthState, ProjectRecord, SessionState,
-    UserAgentPlacement,
-};
-
-use epsilon_ui_model::OnboardingView;
+use epsilon_proto::{CrossNodeBudgetSummary, MemberState, NodeHealthState, UserAgentPlacement};
 #[cfg(test)]
 use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
+use epsilon_ui_model::{
+    OnboardingView, SidebarFilterMode, SidebarProjectGroup, SidebarSwarmNode, SidebarTreeView,
+    SwarmTreeRow, sanitize_human_label,
+};
 
 use crate::html::{
     escape_html, format_compact_tokens, format_concise_time, format_transport_chip,
-    member_dot_class, member_state_label, session_dot_class, short_path,
+    member_dot_class, member_state_label, render_tree_guides, session_dot_class, short_path,
 };
 use crate::icons;
-use crate::state::{SwarmKey, WebSessionSummary, WebSwarmSummary, WebUiState};
+use crate::state::{WebSessionSummary, WebUiState};
 use crate::transport::{ConnectionStatus, SwarmTab, ThemeMode, WebView};
 
 /// Minimal geometric mobile-device icon matching `icons.rs` stroke language.
@@ -32,12 +32,14 @@ pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
         SurfaceCapabilities::web(),
         &OnboardingState::default(),
     );
-    render_sidebar_with_onboarding(state, &ob, out);
+    let tree = crate::html::sidebar_tree_from_state(state);
+    render_sidebar_with_views(state, &ob, &tree, out);
 }
 
-pub(crate) fn render_sidebar_with_onboarding(
+pub(crate) fn render_sidebar_with_views(
     state: &WebUiState,
     ob: &OnboardingView,
+    tree: &SidebarTreeView,
     out: &mut String,
 ) {
     let collapsed_attrs = if state.sidebar_open {
@@ -70,10 +72,10 @@ pub(crate) fn render_sidebar_with_onboarding(
     );
     out.push_str("</div></div>");
 
-    // 1. Primary cluster pinned above scroll: Chief of Staff + Attention Inbox (WUI-P1-05)
+    // 1. Pinned Top Navigation above scroll: Chief of Staff + Attention Inbox + Filter Bar
     out.push_str(r#"<div class="eps-sidebar-primary">"#);
-    render_user_agent_card(state, out);
-    render_inbox_shortcut(state, out);
+    render_user_agent_card(state, tree, out);
+    render_inbox_shortcut(state, tree, out);
     if !ob.onboarding_complete {
         let _ = write!(
             out,
@@ -81,14 +83,24 @@ pub(crate) fn render_sidebar_with_onboarding(
             ob.completed_steps, ob.total_steps
         );
     }
+    render_sidebar_filter_bar(tree, out);
     out.push_str("</div>");
 
-    // Scrollable navigation body (keyboard-scrollable via tabindex="0", WUI-P1-19)
+    // Scrollable navigation body (keyboard-scrollable via tabindex="0")
     out.push_str(r#"<div class="eps-sidebar-scroll" data-scroll-key="sidebar" tabindex="0">"#);
 
-    // 2. Projects with human names, subtle presence, clean budgets, and nested swarms (SwarmKey, #83)
-    let mut rendered_swarm_keys: BTreeSet<SwarmKey> = BTreeSet::new();
-    if !state.projects.is_empty() {
+    let has_query = !tree.sidebar_query.trim().is_empty();
+    let show_all_projects = tree.filter_mode == SidebarFilterMode::All || has_query;
+
+    // 2. Project-First Hierarchical Tree (Active Projects or All Projects)
+    let primary_projects: &[SidebarProjectGroup] = if show_all_projects {
+        &tree.projects
+    } else {
+        &tree.active_projects
+    };
+
+    let has_any_projects = !tree.projects.is_empty();
+    if has_any_projects || !primary_projects.is_empty() {
         out.push_str(r#"<section class="eps-sidebar-section eps-projects">"#);
         let _ = write!(
             out,
@@ -96,19 +108,23 @@ pub(crate) fn render_sidebar_with_onboarding(
             icons::REFRESH,
             icons::PLUS
         );
-        for proj in &state.projects {
-            render_project_block(state, proj, &mut rendered_swarm_keys, out);
+        if primary_projects.is_empty() && !has_query && tree.idle_projects_count > 0 {
+            out.push_str(r#"<div class="eps-sidebar-quiet-note">No active projects</div>"#);
+        } else {
+            out.push_str(r#"<div class="eps-project-tree">"#);
+            for proj in primary_projects {
+                render_project_group(state, proj, out);
+            }
+            out.push_str("</div>");
         }
         out.push_str("</section>");
     }
 
-    // 3. Standalone Swarms (or empty Swarm-first entry point when no projects exist)
-    let standalone_swarms: Vec<_> = state
-        .swarms
-        .iter()
-        .filter(|sw| !rendered_swarm_keys.contains(&sw.key()))
-        .collect();
-    if !standalone_swarms.is_empty() || state.projects.is_empty() {
+    // 3. Standalone Swarms (unassigned to any project) — only render when non-empty
+    //    (or as a minimal entry point when zero projects exist and no filter query is active).
+    let show_empty_swarms_entry =
+        !has_any_projects && tree.standalone_swarms.is_empty() && !has_query;
+    if !tree.standalone_swarms.is_empty() || show_empty_swarms_entry {
         out.push_str(r#"<section class="eps-sidebar-section eps-swarms-nav">"#);
         let _ = write!(
             out,
@@ -116,32 +132,56 @@ pub(crate) fn render_sidebar_with_onboarding(
             icons::REFRESH,
             icons::PLUS
         );
-        if standalone_swarms.is_empty() {
+        if tree.standalone_swarms.is_empty() {
             out.push_str(r#"<div class="eps-sidebar-empty">No active swarms yet.</div>"#);
         } else {
-            for sw in standalone_swarms {
-                render_sidebar_swarm_group(state, sw, out);
+            for sw in &tree.standalone_active_swarms {
+                render_sidebar_swarm_node(state, sw, out);
+            }
+            for sw in &tree.standalone_idle_swarms {
+                render_sidebar_swarm_node(state, sw, out);
             }
         }
         out.push_str("</section>");
     }
 
-    // 4. Solo Sessions (secondary section with subtle Promote action)
-    render_solo_sessions_section(state, out);
+    // 4. Unassigned Solo Sessions (and folded reflections) — only render when non-empty.
+    if !tree.solo_sessions.is_empty() || !tree.reflection_sessions.is_empty() {
+        render_solo_sessions_section(state, tree, out);
+    }
 
-    // 5. Quiet Devices strip (human node labels only, zero protocol jargon)
+    // 5. Collapsible "Idle Projects (N)" Drawer (zero empty-project clutter!)
+    if tree.filter_mode == SidebarFilterMode::Active && tree.idle_projects_count > 0 && !has_query {
+        render_idle_projects_drawer(state, tree, out);
+    }
+
+    // Calm empty search result feedback
+    if has_query
+        && tree.projects.is_empty()
+        && tree.standalone_swarms.is_empty()
+        && tree.solo_sessions.is_empty()
+        && tree.reflection_sessions.is_empty()
+    {
+        let _ = write!(
+            out,
+            r#"<div class="eps-sidebar-empty">No matches for “{}”</div>"#,
+            escape_html(tree.sidebar_query.trim())
+        );
+    }
+
+    // 6. Quiet Devices strip (ultra-compact human node labels)
     render_devices_strip(state, out);
 
     out.push_str("</div>");
 
-    // 6. Quiet Sidebar Footer: Status Pill (On-Demand Diagnostics) + Mobile Pair + Light/Dark Toggle
+    // 7. Quiet Sidebar Footer: Status Pill (On-Demand Diagnostics) + Mobile Pair + Light/Dark Toggle
     render_sidebar_footer(state, out);
 
     out.push_str("</aside>");
 }
 
-fn render_user_agent_card(state: &WebUiState, out: &mut String) {
-    let (active_cls, presence_cls, subtitle) = if let Some(ua) = &state.user_agent {
+fn render_user_agent_card(state: &WebUiState, tree: &SidebarTreeView, out: &mut String) {
+    let (active_cls, subtitle) = if let Some(ua) = &tree.user_agent {
         let is_active = state.active_view == WebView::Transcript
             && state.active_session_id.as_ref() == Some(&ua.session_id);
         let placement_raw = match &ua.placement {
@@ -150,92 +190,233 @@ fn render_user_agent_card(state: &WebUiState, out: &mut String) {
         let placement = sanitize_human_label(placement_raw, "Personal device");
         (
             if is_active { " is-active" } else { "" },
-            "is-online",
             format!("User Agent · {placement}"),
         )
     } else {
-        (
-            "",
-            "is-offline",
-            "User Agent · Personal assistant".to_owned(),
-        )
+        ("", "User Agent · Personal assistant".to_owned())
     };
     let esc_sub = escape_html(&subtitle);
+    let busy_cls = if tree.chief_of_staff_active {
+        " is-busy"
+    } else {
+        ""
+    };
     let _ = write!(
         out,
-        r#"<div class="eps-ua-wrap"><button type="button" class="eps-ua-card{active_cls}" data-action="open-user-agent" title="Chief of Staff — {esc_sub}"><span class="eps-ua-icon">{}</span><span class="eps-nav-item-text"><span class="eps-nav-title" title="Chief of Staff">Chief of Staff</span><span class="eps-nav-sub" title="{esc_sub}">{esc_sub}</span></span><span class="eps-presence-dot {presence_cls}" aria-hidden="true"></span></button></div>"#,
+        r#"<div class="eps-ua-wrap"><button type="button" class="eps-ua-card{active_cls}{busy_cls}" data-action="open-user-agent" title="Chief of Staff — {esc_sub}"><span class="eps-ua-icon">{}</span><span class="eps-nav-item-text"><span class="eps-nav-title" title="Chief of Staff">Chief of Staff</span><span class="eps-nav-sub" title="{esc_sub}">{esc_sub}</span></span>"#,
         icons::SPARKLE,
     );
+    if tree.chief_of_staff_active {
+        out.push_str(
+            r#"<span class="eps-live-pulse" title="Chief of Staff is working" aria-hidden="true"></span>"#,
+        );
+    }
+    out.push_str("</button></div>");
 }
 
-fn render_inbox_shortcut(state: &WebUiState, out: &mut String) {
-    let pending = state.inbox_pending_count;
+fn render_inbox_shortcut(state: &WebUiState, tree: &SidebarTreeView, out: &mut String) {
+    let pending = tree.inbox_badge_count;
     let is_active = state.active_view == WebView::Inbox;
     let active_cls = if is_active { " is-active" } else { "" };
     let pending_cls = if pending > 0 { " has-pending" } else { "" };
-    let badge_cls = if pending > 0 {
-        "eps-inbox-badge is-amber eps-tabular"
+    let title = if pending > 0 {
+        format!("Attention Inbox ({pending} pending)")
     } else {
-        "eps-inbox-badge eps-tabular"
+        "Attention Inbox".to_owned()
     };
     let _ = write!(
         out,
-        r#"<div class="eps-inbox-shortcut-wrap"><button type="button" class="eps-inbox-shortcut{active_cls}{pending_cls}" data-action="open-inbox" title="Attention Inbox ({pending} pending)"><span class="eps-inbox-ico">{}</span><span class="eps-nav-title" title="Attention Inbox">Attention Inbox</span><span class="{badge_cls}">{pending}</span></button></div>"#,
+        r#"<div class="eps-inbox-shortcut-wrap"><button type="button" class="eps-inbox-shortcut{active_cls}{pending_cls}" data-action="open-inbox" title="{}"><span class="eps-inbox-ico">{}</span><span class="eps-nav-title" title="Attention Inbox">Attention Inbox</span>"#,
+        escape_html(&title),
         icons::INBOX
     );
-}
-
-fn render_project_block(
-    state: &WebUiState,
-    proj: &ProjectRecord,
-    rendered_swarm_keys: &mut BTreeSet<SwarmKey>,
-    out: &mut String,
-) {
-    // Collect swarms belonging to this project first so we can derive a calm presence dot.
-    let mut project_swarms = Vec::new();
-    for sw in &state.swarms {
-        let sw_key = sw.key();
-        let matches_proj = sw.project.as_ref() == Some(&proj.slug)
-            || state
-                .swarm_rosters
-                .get(&sw_key)
-                .and_then(|r| r.project.as_ref())
-                == Some(&proj.slug);
-        if matches_proj {
-            project_swarms.push(sw);
-        }
-    }
-
-    let presence_cls = project_presence_class(state, &project_swarms);
-    out.push_str(r#"<div class="eps-project-card">"#);
-    out.push_str(r#"<div class="eps-project-head">"#);
-    let esc_proj_title = escape_html(&proj.title);
-    let _ = write!(
-        out,
-        r#"<span class="eps-project-name">{}<span class="eps-project-title" title="{esc_proj_title}">{esc_proj_title}</span></span>"#,
-        icons::FOLDER,
-    );
-    if let Some(dot_tone) = presence_cls {
+    if pending > 0 {
         let _ = write!(
             out,
-            r#"<span class="eps-presence-dot {dot_tone}" aria-hidden="true"></span>"#
+            r#"<span class="eps-inbox-badge is-amber eps-tabular">{pending}</span>"#
+        );
+    }
+    out.push_str("</button></div>");
+}
+
+fn render_sidebar_filter_bar(tree: &SidebarTreeView, out: &mut String) {
+    let query_esc = escape_html(&tree.sidebar_query);
+    let active_selected = tree.filter_mode == SidebarFilterMode::Active;
+    let active_cls = if active_selected { " is-selected" } else { "" };
+    let all_cls = if !active_selected { " is-selected" } else { "" };
+    let active_pressed = if active_selected { "true" } else { "false" };
+    let all_pressed = if !active_selected { "true" } else { "false" };
+
+    out.push_str(r#"<div class="eps-sidebar-filterbar">"#);
+    let _ = write!(
+        out,
+        r#"<div class="eps-sidebar-search-wrap"><span class="eps-sidebar-search-ico" aria-hidden="true">{}</span><input type="search" class="eps-sidebar-search" data-action="sidebar-query" value="{query_esc}" placeholder="Filter…" aria-label="Filter projects, swarms, and agents" autocomplete="off" />"#,
+        icons::SEARCH
+    );
+    if !tree.sidebar_query.is_empty() {
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-sidebar-search-clear" data-action="clear-sidebar-query" title="Clear filter" aria-label="Clear filter">{}</button>"#,
+            icons::CLOSE
         );
     }
     out.push_str("</div>");
 
-    let cross_budget = state.cross_node_budget(&proj.slug);
-    if let Some(budget) = &proj.token_budget {
-        render_token_budget_bar(budget, cross_budget, out);
-    } else if let Some(cb) = cross_budget {
-        render_cross_node_budget_summary(cb, out);
-    }
+    let _ = write!(
+        out,
+        r#"<div class="eps-segmented" role="group" aria-label="Sidebar project filter"><button type="button" class="eps-seg-btn{active_cls}" data-action="set-sidebar-filter" data-mode="active" aria-pressed="{active_pressed}">Active</button><button type="button" class="eps-seg-btn{all_cls}" data-action="set-sidebar-filter" data-mode="all" aria-pressed="{all_pressed}">All</button></div>"#
+    );
+    out.push_str("</div>");
+}
 
-    if !project_swarms.is_empty() {
-        out.push_str(r#"<div class="eps-project-swarms">"#);
-        for sw in project_swarms {
-            rendered_swarm_keys.insert(sw.key());
-            render_sidebar_swarm_group(state, sw, out);
+fn render_idle_projects_drawer(state: &WebUiState, tree: &SidebarTreeView, out: &mut String) {
+    let expanded = tree.show_idle_projects;
+    let expanded_attr = if expanded { "true" } else { "false" };
+    let chevron = if expanded {
+        icons::CHEVRON_DOWN
+    } else {
+        icons::CHEVRON_RIGHT
+    };
+    out.push_str(r#"<section class="eps-sidebar-section eps-idle-projects-section">"#);
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-idle-drawer-toggle" data-action="toggle-idle-projects" aria-expanded="{expanded_attr}"><span class="eps-idle-drawer-chevron" aria-hidden="true">{chevron}</span><span class="eps-idle-drawer-label">Idle Projects ({})</span></button>"#,
+        tree.idle_projects_count
+    );
+    if expanded && !tree.idle_projects.is_empty() {
+        out.push_str(r#"<div class="eps-project-tree eps-idle-projects-list">"#);
+        for proj in &tree.idle_projects {
+            render_project_group(state, proj, out);
         }
+        out.push_str("</div>");
+    }
+    out.push_str("</section>");
+}
+
+fn render_project_group(state: &WebUiState, proj: &SidebarProjectGroup, out: &mut String) {
+    let slug_esc = escape_html(proj.slug.as_str());
+    let name_esc = escape_html(&proj.name);
+    let idle_cls = if proj.is_idle { " is-idle" } else { "" };
+    let collapsed_cls = if proj.collapsed { " is-collapsed" } else { "" };
+    let expanded_attr = if proj.collapsed { "false" } else { "true" };
+    let chevron = if proj.collapsed {
+        icons::CHEVRON_RIGHT
+    } else {
+        icons::CHEVRON_DOWN
+    };
+    let head_title = if proj.repo_path.trim().is_empty() {
+        proj.name.clone()
+    } else {
+        format!("{} · {}", proj.name, proj.repo_path)
+    };
+    let head_title_esc = escape_html(&head_title);
+
+    let _ = write!(
+        out,
+        r#"<div class="eps-project-group{idle_cls}{collapsed_cls}" data-project-slug="{slug_esc}">"#
+    );
+
+    // Project Header Row
+    out.push_str(r#"<div class="eps-project-head">"#);
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-project-toggle" data-action="toggle-project-group" data-project-slug="{slug_esc}" aria-expanded="{expanded_attr}" title="{head_title_esc}"><span class="eps-project-chevron" aria-hidden="true">{chevron}</span><span class="eps-project-folder" aria-hidden="true">{}</span><span class="eps-project-title">{name_esc}</span></button>"#,
+        icons::FOLDER
+    );
+
+    out.push_str(r#"<div class="eps-project-head-right">"#);
+    if let Some(host) = &proj.host_label {
+        let lbl = sanitize_human_label(host, "remote");
+        let esc_lbl = escape_html(&lbl);
+        let _ = write!(
+            out,
+            r#"<span class="eps-node-pill" title="Hosted on {esc_lbl}">{esc_lbl}</span>"#
+        );
+    }
+    if proj.active_agent_count > 0 {
+        let _ = write!(
+            out,
+            r#"<span class="eps-active-pill eps-tabular" title="{} active · {} total">{} active</span>"#,
+            proj.active_agent_count, proj.total_agent_count, proj.active_agent_count
+        );
+    }
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-project-add-btn" data-action="open-modal" data-modal="new_swarm" title="Start new swarm in {name_esc}" aria-label="Start new swarm in {name_esc}">{}</button>"#,
+        icons::PLUS
+    );
+    out.push_str("</div></div>");
+
+    // Expanded Project Body (with clean CSS vertical guide rail)
+    if !proj.collapsed {
+        out.push_str(r#"<div class="eps-project-body">"#);
+
+        // Token budget telemetry (when local ProjectRecord or cross-node budget is present)
+        let local_budget = state
+            .projects
+            .iter()
+            .find(|p| p.slug == proj.slug)
+            .and_then(|p| p.token_budget.as_ref());
+        if let Some(budget) = local_budget {
+            render_token_budget_bar(budget, proj.cross_node_budget.as_ref(), out);
+        } else if let Some(cb) = &proj.cross_node_budget {
+            render_cross_node_budget_summary(cb, out);
+        }
+
+        // Active Swarms
+        if !proj.active_swarms.is_empty() {
+            out.push_str(r#"<div class="eps-project-swarms">"#);
+            for sw in &proj.active_swarms {
+                render_sidebar_swarm_node(state, sw, out);
+            }
+            out.push_str("</div>");
+        }
+
+        // Direct Project Sessions / Threads (Codex-App-style threads under Workspace)
+        if !proj.sessions.is_empty() {
+            out.push_str(r#"<ul class="eps-nav-list eps-project-sessions">"#);
+            for s in &proj.sessions {
+                render_project_session_row(state, s, out);
+            }
+            out.push_str("</ul>");
+        }
+
+        // Completed / Idle Swarms Disclosure
+        if proj.idle_swarm_count > 0 && !proj.idle_swarms.is_empty() {
+            let idle_expanded = if proj.show_idle_swarms {
+                "true"
+            } else {
+                "false"
+            };
+            let idle_chev = if proj.show_idle_swarms {
+                icons::CHEVRON_DOWN
+            } else {
+                icons::CHEVRON_RIGHT
+            };
+            let noun = if proj.idle_swarm_count == 1 {
+                "completed swarm"
+            } else {
+                "completed swarms"
+            };
+            let _ = write!(
+                out,
+                r#"<div class="eps-idle-swarms-wrap"><button type="button" class="eps-idle-swarms-toggle" data-action="toggle-project-idle-swarms" data-project-slug="{slug_esc}" aria-expanded="{idle_expanded}"><span class="eps-idle-swarms-chevron" aria-hidden="true">{idle_chev}</span><span class="eps-tabular">{} {noun}</span></button>"#,
+                proj.idle_swarm_count
+            );
+            if proj.show_idle_swarms && !proj.idle_swarms.is_empty() {
+                out.push_str(r#"<div class="eps-idle-swarms-list">"#);
+                for sw in &proj.idle_swarms {
+                    render_sidebar_swarm_node(state, sw, out);
+                }
+                out.push_str("</div>");
+            }
+            out.push_str("</div>");
+        }
+
+        if proj.active_swarms.is_empty() && proj.sessions.is_empty() && proj.idle_swarm_count == 0 {
+            out.push_str(r#"<div class="eps-project-empty">No threads or swarms yet</div>"#);
+        }
+
         out.push_str("</div>");
     }
 
@@ -337,8 +518,8 @@ fn render_cross_node_budget_summary(cb: &CrossNodeBudgetSummary, out: &mut Strin
     }
 }
 
-fn render_sidebar_swarm_group(state: &WebUiState, sw: &WebSwarmSummary, out: &mut String) {
-    let sw_key = sw.key();
+fn render_sidebar_swarm_node(state: &WebUiState, sw: &SidebarSwarmNode, out: &mut String) {
+    let sw_key = &sw.key;
     let sid = escape_html(sw.swarm_id.as_str());
     let host_peer_attr = sw
         .host_peer
@@ -346,79 +527,58 @@ fn render_sidebar_swarm_group(state: &WebUiState, sw: &WebSwarmSummary, out: &mu
         .filter(|p| state.is_remote_peer(p))
         .map(|p| format!(r#" data-host-peer="{}""#, escape_html(p.as_str())))
         .unwrap_or_default();
-    let collapsed = state.collapsed_swarms.contains(&sw_key);
-    let expanded_attr = if collapsed { "false" } else { "true" };
-    let unread = state.swarm_unread_mentions_for_key(&sw_key);
-    let display_title = if sw.title.is_empty() {
-        sw.swarm_id.as_str()
+    let expanded_attr = if sw.collapsed { "false" } else { "true" };
+    let esc_title = escape_html(&sw.title);
+
+    let swarm_dot = if sw.working_count > 0 {
+        "is-working"
+    } else if sw.waiting_count > 0 {
+        "is-warn"
     } else {
-        sw.title.as_str()
+        "is-offline"
     };
-    let esc_title = escape_html(display_title);
-    let swarm_dot = swarm_presence_class(state, &sw_key);
 
-    let roster_opt = state.swarm_rosters.get(&sw_key).or_else(|| {
-        state
-            .swarm_roster
-            .as_ref()
-            .filter(|_| state.active_swarm_key().as_ref() == Some(&sw_key))
-    });
-
-    // Compute visible worker rows up front so we guarantee strictly one `.is-active` highlight (WUI-P1-01).
+    // Guarantee strictly one `.is-active` highlight across the sidebar.
     let worker_view_allows_active = state.active_view == WebView::Transcript
         || (state.active_view == WebView::Swarm && state.swarm_tab == SwarmTab::Chat);
     let active_peer_matches =
         state.remote_session_view.as_ref().map(|r| &r.peer_id) == sw_key.host_peer.as_ref();
-    let show_retired = state.show_retired_workers.contains(&sw_key);
-
-    let rows = if !collapsed {
-        roster_opt
-            .map(|r| state.build_swarm_tree_rows_for(r))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let (active_rows, retired_rows) = state.partition_swarm_tree_rows(&rows);
-    let visible_rows: Vec<&_> = if show_retired {
-        rows.iter().collect()
-    } else {
-        active_rows
-    };
-    let has_visible_active_worker = worker_view_allows_active
+    let has_visible_active_worker = !sw.collapsed
+        && worker_view_allows_active
         && active_peer_matches
-        && visible_rows
+        && sw
+            .visible_rows
             .iter()
             .any(|row| state.active_session_id.as_ref() == Some(&row.session_id));
 
     let is_head_active = state.active_view == WebView::Swarm
-        && state.active_swarm_key().as_ref() == Some(&sw_key)
+        && state.active_swarm_key().as_ref() == Some(sw_key)
         && !(state.swarm_tab == SwarmTab::Chat && has_visible_active_worker);
     let active_cls = if is_head_active { " is-active" } else { "" };
+    let idle_swarm_cls = if !sw.is_active { " is-idle" } else { "" };
 
-    // Unified active count (Working | Waiting) with active/retired tooltip (WUI-P1-02).
-    let (count_display, count_title) = if let Some(roster) = roster_opt {
-        let active_count = state.swarm_active_member_count(&sw_key);
-        let retired_count = roster.members.len().saturating_sub(active_count);
-        (
-            active_count,
-            format!("{active_count} active · {retired_count} retired"),
-        )
+    let count_title = format!(
+        "{} active · {} retired",
+        sw.active_member_count, sw.retired_count
+    );
+    let count_text = if sw.total_member_count > 0 {
+        format!("{}/{}", sw.active_member_count, sw.total_member_count)
     } else {
-        (sw.member_count, format!("{} members", sw.member_count))
+        "0".to_owned()
     };
 
-    out.push_str(r#"<div class="eps-swarm-group">"#);
+    let _ = write!(out, r#"<div class="eps-swarm-group{idle_swarm_cls}">"#);
     let _ = write!(
         out,
         r#"<div class="eps-swarm-group-head{active_cls}"><button type="button" class="eps-icon-btn eps-icon-btn-xs eps-swarm-chevron" data-action="toggle-swarm-group" data-swarm-id="{sid}"{host_peer_attr} aria-expanded="{expanded_attr}" aria-label="Toggle swarm {esc_title}">{}</button><button type="button" class="eps-swarm-group-btn" data-action="open-swarm" data-swarm-id="{sid}"{host_peer_attr} title="{esc_title}"><span class="eps-presence-dot {swarm_dot}" aria-hidden="true"></span><span class="eps-nav-title" title="{esc_title}">{esc_title}</span></button>"#,
-        if collapsed {
+        if sw.collapsed {
             icons::CHEVRON_RIGHT
         } else {
             icons::CHEVRON_DOWN
         },
     );
-    if let Some(peer) = sw.host_peer.as_ref().filter(|p| state.is_remote_peer(p)) {
-        let label = sanitize_human_label(&state.peer_label(peer), "remote");
+    if let Some(host_lbl) = &sw.host_label {
+        let label = sanitize_human_label(host_lbl, "remote");
         let esc_label = escape_html(&label);
         let _ = write!(
             out,
@@ -427,81 +587,206 @@ fn render_sidebar_swarm_group(state: &WebUiState, sw: &WebSwarmSummary, out: &mu
     }
     let _ = write!(
         out,
-        r#"<span class="eps-count-subtle eps-tabular" title="{}">{count_display}</span>"#,
+        r#"<span class="eps-count-subtle eps-tabular" title="{}">{count_text}</span>"#,
         escape_html(&count_title)
     );
-    if unread > 0 {
+    if sw.unread_mentions > 0 {
         let _ = write!(
             out,
-            r#"<span class="eps-unread-badge eps-tabular" title="Unread mentions">@{unread}</span>"#
+            r#"<span class="eps-unread-badge eps-tabular" title="Unread mentions">@{}</span>"#,
+            sw.unread_mentions
         );
     }
     out.push_str("</div>");
 
-    if !collapsed && !rows.is_empty() {
-        if !visible_rows.is_empty() {
-            out.push_str(r#"<ul class="eps-agent-tree">"#);
-            for row in visible_rows {
-                let mname = escape_html(&row.name);
-                let is_live = worker_view_allows_active
-                    && active_peer_matches
-                    && state.active_session_id.as_ref() == Some(&row.session_id);
-                let row_active = if is_live { " is-active" } else { "" };
-                let retired_cls = if matches!(row.state, MemberState::Stopped | MemberState::Killed)
-                {
-                    " is-retired"
-                } else {
-                    ""
-                };
-                let dot_cls = member_dot_class(row.state);
-                let m_unread = state.worker_unread_mentions_for_key(&sw_key, &row.name);
-                let clamped_depth = row.depth.min(4);
-                let _ = write!(
+    if !sw.collapsed {
+        if !sw.visible_rows.is_empty() {
+            out.push_str(r#"<ul class="eps-agent-tree" role="tree">"#);
+            for row in &sw.visible_rows {
+                render_sidebar_agent_tree_row(
+                    state,
+                    sw,
+                    row,
+                    &sid,
+                    &host_peer_attr,
+                    worker_view_allows_active && active_peer_matches,
                     out,
-                    r#"<li><button type="button" class="eps-agent-node{row_active}{retired_cls}" data-depth="{clamped_depth}" data-action="jump-worker" data-swarm-id="{sid}"{host_peer_attr} data-member="{mname}" title="{mname} ({})"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-agent-name" title="{mname}">{mname}</span>"#,
-                    member_state_label(row.state)
                 );
-                if let Some(peer) = &row.host_peer
-                    && state.is_remote_peer(peer)
-                {
-                    let label = sanitize_human_label(&state.peer_label(peer), "remote");
-                    let esc_label = escape_html(&label);
-                    let _ = write!(
-                        out,
-                        r#"<span class="eps-node-pill" title="Running on {esc_label}">{esc_label}</span>"#
-                    );
-                }
-                if m_unread > 0 {
-                    let _ = write!(
-                        out,
-                        r#"<span class="eps-unread-badge eps-tabular">@{m_unread}</span>"#
-                    );
-                }
-                out.push_str("</button></li>");
             }
             out.push_str("</ul>");
         }
-        if !retired_rows.is_empty() {
-            let retired_count = retired_rows.len();
-            let verb = if show_retired { "Hide" } else { "Show" };
-            let retired_expanded = if show_retired { "true" } else { "false" };
+
+        if sw.hidden_retired_count > 0 || (sw.show_retired_workers && sw.retired_count > 0) {
+            let (verb, count, retired_expanded) = if sw.show_retired_workers {
+                ("Hide", sw.retired_count, "true")
+            } else {
+                ("Show", sw.hidden_retired_count, "false")
+            };
             let _ = write!(
                 out,
-                r#"<div class="eps-retired-toggle-wrap"><button type="button" class="eps-retired-toggle eps-tabular" data-action="toggle-retired-workers" data-swarm-id="{sid}"{host_peer_attr} aria-expanded="{retired_expanded}">{verb} {retired_count} retired</button></div>"#
+                r#"<div class="eps-retired-toggle-wrap"><button type="button" class="eps-retired-toggle eps-tabular" data-action="toggle-retired-workers" data-swarm-id="{sid}"{host_peer_attr} aria-expanded="{retired_expanded}">{verb} {count} retired</button></div>"#
             );
         }
     }
     out.push_str("</div>");
 }
 
-use epsilon_ui_model::{is_reflection_session, sanitize_human_label};
-
-fn session_activity_rank(state: SessionState) -> u8 {
-    match state {
-        SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting => 0,
-        SessionState::Waiting => 1,
-        SessionState::Idle => 2,
+fn compact_role_tag(role_label: &str) -> (&'static str, &'static str) {
+    match role_label.to_ascii_lowercase().as_str() {
+        "coordinator" => ("Coord", "coordinator"),
+        "director" => ("Dir", "director"),
+        _ => ("", "worker"),
     }
+}
+
+fn render_sidebar_agent_tree_row(
+    state: &WebUiState,
+    _sw: &SidebarSwarmNode,
+    row: &SwarmTreeRow,
+    sid_esc: &str,
+    host_peer_attr: &str,
+    can_be_active: bool,
+    out: &mut String,
+) {
+    let mname = escape_html(&row.name);
+    let is_live = can_be_active && state.active_session_id.as_ref() == Some(&row.session_id);
+    let row_active = if is_live { " is-active" } else { "" };
+    let retired_cls =
+        if row.is_retired || matches!(row.state, MemberState::Stopped | MemberState::Killed) {
+            " is-retired"
+        } else {
+            ""
+        };
+    let dot_cls = member_dot_class(row.state);
+    let state_lbl = member_state_label(row.state);
+    let clamped_depth = row.depth.min(5);
+    let role_title = if row.role_label.trim().is_empty() {
+        state_lbl.to_owned()
+    } else {
+        format!("{} · {state_lbl}", row.role_label)
+    };
+    let esc_role_title = escape_html(&role_title);
+
+    out.push_str(r#"<li class="eps-agent-tree-item" role="treeitem">"#);
+    let _ = write!(
+        out,
+        r#"<div class="eps-agent-row{retired_cls}" data-depth="{clamped_depth}">"#
+    );
+
+    // Crisp CSS tree-rail connectors from canonical L5 `ancestor_continuations` + `is_last_sibling`
+    render_tree_guides(row, out);
+
+    // Optional collapse chevron for parent nodes
+    if row.has_children {
+        let chev_expanded = if row.is_collapsed { "false" } else { "true" };
+        let chev_ico = if row.is_collapsed {
+            icons::CHEVRON_RIGHT
+        } else {
+            icons::CHEVRON_DOWN
+        };
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-tree-chevron" data-action="toggle-swarm-tree-node" data-swarm-id="{sid_esc}"{host_peer_attr} data-member="{mname}" aria-expanded="{chev_expanded}" aria-label="Toggle {mname} children">{chev_ico}</button>"#
+        );
+    }
+
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-agent-node{row_active}{retired_cls}" data-depth="{clamped_depth}" data-action="jump-worker" data-swarm-id="{sid_esc}"{host_peer_attr} data-member="{mname}" title="{mname} ({esc_role_title})"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-agent-name" title="{mname}">{mname}</span>"#
+    );
+
+    let (role_short, role_slug) = compact_role_tag(&row.role_label);
+    if !role_short.is_empty() {
+        let _ = write!(
+            out,
+            r#"<span class="eps-role-tag is-{role_slug}" title="{}">{role_short}</span>"#,
+            escape_html(&row.role_label)
+        );
+    }
+
+    if row.is_collapsed && row.total_descendant_count > 0 {
+        let _ = write!(
+            out,
+            r#"<span class="eps-desc-pill eps-tabular" title="{} hidden ({} active)">+{}</span>"#,
+            row.total_descendant_count, row.active_descendant_count, row.total_descendant_count
+        );
+    }
+
+    if let Some(peer) = &row.host_peer
+        && state.is_remote_peer(peer)
+    {
+        let label = sanitize_human_label(&state.peer_label(peer), "remote");
+        let esc_label = escape_html(&label);
+        let _ = write!(
+            out,
+            r#"<span class="eps-node-pill" title="Running on {esc_label}">{esc_label}</span>"#
+        );
+    }
+
+    if row.unread_mentions > 0 {
+        let _ = write!(
+            out,
+            r#"<span class="eps-unread-badge eps-tabular">@{}</span>"#,
+            row.unread_mentions
+        );
+    }
+
+    out.push_str("</button></div></li>");
+}
+
+fn render_project_session_row(state: &WebUiState, s: &WebSessionSummary, out: &mut String) {
+    let sid = escape_html(s.session_id.as_str());
+    let is_remote = s
+        .host_peer
+        .as_ref()
+        .is_some_and(|p| state.is_remote_peer(p));
+    let active_peer_matches =
+        state.remote_session_view.as_ref().map(|r| &r.peer_id) == s.host_peer.as_ref();
+    let is_active = state.active_view == WebView::Transcript
+        && active_peer_matches
+        && state.active_session_id.as_ref() == Some(&s.session_id);
+    let active = if is_active { " is-active" } else { "" };
+    let title = s.title.as_deref().unwrap_or(s.session_id.as_str());
+    let esc_title = escape_html(title);
+    let dot_cls = session_dot_class(s.state);
+
+    let ts_html = state
+        .session_meta
+        .as_ref()
+        .filter(|m| m.session_id == s.session_id)
+        .and_then(|m| format_concise_time(m.created_at_ms))
+        .map(|(iso, short)| {
+            format!(
+                r#"<time class="eps-ts" datetime="{}" title="{}">{}</time>"#,
+                escape_html(&iso),
+                escape_html(&iso),
+                escape_html(&short)
+            )
+        })
+        .unwrap_or_default();
+
+    out.push_str(r#"<li class="eps-session-li eps-thread-li">"#);
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-nav-item eps-thread-row{active}" data-action="open-session" data-session-id="{sid}" title="{esc_title}"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-title" title="{esc_title}">{esc_title}</span>"#
+    );
+    if is_remote && let Some(peer) = &s.host_peer {
+        let label = sanitize_human_label(&state.peer_label(peer), "remote");
+        let esc_label = escape_html(&label);
+        let _ = write!(
+            out,
+            r#"<span class="eps-node-pill" title="Hosted on {esc_label}">{esc_label}</span>"#
+        );
+    }
+    let _ = write!(out, r#"{ts_html}</button>"#);
+    if !is_remote {
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-promote-btn" data-action="open-promote-modal" data-session-id="{sid}" title="Promote thread to a Swarm">{} Promote</button>"#,
+            icons::PROMOTE
+        );
+    }
+    out.push_str("</li>");
 }
 
 fn render_solo_session_row(
@@ -521,7 +806,6 @@ fn render_solo_session_row(
     let esc_sub = escape_html(&sub_path);
     let dot_cls = session_dot_class(s.state);
 
-    // Format concise timestamp when session metadata exposes `created_at_ms` (WUI-P1-15).
     let ts_html = state
         .session_meta
         .as_ref()
@@ -552,7 +836,7 @@ fn render_solo_session_row(
     out.push_str("</li>");
 }
 
-fn render_solo_sessions_section(state: &WebUiState, out: &mut String) {
+fn render_solo_sessions_section(state: &WebUiState, tree: &SidebarTreeView, out: &mut String) {
     out.push_str(r#"<section class="eps-sidebar-section eps-sessions">"#);
     let _ = write!(
         out,
@@ -561,50 +845,23 @@ fn render_solo_sessions_section(state: &WebUiState, out: &mut String) {
         icons::PLUS
     );
 
-    let mut human_solo: Vec<&WebSessionSummary> = Vec::new();
-    let mut reflection_sessions: Vec<&WebSessionSummary> = Vec::new();
-    for s in &state.sessions {
-        if s.swarm_id.is_some()
-            || state
-                .user_agent
-                .as_ref()
-                .is_some_and(|ua| ua.session_id == s.session_id)
-        {
-            continue;
-        }
-        if is_reflection_session(s) {
-            reflection_sessions.push(s);
-        } else {
-            human_solo.push(s);
-        }
-    }
-
-    // Sort human solo sessions with active sessions first and newest session IDs first (WUI-P0-08).
-    human_solo.sort_by(|a, b| {
-        session_activity_rank(a.state)
-            .cmp(&session_activity_rank(b.state))
-            .then_with(|| b.session_id.as_str().cmp(a.session_id.as_str()))
-    });
-    reflection_sessions.sort_by(|a, b| b.session_id.as_str().cmp(a.session_id.as_str()));
-
-    // Never fall back to dumping all swarm workers when 0 human solo sessions exist (WUI-P0-08).
-    if human_solo.is_empty() {
+    if tree.solo_sessions.is_empty() {
         out.push_str(r#"<div class="eps-sidebar-empty">No solo sessions</div>"#);
     } else {
         out.push_str(r#"<ul class="eps-nav-list eps-session-list">"#);
-        for s in human_solo {
+        for s in &tree.solo_sessions {
             render_solo_session_row(state, s, true, out);
         }
         out.push_str("</ul>");
     }
 
-    if !reflection_sessions.is_empty() {
-        let expanded = if state.show_reflections {
+    if !tree.reflection_sessions.is_empty() {
+        let expanded = if tree.show_reflections {
             "true"
         } else {
             "false"
         };
-        let chevron = if state.show_reflections {
+        let chevron = if tree.show_reflections {
             icons::CHEVRON_DOWN
         } else {
             icons::CHEVRON_RIGHT
@@ -612,12 +869,12 @@ fn render_solo_sessions_section(state: &WebUiState, out: &mut String) {
         let _ = write!(
             out,
             r#"<div class="eps-reflections-wrap"><button type="button" class="eps-reflections-toggle" data-action="toggle-reflections" aria-expanded="{expanded}"><span>Background reflections ({})</span>{chevron}</button>"#,
-            reflection_sessions.len()
+            tree.reflection_sessions.len()
         );
-        if state.show_reflections {
+        if tree.show_reflections {
             out.push_str(r#"<ul class="eps-nav-list eps-session-list eps-reflections-list">"#);
-            for s in reflection_sessions {
-                // Never expose Promote action on background self-reflect sessions (WUI-P1-04).
+            for s in &tree.reflection_sessions {
+                // Never expose Promote action on background self-reflect sessions.
                 render_solo_session_row(state, s, false, out);
             }
             out.push_str("</ul>");
@@ -761,51 +1018,19 @@ fn render_sidebar_footer(state: &WebUiState, out: &mut String) {
     out.push_str("</div></footer>");
 }
 
-fn swarm_presence_class(state: &WebUiState, sw_key: &SwarmKey) -> &'static str {
-    let Some(roster) = state.swarm_rosters.get(sw_key) else {
-        return "is-offline";
-    };
-    let mut has_waiting = false;
-    for member in roster.members.values() {
-        match member.state {
-            MemberState::Working => return "is-online",
-            MemberState::Waiting => has_waiting = true,
-            MemberState::Stopped | MemberState::Killed => {}
-        }
-    }
-    if has_waiting { "is-warn" } else { "is-offline" }
-}
-
-fn project_presence_class(state: &WebUiState, swarms: &[&WebSwarmSummary]) -> Option<&'static str> {
-    if swarms.is_empty() {
-        return None;
-    }
-    let mut has_waiting = false;
-    for sw in swarms {
-        match swarm_presence_class(state, &sw.key()) {
-            "is-online" => return Some("is-online"),
-            "is-warn" => has_waiting = true,
-            _ => {}
-        }
-    }
-    if has_waiting {
-        Some("is-warn")
-    } else {
-        Some("is-offline")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use epsilon_proto::{
-        GatewayNodeSnapshot, ModelConfig, NodeCapabilities, PeerId, SessionId, SessionMeta,
-        SwarmId, SwarmMember, SwarmRoster, TransportPath, UserAgentRecord, WorkspaceMode,
+        GatewayNodeSnapshot, ModelConfig, NodeCapabilities, PeerId, ProjectRecord, ProjectSlug,
+        SessionId, SessionMeta, SessionState, SwarmId, SwarmMember, SwarmRoster, TransportPath,
+        UserAgentRecord, WorkspaceMode,
     };
 
     use super::*;
-    use crate::state::SwarmKey;
+    use crate::state::{SwarmKey, WebSwarmSummary};
+    use crate::transport::{PlaintextJsonCodec, QueueTransport, TransportKind, UiEvent};
 
     fn sample_member(name: &str, sid: &str, state: MemberState) -> SwarmMember {
         SwarmMember {
@@ -828,6 +1053,23 @@ mod tests {
         }
     }
 
+    fn sample_project(slug: &str, title: &str, repo_path: &str) -> ProjectRecord {
+        ProjectRecord {
+            slug: ProjectSlug::from(slug),
+            title: title.to_owned(),
+            repo_path: repo_path.to_owned(),
+            canonical_git_remote: None,
+            default_model: None,
+            token_budget: None,
+            mcp_config_path: None,
+            skills_paths: vec![],
+            reflection_policy: epsilon_proto::ReflectionPolicy::default(),
+            direnv_mode: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    }
+
     #[test]
     fn solo_sessions_fold_reflections_and_never_dump_swarm_workers() {
         let mut state = WebUiState::new();
@@ -841,6 +1083,8 @@ mod tests {
                 model: None,
                 swarm_id: Some(SwarmId::from("sw-1")),
                 agent_name: Some("worker-1".to_owned()),
+                project_key: None,
+                host_peer: None,
             },
             WebSessionSummary {
                 session_id: SessionId::from("refl_sess-abc"),
@@ -850,6 +1094,8 @@ mod tests {
                 model: None,
                 swarm_id: None,
                 agent_name: Some("self-reflect".to_owned()),
+                project_key: None,
+                host_peer: None,
             },
             WebSessionSummary {
                 session_id: SessionId::from("sess-refl-2"),
@@ -859,6 +1105,8 @@ mod tests {
                 model: None,
                 swarm_id: None,
                 agent_name: None,
+                project_key: None,
+                host_peer: None,
             },
         ];
 
@@ -951,6 +1199,8 @@ mod tests {
             model: None,
             swarm_id: None,
             agent_name: None,
+            project_key: None,
+            host_peer: None,
         });
         state.session_meta = Some(SessionMeta {
             session_id: SessionId::from("sess-solo-1"),
@@ -968,12 +1218,17 @@ mod tests {
         state.active_swarm_id = Some(sw_id);
         state.active_session_id = Some(SessionId::from("sess-cos"));
 
-        // 1. Inbox view: ONLY Attention Inbox is .is-active
+        // 1. Inbox view: ONLY Attention Inbox is .is-active; 0 inbox count hides badge pill
         state.active_view = WebView::Inbox;
         let mut html = String::new();
         render_sidebar(&state, &mut html);
+        assert!(!html.contains("style=\""));
         assert_eq!(html.matches(" is-active").count(), 1);
         assert!(html.contains(r#"class="eps-inbox-shortcut is-active""#));
+        assert!(
+            !html.contains("eps-inbox-badge"),
+            "inbox badge pill must be hidden when pending count is 0"
+        );
         // Primary cluster pinned ABOVE .eps-sidebar-scroll
         let primary_pos = html.find(r#"class="eps-sidebar-primary""#).unwrap();
         let scroll_pos = html.find(r#"class="eps-sidebar-scroll""#).unwrap();
@@ -981,8 +1236,8 @@ mod tests {
         assert!(
             html.contains(r#"class="eps-sidebar-scroll" data-scroll-key="sidebar" tabindex="0""#)
         );
-        // Unified active count (2 active, 3 retired)
-        assert!(html.contains(r#"title="2 active · 3 retired">2</span>"#));
+        // Unified active/total count (2 active, 3 retired)
+        assert!(html.contains(r#"title="2 active · 3 retired">2/5</span>"#));
         // ARIA expanded attributes on disclosure + retired toggle
         assert!(html.contains(r#"data-action="toggle-swarm-group""#));
         assert!(html.contains(r#"aria-expanded="true""#));
@@ -1013,6 +1268,158 @@ mod tests {
         assert!(html.contains(r#"class="eps-nav-item eps-session-row is-active""#));
         assert!(html.contains(r#"<time class="eps-ts""#));
         assert!(html.contains(r#"title="Human Solo""#));
+    }
+
+    #[test]
+    fn project_first_tree_folds_idle_projects_renders_css_rails_and_node_collapse() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
+        state
+            .projects
+            .push(sample_project("epsilon", "Epsilon Core", "/repo/epsilon"));
+        state
+            .projects
+            .push(sample_project("archive-1", "Dormant Lab", "/repo/dormant"));
+        state
+            .projects
+            .push(sample_project("archive-2", "Cold Repo", "/repo/cold"));
+
+        // Active swarm under `epsilon` with 3-level tree (coordinator -> director -> worker)
+        let sw_id = SwarmId::from("sw-craft");
+        state.swarms.push(WebSwarmSummary {
+            swarm_id: sw_id.clone(),
+            title: "UI Tree Craft".to_owned(),
+            member_count: 3,
+            project: Some(ProjectSlug::from("epsilon")),
+            host_peer: None,
+        });
+        let mut members = BTreeMap::new();
+        members.insert(
+            "coordinator".to_owned(),
+            sample_member("coordinator", "sess-c", MemberState::Working),
+        );
+        let mut director = sample_member("web-director", "sess-d", MemberState::Working);
+        director.parent = Some("coordinator".to_owned());
+        director.depth = 1;
+        members.insert("web-director".to_owned(), director);
+        let mut worker = sample_member("css-worker", "sess-w", MemberState::Waiting);
+        worker.parent = Some("web-director".to_owned());
+        worker.depth = 2;
+        members.insert("css-worker".to_owned(), worker);
+        state.swarm_rosters.insert(
+            SwarmKey::local(sw_id.clone()),
+            SwarmRoster {
+                swarm_id: sw_id.clone(),
+                title: "UI Tree Craft".to_owned(),
+                base_repo_path: "/repo/epsilon".to_owned(),
+                members,
+                created_at_ms: 1,
+                project: Some(ProjectSlug::from("epsilon")),
+                stall_timeout_ms: None,
+                archived: false,
+                archived_at_ms: None,
+            },
+        );
+
+        // Idle completed swarm under `epsilon`
+        let idle_sw = SwarmId::from("sw-done");
+        state.swarms.push(WebSwarmSummary {
+            swarm_id: idle_sw.clone(),
+            title: "Shipped Release".to_owned(),
+            member_count: 1,
+            project: Some(ProjectSlug::from("epsilon")),
+            host_peer: None,
+        });
+        let mut done_members = BTreeMap::new();
+        done_members.insert(
+            "old-coord".to_owned(),
+            sample_member("old-coord", "sess-old", MemberState::Stopped),
+        );
+        state.swarm_rosters.insert(
+            SwarmKey::local(idle_sw.clone()),
+            SwarmRoster {
+                swarm_id: idle_sw,
+                title: "Shipped Release".to_owned(),
+                base_repo_path: "/repo/epsilon".to_owned(),
+                members: done_members,
+                created_at_ms: 1,
+                project: Some(ProjectSlug::from("epsilon")),
+                stall_timeout_ms: None,
+                archived: false,
+                archived_at_ms: None,
+            },
+        );
+
+        // Direct project session under `epsilon`
+        state.sessions.push(WebSessionSummary {
+            session_id: SessionId::from("sess-thread-1"),
+            title: Some("Design polish thread".to_owned()),
+            workspace_path: "/repo/epsilon".to_owned(),
+            state: SessionState::Idle,
+            model: None,
+            swarm_id: None,
+            agent_name: None,
+            project_key: Some("epsilon".to_owned()),
+            host_peer: None,
+        });
+
+        // Default Active mode: active project expanded, idle projects folded in drawer!
+        let mut html = String::new();
+        render_sidebar(&state, &mut html);
+        assert!(!html.contains("style=\""));
+        assert!(html.contains("Epsilon Core"));
+        assert!(html.contains("3 active"));
+        assert!(html.contains("UI Tree Craft"));
+        assert!(html.contains("Design polish thread"));
+        assert!(html.contains(r#"data-action="toggle-project-idle-swarms""#));
+        assert!(html.contains("1 completed swarm"));
+        assert!(!html.contains("Shipped Release"));
+        // CSS tree-rail connectors rendered cleanly
+        assert!(html.contains("eps-tree-guides"));
+        assert!(html.contains("eps-tree-branch is-last"));
+        assert!(html.contains("eps-tree-rail is-blank"));
+        assert!(html.contains(r#"data-action="toggle-swarm-tree-node""#));
+        // Idle projects folded cleanly behind "Idle Projects (2)"
+        assert!(html.contains(r#"data-action="toggle-idle-projects" aria-expanded="false""#));
+        assert!(html.contains("Idle Projects (2)"));
+        assert!(!html.contains("Dormant Lab"));
+        assert!(!html.contains("Cold Repo"));
+
+        // Expanding idle projects drawer reveals dormant projects
+        state.handle_ui_event(UiEvent::ToggleIdleProjects, &mut transport);
+        html.clear();
+        render_sidebar(&state, &mut html);
+        assert!(html.contains(r#"data-action="toggle-idle-projects" aria-expanded="true""#));
+        assert!(html.contains("Dormant Lab"));
+        assert!(html.contains("Cold Repo"));
+
+        // Collapsing `web-director` node hides `css-worker` and renders `+1` pill
+        state.handle_ui_event(
+            UiEvent::ToggleSwarmTreeNode {
+                swarm_id: "sw-craft".to_owned(),
+                host_peer: None,
+                member_name: "web-director".to_owned(),
+            },
+            &mut transport,
+        );
+        html.clear();
+        render_sidebar(&state, &mut html);
+        assert!(html.contains("web-director"));
+        assert!(!html.contains("css-worker"));
+        assert!(html.contains(">+1</span>"));
+
+        // Sidebar query auto-finds dormant project & shows clear button
+        state.handle_ui_event(
+            UiEvent::SetSidebarQuery {
+                query: "Dormant".to_owned(),
+            },
+            &mut transport,
+        );
+        html.clear();
+        render_sidebar(&state, &mut html);
+        assert!(html.contains("Dormant Lab"));
+        assert!(html.contains(r#"data-action="clear-sidebar-query""#));
+        assert!(!html.contains("Epsilon Core"));
     }
 
     #[test]

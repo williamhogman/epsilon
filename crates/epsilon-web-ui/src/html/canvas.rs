@@ -6,7 +6,9 @@ use std::fmt::Write as _;
 
 use epsilon_proto::{MemberState, PromptMode, SessionState, TaskState};
 
-use epsilon_ui_model::{IuiBlockView, IuiTextSegment, IuiView, OnboardingView, split_iui_segments};
+use epsilon_ui_model::{
+    AgentsRosterView, IuiBlockView, IuiTextSegment, IuiView, OnboardingView, split_iui_segments,
+};
 #[cfg(test)]
 use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
 
@@ -240,13 +242,14 @@ pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
         SurfaceCapabilities::web(),
         &OnboardingState::default(),
     );
-    render_workspace_with_views(state, &iui, &ob, out);
+    render_workspace_with_views(state, &iui, &ob, None, out);
 }
 
 pub(crate) fn render_workspace_with_views(
     state: &WebUiState,
     iui: &IuiView,
     ob: &OnboardingView,
+    agents_roster: Option<&AgentsRosterView>,
     out: &mut String,
 ) {
     out.push_str(r#"<div class="eps-workspace-shell">"#);
@@ -264,7 +267,11 @@ pub(crate) fn render_workspace_with_views(
             swarm_inbox::render_swarm_board_canvas(state, out);
         }
         WebView::Swarm if state.swarm_tab == SwarmTab::Agents => {
-            swarm_inbox::render_swarm_agents_canvas(state, out);
+            if let Some(roster) = agents_roster {
+                swarm_inbox::render_swarm_agents_canvas_with_roster(state, roster, out);
+            } else {
+                swarm_inbox::render_swarm_agents_canvas(state, out);
+            }
         }
         _ => {
             // Scrollable single-column conversation stream
@@ -615,7 +622,7 @@ fn render_header(state: &WebUiState, out: &mut String) {
             (
                 SwarmTab::Agents,
                 "agents",
-                "Agents",
+                "Org Tree",
                 Some(active_agents),
                 false,
                 Some(agents_title.as_str()),
@@ -2280,7 +2287,7 @@ mod tests {
 
         // WUI-P1-02 & WUI-P1-19: Active agent count (2, not 4) + retired tooltip + roving tabindex.
         assert!(html.contains(r#"title="2 active · 2 retired""#));
-        assert!(html.contains(r#"data-tab="agents" title="2 active · 2 retired"><span>Agents</span><span class="eps-tab-count eps-tabular">2</span>"#));
+        assert!(html.contains(r#"data-tab="agents" title="2 active · 2 retired"><span>Org Tree</span><span class="eps-tab-count eps-tabular">2</span>"#));
         assert!(html.contains(r#"role="tab" aria-selected="true" tabindex="0" class="eps-swarm-tab is-active" data-action="switch-swarm-tab" data-tab="board""#));
         assert!(html.contains(r#"role="tab" aria-selected="false" tabindex="-1" class="eps-swarm-tab" data-action="switch-swarm-tab" data-tab="chat""#));
 

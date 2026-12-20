@@ -19,7 +19,8 @@ use epsilon_proto::{
     TransportPath,
 };
 use epsilon_ui_model::{
-    IuiView, OnboardingState, OnboardingView, SurfaceCapabilities, UiModel, derive_onboarding_view,
+    AgentsRosterView, IuiView, OnboardingState, OnboardingView, SidebarTreeView,
+    SurfaceCapabilities, SwarmTreeRow, UiModel, derive_onboarding_view,
 };
 
 use crate::commands::{PALETTE_MAX_ITEMS, build_palette_items, count_palette_matches};
@@ -30,12 +31,51 @@ use crate::transport::{ActiveModal, ConnectionStatus, SwarmTab, ThemeMode, WebVi
 
 pub use crate::markdown::escape_html;
 
+/// Project canonical L5 [`SidebarTreeView`] from a standalone [`WebUiState`] snapshot.
+pub(crate) fn sidebar_tree_from_state(state: &WebUiState) -> SidebarTreeView {
+    let mut model = UiModel::new(SurfaceCapabilities::web(), state.now_ms);
+    *model.state_mut() = state.clone();
+    model.sidebar_tree_view()
+}
+
+/// Project canonical L5 [`AgentsRosterView`] from a standalone [`WebUiState`] snapshot.
+pub(crate) fn agents_roster_from_state(state: &WebUiState) -> AgentsRosterView {
+    let mut model = UiModel::new(SurfaceCapabilities::web(), state.now_ms);
+    *model.state_mut() = state.clone();
+    model.agents_roster_view()
+}
+
+/// Render crisp CSP-clean CSS tree-rail connectors from canonical L5 [`SwarmTreeRow`]
+/// topology (`ancestor_continuations` and `is_last_sibling`) — zero inline `style=`.
+pub(crate) fn render_tree_guides(row: &SwarmTreeRow, out: &mut String) {
+    if row.depth == 0 {
+        return;
+    }
+    out.push_str(r#"<span class="eps-tree-guides" aria-hidden="true">"#);
+    for &cont in row.ancestor_continuations.iter().skip(1) {
+        if cont {
+            out.push_str(r#"<span class="eps-tree-rail is-pipe"></span>"#);
+        } else {
+            out.push_str(r#"<span class="eps-tree-rail is-blank"></span>"#);
+        }
+    }
+    if row.is_last_sibling {
+        out.push_str(r#"<span class="eps-tree-branch is-last"></span>"#);
+    } else {
+        out.push_str(r#"<span class="eps-tree-branch is-mid"></span>"#);
+    }
+    out.push_str("</span>");
+}
+
 /// Render the full minimalist 2-pane WebUI application directly from canonical Layer-5 [`UiModel`]
-/// (including live [`IuiView`] and [`OnboardingView`] projections).
+/// (including live [`IuiView`], [`OnboardingView`], [`SidebarTreeView`], and [`AgentsRosterView`]
+/// projections).
 pub fn render_model_app_html(model: &UiModel) -> String {
     let iui = model.iui_view();
     let ob = model.onboarding_view();
-    render_app_html_with_views(model.state(), &iui, &ob)
+    let sidebar_tree = model.sidebar_tree_view();
+    let agents_roster = model.agents_roster_view();
+    render_app_html_with_views(model.state(), &iui, &ob, &sidebar_tree, &agents_roster)
 }
 
 /// Render the full minimalist 2-pane WebUI application into an HTML string (`#235`, `[D72]`).
@@ -48,10 +88,18 @@ pub fn render_app_html(state: &WebUiState) -> String {
         SurfaceCapabilities::web(),
         &OnboardingState::default(),
     );
-    render_app_html_with_views(state, &iui, &ob)
+    let sidebar_tree = sidebar_tree_from_state(state);
+    let agents_roster = agents_roster_from_state(state);
+    render_app_html_with_views(state, &iui, &ob, &sidebar_tree, &agents_roster)
 }
 
-fn render_app_html_with_views(state: &WebUiState, iui: &IuiView, ob: &OnboardingView) -> String {
+fn render_app_html_with_views(
+    state: &WebUiState,
+    iui: &IuiView,
+    ob: &OnboardingView,
+    sidebar_tree: &SidebarTreeView,
+    agents_roster: &AgentsRosterView,
+) -> String {
     let mut html = String::with_capacity(8192);
     let (theme_class, theme_attr) = match state.theme {
         ThemeMode::Dark => ("theme-dark", "dark"),
@@ -82,11 +130,11 @@ fn render_app_html_with_views(state: &WebUiState, iui: &IuiView, ob: &Onboarding
     );
 
     html.push_str(r#"<div class="eps-region-slot" data-region="sidebar">"#);
-    render_sidebar_region(state, ob, &mut html);
+    render_sidebar_region(state, ob, sidebar_tree, &mut html);
     html.push_str("</div>");
 
     html.push_str(r#"<div class="eps-region-slot" data-region="workspace">"#);
-    canvas::render_workspace_with_views(state, iui, ob, &mut html);
+    canvas::render_workspace_with_views(state, iui, ob, Some(agents_roster), &mut html);
     html.push_str("</div>");
 
     html.push_str(r#"<div class="eps-region-slot" data-region="diagnostics">"#);
@@ -123,7 +171,19 @@ pub const REGION_IUI: u32 = 13;
 pub fn render_model_region_html(model: &UiModel, region: u32) -> String {
     let iui = model.iui_view();
     let ob = model.onboarding_view();
-    render_region_html_with_views(model.state(), &iui, &ob, region)
+    let sidebar_tree = (region == REGION_SIDEBAR).then(|| model.sidebar_tree_view());
+    let agents_roster = (region == REGION_WORKSPACE
+        && model.state().active_view == WebView::Swarm
+        && model.state().swarm_tab == SwarmTab::Agents)
+        .then(|| model.agents_roster_view());
+    render_region_html_with_views(
+        model.state(),
+        &iui,
+        &ob,
+        sidebar_tree.as_ref(),
+        agents_roster.as_ref(),
+        region,
+    )
 }
 
 /// Render a single targeted HTML region (or shell metadata JSON for `REGION_SHELL_META`).
@@ -135,22 +195,29 @@ pub fn render_region_html(state: &WebUiState, region: u32) -> String {
         SurfaceCapabilities::web(),
         &OnboardingState::default(),
     );
-    render_region_html_with_views(state, &iui, &ob, region)
+    render_region_html_with_views(state, &iui, &ob, None, None, region)
 }
 
 fn render_region_html_with_views(
     state: &WebUiState,
     iui: &IuiView,
     ob: &OnboardingView,
+    sidebar_tree: Option<&SidebarTreeView>,
+    agents_roster: Option<&AgentsRosterView>,
     region: u32,
 ) -> String {
     let mut out = String::with_capacity(2048);
     match region {
         REGION_SIDEBAR => {
-            render_sidebar_region(state, ob, &mut out);
+            if let Some(tree) = sidebar_tree {
+                render_sidebar_region(state, ob, tree, &mut out);
+            } else {
+                let tree = sidebar_tree_from_state(state);
+                render_sidebar_region(state, ob, &tree, &mut out);
+            }
         }
         REGION_WORKSPACE => {
-            canvas::render_workspace_with_views(state, iui, ob, &mut out);
+            canvas::render_workspace_with_views(state, iui, ob, agents_roster, &mut out);
         }
         REGION_DIAGNOSTICS => {
             if state.diagnostics_open {
@@ -249,11 +316,16 @@ fn render_region_html_with_views(
 
 /// Render the sidebar region with its mobile overlay scrim and always-mounted `<aside>`
 /// so desktop collapse transitions and `<= 1024px` drawer scrims work cleanly (`WUI-P0-02`, `WUI-P1-05`).
-fn render_sidebar_region(state: &WebUiState, ob: &OnboardingView, out: &mut String) {
+fn render_sidebar_region(
+    state: &WebUiState,
+    ob: &OnboardingView,
+    tree: &SidebarTreeView,
+    out: &mut String,
+) {
     out.push_str(
         r#"<div class="eps-sidebar-backdrop" data-action="close-sidebar" aria-hidden="true"></div>"#,
     );
-    sidebar::render_sidebar_with_onboarding(state, ob, out);
+    sidebar::render_sidebar_with_views(state, ob, tree, out);
 }
 
 fn render_active_modal(state: &WebUiState, ob: &OnboardingView, out: &mut String) {
@@ -949,6 +1021,8 @@ mod tests {
                 model: None,
                 swarm_id: None,
                 agent_name: None,
+                project_key: None,
+                host_peer: None,
             });
         }
 

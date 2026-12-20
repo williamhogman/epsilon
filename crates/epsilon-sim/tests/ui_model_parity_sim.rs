@@ -917,3 +917,373 @@ fn adversarial_fail_closed_target_node_bounds_and_duplex_voice_safety() {
 
     let _ = RpcResponse::ok(RpcId::from(1), json!({}));
 }
+
+#[test]
+fn project_first_sidebar_and_org_tree_four_surface_parity_and_double_run_determinism() {
+    use epsilon_proto::{
+        GatewayNodeSnapshot, MeshGatewaySnapshot, NodeCapabilities, NodeTrustTier, ProjectRecord,
+        WorkspaceMode,
+    };
+    use epsilon_ui_model::{SidebarFilterMode, SwarmKey};
+
+    fn make_project(slug: &str, title: &str, repo_path: &str) -> ProjectRecord {
+        ProjectRecord {
+            slug: ProjectSlug::from(slug),
+            title: title.to_owned(),
+            repo_path: repo_path.to_owned(),
+            canonical_git_remote: None,
+            default_model: None,
+            token_budget: None,
+            mcp_config_path: None,
+            skills_paths: Vec::new(),
+            reflection_policy: Default::default(),
+            direnv_mode: None,
+            created_at_ms: 10,
+            updated_at_ms: 20,
+        }
+    }
+
+    fn make_member(
+        name: &str,
+        sid: &str,
+        state: MemberState,
+        parent: Option<&str>,
+        depth: u32,
+        host_peer: Option<PeerId>,
+    ) -> SwarmMember {
+        SwarmMember {
+            name: name.to_owned(),
+            session_id: SessionId::from(sid),
+            state,
+            model: ModelConfig::new("gemini-4-neon"),
+            workspace_mode: WorkspaceMode::Worktree,
+            workspace_path: format!("/code/ws/{name}"),
+            branch: Some(format!("epsilon/{name}")),
+            spawned_by: parent.map(str::to_owned),
+            parent: parent.map(str::to_owned),
+            host_peer,
+            ephemeral: false,
+            depth,
+            last_board_seq: 5,
+            dispatch_epoch: 1,
+            fault_counters: Default::default(),
+            disposition: None,
+        }
+    }
+
+    fn run_trace(caps: SurfaceCapabilities) -> Vec<(String, String)> {
+        let mut model = UiModel::new(caps, 1_700_000_000_000);
+        let boot = model.bootstrap();
+        let gw_id = boot
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                UiEffect::RpcCall { id, method, .. } if method == "mesh.gateway.snapshot" => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("bootstrap gateway snapshot id");
+
+        let local_peer = PeerId::from("peer-laptop");
+        let remote_peer = PeerId::from("peer-workstation");
+
+        // 3-level local swarm under `epsilon`
+        let mut local_members = BTreeMap::new();
+        local_members.insert(
+            "coordinator".to_owned(),
+            make_member("coordinator", "s-l-0", MemberState::Waiting, None, 0, None),
+        );
+        local_members.insert(
+            "dir-ui".to_owned(),
+            make_member(
+                "dir-ui",
+                "s-l-1",
+                MemberState::Working,
+                Some("coordinator"),
+                1,
+                None,
+            ),
+        );
+        local_members.insert(
+            "eng-active".to_owned(),
+            make_member(
+                "eng-active",
+                "s-l-2",
+                MemberState::Working,
+                Some("dir-ui"),
+                2,
+                None,
+            ),
+        );
+        local_members.insert(
+            "eng-retired".to_owned(),
+            make_member(
+                "eng-retired",
+                "s-l-3",
+                MemberState::Stopped,
+                Some("dir-ui"),
+                2,
+                None,
+            ),
+        );
+        local_members.insert(
+            "dir-retired".to_owned(),
+            make_member(
+                "dir-retired",
+                "s-l-4",
+                MemberState::Killed,
+                Some("coordinator"),
+                1,
+                None,
+            ),
+        );
+        let local_swarm = SwarmRoster {
+            swarm_id: SwarmId::from("self-host"),
+            title: "Local Self Host".to_owned(),
+            base_repo_path: "/code/epsilon".to_owned(),
+            project: Some(ProjectSlug::from("epsilon")),
+            members: local_members,
+            stall_timeout_ms: None,
+            created_at_ms: 10,
+            archived: false,
+            archived_at_ms: None,
+        };
+
+        // Remote swarm sharing identical SwarmId `self-host` under `epsilon` on remote peer
+        let mut remote_members = BTreeMap::new();
+        remote_members.insert(
+            "coordinator".to_owned(),
+            make_member(
+                "coordinator",
+                "s-r-0",
+                MemberState::Working,
+                None,
+                0,
+                Some(remote_peer.clone()),
+            ),
+        );
+        remote_members.insert(
+            "worker-r".to_owned(),
+            make_member(
+                "worker-r",
+                "s-r-1",
+                MemberState::Working,
+                Some("coordinator"),
+                1,
+                Some(remote_peer.clone()),
+            ),
+        );
+        let remote_swarm = SwarmRoster {
+            swarm_id: SwarmId::from("self-host"),
+            title: "Remote Self Host".to_owned(),
+            base_repo_path: "/srv/epsilon".to_owned(),
+            project: Some(ProjectSlug::from("epsilon")),
+            members: remote_members,
+            stall_timeout_ms: None,
+            created_at_ms: 20,
+            archived: false,
+            archived_at_ms: None,
+        };
+
+        // Idle local swarm under `archive`
+        let mut idle_members = BTreeMap::new();
+        idle_members.insert(
+            "coordinator".to_owned(),
+            make_member("coordinator", "s-i-0", MemberState::Stopped, None, 0, None),
+        );
+        let idle_swarm = SwarmRoster {
+            swarm_id: SwarmId::from("old-run"),
+            title: "Old Run".to_owned(),
+            base_repo_path: "/code/archive".to_owned(),
+            project: Some(ProjectSlug::from("archive")),
+            members: idle_members,
+            stall_timeout_ms: None,
+            created_at_ms: 1,
+            archived: false,
+            archived_at_ms: None,
+        };
+
+        let snapshot = MeshGatewaySnapshot {
+            local_peer_id: local_peer.clone(),
+            nodes: vec![
+                GatewayNodeSnapshot {
+                    peer_id: local_peer,
+                    label: "Laptop".to_owned(),
+                    trust_tier: NodeTrustTier::OwnerDevice,
+                    is_local: true,
+                    online: true,
+                    capabilities: NodeCapabilities::default(),
+                    projects: vec![
+                        make_project("epsilon", "Epsilon", "/code/epsilon"),
+                        make_project("archive", "Archive Lab", "/code/archive"),
+                    ],
+                    swarms: vec![local_swarm.clone(), idle_swarm],
+                    sessions: vec![
+                        json!({
+                            "session_id": "sess-direct-eps",
+                            "title": "Direct Fix",
+                            "workspace_path": "/code/epsilon/crates",
+                            "state": "running_tool",
+                            "project_key": "epsilon"
+                        }),
+                        json!({
+                            "session_id": "sess-solo-free",
+                            "title": "Freeform",
+                            "workspace_path": "/tmp/free",
+                            "state": "idle"
+                        }),
+                    ],
+                    last_refreshed_ms: Some(100),
+                    health_state: None,
+                    transport_path: Default::default(),
+                    rtt_ms: None,
+                    active_addr: None,
+                    daemon_version: None,
+                    protocol_version: None,
+                    cert_expires_at_ms: None,
+                    last_error_code: None,
+                    last_error: None,
+                },
+                GatewayNodeSnapshot {
+                    peer_id: remote_peer.clone(),
+                    label: "Workstation".to_owned(),
+                    trust_tier: NodeTrustTier::DevServer,
+                    is_local: false,
+                    online: true,
+                    capabilities: NodeCapabilities::default(),
+                    projects: vec![make_project(
+                        "remote-only",
+                        "Remote Core",
+                        "/srv/remote-only",
+                    )],
+                    swarms: vec![remote_swarm],
+                    sessions: vec![],
+                    last_refreshed_ms: Some(200),
+                    health_state: None,
+                    transport_path: Default::default(),
+                    rtt_ms: None,
+                    active_addr: None,
+                    daemon_version: None,
+                    protocol_version: None,
+                    cert_expires_at_ms: None,
+                    last_error_code: None,
+                    last_error: None,
+                },
+            ],
+            budgets: vec![],
+            pending_approvals_count: 0,
+        };
+
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Response(RpcResponse::ok(
+                RpcId::from(gw_id),
+                serde_json::to_value(snapshot).unwrap(),
+            )),
+        });
+        model.state_mut().hydrate_swarm(local_swarm, Vec::new(), 5);
+
+        let snap = |m: &UiModel| {
+            (
+                serde_json::to_string(&m.sidebar_tree_view()).expect("sidebar json"),
+                serde_json::to_string(&m.agents_roster_view()).expect("roster json"),
+            )
+        };
+
+        let mut trace = Vec::new();
+        trace.push(snap(&model));
+
+        // Verify initial invariants
+        let sb0 = model.sidebar_tree_view();
+        assert_eq!(sb0.active_projects.len(), 1);
+        assert_eq!(sb0.active_projects[0].slug, ProjectSlug::from("epsilon"));
+        assert_eq!(sb0.active_projects[0].active_swarms.len(), 2);
+        assert_eq!(sb0.active_projects[0].sessions.len(), 1);
+        assert_eq!(sb0.idle_projects_count, 2);
+        assert_eq!(sb0.solo_sessions.len(), 1);
+
+        let ar0 = model.agents_roster_view();
+        assert_eq!(ar0.rows.len(), 3);
+        assert_eq!(ar0.rows[0].role_label, "Coordinator");
+        assert_eq!(ar0.rows[1].role_label, "Director");
+        assert_eq!(ar0.rows[1].prefix, "└─ ");
+        assert_eq!(ar0.rows[2].role_label, "Worker");
+        assert_eq!(ar0.rows[2].prefix, "   └─ ");
+        assert_eq!(ar0.rows[2].ancestor_continuations, vec![false, false]);
+
+        let intents = vec![
+            UiIntent::ToggleSwarmTreeNode {
+                swarm_id: "self-host".to_owned(),
+                host_peer: None,
+                member_name: "dir-ui".to_owned(),
+            },
+            UiIntent::ToggleProjectGroup {
+                slug: ProjectSlug::from("archive"),
+            },
+            UiIntent::ToggleIdleProjects,
+            UiIntent::SetSidebarFilterMode {
+                mode: SidebarFilterMode::All,
+            },
+            UiIntent::ToggleProjectIdleSwarms {
+                slug: ProjectSlug::from("archive"),
+            },
+            UiIntent::SetSidebarQuery {
+                query: "eng-active".to_owned(),
+            },
+            UiIntent::SetSidebarQuery {
+                query: String::new(),
+            },
+            UiIntent::Ui(UiEvent::ToggleAgentsRetired),
+            UiIntent::ToggleSwarmTreeNode {
+                swarm_id: "self-host".to_owned(),
+                host_peer: None,
+                member_name: "dir-ui".to_owned(),
+            },
+        ];
+
+        for intent in intents {
+            let _ = model.dispatch(intent);
+            trace.push(snap(&model));
+        }
+
+        // Verify local collapse did NOT collapse remote `self-host`
+        assert!(
+            !model
+                .state()
+                .collapsed_swarm_nodes
+                .contains_key(&SwarmKey::remote(remote_peer, SwarmId::from("self-host")))
+        );
+
+        // Final AgentsRosterView has all 5 rows with unbroken │ rails
+        let ar_final = model.agents_roster_view();
+        assert_eq!(ar_final.rows.len(), 5);
+        assert_eq!(ar_final.rows[1].prefix, "├─ ");
+        assert_eq!(ar_final.rows[2].prefix, "│  ├─ ");
+        assert_eq!(ar_final.rows[2].ancestor_continuations, vec![false, true]);
+        assert_eq!(ar_final.rows[3].prefix, "│  └─ ");
+        assert_eq!(ar_final.rows[4].prefix, "└─ ");
+
+        trace
+    }
+
+    let surfaces = [
+        SurfaceCapabilities::web(),
+        SurfaceCapabilities::macos(),
+        SurfaceCapabilities::ios(),
+        SurfaceCapabilities::tui(),
+    ];
+
+    let baseline = run_trace(surfaces[0]);
+    // Double-run replay determinism on baseline
+    assert_eq!(baseline, run_trace(surfaces[0]), "double-run replay drift");
+
+    // 4-surface cross-client parity
+    for (idx, caps) in surfaces.iter().enumerate().skip(1) {
+        assert_eq!(
+            run_trace(*caps),
+            baseline,
+            "surface {idx} SidebarTreeView/AgentsRosterView parity drift"
+        );
+    }
+}

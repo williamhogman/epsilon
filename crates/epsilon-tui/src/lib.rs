@@ -12,8 +12,9 @@ pub mod state;
 pub mod transport;
 
 pub use epsilon_ui_model::{
-    ArtifactFormatKind, RpcAccessClass, SurfaceCapabilities, TargetNode, UiEffect, UiIntent,
-    UiModel, UiWireInput, WritabilityCheck, detect_preview_kind, validate_artifact_rel_path,
+    ArtifactFormatKind, RpcAccessClass, SidebarFilterMode, SurfaceCapabilities, TargetNode,
+    UiEffect, UiIntent, UiModel, UiWireInput, WritabilityCheck, detect_preview_kind,
+    validate_artifact_rel_path,
 };
 pub use render::{render, sanitize_tui_text};
 pub use runner::{
@@ -24,11 +25,11 @@ pub use state::{
     ActiveView, AppState, ArtifactsOverlay, ArtifactsOverlayState, AssistantTurnItem,
     BashBlockItem, ComposerState, DEFAULT_SNOOZE_DURATION_MS, DiscoveredModel,
     ExternalArtifactTool, ImageMarkerItem, InboxOverlayState, IuiFocusState, OnboardingFocusField,
-    OnboardingOverlayState, OnboardingProviderChoice, OnboardingSection, PromptTemplate,
-    RemoteInboxNodeStatus, SessionSnapshot, SessionSummary, SessionsOverlayState, SwarmBoardTab,
-    SwarmOverlayState, SwarmSnapshot, SwarmTreeRow, ThoughtBlock, TranscriptItem, TreeOverlayState,
-    TreeRow, TuiAction, TuiArtifactItem, TuiSnapshot, extract_epsilon_uris, parse_thinking_level,
-    parse_tool_toggle,
+    OnboardingOverlayState, OnboardingProviderChoice, OnboardingSection, ProjectTreeNavRow,
+    PromptTemplate, RemoteInboxNodeStatus, SessionSnapshot, SessionSummary, SessionsNavigatorMode,
+    SessionsOverlayState, SwarmBoardTab, SwarmOverlayState, SwarmSnapshot, SwarmTreeRow,
+    ThoughtBlock, TranscriptItem, TreeOverlayState, TreeRow, TuiAction, TuiArtifactItem,
+    TuiSnapshot, extract_epsilon_uris, parse_thinking_level, parse_tool_toggle,
 };
 pub use transport::{
     BoxFuture, ChannelTransport, ChannelTransportHandle, ConnectionStatus, ConnectionTarget,

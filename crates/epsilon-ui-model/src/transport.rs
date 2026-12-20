@@ -261,6 +261,15 @@ pub enum ThemeMode {
     Light,
 }
 
+/// Sidebar project/swarm visibility filter mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarFilterMode {
+    #[default]
+    Active,
+    All,
+}
+
 /// High-level semantic action emitted by UI interactions before wire serialization.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -484,6 +493,25 @@ pub enum UiEvent {
         swarm_id: String,
         #[serde(default)]
         host_peer: Option<PeerId>,
+    },
+    ToggleProjectGroup {
+        slug: ProjectSlug,
+    },
+    ToggleIdleProjects,
+    SetSidebarFilterMode {
+        mode: SidebarFilterMode,
+    },
+    SetSidebarQuery {
+        query: String,
+    },
+    ToggleProjectIdleSwarms {
+        slug: ProjectSlug,
+    },
+    ToggleSwarmTreeNode {
+        swarm_id: String,
+        #[serde(default)]
+        host_peer: Option<PeerId>,
+        member_name: String,
     },
     OpenUserAgent,
     RefreshProjects,

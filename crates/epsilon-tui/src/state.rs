@@ -24,9 +24,10 @@ pub use epsilon_ui_model::RemoteInboxNodeStatus;
 pub use epsilon_ui_model::thinking_level_label;
 use epsilon_ui_model::{
     ArtifactFormatKind, ArtifactTabItem, DIRTY_TRANSCRIPT, DaemonInfoSnapshot, DirtySections,
-    OnboardingStage, OnboardingView, PeerSubscriptionKey, RpcAccessClass, SurfaceCapabilities,
-    SwarmKey, TargetNode, TreeNodeRow, UiEffect, UiIntent, UiModel, UiWireInput, WebSessionSummary,
-    WebUiState, WritabilityCheck, detect_preview_kind, sort_inbox_snapshot,
+    OnboardingStage, OnboardingView, PeerSubscriptionKey, RpcAccessClass, SidebarFilterMode,
+    SidebarProjectGroup, SidebarSwarmNode, SurfaceCapabilities, SwarmKey, TargetNode, TreeNodeRow,
+    UiEffect, UiIntent, UiModel, UiWireInput, WebSessionSummary, WebSwarmSummary, WebUiState,
+    WritabilityCheck, detect_preview_kind, sort_inbox_snapshot,
     transport::{ConnectionStatus as ModelConnectionStatus, UiEvent},
     validate_artifact_rel_path,
 };
@@ -1228,11 +1229,93 @@ impl SwarmOverlayState {
     }
 }
 
-/// Interactive `/sessions` picker overlay state across daemon workspaces and swarms.
+/// Display mode inside [`ActiveView::SessionsOverlay`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionsNavigatorMode {
+    /// Project-grouped hierarchical tree rendered directly from [`UiModel::sidebar_tree_view`].
+    #[default]
+    ProjectTree,
+    /// Legacy flat session list picker (`/sessions` when only raw sessions are hydrated).
+    FlatSessions,
+}
+
+/// One flattened navigable row projected deterministically from [`UiModel::sidebar_tree_view`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProjectTreeNavRow {
+    ChiefOfStaff {
+        active: bool,
+        session_id: Option<SessionId>,
+    },
+    AttentionInbox {
+        badge_count: usize,
+    },
+    ProjectHeader {
+        slug: ProjectSlug,
+        name: String,
+        active_agent_count: usize,
+        total_agent_count: usize,
+        active_swarm_count: usize,
+        idle_swarm_count: usize,
+        is_idle: bool,
+        is_remote_only: bool,
+        host_label: Option<String>,
+        collapsed: bool,
+    },
+    ProjectIdleSwarmsToggle {
+        slug: ProjectSlug,
+        count: usize,
+        expanded: bool,
+        connector: &'static str,
+    },
+    SwarmHeader {
+        swarm_id: SwarmId,
+        host_peer: Option<PeerId>,
+        host_label: Option<String>,
+        title: String,
+        active_member_count: usize,
+        total_member_count: usize,
+        working_count: usize,
+        waiting_count: usize,
+        retired_count: usize,
+        is_active: bool,
+        unread_mentions: usize,
+        collapsed: bool,
+        show_retired_workers: bool,
+        connector: &'static str,
+        has_killed_member: bool,
+    },
+    SwarmAgent {
+        swarm_id: SwarmId,
+        host_peer: Option<PeerId>,
+        row: epsilon_ui_model::SwarmTreeRow,
+        rail_prefix: String,
+    },
+    RetiredWorkersToggle {
+        swarm_id: SwarmId,
+        host_peer: Option<PeerId>,
+        hidden_count: usize,
+        rail_prefix: String,
+    },
+    DirectSession {
+        session: WebSessionSummary,
+        is_active_session: bool,
+        connector: &'static str,
+    },
+    IdleProjectsToggle {
+        count: usize,
+        expanded: bool,
+        filter_mode: SidebarFilterMode,
+    },
+}
+
+/// Interactive `/sessions` & `Ctrl+P` Project-Grouped Tree navigator overlay state across
+/// daemon projects, swarms, agents, and direct sessions.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionsOverlayState {
+    pub mode: SessionsNavigatorMode,
     pub sessions: Vec<SessionSummary>,
     pub selected: usize,
+    pub tree_selected: usize,
 }
 
 impl SessionsOverlayState {
@@ -1270,6 +1353,24 @@ impl SessionsOverlayState {
 
     pub fn selected_session(&self) -> Option<&SessionSummary> {
         self.sessions.get(self.selected)
+    }
+
+    pub fn select_prev_tree(&mut self) {
+        self.tree_selected = self.tree_selected.saturating_sub(1);
+    }
+
+    pub fn select_next_tree(&mut self, row_count: usize) {
+        if row_count > 0 {
+            self.tree_selected = (self.tree_selected + 1).min(row_count - 1);
+        }
+    }
+
+    pub fn clamp_tree_selection(&mut self, row_count: usize) {
+        if row_count == 0 {
+            self.tree_selected = 0;
+        } else if self.tree_selected >= row_count {
+            self.tree_selected = row_count - 1;
+        }
     }
 }
 
@@ -1931,13 +2032,54 @@ impl AppState {
         self.ui_model.state().peer_label(peer_id)
     }
 
-    /// Hydrate mesh nodes, peer labels, cross-node budgets, local peer id, swarm rosters, and
-    /// pending inbox count from `mesh.gateway.snapshot` into both `AppState` and `ui_model`.
+    /// Feed a synthetic RPC response into `self.ui_model` by dispatching `trigger_event`,
+    /// locating the emitted `UiEffect::RpcCall` matching `expected_method`, and applying
+    /// `ServerFrame::Response(RpcResponse::ok(..))` cleanly without leaving stray pending RPCs.
+    fn feed_model_rpc_response(
+        &mut self,
+        trigger_event: UiEvent,
+        expected_method: &str,
+        payload: Value,
+    ) -> bool {
+        let update = self.ui_model.dispatch(UiIntent::Ui(trigger_event));
+        let mut target_req_id = None;
+        let mut extra_effects = Vec::new();
+        for eff in update.effects {
+            match eff {
+                UiEffect::RpcCall { id, method, .. }
+                    if method == expected_method && target_req_id.is_none() =>
+                {
+                    target_req_id = Some(id);
+                }
+                other => extra_effects.push(other),
+            }
+        }
+        self.retire_unexecuted_model_effects(extra_effects);
+        let Some(req_id) = target_req_id else {
+            return false;
+        };
+        let wire_update = self.ui_model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Response(RpcResponse::ok(RpcId::from(req_id), payload)),
+        });
+        self.retire_unexecuted_model_effects(wire_update.effects);
+        true
+    }
+
+    /// Hydrate mesh nodes, peer labels, projects, swarms, sessions, cross-node budgets, local peer
+    /// id, swarm rosters, and pending inbox count from `mesh.gateway.snapshot` into both `AppState`
+    /// and `ui_model` so `sidebar_tree_view()` reflects the full multi-project, multi-node tree.
     pub fn apply_gateway_snapshot(&mut self, snapshot: MeshGatewaySnapshot) {
+        if let Ok(payload) = serde_json::to_value(&snapshot) {
+            let _ = self.feed_model_rpc_response(
+                UiEvent::RefreshGateway {
+                    refresh_remote: false,
+                },
+                "mesh.gateway.snapshot",
+                payload,
+            );
+        }
         let model_state = self.ui_model.state_mut();
-        model_state.local_peer_id = Some(snapshot.local_peer_id.clone());
-        model_state.mesh_nodes = snapshot.nodes.clone();
-        model_state.cross_node_budgets = snapshot.budgets.clone();
         for node in &snapshot.nodes {
             if !node.label.is_empty() {
                 model_state
@@ -1946,18 +2088,11 @@ impl AppState {
                 self.peer_labels
                     .insert(node.peer_id.clone(), node.label.clone());
             }
-            for roster in &node.swarms {
-                let key = if node.is_local || !model_state.is_remote_peer(&node.peer_id) {
-                    SwarmKey::local(roster.swarm_id.clone())
-                } else {
-                    SwarmKey::remote(node.peer_id.clone(), roster.swarm_id.clone())
-                };
-                model_state.swarm_rosters.insert(key, roster.clone());
-            }
         }
         if model_state.inbox_projection.items.is_empty() {
             model_state.inbox_pending_count = snapshot.pending_approvals_count;
         }
+        self.projects = model_state.projects.clone();
         self.mesh_nodes = snapshot.nodes;
         self.cross_node_budgets = snapshot.budgets;
         self.pending_approvals_count = snapshot.pending_approvals_count;
@@ -2458,25 +2593,72 @@ impl AppState {
     /// Replace the loaded swarm roster while preserving fold state for the same swarm and
     /// clearing it when switching to a different swarm.
     pub fn set_swarm_roster(&mut self, roster: SwarmRoster) {
+        self.set_swarm_roster_for_host(roster, None);
+    }
+
+    /// Replace the loaded swarm roster for an optional remote `host_peer`, mirroring into
+    /// `ui_model` (`swarm_rosters`, `swarms`, `swarm_roster`, `active_swarm_id`) so both
+    /// `agents_roster_view()` and `sidebar_tree_view()` stay in lockstep.
+    pub fn set_swarm_roster_for_host(&mut self, roster: SwarmRoster, host_peer: Option<PeerId>) {
         let same_swarm = self
             .swarm_overlay
             .roster
             .as_ref()
-            .is_some_and(|existing| existing.swarm_id == roster.swarm_id);
-        if !same_swarm {
-            self.collapsed_tree_nodes.clear();
-        }
+            .is_some_and(|existing| existing.swarm_id == roster.swarm_id)
+            && self.ui_model.state().active_swarm_host_peer == host_peer;
+        let key = SwarmKey {
+            host_peer: host_peer.clone(),
+            swarm_id: roster.swarm_id.clone(),
+        };
         {
             let model_state = self.ui_model.state_mut();
-            let key = SwarmKey::local(roster.swarm_id.clone());
+            if !same_swarm {
+                self.collapsed_tree_nodes = model_state
+                    .collapsed_swarm_nodes
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            let summary = WebSwarmSummary {
+                swarm_id: roster.swarm_id.clone(),
+                title: roster.title.clone(),
+                member_count: roster.members.len(),
+                project: roster.project.clone(),
+                host_peer: host_peer.clone(),
+            };
+            if let Some(existing) = model_state.swarms.iter_mut().find(|s| s.key() == key) {
+                *existing = summary;
+            } else {
+                model_state.swarms.push(summary);
+            }
             model_state.swarm_rosters.insert(key, roster.clone());
             model_state.swarm_roster = Some(roster.clone());
             model_state.active_swarm_id = Some(roster.swarm_id.clone());
-            model_state.active_swarm_host_peer = None;
+            model_state.active_swarm_host_peer = host_peer;
         }
         self.swarm_overlay.roster = Some(roster);
-        self.swarm_overlay
-            .clamp_selection_in_tree(&self.collapsed_tree_nodes);
+        self.clamp_swarm_roster_selection();
+    }
+
+    fn clamp_swarm_roster_selection(&mut self) {
+        let count = self.ui_model.agents_roster_view().rows.len();
+        if count == 0 {
+            self.swarm_overlay.selected_member = 0;
+        } else if self.swarm_overlay.selected_member >= count {
+            self.swarm_overlay.selected_member = count - 1;
+        }
+    }
+
+    fn sync_collapsed_tree_nodes_from_model(&mut self) {
+        if let Some(key) = self.ui_model.state().active_swarm_key() {
+            self.collapsed_tree_nodes = self
+                .ui_model
+                .state()
+                .collapsed_swarm_nodes
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+        }
     }
 
     /// Return the visible hierarchical Swarm tree rows respecting `collapsed_tree_nodes` (`[D45]`),
@@ -2489,23 +2671,27 @@ impl AppState {
         project_tui_swarm_tree_rows(&canonical, &self.collapsed_tree_nodes)
     }
 
-    /// Collapse or expand the currently selected Swarm tree node if it has children (`[D45]`).
+    /// Collapse or expand the currently selected Swarm tree node if it has children (`[D45]`),
+    /// dispatching [`UiIntent::ToggleSwarmTreeNode`] through `ui_model`.
     /// Returns `true` if fold state changed.
     pub fn toggle_swarm_node_collapse(&mut self) -> bool {
-        let Some(row) = self
-            .swarm_overlay
-            .selected_tree_row(&self.collapsed_tree_nodes)
-        else {
+        let view = self.ui_model.agents_roster_view();
+        let Some(key) = view.swarm_key else {
+            return false;
+        };
+        let Some(row) = view.rows.get(self.swarm_overlay.selected_member) else {
             return false;
         };
         if !row.has_children {
             return false;
         }
-        if !self.collapsed_tree_nodes.remove(&row.name) {
-            self.collapsed_tree_nodes.insert(row.name);
-        }
-        self.swarm_overlay
-            .clamp_selection_in_tree(&self.collapsed_tree_nodes);
+        let _ = self.ui_model.dispatch(UiIntent::ToggleSwarmTreeNode {
+            swarm_id: key.swarm_id.as_str().to_owned(),
+            host_peer: key.host_peer,
+            member_name: row.name.clone(),
+        });
+        self.sync_collapsed_tree_nodes_from_model();
+        self.clamp_swarm_roster_selection();
         true
     }
 
@@ -2670,16 +2856,33 @@ impl AppState {
         self.active_project = project;
     }
 
-    /// Apply a completed `project.list` RPC response (`[D58]`).
-    pub fn apply_projects_list(&mut self, projects: Vec<ProjectRecord>) {
+    /// Quietly hydrate `project.list` results into `AppState` and `ui_model` (preserving remote
+    /// mesh projects) without overwriting the status banner.
+    pub fn apply_projects_list_quiet(&mut self, projects: Vec<ProjectRecord>) {
         self.projects_loading = false;
         if let Some(active_slug) = self.active_project.as_ref().map(|p| p.slug.clone())
             && let Some(updated) = projects.iter().find(|p| p.slug == active_slug).cloned()
         {
             self.active_project = Some(updated);
         }
-        self.ui_model.state_mut().projects = projects.clone();
-        self.projects = projects;
+        let fed = serde_json::to_value(&projects).ok().is_some_and(|payload| {
+            self.feed_model_rpc_response(
+                UiEvent::RefreshProjects,
+                "project.list",
+                json!({ "projects": payload }),
+            )
+        });
+        if fed {
+            self.projects = self.ui_model.state().projects.clone();
+        } else {
+            self.ui_model.state_mut().projects = projects.clone();
+            self.projects = projects;
+        }
+    }
+
+    /// Apply a completed `project.list` RPC response (`[D58]`).
+    pub fn apply_projects_list(&mut self, projects: Vec<ProjectRecord>) {
+        self.apply_projects_list_quiet(projects);
         if self.projects.is_empty() {
             self.set_status_message("Projects: none");
         } else {
@@ -2739,6 +2942,69 @@ impl AppState {
         ));
         self.ui_model.state_mut().projects = self.projects.clone();
         self.active_project = Some(project);
+    }
+
+    /// Quietly hydrate `user_agent.status` into `AppState` and `ui_model` without appending a
+    /// transcript system notice.
+    pub fn apply_user_agent_status_quiet(&mut self, record: Option<UserAgentRecord>) {
+        self.user_agent_loading = false;
+        self.ui_model.state_mut().user_agent = record.clone();
+        self.user_agent = record;
+    }
+
+    /// Hydrate local swarms from a typed `swarm.list` summary list into `ui_model` while
+    /// preserving any already-discovered remote swarms from gateway snapshots.
+    pub fn apply_swarms_list(&mut self, swarms: Vec<WebSwarmSummary>) {
+        let model_state = self.ui_model.state_mut();
+        let mut merged = Vec::with_capacity(swarms.len() + model_state.swarms.len());
+        for mut sw in swarms {
+            sw.host_peer = None;
+            merged.push(sw);
+        }
+        for existing in &model_state.swarms {
+            if existing.host_peer.is_some() {
+                merged.push(existing.clone());
+            }
+        }
+        model_state.swarms = merged;
+    }
+
+    /// Hydrate a raw `swarm.list` JSON payload (either `Vec<SwarmRoster>` or `Vec<WebSwarmSummary>`
+    /// directly or under `"swarms"`) into `ui_model`.
+    pub fn apply_swarms_list_value(&mut self, val: Value) -> bool {
+        let Some(arr) = val
+            .get("swarms")
+            .and_then(Value::as_array)
+            .or_else(|| val.as_array())
+        else {
+            return false;
+        };
+        let model_state = self.ui_model.state_mut();
+        let mut parsed = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Ok(roster) = serde_json::from_value::<SwarmRoster>(item.clone()) {
+                let sw_key = SwarmKey::local(roster.swarm_id.clone());
+                parsed.push(WebSwarmSummary {
+                    swarm_id: roster.swarm_id.clone(),
+                    title: roster.title.clone(),
+                    member_count: roster.members.len(),
+                    project: roster.project.clone(),
+                    host_peer: None,
+                });
+                model_state.swarm_rosters.insert(sw_key, roster);
+            } else if let Ok(mut summary) = serde_json::from_value::<WebSwarmSummary>(item.clone())
+            {
+                summary.host_peer = None;
+                parsed.push(summary);
+            }
+        }
+        for existing in &model_state.swarms {
+            if existing.host_peer.is_some() {
+                parsed.push(existing.clone());
+            }
+        }
+        model_state.swarms = parsed;
+        true
     }
 
     /// Record a failed `project.get` RPC attempt cleanly.
@@ -2803,12 +3069,100 @@ impl AppState {
         self.set_status_message(format!("user_agent.status failed: {}", error.into()));
     }
 
-    /// Update the `/sessions` picker list and mirror into `ui_model` so
-    /// `total_active_agents_count()` includes active solo sessions (`[D83]`).
+    /// Update the `/sessions` picker list and mirror into `ui_model` (preserving remote sessions
+    /// hydrated from `mesh.gateway.snapshot`) so `total_active_agents_count()` and
+    /// `sidebar_tree_view()` stay accurate (`[D83]`).
     pub fn apply_sessions_list(&mut self, sessions: Vec<SessionSummary>) {
-        self.ui_model.state_mut().sessions = sessions.iter().map(session_summary_to_web).collect();
+        let mut merged: Vec<WebSessionSummary> =
+            sessions.iter().map(session_summary_to_web).collect();
+        for existing in &self.ui_model.state().sessions {
+            if existing.host_peer.is_some() {
+                merged.push(existing.clone());
+            }
+        }
+        self.ui_model.state_mut().sessions = merged;
         self.sessions_overlay
             .set_sessions(sessions, self.active_session_id.as_ref());
+    }
+
+    /// Returns `true` when `ui_model` has project, swarm, user-agent, or inbox data warranting
+    /// the hierarchical Project-Grouped Tree navigator on `/sessions`.
+    pub fn has_project_tree_data(&self) -> bool {
+        let ms = self.ui_model.state();
+        !ms.projects.is_empty()
+            || !ms.swarms.is_empty()
+            || !ms.swarm_rosters.is_empty()
+            || ms.user_agent.is_some()
+            || ms.inbox_projection.counts.all_open() > 0
+    }
+
+    /// Open [`ActiveView::SessionsOverlay`] directly into the Project-Grouped Tree Navigator
+    /// (`Ctrl+P`, `/nav`, `/workspaces`).
+    pub fn open_project_tree(&mut self) -> Vec<TuiAction> {
+        self.sessions_overlay.mode = SessionsNavigatorMode::ProjectTree;
+        let count = self.project_tree_nav_rows().len();
+        self.sessions_overlay.clamp_tree_selection(count);
+        self.set_active_view(ActiveView::SessionsOverlay);
+        vec![TuiAction::OpenSessions]
+    }
+
+    /// Flatten [`UiModel::sidebar_tree_view`] into deterministic navigable rows with crisp Unicode
+    /// box-drawing rail prefixes (`├─`, `└─`, `│`). All grouping, sorting, folding, and tree
+    /// topology are delegated strictly to `epsilon_ui_model::UiModel`.
+    pub fn project_tree_nav_rows(&self) -> Vec<ProjectTreeNavRow> {
+        let view = self.ui_model.sidebar_tree_view();
+        let active_sid = self.active_session_id.as_ref();
+        let mut rows = Vec::new();
+
+        // 1. Pinned Top Items
+        rows.push(ProjectTreeNavRow::ChiefOfStaff {
+            active: view.chief_of_staff_active,
+            session_id: view.user_agent.as_ref().map(|ua| ua.session_id.clone()),
+        });
+        rows.push(ProjectTreeNavRow::AttentionInbox {
+            badge_count: view.inbox_badge_count,
+        });
+
+        // 2. Active Projects Tree
+        for project in &view.active_projects {
+            push_project_group_nav_rows(&mut rows, project, view.filter_mode, active_sid);
+        }
+
+        // 3. Standalone Swarms (not assigned to a project)
+        let standalone_active = &view.standalone_active_swarms;
+        let standalone_idle = if view.filter_mode == SidebarFilterMode::All {
+            &view.standalone_idle_swarms[..]
+        } else {
+            &[]
+        };
+        for sw in standalone_active.iter().chain(standalone_idle.iter()) {
+            push_swarm_node_nav_rows(&mut rows, sw, "", "  ");
+        }
+
+        // 4. Unassigned Direct / Solo Sessions
+        for session in &view.solo_sessions {
+            rows.push(ProjectTreeNavRow::DirectSession {
+                is_active_session: active_sid == Some(&session.session_id),
+                session: session.clone(),
+                connector: "",
+            });
+        }
+
+        // 5. Smart Idle-Project Folding
+        if view.idle_projects_count > 0 {
+            rows.push(ProjectTreeNavRow::IdleProjectsToggle {
+                count: view.idle_projects_count,
+                expanded: view.show_idle_projects,
+                filter_mode: view.filter_mode,
+            });
+            if view.show_idle_projects {
+                for project in &view.idle_projects {
+                    push_project_group_nav_rows(&mut rows, project, view.filter_mode, active_sid);
+                }
+            }
+        }
+
+        rows
     }
 
     /// Apply a completed `models.list` discovery result and format a concise status summary (`[D29]`).
@@ -3230,6 +3584,17 @@ impl AppState {
             return Vec::new();
         }
 
+        // Global Ctrl+P toggle for the Project-Grouped Hierarchical Tree Navigator.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'))
+        {
+            if self.active_view == ActiveView::SessionsOverlay {
+                self.set_active_view(ActiveView::Transcript);
+                return Vec::new();
+            }
+            return self.open_project_tree();
+        }
+
         match self.active_view {
             ActiveView::Transcript => self.handle_transcript_key(key),
             ActiveView::TreeOverlay => self.handle_tree_key(key),
@@ -3470,8 +3835,11 @@ impl AppState {
                 Vec::new()
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.swarm_overlay
-                    .select_next_in_tree(&self.collapsed_tree_nodes);
+                let count = self.ui_model.agents_roster_view().rows.len();
+                if count > 0 {
+                    self.swarm_overlay.selected_member =
+                        (self.swarm_overlay.selected_member + 1).min(count - 1);
+                }
                 Vec::new()
             }
             KeyCode::Char(' ') => {
@@ -3479,29 +3847,46 @@ impl AppState {
                 Vec::new()
             }
             KeyCode::Left => {
-                if let Some(row) = self
-                    .swarm_overlay
-                    .selected_tree_row(&self.collapsed_tree_nodes)
-                    && row.has_children
-                    && !row.collapsed
+                let view = self.ui_model.agents_roster_view();
+                if let (Some(key), Some(row)) = (
+                    view.swarm_key,
+                    view.rows.get(self.swarm_overlay.selected_member),
+                ) && row.has_children
+                    && !row.is_collapsed
                 {
-                    self.collapsed_tree_nodes.insert(row.name);
-                    self.swarm_overlay
-                        .clamp_selection_in_tree(&self.collapsed_tree_nodes);
+                    let _ = self.ui_model.dispatch(UiIntent::ToggleSwarmTreeNode {
+                        swarm_id: key.swarm_id.as_str().to_owned(),
+                        host_peer: key.host_peer,
+                        member_name: row.name.clone(),
+                    });
+                    self.sync_collapsed_tree_nodes_from_model();
+                    self.clamp_swarm_roster_selection();
                 }
                 Vec::new()
             }
             KeyCode::Right => {
-                if let Some(row) = self
-                    .swarm_overlay
-                    .selected_tree_row(&self.collapsed_tree_nodes)
-                    && row.has_children
-                    && row.collapsed
+                let view = self.ui_model.agents_roster_view();
+                if let (Some(key), Some(row)) = (
+                    view.swarm_key,
+                    view.rows.get(self.swarm_overlay.selected_member),
+                ) && row.has_children
+                    && row.is_collapsed
                 {
-                    self.collapsed_tree_nodes.remove(&row.name);
-                    self.swarm_overlay
-                        .clamp_selection_in_tree(&self.collapsed_tree_nodes);
+                    let _ = self.ui_model.dispatch(UiIntent::ToggleSwarmTreeNode {
+                        swarm_id: key.swarm_id.as_str().to_owned(),
+                        host_peer: key.host_peer,
+                        member_name: row.name.clone(),
+                    });
+                    self.sync_collapsed_tree_nodes_from_model();
+                    self.clamp_swarm_roster_selection();
                 }
+                Vec::new()
+            }
+            KeyCode::Char('r') => {
+                let _ = self
+                    .ui_model
+                    .dispatch(UiIntent::Ui(UiEvent::ToggleAgentsRetired));
+                self.clamp_swarm_roster_selection();
                 Vec::new()
             }
             KeyCode::PageUp | KeyCode::Char('K') => {
@@ -3580,15 +3965,12 @@ impl AppState {
                 }
             }
             KeyCode::Enter => {
-                if let Some(member) = self
-                    .swarm_overlay
-                    .selected_member_in_tree(&self.collapsed_tree_nodes)
-                    .cloned()
-                {
+                let view = self.ui_model.agents_roster_view();
+                if let Some(row) = view.rows.get(self.swarm_overlay.selected_member) {
                     self.active_view = ActiveView::Transcript;
-                    self.jumped_from_swarm = member.name != "coordinator";
+                    self.jumped_from_swarm = row.name != "coordinator";
                     vec![TuiAction::SwitchSession {
-                        session_id: member.session_id,
+                        session_id: row.session_id.clone(),
                     }]
                 } else {
                     Vec::new()
@@ -3706,32 +4088,275 @@ impl AppState {
     }
 
     fn handle_sessions_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        match self.sessions_overlay.mode {
+            SessionsNavigatorMode::ProjectTree => self.handle_project_tree_key(key),
+            SessionsNavigatorMode::FlatSessions => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.active_view = ActiveView::Transcript;
+                    Vec::new()
+                }
+                KeyCode::Tab | KeyCode::Char('v') => {
+                    self.sessions_overlay.mode = SessionsNavigatorMode::ProjectTree;
+                    let count = self.project_tree_nav_rows().len();
+                    self.sessions_overlay.clamp_tree_selection(count);
+                    Vec::new()
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.sessions_overlay.select_prev();
+                    Vec::new()
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.sessions_overlay.select_next();
+                    Vec::new()
+                }
+                KeyCode::Enter => {
+                    if let Some(summary) = self.sessions_overlay.selected_session().cloned() {
+                        self.active_view = ActiveView::Transcript;
+                        self.jumped_from_swarm = false;
+                        vec![TuiAction::SwitchSession {
+                            session_id: summary.meta.session_id,
+                        }]
+                    } else {
+                        self.active_view = ActiveView::Transcript;
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    fn handle_project_tree_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        let rows = self.project_tree_nav_rows();
+        self.sessions_overlay.clamp_tree_selection(rows.len());
+
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.active_view = ActiveView::Transcript;
                 Vec::new()
             }
+            KeyCode::Tab | KeyCode::Char('v') => {
+                self.sessions_overlay.mode = SessionsNavigatorMode::FlatSessions;
+                Vec::new()
+            }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.sessions_overlay.select_prev();
+                self.sessions_overlay.select_prev_tree();
                 Vec::new()
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.sessions_overlay.select_next();
+                self.sessions_overlay.select_next_tree(rows.len());
+                Vec::new()
+            }
+            KeyCode::Char('a') => {
+                let next_mode = match self.ui_model.sidebar_tree_view().filter_mode {
+                    SidebarFilterMode::Active => SidebarFilterMode::All,
+                    SidebarFilterMode::All => SidebarFilterMode::Active,
+                };
+                let _ = self
+                    .ui_model
+                    .dispatch(UiIntent::SetSidebarFilterMode { mode: next_mode });
+                let count = self.project_tree_nav_rows().len();
+                self.sessions_overlay.clamp_tree_selection(count);
+                Vec::new()
+            }
+            KeyCode::Char('i') => {
+                let _ = self.ui_model.dispatch(UiIntent::ToggleIdleProjects);
+                let count = self.project_tree_nav_rows().len();
+                self.sessions_overlay.clamp_tree_selection(count);
+                Vec::new()
+            }
+            KeyCode::Char('r') => {
+                if let Some(selected) = rows.get(self.sessions_overlay.tree_selected) {
+                    let target = match selected {
+                        ProjectTreeNavRow::SwarmHeader {
+                            swarm_id,
+                            host_peer,
+                            ..
+                        }
+                        | ProjectTreeNavRow::SwarmAgent {
+                            swarm_id,
+                            host_peer,
+                            ..
+                        }
+                        | ProjectTreeNavRow::RetiredWorkersToggle {
+                            swarm_id,
+                            host_peer,
+                            ..
+                        } => Some((swarm_id.clone(), host_peer.clone())),
+                        _ => None,
+                    };
+                    if let Some((swarm_id, host_peer)) = target {
+                        let _ =
+                            self.ui_model
+                                .dispatch(UiIntent::Ui(UiEvent::ToggleRetiredWorkers {
+                                    swarm_id: swarm_id.as_str().to_owned(),
+                                    host_peer,
+                                }));
+                        let count = self.project_tree_nav_rows().len();
+                        self.sessions_overlay.clamp_tree_selection(count);
+                    }
+                }
+                Vec::new()
+            }
+            KeyCode::Char(' ') => {
+                if let Some(selected) = rows.get(self.sessions_overlay.tree_selected) {
+                    self.toggle_project_tree_row(selected, None);
+                }
+                Vec::new()
+            }
+            KeyCode::Left => {
+                if let Some(selected) = rows.get(self.sessions_overlay.tree_selected) {
+                    self.toggle_project_tree_row(selected, Some(false));
+                }
+                Vec::new()
+            }
+            KeyCode::Right => {
+                if let Some(selected) = rows.get(self.sessions_overlay.tree_selected) {
+                    self.toggle_project_tree_row(selected, Some(true));
+                }
                 Vec::new()
             }
             KeyCode::Enter => {
-                if let Some(summary) = self.sessions_overlay.selected_session().cloned() {
+                let Some(selected) = rows.get(self.sessions_overlay.tree_selected).cloned() else {
                     self.active_view = ActiveView::Transcript;
-                    self.jumped_from_swarm = false;
-                    vec![TuiAction::SwitchSession {
-                        session_id: summary.meta.session_id,
-                    }]
-                } else {
-                    self.active_view = ActiveView::Transcript;
-                    Vec::new()
+                    return Vec::new();
+                };
+                match selected {
+                    ProjectTreeNavRow::ChiefOfStaff { session_id, .. } => {
+                        self.active_view = ActiveView::Transcript;
+                        self.jumped_from_swarm = false;
+                        match session_id {
+                            Some(sid) => vec![TuiAction::SwitchSession { session_id: sid }],
+                            None => vec![TuiAction::UserAgentStatus { open: true }],
+                        }
+                    }
+                    ProjectTreeNavRow::AttentionInbox { .. } => {
+                        self.active_view = ActiveView::InboxOverlay;
+                        vec![TuiAction::ListInbox]
+                    }
+                    ProjectTreeNavRow::SwarmHeader {
+                        swarm_id,
+                        host_peer,
+                        ..
+                    } => {
+                        let key = SwarmKey {
+                            host_peer: host_peer.clone(),
+                            swarm_id: swarm_id.clone(),
+                        };
+                        if let Some(roster) = self.ui_model.state().swarm_rosters.get(&key).cloned()
+                        {
+                            self.set_swarm_roster_for_host(roster, host_peer);
+                        }
+                        self.active_view = ActiveView::SwarmOverlay;
+                        vec![TuiAction::OpenSwarm {
+                            swarm_id: Some(swarm_id),
+                        }]
+                    }
+                    ProjectTreeNavRow::SwarmAgent { row, .. } => {
+                        self.active_view = ActiveView::Transcript;
+                        self.jumped_from_swarm = false;
+                        vec![TuiAction::SwitchSession {
+                            session_id: row.session_id,
+                        }]
+                    }
+                    ProjectTreeNavRow::DirectSession { session, .. } => {
+                        self.active_view = ActiveView::Transcript;
+                        self.jumped_from_swarm = false;
+                        vec![TuiAction::SwitchSession {
+                            session_id: session.session_id,
+                        }]
+                    }
+                    ProjectTreeNavRow::ProjectHeader { .. }
+                    | ProjectTreeNavRow::ProjectIdleSwarmsToggle { .. }
+                    | ProjectTreeNavRow::RetiredWorkersToggle { .. }
+                    | ProjectTreeNavRow::IdleProjectsToggle { .. } => {
+                        self.toggle_project_tree_row(&selected, None);
+                        Vec::new()
+                    }
                 }
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// Expand (`want_expanded == Some(true)`), collapse (`Some(false)`), or toggle (`None`) a
+    /// collapsible row inside the Project-Grouped Tree Navigator by dispatching canonical
+    /// `UiIntent`s to `ui_model`.
+    fn toggle_project_tree_row(&mut self, row: &ProjectTreeNavRow, want_expanded: Option<bool>) {
+        let should_dispatch = |currently_expanded: bool| match want_expanded {
+            None => true,
+            Some(target) => currently_expanded != target,
+        };
+        let mut dispatched = false;
+        match row {
+            ProjectTreeNavRow::ProjectHeader {
+                slug, collapsed, ..
+            } if should_dispatch(!*collapsed) => {
+                let _ = self
+                    .ui_model
+                    .dispatch(UiIntent::ToggleProjectGroup { slug: slug.clone() });
+                dispatched = true;
+            }
+            ProjectTreeNavRow::ProjectIdleSwarmsToggle { slug, expanded, .. }
+                if should_dispatch(*expanded) =>
+            {
+                let _ = self
+                    .ui_model
+                    .dispatch(UiIntent::ToggleProjectIdleSwarms { slug: slug.clone() });
+                dispatched = true;
+            }
+            ProjectTreeNavRow::SwarmHeader {
+                swarm_id,
+                host_peer,
+                collapsed,
+                ..
+            } if should_dispatch(!*collapsed) => {
+                let _ = self
+                    .ui_model
+                    .dispatch(UiIntent::Ui(UiEvent::ToggleSwarmGroup {
+                        swarm_id: swarm_id.as_str().to_owned(),
+                        host_peer: host_peer.clone(),
+                    }));
+                dispatched = true;
+            }
+            ProjectTreeNavRow::SwarmAgent {
+                swarm_id,
+                host_peer,
+                row: agent_row,
+                ..
+            } if agent_row.has_children && should_dispatch(!agent_row.is_collapsed) => {
+                let _ = self.ui_model.dispatch(UiIntent::ToggleSwarmTreeNode {
+                    swarm_id: swarm_id.as_str().to_owned(),
+                    host_peer: host_peer.clone(),
+                    member_name: agent_row.name.clone(),
+                });
+                self.sync_collapsed_tree_nodes_from_model();
+                dispatched = true;
+            }
+            ProjectTreeNavRow::RetiredWorkersToggle {
+                swarm_id,
+                host_peer,
+                ..
+            } if should_dispatch(false) => {
+                let _ = self
+                    .ui_model
+                    .dispatch(UiIntent::Ui(UiEvent::ToggleRetiredWorkers {
+                        swarm_id: swarm_id.as_str().to_owned(),
+                        host_peer: host_peer.clone(),
+                    }));
+                dispatched = true;
+            }
+            ProjectTreeNavRow::IdleProjectsToggle { expanded, .. }
+                if should_dispatch(*expanded) =>
+            {
+                let _ = self.ui_model.dispatch(UiIntent::ToggleIdleProjects);
+                dispatched = true;
+            }
+            _ => {}
+        }
+        if dispatched {
+            let count = self.project_tree_nav_rows().len();
+            self.sessions_overlay.clamp_tree_selection(count);
         }
     }
 
@@ -4127,9 +4752,19 @@ impl AppState {
                 }
             }
             "sessions" => {
+                self.sessions_overlay.mode = if self.has_project_tree_data() {
+                    SessionsNavigatorMode::ProjectTree
+                } else {
+                    SessionsNavigatorMode::FlatSessions
+                };
+                if self.sessions_overlay.mode == SessionsNavigatorMode::ProjectTree {
+                    let count = self.project_tree_nav_rows().len();
+                    self.sessions_overlay.clamp_tree_selection(count);
+                }
                 self.active_view = ActiveView::SessionsOverlay;
                 vec![TuiAction::OpenSessions]
             }
+            "nav" | "workspaces" => self.open_project_tree(),
             "files" => {
                 self.sync_artifacts_from_sources();
                 if self.artifacts_overlay.items.is_empty() {
@@ -6724,6 +7359,11 @@ fn to_model_connection_status(status: &ConnectionStatus) -> ModelConnectionStatu
 }
 
 fn session_summary_to_web(s: &SessionSummary) -> WebSessionSummary {
+    let project_key = if s.meta.project_key.trim().is_empty() {
+        None
+    } else {
+        Some(s.meta.project_key.clone())
+    };
     WebSessionSummary {
         session_id: s.meta.session_id.clone(),
         title: s.meta.title.clone(),
@@ -6732,6 +7372,162 @@ fn session_summary_to_web(s: &SessionSummary) -> WebSessionSummary {
         model: Some(s.meta.model.clone()),
         swarm_id: s.meta.swarm_id.clone(),
         agent_name: s.meta.agent_name.clone(),
+        project_key,
+        host_peer: None,
+    }
+}
+
+fn push_project_group_nav_rows(
+    out: &mut Vec<ProjectTreeNavRow>,
+    project: &SidebarProjectGroup,
+    filter_mode: SidebarFilterMode,
+    active_sid: Option<&SessionId>,
+) {
+    out.push(ProjectTreeNavRow::ProjectHeader {
+        slug: project.slug.clone(),
+        name: project.name.clone(),
+        active_agent_count: project.active_agent_count,
+        total_agent_count: project.total_agent_count,
+        active_swarm_count: project.active_swarm_count,
+        idle_swarm_count: project.idle_swarm_count,
+        is_idle: project.is_idle,
+        is_remote_only: project.is_remote_only,
+        host_label: project.host_label.clone(),
+        collapsed: project.collapsed,
+    });
+    if project.collapsed {
+        return;
+    }
+
+    let show_idle_toggle =
+        !project.idle_swarms.is_empty() && filter_mode == SidebarFilterMode::Active;
+    let expand_idle_swarms = !project.idle_swarms.is_empty()
+        && (project.show_idle_swarms || filter_mode == SidebarFilterMode::All);
+
+    // Build ordered project child entries so branch connectors (`├─ `, `└─ `, `│  `, `   `)
+    // never dangle across swarms, idle-swarm toggles, and direct sessions.
+    enum ProjectChild<'a> {
+        Swarm(&'a SidebarSwarmNode),
+        IdleSwarmsToggle,
+        Session(&'a WebSessionSummary),
+    }
+
+    let mut children: Vec<ProjectChild<'_>> = Vec::new();
+    for sw in &project.active_swarms {
+        children.push(ProjectChild::Swarm(sw));
+    }
+    if show_idle_toggle {
+        children.push(ProjectChild::IdleSwarmsToggle);
+    }
+    if expand_idle_swarms {
+        for sw in &project.idle_swarms {
+            children.push(ProjectChild::Swarm(sw));
+        }
+    }
+    for session in &project.sessions {
+        children.push(ProjectChild::Session(session));
+    }
+
+    let total = children.len();
+    for (idx, child) in children.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        let connector = if is_last { "└─ " } else { "├─ " };
+        let continuation = if is_last { "   " } else { "│  " };
+        match child {
+            ProjectChild::Swarm(sw) => {
+                push_swarm_node_nav_rows(out, sw, connector, continuation);
+            }
+            ProjectChild::IdleSwarmsToggle => {
+                out.push(ProjectTreeNavRow::ProjectIdleSwarmsToggle {
+                    slug: project.slug.clone(),
+                    count: project.idle_swarms.len(),
+                    expanded: project.show_idle_swarms,
+                    connector,
+                });
+            }
+            ProjectChild::Session(session) => {
+                out.push(ProjectTreeNavRow::DirectSession {
+                    is_active_session: active_sid == Some(&session.session_id),
+                    session: session.clone(),
+                    connector,
+                });
+            }
+        }
+    }
+}
+
+fn push_swarm_node_nav_rows(
+    out: &mut Vec<ProjectTreeNavRow>,
+    sw: &SidebarSwarmNode,
+    connector: &'static str,
+    child_continuation: &'static str,
+) {
+    let has_killed_member = sw
+        .visible_rows
+        .iter()
+        .any(|r| r.state == MemberState::Killed);
+    out.push(ProjectTreeNavRow::SwarmHeader {
+        swarm_id: sw.swarm_id.clone(),
+        host_peer: sw.host_peer.clone(),
+        host_label: sw.host_label.clone(),
+        title: sw.title.clone(),
+        active_member_count: sw.active_member_count,
+        total_member_count: sw.total_member_count,
+        working_count: sw.working_count,
+        waiting_count: sw.waiting_count,
+        retired_count: sw.retired_count,
+        is_active: sw.is_active,
+        unread_mentions: sw.unread_mentions,
+        collapsed: sw.collapsed,
+        show_retired_workers: sw.show_retired_workers,
+        connector,
+        has_killed_member,
+    });
+    if sw.collapsed {
+        return;
+    }
+
+    let has_retired_tail = sw.hidden_retired_count > 0;
+    let mut current_root_continuation = "   ";
+
+    for (idx, row) in sw.visible_rows.iter().enumerate() {
+        let rail_prefix = if row.depth == 0 {
+            let has_following_root = sw.visible_rows[(idx + 1)..]
+                .iter()
+                .any(|later| later.depth == 0);
+            let has_following_sibling = has_following_root || has_retired_tail;
+            let root_connector = if has_following_sibling {
+                "├─ "
+            } else {
+                "└─ "
+            };
+            current_root_continuation = if has_following_sibling {
+                "│  "
+            } else {
+                "   "
+            };
+            format!("{child_continuation}{root_connector}")
+        } else {
+            format!(
+                "{child_continuation}{current_root_continuation}{}",
+                row.prefix
+            )
+        };
+        out.push(ProjectTreeNavRow::SwarmAgent {
+            swarm_id: sw.swarm_id.clone(),
+            host_peer: sw.host_peer.clone(),
+            row: row.clone(),
+            rail_prefix,
+        });
+    }
+
+    if has_retired_tail {
+        out.push(ProjectTreeNavRow::RetiredWorkersToggle {
+            swarm_id: sw.swarm_id.clone(),
+            host_peer: sw.host_peer.clone(),
+            hidden_count: sw.hidden_retired_count,
+            rail_prefix: format!("{child_continuation}└─ "),
+        });
     }
 }
 
@@ -6787,8 +7583,8 @@ fn project_tui_swarm_tree_rows(
             }
             skip_above_depth = None;
         }
-        let has_children = child_counts[i] > 0;
-        let collapsed = has_children && collapsed_nodes.contains(&row.name);
+        let has_children = row.has_children || child_counts[i] > 0;
+        let collapsed = row.is_collapsed || (has_children && collapsed_nodes.contains(&row.name));
         if collapsed {
             skip_above_depth = Some(row.depth);
         }
@@ -6799,7 +7595,7 @@ fn project_tui_swarm_tree_rows(
             has_children,
             collapsed,
             child_count: child_counts[i],
-            descendant_count: descendant_counts[i],
+            descendant_count: row.total_descendant_count.max(descendant_counts[i]),
         });
     }
     out

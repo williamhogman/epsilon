@@ -38,6 +38,7 @@
   const DIRTY_SHELL = 1 << 9;
   const DIRTY_COMPOSER = 1 << 10;
   const DIRTY_INBOX = 1 << 11;
+  const DIRTY_AGENTS_ROSTER = 1 << 12;
   const DIRTY_FILE_DRAWER = 1 << 14;
   const DIRTY_TOASTS = 1 << 16;
   const DIRTY_IUI = 1 << 17;
@@ -427,6 +428,7 @@
   const ENTITY_FOCUS_ATTRS = [
     "data-session-id",
     "data-swarm-id",
+    "data-project-slug",
     "data-host-peer",
     "data-item-id",
     "data-card-id",
@@ -1682,7 +1684,7 @@
     if (mask & DIRTY_ONBOARDING) {
       mask |= DIRTY_SIDEBAR | DIRTY_HEADER | DIRTY_MODAL | DIRTY_COMPOSER;
     }
-    if (mask & (DIRTY_INBOX | DIRTY_FILE_DRAWER)) {
+    if (mask & (DIRTY_INBOX | DIRTY_AGENTS_ROSTER | DIRTY_FILE_DRAWER)) {
       mask |= DIRTY_WORKSPACE;
     }
     if (mask & DIRTY_TOASTS) {
@@ -3189,6 +3191,46 @@
         },
         true
       );
+    } else if (action === "toggle-project-group") {
+      if (btn.dataset.projectSlug) {
+        dispatchUiEvent(
+          { type: "toggle_project_group", slug: btn.dataset.projectSlug },
+          true
+        );
+      }
+    } else if (action === "toggle-idle-projects") {
+      dispatchUiEvent({ type: "toggle_idle_projects" }, true);
+    } else if (action === "set-sidebar-filter") {
+      dispatchUiEvent(
+        {
+          type: "set_sidebar_filter_mode",
+          mode: btn.dataset.mode === "all" ? "all" : "active",
+        },
+        true
+      );
+    } else if (action === "clear-sidebar-query") {
+      dispatchUiEvent({ type: "set_sidebar_query", query: "" }, true);
+      const searchInput = root.querySelector('input[data-action="sidebar-query"]');
+      if (searchInput) searchInput.focus({ preventScroll: true });
+    } else if (action === "toggle-project-idle-swarms") {
+      if (btn.dataset.projectSlug) {
+        dispatchUiEvent(
+          { type: "toggle_project_idle_swarms", slug: btn.dataset.projectSlug },
+          true
+        );
+      }
+    } else if (action === "toggle-swarm-tree-node") {
+      if (btn.dataset.swarmId && btn.dataset.member) {
+        dispatchUiEvent(
+          {
+            type: "toggle_swarm_tree_node",
+            swarm_id: btn.dataset.swarmId,
+            host_peer: btn.dataset.hostPeer || null,
+            member_name: btn.dataset.member,
+          },
+          true
+        );
+      }
     } else if (action === "open-user-agent" || action === "open-cos") {
       saveCurrentChatViewState();
       dispatchUiEvent({ type: "open_user_agent" });
@@ -3476,6 +3518,8 @@
       dispatchUiEvent({ type: "update_palette_query", query: target.value }, true);
     } else if (target.dataset && target.dataset.action === "agents-filter") {
       dispatchUiEvent({ type: "set_agents_filter", query: target.value }, true);
+    } else if (target.dataset && target.dataset.action === "sidebar-query") {
+      dispatchUiEvent({ type: "set_sidebar_query", query: target.value }, true);
     } else if (
       target.name === "board_text" ||
       (target.name === "body" && target.closest('form[data-action="post-board"]'))

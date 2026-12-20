@@ -2599,10 +2599,20 @@ fn swarm_hierarchical_tree_ordering_collapse_expand_and_visible_row_jump() {
     assert_eq!(rows[4].prefix, "│  └─ ");
     assert_eq!(rows[5].prefix, "└─ ");
 
-    // Open Swarm overlay and verify rendered tree connectors and expanded chevrons.
+    // Open Swarm overlay: retired worker `leaf-x` is folded by default via `UiModel::agents_roster_view()`.
     state.handle_key(key(KeyCode::Tab));
     assert_eq!(state.active_view, ActiveView::SwarmOverlay);
+    let folded_retired_screen = render_to_string(&state, 110, 26);
+    assert!(folded_retired_screen.contains("Working: 3"));
+    assert!(folded_retired_screen.contains("Waiting: 2"));
+    assert!(folded_retired_screen.contains("Retired: 1"));
+    assert!(folded_retired_screen.contains("[r: show +1 retired]"));
+    assert!(!folded_retired_screen.contains("leaf-x"));
+
+    // Press `r` to reveal retired workers and verify full tree connectors, role badges, and chevrons.
+    assert!(state.handle_key(key(KeyCode::Char('r'))).is_empty());
     let expanded_screen = render_to_string(&state, 110, 26);
+    assert!(expanded_screen.contains("[r: hide retired]"));
     assert!(expanded_screen.contains("*▾ coordinator"));
     assert!(expanded_screen.contains("├─ ▾ lead-a"));
     assert!(expanded_screen.contains("│  ├─ ▾ sub-2"));
@@ -2756,13 +2766,16 @@ fn swarm_tree_cycle_safety_handles_self_and_mutual_parent_cycles() {
         vec!["coordinator", "cycle-a", "cycle-b", "orphan", "self-loop"]
     );
 
-    // Rendering in Swarm view does not panic or loop infinitely.
+    // Rendering in Swarm view does not panic or loop infinitely; press `r` to also show retired `orphan`.
     state.active_view = ActiveView::SwarmOverlay;
+    let active_screen = render_to_string(&state, 100, 24);
+    assert!(active_screen.contains("coordinator"));
+    assert!(active_screen.contains("cycle-a"));
+    assert!(active_screen.contains("cycle-b"));
+    assert!(active_screen.contains("self-loop"));
+    assert!(!active_screen.contains("orphan"));
+    state.handle_key(key(KeyCode::Char('r')));
     let screen = render_to_string(&state, 100, 24);
-    assert!(screen.contains("coordinator"));
-    assert!(screen.contains("cycle-a"));
-    assert!(screen.contains("cycle-b"));
-    assert!(screen.contains("self-loop"));
     assert!(screen.contains("orphan"));
 }
 
