@@ -1075,8 +1075,12 @@ impl DaemonState {
                 AgentLifecycleState::Idle,
             ))?;
             scopes.set_agent_scope(USER_AGENT_AGENT_ID, ScopeId::from(USER_AGENT_SCOPE_ID))?;
-            scopes
-                .set_agent_boot_skills(USER_AGENT_AGENT_ID, vec![chief_of_staff_boot_snapshot()])?;
+            if scopes.agent_boot_skills(USER_AGENT_AGENT_ID).is_empty() {
+                scopes.set_agent_boot_skills(
+                    USER_AGENT_AGENT_ID,
+                    vec![chief_of_staff_boot_snapshot()],
+                )?;
+            }
         }
         self.persist_scope_store().await
     }

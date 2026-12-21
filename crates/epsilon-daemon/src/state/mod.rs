@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
-use epsilon_bus::IrohBusTransport;
+use epsilon_bus::{Ed25519KeyPair, Ed25519KeyPairExt, IrohBusTransport};
 use epsilon_core::{
     ActiveWriterLease, AgentControlHandle, AgentLoop, AgentRuntimeDeps, BarrierStatus, BranchKey,
     BranchLatch, CausalSnapshot, Clock, CoreError, CoreResult, DEFAULT_MESH_SCOPE_ID,
@@ -28,8 +28,8 @@ use epsilon_core::{
     Scheduler, SchedulerTrigger, ScopeRecoveryBudgetConfig, ScopeRecoveryBudgetState, ScopeStore,
     ScopeSyncLog, SessionTree, StreamWatchdogConfig, SwarmManager, TurnRunSummary,
     USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentStore, VictimRank, WorkspaceBackend,
-    WorkspaceFs, chief_of_staff_boot_snapshot, join_posix_path, normalize_posix_path, sha256_hex,
-    user_agent_to_agent_record, user_agent_to_scope_node,
+    WorkspaceFs, chief_of_staff_boot_snapshot, is_ed25519_peer_id_hex, join_posix_path,
+    normalize_posix_path, sha256_hex, user_agent_to_agent_record, user_agent_to_scope_node,
 };
 
 use epsilon_mcp::{McpConfig, McpPool};
@@ -39,7 +39,7 @@ use epsilon_proto::{
     EventScope, FaultClass, GatewayNodeSnapshot, MemberState, ModelConfig, PeerId, ProjectRecord,
     ProjectSlug, ProjectSpendReport, PromptMode, RpcError, RpcProxyResponse, RpcRequest,
     RpcResponse, ScheduleId, ScopeId, SessionId, SessionState, SwarmId, SwarmRoster,
-    SystemNoticeKind, TaskId, TaskInfo, WaitReason,
+    SystemNoticeKind, TaskId, TaskInfo, UserAgentPlacement, UserAgentRecord, WaitReason,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use rand::RngCore;
@@ -1820,9 +1820,44 @@ impl DaemonState {
         snapshot.save(self.fs.as_ref(), &path).await
     }
 
+    /// Return whether `ua` is locally owned as an active home writer for startup/cold-load model
+    /// reconciliation (`PR-08`):
+    /// - Non-hex logical `server_id` (e.g. `"local"`, `"srv-a"`): locally writable (`true`).
+    /// - 64-hex Ed25519 `PeerId`: `true` strictly if `<home>/bus.key` already exists on disk and
+    ///   its `peer_id()` equals `server_id` (never generates a key during hydration, and never
+    ///   reconciles a fenced standby's stale pre-fence `session.jsonl` over a newer backup).
+    pub(super) async fn is_user_agent_local_home_for_reconcile(
+        &self,
+        ua: &UserAgentRecord,
+    ) -> bool {
+        let pinned_server = match &ua.placement {
+            UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+        };
+        if !is_ed25519_peer_id_hex(pinned_server) {
+            return true;
+        }
+        let key_path = self.config.home_dir.join("bus.key");
+        let _guard = self.bus_key_lock.lock().await;
+        tokio::task::spawn_blocking(move || Ed25519KeyPair::load_from_file(&key_path))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|kp| kp.peer_id().as_str() == pinned_server)
+    }
+
     pub(crate) async fn hydrate_scope_store(&self) -> CoreResult<()> {
         let projects = self.project_store.lock().await.list().await?;
-        let ua_opt = self.user_agent_store.lock().await.status().await?;
+        let mut ua_opt = self.user_agent_store.lock().await.status().await?;
+        if let Some(ref ua) = ua_opt
+            && self.is_user_agent_local_home_for_reconcile(ua).await
+        {
+            ua_opt = self
+                .user_agent_store
+                .lock()
+                .await
+                .reconcile_model_from_session()
+                .await?;
+        }
         let now_ms = self.clock.now_ms();
         {
             let mut scopes = self.scope_store.lock().await;
@@ -1861,10 +1896,12 @@ impl DaemonState {
                     USER_AGENT_AGENT_ID,
                     epsilon_proto::ScopeId::from(USER_AGENT_SCOPE_ID),
                 );
-                let _ = scopes.set_agent_boot_skills(
-                    USER_AGENT_AGENT_ID,
-                    vec![chief_of_staff_boot_snapshot()],
-                );
+                if scopes.agent_boot_skills(USER_AGENT_AGENT_ID).is_empty() {
+                    let _ = scopes.set_agent_boot_skills(
+                        USER_AGENT_AGENT_ID,
+                        vec![chief_of_staff_boot_snapshot()],
+                    );
+                }
             }
         }
         Ok(())
