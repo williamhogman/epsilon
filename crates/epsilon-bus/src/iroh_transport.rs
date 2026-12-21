@@ -3452,7 +3452,7 @@ impl IrohBusTransport {
         Ok(())
     }
 
-    /// Remove a previously registered peer address and close any cached outbound connections.
+    /// Remove a previously registered peer address and close any active or cached outbound connections.
     pub fn remove_peer_addr(&self, peer: &PeerId) {
         if let Ok(mut guard) = self.shared.peer_addrs.write() {
             guard.remove(peer);
@@ -3460,6 +3460,11 @@ impl IrohBusTransport {
         if let Ok(mut guard) = self.shared.peer_addr_epochs.write() {
             guard.remove(peer);
         }
+        self.shared.close_matching_conns(
+            |entry| &entry.peer_id == peer && entry.direction == ConnDirection::Outbound,
+            ERR_SHUTDOWN,
+            b"peer removed",
+        );
         self.evict_outbound_conn(peer, ActiveAlpnKind::Bus, ERR_SHUTDOWN, b"peer removed");
         self.evict_outbound_conn(peer, ActiveAlpnKind::Rpc, ERR_SHUTDOWN, b"peer removed");
         if let Ok(mut locks) = self.dial_locks.lock() {
@@ -3612,12 +3617,12 @@ impl IrohBusTransport {
             .map_err(|_| BusError::InvalidState("authorizer lock poisoned".to_owned()))?;
         guard.revoke_mesh_peer(peer_id.clone())?;
         drop(guard);
-        self.remove_peer_addr(&peer_id);
         self.shared.close_matching_conns(
             |entry| entry.matches_mesh_peer(&peer_id),
             ERR_UNAUTHORIZED,
             b"mesh revoked",
         );
+        self.remove_peer_addr(&peer_id);
         self.shared.bump_revocation_watch();
         Ok(())
     }
@@ -3650,14 +3655,14 @@ impl IrohBusTransport {
             || mesh_authz.revoked_peers().len() != before_peers;
         drop(guard);
         if changed {
-            for peer_id in &peers_set {
-                self.remove_peer_addr(peer_id);
-            }
             self.shared.close_matching_conns(
                 |entry| entry.matches_mesh_revocations(&certs_set, &peers_set),
                 ERR_UNAUTHORIZED,
                 b"mesh revoked",
             );
+            for peer_id in &peers_set {
+                self.remove_peer_addr(peer_id);
+            }
             self.shared.bump_revocation_watch();
         }
         Ok(())

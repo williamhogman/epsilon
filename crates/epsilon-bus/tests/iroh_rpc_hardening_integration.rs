@@ -1297,13 +1297,34 @@ async fn pooled_rpc_liveness_timeout_preserves_healthy_sibling_streams_and_revoc
         assert_eq!(read_tokio_io(&mut srv_r2, 7).await, b"v2-ping");
         write_tokio_io(&mut srv_s2, b"v2-pong").await;
 
-        // Live revocation MUST immediately close BOTH detached conn1 AND pooled conn2!
+        // Live revocation MUST immediately close BOTH detached conn1 AND pooled conn2
+        // with ERR_UNAUTHORIZED (code 1), NOT ERR_SHUTDOWN (code 0)!
         let (c1_res, c2_res) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(3), conn1.closed()),
             tokio::time::timeout(Duration::from_secs(3), conn2.closed()),
         );
-        c1_res.expect("revocation must immediately close detached conn1");
-        c2_res.expect("revocation must immediately close pooled conn2");
+        let c1_err = c1_res.expect("revocation must immediately close detached conn1");
+        let c2_err = c2_res.expect("revocation must immediately close pooled conn2");
+        assert!(
+            matches!(
+                c1_err,
+                iroh::endpoint::ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+                    error_code,
+                    ..
+                }) if error_code == iroh::endpoint::VarInt::from_u32(1)
+            ),
+            "detached conn1 must close with ERR_UNAUTHORIZED (1), got: {c1_err:?}"
+        );
+        assert!(
+            matches!(
+                c2_err,
+                iroh::endpoint::ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+                    error_code,
+                    ..
+                }) if error_code == iroh::endpoint::VarInt::from_u32(1)
+            ),
+            "pooled conn2 must close with ERR_UNAUTHORIZED (1), got: {c2_err:?}"
+        );
 
         raw_server.close().await;
     });
@@ -1369,6 +1390,193 @@ async fn pooled_rpc_liveness_timeout_preserves_healthy_sibling_streams_and_revoc
             .expect("pooled v2 recv must fail promptly on revoke")
             .is_err(),
         "pooled v2 rpc stream must terminate on live revocation"
+    );
+    assert_eq!(client.active_connection_count(), 0);
+
+    server_task.await.expect("server task completed cleanly");
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn remove_peer_addr_closes_detached_draining_and_pooled_outbound_connections() {
+    let now_ms = 1_750_000_000_000u64;
+    let clock = Arc::new(FixedClock::new(now_ms));
+
+    let mesh_ca = Ed25519KeyPair::generate();
+    let server_key = Ed25519KeyPair::generate();
+    let client_key = Ed25519KeyPair::generate();
+
+    let server_cert = make_root_node_cert(
+        &mesh_ca,
+        "cert-rm-peer-srv",
+        server_key.peer_id(),
+        "srv",
+        NodeTrustTier::OwnerDevice,
+        false,
+        vec![],
+        (now_ms - 1_000, now_ms + 3_600_000),
+    );
+    let client_cert = make_root_node_cert(
+        &mesh_ca,
+        "cert-rm-peer-cli",
+        client_key.peer_id(),
+        "cli",
+        NodeTrustTier::OwnerDevice,
+        false,
+        vec![],
+        (now_ms - 1_000, now_ms + 3_600_000),
+    );
+
+    let mut multi = MultiScopeAuthorizer::default();
+    multi.set_mesh_authorizer(Some(MeshNodeAuthorizer::new(mesh_ca.public_key_hex())));
+
+    let raw_server = Endpoint::builder(presets::Minimal)
+        .secret_key(server_key.to_iroh_secret_key())
+        .alpns(vec![EPSILON_RPC_ALPN.to_vec()])
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind raw rpc server")
+        .relay_mode(RelayMode::Disabled)
+        .portmapper_config(PortmapperConfig::Disabled)
+        .net_report_config(NetReportConfig::minimal())
+        .bind()
+        .await
+        .expect("raw rpc server bind");
+    let raw_server_addr = raw_server.addr();
+    let srv_cert_for_task = server_cert.clone();
+
+    async fn read_rpc_hello(recv: &mut iroh::endpoint::RecvStream) {
+        let mut hdr = [0u8; 5];
+        recv.read_exact(&mut hdr).await.expect("read rpc hello hdr");
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len];
+        recv.read_exact(&mut body)
+            .await
+            .expect("read rpc hello body");
+    }
+
+    async fn write_rpc_welcome(send: &mut iroh::endpoint::SendStream, srv_cert: &SignedNodeCert) {
+        let welcome = serde_json::json!({
+            "Accepted": {
+                "wire_version": 1,
+                "protocol_min": 1,
+                "protocol_max": 2,
+                "negotiated_protocol": 2,
+                "daemon_version": "0.2.0-raw",
+                "capabilities": ["rpc_stream_v1"],
+                "node_cert": srv_cert,
+            }
+        });
+        let w_bytes = serde_json::to_vec(&welcome).expect("serialize welcome");
+        let mut w_hdr = [0u8; 5];
+        w_hdr[0] = 1;
+        w_hdr[1..5].copy_from_slice(&(w_bytes.len() as u32).to_be_bytes());
+        send.write_all(&w_hdr).await.expect("write welcome hdr");
+        send.write_all(&w_bytes).await.expect("write welcome body");
+    }
+
+    let server_task = tokio::spawn(async move {
+        let conn1 = raw_server
+            .accept()
+            .await
+            .expect("accept conn1")
+            .await
+            .expect("handshake conn1");
+        let (mut srv_s1, mut srv_r1) = conn1.accept_bi().await.expect("accept sibling");
+        read_rpc_hello(&mut srv_r1).await;
+        write_rpc_welcome(&mut srv_s1, &srv_cert_for_task).await;
+
+        // Stall stream 2 on conn1 so client detaches conn1 and dials conn2.
+        let (_s_stall, mut r_stall) = conn1.accept_bi().await.expect("accept stalled stream");
+        read_rpc_hello(&mut r_stall).await;
+
+        let conn2 = tokio::time::timeout(Duration::from_secs(5), async {
+            raw_server
+                .accept()
+                .await
+                .expect("accept conn2")
+                .await
+                .expect("handshake conn2")
+        })
+        .await
+        .expect("client must redial conn2");
+        let (mut srv_s2, mut srv_r2) = conn2.accept_bi().await.expect("accept conn2 stream");
+        read_rpc_hello(&mut srv_r2).await;
+        write_rpc_welcome(&mut srv_s2, &srv_cert_for_task).await;
+
+        // remove_peer_addr MUST immediately close BOTH detached conn1 and pooled conn2 with ERR_SHUTDOWN (0).
+        let (c1_res, c2_res) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(3), conn1.closed()),
+            tokio::time::timeout(Duration::from_secs(3), conn2.closed()),
+        );
+        let c1_err = c1_res.expect("remove_peer_addr must close detached conn1");
+        let c2_err = c2_res.expect("remove_peer_addr must close pooled conn2");
+        assert!(
+            matches!(
+                c1_err,
+                iroh::endpoint::ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+                    error_code,
+                    ..
+                }) if error_code == iroh::endpoint::VarInt::from_u32(0)
+            ),
+            "detached conn1 must close with ERR_SHUTDOWN (0), got: {c1_err:?}"
+        );
+        assert!(
+            matches!(
+                c2_err,
+                iroh::endpoint::ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+                    error_code,
+                    ..
+                }) if error_code == iroh::endpoint::VarInt::from_u32(0)
+            ),
+            "pooled conn2 must close with ERR_SHUTDOWN (0), got: {c2_err:?}"
+        );
+
+        raw_server.close().await;
+    });
+
+    let client = IrohBusTransport::bind(
+        IrohBusConfig::local_only(KeySource::InMemory(client_key))
+            .with_multi_scope_authorizer(multi)
+            .with_node_cert(client_cert)
+            .with_clock(clock)
+            .with_handshake_timeout(Duration::from_secs(10))
+            .with_pooled_liveness_timeout(Duration::from_millis(300)),
+    )
+    .await
+    .expect("bind client");
+    client
+        .register_peer_addr(raw_server_addr)
+        .expect("register raw server addr");
+
+    let mut rpc_sibling = client
+        .open_rpc_stream(&server_key.peer_id())
+        .await
+        .expect("open sibling rpc stream");
+    let mut rpc_v2 = client
+        .open_rpc_stream(&server_key.peer_id())
+        .await
+        .expect("redialed rpc stream must succeed");
+    assert_eq!(client.active_connection_count(), 2);
+
+    // Removing the peer address MUST close BOTH the detached draining conn1 AND pooled conn2!
+    client.remove_peer_addr(&server_key.peer_id());
+
+    let mut buf1 = [0u8; 4];
+    let mut buf2 = [0u8; 4];
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), rpc_sibling.recv.read(&mut buf1))
+            .await
+            .expect("detached sibling recv must fail promptly on remove_peer_addr")
+            .is_err(),
+        "detached sibling rpc stream must close on remove_peer_addr"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), rpc_v2.recv.read(&mut buf2))
+            .await
+            .expect("pooled v2 recv must fail promptly on remove_peer_addr")
+            .is_err(),
+        "pooled v2 rpc stream must close on remove_peer_addr"
     );
     assert_eq!(client.active_connection_count(), 0);
 
