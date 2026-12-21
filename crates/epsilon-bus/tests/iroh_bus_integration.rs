@@ -1560,3 +1560,281 @@ async fn test7_real_iroh_transports_survive_inbox_saturation_ack_timeout_without
     client.shutdown().await.expect("shutdown client");
     server.shutdown().await.expect("shutdown server");
 }
+
+#[tokio::test]
+async fn test8_pooled_bus_liveness_timeout_detaches_without_killing_healthy_siblings_and_drains_cleanly()
+ {
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    use epsilon_bus::EPSILON_BUS_ALPN;
+    use iroh::endpoint::{NetReportConfig, PortmapperConfig, RecvStream, SendStream, presets};
+    use iroh::{Endpoint, RelayMode};
+    use tokio::sync::Notify;
+
+    async fn read_wire_handshake(recv: &mut RecvStream) {
+        let mut hdr = [0u8; 5];
+        recv.read_exact(&mut hdr)
+            .await
+            .expect("read client hello hdr");
+        assert_eq!(hdr[0], 1, "expected WIRE_VERSION 1");
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len];
+        recv.read_exact(&mut body)
+            .await
+            .expect("read client hello body");
+    }
+
+    async fn write_server_accepted(send: &mut SendStream, server_cert: &SignedJoinCert) {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "Accepted": { "join_cert": server_cert }
+        }))
+        .expect("serialize ServerHello::Accepted");
+        let mut hdr = [0u8; 5];
+        hdr[0] = 1;
+        hdr[1..5].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        send.write_all(&hdr).await.expect("write server hello hdr");
+        send.write_all(&body)
+            .await
+            .expect("write server hello body");
+    }
+
+    async fn write_server_rejected(send: &mut SendStream, reason: &str) {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "Rejected": { "reason": reason }
+        }))
+        .expect("serialize ServerHello::Rejected");
+        let mut hdr = [0u8; 5];
+        hdr[0] = 1;
+        hdr[1..5].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        send.write_all(&hdr).await.expect("write server reject hdr");
+        send.write_all(&body)
+            .await
+            .expect("write server reject body");
+    }
+
+    async fn read_wire_frame(recv: &mut RecvStream) -> Vec<u8> {
+        let mut alpn_len_buf = [0u8; 2];
+        recv.read_exact(&mut alpn_len_buf)
+            .await
+            .expect("read alpn_len");
+        let alpn_len = u16::from_be_bytes(alpn_len_buf) as usize;
+        let mut alpn = vec![0u8; alpn_len];
+        recv.read_exact(&mut alpn).await.expect("read alpn");
+        let mut payload_len_buf = [0u8; 4];
+        recv.read_exact(&mut payload_len_buf)
+            .await
+            .expect("read payload_len");
+        let payload_len = u32::from_be_bytes(payload_len_buf) as usize;
+        let mut payload = vec![0u8; payload_len];
+        recv.read_exact(&mut payload).await.expect("read payload");
+        payload
+    }
+
+    let now_ms = 1_700_000_000_000u64;
+    let clock = Arc::new(FixedClock::new(now_ms));
+
+    let ca = Ed25519KeyPair::generate();
+    let swarm_id = SwarmId::from("swarm-pooled-liveness-isolation");
+    let project = Some(ProjectSlug::from("epsilon"));
+    let authz = JoinCertAuthorizer::new(ca.public_key_hex(), swarm_id.clone(), project.clone());
+
+    let server_key = Ed25519KeyPair::generate();
+    let client_key = Ed25519KeyPair::generate();
+    let server_cert = make_cert(
+        &ca,
+        "cert-liveness-srv",
+        swarm_id.as_str(),
+        Some("epsilon"),
+        server_key.peer_id(),
+        PeerRole::Coordinator,
+        (now_ms - 1_000, now_ms + 600_000),
+    );
+    let client_cert = make_cert(
+        &ca,
+        "cert-liveness-cli",
+        swarm_id.as_str(),
+        Some("epsilon"),
+        client_key.peer_id(),
+        PeerRole::Worker,
+        (now_ms - 1_000, now_ms + 600_000),
+    );
+
+    let raw_server = Endpoint::builder(presets::Minimal)
+        .secret_key(server_key.to_iroh_secret_key())
+        .alpns(vec![EPSILON_BUS_ALPN.to_vec()])
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind raw server")
+        .relay_mode(RelayMode::Disabled)
+        .portmapper_config(PortmapperConfig::Disabled)
+        .net_report_config(NetReportConfig::minimal())
+        .bind()
+        .await
+        .expect("raw server bind");
+    let raw_server_addr = raw_server.addr();
+    let server_peer_id = server_key.peer_id().clone();
+
+    let client = Arc::new(
+        IrohBusTransport::bind(
+            IrohBusConfig::local_only(KeySource::InMemory(client_key))
+                .with_authorizer(authz)
+                .with_join_cert(client_cert)
+                .with_clock(clock)
+                .with_handshake_timeout(Duration::from_secs(10))
+                .with_frame_timeout(Duration::from_secs(10))
+                .with_pooled_liveness_timeout(Duration::from_millis(300)),
+        )
+        .await
+        .expect("bind client"),
+    );
+    client
+        .register_peer_addr(raw_server_addr)
+        .expect("register raw server addr");
+
+    let sibling_frame_seen = Arc::new(Notify::new());
+    let sibling_frame_seen_srv = Arc::clone(&sibling_frame_seen);
+    let conn1_closed_notified = Arc::new(Notify::new());
+    let conn1_closed_srv = Arc::clone(&conn1_closed_notified);
+    let server_cert_srv = server_cert.clone();
+
+    let server_task = tokio::spawn(async move {
+        // Connection 1: warmup stream.
+        let conn1 = raw_server
+            .accept()
+            .await
+            .expect("accept conn1")
+            .await
+            .expect("handshake conn1");
+        let conn1_id = conn1.stable_id();
+        let (mut s_warm, mut r_warm) = conn1.accept_bi().await.expect("accept warmup");
+        read_wire_handshake(&mut r_warm).await;
+        write_server_accepted(&mut s_warm, &server_cert_srv).await;
+        assert_eq!(read_wire_frame(&mut r_warm).await, b"warmup");
+        s_warm.write_all(&[0x00]).await.expect("ack warmup");
+        let _ = s_warm.finish();
+
+        // Stream A on conn1: healthy sibling waiting in Step 4 for frame ACK.
+        let (mut s_sib, mut r_sib) = conn1.accept_bi().await.expect("accept healthy sibling");
+        read_wire_handshake(&mut r_sib).await;
+        write_server_accepted(&mut s_sib, &server_cert_srv).await;
+        assert_eq!(read_wire_frame(&mut r_sib).await, b"healthy-sibling");
+        sibling_frame_seen_srv.notify_one();
+
+        // Stream B on conn1: stall handshake response so client hits pooled_liveness_timeout (300ms).
+        let (_s_stall, mut r_stall) = conn1.accept_bi().await.expect("accept stalled liveness");
+        read_wire_handshake(&mut r_stall).await;
+
+        // Client MUST detach conn1 WITHOUT closing it and redial conn2 for the timed-out stream.
+        let conn2 = tokio::time::timeout(Duration::from_secs(5), async {
+            raw_server
+                .accept()
+                .await
+                .expect("accept conn2")
+                .await
+                .expect("handshake conn2")
+        })
+        .await
+        .expect("client must transparently redial conn2 after pooled liveness timeout");
+        let conn2_id = conn2.stable_id();
+        assert_ne!(conn2_id, conn1_id, "redial must establish a new connection");
+        let (mut s2, mut r2) = conn2.accept_bi().await.expect("accept redialed stream");
+        read_wire_handshake(&mut r2).await;
+        write_server_accepted(&mut s2, &server_cert_srv).await;
+        assert_eq!(read_wire_frame(&mut r2).await, b"liveness-redial");
+        s2.write_all(&[0x00]).await.expect("ack redialed stream");
+        let _ = s2.finish();
+
+        // CRITICAL: conn1 MUST still be open while healthy sibling Stream A is in flight!
+        assert!(
+            conn1.close_reason().is_none(),
+            "pooled liveness eviction MUST NOT force-close shared conn1 while sibling stream is in flight"
+        );
+
+        // Now release Stream A's ACK on conn1; sibling must finish cleanly!
+        s_sib.write_all(&[0x00]).await.expect("ack healthy sibling");
+        let _ = s_sib.finish();
+
+        // Once Stream A finishes and drops its stream handles on client, detached conn1 MUST
+        // automatically close (no leaked zombie connection!).
+        tokio::time::timeout(Duration::from_secs(5), conn1.closed())
+            .await
+            .expect("detached conn1 must close automatically once its last sibling stream drains");
+        conn1_closed_srv.notify_one();
+
+        // AuthOrProtocol rejection on conn2 MUST still immediately evict & close conn2!
+        let (mut s2_rej, mut r2_rej) = conn2.accept_bi().await.expect("accept auth-reject stream");
+        read_wire_handshake(&mut r2_rej).await;
+        write_server_rejected(&mut s2_rej, "auth rejected for test").await;
+        let _ = s2_rej.finish();
+        tokio::time::timeout(Duration::from_secs(5), conn2.closed())
+            .await
+            .expect("AuthOrProtocol rejection must immediately close conn2");
+
+        raw_server.close().await;
+    });
+
+    // 1. Warm up pooled connection.
+    client
+        .send_frame(&server_peer_id, ALPN_SWARM_SYNC, b"warmup".to_vec())
+        .await
+        .expect("warmup send");
+    assert_eq!(client.active_connection_count(), 1);
+
+    // 2. Start healthy sibling Stream A on conn1 and wait until it is waiting for ACK.
+    let client_a = Arc::clone(&client);
+    let srv_a = server_peer_id.clone();
+    let sibling_task = tokio::spawn(async move {
+        client_a
+            .send_frame(&srv_a, ALPN_SWARM_SYNC, b"healthy-sibling".to_vec())
+            .await
+    });
+    sibling_frame_seen.notified().await;
+
+    // 3. Start Stream B on the same pooled conn1: it hits pooled_liveness_timeout (300ms),
+    //    detaches conn1 without force-closing it, redials conn2, and succeeds!
+    client
+        .send_frame(
+            &server_peer_id,
+            ALPN_SWARM_SYNC,
+            b"liveness-redial".to_vec(),
+        )
+        .await
+        .expect("stream hitting pooled liveness timeout must redial cleanly on conn2");
+
+    // 4. Healthy sibling Stream A on detached conn1 MUST succeed with ZERO connection loss!
+    sibling_task
+        .await
+        .expect("join sibling")
+        .expect("healthy sibling stream on shared pooled connection must NOT be killed");
+
+    // 5. Detached conn1 closes and clears from ActiveConnRegistry (leaving only conn2).
+    conn1_closed_notified.notified().await;
+    let mut drained_to_one = false;
+    for _ in 0..100 {
+        if client.active_connection_count() == 1 {
+            drained_to_one = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        drained_to_one,
+        "detached conn1 must be removed from ActiveConnRegistry after drain (count={})",
+        client.active_connection_count()
+    );
+
+    // 6. AuthOrProtocol rejection on conn2 MUST still evict & close conn2 promptly.
+    let rej_err = client
+        .send_frame(&server_peer_id, ALPN_SWARM_SYNC, b"reject-me".to_vec())
+        .await
+        .expect_err("ServerHello::Rejected must fail");
+    assert!(
+        matches!(rej_err, BusError::InvalidState(_)),
+        "expected InvalidState on rejection, got: {rej_err:?}"
+    );
+
+    server_task.await.expect("server task completed cleanly");
+    client.shutdown().await.expect("shutdown client");
+    assert_eq!(client.active_connection_count(), 0);
+}

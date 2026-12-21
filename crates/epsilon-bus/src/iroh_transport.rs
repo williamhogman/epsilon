@@ -26,8 +26,8 @@ use epsilon_proto::{
 };
 use iroh::endpoint::{
     ApplicationClose, BindError, BindOpts, Connection, ConnectionError, NetReportConfig,
-    PortmapperConfig, ReadError, ReadExactError, RecvStream, SendStream, VarInt, WriteError,
-    presets,
+    PortmapperConfig, ReadError, ReadExactError, RecvStream, SendStream, VarInt,
+    WeakConnectionHandle, WriteError, presets,
 };
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{
@@ -1062,7 +1062,8 @@ enum ConnDirection {
 
 #[derive(Clone)]
 struct ActiveConnEntry {
-    conn: Connection,
+    stable_id: usize,
+    conn: WeakConnectionHandle,
     peer_id: PeerId,
     direction: ConnDirection,
     alpn_kind: ActiveAlpnKind,
@@ -1167,14 +1168,15 @@ impl ActiveConnRegistry {
 
     fn register(
         &self,
-        conn: Connection,
+        conn: &Connection,
         peer_id: PeerId,
         direction: ConnDirection,
         alpn_kind: ActiveAlpnKind,
     ) -> u64 {
         let conn_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let entry = ActiveConnEntry {
-            conn,
+            stable_id: conn.stable_id(),
+            conn: conn.weak_handle(),
             peer_id,
             direction,
             alpn_kind,
@@ -1211,7 +1213,7 @@ impl ActiveConnRegistry {
     fn update_mesh_auth_by_stable_id(&self, stable_id: usize, auth: &AuthorizedNode) {
         if let Ok(mut guard) = self.conns.write() {
             for entry in guard.values_mut() {
-                if entry.conn.stable_id() == stable_id {
+                if entry.stable_id == stable_id {
                     entry.cert_id = Some(auth.cert_id.clone());
                     entry.enrolled_by_cert_id = auth.enrolled_by_cert_id.clone();
                     entry.enrolled_by_peer_id = auth.enrolled_by_peer_id.clone();
@@ -1249,7 +1251,7 @@ impl ActiveConnRegistry {
     ) {
         if let Ok(mut guard) = self.conns.write() {
             for entry in guard.values_mut() {
-                if entry.conn.stable_id() == stable_id {
+                if entry.stable_id == stable_id {
                     entry.swarm_cert_ids.insert(cert_id.to_owned());
                     entry.swarm_ids.insert(swarm_id.clone());
                     entry.expires_at_ms = Some(match entry.expires_at_ms {
@@ -1292,7 +1294,13 @@ impl ActiveConnRegistry {
         let guard = self.conns.read().ok()?;
         let mut best: Option<(u8, Connection)> = None;
         for entry in guard.values() {
-            if &entry.peer_id != peer || entry.conn.close_reason().is_some() {
+            if &entry.peer_id != peer {
+                continue;
+            }
+            let Some(conn) = entry.conn.upgrade() else {
+                continue;
+            };
+            if conn.close_reason().is_some() {
                 continue;
             }
             let rank = match (entry.alpn_kind, entry.direction) {
@@ -1302,7 +1310,7 @@ impl ActiveConnRegistry {
                 (ActiveAlpnKind::Bus, ConnDirection::Inbound) => 3,
             };
             if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
-                best = Some((rank, entry.conn.clone()));
+                best = Some((rank, conn));
             }
         }
         best.map(|(_, c)| c)
@@ -1314,7 +1322,11 @@ impl ActiveConnRegistry {
         };
         guard
             .values()
-            .filter(|e| e.conn.close_reason().is_none())
+            .filter(|e| {
+                e.conn
+                    .upgrade()
+                    .is_some_and(|conn| conn.close_reason().is_none())
+            })
             .map(|e| e.peer_id.clone())
             .collect()
     }
@@ -1333,7 +1345,7 @@ struct ActiveConnGuard {
 impl ActiveConnGuard {
     fn register(
         registry: Arc<ActiveConnRegistry>,
-        conn: Connection,
+        conn: &Connection,
         peer_id: PeerId,
         direction: ConnDirection,
         alpn_kind: ActiveAlpnKind,
@@ -1655,10 +1667,12 @@ impl TransportShared {
         reason: &[u8],
     ) {
         let matched = self.active_conns.take_matching(pred);
-        let matched_stable_ids: BTreeSet<usize> =
-            matched.iter().map(|e| e.conn.stable_id()).collect();
+        let matched_stable_ids: BTreeSet<usize> = matched.iter().map(|e| e.stable_id).collect();
 
-        let mut to_close: Vec<Connection> = matched.into_iter().map(|e| e.conn).collect();
+        let mut to_close: Vec<Connection> = matched
+            .into_iter()
+            .filter_map(|e| e.conn.upgrade())
+            .collect();
         if !matched_stable_ids.is_empty() {
             if let Ok(mut guard) = self.outbound_bus_conns.write() {
                 guard.retain(|_, conn| !matched_stable_ids.contains(&conn.stable_id()));
@@ -1676,7 +1690,9 @@ impl TransportShared {
     fn close_all_conns(&self, code: VarInt, reason: &[u8]) {
         let mut by_stable: BTreeMap<usize, Connection> = BTreeMap::new();
         for entry in self.active_conns.take_all() {
-            by_stable.insert(entry.conn.stable_id(), entry.conn);
+            if let Some(conn) = entry.conn.upgrade() {
+                by_stable.insert(entry.stable_id, conn);
+            }
         }
         if let Ok(mut guard) = self.outbound_bus_conns.write() {
             for (_, conn) in std::mem::take(&mut *guard) {
@@ -2201,7 +2217,7 @@ impl ProtocolHandler for BusProtocolHandler {
 
         let conn_guard = ActiveConnGuard::register(
             Arc::clone(&self.shared.active_conns),
-            connection.clone(),
+            &connection,
             remote_peer_id.clone(),
             ConnDirection::Inbound,
             ActiveAlpnKind::Bus,
@@ -2617,7 +2633,7 @@ impl ProtocolHandler for RpcProtocolHandler {
 
         let conn_guard = ActiveConnGuard::register(
             Arc::clone(&self.shared.active_conns),
-            connection.clone(),
+            &connection,
             remote_peer_id.clone(),
             ConnDirection::Inbound,
             ActiveAlpnKind::Rpc,
@@ -3436,7 +3452,7 @@ impl IrohBusTransport {
         Ok(())
     }
 
-    /// Remove a previously registered peer address and close any cached outbound connections.
+    /// Remove a previously registered peer address and close any active or cached outbound connections.
     pub fn remove_peer_addr(&self, peer: &PeerId) {
         if let Ok(mut guard) = self.shared.peer_addrs.write() {
             guard.remove(peer);
@@ -3444,6 +3460,11 @@ impl IrohBusTransport {
         if let Ok(mut guard) = self.shared.peer_addr_epochs.write() {
             guard.remove(peer);
         }
+        self.shared.close_matching_conns(
+            |entry| &entry.peer_id == peer && entry.direction == ConnDirection::Outbound,
+            ERR_SHUTDOWN,
+            b"peer removed",
+        );
         self.evict_outbound_conn(peer, ActiveAlpnKind::Bus, ERR_SHUTDOWN, b"peer removed");
         self.evict_outbound_conn(peer, ActiveAlpnKind::Rpc, ERR_SHUTDOWN, b"peer removed");
         if let Ok(mut locks) = self.dial_locks.lock() {
@@ -3596,12 +3617,12 @@ impl IrohBusTransport {
             .map_err(|_| BusError::InvalidState("authorizer lock poisoned".to_owned()))?;
         guard.revoke_mesh_peer(peer_id.clone())?;
         drop(guard);
-        self.remove_peer_addr(&peer_id);
         self.shared.close_matching_conns(
             |entry| entry.matches_mesh_peer(&peer_id),
             ERR_UNAUTHORIZED,
             b"mesh revoked",
         );
+        self.remove_peer_addr(&peer_id);
         self.shared.bump_revocation_watch();
         Ok(())
     }
@@ -3634,14 +3655,14 @@ impl IrohBusTransport {
             || mesh_authz.revoked_peers().len() != before_peers;
         drop(guard);
         if changed {
-            for peer_id in &peers_set {
-                self.remove_peer_addr(peer_id);
-            }
             self.shared.close_matching_conns(
                 |entry| entry.matches_mesh_revocations(&certs_set, &peers_set),
                 ERR_UNAUTHORIZED,
                 b"mesh revoked",
             );
+            for peer_id in &peers_set {
+                self.remove_peer_addr(peer_id);
+            }
             self.shared.bump_revocation_watch();
         }
         Ok(())
@@ -3756,13 +3777,18 @@ impl IrohBusTransport {
                 }
                 Err(RpcHandshakeError::Retryable(err)) => {
                     let peer_revoked_us = is_closed_unauthorized(&cached);
-                    self.evict_outbound_conn_if_same(
-                        peer,
-                        ActiveAlpnKind::Rpc,
-                        &cached,
-                        ERR_SHUTDOWN,
-                        b"stale rpc connection evicted",
-                    );
+                    if cached.close_reason().is_some() {
+                        self.evict_outbound_conn_if_same(
+                            peer,
+                            ActiveAlpnKind::Rpc,
+                            &cached,
+                            ERR_SHUTDOWN,
+                            b"stale rpc connection evicted",
+                        );
+                    } else {
+                        self.detach_outbound_conn_if_same(peer, ActiveAlpnKind::Rpc, &cached);
+                    }
+                    drop(cached);
                     if peer_revoked_us {
                         return Err(err);
                     }
@@ -3794,13 +3820,17 @@ impl IrohBusTransport {
                 Err(err)
             }
             Err(RpcHandshakeError::Retryable(err)) => {
-                self.evict_outbound_conn_if_same(
-                    peer,
-                    ActiveAlpnKind::Rpc,
-                    &conn,
-                    ERR_PROTOCOL,
-                    b"rpc handshake failed",
-                );
+                if conn.close_reason().is_some() {
+                    self.evict_outbound_conn_if_same(
+                        peer,
+                        ActiveAlpnKind::Rpc,
+                        &conn,
+                        ERR_PROTOCOL,
+                        b"rpc handshake failed",
+                    );
+                } else {
+                    self.detach_outbound_conn_if_same(peer, ActiveAlpnKind::Rpc, &conn);
+                }
                 Err(err)
             }
         }
@@ -4086,13 +4116,18 @@ impl IrohBusTransport {
                 }
                 Err(BusHandshakeError::Retryable(err)) => {
                     let peer_revoked_us = is_closed_unauthorized(&cached);
-                    self.evict_outbound_conn_if_same(
-                        peer,
-                        ActiveAlpnKind::Bus,
-                        &cached,
-                        ERR_SHUTDOWN,
-                        b"stale bus connection evicted",
-                    );
+                    if cached.close_reason().is_some() {
+                        self.evict_outbound_conn_if_same(
+                            peer,
+                            ActiveAlpnKind::Bus,
+                            &cached,
+                            ERR_SHUTDOWN,
+                            b"stale bus connection evicted",
+                        );
+                    } else {
+                        self.detach_outbound_conn_if_same(peer, ActiveAlpnKind::Bus, &cached);
+                    }
+                    drop(cached);
                     if peer_revoked_us {
                         return Err(err);
                     }
@@ -4114,16 +4149,32 @@ impl IrohBusTransport {
                         .await
                     {
                         Ok(s) => s,
-                        Err(
-                            BusHandshakeError::AuthOrProtocol(e) | BusHandshakeError::Retryable(e),
-                        ) => {
+                        Err(BusHandshakeError::AuthOrProtocol(e)) => {
                             self.evict_outbound_conn_if_same(
                                 peer,
                                 ActiveAlpnKind::Bus,
                                 &fresh,
                                 ERR_UNAUTHORIZED,
-                                b"bus handshake failed",
+                                b"bus handshake rejected",
                             );
+                            return Err(e);
+                        }
+                        Err(BusHandshakeError::Retryable(e)) => {
+                            if fresh.close_reason().is_some() {
+                                self.evict_outbound_conn_if_same(
+                                    peer,
+                                    ActiveAlpnKind::Bus,
+                                    &fresh,
+                                    ERR_PROTOCOL,
+                                    b"bus handshake failed",
+                                );
+                            } else {
+                                self.detach_outbound_conn_if_same(
+                                    peer,
+                                    ActiveAlpnKind::Bus,
+                                    &fresh,
+                                );
+                            }
                             return Err(e);
                         }
                     };
@@ -4139,14 +4190,28 @@ impl IrohBusTransport {
                 .await
             {
                 Ok(s) => s,
-                Err(BusHandshakeError::AuthOrProtocol(e) | BusHandshakeError::Retryable(e)) => {
+                Err(BusHandshakeError::AuthOrProtocol(e)) => {
                     self.evict_outbound_conn_if_same(
                         peer,
                         ActiveAlpnKind::Bus,
                         &fresh,
                         ERR_UNAUTHORIZED,
-                        b"bus handshake failed",
+                        b"bus handshake rejected",
                     );
+                    return Err(e);
+                }
+                Err(BusHandshakeError::Retryable(e)) => {
+                    if fresh.close_reason().is_some() {
+                        self.evict_outbound_conn_if_same(
+                            peer,
+                            ActiveAlpnKind::Bus,
+                            &fresh,
+                            ERR_PROTOCOL,
+                            b"bus handshake failed",
+                        );
+                    } else {
+                        self.detach_outbound_conn_if_same(peer, ActiveAlpnKind::Bus, &fresh);
+                    }
                     return Err(e);
                 }
             };
@@ -4179,14 +4244,19 @@ impl IrohBusTransport {
                 )));
             }
             Ok(Err(err)) => {
-                stream.disarm();
-                self.evict_outbound_conn_if_same(
-                    peer,
-                    ActiveAlpnKind::Bus,
-                    &conn,
-                    ERR_PROTOCOL,
-                    b"frame write failed",
-                );
+                if conn.close_reason().is_some() {
+                    stream.disarm();
+                    self.evict_outbound_conn_if_same(
+                        peer,
+                        ActiveAlpnKind::Bus,
+                        &conn,
+                        ERR_PROTOCOL,
+                        b"frame write failed",
+                    );
+                } else {
+                    stream.reset_and_disarm(ERR_STREAM_TIMEOUT);
+                    self.detach_outbound_conn_if_same(peer, ActiveAlpnKind::Bus, &conn);
+                }
                 return Err(err.into_bus_error());
             }
         }
@@ -4222,14 +4292,19 @@ impl IrohBusTransport {
                 )))
             }
             Ok(Err(err)) => {
-                stream.disarm();
-                self.evict_outbound_conn_if_same(
-                    peer,
-                    ActiveAlpnKind::Bus,
-                    &conn,
-                    ERR_PROTOCOL,
-                    b"ack read failed",
-                );
+                if conn.close_reason().is_some() {
+                    stream.disarm();
+                    self.evict_outbound_conn_if_same(
+                        peer,
+                        ActiveAlpnKind::Bus,
+                        &conn,
+                        ERR_PROTOCOL,
+                        b"ack read failed",
+                    );
+                } else {
+                    stream.reset_and_disarm(ERR_STREAM_TIMEOUT);
+                    self.detach_outbound_conn_if_same(peer, ActiveAlpnKind::Bus, &conn);
+                }
                 Err(BusError::Io(format!(
                     "failed to read frame ack from '{peer}': {err}"
                 )))
@@ -4549,9 +4624,10 @@ impl IrohBusTransport {
             .write()
             .ok()
             .and_then(|mut guard| guard.insert(peer, conn));
-        if let Some(old_conn) = displaced {
-            old_conn.close(ERR_SHUTDOWN, b"replaced by fresh connection");
-        }
+        // Never force-close a still-open displaced connection: dropping the pool's handle
+        // lets any in-flight sibling streams drain cleanly and closes it automatically via
+        // `ConnectionRef` drop once no streams remain.
+        drop(displaced);
     }
 
     fn evict_outbound_conn(
@@ -4584,6 +4660,15 @@ impl IrohBusTransport {
             {
                 guard.remove(peer);
             }
+        }
+    }
+
+    fn detach_outbound_conn_if_same(&self, peer: &PeerId, kind: ActiveAlpnKind, conn: &Connection) {
+        let stable_id = conn.stable_id();
+        if let Ok(mut guard) = self.outbound_pool(kind).write()
+            && guard.get(peer).is_some_and(|c| c.stable_id() == stable_id)
+        {
+            guard.remove(peer);
         }
     }
 
@@ -4697,16 +4782,16 @@ impl IrohBusTransport {
         }
 
         let conn_id = self.shared.active_conns.register(
-            conn.clone(),
+            &conn,
             peer.clone(),
             ConnDirection::Outbound,
             alpn_kind,
         );
         {
             let registry = Arc::clone(&self.shared.active_conns);
-            let watched_conn = conn.clone();
+            let closed_fut = conn.weak_handle().closed();
             tokio::spawn(async move {
-                watched_conn.closed().await;
+                let _ = closed_fut.await;
                 registry.remove(conn_id);
             });
         }
