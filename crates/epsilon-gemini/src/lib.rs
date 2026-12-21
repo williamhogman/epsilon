@@ -20,7 +20,9 @@ pub use cache::{
     CachedContent, CachedContentUsageMetadata, CreateCachedContentRequest,
     ListCachedContentsResponse, UpdateCachedContentRequest,
 };
-pub use client::{GeminiClient, RetryPolicy, is_retryable_status, parse_retry_after};
+pub use client::{
+    GeminiClient, HttpTransportConfig, RetryPolicy, is_retryable_status, parse_retry_after,
+};
 pub use files::{
     GeminiFile, GeminiFileState, ListFilesResponse, UploadFileMetadata, UploadFileRequest,
 };

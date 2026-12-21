@@ -9,19 +9,22 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use epsilon_core::{
     CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+    StreamWatchdog, StreamWatchdogConfig, StreamWatchdogDecision, WatchdogEnforcement,
+    estimate_prompt_tokens,
 };
-use epsilon_proto::StreamWatchdogPhase;
+use epsilon_proto::{StreamWatchdogPhase, ThinkingLevel};
 use futures::{Stream, StreamExt, stream};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 use url::Url;
 
@@ -350,10 +353,18 @@ pub struct HttpTransportConfig {
     pub http2_keep_alive_while_idle: bool,
     /// TCP `SO_KEEPALIVE` idle time before first probe (`"TBD, measure first"`).
     pub tcp_keepalive: Duration,
+    /// TCP `SO_KEEPALIVE` probe interval (`"TBD, measure first"`).
+    pub tcp_keepalive_interval: Duration,
+    /// TCP `SO_KEEPALIVE` unacknowledged probe retries before dropping dead peer.
+    pub tcp_keepalive_retries: u32,
     /// Idle HTTP connection pool eviction ceiling (`"TBD, measure first"`).
     pub pool_idle_timeout: Duration,
     /// Throttle interval for repeated same-phase `StreamProgress` emissions (`"TBD, measure first"`).
     pub progress_emit_interval: Duration,
+    /// Bounded read timeout when draining an HTTP error response body (e.g., hung 502).
+    pub error_body_read_timeout: Duration,
+    /// Bounded read timeout for non-streaming REST JSON response bodies.
+    pub rest_read_timeout: Duration,
 }
 
 impl Default for HttpTransportConfig {
@@ -364,8 +375,12 @@ impl Default for HttpTransportConfig {
             http2_keep_alive_timeout: Duration::from_secs(10),
             http2_keep_alive_while_idle: true,
             tcp_keepalive: Duration::from_secs(30),
+            tcp_keepalive_interval: Duration::from_secs(10),
+            tcp_keepalive_retries: 3,
             pool_idle_timeout: Duration::from_secs(45),
             progress_emit_interval: Duration::from_millis(250),
+            error_body_read_timeout: Duration::from_secs(15),
+            rest_read_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -381,6 +396,8 @@ pub fn build_http_client(config: &HttpTransportConfig) -> CoreResult<reqwest::Cl
         .http2_keep_alive_timeout(config.http2_keep_alive_timeout)
         .http2_keep_alive_while_idle(config.http2_keep_alive_while_idle)
         .tcp_keepalive(Some(config.tcp_keepalive))
+        .tcp_keepalive_interval(Some(config.tcp_keepalive_interval))
+        .tcp_keepalive_retries(Some(config.tcp_keepalive_retries))
         .pool_idle_timeout(Some(config.pool_idle_timeout))
         .build()
         .map_err(|err| CoreError::Model(format!("failed to initialize HTTP client: {err}")))
@@ -393,6 +410,7 @@ pub struct OpenAiClient {
     http: reqwest::Client,
     retry_policy: RetryPolicy,
     transport_config: HttpTransportConfig,
+    stream_watchdog_config: StreamWatchdogConfig,
     base_url_override: Option<String>,
     poll_interval: Duration,
     max_polls: usize,
@@ -407,6 +425,7 @@ impl fmt::Debug for OpenAiClient {
             .field("auth", &self.auth)
             .field("retry_policy", &self.retry_policy)
             .field("transport_config", &self.transport_config)
+            .field("stream_watchdog_config", &self.stream_watchdog_config)
             .field("base_url_override", &self.base_url_override)
             .field("poll_interval", &self.poll_interval)
             .field("max_polls", &self.max_polls)
@@ -437,6 +456,9 @@ impl OpenAiClient {
             http,
             retry_policy: RetryPolicy::default(),
             transport_config,
+            stream_watchdog_config: StreamWatchdogConfig::from_env_lookup(|k| {
+                std::env::var(k).ok()
+            }),
             base_url_override: None,
             poll_interval: DEFAULT_POLL_INTERVAL,
             max_polls: DEFAULT_MAX_POLLS,
@@ -458,6 +480,9 @@ impl OpenAiClient {
             http,
             retry_policy: RetryPolicy::default(),
             transport_config: HttpTransportConfig::default(),
+            stream_watchdog_config: StreamWatchdogConfig::from_env_lookup(|k| {
+                std::env::var(k).ok()
+            }),
             base_url_override: None,
             poll_interval: DEFAULT_POLL_INTERVAL,
             max_polls: DEFAULT_MAX_POLLS,
@@ -479,9 +504,20 @@ impl OpenAiClient {
         self
     }
 
+    /// Override the per-phase adaptive stream stall watchdog configuration.
+    pub fn with_stream_watchdog_config(mut self, config: StreamWatchdogConfig) -> Self {
+        self.stream_watchdog_config = config;
+        self
+    }
+
     /// Access the configured HTTP/TLS transport settings.
     pub fn transport_config(&self) -> &HttpTransportConfig {
         &self.transport_config
+    }
+
+    /// Access the configured stream stall watchdog settings.
+    pub fn stream_watchdog_config(&self) -> &StreamWatchdogConfig {
+        &self.stream_watchdog_config
     }
 
     /// Override the base URL for all requests (e.g. local loopback mock servers).
@@ -655,11 +691,18 @@ impl OpenAiClient {
                 "application/json",
                 Some(Bytes::from(payload)),
                 false, // Non-idempotent background creation: never blindly retry POST.
+                Some(self.transport_config.rest_read_timeout),
+                false,
             )
             .await?;
 
-        let obj: OpenAiResponseObject =
-            read_json_response(response, self.auth.secret(), "OpenAI background response").await?;
+        let obj: OpenAiResponseObject = read_json_response(
+            response,
+            self.auth.secret(),
+            "OpenAI background response",
+            self.transport_config.rest_read_timeout,
+        )
+        .await?;
         obj.validated_id()?;
         Ok(obj)
     }
@@ -674,10 +717,17 @@ impl OpenAiClient {
                 "application/json",
                 None,
                 true, // Safe idempotent GET read.
+                Some(self.transport_config.rest_read_timeout),
+                false,
             )
             .await?;
-        let list: OpenAiListModelsResponse =
-            read_json_response(response, self.auth.secret(), "OpenAI list models").await?;
+        let list: OpenAiListModelsResponse = read_json_response(
+            response,
+            self.auth.secret(),
+            "OpenAI list models",
+            self.transport_config.rest_read_timeout,
+        )
+        .await?;
         Ok(list.data)
     }
 
@@ -696,10 +746,17 @@ impl OpenAiClient {
                 "application/json",
                 None,
                 true, // Safe idempotent GET read.
+                Some(self.transport_config.rest_read_timeout),
+                false,
             )
             .await?;
-        let obj: OpenAiResponseObject =
-            read_json_response(response, self.auth.secret(), "OpenAI get response").await?;
+        let obj: OpenAiResponseObject = read_json_response(
+            response,
+            self.auth.secret(),
+            "OpenAI get response",
+            self.transport_config.rest_read_timeout,
+        )
+        .await?;
         obj.validated_id()?;
         Ok(obj)
     }
@@ -712,10 +769,23 @@ impl OpenAiClient {
             .auth
             .cancel_response_url(response_id, self.base_url_override.as_deref())?;
         let response = self
-            .execute_request(Method::POST, url, "application/json", None, false)
+            .execute_request(
+                Method::POST,
+                url,
+                "application/json",
+                None,
+                false,
+                Some(self.transport_config.rest_read_timeout),
+                false,
+            )
             .await?;
-        let obj: OpenAiResponseObject =
-            read_json_response(response, self.auth.secret(), "OpenAI cancel response").await?;
+        let obj: OpenAiResponseObject = read_json_response(
+            response,
+            self.auth.secret(),
+            "OpenAI cancel response",
+            self.transport_config.rest_read_timeout,
+        )
+        .await?;
         obj.validated_id()?;
         if obj.status.is_terminal() {
             self.record_background_finished(&obj.id, obj.status);
@@ -759,6 +829,7 @@ impl OpenAiClient {
         )))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_request(
         &self,
         method: Method,
@@ -766,6 +837,8 @@ impl OpenAiClient {
         accept: &'static str,
         body: Option<Bytes>,
         allow_transient_retries: bool,
+        header_timeout: Option<Duration>,
+        is_sse_stream: bool,
     ) -> CoreResult<reqwest::Response> {
         let secret = self.auth.secret();
         let auth_value = self.auth.authorization_header_value();
@@ -791,7 +864,42 @@ impl OpenAiClient {
                     .body(bytes.clone());
             }
 
-            let response = match builder.send().await {
+            let send_fut = builder.send();
+            let send_result = if let Some(timeout) = header_timeout {
+                match tokio::time::timeout(timeout, send_fut).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let timeout_ms = timeout.as_millis() as u64;
+                        if is_sse_stream {
+                            return Err(CoreError::Model(format!(
+                                "OpenAI provider stream stalled in AwaitingFirstByte (timeout waiting for response headers after {timeout_ms}ms)"
+                            )));
+                        }
+                        if allow_transient_retries && attempt < self.retry_policy.max_retries {
+                            let delay = self.retry_policy.delay_for_attempt(attempt, None);
+                            warn!(
+                                attempt,
+                                method = %method,
+                                delay_ms = delay.as_millis() as u64,
+                                timeout_ms,
+                                "retryable OpenAI REST header timeout"
+                            );
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            attempt += 1;
+                            continue;
+                        }
+                        return Err(CoreError::Model(format!(
+                            "OpenAI transport timeout waiting for REST response headers after {timeout_ms}ms"
+                        )));
+                    }
+                }
+            } else {
+                send_fut.await
+            };
+
+            let response = match send_result {
                 Ok(resp) => resp,
                 Err(err) => {
                     let retryable =
@@ -828,7 +936,12 @@ impl OpenAiClient {
                 .get(RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_retry_after);
-            let error_summary = read_sanitized_error_body(response, secret).await;
+            let error_summary = read_sanitized_error_body(
+                response,
+                secret,
+                self.transport_config.error_body_read_timeout,
+            )
+            .await;
 
             if allow_transient_retries
                 && is_retryable_status(status)
@@ -885,12 +998,29 @@ impl ModelClient for OpenAiClient {
             ));
         }
 
+        let est_prompt_tokens = estimate_prompt_tokens(&req);
+        let thinking_level = req.model.thinking_level;
         let wire_request =
             ResponsesRequest::from_model_request_with_mode(&req, RequestMode::Streaming)?;
         let url = self.auth.responses_url(self.base_url_override.as_deref())?;
         let payload = serde_json::to_vec(&wire_request).map_err(|err| {
             CoreError::Model(format!("failed to serialize OpenAI request body: {err}"))
         })?;
+
+        let stream_start = Instant::now();
+        let mut watchdog = StreamWatchdog::new(
+            self.stream_watchdog_config.clone(),
+            est_prompt_tokens,
+            thinking_level,
+            0,
+        );
+        watchdog.enter_phase(StreamWatchdogPhase::AwaitingFirstByte, 0);
+        let header_timeout =
+            if self.stream_watchdog_config.enforcement == WatchdogEnforcement::Enforce {
+                Some(Duration::from_millis(watchdog.ttft_budget_ms()))
+            } else {
+                None
+            };
 
         let response = self
             .execute_request(
@@ -899,14 +1029,20 @@ impl ModelClient for OpenAiClient {
                 "text/event-stream",
                 Some(Bytes::from(payload)),
                 true, // Safe transient retry before any SSE stream events are emitted.
+                header_timeout,
+                true,
             )
             .await?;
 
+        let now_ms = stream_start.elapsed().as_millis() as u64;
+        watchdog.on_headers_received(now_ms);
         Ok(build_sse_event_stream(
             response,
             self.auth.secret().to_owned(),
             used_call_ids,
             self.transport_config.progress_emit_interval,
+            watchdog,
+            stream_start,
         ))
     }
 }
@@ -958,11 +1094,16 @@ impl Drop for PersistentResponseGuard {
 
 struct PersistentPollState {
     client: OpenAiClient,
-    initial: OpenAiResponseObject,
+    response_id: String,
+    initial_terminal: Option<OpenAiResponseObject>,
     used_call_ids: BTreeSet<String>,
     poll_interval: Duration,
     max_polls: usize,
+    polls_done: usize,
+    last_status: ResponseStatus,
     guard: PersistentResponseGuard,
+    watchdog: StreamWatchdog,
+    stream_start: Instant,
 }
 
 enum PersistentStreamPhase {
@@ -978,19 +1119,39 @@ fn build_persistent_event_stream(
     poll_interval: Duration,
     max_polls: usize,
 ) -> ModelEventStream {
+    let response_id = initial.id.clone();
+    let last_status = initial.status;
+    let initial_terminal = if initial.status.is_terminal() {
+        Some(initial)
+    } else {
+        None
+    };
     let guard = PersistentResponseGuard {
         client: client.clone(),
-        response_id: initial.id.clone(),
+        response_id: response_id.clone(),
         finished: false,
         poll_failed: false,
     };
+    let stream_start = Instant::now();
+    let mut watchdog = StreamWatchdog::new(
+        client.stream_watchdog_config.clone(),
+        0,
+        ThinkingLevel::Off,
+        0,
+    );
+    watchdog.enter_phase(StreamWatchdogPhase::PersistentPolling, 0);
     let phase = PersistentStreamPhase::NeedPoll(Box::new(PersistentPollState {
         client,
-        initial,
+        response_id,
+        initial_terminal,
         used_call_ids,
         poll_interval,
         max_polls,
+        polls_done: 0,
+        last_status,
         guard,
+        watchdog,
+        stream_start,
     }));
 
     Box::pin(stream::unfold(phase, |phase| async move {
@@ -1005,59 +1166,155 @@ fn build_persistent_event_stream(
                 };
                 Some((next, next_phase))
             }
-            PersistentStreamPhase::NeedPoll(state) => {
-                let PersistentPollState {
-                    client,
-                    initial,
-                    used_call_ids,
-                    poll_interval,
-                    max_polls,
-                    mut guard,
-                } = *state;
-                let terminal = if initial.status.is_terminal() {
-                    client.record_background_finished(&initial.id, initial.status);
-                    guard.mark_finished();
-                    Ok(initial)
-                } else {
-                    if !poll_interval.is_zero() {
-                        tokio::time::sleep(poll_interval).await;
-                    }
-                    match client
-                        .poll_background_response(&initial.id, poll_interval, max_polls)
-                        .await
-                    {
-                        Ok(resp) => {
-                            guard.mark_finished();
-                            Ok(resp)
+            PersistentStreamPhase::NeedPoll(mut state) => {
+                if let Some(resp) = state.initial_terminal.take() {
+                    state
+                        .client
+                        .record_background_finished(&resp.id, resp.status);
+                    state.guard.mark_finished();
+                    let events_res = response_object_to_events(
+                        &resp,
+                        &state.used_call_ids,
+                        state.client.auth.secret(),
+                    );
+                    return match events_res {
+                        Ok(events) => {
+                            let mut queue: VecDeque<CoreResult<ModelStreamEvent>> =
+                                events.into_iter().map(Ok).collect();
+                            let first = queue.pop_front()?;
+                            let next_phase = if queue.is_empty() {
+                                PersistentStreamPhase::Done
+                            } else {
+                                PersistentStreamPhase::Emitting(queue)
+                            };
+                            Some((first, next_phase))
                         }
-                        Err(err) => {
-                            guard.mark_poll_failed();
-                            Err(err)
-                        }
-                    }
-                };
+                        Err(err) => Some((Err(err), PersistentStreamPhase::Done)),
+                    };
+                }
 
-                let events_res = terminal.and_then(|resp| {
-                    response_object_to_events(&resp, &used_call_ids, client.auth.secret())
-                });
+                if state.polls_done >= state.max_polls {
+                    state.guard.mark_poll_failed();
+                    return Some((
+                        Err(CoreError::Model(format!(
+                            "OpenAI background response '{}' did not reach a terminal state after {} polls (last status: {})",
+                            state.response_id,
+                            state.max_polls,
+                            state.last_status.as_str()
+                        ))),
+                        PersistentStreamPhase::Done,
+                    ));
+                }
 
-                match events_res {
-                    Ok(events) => {
-                        let mut queue: VecDeque<CoreResult<ModelStreamEvent>> =
-                            events.into_iter().map(Ok).collect();
-                        let first = queue.pop_front()?;
-                        let next_phase = if queue.is_empty() {
-                            PersistentStreamPhase::Done
+                if !state.poll_interval.is_zero() {
+                    tokio::time::sleep(state.poll_interval).await;
+                }
+
+                let poll_res = state.client.get_response(&state.response_id).await;
+                match poll_res {
+                    Ok(resp) => {
+                        state.polls_done += 1;
+                        let status_changed = resp.status != state.last_status;
+                        state.last_status = resp.status;
+                        if resp.status.is_terminal() {
+                            state
+                                .client
+                                .record_background_finished(&resp.id, resp.status);
+                            state.guard.mark_finished();
+                            let events_res = response_object_to_events(
+                                &resp,
+                                &state.used_call_ids,
+                                state.client.auth.secret(),
+                            );
+                            match events_res {
+                                Ok(events) => {
+                                    let mut queue: VecDeque<CoreResult<ModelStreamEvent>> =
+                                        events.into_iter().map(Ok).collect();
+                                    let first = queue.pop_front()?;
+                                    let next_phase = if queue.is_empty() {
+                                        PersistentStreamPhase::Done
+                                    } else {
+                                        PersistentStreamPhase::Emitting(queue)
+                                    };
+                                    Some((first, next_phase))
+                                }
+                                Err(err) => Some((Err(err), PersistentStreamPhase::Done)),
+                            }
+                        } else if state.polls_done >= state.max_polls {
+                            state.guard.mark_poll_failed();
+                            Some((
+                                Err(CoreError::Model(format!(
+                                    "OpenAI background response '{}' did not reach a terminal state after {} polls (last status: {})",
+                                    state.response_id,
+                                    state.max_polls,
+                                    state.last_status.as_str()
+                                ))),
+                                PersistentStreamPhase::Done,
+                            ))
                         } else {
-                            PersistentStreamPhase::Emitting(queue)
-                        };
-                        Some((first, next_phase))
+                            let now_ms = state.stream_start.elapsed().as_millis() as u64;
+                            state.watchdog.on_persistent_poll(now_ms, status_changed);
+                            if let StreamWatchdogDecision::StallDetected {
+                                phase,
+                                idle_ms,
+                                comment_only_ms,
+                                would_abort: true,
+                            } = state.watchdog.evaluate(now_ms)
+                            {
+                                state.guard.mark_poll_failed();
+                                let err = format_openai_stall_error(
+                                    &state.watchdog,
+                                    phase,
+                                    idle_ms,
+                                    comment_only_ms,
+                                );
+                                return Some((Err(err), PersistentStreamPhase::Done));
+                            }
+                            let progress = ModelStreamEvent::StreamProgress {
+                                phase: StreamWatchdogPhase::PersistentPolling,
+                                wire_bytes_received: state.polls_done as u64,
+                                is_comment_only: false,
+                            };
+                            Some((Ok(progress), PersistentStreamPhase::NeedPoll(state)))
+                        }
                     }
-                    Err(err) => Some((Err(err), PersistentStreamPhase::Done)),
+                    Err(err) => {
+                        state.guard.mark_poll_failed();
+                        Some((Err(err), PersistentStreamPhase::Done))
+                    }
                 }
             }
         }
     }))
+}
+
+fn implied_event_phase(events: &[ModelStreamEvent]) -> Option<StreamWatchdogPhase> {
+    events.iter().rev().find_map(|ev| match ev {
+        ModelStreamEvent::ThoughtDelta { .. } => Some(StreamWatchdogPhase::StreamingThinking),
+        ModelStreamEvent::TextDelta { .. } => Some(StreamWatchdogPhase::StreamingContent),
+        ModelStreamEvent::ToolCall(_) => Some(StreamWatchdogPhase::StreamingToolCallArgs),
+        ModelStreamEvent::Done { .. } => Some(StreamWatchdogPhase::Idle),
+        ModelStreamEvent::Usage(_) | ModelStreamEvent::StreamProgress { .. } => None,
+    })
+}
+
+fn format_openai_stall_error(
+    watchdog: &StreamWatchdog,
+    phase: StreamWatchdogPhase,
+    idle_ms: u64,
+    comment_only_ms: u64,
+) -> CoreError {
+    let budget_ms = watchdog.phase_budget_ms(phase).unwrap_or(0);
+    let effective_comment_cap = watchdog.config().comment_only_cap_ms.max(budget_ms);
+    if comment_only_ms >= effective_comment_cap {
+        CoreError::Model(format!(
+            "OpenAI provider stream stalled in {phase:?} (comment-only keepalive cap {effective_comment_cap}ms exceeded after {comment_only_ms}ms)"
+        ))
+    } else {
+        CoreError::Model(format!(
+            "OpenAI provider stream stalled in {phase:?} after {idle_ms}ms wire silence (budget {budget_ms}ms)"
+        ))
+    }
 }
 
 struct SseStreamState {
@@ -1072,9 +1329,26 @@ struct SseStreamState {
     last_progress_emit: Option<Instant>,
     last_progress_phase: Option<StreamWatchdogPhase>,
     last_progress_was_comment: bool,
+    watchdog: StreamWatchdog,
+    stream_start: Instant,
 }
 
 impl SseStreamState {
+    fn now_ms(&self) -> u64 {
+        self.stream_start.elapsed().as_millis() as u64
+    }
+
+    fn emit_progress_now(&mut self, phase: StreamWatchdogPhase, is_comment_only: bool) {
+        self.last_progress_emit = Some(Instant::now());
+        self.last_progress_phase = Some(phase);
+        self.last_progress_was_comment = is_comment_only;
+        self.pending.push_back(Ok(ModelStreamEvent::StreamProgress {
+            phase,
+            wire_bytes_received: self.wire_bytes_received,
+            is_comment_only,
+        }));
+    }
+
     fn maybe_emit_progress(&mut self, phase: StreamWatchdogPhase, is_comment_only: bool) {
         let now = Instant::now();
         let should_emit = match self.last_progress_emit {
@@ -1086,15 +1360,27 @@ impl SseStreamState {
             }
         };
         if should_emit {
-            self.last_progress_emit = Some(now);
-            self.last_progress_phase = Some(phase);
-            self.last_progress_was_comment = is_comment_only;
-            self.pending.push_back(Ok(ModelStreamEvent::StreamProgress {
-                phase,
-                wire_bytes_received: self.wire_bytes_received,
-                is_comment_only,
-            }));
+            self.emit_progress_now(phase, is_comment_only);
         }
+    }
+
+    fn check_watchdog_abort(&mut self, now_ms: u64) -> Option<CoreError> {
+        let decision = self.watchdog.evaluate(now_ms);
+        if let StreamWatchdogDecision::StallDetected {
+            phase,
+            idle_ms,
+            comment_only_ms,
+            would_abort: true,
+        } = decision
+        {
+            return Some(format_openai_stall_error(
+                &self.watchdog,
+                phase,
+                idle_ms,
+                comment_only_ms,
+            ));
+        }
+        None
     }
 
     fn ingest_frames(&mut self, frames: Vec<SseFrame>) {
@@ -1111,6 +1397,14 @@ impl SseStreamState {
                 }
                 SseFrame::Comment(_) => {
                     let phase = self.converter.current_phase();
+                    let now_ms = self.now_ms();
+                    self.watchdog
+                        .on_wire_comment(self.wire_bytes_received, now_ms);
+                    if let Some(err) = self.check_watchdog_abort(now_ms) {
+                        self.pending.push_back(Err(err));
+                        self.finished = true;
+                        break;
+                    }
                     self.maybe_emit_progress(phase, true);
                 }
                 SseFrame::Event { event, data } => {
@@ -1120,13 +1414,31 @@ impl SseStreamState {
                         &self.secret_to_redact,
                     ) {
                         Ok(events) => {
+                            let converter_phase = self.converter.current_phase();
                             if events.is_empty() {
-                                let phase = self.converter.current_phase();
-                                self.maybe_emit_progress(phase, false);
+                                let now_ms = self.now_ms();
+                                self.watchdog.on_stream_event(
+                                    &ModelStreamEvent::StreamProgress {
+                                        phase: converter_phase,
+                                        wire_bytes_received: self.wire_bytes_received,
+                                        is_comment_only: false,
+                                    },
+                                    now_ms,
+                                );
+                                self.maybe_emit_progress(converter_phase, false);
                             } else {
-                                self.last_progress_was_comment = false;
-                                self.last_progress_phase = Some(self.converter.current_phase());
+                                let implied = implied_event_phase(&events);
                                 self.pending.extend(events.into_iter().map(Ok));
+                                let phase_diverged = match implied {
+                                    Some(implied_phase) => implied_phase != converter_phase,
+                                    None => self.last_progress_phase != Some(converter_phase),
+                                };
+                                if phase_diverged {
+                                    self.emit_progress_now(converter_phase, false);
+                                } else {
+                                    self.last_progress_was_comment = false;
+                                    self.last_progress_phase = Some(converter_phase);
+                                }
                             }
                             if self.converter.is_done() {
                                 self.finished = true;
@@ -1150,6 +1462,8 @@ fn build_sse_event_stream(
     secret_to_redact: String,
     used_call_ids: BTreeSet<String>,
     progress_emit_interval: Duration,
+    watchdog: StreamWatchdog,
+    stream_start: Instant,
 ) -> ModelEventStream {
     let state = SseStreamState {
         bytes_stream: Box::pin(response.bytes_stream()),
@@ -1163,26 +1477,77 @@ fn build_sse_event_stream(
         last_progress_emit: None,
         last_progress_phase: None,
         last_progress_was_comment: false,
+        watchdog,
+        stream_start,
     };
 
     Box::pin(stream::unfold(state, |mut state| async move {
         loop {
             if let Some(item) = state.pending.pop_front() {
-                if item.is_err() {
-                    state.finished = true;
+                match item {
+                    Ok(ev) => {
+                        let now_ms = state.now_ms();
+                        state.watchdog.on_stream_event(&ev, now_ms);
+                        if let Some(err) = state.check_watchdog_abort(now_ms) {
+                            state.finished = true;
+                            return Some((Err(err), state));
+                        }
+                        return Some((Ok(ev), state));
+                    }
+                    Err(err) => {
+                        state.finished = true;
+                        return Some((Err(err), state));
+                    }
                 }
-                return Some((item, state));
             }
             if state.finished {
                 return None;
             }
 
-            match state.bytes_stream.next().await {
+            let next_chunk = if state.watchdog.config().enforcement == WatchdogEnforcement::Enforce
+                && let Some(deadline_ms) = state.watchdog.next_deadline_ms()
+            {
+                let deadline = state.stream_start + Duration::from_millis(deadline_ms);
+                tokio::select! {
+                    biased;
+                    chunk = state.bytes_stream.next() => chunk,
+                    () = tokio::time::sleep_until(deadline) => {
+                        let eval_now = state.now_ms().max(deadline_ms);
+                        if let Some(err) = state.check_watchdog_abort(eval_now) {
+                            state.finished = true;
+                            return Some((Err(err), state));
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                state.bytes_stream.next().await
+            };
+
+            match next_chunk {
                 Some(Ok(chunk)) => {
                     state.wire_bytes_received =
                         state.wire_bytes_received.saturating_add(chunk.len() as u64);
                     match state.parser.push_bytes(&chunk) {
-                        Ok(frames) => state.ingest_frames(frames),
+                        Ok(frames) => {
+                            if frames.is_empty() && !chunk.is_empty() {
+                                // Partial multi-chunk SSE frame still accumulating: record wire
+                                // progress so large tool-call payloads never false-abort.
+                                let phase = state.converter.current_phase();
+                                let now_ms = state.now_ms();
+                                state.watchdog.on_stream_event(
+                                    &ModelStreamEvent::StreamProgress {
+                                        phase,
+                                        wire_bytes_received: state.wire_bytes_received,
+                                        is_comment_only: false,
+                                    },
+                                    now_ms,
+                                );
+                                state.maybe_emit_progress(phase, false);
+                            } else {
+                                state.ingest_frames(frames);
+                            }
+                        }
                         Err(err) => {
                             state.finished = true;
                             return Some((Err(err), state));
@@ -1225,51 +1590,72 @@ async fn read_bounded_bytes(
     max_bytes: usize,
     secret: &str,
     context: &str,
+    timeout: Duration,
 ) -> CoreResult<Vec<u8>> {
-    let mut collected = Vec::new();
-    let mut body = response.bytes_stream();
-    while let Some(chunk_res) = body.next().await {
-        let chunk = chunk_res.map_err(|err| {
-            let safe = redact_secret(&err.without_url().to_string(), secret);
-            CoreError::Model(format!("failed reading {context} response body: {safe}"))
-        })?;
-        if collected.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(CoreError::Model(format!(
-                "{context} response exceeded maximum allowed size ({max_bytes} bytes)"
-            )));
+    let read_fut = async {
+        let mut collected = Vec::new();
+        let mut body = response.bytes_stream();
+        while let Some(chunk_res) = body.next().await {
+            let chunk = chunk_res.map_err(|err| {
+                let safe = redact_secret(&err.without_url().to_string(), secret);
+                CoreError::Model(format!("failed reading {context} response body: {safe}"))
+            })?;
+            if collected.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(CoreError::Model(format!(
+                    "{context} response exceeded maximum allowed size ({max_bytes} bytes)"
+                )));
+            }
+            collected.extend_from_slice(&chunk);
         }
-        collected.extend_from_slice(&chunk);
-    }
-    Ok(collected)
+        Ok(collected)
+    };
+    tokio::time::timeout(timeout, read_fut).await.map_err(|_| {
+        CoreError::Model(format!(
+            "timed out reading {context} response body after {}ms",
+            timeout.as_millis() as u64
+        ))
+    })?
 }
 
 async fn read_json_response<T: DeserializeOwned>(
     response: reqwest::Response,
     secret: &str,
     context: &str,
+    timeout: Duration,
 ) -> CoreResult<T> {
-    let bytes = read_bounded_bytes(response, MAX_JSON_RESPONSE_BYTES, secret, context).await?;
+    let bytes =
+        read_bounded_bytes(response, MAX_JSON_RESPONSE_BYTES, secret, context, timeout).await?;
     serde_json::from_slice(&bytes).map_err(|err| {
         let safe = redact_secret(&err.to_string(), secret);
         CoreError::Model(format!("failed to parse {context} JSON response: {safe}"))
     })
 }
 
-async fn read_sanitized_error_body(response: reqwest::Response, secret: &str) -> String {
+async fn read_sanitized_error_body(
+    response: reqwest::Response,
+    secret: &str,
+    timeout: Duration,
+) -> String {
     let mut collected = Vec::new();
-    let mut body = response.bytes_stream();
-    while let Some(chunk_res) = body.next().await {
-        match chunk_res {
-            Ok(chunk) => {
-                let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(collected.len());
-                if remaining == 0 {
-                    break;
+    let mut timed_out = false;
+    let read_fut = async {
+        let mut body = response.bytes_stream();
+        while let Some(chunk_res) = body.next().await {
+            match chunk_res {
+                Ok(chunk) => {
+                    let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(collected.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = chunk.len().min(remaining);
+                    collected.extend_from_slice(&chunk[..take]);
                 }
-                let take = chunk.len().min(remaining);
-                collected.extend_from_slice(&chunk[..take]);
+                Err(_) => break,
             }
-            Err(_) => break,
         }
+    };
+    if tokio::time::timeout(timeout, read_fut).await.is_err() {
+        timed_out = true;
     }
 
     let raw = String::from_utf8_lossy(&collected);
@@ -1278,7 +1664,14 @@ async fn read_sanitized_error_body(response: reqwest::Response, secret: &str) ->
         .unwrap_or_else(|_| {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                "empty response body".to_owned()
+                if timed_out {
+                    format!(
+                        "timed out reading error response body after {}ms",
+                        timeout.as_millis() as u64
+                    )
+                } else {
+                    "empty response body".to_owned()
+                }
             } else {
                 trimmed.to_owned()
             }

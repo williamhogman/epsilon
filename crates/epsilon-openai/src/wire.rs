@@ -1168,7 +1168,11 @@ impl ResponsesStreamConverter {
             }
             "response.output_item.done" => {
                 self.handle_output_item_done(&payload, secret_to_redact, &mut events)?;
-                self.current_phase = StreamWatchdogPhase::AwaitingDone;
+                // `output_item.done` fires between reasoning/message/tool items in multi-item
+                // responses; do NOT collapse phase to `AwaitingDone` mid-turn.
+                if self.current_phase == StreamWatchdogPhase::StreamingToolCallArgs {
+                    self.current_phase = StreamWatchdogPhase::StreamingContent;
+                }
             }
             "response.completed" | "response.incomplete" => {
                 self.handle_terminal_response(&payload, secret_to_redact, &mut events)?;

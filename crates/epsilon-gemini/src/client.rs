@@ -2,18 +2,21 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use epsilon_core::{
     CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+    StreamWatchdog, StreamWatchdogConfig, StreamWatchdogDecision, WatchdogEnforcement,
+    estimate_prompt_tokens,
 };
 use epsilon_proto::StreamWatchdogPhase;
 use futures::{Stream, StreamExt, stream};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 use url::Url;
 
@@ -29,6 +32,9 @@ const MAX_ERROR_BODY_BYTES: usize = 4096;
 
 /// Maximum number of bytes read from a single Gemini REST JSON response body (16 MiB).
 const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default bounded read timeout for non-streaming Gemini REST JSON response bodies.
+const DEFAULT_REST_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Configurable retry policy for transient Gemini HTTP and transport errors (proposed operational defaults).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,10 +130,18 @@ pub struct HttpTransportConfig {
     pub http2_keep_alive_while_idle: bool,
     /// TCP `SO_KEEPALIVE` idle time before first probe (`"TBD, measure first"`).
     pub tcp_keepalive: Duration,
+    /// TCP `SO_KEEPALIVE` probe interval (`"TBD, measure first"`).
+    pub tcp_keepalive_interval: Duration,
+    /// TCP `SO_KEEPALIVE` unacknowledged probe retries before dropping dead peer.
+    pub tcp_keepalive_retries: u32,
     /// Idle HTTP connection pool eviction ceiling (`"TBD, measure first"`).
     pub pool_idle_timeout: Duration,
     /// Throttle interval for repeated same-phase `StreamProgress` emissions (`"TBD, measure first"`).
     pub progress_emit_interval: Duration,
+    /// Bounded read timeout when draining an HTTP error response body (e.g., hung 502).
+    pub error_body_read_timeout: Duration,
+    /// Bounded read timeout for non-streaming REST JSON response bodies.
+    pub rest_read_timeout: Duration,
 }
 
 impl Default for HttpTransportConfig {
@@ -138,8 +152,12 @@ impl Default for HttpTransportConfig {
             http2_keep_alive_timeout: Duration::from_secs(10),
             http2_keep_alive_while_idle: true,
             tcp_keepalive: Duration::from_secs(30),
+            tcp_keepalive_interval: Duration::from_secs(10),
+            tcp_keepalive_retries: 3,
             pool_idle_timeout: Duration::from_secs(45),
             progress_emit_interval: Duration::from_millis(250),
+            error_body_read_timeout: Duration::from_secs(15),
+            rest_read_timeout: DEFAULT_REST_READ_TIMEOUT,
         }
     }
 }
@@ -155,6 +173,8 @@ pub fn build_http_client(config: &HttpTransportConfig) -> CoreResult<reqwest::Cl
         .http2_keep_alive_timeout(config.http2_keep_alive_timeout)
         .http2_keep_alive_while_idle(config.http2_keep_alive_while_idle)
         .tcp_keepalive(Some(config.tcp_keepalive))
+        .tcp_keepalive_interval(Some(config.tcp_keepalive_interval))
+        .tcp_keepalive_retries(Some(config.tcp_keepalive_retries))
         .pool_idle_timeout(Some(config.pool_idle_timeout))
         .build()
         .map_err(|err| CoreError::Model(format!("failed to initialize HTTP client: {err}")))
@@ -167,6 +187,7 @@ pub struct GeminiClient {
     http: reqwest::Client,
     retry_policy: RetryPolicy,
     transport_config: HttpTransportConfig,
+    stream_watchdog_config: StreamWatchdogConfig,
     base_url_override: Option<String>,
 }
 
@@ -188,6 +209,9 @@ impl GeminiClient {
             http,
             retry_policy: RetryPolicy::default(),
             transport_config,
+            stream_watchdog_config: StreamWatchdogConfig::from_env_lookup(|k| {
+                std::env::var(k).ok()
+            }),
             base_url_override: None,
         })
     }
@@ -204,6 +228,9 @@ impl GeminiClient {
             http,
             retry_policy: RetryPolicy::default(),
             transport_config: HttpTransportConfig::default(),
+            stream_watchdog_config: StreamWatchdogConfig::from_env_lookup(|k| {
+                std::env::var(k).ok()
+            }),
             base_url_override: None,
         }
     }
@@ -217,6 +244,12 @@ impl GeminiClient {
     /// Override the `StreamProgress` throttle interval for SSE progress updates.
     pub fn with_progress_emit_interval(mut self, interval: Duration) -> Self {
         self.transport_config.progress_emit_interval = interval;
+        self
+    }
+
+    /// Override the per-phase adaptive stream stall watchdog configuration.
+    pub fn with_stream_watchdog_config(mut self, config: StreamWatchdogConfig) -> Self {
+        self.stream_watchdog_config = config;
         self
     }
 
@@ -239,6 +272,11 @@ impl GeminiClient {
     /// Access the configured HTTP/TLS transport settings.
     pub fn transport_config(&self) -> &HttpTransportConfig {
         &self.transport_config
+    }
+
+    /// Access the configured stream stall watchdog settings.
+    pub fn stream_watchdog_config(&self) -> &StreamWatchdogConfig {
+        &self.stream_watchdog_config
     }
 
     pub(crate) fn base_url_override(&self) -> Option<&str> {
@@ -306,9 +344,10 @@ impl GeminiClient {
                 request_builder = request_builder.body(bytes.clone());
             }
 
-            let response = match request_builder.send().await {
-                Ok(resp) => resp,
-                Err(err) => {
+            let rest_timeout = self.transport_config.rest_read_timeout;
+            let response = match tokio::time::timeout(rest_timeout, request_builder.send()).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) => {
                     let retryable =
                         allow_transient_retries && (err.is_connect() || err.is_timeout());
                     let safe_err = redact_secrets(
@@ -335,6 +374,27 @@ impl GeminiClient {
                         "Gemini transport error: {safe_err}"
                     )));
                 }
+                Err(_) => {
+                    let timeout_ms = rest_timeout.as_millis() as u64;
+                    if allow_transient_retries && attempt < self.retry_policy.max_retries {
+                        let delay = self.retry_policy.delay_for_attempt(attempt, None);
+                        warn!(
+                            attempt,
+                            method = %method,
+                            delay_ms = delay.as_millis() as u64,
+                            timeout_ms,
+                            "retryable Gemini REST header timeout"
+                        );
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(CoreError::Model(format!(
+                        "Gemini transport timeout waiting for REST response headers after {timeout_ms}ms"
+                    )));
+                }
             };
 
             let status = response.status();
@@ -347,9 +407,13 @@ impl GeminiClient {
                 .get(RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_retry_after);
-            let error_summary =
-                read_sanitized_error_body(response, &auth_header.secret_to_redact, extra_secrets)
-                    .await;
+            let error_summary = read_sanitized_error_body(
+                response,
+                &auth_header.secret_to_redact,
+                extra_secrets,
+                self.transport_config.error_body_read_timeout,
+            )
+            .await;
 
             if status == StatusCode::UNAUTHORIZED
                 && !auth_refreshed
@@ -409,21 +473,48 @@ pub(crate) async fn read_bounded_bytes_with_redactions(
     extra_secrets: &[String],
     context: &str,
 ) -> CoreResult<Vec<u8>> {
-    let mut collected = Vec::new();
-    let mut body = response.bytes_stream();
-    while let Some(chunk_res) = body.next().await {
-        let chunk = chunk_res.map_err(|err| {
-            let safe = redact_secrets(&err.without_url().to_string(), secret, extra_secrets);
-            CoreError::Model(format!("failed reading {context} response body: {safe}"))
-        })?;
-        if collected.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(CoreError::Model(format!(
-                "{context} response exceeded maximum allowed size ({max_bytes} bytes)"
-            )));
+    read_bounded_bytes_with_timeout(
+        response,
+        max_bytes,
+        secret,
+        extra_secrets,
+        context,
+        DEFAULT_REST_READ_TIMEOUT,
+    )
+    .await
+}
+
+pub(crate) async fn read_bounded_bytes_with_timeout(
+    response: reqwest::Response,
+    max_bytes: usize,
+    secret: &str,
+    extra_secrets: &[String],
+    context: &str,
+    timeout: Duration,
+) -> CoreResult<Vec<u8>> {
+    let read_fut = async {
+        let mut collected = Vec::new();
+        let mut body = response.bytes_stream();
+        while let Some(chunk_res) = body.next().await {
+            let chunk = chunk_res.map_err(|err| {
+                let safe = redact_secrets(&err.without_url().to_string(), secret, extra_secrets);
+                CoreError::Model(format!("failed reading {context} response body: {safe}"))
+            })?;
+            if collected.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(CoreError::Model(format!(
+                    "{context} response exceeded maximum allowed size ({max_bytes} bytes)"
+                )));
+            }
+            collected.extend_from_slice(&chunk);
         }
-        collected.extend_from_slice(&chunk);
-    }
-    Ok(collected)
+        Ok(collected)
+    };
+    tokio::time::timeout(timeout, read_fut).await.map_err(|_| {
+        CoreError::Model(format!(
+            "timed out reading {context} response body after {}ms",
+            timeout.as_millis() as u64
+        ))
+    })?
 }
 
 pub(crate) async fn read_json_response<T: DeserializeOwned>(
@@ -484,6 +575,8 @@ impl ModelClient for GeminiClient {
     async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
         let wire_request = GenerateContentRequest::from_model_request(&req)?;
         let used_call_ids = collect_request_call_ids(&req);
+        let est_prompt_tokens = estimate_prompt_tokens(&req);
+        let thinking_level = req.model.thinking_level;
         let endpoint = self
             .auth
             .stream_endpoint_url(&req.model.model, self.base_url_override.as_deref())?;
@@ -514,7 +607,33 @@ impl ModelClient for GeminiClient {
                 request_builder = request_builder.header(QUOTA_PROJECT_HEADER, quota_project);
             }
 
-            let response = match request_builder.body(payload.clone()).send().await {
+            let stream_start = Instant::now();
+            let mut watchdog = StreamWatchdog::new(
+                self.stream_watchdog_config.clone(),
+                est_prompt_tokens,
+                thinking_level,
+                0,
+            );
+            watchdog.enter_phase(StreamWatchdogPhase::AwaitingFirstByte, 0);
+
+            let send_fut = request_builder.body(payload.clone()).send();
+            let send_result = if self.stream_watchdog_config.enforcement
+                == WatchdogEnforcement::Enforce
+            {
+                let ttft_budget_ms = watchdog.ttft_budget_ms();
+                match tokio::time::timeout(Duration::from_millis(ttft_budget_ms), send_fut).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err(CoreError::Model(format!(
+                            "Gemini provider stream stalled in AwaitingFirstByte (timeout waiting for response headers after {ttft_budget_ms}ms)"
+                        )));
+                    }
+                }
+            } else {
+                send_fut.await
+            };
+
+            let response = match send_result {
                 Ok(resp) => resp,
                 Err(err) => {
                     let retryable = err.is_connect() || err.is_timeout();
@@ -544,11 +663,15 @@ impl ModelClient for GeminiClient {
 
             let status = response.status();
             if status.is_success() {
+                let now_ms = stream_start.elapsed().as_millis() as u64;
+                watchdog.on_headers_received(now_ms);
                 return Ok(build_event_stream(
                     response,
                     auth_header.secret_to_redact,
                     used_call_ids,
                     self.transport_config.progress_emit_interval,
+                    watchdog,
+                    stream_start,
                 ));
             }
 
@@ -557,8 +680,13 @@ impl ModelClient for GeminiClient {
                 .get(RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_retry_after);
-            let error_summary =
-                read_sanitized_error_body(response, &auth_header.secret_to_redact, &[]).await;
+            let error_summary = read_sanitized_error_body(
+                response,
+                &auth_header.secret_to_redact,
+                &[],
+                self.transport_config.error_body_read_timeout,
+            )
+            .await;
 
             if status == StatusCode::UNAUTHORIZED
                 && !auth_refreshed
@@ -603,21 +731,28 @@ async fn read_sanitized_error_body(
     response: reqwest::Response,
     secret: &str,
     extra_secrets: &[String],
+    timeout: Duration,
 ) -> String {
     let mut collected = Vec::new();
-    let mut body = response.bytes_stream();
-    while let Some(chunk_res) = body.next().await {
-        match chunk_res {
-            Ok(chunk) => {
-                let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(collected.len());
-                if remaining == 0 {
-                    break;
+    let mut timed_out = false;
+    let read_fut = async {
+        let mut body = response.bytes_stream();
+        while let Some(chunk_res) = body.next().await {
+            match chunk_res {
+                Ok(chunk) => {
+                    let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(collected.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = chunk.len().min(remaining);
+                    collected.extend_from_slice(&chunk[..take]);
                 }
-                let take = chunk.len().min(remaining);
-                collected.extend_from_slice(&chunk[..take]);
+                Err(_) => break,
             }
-            Err(_) => break,
         }
+    };
+    if tokio::time::timeout(timeout, read_fut).await.is_err() {
+        timed_out = true;
     }
 
     let raw = String::from_utf8_lossy(&collected);
@@ -626,7 +761,14 @@ async fn read_sanitized_error_body(
         .unwrap_or_else(|_| {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                "empty response body".to_owned()
+                if timed_out {
+                    format!(
+                        "timed out reading error response body after {}ms",
+                        timeout.as_millis() as u64
+                    )
+                } else {
+                    "empty response body".to_owned()
+                }
             } else {
                 trimmed.to_owned()
             }
@@ -659,6 +801,8 @@ struct SseStreamState {
     last_progress_emit: Option<Instant>,
     last_progress_phase: Option<StreamWatchdogPhase>,
     last_progress_was_comment: bool,
+    watchdog: StreamWatchdog,
+    stream_start: Instant,
 }
 
 fn implied_event_phase(events: &[ModelStreamEvent]) -> Option<StreamWatchdogPhase> {
@@ -671,7 +815,30 @@ fn implied_event_phase(events: &[ModelStreamEvent]) -> Option<StreamWatchdogPhas
     })
 }
 
+fn format_gemini_stall_error(
+    watchdog: &StreamWatchdog,
+    phase: StreamWatchdogPhase,
+    idle_ms: u64,
+    comment_only_ms: u64,
+) -> CoreError {
+    let budget_ms = watchdog.phase_budget_ms(phase).unwrap_or(0);
+    let effective_comment_cap = watchdog.config().comment_only_cap_ms.max(budget_ms);
+    if comment_only_ms >= effective_comment_cap {
+        CoreError::Model(format!(
+            "Gemini provider stream stalled in {phase:?} (comment-only keepalive cap {effective_comment_cap}ms exceeded after {comment_only_ms}ms)"
+        ))
+    } else {
+        CoreError::Model(format!(
+            "Gemini provider stream stalled in {phase:?} after {idle_ms}ms wire silence (budget {budget_ms}ms)"
+        ))
+    }
+}
+
 impl SseStreamState {
+    fn now_ms(&self) -> u64 {
+        self.stream_start.elapsed().as_millis() as u64
+    }
+
     fn emit_progress_now(&mut self, phase: StreamWatchdogPhase, is_comment_only: bool) {
         self.last_progress_emit = Some(Instant::now());
         self.last_progress_phase = Some(phase);
@@ -698,6 +865,25 @@ impl SseStreamState {
         }
     }
 
+    fn check_watchdog_abort(&mut self, now_ms: u64) -> Option<CoreError> {
+        let decision = self.watchdog.evaluate(now_ms);
+        if let StreamWatchdogDecision::StallDetected {
+            phase,
+            idle_ms,
+            comment_only_ms,
+            would_abort: true,
+        } = decision
+        {
+            return Some(format_gemini_stall_error(
+                &self.watchdog,
+                phase,
+                idle_ms,
+                comment_only_ms,
+            ));
+        }
+        None
+    }
+
     fn ingest_frames(&mut self, frames: Vec<SseFrame>) {
         for frame in frames {
             match frame {
@@ -708,6 +894,14 @@ impl SseStreamState {
                 }
                 SseFrame::Comment(_) => {
                     let phase = self.converter.current_phase();
+                    let now_ms = self.now_ms();
+                    self.watchdog
+                        .on_wire_comment(self.wire_bytes_received, now_ms);
+                    if let Some(err) = self.check_watchdog_abort(now_ms) {
+                        self.pending.push_back(Err(err));
+                        self.finished = true;
+                        break;
+                    }
                     self.maybe_emit_progress(phase, true);
                 }
                 SseFrame::Event { data, .. } => {
@@ -717,6 +911,15 @@ impl SseStreamState {
                         Ok(events) => {
                             let converter_phase = self.converter.current_phase();
                             if events.is_empty() {
+                                let now_ms = self.now_ms();
+                                self.watchdog.on_stream_event(
+                                    &ModelStreamEvent::StreamProgress {
+                                        phase: converter_phase,
+                                        wire_bytes_received: self.wire_bytes_received,
+                                        is_comment_only: false,
+                                    },
+                                    now_ms,
+                                );
                                 self.maybe_emit_progress(converter_phase, false);
                             } else {
                                 let implied = implied_event_phase(&events);
@@ -750,6 +953,8 @@ fn build_event_stream(
     secret_to_redact: String,
     used_call_ids: BTreeSet<String>,
     progress_emit_interval: Duration,
+    watchdog: StreamWatchdog,
+    stream_start: Instant,
 ) -> ModelEventStream {
     let state = SseStreamState {
         bytes_stream: Box::pin(response.bytes_stream()),
@@ -763,26 +968,77 @@ fn build_event_stream(
         last_progress_emit: None,
         last_progress_phase: None,
         last_progress_was_comment: false,
+        watchdog,
+        stream_start,
     };
 
     Box::pin(stream::unfold(state, |mut state| async move {
         loop {
             if let Some(item) = state.pending.pop_front() {
-                if item.is_err() {
-                    state.finished = true;
+                match item {
+                    Ok(ev) => {
+                        let now_ms = state.now_ms();
+                        state.watchdog.on_stream_event(&ev, now_ms);
+                        if let Some(err) = state.check_watchdog_abort(now_ms) {
+                            state.finished = true;
+                            return Some((Err(err), state));
+                        }
+                        return Some((Ok(ev), state));
+                    }
+                    Err(err) => {
+                        state.finished = true;
+                        return Some((Err(err), state));
+                    }
                 }
-                return Some((item, state));
             }
             if state.finished {
                 return None;
             }
 
-            match state.bytes_stream.next().await {
+            let next_chunk = if state.watchdog.config().enforcement == WatchdogEnforcement::Enforce
+                && let Some(deadline_ms) = state.watchdog.next_deadline_ms()
+            {
+                let deadline = state.stream_start + Duration::from_millis(deadline_ms);
+                tokio::select! {
+                    biased;
+                    chunk = state.bytes_stream.next() => chunk,
+                    () = tokio::time::sleep_until(deadline) => {
+                        let eval_now = state.now_ms().max(deadline_ms);
+                        if let Some(err) = state.check_watchdog_abort(eval_now) {
+                            state.finished = true;
+                            return Some((Err(err), state));
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                state.bytes_stream.next().await
+            };
+
+            match next_chunk {
                 Some(Ok(chunk)) => {
                     state.wire_bytes_received =
                         state.wire_bytes_received.saturating_add(chunk.len() as u64);
                     match state.parser.push_bytes(&chunk) {
-                        Ok(frames) => state.ingest_frames(frames),
+                        Ok(frames) => {
+                            if frames.is_empty() && !chunk.is_empty() {
+                                // Partial multi-chunk SSE frame still accumulating: record wire
+                                // progress so large tool-call payloads never false-abort.
+                                let phase = state.converter.current_phase();
+                                let now_ms = state.now_ms();
+                                state.watchdog.on_stream_event(
+                                    &ModelStreamEvent::StreamProgress {
+                                        phase,
+                                        wire_bytes_received: state.wire_bytes_received,
+                                        is_comment_only: false,
+                                    },
+                                    now_ms,
+                                );
+                                state.maybe_emit_progress(phase, false);
+                            } else {
+                                state.ingest_frames(frames);
+                            }
+                        }
                         Err(err) => {
                             state.finished = true;
                             return Some((Err(err), state));

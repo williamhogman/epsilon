@@ -1524,30 +1524,70 @@ impl UiModel {
 
                 // Multi-node watermark deduplication (`PR-05`, ADR 0024):
                 if let ServerFrame::Event(env) = &frame {
-                    let key = PeerSubscriptionKey {
-                        peer_id: peer_id.clone(),
-                        scope: env.scope.clone(),
+                    let transport_path = if peer_id.is_some() {
+                        TransportPath::DirectQuic
+                    } else {
+                        TransportPath::Local
                     };
-                    let rec = self.state.peer_subscriptions.entry(key).or_default();
-                    if env.seq > 0 && env.seq <= rec.last_seen_seq {
-                        return UiUpdate::default();
-                    }
-                    if env.seq > rec.last_seen_seq {
-                        rec.last_seen_seq = env.seq;
-                    }
-                    rec.active = true;
-                    let prev_live = matches!(rec.phase, PeerStreamPhase::Live { .. });
-                    rec.phase = PeerStreamPhase::Live {
-                        transport_path: if peer_id.is_some() {
-                            TransportPath::DirectQuic
-                        } else {
-                            TransportPath::Local
-                        },
-                        rtt_ms: None,
-                        last_seen_seq: rec.last_seen_seq,
-                    };
-                    if !prev_live {
-                        self.state.dirty_mask |= DIRTY_HEADER;
+                    if let DaemonEvent::SnapshotCatchUp {
+                        scope, latest_seq, ..
+                    } = &env.event
+                    {
+                        // `SnapshotCatchUp` bypasses `env.seq <= last_seen_seq` dedup and
+                        // unconditionally resets the subscription watermark so daemon restarts
+                        // (which lower sequence numbers) never drop catch-up or subsequent deltas.
+                        if env.scope != *scope && env.seq > 0 {
+                            let env_key = PeerSubscriptionKey {
+                                peer_id: peer_id.clone(),
+                                scope: env.scope.clone(),
+                            };
+                            let env_rec = self.state.peer_subscriptions.entry(env_key).or_default();
+                            env_rec.last_seen_seq = env.seq;
+                            env_rec.active = true;
+                            env_rec.phase = PeerStreamPhase::Live {
+                                transport_path,
+                                rtt_ms: None,
+                                last_seen_seq: env.seq,
+                            };
+                        }
+                        let key = PeerSubscriptionKey {
+                            peer_id: peer_id.clone(),
+                            scope: scope.clone(),
+                        };
+                        let rec = self.state.peer_subscriptions.entry(key).or_default();
+                        rec.last_seen_seq = *latest_seq;
+                        rec.active = true;
+                        let prev_live = matches!(rec.phase, PeerStreamPhase::Live { .. });
+                        rec.phase = PeerStreamPhase::Live {
+                            transport_path,
+                            rtt_ms: None,
+                            last_seen_seq: *latest_seq,
+                        };
+                        if !prev_live {
+                            self.state.dirty_mask |= DIRTY_HEADER;
+                        }
+                    } else {
+                        let key = PeerSubscriptionKey {
+                            peer_id: peer_id.clone(),
+                            scope: env.scope.clone(),
+                        };
+                        let rec = self.state.peer_subscriptions.entry(key).or_default();
+                        if env.seq > 0 && env.seq <= rec.last_seen_seq {
+                            return UiUpdate::default();
+                        }
+                        if env.seq > rec.last_seen_seq {
+                            rec.last_seen_seq = env.seq;
+                        }
+                        rec.active = true;
+                        let prev_live = matches!(rec.phase, PeerStreamPhase::Live { .. });
+                        rec.phase = PeerStreamPhase::Live {
+                            transport_path,
+                            rtt_ms: None,
+                            last_seen_seq: rec.last_seen_seq,
+                        };
+                        if !prev_live {
+                            self.state.dirty_mask |= DIRTY_HEADER;
+                        }
                     }
                 }
 
@@ -1565,6 +1605,19 @@ impl UiModel {
                         DaemonEvent::TurnError { session_id, .. } => {
                             Some((2u8, session_id.clone(), String::new()))
                         }
+                        DaemonEvent::SessionStateChanged {
+                            session_id,
+                            state: SessionState::Idle | SessionState::Waiting,
+                        } => Some((2u8, session_id.clone(), String::new())),
+                        DaemonEvent::TurnRetryScheduled {
+                            session_id,
+                            clear_partial_draft: true,
+                            ..
+                        } => Some((2u8, session_id.clone(), String::new())),
+                        DaemonEvent::SnapshotCatchUp {
+                            scope: EventScope::Session(sid),
+                            ..
+                        } => Some((3u8, sid.clone(), String::new())),
                         _ => None,
                     },
                     _ => None,
@@ -1572,12 +1625,13 @@ impl UiModel {
 
                 let mut transport =
                     QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
-                self.state.apply_server_frame(frame);
+                let frame_applied = self.state.apply_server_frame(frame);
                 self.state.flush_followups(&mut transport);
                 let mut effects = drain_transport_effects(&mut transport, peer_id);
 
                 let mut extra_dirty = DirtySections::NONE;
-                if let Some((kind, sid, payload)) = iui_event
+                if frame_applied
+                    && let Some((kind, sid, payload)) = iui_event
                     && self.state.is_active_session(&sid)
                 {
                     match kind {
@@ -1616,6 +1670,10 @@ impl UiModel {
                             }
                         }
                         2 => {
+                            self.iui.clear_streaming_turn(sid.as_str());
+                            extra_dirty = extra_dirty.union(DirtySections::IUI);
+                        }
+                        3 if self.state.session_state != SessionState::Streaming => {
                             self.iui.clear_streaming_turn(sid.as_str());
                             extra_dirty = extra_dirty.union(DirtySections::IUI);
                         }
@@ -5231,5 +5289,323 @@ mod tests {
         assert_eq!(full_view.rows[3].prefix, "│  └─ ");
         assert!(full_view.rows[4].is_last_sibling);
         assert_eq!(full_view.rows[4].prefix, "└─ ");
+    }
+
+    #[test]
+    fn snapshot_catch_up_with_lower_seq_resets_cursor_clears_streaming_and_accepts_new_deltas() {
+        use epsilon_proto::{AssistantPart, EntryKind, SessionEntry, SessionMeta};
+
+        let mut model = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        let sid = SessionId::from("sess-restart");
+        let scope = EventScope::Session(sid.clone());
+        model.state_mut().active_session_id = Some(sid.clone());
+
+        // Advance active session to seq=250 with active streaming text + live IUI streaming block.
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 249,
+                scope: scope.clone(),
+                event: DaemonEvent::TurnStarted {
+                    session_id: sid.clone(),
+                    turn_entry_id: None,
+                },
+            })),
+        });
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 250,
+                scope: scope.clone(),
+                event: DaemonEvent::TurnTextDelta {
+                    session_id: sid.clone(),
+                    delta:
+                        "Stale draft\n:::ui title=\"Stale\"\n<Metric label=\"X\" value=\"1\" />\n"
+                            .to_owned(),
+                },
+            })),
+        });
+        assert_eq!(model.state().after_seq(&scope), 250);
+        assert_eq!(model.state().session_state, SessionState::Streaming);
+        assert!(
+            model
+                .iui_view()
+                .blocks
+                .iter()
+                .any(|b| b.block_id == "stream:sess-restart:b0"),
+            "streaming IUI block must exist before catch-up"
+        );
+
+        // Simulate daemon restart: SnapshotCatchUp arrives with `latest_seq = 5` (< 250) and Idle state.
+        let meta_entry = SessionEntry {
+            id: EntryId::from("e-meta"),
+            parent_id: None,
+            ts_ms: 1_000,
+            idempotency_key: None,
+            kind: EntryKind::SessionMeta(SessionMeta {
+                session_id: sid.clone(),
+                project_key: "proj-r".to_owned(),
+                workspace_path: "/tmp/ws".to_owned(),
+                title: Some("Restarted".to_owned()),
+                model: ModelConfig::new("gemini-4-neon"),
+                created_at_ms: 1_000,
+                head_id: Some(EntryId::from("e-committed")),
+                swarm_id: None,
+                agent_name: None,
+                is_reflector: false,
+                direnv_mode: None,
+            }),
+        };
+        let committed_entry = SessionEntry {
+            id: EntryId::from("e-committed"),
+            parent_id: Some(EntryId::from("e-meta")),
+            ts_ms: 2_000,
+            idempotency_key: None,
+            kind: EntryKind::AssistantTurn {
+                parts: vec![AssistantPart::Text {
+                    text: "Committed before restart".to_owned(),
+                    thought_signature: None,
+                }],
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            },
+        };
+        let upd = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 5,
+                scope: scope.clone(),
+                event: DaemonEvent::SnapshotCatchUp {
+                    scope: scope.clone(),
+                    latest_seq: 5,
+                    snapshot: json!({
+                        "found": true,
+                        "session": {
+                            "session_id": sid.as_str(),
+                            "project_key": "proj-r",
+                            "workspace_path": "/tmp/ws",
+                            "title": "Restarted",
+                            "model": ModelConfig::new("gemini-4-neon"),
+                            "state": "idle",
+                            "head_id": "e-committed",
+                            "created_at_ms": 1_000
+                        },
+                        "entries": [meta_entry, committed_entry],
+                        "active_branch_ids": ["e-meta", "e-committed"]
+                    }),
+                },
+            })),
+        });
+        assert!(upd.dirty.contains(DirtySections::IUI));
+        assert_eq!(
+            model.state().after_seq(&scope),
+            5,
+            "SnapshotCatchUp must reset last_seq downward on daemon restart"
+        );
+        assert_eq!(model.state().session_state, SessionState::Idle);
+        assert!(
+            !model
+                .iui_view()
+                .blocks
+                .iter()
+                .any(|b| b.block_id.starts_with("stream:")),
+            "stale streaming IUI parser state must be cleared on Idle catch-up"
+        );
+        assert!(
+            !model.state().transcript.iter().any(|item| matches!(
+                item,
+                WebTranscriptItem::AssistantTurn(t) if t.streaming || t.text.contains("Stale draft")
+            )),
+            "stale streaming text must be cleared on catch-up"
+        );
+
+        // Subsequent lower-sequence streaming deltas (seq=6, seq=7 < old 250) MUST now process!
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 6,
+                scope: scope.clone(),
+                event: DaemonEvent::TurnStarted {
+                    session_id: sid.clone(),
+                    turn_entry_id: None,
+                },
+            })),
+        });
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 7,
+                scope: scope.clone(),
+                event: DaemonEvent::TurnTextDelta {
+                    session_id: sid.clone(),
+                    delta: "Fresh post-restart delta".to_owned(),
+                },
+            })),
+        });
+        assert_eq!(model.state().after_seq(&scope), 7);
+        assert!(model.state().transcript.iter().any(|item| matches!(
+            item,
+            WebTranscriptItem::AssistantTurn(t)
+                if t.streaming && t.text == "Fresh post-restart delta"
+        )));
+    }
+
+    #[test]
+    fn session_state_changed_waiting_clears_active_streaming_and_iui_turn() {
+        let mut model = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        let sid = SessionId::from("sess-wait");
+        let scope = EventScope::Session(sid.clone());
+        model.state_mut().active_session_id = Some(sid.clone());
+
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 1,
+                scope: scope.clone(),
+                event: DaemonEvent::TurnStarted {
+                    session_id: sid.clone(),
+                    turn_entry_id: None,
+                },
+            })),
+        });
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 2,
+                scope: scope.clone(),
+                event: DaemonEvent::TurnTextDelta {
+                    session_id: sid.clone(),
+                    delta: "Working\n:::ui title=\"Live\"\n<Metric label=\"A\" value=\"1\" />\n"
+                        .to_owned(),
+                },
+            })),
+        });
+        assert!(
+            model
+                .iui_view()
+                .blocks
+                .iter()
+                .any(|b| b.block_id == "stream:sess-wait:b0")
+        );
+
+        let upd = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 3,
+                scope,
+                event: DaemonEvent::SessionStateChanged {
+                    session_id: sid,
+                    state: SessionState::Waiting,
+                },
+            })),
+        });
+        assert!(upd.dirty.contains(DirtySections::IUI));
+        assert_eq!(model.state().session_state, SessionState::Waiting);
+        assert!(
+            !model
+                .state()
+                .transcript
+                .iter()
+                .any(|item| matches!(item, WebTranscriptItem::AssistantTurn(t) if t.streaming)),
+            "SessionStateChanged(Waiting) must clear active streaming turn indicators"
+        );
+        assert!(
+            !model
+                .iui_view()
+                .blocks
+                .iter()
+                .any(|b| b.block_id.starts_with("stream:")),
+            "SessionStateChanged(Waiting) must clear streaming IUI turn"
+        );
+    }
+
+    #[test]
+    fn turn_retry_scheduled_clear_partial_draft_clears_partial_tokens_and_iui_turn() {
+        use epsilon_proto::FaultClass;
+
+        let mut model = UiModel::new(SurfaceCapabilities::macos(), 1_700_000_000_000);
+        let sid = SessionId::from("sess-retry-ui");
+        let scope = EventScope::Session(sid.clone());
+        model.state_mut().active_session_id = Some(sid.clone());
+
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 1,
+                scope: scope.clone(),
+                event: DaemonEvent::TurnStarted {
+                    session_id: sid.clone(),
+                    turn_entry_id: None,
+                },
+            })),
+        });
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 2,
+                scope: scope.clone(),
+                event: DaemonEvent::TurnTextDelta {
+                    session_id: sid.clone(),
+                    delta: "Partial attempt 1\n:::ui title=\"Broken\"\n<Metric label=\"B\" value=\"2\" />\n"
+                        .to_owned(),
+                },
+            })),
+        });
+        assert!(
+            model
+                .iui_view()
+                .blocks
+                .iter()
+                .any(|b| b.block_id == "stream:sess-retry-ui:b0")
+        );
+
+        let upd = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 3,
+                scope: scope.clone(),
+                event: DaemonEvent::TurnRetryScheduled {
+                    session_id: sid.clone(),
+                    fault_class: FaultClass::ProviderStreamStalled,
+                    attempt: 1,
+                    backoff_ms: 500,
+                    clear_partial_draft: true,
+                },
+            })),
+        });
+        assert!(upd.dirty.contains(DirtySections::IUI));
+        assert!(
+            !model
+                .iui_view()
+                .blocks
+                .iter()
+                .any(|b| b.block_id.starts_with("stream:")),
+            "TurnRetryScheduled(clear_partial_draft=true) must clear streaming IUI turn"
+        );
+
+        // Attempt 2 emits clean text; verify attempt-1 partial tokens are completely gone.
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                seq: 4,
+                scope,
+                event: DaemonEvent::TurnTextDelta {
+                    session_id: sid,
+                    delta: "Clean attempt 2".to_owned(),
+                },
+            })),
+        });
+        let streaming_turns: Vec<_> = model
+            .state()
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                WebTranscriptItem::AssistantTurn(t) if t.streaming => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streaming_turns.len(), 1);
+        assert_eq!(streaming_turns[0].text, "Clean attempt 2");
+        assert!(streaming_turns[0].thought.is_none());
     }
 }

@@ -100,7 +100,61 @@ impl Default for StreamWatchdogConfig {
 }
 
 impl StreamWatchdogConfig {
-    /// Return a clone with [`WatchdogEnforcement::Enforce`] enabled.
+    /// Default operational configuration with active stream stall enforcement enabled.
+    pub fn enforced_default() -> Self {
+        Self::default().with_enforcement(WatchdogEnforcement::Enforce)
+    }
+
+    /// Build a [`StreamWatchdogConfig`] starting from [`Self::enforced_default`] and honoring
+    /// optional environment overrides via a pure lookup closure (ignoring invalid or zero values).
+    pub fn from_env_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut cfg = Self::enforced_default();
+        if let Some(mode) = lookup("EPSILON_STREAM_WATCHDOG_MODE") {
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "enforce" => cfg.enforcement = WatchdogEnforcement::Enforce,
+                "observe" => cfg.enforcement = WatchdogEnforcement::Observe,
+                _ => {}
+            }
+        }
+        let parse_pos_ms = |key: &str| -> Option<u64> {
+            lookup(key)
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+        };
+        if let Some(ms) = parse_pos_ms("EPSILON_STREAM_CONNECT_TIMEOUT_MS") {
+            cfg.connect_timeout_ms = ms;
+        }
+        if let Some(ms) = parse_pos_ms("EPSILON_STREAM_TTFT_BASE_MS") {
+            cfg.ttft_base_ms = ms;
+        }
+        if let Some(ms) = parse_pos_ms("EPSILON_STREAM_THINK_IDLE_MS") {
+            cfg.think_wire_idle_ms = ms;
+        }
+        if let Some(ms) = parse_pos_ms("EPSILON_STREAM_CONTENT_IDLE_MS") {
+            cfg.content_idle_ms = ms;
+        }
+        if let Some(ms) = parse_pos_ms("EPSILON_STREAM_TOOL_ARGS_IDLE_MS") {
+            cfg.tool_args_idle_ms = ms;
+        }
+        if let Some(ms) = parse_pos_ms("EPSILON_STREAM_SERVER_TOOL_IDLE_MS") {
+            cfg.server_tool_idle_ms = ms;
+        }
+        if let Some(ms) = parse_pos_ms("EPSILON_STREAM_AWAIT_DONE_IDLE_MS") {
+            cfg.await_done_idle_ms = ms;
+        }
+        if let Some(ms) = parse_pos_ms("EPSILON_STREAM_PERSISTENT_POLL_IDLE_MS") {
+            cfg.persistent_poll_idle_ms = ms;
+        }
+        if let Some(ms) = parse_pos_ms("EPSILON_STREAM_COMMENT_CAP_MS") {
+            cfg.comment_only_cap_ms = ms;
+        }
+        cfg
+    }
+
+    /// Return a clone with the requested [`WatchdogEnforcement`] mode.
     pub fn with_enforcement(mut self, enforcement: WatchdogEnforcement) -> Self {
         self.enforcement = enforcement;
         self
@@ -278,6 +332,22 @@ impl StreamWatchdog {
             StreamWatchdogPhase::StreamingToolCallArgs => Some(self.config.tool_args_idle_ms),
             StreamWatchdogPhase::AwaitingDone => Some(self.config.await_done_idle_ms),
             StreamWatchdogPhase::PersistentPolling => Some(self.config.persistent_poll_idle_ms),
+        }
+    }
+
+    /// Return the next monotonic deadline (in ms) at which either the active phase's wire-idle
+    /// budget or the comment-only keepalive cap will expire, or `None` when `Idle`.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        let budget_ms = self.phase_budget_ms(self.phase)?;
+        let wire_deadline = self.last_wire_activity_ms.saturating_add(budget_ms);
+        if self.saw_comment_since_semantic {
+            let effective_comment_cap = self.config.comment_only_cap_ms.max(budget_ms);
+            let comment_deadline = self
+                .last_semantic_progress_ms
+                .saturating_add(effective_comment_cap);
+            Some(wire_deadline.min(comment_deadline))
+        } else {
+            Some(wire_deadline)
         }
     }
 
@@ -709,5 +779,112 @@ mod tests {
         assert_eq!(decoded.headers_ms, Some(250));
         assert_eq!(decoded.ttft_ms, Some(1_500));
         assert_eq!(decoded.total_turn_ms, 3_000);
+    }
+
+    #[test]
+    fn enforced_default_enables_enforcement_without_mutating_observe_default() {
+        assert_eq!(
+            StreamWatchdogConfig::default().enforcement,
+            WatchdogEnforcement::Observe
+        );
+        let enforced = StreamWatchdogConfig::enforced_default();
+        assert_eq!(enforced.enforcement, WatchdogEnforcement::Enforce);
+        assert_eq!(
+            enforced.content_idle_ms,
+            StreamWatchdogConfig::default().content_idle_ms
+        );
+    }
+
+    #[test]
+    fn from_env_lookup_applies_valid_overrides_and_ignores_invalid_or_zero_values() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "EPSILON_STREAM_WATCHDOG_MODE".to_owned(),
+            "  ObSeRvE ".to_owned(),
+        );
+        env.insert(
+            "EPSILON_STREAM_CONNECT_TIMEOUT_MS".to_owned(),
+            "8000".to_owned(),
+        );
+        env.insert("EPSILON_STREAM_TTFT_BASE_MS".to_owned(), "0".to_owned());
+        env.insert("EPSILON_STREAM_THINK_IDLE_MS".to_owned(), "abc".to_owned());
+        env.insert(
+            "EPSILON_STREAM_CONTENT_IDLE_MS".to_owned(),
+            "12000".to_owned(),
+        );
+        env.insert(
+            "EPSILON_STREAM_TOOL_ARGS_IDLE_MS".to_owned(),
+            "15000".to_owned(),
+        );
+        env.insert(
+            "EPSILON_STREAM_SERVER_TOOL_IDLE_MS".to_owned(),
+            "60000".to_owned(),
+        );
+        env.insert(
+            "EPSILON_STREAM_AWAIT_DONE_IDLE_MS".to_owned(),
+            "5000".to_owned(),
+        );
+        env.insert(
+            "EPSILON_STREAM_PERSISTENT_POLL_IDLE_MS".to_owned(),
+            "90000".to_owned(),
+        );
+        env.insert(
+            "EPSILON_STREAM_COMMENT_CAP_MS".to_owned(),
+            "25000".to_owned(),
+        );
+
+        let cfg = StreamWatchdogConfig::from_env_lookup(|k| env.get(k).cloned());
+        let base = StreamWatchdogConfig::enforced_default();
+        assert_eq!(cfg.enforcement, WatchdogEnforcement::Observe);
+        assert_eq!(cfg.connect_timeout_ms, 8_000);
+        // Zero and non-numeric values fall back cleanly to defaults.
+        assert_eq!(cfg.ttft_base_ms, base.ttft_base_ms);
+        assert_eq!(cfg.think_wire_idle_ms, base.think_wire_idle_ms);
+        assert_eq!(cfg.content_idle_ms, 12_000);
+        assert_eq!(cfg.tool_args_idle_ms, 15_000);
+        assert_eq!(cfg.server_tool_idle_ms, 60_000);
+        assert_eq!(cfg.await_done_idle_ms, 5_000);
+        assert_eq!(cfg.persistent_poll_idle_ms, 90_000);
+        assert_eq!(cfg.comment_only_cap_ms, 25_000);
+
+        // Invalid mode falls back to Enforce default.
+        let mut invalid_mode = BTreeMap::new();
+        invalid_mode.insert(
+            "EPSILON_STREAM_WATCHDOG_MODE".to_owned(),
+            "unknown".to_owned(),
+        );
+        let cfg2 = StreamWatchdogConfig::from_env_lookup(|k| invalid_mode.get(k).cloned());
+        assert_eq!(cfg2.enforcement, WatchdogEnforcement::Enforce);
+    }
+
+    #[test]
+    fn next_deadline_ms_tracks_wire_idle_and_comment_only_cap() {
+        let mut cfg = StreamWatchdogConfig::enforced_default();
+        cfg.content_idle_ms = 5_000;
+        cfg.comment_only_cap_ms = 12_000;
+
+        let mut wd = StreamWatchdog::new(cfg, 0, ThinkingLevel::Off, 1_000);
+        assert_eq!(wd.next_deadline_ms(), None);
+
+        wd.enter_phase(StreamWatchdogPhase::StreamingContent, 1_000);
+        assert_eq!(wd.next_deadline_ms(), Some(6_000));
+
+        // Comment refreshes wire deadline to 4_000 + 5_000 = 9_000 while comment cap is 1_000 + 12_000 = 13_000.
+        wd.on_wire_comment(16, 4_000);
+        assert_eq!(wd.next_deadline_ms(), Some(9_000));
+
+        // Another comment at 10_000 pushes wire deadline to 15_000, so comment cap (13_000) wins!
+        wd.on_wire_comment(32, 10_000);
+        assert_eq!(wd.next_deadline_ms(), Some(13_000));
+
+        // Semantic progress clears the comment streak and restores pure wire deadline.
+        wd.on_stream_event(
+            &ModelStreamEvent::TextDelta {
+                text: "ok".to_owned(),
+                thought_signature: None,
+            },
+            11_000,
+        );
+        assert_eq!(wd.next_deadline_ms(), Some(16_000));
     }
 }

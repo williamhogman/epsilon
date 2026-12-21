@@ -59,7 +59,7 @@ use crate::mesh_sync::{InboundBusDemux, SwarmSyncRuntime};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
 use crate::provider::{
     EnvOverlay, ModelProvider, MultiProviderModelClient, ProviderRuntimeState,
-    ReloadableModelClient, provider_for_model, resolve_provider_readiness,
+    ReloadableModelClient, WatchdogModelClient, provider_for_model, resolve_provider_readiness,
 };
 use crate::transfer::ActiveTransfer;
 use crate::workspace_file::OsSafeFileReader;
@@ -69,6 +69,7 @@ pub use drain::{
     DEFAULT_SHUTDOWN_DRAIN_BUDGET_MS, DrainController, DrainEvictionSummary, DrainReviveEntry,
     DrainReviveManifest, DrainReviveWork, ScopeSyncReviveOutcome,
 };
+pub use driver::is_transient_model_error;
 pub use params::{error_codes, map_core_err, mesh_rpc_error};
 pub(crate) use params::{map_serde_err, parse_optional_params, parse_params, validate_id_slug};
 pub(crate) use rpc_swarm::WakeupGuard;
@@ -591,8 +592,12 @@ impl DaemonState {
             }
         };
         let provider_runtime = Arc::new(StdRwLock::new(initial_runtime));
-        let model: Arc<dyn ModelClient> =
+        let reloadable_model: Arc<dyn ModelClient> =
             Arc::new(ReloadableModelClient::new(Arc::clone(&provider_runtime)));
+        let model: Arc<dyn ModelClient> = Arc::new(WatchdogModelClient::new(
+            reloadable_model,
+            config.stream_watchdog_config.clone(),
+        ));
 
         let workspace: Arc<dyn WorkspaceBackend> = config
             .workspace

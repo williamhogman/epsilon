@@ -14,14 +14,20 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use epsilon_core::{CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest};
+use epsilon_core::{
+    CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest, StreamWatchdog,
+    StreamWatchdogConfig, StreamWatchdogDecision, WatchdogEnforcement, estimate_prompt_tokens,
+};
 use epsilon_gemini::{GeminiAuth, GeminiClient, RetryPolicy as GeminiRetryPolicy};
 use epsilon_openai::{
     ENV_OPENAI_API_KEY, OpenAiAuth, OpenAiClient, RetryPolicy as OpenAiRetryPolicy,
 };
-use epsilon_proto::ModelConfig;
+use epsilon_proto::{ModelConfig, StreamWatchdogPhase};
+use futures::{StreamExt, stream};
+use tokio::time::Instant;
 
 use crate::state::DEFAULT_MODEL_NAME;
 
@@ -245,6 +251,175 @@ impl ModelClient for ReloadableModelClient {
             Arc::clone(&guard.model)
         };
         active.stream_turn(req).await
+    }
+}
+
+/// Daemon-level [`ModelClient`] decorator enforcing [`StreamWatchdog`] budgets across EVERY
+/// provider backend (real Gemini/OpenAI clients, reloaded providers, and custom/test clients)
+/// for both turns and compaction.
+///
+/// Uses `tokio::time::Instant` monotonic timestamps so tests using `tokio::time::pause()` replay
+/// deterministically with zero wall-clock sleeps.
+#[derive(Clone)]
+pub struct WatchdogModelClient {
+    inner: Arc<dyn ModelClient>,
+    config: StreamWatchdogConfig,
+}
+
+impl fmt::Debug for WatchdogModelClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WatchdogModelClient")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl WatchdogModelClient {
+    /// Wrap `inner` with an active [`StreamWatchdogConfig`].
+    pub fn new(inner: Arc<dyn ModelClient>, config: StreamWatchdogConfig) -> Self {
+        Self { inner, config }
+    }
+
+    /// Access the active [`StreamWatchdogConfig`].
+    pub fn config(&self) -> &StreamWatchdogConfig {
+        &self.config
+    }
+}
+
+fn format_watchdog_stall_error(
+    watchdog: &StreamWatchdog,
+    phase: StreamWatchdogPhase,
+    idle_ms: u64,
+    comment_only_ms: u64,
+) -> CoreError {
+    let budget_ms = watchdog.phase_budget_ms(phase).unwrap_or(0);
+    let effective_comment_cap = watchdog.config().comment_only_cap_ms.max(budget_ms);
+    if comment_only_ms >= effective_comment_cap {
+        CoreError::Model(format!(
+            "provider stream stalled in {phase:?} (comment-only keepalive cap {effective_comment_cap}ms exceeded after {comment_only_ms}ms)"
+        ))
+    } else {
+        CoreError::Model(format!(
+            "provider stream stalled in {phase:?} after {idle_ms}ms wire silence (budget {budget_ms}ms)"
+        ))
+    }
+}
+
+struct WatchdogStreamState {
+    inner: ModelEventStream,
+    watchdog: StreamWatchdog,
+    stream_start: Instant,
+    finished: bool,
+}
+
+impl WatchdogStreamState {
+    fn now_ms(&self) -> u64 {
+        self.stream_start.elapsed().as_millis() as u64
+    }
+
+    fn check_abort(&mut self, now_ms: u64) -> Option<CoreError> {
+        if let StreamWatchdogDecision::StallDetected {
+            phase,
+            idle_ms,
+            comment_only_ms,
+            would_abort: true,
+        } = self.watchdog.evaluate(now_ms)
+        {
+            return Some(format_watchdog_stall_error(
+                &self.watchdog,
+                phase,
+                idle_ms,
+                comment_only_ms,
+            ));
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl ModelClient for WatchdogModelClient {
+    async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+        let est_prompt_tokens = estimate_prompt_tokens(&req);
+        let thinking_level = req.model.thinking_level;
+        let stream_start = Instant::now();
+        let mut watchdog =
+            StreamWatchdog::new(self.config.clone(), est_prompt_tokens, thinking_level, 0);
+        watchdog.enter_phase(StreamWatchdogPhase::AwaitingFirstByte, 0);
+
+        let inner_stream = if self.config.enforcement == WatchdogEnforcement::Enforce {
+            let ttft_budget_ms = watchdog.ttft_budget_ms();
+            match tokio::time::timeout(
+                Duration::from_millis(ttft_budget_ms),
+                self.inner.stream_turn(req),
+            )
+            .await
+            {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(CoreError::Model(format!(
+                        "provider stream stalled in AwaitingFirstByte (timeout waiting for response headers after {ttft_budget_ms}ms)"
+                    )));
+                }
+            }
+        } else {
+            self.inner.stream_turn(req).await?
+        };
+
+        let now_ms = stream_start.elapsed().as_millis() as u64;
+        watchdog.on_headers_received(now_ms);
+
+        let state = WatchdogStreamState {
+            inner: inner_stream,
+            watchdog,
+            stream_start,
+            finished: false,
+        };
+
+        Ok(Box::pin(stream::unfold(state, |mut state| async move {
+            loop {
+                if state.finished {
+                    return None;
+                }
+
+                let next_item = if state.watchdog.config().enforcement
+                    == WatchdogEnforcement::Enforce
+                    && let Some(deadline_ms) = state.watchdog.next_deadline_ms()
+                {
+                    let deadline = state.stream_start + Duration::from_millis(deadline_ms);
+                    tokio::select! {
+                        biased;
+                        item = state.inner.next() => item,
+                        () = tokio::time::sleep_until(deadline) => {
+                            let eval_now = state.now_ms().max(deadline_ms);
+                            if let Some(err) = state.check_abort(eval_now) {
+                                state.finished = true;
+                                return Some((Err(err), state));
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    state.inner.next().await
+                };
+
+                match next_item {
+                    Some(Ok(ev)) => {
+                        let now_ms = state.now_ms();
+                        state.watchdog.on_stream_event(&ev, now_ms);
+                        if let Some(err) = state.check_abort(now_ms) {
+                            state.finished = true;
+                            return Some((Err(err), state));
+                        }
+                        return Some((Ok(ev), state));
+                    }
+                    Some(Err(err)) => {
+                        state.finished = true;
+                        return Some((Err(err), state));
+                    }
+                    None => return None,
+                }
+            }
+        })))
     }
 }
 

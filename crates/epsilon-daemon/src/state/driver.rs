@@ -11,8 +11,9 @@ use epsilon_core::{
 };
 use epsilon_proto::{
     AgentDisposition, BoardMessage, BoardPayload, CausalProvenance, DaemonEvent, EntryKind,
-    EventScope, MemberState, PromptMode, ScheduleId, SessionEntry, SessionId, SessionMeta,
-    SessionOutcome, SessionState, SwarmId, SystemNoticeKind, TaskInfo, TokenUsage, WorkspaceMode,
+    EventScope, FaultClass, MemberState, PromptMode, ScheduleId, SessionEntry, SessionId,
+    SessionMeta, SessionOutcome, SessionState, SwarmId, SystemNoticeKind, TaskInfo, TokenUsage,
+    WorkspaceMode,
 };
 use tokio::sync::oneshot;
 use tracing::{info, warn};
@@ -32,6 +33,7 @@ pub(super) struct SessionDriverGuard {
     pub(super) state: Arc<DaemonState>,
     pub(super) record: Arc<SessionRecord>,
     pub(super) loop_exited: bool,
+    pub(super) active_done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
 }
 
 impl SessionDriverGuard {
@@ -40,6 +42,7 @@ impl SessionDriverGuard {
             state,
             record,
             loop_exited: false,
+            active_done_tx: None,
         }
     }
 
@@ -49,10 +52,24 @@ impl SessionDriverGuard {
     pub(super) fn mark_loop_exited(&mut self) {
         self.loop_exited = true;
     }
+
+    pub(super) fn set_active_done_tx(
+        &mut self,
+        done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
+    ) {
+        self.active_done_tx = done_tx;
+    }
+
+    pub(super) fn take_active_done_tx(
+        &mut self,
+    ) -> Option<oneshot::Sender<CoreResult<TurnRunSummary>>> {
+        self.active_done_tx.take()
+    }
 }
 
 impl Drop for SessionDriverGuard {
     fn drop(&mut self) {
+        let mut drained_waiters: Vec<oneshot::Sender<CoreResult<TurnRunSummary>>> = Vec::new();
         {
             let mut dispatch = self
                 .record
@@ -64,10 +81,120 @@ impl Drop for SessionDriverGuard {
                 dispatch.in_compact = false;
                 dispatch.running = false;
                 dispatch.pending_cancel_reason = None;
+                drained_waiters = std::mem::take(&mut dispatch.control_waiters);
             }
             dispatch.active_drivers = dispatch.active_drivers.saturating_sub(1);
         }
-        self.state.drain_notify.notify_waiters();
+
+        if !self.loop_exited {
+            let err_msg = "session driver terminated unexpectedly".to_owned();
+            let done_tx = self.active_done_tx.take();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let state = Arc::clone(&self.state);
+                let record = Arc::clone(&self.record);
+                handle.spawn(async move {
+                    // 1. Drain any pre-panic events queued in the session event forwarder so
+                    //    `TurnError` and `SessionStateChanged { Idle }` are ordered strictly
+                    //    after any pre-panic `Streaming` / `TurnStarted` events.
+                    state.flush_session_events(&record).await;
+
+                    let scope = EventScope::Session(record.session_id.clone());
+                    state.events.publish(
+                        scope.clone(),
+                        DaemonEvent::TurnError {
+                            session_id: record.session_id.clone(),
+                            message: err_msg.clone(),
+                        },
+                    );
+
+                    // 2. Reset `AgentLoop` state back to `Idle` (and cancel any orphaned
+                    //    foreground subprocess) if no replacement driver has already started.
+                    let emitted_idle_via_agent = {
+                        let mut agent = record.agent.lock().await;
+                        let another_driver_active = {
+                            let dispatch = record
+                                .dispatch
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            dispatch.running || dispatch.active_drivers > 0
+                        };
+                        if !another_driver_active && agent.state() != SessionState::Idle {
+                            agent.cancel_for_drain_without_entry().await;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    state.flush_session_events(&record).await;
+
+                    let still_no_driver = {
+                        let dispatch = record
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        !dispatch.running && dispatch.active_drivers == 0
+                    };
+                    if still_no_driver {
+                        let mut snap = record
+                            .snapshot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        snap.summary.state = SessionState::Idle;
+                    }
+                    if !emitted_idle_via_agent && still_no_driver {
+                        state.events.publish(
+                            scope,
+                            DaemonEvent::SessionStateChanged {
+                                session_id: record.session_id.clone(),
+                                state: SessionState::Idle,
+                            },
+                        );
+                    }
+
+                    let _ = state
+                        .maybe_transition_swarm_member_to_waiting(&record)
+                        .await;
+                    if !drained_waiters.is_empty() || done_tx.is_some() {
+                        resolve_turn_waiters(
+                            drained_waiters,
+                            done_tx,
+                            Err(CoreError::Model(err_msg)),
+                        );
+                    }
+                    state.drain_notify.notify_waiters();
+                });
+            } else {
+                {
+                    let mut snap = self
+                        .record
+                        .snapshot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    snap.summary.state = SessionState::Idle;
+                }
+                let scope = EventScope::Session(self.record.session_id.clone());
+                self.state.events.publish(
+                    scope.clone(),
+                    DaemonEvent::TurnError {
+                        session_id: self.record.session_id.clone(),
+                        message: err_msg.clone(),
+                    },
+                );
+                self.state.events.publish(
+                    scope,
+                    DaemonEvent::SessionStateChanged {
+                        session_id: self.record.session_id.clone(),
+                        state: SessionState::Idle,
+                    },
+                );
+                if !drained_waiters.is_empty() || done_tx.is_some() {
+                    resolve_turn_waiters(drained_waiters, done_tx, Err(CoreError::Model(err_msg)));
+                }
+                self.state.drain_notify.notify_waiters();
+            }
+        } else {
+            self.state.drain_notify.notify_waiters();
+        }
     }
 }
 
@@ -494,14 +621,15 @@ impl DaemonState {
             }
 
             let mut retry_aborted_by_drain = false;
-            let (mut result, done_tx) = match preflight {
+            let mut result = match preflight {
                 Err(preflight_err) => {
                     let done_tx = match next_work {
                         PendingSessionWork::Prompt { done_tx, .. }
                         | PendingSessionWork::Notice { done_tx, .. } => done_tx,
                         _ => None,
                     };
-                    (Err(preflight_err), done_tx)
+                    driver_guard.set_active_done_tx(done_tx);
+                    Err(preflight_err)
                 }
                 Ok(()) => match next_work {
                     PendingSessionWork::Prompt {
@@ -510,16 +638,18 @@ impl DaemonState {
                         expected_epoch: _,
                         done_tx,
                     } => {
+                        driver_guard.set_active_done_tx(done_tx);
                         let mut summary = TurnRunSummary::default();
                         let initial = agent.submit_prompt_into(text, mode, &mut summary).await;
                         let (res, aborted_by_drain) = self
                             .finish_or_retry_transient_turn(&record, &mut agent, summary, initial)
                             .await;
                         retry_aborted_by_drain |= aborted_by_drain;
-                        (res, done_tx)
+                        res
                     }
                     PendingSessionWork::Notice { notice, done_tx } => {
-                        let res = match agent
+                        driver_guard.set_active_done_tx(done_tx);
+                        match agent
                             .deliver_system_notice(
                                 notice.kind,
                                 notice.source,
@@ -540,8 +670,7 @@ impl DaemonState {
                                 res
                             }
                             Err(err) => Err(err),
-                        };
-                        (res, done_tx)
+                        }
                     }
                     PendingSessionWork::SwarmMention {
                         swarm_id,
@@ -556,7 +685,7 @@ impl DaemonState {
                             &unread_messages,
                             unread_messages.len().max(1),
                         );
-                        let res = match agent
+                        match agent
                             .deliver_system_notice(
                                 notice.kind,
                                 notice.source,
@@ -577,11 +706,10 @@ impl DaemonState {
                                 res
                             }
                             Err(err) => Err(err),
-                        };
-                        (res, None)
+                        }
                     }
                     PendingSessionWork::TaskCompleted(task) => {
-                        let res = match agent.deliver_task_completed(&task).await {
+                        match agent.deliver_task_completed(&task).await {
                             Ok(_) => {
                                 let mut summary = TurnRunSummary::default();
                                 let initial = agent.run_pending_into(&mut summary).await;
@@ -594,8 +722,7 @@ impl DaemonState {
                                 res
                             }
                             Err(err) => Err(err),
-                        };
-                        (res, None)
+                        }
                     }
                     PendingSessionWork::TaskCompletedBatch(tasks) => {
                         for task in &tasks {
@@ -604,7 +731,7 @@ impl DaemonState {
                                 .unbounded_send(DaemonEvent::TaskExited { task: task.clone() });
                         }
                         let notice = build_task_completed_batch_notice(&tasks);
-                        let res = match agent
+                        match agent
                             .deliver_system_notice(
                                 notice.kind,
                                 notice.source,
@@ -625,8 +752,7 @@ impl DaemonState {
                                 res
                             }
                             Err(err) => Err(err),
-                        };
-                        (res, None)
+                        }
                     }
                     PendingSessionWork::Compact { .. } => {
                         unreachable!("PendingSessionWork::Compact handled before turn dispatch")
@@ -639,13 +765,10 @@ impl DaemonState {
                             None => true,
                         };
                         if !cas_ok {
-                            (
-                                Ok(TurnRunSummary {
-                                    final_state: agent.state(),
-                                    ..TurnRunSummary::default()
-                                }),
-                                None,
-                            )
+                            Ok(TurnRunSummary {
+                                final_state: agent.state(),
+                                ..TurnRunSummary::default()
+                            })
                         } else {
                             let mut summary = TurnRunSummary::default();
                             let initial = agent.run_pending_into(&mut summary).await;
@@ -655,7 +778,7 @@ impl DaemonState {
                                 )
                                 .await;
                             retry_aborted_by_drain |= aborted_by_drain;
-                            (res, None)
+                            res
                         }
                     }
                     PendingSessionWork::ConsumeCancel => {
@@ -671,14 +794,11 @@ impl DaemonState {
                         } else {
                             let _ = agent.cancel(reason).await;
                         }
-                        (
-                            Ok(TurnRunSummary {
-                                cancelled: true,
-                                final_state: agent.state(),
-                                ..TurnRunSummary::default()
-                            }),
-                            None,
-                        )
+                        Ok(TurnRunSummary {
+                            cancelled: true,
+                            final_state: agent.state(),
+                            ..TurnRunSummary::default()
+                        })
                     }
                 },
             };
@@ -1009,6 +1129,7 @@ impl DaemonState {
                 }
                 (waiters, exiting)
             };
+            let done_tx = driver_guard.take_active_done_tx();
             if exiting {
                 final_telemetry = post_turn_telemetry;
                 final_waiters = Some(FinalTurnWaiters {
@@ -1126,6 +1247,16 @@ impl DaemonState {
                 MAX_TRANSIENT_TURN_RETRIES,
                 backoff_ms,
                 err
+            );
+            self.events.publish(
+                EventScope::Session(record.session_id.clone()),
+                DaemonEvent::TurnRetryScheduled {
+                    session_id: record.session_id.clone(),
+                    fault_class: classify_transient_fault_class(err),
+                    attempt: (retry_idx + 1) as u32,
+                    backoff_ms,
+                    clear_partial_draft: true,
+                },
             );
             match self.wait_transient_retry_backoff(record, backoff_ms).await {
                 RetryWaitOutcome::Proceed => {}
@@ -1978,8 +2109,21 @@ pub fn is_transient_model_error(err: &CoreError) -> bool {
         return true;
     }
 
-    // Transient transport / mid-stream drops.
-    lower.contains("connection reset")
+    // Transient transport / mid-stream drops, watchdog stalls, premature EOFs, and HTTP/2 resets.
+    lower.contains("stream stalled")
+        || lower.contains("wire silence")
+        || lower.contains("comment-only")
+        || lower.contains("provider_stream_stalled")
+        || lower.contains("truncated stream")
+        || lower.contains("ended prematurely")
+        || lower.contains("ended unexpectedly")
+        || lower.contains("ended without any response")
+        || lower.contains("ended with [done] before terminal")
+        || lower.contains("incomplete function call")
+        || lower.contains("rst_stream")
+        || lower.contains("goaway")
+        || lower.contains("http2 error")
+        || lower.contains("connection reset")
         || lower.contains("connection refused")
         || lower.contains("connection closed")
         || lower.contains("connection aborted")
@@ -2002,6 +2146,23 @@ pub fn is_transient_model_error(err: &CoreError) -> bool {
         || lower.contains("failed to lookup address")
         || lower.contains("network unreachable")
         || lower.contains("try again")
+}
+
+fn classify_transient_fault_class(err: &CoreError) -> FaultClass {
+    let lower = err.to_string().to_ascii_lowercase();
+    if lower.contains("did not reach a terminal state") || lower.contains("persistentpolling") {
+        FaultClass::ProviderPersistentPollTimeout
+    } else if lower.contains("stream stalled")
+        || lower.contains("wire silence")
+        || lower.contains("comment-only")
+        || lower.contains("provider_stream_stalled")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+    {
+        FaultClass::ProviderStreamStalled
+    } else {
+        FaultClass::ProviderStreamDropped
+    }
 }
 
 fn has_http_status_code(lower: &str, code: u16) -> bool {

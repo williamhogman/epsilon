@@ -17,15 +17,45 @@ struct BrowserRpcRequest {
     #[serde(default)]
     params: Value,
 }
+use std::time::Duration;
+
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tracing::{debug, warn};
+
+/// Server-initiated WebSocket `Ping` heartbeat interval for detecting half-open browser sockets.
+pub const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+
+/// Maximum silence allowed from a browser WebSocket client before tearing down the bridge.
+pub const WS_PONG_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Upper bound on writing a single frame (or close handshake) to a browser WebSocket sink.
+pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Heartbeat and write-bound settings for [`bridge_ws_to_daemon_io_with_heartbeat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsHeartbeatConfig {
+    pub ping_interval: Duration,
+    pub pong_timeout: Duration,
+    pub write_timeout: Duration,
+}
+
+impl Default for WsHeartbeatConfig {
+    fn default() -> Self {
+        Self {
+            ping_interval: WS_PING_INTERVAL,
+            pong_timeout: WS_PONG_TIMEOUT,
+            write_timeout: WS_WRITE_TIMEOUT,
+        }
+    }
+}
 
 /// Fail-closed error returned by [`BoundedLineReader`].
 #[derive(Debug, thiserror::Error)]
@@ -150,9 +180,34 @@ pub async fn bridge_ws_to_daemon<S>(
 pub async fn bridge_ws_to_daemon_io<S, R, W>(
     upgraded: S,
     daemon_read: R,
+    daemon_write: W,
+    max_frame_bytes: usize,
+    shutdown_rx: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    bridge_ws_to_daemon_io_with_heartbeat(
+        upgraded,
+        daemon_read,
+        daemon_write,
+        max_frame_bytes,
+        shutdown_rx,
+        WsHeartbeatConfig::default(),
+    )
+    .await;
+}
+
+/// Transport-agnostic bidirectional WebSocket <-> daemon bridge with explicit heartbeat and
+/// bounded write timeouts so half-open/stalled browser WebSockets tear down cleanly.
+pub async fn bridge_ws_to_daemon_io_with_heartbeat<S, R, W>(
+    upgraded: S,
+    daemon_read: R,
     mut daemon_write: W,
     max_frame_bytes: usize,
     mut shutdown_rx: watch::Receiver<bool>,
+    heartbeat: WsHeartbeatConfig,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -166,6 +221,13 @@ pub async fn bridge_ws_to_daemon_io<S, R, W>(
     let (mut ws_tx, mut ws_rx) = ws.split();
     let mut daemon_reader = BufReader::with_capacity(64 * 1024, daemon_read);
     let mut daemon_lines = BoundedLineReader::new(max_frame_bytes);
+
+    let now = Instant::now();
+    let mut ping_interval =
+        tokio::time::interval_at(now + heartbeat.ping_interval, heartbeat.ping_interval);
+    ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let pong_deadline = tokio::time::sleep_until(now + heartbeat.pong_timeout);
+    tokio::pin!(pong_deadline);
 
     let close_frame: Option<CloseFrame> = loop {
         tokio::select! {
@@ -182,6 +244,7 @@ pub async fn bridge_ws_to_daemon_io<S, R, W>(
                 match ws_item {
                     None => break None,
                     Some(Ok(Message::Text(text))) => {
+                        pong_deadline.as_mut().reset(Instant::now() + heartbeat.pong_timeout);
                         let raw = text.as_str();
                         if raw.len() > max_frame_bytes {
                             warn!(bytes = raw.len(), limit = max_frame_bytes, "client WS frame exceeded MAX_FRAME_BYTES");
@@ -236,11 +299,20 @@ pub async fn bridge_ws_to_daemon_io<S, R, W>(
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
-                            break None;
+                        pong_deadline.as_mut().reset(Instant::now() + heartbeat.pong_timeout);
+                        match tokio::time::timeout(
+                            heartbeat.write_timeout,
+                            ws_tx.send(Message::Pong(payload)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            _ => break None,
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        pong_deadline.as_mut().reset(Instant::now() + heartbeat.pong_timeout);
+                    }
                     Some(Ok(Message::Close(_))) => break None,
                     Some(Ok(Message::Binary(_))) => {
                         warn!("rejecting binary WebSocket frame fail-closed");
@@ -249,7 +321,9 @@ pub async fn bridge_ws_to_daemon_io<S, R, W>(
                             reason: "binary frames not supported".into(),
                         });
                     }
-                    Some(Ok(Message::Frame(_))) => {}
+                    Some(Ok(Message::Frame(_))) => {
+                        pong_deadline.as_mut().reset(Instant::now() + heartbeat.pong_timeout);
+                    }
                     Some(Err(err)) => {
                         debug!(error = %err, "WebSocket read error");
                         let code = match err {
@@ -285,8 +359,18 @@ pub async fn bridge_ws_to_daemon_io<S, R, W>(
                                 reason: "non-UTF-8 daemon frame".into(),
                             });
                         };
-                        if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                            break None;
+                        match tokio::time::timeout(
+                            heartbeat.write_timeout,
+                            ws_tx.send(Message::Text(text.into())),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => break None,
+                            Err(_) => {
+                                warn!("timed out writing daemon frame to browser WebSocket; tearing down");
+                                break None;
+                            }
                         }
                     }
                     Err(BridgeError::FrameTooLarge { bytes, limit }) => {
@@ -305,13 +389,39 @@ pub async fn bridge_ws_to_daemon_io<S, R, W>(
                     }
                 }
             }
+            _ = ping_interval.tick() => {
+                match tokio::time::timeout(
+                    heartbeat.write_timeout,
+                    ws_tx.send(Message::Ping(Default::default())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => break None,
+                    Err(_) => {
+                        warn!("timed out writing WebSocket heartbeat Ping; tearing down");
+                        break None;
+                    }
+                }
+            }
+            () = &mut pong_deadline => {
+                warn!("WebSocket client heartbeat pong timeout elapsed; tearing down stale bridge");
+                break Some(CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "websocket heartbeat timeout".into(),
+                });
+            }
         }
     };
 
     if let Some(frame) = close_frame {
-        let _ = ws_tx.send(Message::Close(Some(frame))).await;
+        let _ = tokio::time::timeout(
+            heartbeat.write_timeout,
+            ws_tx.send(Message::Close(Some(frame))),
+        )
+        .await;
     }
-    let _ = ws_tx.close().await;
+    let _ = tokio::time::timeout(heartbeat.write_timeout, ws_tx.close()).await;
     let _ = daemon_write.shutdown().await;
 }
 
@@ -404,5 +514,56 @@ mod tests {
                 limit: 1024
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_tears_down_silent_non_ponging_client_on_pong_timeout() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        use tokio::sync::watch;
+
+        use super::{WsHeartbeatConfig, bridge_ws_to_daemon_io_with_heartbeat};
+
+        let (mut client_ws_io, server_ws_io) = tokio::io::duplex(64 * 1024);
+        let (_daemon_tx, daemon_read) = tokio::io::duplex(64 * 1024);
+        let (daemon_write, mut daemon_rx) = tokio::io::duplex(64 * 1024);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let heartbeat = WsHeartbeatConfig {
+            ping_interval: Duration::from_millis(25),
+            pong_timeout: Duration::from_millis(60),
+            write_timeout: Duration::from_millis(100),
+        };
+
+        let bridge = tokio::spawn(bridge_ws_to_daemon_io_with_heartbeat(
+            server_ws_io,
+            daemon_read,
+            daemon_write,
+            64 * 1024,
+            shutdown_rx,
+            heartbeat,
+        ));
+
+        // Client socket stays completely silent (never replies to Ping frames with Pong).
+        tokio::time::timeout(Duration::from_secs(2), bridge)
+            .await
+            .expect("silent client bridge must tear down when pong_timeout elapses")
+            .expect("bridge task must not panic");
+
+        // Verify the bridge wrote the heartbeat timeout close frame to the client socket and
+        // shut down the daemon write half cleanly.
+        let mut wire_bytes = Vec::new();
+        let _ = client_ws_io.read_to_end(&mut wire_bytes).await;
+        assert!(
+            wire_bytes
+                .windows(b"websocket heartbeat timeout".len())
+                .any(|w| w == b"websocket heartbeat timeout"),
+            "expected heartbeat timeout CloseFrame on client wire, got {} bytes",
+            wire_bytes.len()
+        );
+
+        let mut daemon_buf = Vec::new();
+        let _ = daemon_rx.read_to_end(&mut daemon_buf).await;
+        assert!(daemon_buf.is_empty());
     }
 }

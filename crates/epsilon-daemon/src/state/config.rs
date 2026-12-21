@@ -7,7 +7,7 @@ use std::sync::Arc;
 use epsilon_bus::RelayConfig;
 use epsilon_core::{
     Clock, CoreError, CoreResult, McpClient, ModelClient, ProcessRunner, RngSource,
-    WorkspaceBackend, WorkspaceFs,
+    StreamWatchdogConfig, WorkspaceBackend, WorkspaceFs,
 };
 use epsilon_gemini::GeminiClient;
 use epsilon_openai::OpenAiClient;
@@ -46,6 +46,7 @@ pub struct DaemonConfig {
     pub event_ring_capacity: usize,
     pub scheduler_tick_ms: u64,
     pub transient_retry_base_backoff_ms: u64,
+    pub stream_watchdog_config: StreamWatchdogConfig,
     pub max_file_upload_bytes: usize,
     pub max_transfer_bytes: u64,
     pub max_concurrent_transfers: usize,
@@ -90,6 +91,7 @@ impl fmt::Debug for DaemonConfig {
                 "transient_retry_base_backoff_ms",
                 &self.transient_retry_base_backoff_ms,
             )
+            .field("stream_watchdog_config", &self.stream_watchdog_config)
             .field("max_file_upload_bytes", &self.max_file_upload_bytes)
             .field("max_transfer_bytes", &self.max_transfer_bytes)
             .field("max_concurrent_transfers", &self.max_concurrent_transfers)
@@ -147,6 +149,9 @@ impl DaemonConfig {
             event_ring_capacity: DEFAULT_EVENT_RING_CAPACITY,
             scheduler_tick_ms: DEFAULT_SCHEDULER_TICK_MS,
             transient_retry_base_backoff_ms: DEFAULT_TRANSIENT_RETRY_BASE_BACKOFF_MS,
+            stream_watchdog_config: StreamWatchdogConfig::from_env_lookup(|k| {
+                std::env::var(k).ok()
+            }),
             max_file_upload_bytes: MAX_GEMINI_FILE_UPLOAD_BYTES,
             max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
             max_concurrent_transfers: MAX_CONCURRENT_TRANSFERS,
@@ -206,6 +211,11 @@ impl DaemonConfig {
 
     pub fn with_transient_retry_base_backoff_ms(mut self, backoff_ms: u64) -> Self {
         self.transient_retry_base_backoff_ms = backoff_ms;
+        self
+    }
+
+    pub fn with_stream_watchdog_config(mut self, config: StreamWatchdogConfig) -> Self {
+        self.stream_watchdog_config = config;
         self
     }
 

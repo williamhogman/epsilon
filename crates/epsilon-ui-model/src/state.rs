@@ -5038,6 +5038,50 @@ impl WebUiState {
 
     /// Apply one sequenced [`EventEnvelope`], deduplicating strictly by `(scope, seq)` (`PR-05`).
     pub fn apply_event_envelope(&mut self, env: EventEnvelope) -> bool {
+        // Handle `SnapshotCatchUp` BEFORE `env.seq <= last` deduplication so daemon restarts
+        // (which reset sequence numbers to lower values) and lag recovery ALWAYS apply cleanly.
+        if let DaemonEvent::SnapshotCatchUp {
+            scope,
+            latest_seq,
+            snapshot,
+        } = env.event
+        {
+            if env.scope != scope && env.seq > 0 {
+                self.last_seq_by_scope.insert(env.scope, env.seq);
+            }
+            self.last_seq_by_scope.insert(scope.clone(), latest_seq);
+            match scope {
+                EventScope::Session(sid) => {
+                    if self.active_session_id.is_none() || self.is_active_session(&sid) {
+                        self.apply_session_open_payload(sid.clone(), &snapshot);
+                        self.last_seq_by_scope
+                            .insert(EventScope::Session(sid), latest_seq);
+                        self.bump_transcript_version();
+                        self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
+                    } else {
+                        self.cache_session_open_payload(sid.clone(), &snapshot, None);
+                        self.last_seq_by_scope
+                            .insert(EventScope::Session(sid), latest_seq);
+                    }
+                }
+                EventScope::Swarm(sw) => {
+                    let local_key = SwarmKey::local(sw.clone());
+                    self.apply_swarm_status_payload(sw.clone(), &snapshot);
+                    self.apply_board_tail_payload(sw.clone(), &snapshot);
+                    self.last_seq_by_scope
+                        .insert(EventScope::Swarm(sw), latest_seq);
+                    self.dirty_mask |= DIRTY_SIDEBAR;
+                    if self.active_swarm_key().as_ref() == Some(&local_key)
+                        && self.active_view == WebView::Swarm
+                    {
+                        self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                    }
+                }
+                EventScope::Global | EventScope::Scope(_) => {}
+            }
+            return true;
+        }
+
         if env.seq > 0 {
             let last = self.after_seq(&env.scope);
             if env.seq <= last {
@@ -5221,8 +5265,9 @@ impl WebUiState {
             DaemonEvent::SessionStateChanged { session_id, state } => {
                 let is_active = self.is_active_session(&session_id);
                 if is_active {
-                    if state == SessionState::Idle {
+                    if matches!(state, SessionState::Idle | SessionState::Waiting) {
                         self.clear_active_turn_indicators();
+                        self.session_state = state;
                         self.bump_transcript_version();
                         self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
                     } else {
@@ -5336,39 +5381,7 @@ impl WebUiState {
                     self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
                 }
             }
-            DaemonEvent::SnapshotCatchUp {
-                scope,
-                latest_seq,
-                snapshot,
-            } => {
-                let current = self.after_seq(&scope);
-                if latest_seq >= current {
-                    self.last_seq_by_scope.insert(scope.clone(), latest_seq);
-                }
-                match scope {
-                    EventScope::Session(sid) => {
-                        if self.active_session_id.is_none() || self.is_active_session(&sid) {
-                            self.apply_session_open_payload(sid, &snapshot);
-                            self.bump_transcript_version();
-                            self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
-                        } else {
-                            self.cache_session_open_payload(sid, &snapshot, None);
-                        }
-                    }
-                    EventScope::Swarm(sw) => {
-                        let local_key = SwarmKey::local(sw.clone());
-                        self.apply_swarm_status_payload(sw.clone(), &snapshot);
-                        self.apply_board_tail_payload(sw, &snapshot);
-                        self.dirty_mask |= DIRTY_SIDEBAR;
-                        if self.active_swarm_key().as_ref() == Some(&local_key)
-                            && self.active_view == WebView::Swarm
-                        {
-                            self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
-                        }
-                    }
-                    EventScope::Global | EventScope::Scope(_) => {}
-                }
-            }
+            DaemonEvent::SnapshotCatchUp { .. } => unreachable!("handled before dedup check"),
             DaemonEvent::TaskExited { task } => {
                 if let Some(existing) = self.tasks.iter_mut().find(|t| t.id == task.id) {
                     *existing = task;
@@ -5383,12 +5396,32 @@ impl WebUiState {
             DaemonEvent::CardUpserted { scope_id, card } => {
                 self.handle_card_upserted(scope_id.as_str(), card.as_ref());
             }
+            DaemonEvent::TurnRetryScheduled {
+                session_id,
+                clear_partial_draft,
+                ..
+            } => {
+                if clear_partial_draft
+                    && self.is_active_session(&session_id)
+                    && let Some(WebTranscriptItem::AssistantTurn(turn)) = self
+                        .transcript
+                        .iter_mut()
+                        .rev()
+                        .find(|item| {
+                            matches!(item, WebTranscriptItem::AssistantTurn(t) if t.streaming)
+                        })
+                {
+                    turn.text.clear();
+                    turn.thought = None;
+                    self.bump_transcript_version();
+                    self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_STREAM_TAIL;
+                }
+            }
             DaemonEvent::ScheduleFired { .. }
             | DaemonEvent::AgentHealthUpdated { .. }
             | DaemonEvent::ForensicCaptured { .. }
             | DaemonEvent::SubprocessStuckDetected { .. }
             | DaemonEvent::StuckRecoveryStageChanged { .. }
-            | DaemonEvent::TurnRetryScheduled { .. }
             | DaemonEvent::Unknown { .. } => {}
         }
         true
@@ -7338,6 +7371,10 @@ impl WebUiState {
             self.session_state = state;
             self.tree_entries = entries;
             self.rebuild_transcript_from_tree();
+        }
+        if matches!(state, SessionState::Idle | SessionState::Waiting) {
+            self.clear_active_turn_indicators();
+            self.session_state = state;
         }
         self.session_total_entries = total_entries.max(self.tree_entries.len());
         self.has_older_entries = has_more;
