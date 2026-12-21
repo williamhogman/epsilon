@@ -203,11 +203,15 @@ impl UserAgentBackupSnapshot {
     /// `issuer_public_key_hex` (excluding `signature_hex`).
     ///
     /// Preserves exact **v1** canonical bytes (`"epsilon.user_agent.backup_snapshot.v1\0"`) when
-    /// `cos_id`, `memory_markdown`, and `memory_sha256_hex` are all `None` (`PR-02`), and uses
-    /// domain-separated **v2** bytes (`"epsilon.cos.backup_snapshot.v2\0"`) otherwise (`PR-08`).
+    /// `cos_id` is `None` or `Some("user-agent")` and `memory_markdown`/`memory_sha256_hex` are
+    /// both `None` (`PR-02`), and uses domain-separated **v2** bytes
+    /// (`"epsilon.cos.backup_snapshot.v2\0"`) otherwise (`PR-08`).
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(320);
-        let use_v1 = self.cos_id.is_none()
+        let use_v1 = self
+            .cos_id
+            .as_ref()
+            .is_none_or(|id| id.as_str() == MESH_COS_SCOPE_ID)
             && self.memory_markdown.is_none()
             && self.memory_sha256_hex.is_none();
         if use_v1 {
@@ -383,7 +387,15 @@ mod tests {
         );
         assert_ne!(a.canonical_bytes(), snap_v1.canonical_bytes());
 
-        // Adding memory_markdown or cos_id switches to domain-separated v2 bytes.
+        // `cos_id = Some("user-agent")` with no memory preserves exact v1 canonical bytes.
+        let mut snap_v1_explicit_mesh = snap_v1.clone();
+        snap_v1_explicit_mesh.cos_id = Some(ScopeId::from(MESH_COS_SCOPE_ID));
+        assert_eq!(
+            snap_v1.canonical_bytes(),
+            snap_v1_explicit_mesh.canonical_bytes()
+        );
+
+        // Adding memory_markdown or a Project cos_id switches to domain-separated v2 bytes.
         let mut snap_v2_mem = snap_v1.clone();
         snap_v2_mem.memory_markdown = Some("# Memory\n- item".to_owned());
         snap_v2_mem.memory_sha256_hex = Some("cc".repeat(32));

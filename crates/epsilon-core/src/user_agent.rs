@@ -304,8 +304,12 @@ pub fn sign_cos_backup_snapshot(
             issuer_public_key_hex, home_peer
         )));
     }
+    let wire_cos_id = match cos_id {
+        Some(id) if id.as_str() == USER_AGENT_SCOPE_ID && memory_markdown.is_none() => None,
+        other => other,
+    };
     let mut snapshot = UserAgentBackupSnapshot {
-        cos_id,
+        cos_id: wire_cos_id,
         session_id,
         home_peer,
         epoch,
@@ -755,6 +759,8 @@ struct PendingEpochFenceCommit {
     promoted_session_jsonl: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     promoted_memory_markdown: Option<String>,
+    #[serde(default)]
+    clear_memory_on_promote: bool,
 }
 
 /// Pure deterministic persistence store for a single Chief of Staff instance — either Mesh CoS
@@ -1009,7 +1015,9 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
             meta.session_id == pending.session_id && meta.epoch == pending.epoch
         });
 
-        if committed {
+        if let Some(ref meta) = current_meta
+            && committed
+        {
             let fence_path = self.fence_path();
             let already_finalized = if self.fs.exists(&fence_path).await? {
                 let raw = self.fs.read_to_string(&fence_path).await?;
@@ -1039,6 +1047,11 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
                     self.fs
                         .write_bytes(&self.memory_path(), promoted_mem.as_bytes())
                         .await?;
+                } else if pending.clear_memory_on_promote {
+                    match self.fs.remove_file(&self.memory_path()).await {
+                        Ok(()) | Err(CoreError::NotFound(_)) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
                 let fence_json = serde_json::to_string_pretty(&pending.notice)
                     .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
@@ -1046,6 +1059,10 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
                     .write_bytes(&fence_path, fence_json.as_bytes())
                     .await?;
             }
+
+            // Always sync ScopeStore BEFORE deleting `fence-pending.json` so a crash between
+            // `fence.json` write and `scopes/store.json` update is crash-recoverable (`PR-08`).
+            self.sync_scope_store(meta).await?;
         }
 
         match self.fs.remove_file(&pending_path).await {
@@ -1461,12 +1478,15 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
             ..current
         };
 
+        let clear_memory_on_promote =
+            promoted_backup_raw.is_some() && promoted_memory_raw.is_none();
         let pending = PendingEpochFenceCommit {
             session_id: next.session_id.clone(),
             epoch: next.epoch,
             notice: notice.clone(),
             promoted_session_jsonl: promoted_backup_raw,
             promoted_memory_markdown: promoted_memory_raw,
+            clear_memory_on_promote,
         };
         let pending_json = serde_json::to_string_pretty(&pending)
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
@@ -1500,15 +1520,22 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
             self.fs
                 .write_bytes(&self.memory_path(), promoted_mem.as_bytes())
                 .await?;
+        } else if pending.clear_memory_on_promote {
+            match self.fs.remove_file(&self.memory_path()).await {
+                Ok(()) | Err(CoreError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
         }
         self.fs
             .write_bytes(&self.fence_path(), fence_json.as_bytes())
             .await?;
+        // Sync ScopeStore strictly BEFORE deleting `fence-pending.json` so any I/O fault in
+        // `scopes/store.json` is recovered on the very next read/write (`PR-08`).
+        self.sync_scope_store(&next).await?;
         match self.fs.remove_file(&pending_path).await {
             Ok(()) | Err(CoreError::NotFound(_)) => {}
             Err(err) => return Err(err),
         }
-        self.sync_scope_store(&next).await?;
 
         Ok(next)
     }
@@ -1531,11 +1558,38 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
 
     /// Verify and atomically persist a read-only [`UserAgentBackupSnapshot`] (including optional
     /// `memory/MEMORY.md` staged at `backup-memory.md`, `PR-02`, `PR-08`).
+    ///
+    /// On a cold standby (`status() == None`), Mesh CoS initializes as `Standard` + `MeshWide`,
+    /// whereas a Project/Area CoS defaults **fail-closed** to `Sealed` + `OwnerDevicesOnly` so a
+    /// `Sealed` CoS can never be silently downgraded to `Standard`/`MeshWide`! Callers holding an
+    /// authenticated `ProjectRecord` should call [`Self::apply_backup_snapshot_with_policy`].
     pub async fn apply_backup_snapshot(
         &mut self,
         snapshot: &UserAgentBackupSnapshot,
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<u64> {
+        let (default_boundary, default_repl) = if self.is_mesh_cos() {
+            (CosBoundaryPolicy::Standard, ReplicationScope::MeshWide)
+        } else {
+            (
+                CosBoundaryPolicy::Sealed,
+                ReplicationScope::OwnerDevicesOnly,
+            )
+        };
+        self.apply_backup_snapshot_with_policy(snapshot, default_boundary, default_repl, verifier)
+            .await
+    }
+
+    /// Same as [`Self::apply_backup_snapshot`], applying an explicit validated
+    /// `(boundary, replication_scope)` when initializing a cold standby (`PR-08`).
+    pub async fn apply_backup_snapshot_with_policy(
+        &mut self,
+        snapshot: &UserAgentBackupSnapshot,
+        cold_start_boundary: CosBoundaryPolicy,
+        cold_start_replication_scope: ReplicationScope,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<u64> {
+        validate_sealed_replication_invariant(cold_start_boundary, cold_start_replication_scope)?;
         let jsonl = verify_backup_snapshot(snapshot, verifier)?;
         if snapshot.effective_cos_id() != self.cos_id.as_str() {
             return Err(CoreError::InvalidState(format!(
@@ -1590,8 +1644,8 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
                     cos_id: self.cos_id.clone(),
                     project: self.project.clone(),
                     label: meta.title.clone().unwrap_or(default_label),
-                    boundary: CosBoundaryPolicy::Standard,
-                    replication_scope: ReplicationScope::MeshWide,
+                    boundary: cold_start_boundary,
+                    replication_scope: cold_start_replication_scope,
                     enabled: true,
                     session_id: snapshot.session_id.clone(),
                     placement: UserAgentPlacement::Pinned {
@@ -1623,13 +1677,11 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
     }
 
     fn serialize_meta(&self, record: &CosRecord) -> CoreResult<String> {
-        if self.is_mesh_cos() {
-            serde_json::to_string_pretty(&record.to_user_agent_record())
-                .map_err(|err| CoreError::InvalidEntry(err.to_string()))
-        } else {
-            serde_json::to_string_pretty(record)
-                .map_err(|err| CoreError::InvalidEntry(err.to_string()))
-        }
+        // Persist full `CosRecord` for both Mesh CoS and Project CoS. Because `CosRecord` is a
+        // strict superset of `UserAgentRecord` (which has no `deny_unknown_fields`), legacy
+        // readers deserialize `user-agent/meta.json` losslessly while `enabled`, `label`,
+        // `boundary`, and `replication_scope` are never silently dropped (`PR-02`, `[D4]`).
+        serde_json::to_string_pretty(record).map_err(|err| CoreError::InvalidEntry(err.to_string()))
     }
 
     async fn write_meta(&self, record: &CosRecord) -> CoreResult<()> {
@@ -1775,8 +1827,23 @@ impl<F: WorkspaceFs + ?Sized> CosRegistryStore<F> {
         let server_id = server_id.into();
         validate_server_id(&server_id)?;
         validate_sealed_replication_invariant(boundary, replication_scope)?;
+        if boundary == CosBoundaryPolicy::Sealed && project.inherit_global_mcp == Some(true) {
+            return Err(CoreError::InvalidEntry(format!(
+                "cannot enable Sealed CoS for project '{}' while project.inherit_global_mcp is true",
+                project.slug
+            )));
+        }
         let store = self.project_cos(&project.slug)?;
         if let Some(mut existing) = store.status().await? {
+            let existing_server = match &existing.placement {
+                UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+            };
+            if existing_server != server_id.as_str() {
+                return Err(CoreError::InvalidState(format!(
+                    "CoS '{}' is already pinned to '{existing_server}' (epoch {}); migrate with an epoch fence instead of re-enabling on '{server_id}'",
+                    existing.cos_id, existing.epoch
+                )));
+            }
             existing.enabled = true;
             existing.boundary = boundary;
             existing.replication_scope = replication_scope;
@@ -2354,6 +2421,7 @@ mod tests {
                 notice: fence_2.clone(),
                 promoted_session_jsonl: Some(backup_jsonl.clone()),
                 promoted_memory_markdown: None,
+                clear_memory_on_promote: false,
             };
             fs.write_bytes(
                 &store.pending_fence_path(),
@@ -2412,6 +2480,7 @@ mod tests {
                 notice: fence_2.clone(),
                 promoted_session_jsonl: Some(backup_jsonl.clone()),
                 promoted_memory_markdown: None,
+                clear_memory_on_promote: false,
             };
             fs.write_bytes(
                 &store.pending_fence_path(),
@@ -2908,7 +2977,7 @@ mod tests {
                 reg_a
                     .enable_project_cos(
                         &proj_beta,
-                        peer_a,
+                        peer_a.clone(),
                         ModelConfig::new("gpt-5"),
                         CosBoundaryPolicy::Sealed,
                         ReplicationScope::MeshWide,
@@ -2916,6 +2985,158 @@ mod tests {
                     .await
                     .is_err()
             );
+
+            // Sealed CoS rejected fail-closed when project.inherit_global_mcp == Some(true).
+            assert!(
+                reg_a
+                    .enable_project_cos(
+                        &proj_beta,
+                        peer_a.clone(),
+                        ModelConfig::new("gpt-5"),
+                        CosBoundaryPolicy::Sealed,
+                        ReplicationScope::OwnerDevicesOnly,
+                    )
+                    .await
+                    .is_err(),
+                "Sealed CoS must fail closed when project.inherit_global_mcp == Some(true)"
+            );
+
+            // Re-enabling an existing CoS with a mismatched server_id fails closed instead of silently ignoring it.
+            assert!(
+                reg_a
+                    .enable_project_cos(
+                        &proj_alpha,
+                        peer_b.clone(),
+                        ModelConfig::new("gpt-5"),
+                        CosBoundaryPolicy::Standard,
+                        ReplicationScope::MeshWide,
+                    )
+                    .await
+                    .is_err(),
+                "re-enable with mismatched server_id must fail closed"
+            );
+
+            // Cold-start `apply_backup_snapshot` on a Project CoS defaults fail-closed to Sealed + OwnerDevicesOnly.
+            assert_eq!(recovered.boundary, CosBoundaryPolicy::Sealed);
+            assert_eq!(
+                recovered.replication_scope,
+                ReplicationScope::OwnerDevicesOnly
+            );
+
+            // Mesh CoS `set_enabled(false)` persists honestly across reload AND remains PR-02 compatible with UserAgentRecord.
+            let mesh_a = reg_a.mesh_cos();
+            let mesh_disabled = mesh_a.set_enabled(false).await.unwrap();
+            assert!(!mesh_disabled.enabled);
+            let mesh_reloaded = mesh_a.status().await.unwrap().unwrap();
+            assert!(!mesh_reloaded.enabled);
+            let mesh_raw = fs_a.read_to_string(&mesh_a.meta_path()).await.unwrap();
+            let legacy_ua: UserAgentRecord =
+                serde_json::from_str(&mesh_raw).expect("PR-02 legacy UserAgentRecord decode");
+            assert_eq!(legacy_ua.session_id, mesh_reloaded.session_id);
+
+            // Crash-recovery of ScopeStore sync: fail `scopes/store.json` write AFTER `fence.json` writes,
+            // verify `fence-pending.json` remains and next `status()` reconciles ScopeStore to the new epoch!
+            let signer_b = TestSigner(peer_b.clone());
+            let fence_3 = sign_cos_epoch_fence(
+                ScopeId::from("cos.alpha"),
+                rec_alpha.session_id.clone(),
+                PeerId::from(peer_a.clone()),
+                3,
+                2,
+                3_500,
+                &signer_b,
+            )
+            .unwrap();
+            // Ping-pong migration back to A after deleting MEMORY.md on B: stale MEMORY.md on A MUST be cleared!
+            fs_b.remove_file(&alpha_b.memory_path()).await.unwrap();
+            let snap_b_no_mem = alpha_b
+                .export_backup_snapshot(PeerId::from(peer_b.clone()), &signer_b)
+                .await
+                .unwrap();
+            assert!(snap_b_no_mem.memory_markdown.is_none());
+
+            let mut alpha_a_mut = reg_a.project_cos(&proj_alpha.slug).unwrap();
+            // First advance A's fence to epoch 2 (so A knows B is active home at epoch 2), then apply B's no-mem backup!
+            alpha_a_mut
+                .apply_epoch_fence(&fence_alpha, Some(&peer_a), &TestVerifier)
+                .await
+                .unwrap();
+            alpha_a_mut
+                .apply_backup_snapshot_with_policy(
+                    &snap_b_no_mem,
+                    CosBoundaryPolicy::Standard,
+                    ReplicationScope::MeshWide,
+                    &TestVerifier,
+                )
+                .await
+                .unwrap();
+
+            // Inject write failure on `store.json` during A's takeover at epoch 3.
+            fs_a.fail_next_write_ending_with("store.json");
+            let mut allow_b = BTreeSet::new();
+            allow_b.insert(peer_b.clone());
+            alpha_a_mut
+                .apply_epoch_fence_with_allowlist(
+                    &fence_3,
+                    Some(&peer_a),
+                    Some(&allow_b),
+                    &TestVerifier,
+                )
+                .await
+                .expect_err("injected ScopeStore write failure");
+            assert!(
+                fs_a.exists(&alpha_a_mut.pending_fence_path())
+                    .await
+                    .unwrap(),
+                "fence-pending.json must remain until ScopeStore sync succeeds"
+            );
+            let reconciled_a = alpha_a_mut.status().await.unwrap().unwrap();
+            assert_eq!(reconciled_a.epoch, 3);
+            assert!(
+                !fs_a
+                    .exists(&alpha_a_mut.pending_fence_path())
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                alpha_a_mut.read_raw_memory_markdown().await.unwrap(),
+                None,
+                "stale epoch-1 MEMORY.md on A must be cleared when ping-pong backup has no MEMORY.md"
+            );
+            let synced_scopes = ScopeStore::load(fs_a.as_ref(), &alpha_a_mut.scope_store_path())
+                .await
+                .unwrap();
+            assert_eq!(
+                synced_scopes.get_agent("cos/alpha").and_then(|a| a.epoch),
+                Some(3),
+                "reconcile_pending_fence must sync ScopeStore to epoch 3"
+            );
+
+            // sign_cos_backup_snapshot(Some("user-agent"), ..., None, ...) normalizes to exact v1 wire/bytes.
+            let mesh_tree = mesh_a.load_session_tree().await.unwrap();
+            let mesh_entries: Vec<SessionEntry> = mesh_tree
+                .entry_ids()
+                .iter()
+                .filter_map(|id| mesh_tree.get(id).cloned())
+                .collect();
+            let mesh_v1_snap = sign_cos_backup_snapshot(
+                Some(ScopeId::from(USER_AGENT_SCOPE_ID)),
+                mesh_reloaded.session_id.clone(),
+                PeerId::from(peer_a.clone()),
+                1,
+                mesh_entries,
+                None,
+                4_000,
+                &signer_a,
+            )
+            .unwrap();
+            assert_eq!(mesh_v1_snap.cos_id, None);
+            assert!(
+                mesh_v1_snap
+                    .canonical_bytes()
+                    .starts_with(b"epsilon.user_agent.backup_snapshot.v1\0")
+            );
+            verify_backup_snapshot(&mesh_v1_snap, &TestVerifier).unwrap();
         });
     }
 }

@@ -130,6 +130,11 @@ pub fn validate_project_cos_invariants(
     if let Some(uuid) = area_uuid {
         validate_area_uuid(uuid)?;
     }
+    if kind == ProjectKind::Repo && area_uuid.is_some() {
+        return Err(CoreError::InvalidEntry(
+            "ProjectKind::Repo must not set area_uuid".to_owned(),
+        ));
+    }
     if kind == ProjectKind::Area {
         if area_uuid.is_none() {
             return Err(CoreError::InvalidEntry(
@@ -1483,6 +1488,27 @@ mod tests {
                 )
                 .await;
             assert!(bad_mcp.is_err());
+
+            // 3b. Repo with area_uuid fails closed (prevents ambiguous cross-node identity).
+            let bad_repo_uuid = store
+                .create(CreateProjectRequest {
+                    slug: ProjectSlug::parse("repo-with-uuid").unwrap(),
+                    title: "Bad Repo UUID".to_owned(),
+                    repo_path: "/srv/bad-repo".to_owned(),
+                    kind: ProjectKind::Repo,
+                    area_uuid: Some(generate_area_uuid(&rng)),
+                    canonical_git_remote: None,
+                    default_model: None,
+                    token_budget: None,
+                    mcp_config_path: None,
+                    inherit_global_mcp: None,
+                    skills_paths: Vec::new(),
+                    reflection_policy: None,
+                    direnv_mode: None,
+                    cos: None,
+                })
+                .await;
+            assert!(bad_repo_uuid.is_err());
 
             // 4. Area with canonical_git_remote fails closed.
             let bad_remote = store

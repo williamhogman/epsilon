@@ -309,52 +309,7 @@ impl ScopeStore {
             )));
         }
 
-        // Reserve the `cos.*` namespace strictly for persistent `ScopeKind::Agent` CoS nodes
-        // directly parented under their matching `ScopeKind::Project` (`PR-08`).
-        if node.scope_id.as_str().starts_with(PROJECT_COS_SCOPE_PREFIX) {
-            let slug = parse_project_cos_scope_id(&node.scope_id).ok_or_else(|| {
-                CoreError::InvalidEntry(format!(
-                    "reserved 'cos.*' scope_id '{}' must match 'cos.<valid-project-slug>'",
-                    node.scope_id
-                ))
-            })?;
-            if node.kind != ScopeKind::Agent {
-                return Err(CoreError::InvalidState(format!(
-                    "reserved 'cos.*' scope '{}' must have kind 'agent', found '{}'",
-                    node.scope_id, node.kind
-                )));
-            }
-            if node.policy.persistent != Some(true) {
-                return Err(CoreError::InvalidState(format!(
-                    "reserved 'cos.*' scope '{}' must have policy.persistent = true",
-                    node.scope_id
-                )));
-            }
-            let Some(ref parent_id) = node.parent_id else {
-                return Err(CoreError::InvalidState(format!(
-                    "reserved 'cos.*' scope '{}' must be parented under Project scope '{}'",
-                    node.scope_id, slug
-                )));
-            };
-            if parent_id.as_str() != slug.as_str() {
-                return Err(CoreError::InvalidState(format!(
-                    "reserved 'cos.*' scope '{}' must be parented under matching Project scope '{}', not '{}'",
-                    node.scope_id, slug, parent_id
-                )));
-            }
-            let parent = self.scopes.get(parent_id).ok_or_else(|| {
-                CoreError::NotFound(format!(
-                    "parent Project scope '{parent_id}' not found for reserved CoS scope '{}'",
-                    node.scope_id
-                ))
-            })?;
-            if parent.kind != ScopeKind::Project {
-                return Err(CoreError::InvalidState(format!(
-                    "reserved 'cos.*' scope '{}' parent '{}' must have kind 'project', found '{}'",
-                    node.scope_id, parent_id, parent.kind
-                )));
-            }
-        }
+        self.validate_reserved_cos_scope(&node)?;
 
         if let Some(ref parent_id) = node.parent_id {
             if !ScopeId::is_valid(parent_id.as_str()) {
@@ -410,6 +365,57 @@ impl ScopeStore {
         }
 
         self.scopes.insert(node.scope_id.clone(), node);
+        Ok(())
+    }
+
+    /// Reserve the `cos.*` namespace strictly for persistent `ScopeKind::Agent` CoS nodes
+    /// directly parented under their matching `ScopeKind::Project` (`PR-08`).
+    fn validate_reserved_cos_scope(&self, node: &ScopeNode) -> CoreResult<()> {
+        if !node.scope_id.as_str().starts_with(PROJECT_COS_SCOPE_PREFIX) {
+            return Ok(());
+        }
+        let slug = parse_project_cos_scope_id(&node.scope_id).ok_or_else(|| {
+            CoreError::InvalidEntry(format!(
+                "reserved 'cos.*' scope_id '{}' must match 'cos.<valid-project-slug>'",
+                node.scope_id
+            ))
+        })?;
+        if node.kind != ScopeKind::Agent {
+            return Err(CoreError::InvalidState(format!(
+                "reserved 'cos.*' scope '{}' must have kind 'agent', found '{}'",
+                node.scope_id, node.kind
+            )));
+        }
+        if node.policy.persistent != Some(true) {
+            return Err(CoreError::InvalidState(format!(
+                "reserved 'cos.*' scope '{}' must have policy.persistent = true",
+                node.scope_id
+            )));
+        }
+        let Some(ref parent_id) = node.parent_id else {
+            return Err(CoreError::InvalidState(format!(
+                "reserved 'cos.*' scope '{}' must be parented under Project scope '{}'",
+                node.scope_id, slug
+            )));
+        };
+        if parent_id.as_str() != slug.as_str() {
+            return Err(CoreError::InvalidState(format!(
+                "reserved 'cos.*' scope '{}' must be parented under matching Project scope '{}', not '{}'",
+                node.scope_id, slug, parent_id
+            )));
+        }
+        let parent = self.scopes.get(parent_id).ok_or_else(|| {
+            CoreError::NotFound(format!(
+                "parent Project scope '{parent_id}' not found for reserved CoS scope '{}'",
+                node.scope_id
+            ))
+        })?;
+        if parent.kind != ScopeKind::Project {
+            return Err(CoreError::InvalidState(format!(
+                "reserved 'cos.*' scope '{}' parent '{}' must have kind 'project', found '{}'",
+                node.scope_id, parent_id, parent.kind
+            )));
+        }
         Ok(())
     }
 
@@ -750,6 +756,7 @@ impl ScopeStore {
                     node.scope_id
                 )));
             }
+            self.validate_reserved_cos_scope(node)?;
             if let Some(ref parent_id) = node.parent_id {
                 let parent = self.scopes.get(parent_id).ok_or_else(|| {
                     CoreError::InvalidState(format!(
@@ -1644,5 +1651,39 @@ mod tests {
                 })
                 .is_err()
         );
+
+        // Persisted tampered store.json with `cos.lovable` parented under `mesh` MUST fail closed on load!
+        futures::executor::block_on(async {
+            let fs = MemFs::default();
+            let path = ScopeStore::store_path("/home/tamper/.epsilon");
+            let tampered = r#"{
+                "scopes": {
+                    "mesh": {
+                        "scope_id": "mesh",
+                        "parent_id": null,
+                        "kind": "mesh",
+                        "label": "Personal Mesh",
+                        "policy": {},
+                        "workspace_mode": "none",
+                        "created_at_ms": 1
+                    },
+                    "cos.lovable": {
+                        "scope_id": "cos.lovable",
+                        "parent_id": "mesh",
+                        "kind": "agent",
+                        "label": "Escalated CoS",
+                        "policy": { "persistent": true },
+                        "workspace_mode": "isolated",
+                        "created_at_ms": 2
+                    }
+                },
+                "agents": {}
+            }"#;
+            fs.write_bytes(&path, tampered.as_bytes()).await.unwrap();
+            assert!(
+                ScopeStore::load(&fs, &path).await.is_err(),
+                "tampered persisted cos.* parented under mesh must fail closed on load"
+            );
+        });
     }
 }
