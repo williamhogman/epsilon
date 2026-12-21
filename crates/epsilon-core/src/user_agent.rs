@@ -931,17 +931,35 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
         if self.fs.exists(&meta_path).await? {
             let raw = self.fs.read_to_string(&meta_path).await?;
             let record: CosRecord = if self.is_mesh_cos() {
-                match serde_json::from_str::<CosRecord>(&raw) {
-                    Ok(rec) => rec,
-                    Err(_) => {
-                        let legacy: UserAgentRecord =
-                            serde_json::from_str(&raw).map_err(|err| {
-                                CoreError::InvalidEntry(format!(
-                                    "corrupt user-agent metadata '{meta_path}': {err}"
-                                ))
-                            })?;
-                        CosRecord::from_mesh_user_agent(legacy)
-                    }
+                let val: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+                    CoreError::InvalidEntry(format!(
+                        "corrupt user-agent metadata '{meta_path}': {err}"
+                    ))
+                })?;
+                let has_cos_fields = val.as_object().is_some_and(|obj| {
+                    const COS_ONLY_KEYS: &[&str] = &[
+                        "cos_id",
+                        "project",
+                        "label",
+                        "boundary",
+                        "replication_scope",
+                        "enabled",
+                    ];
+                    COS_ONLY_KEYS.iter().any(|k| obj.contains_key(*k))
+                });
+                if has_cos_fields {
+                    serde_json::from_value::<CosRecord>(val).map_err(|err| {
+                        CoreError::InvalidEntry(format!(
+                            "corrupt cos metadata '{meta_path}': {err}"
+                        ))
+                    })?
+                } else {
+                    let legacy: UserAgentRecord = serde_json::from_value(val).map_err(|err| {
+                        CoreError::InvalidEntry(format!(
+                            "corrupt user-agent metadata '{meta_path}': {err}"
+                        ))
+                    })?;
+                    CosRecord::from_mesh_user_agent(legacy)
                 }
             } else {
                 serde_json::from_str(&raw).map_err(|err| {
@@ -949,6 +967,11 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
                 })?
             };
 
+            if record.label.trim().is_empty() {
+                return Err(CoreError::InvalidEntry(format!(
+                    "corrupt cos metadata '{meta_path}': label must not be empty"
+                )));
+            }
             if record.cos_id != self.cos_id {
                 return Err(CoreError::InvalidEntry(format!(
                     "corrupt cos metadata '{meta_path}': expected cos_id '{}', found '{}'",
@@ -1640,10 +1663,17 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
                     Some(slug) => format!("{slug} CoS"),
                     None => "Chief of Staff".to_owned(),
                 };
+                let label = meta
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or(default_label);
                 let record = CosRecord {
                     cos_id: self.cos_id.clone(),
                     project: self.project.clone(),
-                    label: meta.title.clone().unwrap_or(default_label),
+                    label,
                     boundary: cold_start_boundary,
                     replication_scope: cold_start_replication_scope,
                     enabled: true,
@@ -1685,6 +1715,12 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
     }
 
     async fn write_meta(&self, record: &CosRecord) -> CoreResult<()> {
+        if record.label.trim().is_empty() {
+            return Err(CoreError::InvalidEntry(format!(
+                "CoS '{}' label must not be empty",
+                record.cos_id
+            )));
+        }
         let json = self.serialize_meta(record)?;
         self.fs
             .write_bytes(&self.meta_path(), json.as_bytes())
@@ -1965,9 +2001,20 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         expected_epoch: u64,
         next: UserAgentRecord,
     ) -> CoreResult<UserAgentRecord> {
+        let current = self.inner.assert_epoch(expected_epoch).await?;
+        let merged = CosRecord {
+            session_id: next.session_id,
+            placement: next.placement,
+            epoch: next.epoch,
+            home_dir: next.home_dir,
+            model: next.model,
+            created_at_ms: next.created_at_ms,
+            updated_at_ms: next.updated_at_ms,
+            ..current
+        };
         let rec = self
             .inner
-            .write_fenced_epoch_transition(expected_epoch, CosRecord::from_mesh_user_agent(next))
+            .write_fenced_epoch_transition(expected_epoch, merged)
             .await?;
         Ok(rec.to_user_agent_record())
     }
@@ -3137,6 +3184,107 @@ mod tests {
                     .starts_with(b"epsilon.user_agent.backup_snapshot.v1\0")
             );
             verify_backup_snapshot(&mesh_v1_snap, &TestVerifier).unwrap();
+
+            // Tampered Mesh CoS meta.json with corrupt CosRecord field MUST fail closed (no silent legacy fallback).
+            let tampered_meta = serde_json::json!({
+                "cos_id": "user-agent",
+                "label": "Chief of Staff",
+                "boundary": "bogus_policy",
+                "session_id": mesh_reloaded.session_id,
+                "placement": { "kind": "pinned", "server_id": peer_a },
+                "epoch": 1,
+                "home_dir": mesh_a.cos_dir(),
+                "model": ModelConfig::new("gpt-5"),
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            });
+            fs_a.write_bytes(
+                &mesh_a.meta_path(),
+                serde_json::to_string(&tampered_meta).unwrap().as_bytes(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                mesh_a.status().await.is_err(),
+                "corrupt CosRecord field in Mesh CoS meta.json must fail closed without falling back to UserAgentRecord"
+            );
+
+            // Cold-start standby receiving a backup snapshot with whitespace-only title falls back cleanly to default label.
+            let fs_cold = Arc::new(FaultInjectingFs::default());
+            let mut cold_gamma = CosInstanceStore::for_project(
+                "/home/cold/.epsilon",
+                ProjectSlug::parse("gamma").unwrap(),
+                fs_cold.clone(),
+                Arc::new(TestClock(std::sync::atomic::AtomicU64::new(5_000))),
+                Arc::new(TestRng(std::sync::atomic::AtomicU64::new(50))),
+            )
+            .unwrap();
+            let blank_title_entry = SessionEntry {
+                id: EntryId::from("ent-gamma-root"),
+                parent_id: None,
+                ts_ms: 5_000,
+                kind: EntryKind::SessionMeta(SessionMeta {
+                    session_id: SessionId::from("cos-sess-gamma"),
+                    project_key: "gamma".to_owned(),
+                    workspace_path: "/home/a/.epsilon/projects/gamma/cos".to_owned(),
+                    title: Some("   ".to_owned()),
+                    model: ModelConfig::new("gpt-5"),
+                    created_at_ms: 5_000,
+                    head_id: Some(EntryId::from("ent-gamma-root")),
+                    swarm_id: None,
+                    agent_name: Some("cos/gamma".to_owned()),
+                    is_reflector: false,
+                    direnv_mode: None,
+                }),
+                idempotency_key: None,
+            };
+            let blank_snap = sign_cos_backup_snapshot(
+                Some(ScopeId::from("cos.gamma")),
+                SessionId::from("cos-sess-gamma"),
+                PeerId::from(peer_a.clone()),
+                1,
+                vec![blank_title_entry],
+                None,
+                5_001,
+                &signer_a,
+            )
+            .unwrap();
+            cold_gamma
+                .apply_backup_snapshot(&blank_snap, &TestVerifier)
+                .await
+                .expect("whitespace-only title falls back cleanly without poisoning meta.json");
+            let cold_rec = cold_gamma.status().await.unwrap().unwrap();
+            assert_eq!(cold_rec.label, "gamma CoS");
+
+            // UserAgentStore::write_fenced_epoch_transition preserves CosRecord-only fields (`enabled`, `label`).
+            let fs_ua = Arc::new(FaultInjectingFs::default());
+            let ua_store = UserAgentStore::new(
+                "/home/ua/.epsilon",
+                fs_ua,
+                Arc::new(TestClock(std::sync::atomic::AtomicU64::new(6_000))),
+                Arc::new(TestRng(std::sync::atomic::AtomicU64::new(60))),
+            );
+            let ua_rec = ua_store
+                .init_pinned(peer_a.clone(), ModelConfig::new("gpt-5"))
+                .await
+                .unwrap();
+            ua_store.as_cos_store().set_enabled(false).await.unwrap();
+            let next_ua = UserAgentRecord {
+                epoch: 2,
+                placement: UserAgentPlacement::Pinned {
+                    server_id: peer_b.clone(),
+                },
+                updated_at_ms: 6_500,
+                ..ua_rec
+            };
+            ua_store
+                .write_fenced_epoch_transition(1, next_ua)
+                .await
+                .unwrap();
+            let preserved = ua_store.as_cos_store().status().await.unwrap().unwrap();
+            assert_eq!(preserved.epoch, 2);
+            assert!(!preserved.enabled);
+            assert_eq!(preserved.label, "Persistent User Agent");
         });
     }
 }

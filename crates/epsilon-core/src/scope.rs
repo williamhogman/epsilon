@@ -348,12 +348,24 @@ impl ScopeStore {
             // Root Mesh scope always has `parent_id == None`.
         }
 
-        // If updating an existing node's kind, ensure all existing direct children remain compatible.
+        // If updating an existing node's kind, ensure all existing direct children remain compatible
+        // (including reserved `cos.*` children that strictly require a `ScopeKind::Project` parent).
         if let Some(existing) = self.scopes.get(&node.scope_id)
             && existing.kind != node.kind
         {
             for child in self.scopes.values() {
                 if child.parent_id.as_ref() == Some(&node.scope_id) {
+                    if child
+                        .scope_id
+                        .as_str()
+                        .starts_with(PROJECT_COS_SCOPE_PREFIX)
+                        && node.kind != ScopeKind::Project
+                    {
+                        return Err(CoreError::InvalidState(format!(
+                            "cannot change scope '{}' kind from '{}' to '{}': reserved CoS child '{}' requires a 'project' parent",
+                            node.scope_id, existing.kind, node.kind, child.scope_id
+                        )));
+                    }
                     validate_parent_child_kinds(
                         node.kind,
                         child.kind,
@@ -1685,5 +1697,26 @@ mod tests {
                 "tampered persisted cos.* parented under mesh must fail closed on load"
             );
         });
+
+        // Mutating an existing Project parent's kind while it owns a `cos.<slug>` child MUST fail closed!
+        assert!(
+            store
+                .upsert_scope(ScopeNode {
+                    scope_id: ScopeId::from("lovable"),
+                    parent_id: Some(ScopeId::from(DEFAULT_MESH_SCOPE_ID)),
+                    kind: ScopeKind::Agent,
+                    label: "Downgraded to Agent".to_owned(),
+                    policy: ScopePolicy::default(),
+                    workspace_mode: WorkspaceMode::Isolated,
+                    pinned_node: None,
+                    created_at_ms: 36,
+                })
+                .is_err(),
+            "mutating Project parent kind with active cos.<slug> child must fail closed"
+        );
+        assert!(
+            !store.is_mesh_level_scope(&cos_scope).unwrap(),
+            "cos.lovable must remain non-mesh-level after rejected parent mutation"
+        );
     }
 }
