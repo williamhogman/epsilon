@@ -40,6 +40,10 @@ impl ToolRegistry {
                         "background": {
                             "type": "boolean",
                             "description": "If true, start immediately as a daemon-supervised background task."
+                        },
+                        "stdin_open": {
+                            "type": "boolean",
+                            "description": "Optional override to keep fd 0 (stdin) open as a pipe (true) or redirect to /dev/null (false)."
                         }
                     },
                     "required": ["command"]

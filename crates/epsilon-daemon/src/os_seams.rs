@@ -13,7 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use epsilon_core::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, CoreError, CoreResult,
-    DEFAULT_BASH_TAIL_MAX_BYTES, ProcessRunner, RngSource, WorkspaceFs, truncate_tail_utf8,
+    DEFAULT_BASH_TAIL_MAX_BYTES, ProcessRunner, RngSource, WorkspaceFs, should_open_bash_stdin,
+    truncate_tail_utf8,
 };
 use epsilon_proto::{DirenvMode, EntryId, SessionId, StreamChannel, TaskId, TaskInfo, TaskState};
 
@@ -1634,12 +1635,12 @@ impl OsProcessRunner {
         self.pending_exit_deliveries.load(Ordering::SeqCst)
     }
 
-    /// Count of background tasks currently `Running` PLUS finalized natural exits still in
-    /// flight to the daemon's task-exit router.
+    /// Count of background tasks currently `Running` PLUS finalized natural exits and external
+    /// task cancellations still in flight to the daemon's task-exit router.
     ///
     /// Counts `Running` tasks strictly BEFORE loading `pending_exit_deliveries` (which is
-    /// incremented inside `finalize_reaped_task_state` while holding `shared_info`) so a
-    /// concurrent reaper transition can never produce a false-zero gap.
+    /// incremented while holding `shared_info` before state leaves `Running`) so a concurrent
+    /// reaper or external-kill transition can never produce a false-zero gap.
     pub fn running_or_pending_tasks_count(&self) -> usize {
         let running = self
             .list_tasks(None)
@@ -1647,6 +1648,95 @@ impl OsProcessRunner {
             .filter(|t| t.state == TaskState::Running)
             .count();
         running.saturating_add(self.pending_exit_deliveries.load(Ordering::SeqCst))
+    }
+
+    /// Terminate a background task's process group and report whether THIS call atomically
+    /// claimed the unique `Running -> Killed` transition.
+    ///
+    /// When `reserve_exit_delivery` is `true` and this call claims the transition, increments
+    /// `pending_exit_deliveries` while holding `shared_info` (before state leaves `Running`) so
+    /// `running_or_pending_tasks_count()` never observes a false-zero gap before the caller routes
+    /// the external-cancellation wakeup and calls [`Self::ack_task_exit_handled`].
+    pub async fn kill_task_with_outcome(
+        &self,
+        task_id: &TaskId,
+        reserve_exit_delivery: bool,
+    ) -> CoreResult<(TaskInfo, bool)> {
+        let (killed, kill_notify, mut exited_rx, info_arc) = {
+            let tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let handle = tasks
+                .get(task_id)
+                .ok_or_else(|| CoreError::NotFound(format!("task '{task_id}'")))?;
+            (
+                Arc::clone(&handle.killed),
+                Arc::clone(&handle.kill_notify),
+                handle.exited_rx.clone(),
+                Arc::clone(&handle.info),
+            )
+        };
+
+        let already_done = *exited_rx.borrow();
+        if already_done {
+            let info = info_arc
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            return Ok((info, false));
+        }
+
+        // Atomically claim the unique `Running -> Killed` transition under `shared_info` so
+        // concurrent natural exits, duplicate `task.kill` RPCs, and shutdown sweeps can never
+        // double-emit or produce a false-zero `running_or_pending_tasks_count()` gap.
+        let claimed_kill = {
+            let guard = info_arc
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.state != TaskState::Running {
+                false
+            } else if !killed.swap(true, Ordering::SeqCst) {
+                if reserve_exit_delivery {
+                    self.pending_exit_deliveries.fetch_add(1, Ordering::SeqCst);
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        if !claimed_kill {
+            // Another caller already claimed the kill or the reaper finalized a natural exit;
+            // still wait for process teardown before returning so callers observe a dead child.
+            let _ = tokio::time::timeout(
+                Duration::from_millis(self.kill_grace_ms.saturating_add(2_000)),
+                exited_rx.wait_for(|done| *done),
+            )
+            .await;
+            let info = info_arc
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            return Ok((info, false));
+        }
+
+        // F1-H1: Delegate process-group termination exclusively to the background reaper task,
+        // which pins `root_pid` (unreaped) until `terminate_process_group(pgid)` finishes so a
+        // reaped PGID can never be recycled and cross-killed.
+        kill_notify.notify_waiters();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(self.kill_grace_ms.saturating_add(2_000)),
+            exited_rx.wait_for(|done| *done),
+        )
+        .await;
+
+        finalize_killed_task_state(&info_arc, self.clock.now_ms());
+        let final_info = info_arc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Ok((final_info, true))
     }
 
     /// List all tracked background tasks (optionally filtered to a single session) in deterministic
@@ -1748,8 +1838,13 @@ impl OsProcessRunner {
         } else {
             cmd.arg("-c").arg(&req.command);
         }
+        let stdin_stdio = if should_open_bash_stdin(req) {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
         cmd.current_dir(&req.cwd)
-            .stdin(Stdio::piped())
+            .stdin(stdin_stdio)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
@@ -2188,7 +2283,6 @@ impl OsProcessRunner {
                     }
                 }
             };
-            let _ = exited_tx.send(true);
             active_pgids
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2196,6 +2290,7 @@ impl OsProcessRunner {
             if let Some(ref reg) = watchdog {
                 reg.unregister_task(&task_key, &session_id, cgroup_path.as_deref());
             }
+            let _ = exited_tx.send(true);
             // Close stdin handle once process exits.
             let _ = stdin_slot.lock().await.take();
             // Drain output readers briefly so final chunks hit the log file before notifying;
@@ -3234,7 +3329,9 @@ impl ProcessRunner for OsProcessRunner {
 
         let mut guard = stdin_arc.lock().await;
         let stdin = guard.as_mut().ok_or_else(|| {
-            CoreError::InvalidState(format!("stdin for task '{task_id}' is closed"))
+            CoreError::InvalidState(format!(
+                "stdin for task '{task_id}' is closed (pass stdin_open: true when spawning interactive tasks)"
+            ))
         })?;
         stdin.write_all(input.as_bytes()).await.map_err(|err| {
             CoreError::Process(format!("write stdin for task '{task_id}': {err}"))
@@ -3246,39 +3343,7 @@ impl ProcessRunner for OsProcessRunner {
     }
 
     async fn kill_task(&self, task_id: &TaskId) -> CoreResult<()> {
-        let (killed, kill_notify, mut exited_rx, info_arc) = {
-            let tasks = self
-                .tasks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let handle = tasks
-                .get(task_id)
-                .ok_or_else(|| CoreError::NotFound(format!("task '{task_id}'")))?;
-            (
-                Arc::clone(&handle.killed),
-                Arc::clone(&handle.kill_notify),
-                handle.exited_rx.clone(),
-                Arc::clone(&handle.info),
-            )
-        };
-
-        let already_done = *exited_rx.borrow();
-        if already_done {
-            return Ok(());
-        }
-
-        // F1-H1: Delegate process-group termination exclusively to the background reaper task,
-        // which pins `root_pid` (unreaped) until `terminate_process_group(pgid)` finishes so a
-        // reaped PGID can never be recycled and cross-killed.
-        killed.store(true, Ordering::SeqCst);
-        kill_notify.notify_waiters();
-        let _ = tokio::time::timeout(
-            Duration::from_millis(self.kill_grace_ms.saturating_add(2_000)),
-            exited_rx.wait_for(|done| *done),
-        )
-        .await;
-
-        finalize_killed_task_state(&info_arc, self.clock.now_ms());
+        let _ = self.kill_task_with_outcome(task_id, false).await?;
         Ok(())
     }
 
@@ -3988,6 +4053,7 @@ mod tests {
                     wait_ms: Some(5_000),
                     background: false,
                     direnv_mode: None,
+                    stdin_open: None,
                 },
                 None,
             )
@@ -4015,6 +4081,7 @@ mod tests {
                     wait_ms: Some(5_000),
                     background: false,
                     direnv_mode: None,
+                    stdin_open: None,
                 },
                 None,
             )
@@ -4041,6 +4108,7 @@ mod tests {
                 wait_ms: None,
                 background: true,
                 direnv_mode: None,
+                stdin_open: None,
             })
             .await
             .expect("spawn bg sigkill");
@@ -4146,6 +4214,7 @@ mod tests {
                     wait_ms: Some(5_000),
                     background: false,
                     direnv_mode: None,
+                    stdin_open: None,
                 },
                 None,
             )
@@ -4210,6 +4279,7 @@ mod tests {
                     wait_ms: Some(10_000),
                     background: false,
                     direnv_mode: None,
+                    stdin_open: None,
                 },
                 None,
             )
@@ -4261,6 +4331,7 @@ mod tests {
             wait_ms: Some(10_000),
             background: false,
             direnv_mode: Some(DirenvMode::Off),
+            stdin_open: None,
         }
     }
 
@@ -4783,6 +4854,7 @@ mod tests {
                 wait_ms: None,
                 background: true,
                 direnv_mode: Some(DirenvMode::Off),
+                stdin_open: None,
             })
             .await
             .expect("spawn bg task");

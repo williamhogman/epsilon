@@ -379,6 +379,7 @@ async fn sim_agent_loop_isolates_state_fs_from_remote_workspace_fs_and_handles_m
                 wait_ms: None,
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             None,
         )
@@ -398,6 +399,7 @@ async fn sim_agent_loop_isolates_state_fs_from_remote_workspace_fs_and_handles_m
                 wait_ms: None,
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             None,
         )

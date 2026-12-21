@@ -73,6 +73,7 @@ fn bash_req(
         wait_ms: Some(15_000),
         background: false,
         direnv_mode: mode,
+        stdin_open: None,
     }
 }
 

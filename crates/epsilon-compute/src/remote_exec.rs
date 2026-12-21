@@ -153,6 +153,7 @@ impl ProcessRunner for RemoteProcessRunner {
             (collected, truncated)
         });
 
+        let stdin_open = req.stdin_open.unwrap_or(false);
         let exec_req = SandboxExecRequest {
             id: self.sandbox_id.clone(),
             exec_id: exec_id.clone(),
@@ -160,7 +161,7 @@ impl ProcessRunner for RemoteProcessRunner {
             cwd,
             env: req.env,
             timeout_ms: Some(req.wait_ms.unwrap_or(self.default_timeout_ms)),
-            stdin_open: false,
+            stdin_open,
         };
 
         let exec_res = self.transport.exec(exec_req, Some(chunk_tx)).await;
@@ -218,6 +219,7 @@ impl ProcessRunner for RemoteProcessRunner {
         let clock = Arc::clone(&self.clock);
         let sandbox_id = self.sandbox_id.clone();
         let task_id_bg = task_id.clone();
+        let stdin_open = epsilon_core::should_open_bash_stdin(&req);
         let exec_req = SandboxExecRequest {
             id: sandbox_id,
             exec_id,
@@ -225,7 +227,7 @@ impl ProcessRunner for RemoteProcessRunner {
             cwd,
             env: req.env,
             timeout_ms: None,
-            stdin_open: true,
+            stdin_open,
         };
 
         tokio::spawn(async move {

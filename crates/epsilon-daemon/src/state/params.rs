@@ -385,6 +385,14 @@ pub(super) struct TaskStatusParams {
 #[serde(deny_unknown_fields)]
 pub(super) struct TaskIdParams {
     pub(super) task_id: TaskId,
+    /// Optional session ID of the caller invoking `task.kill` (for example from
+    /// `$EPSILON_SESSION` inside `epsilon task kill`). When present and equal to the owning
+    /// task's `session_id`, the kill is treated as an intentional self-stop and suppresses
+    /// autonomous wakeup. When absent or belonging to another session, it is treated as an
+    /// external cancellation that emits `TaskExited`, appends a durable `SystemNotice`, and
+    /// triggers an autonomous session wakeup.
+    #[serde(default)]
+    pub(super) caller_session_id: Option<SessionId>,
 }
 
 #[derive(Debug, Deserialize)]
