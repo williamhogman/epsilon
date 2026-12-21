@@ -1702,6 +1702,17 @@ pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs
                     .map(|d| format!(" [delegated by {d}]"))
                     .unwrap_or_default();
                 println!("#{} from @{}{} posted", msg.seq, msg.from, delegated_suffix);
+                let woken = super::board_routing::extract_woken_members_from_post_response(&val);
+                let analysis = super::board_routing::analyze_post_routing(
+                    &msg.body,
+                    epsilon_proto::BoardEntryKind::Message,
+                    Some(&to),
+                    &msg.mentions,
+                    woken,
+                );
+                for line in super::board_routing::format_post_routing_lines(&analysis) {
+                    println!("{line}");
+                }
             } else {
                 print_json(&val)?;
             }
@@ -1755,7 +1766,8 @@ pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs
         }
         BoardCommands::Resolve { .. }
         | BoardCommands::Threads { .. }
-        | BoardCommands::Open { .. } => {
+        | BoardCommands::Open { .. }
+        | BoardCommands::Routing { .. } => {
             return Err(CliError::Usage(
                 "board v2 subcommand pending implementation".to_owned(),
             ));
