@@ -7,15 +7,15 @@ use epsilon_core::{
     AgentLoop, AgentLoopConfig, COORDINATOR_NAME, CoreError, CoreResult, CreateSwarmConfig,
     DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, DiscoveryConfig, SessionTree, SwarmManager,
     SwarmPromptContext, SystemPromptInput, build_system_prompt, discover_context,
-    format_boot_skills_prompt, join_posix_path, normalize_posix_path, resolve_boot_skills,
-    validate_project_slug, validate_spawn_provenance,
+    format_boot_skills_prompt, is_ed25519_peer_id_hex, join_posix_path, normalize_posix_path,
+    resolve_boot_skills, validate_project_slug, validate_spawn_provenance,
 };
 use epsilon_proto::{
     AgentKind, AgentLifecycleState, AgentRecord, AssistantPart, BootSkillSnapshot,
     CausalProvenance, DaemonEvent, EntryId, EntryKind, EventScope, McpServerInfo, MemberState,
-    PeerId, PromptMode, RpcError, ScopeId, ScopeKind, ScopeNode, ScopePolicy, SessionEntry,
-    SessionId, SessionState, SkillNamespace, SkillRef, SwarmId, TaskId, TaskInfo, TaskState,
-    UserAgentRecord, WorkspaceMode,
+    ModelConfig, PeerId, PromptMode, RpcError, ScopeId, ScopeKind, ScopeNode, ScopePolicy,
+    SessionEntry, SessionId, SessionState, SkillNamespace, SkillRef, SwarmId, TaskId, TaskInfo,
+    TaskState, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -782,6 +782,9 @@ impl DaemonState {
             .map_err(map_core_err)?;
 
         let mut agent = self.try_acquire_idle_agent(&record, "switch branch")?;
+        let is_user_agent = self
+            .assert_user_agent_model_writable_locked(&params.session_id)
+            .await?;
         let previous = agent
             .switch_branch(&params.target_id, params.summary)
             .await
@@ -789,16 +792,19 @@ impl DaemonState {
         let new_head = agent.tree().head_id().cloned();
         let active_model = agent.model_config().clone();
         self.flush_session_events(&record).await;
-        drop(agent);
-
         {
             let mut snap = record
                 .snapshot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             snap.summary.head_id = new_head.clone();
-            snap.summary.model = active_model;
+            snap.summary.model = active_model.clone();
         }
+        if is_user_agent {
+            self.sync_user_agent_model_locked(&params.session_id, &active_model)
+                .await?;
+        }
+        drop(agent);
 
         Ok(json!({
             "session_id": params.session_id,
@@ -1484,10 +1490,11 @@ impl DaemonState {
         )?;
         self.validate_ephemeral_persistent_exclusion(&record, &model)
             .await?;
+        let is_user_agent = self
+            .assert_user_agent_model_writable_locked(&params.session_id)
+            .await?;
         let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
         self.flush_session_events(&record).await;
-        drop(agent);
-
         {
             let mut snap = record
                 .snapshot
@@ -1495,6 +1502,11 @@ impl DaemonState {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             snap.summary.model = model.clone();
         }
+        if is_user_agent {
+            self.sync_user_agent_model_locked(&params.session_id, &model)
+                .await?;
+        }
+        drop(agent);
 
         Ok(json!({
             "session_id": params.session_id,
@@ -1538,10 +1550,11 @@ impl DaemonState {
         )?;
         self.validate_ephemeral_persistent_exclusion(&record, &model)
             .await?;
+        let is_user_agent = self
+            .assert_user_agent_model_writable_locked(&params.session_id)
+            .await?;
         let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
         self.flush_session_events(&record).await;
-        drop(agent);
-
         {
             let mut snap = record
                 .snapshot
@@ -1549,12 +1562,84 @@ impl DaemonState {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             snap.summary.model = model.clone();
         }
+        if is_user_agent {
+            self.sync_user_agent_model_locked(&params.session_id, &model)
+                .await?;
+        }
+        drop(agent);
 
         Ok(json!({
             "session_id": params.session_id,
             "model": model,
             "entry": entry,
         }))
+    }
+
+    /// Return `Ok(true)` if `session_id` is the persistent User Agent session (enforcing active
+    /// home-writer fencing when pinned to a 64-hex Ed25519 PeerId, `PR-08`), or `Ok(false)` for
+    /// all other sessions.
+    ///
+    /// Caller MUST hold `record.agent` (strict lock hierarchy: `record.agent` -> `user_agent_store`).
+    async fn assert_user_agent_model_writable_locked(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<bool, RpcError> {
+        let ua_opt = self
+            .user_agent_store
+            .lock()
+            .await
+            .status()
+            .await
+            .map_err(map_core_err)?;
+        let Some(ua_record) = ua_opt else {
+            return Ok(false);
+        };
+        if &ua_record.session_id != session_id {
+            return Ok(false);
+        }
+        let pinned_server = match &ua_record.placement {
+            UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+        };
+        if is_ed25519_peer_id_hex(pinned_server) {
+            let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
+            self.user_agent_store
+                .lock()
+                .await
+                .assert_active_home_writer(local_peer.as_str())
+                .await
+                .map_err(map_core_err)?;
+        }
+        Ok(true)
+    }
+
+    /// Persist a model change on the User Agent session to `UserAgentStore` (`meta.json`) and
+    /// mirror it into `ScopeStore` (`scopes/store.json`).
+    ///
+    /// Caller MUST hold `record.agent` (strict lock hierarchy: `record.agent` -> `user_agent_store`,
+    /// then `scope_store`).
+    async fn sync_user_agent_model_locked(
+        &self,
+        session_id: &SessionId,
+        model: &ModelConfig,
+    ) -> Result<(), RpcError> {
+        let updated_opt = {
+            let store = self.user_agent_store.lock().await;
+            match store.status().await.map_err(map_core_err)? {
+                Some(rec) if &rec.session_id == session_id => Some(
+                    store
+                        .update_model(model.clone())
+                        .await
+                        .map_err(map_core_err)?,
+                ),
+                _ => None,
+            }
+        };
+        if let Some(updated) = updated_opt {
+            self.mirror_user_agent_to_scope_store(&updated)
+                .await
+                .map_err(map_core_err)?;
+        }
+        Ok(())
     }
 
     pub(super) async fn rpc_task_list(&self, params: Value) -> Result<Value, RpcError> {
@@ -2085,6 +2170,17 @@ impl DaemonState {
         let sid = agent.session_id().clone();
         if let Some(existing) = self.sessions.lock().await.get(&sid).cloned() {
             return Ok(existing);
+        }
+        if agent.model_config() != &ua_record.model
+            && self.is_user_agent_local_home_for_reconcile(ua_record).await
+        {
+            let reconciled = self
+                .user_agent_store
+                .lock()
+                .await
+                .update_model(agent.model_config().clone())
+                .await?;
+            self.mirror_user_agent_to_scope_store(&reconciled).await?;
         }
         Ok(self.register_agent_loop(agent).await)
     }

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use epsilon_proto::{EntryId, EntryKind, SessionEntry, SessionMeta};
+use epsilon_proto::{EntryId, EntryKind, ModelConfig, SessionEntry, SessionMeta};
 
 use crate::error::{CoreError, CoreResult};
 
@@ -255,6 +255,22 @@ impl SessionTree {
             EntryKind::SessionMeta(meta) => Some(meta),
             _ => None,
         }
+    }
+
+    /// Return the effective [`ModelConfig`] along the active branch: the root `SessionMeta.model`
+    /// overridden by the most recent `EntryKind::ModelChange` entry on the active branch.
+    pub fn active_model(&self) -> CoreResult<Option<ModelConfig>> {
+        let branch = self.active_branch()?;
+        let Some(EntryKind::SessionMeta(meta)) = branch.first().map(|e| &e.kind) else {
+            return Ok(None);
+        };
+        let mut active = meta.model.clone();
+        for entry in &branch {
+            if let EntryKind::ModelChange { model } = &entry.kind {
+                active = model.clone();
+            }
+        }
+        Ok(Some(active))
     }
 
     /// Walk backwards from `head_id` (or strictly before `before_entry_id`) collecting up to

@@ -917,12 +917,14 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
         store.upsert_scope(cos_to_scope_node(record))?;
         store.upsert_agent(agent)?;
         store.set_agent_scope(&agent_id, record.cos_id.clone())?;
-        let boot_skill = if record.is_mesh_cos() {
-            chief_of_staff_boot_snapshot()
-        } else {
-            project_cos_boot_snapshot()
-        };
-        store.set_agent_boot_skills(&agent_id, vec![boot_skill])?;
+        if store.agent_boot_skills(&agent_id).is_empty() {
+            let boot_skill = if record.is_mesh_cos() {
+                chief_of_staff_boot_snapshot()
+            } else {
+                project_cos_boot_snapshot()
+            };
+            store.set_agent_boot_skills(&agent_id, vec![boot_skill])?;
+        }
         store.save(self.fs.as_ref(), &path).await
     }
 
@@ -1216,6 +1218,42 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
         Ok(current)
     }
 
+    /// Persist an updated active [`ModelConfig`] into `meta.json` and mirror it into `ScopeStore`
+    /// without bumping `epoch` (epoch fences home-server placement, not model switches).
+    /// Preserves all other [`CosRecord`] fields (`enabled`, `label`, `boundary`, `replication_scope`).
+    pub async fn update_model(&self, model: ModelConfig) -> CoreResult<CosRecord> {
+        let mut current = self.require_record().await?;
+        if current.model == model {
+            return Ok(current);
+        }
+        current.model = model;
+        current.updated_at_ms = self.clock.now_ms();
+        self.write_meta(&current).await?;
+        Ok(current)
+    }
+
+    /// Return the persisted [`CosRecord`], reconciling `meta.json` and `ScopeStore` if a local
+    /// `session.jsonl` exists whose active branch model differs from `meta.json` (e.g. after a
+    /// crash between appending `ModelChange` to `session.jsonl` and writing `meta.json`, or when
+    /// restarting against a pre-existing drifted state directory).
+    pub async fn reconcile_model_from_session(&self) -> CoreResult<Option<CosRecord>> {
+        let Some(record) = self.status().await? else {
+            return Ok(None);
+        };
+        let session_path = self.session_path();
+        if !self.fs.exists(&session_path).await? {
+            return Ok(Some(record));
+        }
+        let raw = self.fs.read_bytes(&session_path).await?;
+        let report = crate::agent_loop::parse_jsonl_bytes_with_tail_quarantine(&raw)?;
+        if let Some(active_model) = report.tree.active_model()?
+            && active_model != record.model
+        {
+            return Ok(Some(self.update_model(active_model).await?));
+        }
+        Ok(Some(record))
+    }
+
     /// Verify that `expected_epoch == current.epoch`; fails closed on stale or future epochs.
     pub async fn assert_epoch(&self, expected_epoch: u64) -> CoreResult<CosRecord> {
         let current = self.require_record().await?;
@@ -1470,33 +1508,36 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
         let is_new_home = local_peer.is_some_and(|lp| lp == notice.new_home_peer.as_str());
         let was_already_home = local_peer.is_some_and(|lp| lp == previous_home.as_str());
 
-        let (promoted_backup_raw, promoted_memory_raw) = if is_new_home && !was_already_home {
-            let backup_path = self.backup_session_path();
-            let sess = if self.fs.exists(&backup_path).await? {
-                let raw = self.fs.read_to_string(&backup_path).await?;
-                let _tree = SessionTree::from_jsonl(&raw)?;
-                Some(raw)
+        let (promoted_backup_raw, promoted_backup_model, promoted_memory_raw) =
+            if is_new_home && !was_already_home {
+                let backup_path = self.backup_session_path();
+                let (sess, sess_model) = if self.fs.exists(&backup_path).await? {
+                    let raw = self.fs.read_to_string(&backup_path).await?;
+                    let tree = SessionTree::from_jsonl(&raw)?;
+                    let active_model = tree.active_model()?;
+                    (Some(raw), active_model)
+                } else {
+                    (None, None)
+                };
+                let backup_mem_path = self.backup_memory_path();
+                let mem = if self.fs.exists(&backup_mem_path).await? {
+                    let raw = self.fs.read_to_string(&backup_mem_path).await?;
+                    validate_backup_memory_markdown(&raw)?;
+                    Some(raw)
+                } else {
+                    None
+                };
+                (sess, sess_model, mem)
             } else {
-                None
+                (None, None, None)
             };
-            let backup_mem_path = self.backup_memory_path();
-            let mem = if self.fs.exists(&backup_mem_path).await? {
-                let raw = self.fs.read_to_string(&backup_mem_path).await?;
-                validate_backup_memory_markdown(&raw)?;
-                Some(raw)
-            } else {
-                None
-            };
-            (sess, mem)
-        } else {
-            (None, None)
-        };
 
         let next = CosRecord {
             placement: UserAgentPlacement::Pinned {
                 server_id: notice.new_home_peer.as_str().to_owned(),
             },
             epoch: notice.new_epoch,
+            model: promoted_backup_model.unwrap_or_else(|| current.model.clone()),
             updated_at_ms: self.clock.now_ms(),
             ..current
         };
@@ -1614,6 +1655,8 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
     ) -> CoreResult<u64> {
         validate_sealed_replication_invariant(cold_start_boundary, cold_start_replication_scope)?;
         let jsonl = verify_backup_snapshot(snapshot, verifier)?;
+        let snapshot_tree = SessionTree::from_jsonl(&jsonl)?;
+        let snapshot_active_model = snapshot_tree.active_model()?;
         if snapshot.effective_cos_id() != self.cos_id.as_str() {
             return Err(CoreError::InvalidState(format!(
                 "backup snapshot cos_id '{}' does not match target CoS '{}'",
@@ -1646,8 +1689,18 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
                         snapshot.home_peer
                     )));
                 }
+                let mut meta_changed = false;
                 if snapshot.epoch > current.epoch {
                     current.epoch = snapshot.epoch;
+                    meta_changed = true;
+                }
+                if let Some(ref active_model) = snapshot_active_model
+                    && &current.model != active_model
+                {
+                    current.model = active_model.clone();
+                    meta_changed = true;
+                }
+                if meta_changed {
                     current.updated_at_ms = self.clock.now_ms();
                     self.write_meta(&current).await?;
                 }
@@ -1683,7 +1736,7 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
                     },
                     epoch: snapshot.epoch,
                     home_dir: self.base_dir.clone(),
-                    model: meta.model.clone(),
+                    model: snapshot_active_model.unwrap_or_else(|| meta.model.clone()),
                     created_at_ms: meta.created_at_ms,
                     updated_at_ms: now_ms,
                 };
@@ -1968,6 +2021,18 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
 
     pub async fn require_record(&self) -> CoreResult<UserAgentRecord> {
         Ok(self.inner.require_record().await?.to_user_agent_record())
+    }
+
+    pub async fn update_model(&self, model: ModelConfig) -> CoreResult<UserAgentRecord> {
+        Ok(self.inner.update_model(model).await?.to_user_agent_record())
+    }
+
+    pub async fn reconcile_model_from_session(&self) -> CoreResult<Option<UserAgentRecord>> {
+        Ok(self
+            .inner
+            .reconcile_model_from_session()
+            .await?
+            .map(|r| r.to_user_agent_record()))
     }
 
     pub async fn init_pinned(
@@ -3285,6 +3350,182 @@ mod tests {
             assert_eq!(preserved.epoch, 2);
             assert!(!preserved.enabled);
             assert_eq!(preserved.label, "Persistent User Agent");
+        });
+    }
+
+    #[test]
+    fn update_model_reconcile_and_backup_snapshot_keep_cos_model_in_sync() {
+        futures::executor::block_on(async {
+            let fs = Arc::new(FaultInjectingFs::default());
+            let store = make_store(fs.clone());
+            let init = store
+                .init_pinned("local", ModelConfig::new("gemini-4-neon"))
+                .await
+                .unwrap();
+            assert_eq!(init.epoch, 1);
+            assert_eq!(init.model.model, "gemini-4-neon");
+
+            // Preserve CosRecord-only fields (`enabled`) and `epoch` across `update_model`.
+            store.as_cos_store().set_enabled(false).await.unwrap();
+            let mut switched = ModelConfig::new("gpt-6.3-astra");
+            switched.thinking_level = epsilon_proto::ThinkingLevel::Max;
+            switched.persistent_mode = true;
+            let updated = store.update_model(switched.clone()).await.unwrap();
+            assert_eq!(
+                updated.epoch, 1,
+                "model switch must not bump placement epoch"
+            );
+            assert_eq!(updated.model, switched);
+
+            let cos_after = store.as_cos_store().status().await.unwrap().unwrap();
+            assert!(!cos_after.enabled, "CosRecord.enabled must be preserved");
+            assert_eq!(cos_after.model, switched);
+
+            // ScopeStore mirror also updated on disk.
+            let scope_store = ScopeStore::load(fs.as_ref(), &store.scope_store_path())
+                .await
+                .unwrap();
+            assert_eq!(
+                scope_store
+                    .get_agent(USER_AGENT_AGENT_ID)
+                    .expect("ua agent")
+                    .model,
+                switched
+            );
+            assert_eq!(
+                scope_store
+                    .get_scope(&ScopeId::from(USER_AGENT_SCOPE_ID))
+                    .expect("ua scope")
+                    .policy
+                    .default_model,
+                Some(switched.clone())
+            );
+
+            // Simulate drifted meta.json vs session.jsonl with a newer ModelChange.
+            let tree = store.load_session_tree().await.unwrap();
+            let head_id = tree.head_id().cloned();
+            let rollback = ModelConfig::new("gemini-4-neon");
+            store
+                .append_entry_fenced(
+                    1,
+                    SessionEntry {
+                        id: EntryId::from("ent-model-change-1"),
+                        parent_id: head_id,
+                        ts_ms: 9_000,
+                        kind: EntryKind::ModelChange {
+                            model: rollback.clone(),
+                        },
+                        idempotency_key: None,
+                    },
+                )
+                .await
+                .unwrap();
+            // Before reconcile, meta.json still holds `switched`.
+            assert_eq!(store.status().await.unwrap().unwrap().model, switched);
+            let reconciled = store
+                .reconcile_model_from_session()
+                .await
+                .unwrap()
+                .expect("reconciled record");
+            assert_eq!(reconciled.model, rollback);
+            assert_eq!(store.status().await.unwrap().unwrap().model, rollback);
+
+            // Backup snapshot with a ModelChange updates both cold-start and warm standby meta.json.
+            let peer_a = "11".repeat(32);
+            let signer_a = TestSigner(peer_a.clone());
+            let fs_home = Arc::new(FaultInjectingFs::default());
+            let home_store = make_store(fs_home.clone());
+            let home_rec = home_store
+                .init_pinned(peer_a.clone(), ModelConfig::new("gemini-4-neon"))
+                .await
+                .unwrap();
+            let home_tree = home_store.load_session_tree().await.unwrap();
+            let root_id = home_tree.head_id().cloned();
+            home_store
+                .append_entry_fenced(
+                    1,
+                    SessionEntry {
+                        id: EntryId::from("ent-mc-astra"),
+                        parent_id: root_id,
+                        ts_ms: 10_000,
+                        kind: EntryKind::ModelChange {
+                            model: switched.clone(),
+                        },
+                        idempotency_key: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let entries: Vec<SessionEntry> = {
+                let t = home_store.load_session_tree().await.unwrap();
+                t.entry_ids()
+                    .iter()
+                    .filter_map(|id| t.get(id).cloned())
+                    .collect()
+            };
+            let snap1 = sign_backup_snapshot(
+                home_rec.session_id.clone(),
+                PeerId::from(peer_a.clone()),
+                1,
+                entries,
+                10_001,
+                &signer_a,
+            )
+            .unwrap();
+
+            let fs_standby = Arc::new(FaultInjectingFs::default());
+            let mut standby = make_store(fs_standby);
+            standby
+                .apply_backup_snapshot(&snap1, &TestVerifier)
+                .await
+                .unwrap();
+            assert_eq!(
+                standby.status().await.unwrap().unwrap().model,
+                switched,
+                "cold standby must reflect latest ModelChange in snapshot"
+            );
+
+            // Warm standby update at same epoch with rollback ModelChange must also update meta.json.
+            home_store
+                .append_entry_fenced(
+                    1,
+                    SessionEntry {
+                        id: EntryId::from("ent-mc-rollback"),
+                        parent_id: Some(EntryId::from("ent-mc-astra")),
+                        ts_ms: 10_500,
+                        kind: EntryKind::ModelChange {
+                            model: rollback.clone(),
+                        },
+                        idempotency_key: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let entries2: Vec<SessionEntry> = {
+                let t = home_store.load_session_tree().await.unwrap();
+                t.entry_ids()
+                    .iter()
+                    .filter_map(|id| t.get(id).cloned())
+                    .collect()
+            };
+            let snap2 = sign_backup_snapshot(
+                home_rec.session_id,
+                PeerId::from(peer_a),
+                1,
+                entries2,
+                10_501,
+                &signer_a,
+            )
+            .unwrap();
+            standby
+                .apply_backup_snapshot(&snap2, &TestVerifier)
+                .await
+                .unwrap();
+            assert_eq!(
+                standby.status().await.unwrap().unwrap().model,
+                rollback,
+                "warm standby must reflect latest ModelChange in snapshot"
+            );
         });
     }
 }
