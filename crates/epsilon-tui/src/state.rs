@@ -94,8 +94,108 @@ pub struct SessionSummary {
     pub state: SessionState,
 }
 
+/// Wire representation of daemon `SessionSummary` embedded in `session.open` and
+/// `SnapshotCatchUp` payloads.
+#[derive(Debug, Clone, Deserialize)]
+struct DaemonSessionSummaryWire {
+    session_id: SessionId,
+    #[serde(default)]
+    project_key: String,
+    #[serde(default)]
+    workspace_path: String,
+    #[serde(default)]
+    title: Option<String>,
+    model: ModelConfig,
+    #[serde(default)]
+    state: SessionState,
+    #[serde(default)]
+    head_id: Option<EntryId>,
+    #[serde(default)]
+    swarm_id: Option<SwarmId>,
+    #[serde(default)]
+    agent_name: Option<String>,
+    #[serde(default)]
+    is_reflector: bool,
+    #[serde(default)]
+    direnv_mode: Option<epsilon_proto::DirenvMode>,
+    #[serde(default)]
+    created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum SessionSummaryWire {
+    Tui(Box<SessionSummary>),
+    Daemon(Box<DaemonSessionSummaryWire>),
+}
+
+impl SessionSummaryWire {
+    fn state(&self) -> SessionState {
+        match self {
+            Self::Tui(s) => s.state,
+            Self::Daemon(s) => s.state,
+        }
+    }
+
+    fn head_id(&self) -> Option<EntryId> {
+        match self {
+            Self::Tui(s) => s.meta.head_id.clone(),
+            Self::Daemon(s) => s.head_id.clone(),
+        }
+    }
+
+    fn model(&self) -> ModelConfig {
+        match self {
+            Self::Tui(s) => s.meta.model.clone(),
+            Self::Daemon(s) => s.model.clone(),
+        }
+    }
+
+    fn into_session_meta(self) -> SessionMeta {
+        match self {
+            Self::Tui(s) => s.meta,
+            Self::Daemon(s) => SessionMeta {
+                session_id: s.session_id,
+                project_key: s.project_key,
+                workspace_path: s.workspace_path,
+                title: s.title,
+                model: s.model,
+                created_at_ms: s.created_at_ms,
+                head_id: s.head_id,
+                swarm_id: s.swarm_id,
+                agent_name: s.agent_name,
+                is_reflector: s.is_reflector,
+                direnv_mode: s.direnv_mode,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SessionSnapshotWire {
+    #[serde(default)]
+    found: Option<bool>,
+    #[serde(default)]
+    meta: Option<SessionMeta>,
+    #[serde(default)]
+    session: Option<SessionSummaryWire>,
+    #[serde(default)]
+    state: Option<SessionState>,
+    #[serde(default)]
+    entries: Vec<SessionEntry>,
+    #[serde(default)]
+    tree_entries: Vec<SessionEntry>,
+    #[serde(default)]
+    running_tasks: Vec<TaskInfo>,
+    #[serde(default, alias = "latest_seq")]
+    last_seq: u64,
+    #[serde(default)]
+    prompt_templates: Vec<PromptTemplate>,
+}
+
 /// Session snapshot returned by `session.open` or `SnapshotCatchUp` (PR-05).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "SessionSnapshotWire")]
 pub struct SessionSnapshot {
     pub meta: SessionMeta,
     #[serde(default)]
@@ -108,10 +208,58 @@ pub struct SessionSnapshot {
     pub tree_entries: Vec<SessionEntry>,
     #[serde(default)]
     pub running_tasks: Vec<TaskInfo>,
-    #[serde(default)]
+    #[serde(default, alias = "latest_seq")]
     pub last_seq: u64,
     #[serde(default)]
     pub prompt_templates: Vec<PromptTemplate>,
+}
+
+impl TryFrom<SessionSnapshotWire> for SessionSnapshot {
+    type Error = String;
+
+    fn try_from(wire: SessionSnapshotWire) -> Result<Self, Self::Error> {
+        if wire.found == Some(false) {
+            return Err("session snapshot marked found=false".to_owned());
+        }
+        let state = wire
+            .session
+            .as_ref()
+            .map(SessionSummaryWire::state)
+            .or(wire.state)
+            .unwrap_or(SessionState::Idle);
+        let session_head = wire.session.as_ref().and_then(SessionSummaryWire::head_id);
+        let session_model = wire.session.as_ref().map(SessionSummaryWire::model);
+
+        let mut meta = if let Some(meta) = wire.meta {
+            meta
+        } else if let Some(root_meta) = wire.entries.iter().find_map(|entry| match &entry.kind {
+            EntryKind::SessionMeta(meta) => Some(meta.clone()),
+            _ => None,
+        }) {
+            root_meta
+        } else if let Some(summary) = wire.session {
+            summary.into_session_meta()
+        } else {
+            return Err("missing field `meta` or `session`".to_owned());
+        };
+
+        if let Some(head_id) = session_head {
+            meta.head_id = Some(head_id);
+        }
+        if let Some(model) = session_model {
+            meta.model = model;
+        }
+
+        Ok(Self {
+            meta,
+            state,
+            entries: wire.entries,
+            tree_entries: wire.tree_entries,
+            running_tasks: wire.running_tasks,
+            last_seq: wire.last_seq,
+            prompt_templates: wire.prompt_templates,
+        })
+    }
 }
 
 /// Swarm roster + board snapshot returned by `swarm.status` / `board.tail` or `SnapshotCatchUp`.
@@ -2540,6 +2688,10 @@ impl AppState {
             .unwrap_or_else(|| snapshot.entries.clone());
         self.rebuild_transcript_from_entries(&active_entries);
 
+        if matches!(snapshot.state, SessionState::Idle | SessionState::Waiting) {
+            self.finish_active_streaming_turn_if_open();
+        }
+
         if let Some(meta) = self.session_meta.clone() {
             self.ui_model.state_mut().hydrate_session(
                 meta,
@@ -2547,6 +2699,10 @@ impl AppState {
                 self.tree_entries.clone(),
                 snapshot.last_seq,
             );
+            if matches!(snapshot.state, SessionState::Idle | SessionState::Waiting) {
+                self.ui_model.state_mut().clear_active_turn_indicators();
+                self.ui_model.state_mut().session_state = snapshot.state;
+            }
             self.flush_ui_model_transcript_sync();
         }
         self.rebuild_tree_overlay_from_model();
@@ -3545,11 +3701,26 @@ impl AppState {
                 }
                 self.sync_artifacts_from_sources();
             }
+            DaemonEvent::TurnRetryScheduled {
+                session_id,
+                clear_partial_draft,
+                ..
+            } => {
+                if clear_partial_draft
+                    && self.matches_or_adopts_session(&session_id)
+                    && let Some(idx) = self
+                        .active_streaming_turn_index
+                        .or(self.pending_unreconciled_turn_index)
+                    && let Some(TranscriptItem::AssistantTurn(turn)) = self.transcript.get_mut(idx)
+                {
+                    turn.text.clear();
+                    turn.thought = None;
+                }
+            }
             DaemonEvent::AgentHealthUpdated { .. }
             | DaemonEvent::ForensicCaptured { .. }
             | DaemonEvent::SubprocessStuckDetected { .. }
             | DaemonEvent::StuckRecoveryStageChanged { .. }
-            | DaemonEvent::TurnRetryScheduled { .. }
             | DaemonEvent::Unknown { .. } => {}
         }
 

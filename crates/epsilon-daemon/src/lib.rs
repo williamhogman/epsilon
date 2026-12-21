@@ -70,8 +70,8 @@ pub use pairing_service::{PairV3JoinResult, execute_pair_v3_join, verify_pair_v3
 pub use provider::{
     DEFAULT_OPENAI_FALLBACK_MODEL, ENV_EPSILON_DEFAULT_MODEL, ENV_EPSILON_MODEL, EnvOverlay,
     ModelProvider, MultiProviderEnvInit, MultiProviderModelClient, ProviderReadiness,
-    ProviderRuntimeState, ReloadableModelClient, normalize_openai_model_id, provider_for_model,
-    resolve_provider_readiness,
+    ProviderRuntimeState, ReloadableModelClient, WatchdogModelClient, normalize_openai_model_id,
+    provider_for_model, resolve_provider_readiness,
 };
 pub use rendezvous_service::{
     DEFAULT_CONTACT_CARD_TTL_MS, DEFAULT_CONTACT_KEEPALIVE_INTERVAL_MS,
@@ -89,7 +89,8 @@ pub use state::{
     DEFAULT_SCHEDULER_TICK_MS, DEFAULT_SHUTDOWN_DRAIN_BUDGET_MS, DRAIN_REVIVE_FILENAME,
     DaemonConfig, DaemonState, DrainController, DrainEvictionSummary, DrainReviveEntry,
     DrainReviveManifest, DrainReviveWork, MAX_GEMINI_FILE_UPLOAD_BYTES, ScopeSyncReviveOutcome,
-    SessionSummary, error_codes, map_core_err, mesh_rpc_error, project_key_for_workspace,
+    SessionSummary, error_codes, is_transient_model_error, map_core_err, mesh_rpc_error,
+    project_key_for_workspace,
 };
 pub use transfer::{
     DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_CHUNK_BYTES, DEFAULT_TRANSFER_IDLE_TIMEOUT_MS,

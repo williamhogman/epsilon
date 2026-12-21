@@ -1187,6 +1187,22 @@ async fn loopback_persistent_mode_stream_turn_emits_canonical_event_sequence() {
         events.push(item.expect("event"));
     }
 
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: epsilon_proto::StreamWatchdogPhase::PersistentPolling,
+                is_comment_only: false,
+                ..
+            }
+        )),
+        "expected PersistentPolling StreamProgress while polling background response, got: {events:?}"
+    );
+    let semantic_events: Vec<_> = events
+        .into_iter()
+        .filter(|ev| !matches!(ev, ModelStreamEvent::StreamProgress { .. }))
+        .collect();
+
     let expected_usage = TokenUsage {
         prompt_tokens: 2000,
         cached_tokens: 800,
@@ -1195,7 +1211,7 @@ async fn loopback_persistent_mode_stream_turn_emits_canonical_event_sequence() {
         total_tokens: 2600,
     };
     assert_eq!(
-        events,
+        semantic_events,
         vec![
             ModelStreamEvent::ThoughtDelta {
                 text: "Long horizon plan.".to_owned(),
