@@ -125,6 +125,8 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
             slug: ProjectSlug::from("zeta"),
             title: "Zeta Service".to_owned(),
             repo_path: "/repos/zeta".to_owned(),
+            kind: epsilon_proto::ProjectKind::Repo,
+            area_uuid: None,
             canonical_git_remote: None,
             default_model: Some(ModelConfig::new("gemini-4-neon")),
             token_budget: Some(TokenBudget {
@@ -134,9 +136,11 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
                 ..TokenBudget::default()
             }),
             mcp_config_path: Some("/repos/zeta/mcp.json".to_owned()),
+            inherit_global_mcp: None,
             skills_paths: vec!["/repos/zeta/skills".to_owned()],
             reflection_policy: None,
             direnv_mode: None,
+            cos: None,
         })
         .await
         .expect("create zeta");
@@ -148,13 +152,17 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
             slug: ProjectSlug::from("zeta"),
             title: "Dup".to_owned(),
             repo_path: "/repos/zeta".to_owned(),
+            kind: epsilon_proto::ProjectKind::Repo,
+            area_uuid: None,
             canonical_git_remote: None,
             default_model: None,
             token_budget: None,
             mcp_config_path: None,
+            inherit_global_mcp: None,
             skills_paths: Vec::new(),
             reflection_policy: None,
             direnv_mode: None,
+            cos: None,
         })
         .await;
     assert!(matches!(dup, Err(CoreError::InvalidState(_))));
@@ -165,13 +173,17 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
             slug: ProjectSlug::from("alpha"),
             title: "Alpha Core".to_owned(),
             repo_path: "/repos/alpha".to_owned(),
+            kind: epsilon_proto::ProjectKind::Repo,
+            area_uuid: None,
             canonical_git_remote: None,
             default_model: None,
             token_budget: None,
             mcp_config_path: None,
+            inherit_global_mcp: None,
             skills_paths: Vec::new(),
             reflection_policy: None,
             direnv_mode: None,
+            cos: None,
         })
         .await
         .expect("create alpha");

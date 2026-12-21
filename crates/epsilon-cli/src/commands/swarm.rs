@@ -1477,6 +1477,7 @@ pub(super) async fn run_project_command(
                         slug,
                         matched_peers,
                         canonical_remote,
+                        ..
                     } => {
                         let peers: Vec<&str> = matched_peers.iter().map(|p| p.as_str()).collect();
                         println!(

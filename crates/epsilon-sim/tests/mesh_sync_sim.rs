@@ -585,13 +585,17 @@ async fn cross_node_project_slug_auto_links_normalized_remotes_and_blocks_collis
             slug: ProjectSlug::from("app"),
             title: "Main App".to_owned(),
             repo_path: "/repos/app".to_owned(),
+            kind: epsilon_proto::ProjectKind::Repo,
+            area_uuid: None,
             canonical_git_remote: Some("git@example.com:Org/App.git".to_owned()),
             default_model: None,
             token_budget: None,
             mcp_config_path: None,
+            inherit_global_mcp: None,
             skills_paths: Vec::new(),
             reflection_policy: None,
             direnv_mode: None,
+            cos: None,
         })
         .await
         .expect("create project with ssh remote");
@@ -607,13 +611,17 @@ async fn cross_node_project_slug_auto_links_normalized_remotes_and_blocks_collis
                 slug: ProjectSlug::from("bad-remote"),
                 title: "Bad".to_owned(),
                 repo_path: "/repos/bad".to_owned(),
+                kind: epsilon_proto::ProjectKind::Repo,
+                area_uuid: None,
                 canonical_git_remote: Some("https://example.com/org/../escape.git".to_owned()),
                 default_model: None,
                 token_budget: None,
                 mcp_config_path: None,
+                inherit_global_mcp: None,
                 skills_paths: Vec::new(),
                 reflection_policy: None,
                 direnv_mode: None,
+                cos: None,
             })
             .await
             .is_err()
@@ -625,6 +633,7 @@ async fn cross_node_project_slug_auto_links_normalized_remotes_and_blocks_collis
         slug: rec.slug.clone(),
         title: rec.title.clone(),
         canonical_git_remote: rec.canonical_git_remote.clone(),
+        area_uuid: None,
     }];
 
     // Same repo via HTTPS trailing slash auto-links to `app`!
@@ -645,6 +654,7 @@ async fn cross_node_project_slug_auto_links_normalized_remotes_and_blocks_collis
             slug: ProjectSlug::from("app"),
             matched_peers: vec![peer_dev.clone()],
             canonical_remote: "example.com/org/app".to_owned(),
+            area_uuid: None,
         }
     );
 

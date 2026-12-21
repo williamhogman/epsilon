@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bus::PeerId;
-use crate::project::{ProjectRecord, ProjectSlug};
+use crate::project::{CosBoundaryPolicy, ProjectRecord, ProjectSlug, ReplicationScope};
+use crate::scope::ScopeId;
+use crate::session::SessionId;
 use crate::swarm::{SwarmId, SwarmRoster};
 
 /// Current wire schema version for [`MeshInviteToken`].
@@ -695,6 +697,24 @@ pub enum DaemonRpcMethod {
     UserAgentBackupExport,
     #[serde(rename = "user_agent.backup.apply")]
     UserAgentBackupApply,
+    #[serde(rename = "cos.list")]
+    CosList,
+    #[serde(rename = "cos.enable")]
+    CosEnable,
+    #[serde(rename = "cos.disable")]
+    CosDisable,
+    #[serde(rename = "cos.status")]
+    CosStatus,
+    #[serde(rename = "cos.prompt")]
+    CosPrompt,
+    #[serde(rename = "cos.migrate")]
+    CosMigrate,
+    #[serde(rename = "cos.fence")]
+    CosFence,
+    #[serde(rename = "cos.backup.export")]
+    CosBackupExport,
+    #[serde(rename = "cos.backup.apply")]
+    CosBackupApply,
     #[serde(rename = "inbox.approve")]
     InboxApprove,
     #[serde(rename = "inbox.approve_signed")]
@@ -1007,6 +1027,15 @@ impl DaemonRpcMethod {
         Self::UserAgentFence,
         Self::UserAgentBackupExport,
         Self::UserAgentBackupApply,
+        Self::CosList,
+        Self::CosEnable,
+        Self::CosDisable,
+        Self::CosStatus,
+        Self::CosPrompt,
+        Self::CosMigrate,
+        Self::CosFence,
+        Self::CosBackupExport,
+        Self::CosBackupApply,
         Self::InboxApprove,
         Self::InboxApproveSigned,
         Self::InboxDeny,
@@ -1189,6 +1218,15 @@ impl DaemonRpcMethod {
             Self::UserAgentFence => "user_agent.fence",
             Self::UserAgentBackupExport => "user_agent.backup.export",
             Self::UserAgentBackupApply => "user_agent.backup.apply",
+            Self::CosList => "cos.list",
+            Self::CosEnable => "cos.enable",
+            Self::CosDisable => "cos.disable",
+            Self::CosStatus => "cos.status",
+            Self::CosPrompt => "cos.prompt",
+            Self::CosMigrate => "cos.migrate",
+            Self::CosFence => "cos.fence",
+            Self::CosBackupExport => "cos.backup.export",
+            Self::CosBackupApply => "cos.backup.apply",
             Self::InboxApprove => "inbox.approve",
             Self::InboxApproveSigned => "inbox.approve_signed",
             Self::InboxDeny => "inbox.deny",
@@ -1372,6 +1410,15 @@ impl DaemonRpcMethod {
             "user_agent.fence" => Some(Self::UserAgentFence),
             "user_agent.backup.export" => Some(Self::UserAgentBackupExport),
             "user_agent.backup.apply" => Some(Self::UserAgentBackupApply),
+            "cos.list" => Some(Self::CosList),
+            "cos.enable" => Some(Self::CosEnable),
+            "cos.disable" => Some(Self::CosDisable),
+            "cos.status" => Some(Self::CosStatus),
+            "cos.prompt" => Some(Self::CosPrompt),
+            "cos.migrate" => Some(Self::CosMigrate),
+            "cos.fence" => Some(Self::CosFence),
+            "cos.backup.export" => Some(Self::CosBackupExport),
+            "cos.backup.apply" => Some(Self::CosBackupApply),
             "inbox.approve" => Some(Self::InboxApprove),
             "inbox.approve_signed" => Some(Self::InboxApproveSigned),
             "inbox.deny" => Some(Self::InboxDeny),
@@ -1555,6 +1602,15 @@ impl DaemonRpcMethod {
             | Self::UserAgentFence
             | Self::UserAgentBackupExport
             | Self::UserAgentBackupApply
+            | Self::CosList
+            | Self::CosEnable
+            | Self::CosDisable
+            | Self::CosStatus
+            | Self::CosPrompt
+            | Self::CosMigrate
+            | Self::CosFence
+            | Self::CosBackupExport
+            | Self::CosBackupApply
             | Self::InboxApprove
             | Self::InboxApproveSigned
             | Self::InboxDeny
@@ -1895,6 +1951,30 @@ impl SignedPeerEndpointRecord {
     }
 }
 
+fn default_cos_summary_enabled() -> bool {
+    true
+}
+
+/// Summary of a Chief of Staff instance projected onto a [`GatewayNodeSnapshot`]
+/// (strictly redacted from non-`OwnerDevice` peers per `SEC-11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CosSummary {
+    pub cos_id: ScopeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectSlug>,
+    pub label: String,
+    #[serde(default)]
+    pub boundary: CosBoundaryPolicy,
+    #[serde(default)]
+    pub replication_scope: ReplicationScope,
+    #[serde(default = "default_cos_summary_enabled")]
+    pub enabled: bool,
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_node: Option<PeerId>,
+    pub epoch: u64,
+}
+
 /// Mesh Gateway snapshot for one node (local or paired peer) (`[D71]`, ADR 0019, ADR 0024).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GatewayNodeSnapshot {
@@ -1911,6 +1991,8 @@ pub struct GatewayNodeSnapshot {
     pub swarms: Vec<SwarmRoster>,
     #[serde(default)]
     pub sessions: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cos_agents: Vec<CosSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refreshed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2186,7 +2268,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 171);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 180);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -2215,11 +2297,32 @@ mod tests {
         }
 
         assert_eq!(counts[&RpcAccessClass::LocalOnly], 33);
-        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 46);
+        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 55);
         assert_eq!(counts[&RpcAccessClass::ProjectMutate], 44);
         assert_eq!(counts[&RpcAccessClass::ScopedRead], 34);
         assert_eq!(counts[&RpcAccessClass::NodeRead], 13);
         assert_eq!(counts[&RpcAccessClass::EventStream], 1);
+
+        // SEC-11: Every `cos.*` RPC MUST be strictly `OwnerAdmin` and NEVER in `ReadOnlyProxyMethod`.
+        for cos_method in [
+            DaemonRpcMethod::CosList,
+            DaemonRpcMethod::CosEnable,
+            DaemonRpcMethod::CosDisable,
+            DaemonRpcMethod::CosStatus,
+            DaemonRpcMethod::CosPrompt,
+            DaemonRpcMethod::CosMigrate,
+            DaemonRpcMethod::CosFence,
+            DaemonRpcMethod::CosBackupExport,
+            DaemonRpcMethod::CosBackupApply,
+        ] {
+            assert_eq!(cos_method.access_class(), RpcAccessClass::OwnerAdmin);
+            assert!(
+                ReadOnlyProxyMethod::from_method_name(cos_method.as_method_name()).is_none(),
+                "SEC-11 violation: '{}' must never be a ReadOnlyProxyMethod",
+                cos_method
+            );
+        }
+        assert_eq!(ReadOnlyProxyMethod::ALL.len(), 28);
 
         // Every ReadOnlyProxyMethod must exist in DaemonRpcMethod and be non-mutating.
         for &ro in ReadOnlyProxyMethod::ALL {

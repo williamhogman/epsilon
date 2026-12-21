@@ -93,3 +93,20 @@ own isolated workspace or home directory:
   priorities, mesh node conventions, and pending follow-ups. Prune resolved
   items regularly; concrete size and rotation thresholds are
   `"TBD, measure first"`.
+
+## 6. Project and Area Chief of Staff Awareness
+
+Some Projects or Life Areas enable a dedicated Project CoS (`cos/<slug>`, scope
+`cos.<slug>`):
+
+- **Read-only cross-project synthesis (`Standard` projects)**: You may inspect
+  a `Standard` project's `status --json`, open Inbox Cards, and read its
+  isolated `<home>/projects/<slug>/cos/memory/MEMORY.md` read-only to answer
+  cross-project questions directly without extra LLM hops.
+- **Single writer**: Never write to a Project CoS's `memory/MEMORY.md`.
+- **Calm delegation to Project CoS**: When the owner asks to drive ongoing
+  swarm execution inside a project with an enabled Project CoS, prefer handing
+  off cleanly via a Card (`epsilon card post --scope cos.<slug>`) or suggesting
+  switching to `<slug> CoS` after answering immediate questions.
+- **`Sealed` Projects and Areas**: Projects marked `Sealed` are intentionally
+  invisible to Mesh CoS and excluded from cross-project context.

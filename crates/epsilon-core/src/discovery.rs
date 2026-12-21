@@ -29,9 +29,13 @@ pub const MAX_SKILL_FRONTMATTER_BYTES: usize = 4 * 1024;
 /// (`PR-08`, proposed / TBD, measure first).
 pub const DEFAULT_MAX_MEMORY_MD_BYTES: usize = 32 * 1024;
 
+/// Byte cap for shared read-only `~/.epsilon/owner-context.md` injected into CoS prompts (`PR-08`).
+pub const MAX_OWNER_CONTEXT_MD_BYTES: usize = 2 * 1024;
+
 /// Built-in skill names that untrusted repo-local `.epsilon/skills` must never shadow (`PR-08`).
 pub const RESERVED_BUILTIN_SKILL_NAMES: &[&str] = &[
     "chief-of-staff",
+    "project-cos",
     "self-reflect",
     "self-upgrade",
     "vm-bootstrap",
@@ -62,6 +66,10 @@ pub struct BuiltinSkill {
 /// runtime prompt (`[D83]`, ADR 0006, ADR 0021).
 const BUILTIN_CHIEF_OF_STAFF_RAW: &str = include_str!("../../../skills/chief-of-staff/SKILL.md");
 
+/// Real Project / Life Area Chief of Staff skill embedded directly from
+/// `skills/project-cos/SKILL.md` (`[D83]`, ADR 0006, ADR 0021).
+const BUILTIN_PROJECT_COS_RAW: &str = include_str!("../../../skills/project-cos/SKILL.md");
+
 const BUILTIN_SELF_REFLECT_PROMPT: &str = "You are the self-reflection auditor for epsilon (`builtin:self-reflect`).\n\
 \n\
 ## Operating Rules\n\
@@ -89,12 +97,17 @@ fn strip_leading_yaml_frontmatter(raw: &'static str) -> &'static str {
     trimmed.trim()
 }
 
-static BUILTIN_SKILLS: LazyLock<[BuiltinSkill; 2]> = LazyLock::new(|| {
+static BUILTIN_SKILLS: LazyLock<[BuiltinSkill; 3]> = LazyLock::new(|| {
     [
         BuiltinSkill {
             name: "chief-of-staff",
             description: "Personal Chief of Staff meta-agent that inspects cross-project and cross-node state, synthesizes concise briefings, ideates before dispatching work, and coordinates with swarm coordinators using honest delegated provenance.",
             prompt_text: strip_leading_yaml_frontmatter(BUILTIN_CHIEF_OF_STAFF_RAW),
+        },
+        BuiltinSkill {
+            name: "project-cos",
+            description: "Project or Life Area Chief of Staff meta-agent operating strictly within its owning Project or Area boundary with honest delegated provenance and isolated plain-Markdown memory.",
+            prompt_text: strip_leading_yaml_frontmatter(BUILTIN_PROJECT_COS_RAW),
         },
         BuiltinSkill {
             name: "self-reflect",
@@ -721,19 +734,27 @@ pub fn format_boot_skills_prompt(snapshots: &[BootSkillSnapshot]) -> String {
     out
 }
 
-/// Bound a `memory/MEMORY.md` UTF-8 string to `max_bytes` safely on a Unicode scalar boundary,
-/// appending a clear truncation notice when capped (`PR-08`).
-fn bound_memory_markdown(raw: &str, max_bytes: usize) -> Option<String> {
+fn bound_labeled_markdown(raw: &str, max_bytes: usize, label: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || max_bytes == 0 {
         return None;
     }
     if trimmed.len() <= max_bytes {
         return Some(trimmed.to_owned());
     }
-    let notice = format!(
-        "\n\n[memory/MEMORY.md truncated at {max_bytes} bytes; inspect full file via `bash`]"
-    );
+    let notice =
+        format!("\n\n[{label} truncated at {max_bytes} bytes; inspect full file via `bash`]");
+    if notice.len() >= max_bytes {
+        let mut end = 0usize;
+        for (idx, ch) in trimmed.char_indices() {
+            let next_end = idx + ch.len_utf8();
+            if next_end > max_bytes {
+                break;
+            }
+            end = next_end;
+        }
+        return Some(trimmed[..end].trim_end().to_owned());
+    }
     let prefix_budget = max_bytes.saturating_sub(notice.len());
     let mut end = 0usize;
     for (idx, ch) in trimmed.char_indices() {
@@ -748,24 +769,69 @@ fn bound_memory_markdown(raw: &str, max_bytes: usize) -> Option<String> {
     Some(bounded)
 }
 
+/// Bound a `memory/MEMORY.md` UTF-8 string to `max_bytes` safely on a Unicode scalar boundary,
+/// appending a clear truncation notice when capped (`PR-08`).
+pub fn bound_memory_markdown(raw: &str, max_bytes: usize) -> Option<String> {
+    bound_labeled_markdown(raw, max_bytes, "memory/MEMORY.md")
+}
+
+/// Bound a shared read-only `owner-context.md` UTF-8 string to [`MAX_OWNER_CONTEXT_MD_BYTES`]
+/// (2 KiB) safely on a Unicode scalar boundary (`PR-08`).
+pub fn bound_owner_context_markdown(raw: &str) -> Option<String> {
+    bound_labeled_markdown(raw, MAX_OWNER_CONTEXT_MD_BYTES, "owner-context.md")
+}
+
+async fn read_validated_utf8_markdown<F: WorkspaceFs + ?Sized>(
+    fs: &F,
+    path: &str,
+    label: &str,
+) -> CoreResult<Option<String>> {
+    if !fs.exists(path).await? {
+        return Ok(None);
+    }
+    let bytes = fs.read_bytes(path).await?;
+    if bytes.contains(&0) {
+        return Err(CoreError::InvalidEntry(format!(
+            "{label} file '{path}' must not contain NUL bytes"
+        )));
+    }
+    let raw = String::from_utf8(bytes).map_err(|err| {
+        CoreError::InvalidEntry(format!("{label} file '{path}' invalid UTF-8: {err}"))
+    })?;
+    Ok(Some(raw))
+}
+
+/// Read and deterministically bound `<base_dir>/memory/MEMORY.md` (`DEFAULT_MAX_MEMORY_MD_BYTES`),
+/// failing closed on NUL bytes or invalid UTF-8 (`PR-08`).
+pub async fn read_bounded_memory_markdown<F: WorkspaceFs + ?Sized>(
+    fs: &F,
+    base_dir: &str,
+) -> CoreResult<Option<String>> {
+    let path = join_posix_path(base_dir, "memory/MEMORY.md");
+    let Some(raw) = read_validated_utf8_markdown(fs, &path, "memory").await? else {
+        return Ok(None);
+    };
+    Ok(bound_memory_markdown(&raw, DEFAULT_MAX_MEMORY_MD_BYTES))
+}
+
+/// Read and deterministically bound `<home_dir>/owner-context.md` (`MAX_OWNER_CONTEXT_MD_BYTES`
+/// = 2 KiB), failing closed on NUL bytes or invalid UTF-8 (`PR-08`).
+pub async fn read_bounded_owner_context_markdown<F: WorkspaceFs + ?Sized>(
+    fs: &F,
+    home_dir: &str,
+) -> CoreResult<Option<String>> {
+    let path = join_posix_path(home_dir, "owner-context.md");
+    let Some(raw) = read_validated_utf8_markdown(fs, &path, "owner-context").await? else {
+        return Ok(None);
+    };
+    Ok(bound_owner_context_markdown(&raw))
+}
+
 async fn discover_memory_markdown(
     fs: &dyn WorkspaceFs,
     config: &DiscoveryConfig,
 ) -> CoreResult<Option<String>> {
-    let path = join_posix_path(&config.workspace_root, "memory/MEMORY.md");
-    if !fs.exists(&path).await? {
-        return Ok(None);
-    }
-    let bytes = fs.read_bytes(&path).await?;
-    if bytes.contains(&0) {
-        return Err(CoreError::InvalidEntry(format!(
-            "memory file '{path}' must not contain NUL bytes"
-        )));
-    }
-    let raw = String::from_utf8(bytes).map_err(|err| {
-        CoreError::InvalidEntry(format!("memory file '{path}' invalid UTF-8: {err}"))
-    })?;
-    Ok(bound_memory_markdown(&raw, DEFAULT_MAX_MEMORY_MD_BYTES))
+    read_bounded_memory_markdown(fs, &config.workspace_root).await
 }
 
 fn strip_quotes(val: &str) -> &str {
@@ -1513,6 +1579,65 @@ mod tests {
                 .contains("--from chief-of-staff --delegated-by user")
         );
         assert!(skill.prompt_text.contains("memory/MEMORY.md"));
+        assert!(
+            skill
+                .prompt_text
+                .contains("## 6. Project and Area Chief of Staff Awareness")
+        );
         assert!(skill.prompt_text.len() <= MAX_SKILL_BODY_BYTES);
+    }
+
+    #[test]
+    fn builtin_project_cos_embeds_real_skill_md_and_owner_context_bounds_to_2kib() {
+        let skill = get_builtin_skill("project-cos").expect("builtin project-cos");
+        assert!(
+            !skill.prompt_text.starts_with("---"),
+            "YAML frontmatter must be stripped from runtime prompt"
+        );
+        assert!(
+            skill
+                .prompt_text
+                .contains("# Project / Area Chief of Staff Meta-Agent")
+        );
+        assert!(
+            skill
+                .prompt_text
+                .contains("--from cos/<slug> --delegated-by user")
+        );
+        assert!(skill.prompt_text.contains("CardKind::Approval"));
+        assert!(skill.prompt_text.contains("0 active swarms"));
+        assert!(skill.prompt_text.contains("memory/MEMORY.md"));
+        assert!(skill.prompt_text.len() <= MAX_SKILL_BODY_BYTES);
+        assert!(RESERVED_BUILTIN_SKILL_NAMES.contains(&"project-cos"));
+
+        // Owner context bounding enforces strict <= 2 KiB cap on multibyte UTF-8 scalar boundaries.
+        let huge_ctx = "🧭".repeat(MAX_OWNER_CONTEXT_MD_BYTES);
+        let bounded = bound_owner_context_markdown(&huge_ctx).expect("bounded owner context");
+        assert!(
+            bounded.len() <= MAX_OWNER_CONTEXT_MD_BYTES,
+            "bounded owner-context.md ({} bytes) exceeded {MAX_OWNER_CONTEXT_MD_BYTES}",
+            bounded.len()
+        );
+        assert!(bounded.contains("owner-context.md truncated"));
+
+        // File reader fails closed on NUL bytes.
+        futures::executor::block_on(async {
+            let fs = MemoryFs::default();
+            fs.insert("/home/u/.epsilon/owner-context.md", "ok\0nul");
+            assert!(
+                read_bounded_owner_context_markdown(&fs, "/home/u/.epsilon")
+                    .await
+                    .is_err()
+            );
+            fs.insert(
+                "/home/u/.epsilon/owner-context.md",
+                "Timezone: Europe/Stockholm",
+            );
+            let loaded = read_bounded_owner_context_markdown(&fs, "/home/u/.epsilon")
+                .await
+                .expect("read owner-context")
+                .expect("present");
+            assert_eq!(loaded, "Timezone: Europe/Stockholm");
+        });
     }
 }

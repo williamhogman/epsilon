@@ -664,6 +664,7 @@ async fn cross_node_project_resolve_slug_and_user_agent_backup_and_epoch_fence_r
             slug: "app".into(),
             matched_peers: vec![peer_a.clone()],
             canonical_remote: "example.com/org/app".to_owned(),
+            area_uuid: None,
         }
     );
 

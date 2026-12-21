@@ -10,9 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use epsilon_proto::{
-    AgentKind, AgentRecord, AgentTreeNode, BootSkillSnapshot, CausalProvenance, ReflectionPolicy,
-    ScopeId, ScopeKind, ScopeNode, ScopePolicy, SessionId, SkillNamespace, SkillRef, SwarmId,
-    WorkspaceMode,
+    AgentKind, AgentRecord, AgentTreeNode, BootSkillSnapshot, CausalProvenance, MESH_COS_SCOPE_ID,
+    ProjectSlug, ReflectionPolicy, ScopeId, ScopeKind, ScopeNode, ScopePolicy, SessionId,
+    SkillNamespace, SkillRef, SwarmId, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,8 +24,42 @@ use crate::swarm::COORDINATOR_NAME;
 /// Canonical root `ScopeId` for the local Personal Mesh (`OPP-03`, ADR 0021).
 pub const DEFAULT_MESH_SCOPE_ID: &str = "mesh";
 
+/// Reserved `ScopeId` prefix for Project/Area Chief of Staff scopes (`cos.<slug>`).
+pub const PROJECT_COS_SCOPE_PREFIX: &str = "cos.";
+
+/// Reserved `agent_id` prefix for Project/Area Chief of Staff agents (`cos/<slug>`).
+pub const PROJECT_COS_AGENT_PREFIX: &str = "cos/";
+
 /// Default maximum causal wake-up depth before failing closed (`PR-08`, proposed / TBD, measure first).
 pub const DEFAULT_MAX_WAKE_DEPTH: u32 = 4;
+
+/// Construct the canonical `ScopeId("cos.<slug>")` for a Project/Area CoS, failing closed on
+/// invalid [`ProjectSlug`] (`PR-08`).
+pub fn project_cos_scope_id(slug: &ProjectSlug) -> CoreResult<ScopeId> {
+    ProjectSlug::parse(slug.as_str()).map_err(CoreError::InvalidEntry)?;
+    ScopeId::new(format!("{PROJECT_COS_SCOPE_PREFIX}{}", slug.as_str()))
+        .map_err(CoreError::InvalidEntry)
+}
+
+/// Construct the canonical `agent_id` (`"cos/<slug>"`) for a Project/Area CoS, failing closed on
+/// invalid [`ProjectSlug`] (`PR-08`).
+pub fn project_cos_agent_id(slug: &ProjectSlug) -> CoreResult<String> {
+    ProjectSlug::parse(slug.as_str()).map_err(CoreError::InvalidEntry)?;
+    Ok(format!("{PROJECT_COS_AGENT_PREFIX}{}", slug.as_str()))
+}
+
+/// Parse a `cos.<slug>` [`ScopeId`] back into its validated [`ProjectSlug`], returning `None` if
+/// `scope_id` is not a valid Project/Area CoS scope identifier.
+pub fn parse_project_cos_scope_id(scope_id: &ScopeId) -> Option<ProjectSlug> {
+    let rest = scope_id.as_str().strip_prefix(PROJECT_COS_SCOPE_PREFIX)?;
+    ProjectSlug::parse(rest).ok()
+}
+
+/// Return `true` iff `scope_id` identifies a Chief of Staff scope (`"user-agent"` or a valid
+/// `"cos.<slug>"`).
+pub fn is_cos_scope_id(scope_id: &ScopeId) -> bool {
+    scope_id.as_str() == MESH_COS_SCOPE_ID || parse_project_cos_scope_id(scope_id).is_some()
+}
 
 /// Scope-derived authorization capability replacing hardcoded agent-name whitelists (`OPP-03`,
 /// `PR-08`, ADR 0021).
@@ -273,6 +307,53 @@ impl ScopeStore {
                 "scope '{}' label must not be empty",
                 node.scope_id
             )));
+        }
+
+        // Reserve the `cos.*` namespace strictly for persistent `ScopeKind::Agent` CoS nodes
+        // directly parented under their matching `ScopeKind::Project` (`PR-08`).
+        if node.scope_id.as_str().starts_with(PROJECT_COS_SCOPE_PREFIX) {
+            let slug = parse_project_cos_scope_id(&node.scope_id).ok_or_else(|| {
+                CoreError::InvalidEntry(format!(
+                    "reserved 'cos.*' scope_id '{}' must match 'cos.<valid-project-slug>'",
+                    node.scope_id
+                ))
+            })?;
+            if node.kind != ScopeKind::Agent {
+                return Err(CoreError::InvalidState(format!(
+                    "reserved 'cos.*' scope '{}' must have kind 'agent', found '{}'",
+                    node.scope_id, node.kind
+                )));
+            }
+            if node.policy.persistent != Some(true) {
+                return Err(CoreError::InvalidState(format!(
+                    "reserved 'cos.*' scope '{}' must have policy.persistent = true",
+                    node.scope_id
+                )));
+            }
+            let Some(ref parent_id) = node.parent_id else {
+                return Err(CoreError::InvalidState(format!(
+                    "reserved 'cos.*' scope '{}' must be parented under Project scope '{}'",
+                    node.scope_id, slug
+                )));
+            };
+            if parent_id.as_str() != slug.as_str() {
+                return Err(CoreError::InvalidState(format!(
+                    "reserved 'cos.*' scope '{}' must be parented under matching Project scope '{}', not '{}'",
+                    node.scope_id, slug, parent_id
+                )));
+            }
+            let parent = self.scopes.get(parent_id).ok_or_else(|| {
+                CoreError::NotFound(format!(
+                    "parent Project scope '{parent_id}' not found for reserved CoS scope '{}'",
+                    node.scope_id
+                ))
+            })?;
+            if parent.kind != ScopeKind::Project {
+                return Err(CoreError::InvalidState(format!(
+                    "reserved 'cos.*' scope '{}' parent '{}' must have kind 'project', found '{}'",
+                    node.scope_id, parent_id, parent.kind
+                )));
+            }
         }
 
         if let Some(ref parent_id) = node.parent_id {
@@ -1402,5 +1483,166 @@ mod tests {
             assert_eq!(loaded, store);
             assert_eq!(loaded.build_agent_tree(None).len(), 1);
         });
+    }
+
+    #[test]
+    fn reserved_project_cos_namespace_enforces_ancestry_kind_persistence_and_capabilities() {
+        let slug = ProjectSlug::parse("lovable").unwrap();
+        let cos_scope = project_cos_scope_id(&slug).expect("cos scope");
+        assert_eq!(cos_scope.as_str(), "cos.lovable");
+        assert_eq!(project_cos_agent_id(&slug).unwrap(), "cos/lovable");
+        assert_eq!(parse_project_cos_scope_id(&cos_scope), Some(slug.clone()));
+        assert!(is_cos_scope_id(&cos_scope));
+        assert!(is_cos_scope_id(&ScopeId::from("user-agent")));
+        assert!(!is_cos_scope_id(&ScopeId::from("lovable")));
+        assert!(project_cos_scope_id(&ProjectSlug::from("../evil")).is_err());
+
+        let mut store = ScopeStore::new();
+        store.ensure_mesh_root(10);
+        store
+            .upsert_scope(ScopeNode {
+                scope_id: ScopeId::from("lovable"),
+                parent_id: Some(ScopeId::from(DEFAULT_MESH_SCOPE_ID)),
+                kind: ScopeKind::Project,
+                label: "Lovable".to_owned(),
+                policy: ScopePolicy::default(),
+                workspace_mode: WorkspaceMode::Inherit,
+                pinned_node: None,
+                created_at_ms: 20,
+            })
+            .unwrap();
+        store
+            .upsert_scope(ScopeNode {
+                scope_id: ScopeId::from("other"),
+                parent_id: Some(ScopeId::from(DEFAULT_MESH_SCOPE_ID)),
+                kind: ScopeKind::Project,
+                label: "Other".to_owned(),
+                policy: ScopePolicy::default(),
+                workspace_mode: WorkspaceMode::Inherit,
+                pinned_node: None,
+                created_at_ms: 20,
+            })
+            .unwrap();
+
+        // Valid persistent Project CoS under matching Project succeeds.
+        store
+            .upsert_scope(ScopeNode {
+                scope_id: cos_scope.clone(),
+                parent_id: Some(ScopeId::from("lovable")),
+                kind: ScopeKind::Agent,
+                label: "Lovable CoS".to_owned(),
+                policy: ScopePolicy {
+                    persistent: Some(true),
+                    allow_repo_skills: Some(false),
+                    ..ScopePolicy::default()
+                },
+                workspace_mode: WorkspaceMode::Isolated,
+                pinned_node: None,
+                created_at_ms: 30,
+            })
+            .expect("valid project cos scope");
+
+        // Project CoS MUST NOT possess Mesh-level cross-project capabilities.
+        assert!(!store.is_mesh_level_scope(&cos_scope).unwrap());
+        assert!(
+            store
+                .authorize_capability(&cos_scope, ScopeCapability::CrossProjectRead)
+                .is_err()
+        );
+        assert!(
+            store
+                .authorize_capability(&cos_scope, ScopeCapability::MeshDelegate)
+                .is_err()
+        );
+
+        // Malformed cos.* suffix rejected fail-closed.
+        assert!(
+            store
+                .upsert_scope(ScopeNode {
+                    scope_id: ScopeId::from("cos.bad.nested"),
+                    parent_id: Some(ScopeId::from("lovable")),
+                    kind: ScopeKind::Agent,
+                    label: "Bad".to_owned(),
+                    policy: ScopePolicy {
+                        persistent: Some(true),
+                        ..ScopePolicy::default()
+                    },
+                    workspace_mode: WorkspaceMode::Isolated,
+                    pinned_node: None,
+                    created_at_ms: 31,
+                })
+                .is_err()
+        );
+
+        // Non-Agent kind claiming cos.* rejected fail-closed.
+        assert!(
+            store
+                .upsert_scope(ScopeNode {
+                    scope_id: ScopeId::from("cos.other"),
+                    parent_id: Some(ScopeId::from("other")),
+                    kind: ScopeKind::Swarm,
+                    label: "Hijack Swarm".to_owned(),
+                    policy: ScopePolicy {
+                        persistent: Some(true),
+                        ..ScopePolicy::default()
+                    },
+                    workspace_mode: WorkspaceMode::Isolated,
+                    pinned_node: None,
+                    created_at_ms: 32,
+                })
+                .is_err()
+        );
+
+        // Non-persistent Agent claiming cos.* rejected fail-closed.
+        assert!(
+            store
+                .upsert_scope(ScopeNode {
+                    scope_id: ScopeId::from("cos.other"),
+                    parent_id: Some(ScopeId::from("other")),
+                    kind: ScopeKind::Agent,
+                    label: "Ephemeral Hijack".to_owned(),
+                    policy: ScopePolicy::default(),
+                    workspace_mode: WorkspaceMode::Isolated,
+                    pinned_node: None,
+                    created_at_ms: 33,
+                })
+                .is_err()
+        );
+
+        // Parent mismatch (cos.other under mesh or under lovable) rejected fail-closed.
+        assert!(
+            store
+                .upsert_scope(ScopeNode {
+                    scope_id: ScopeId::from("cos.other"),
+                    parent_id: Some(ScopeId::from("lovable")),
+                    kind: ScopeKind::Agent,
+                    label: "Wrong Parent".to_owned(),
+                    policy: ScopePolicy {
+                        persistent: Some(true),
+                        ..ScopePolicy::default()
+                    },
+                    workspace_mode: WorkspaceMode::Isolated,
+                    pinned_node: None,
+                    created_at_ms: 34,
+                })
+                .is_err()
+        );
+        assert!(
+            store
+                .upsert_scope(ScopeNode {
+                    scope_id: ScopeId::from("cos.other"),
+                    parent_id: Some(ScopeId::from(DEFAULT_MESH_SCOPE_ID)),
+                    kind: ScopeKind::Agent,
+                    label: "Mesh Parent".to_owned(),
+                    policy: ScopePolicy {
+                        persistent: Some(true),
+                        ..ScopePolicy::default()
+                    },
+                    workspace_mode: WorkspaceMode::Isolated,
+                    pinned_node: None,
+                    created_at_ms: 35,
+                })
+                .is_err()
+        );
     }
 }

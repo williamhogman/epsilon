@@ -97,6 +97,7 @@ fn run_wave2_scenario(caps: SurfaceCapabilities) -> (BTreeMap<u32, String>, UiMo
             projects: Vec::new(),
             swarms: Vec::new(),
             sessions: Vec::new(),
+            cos_agents: Vec::new(),
             last_refreshed_ms: Some(1_700_000_000_000),
             health_state: Some(NodeHealthState::Online),
             transport_path: TransportPath::DirectQuic,

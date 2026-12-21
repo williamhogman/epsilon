@@ -178,13 +178,17 @@ impl DaemonState {
                 slug: params.slug,
                 title,
                 repo_path: params.repo_path,
+                kind: epsilon_proto::ProjectKind::Repo,
+                area_uuid: None,
                 canonical_git_remote: params.canonical_git_remote,
                 default_model,
                 token_budget,
                 mcp_config_path,
+                inherit_global_mcp: None,
                 skills_paths,
                 reflection_policy: params.reflection_policy,
                 direnv_mode: params.direnv_mode,
+                cos: None,
             })
             .await
             .map_err(map_core_err)?;
@@ -319,9 +323,11 @@ impl DaemonState {
                     default_model,
                     token_budget: resolved_budget,
                     mcp_config_path: validated_mcp_update,
+                    inherit_global_mcp: None,
                     skills_paths: validated_skills_update,
                     reflection_policy: params.reflection_policy,
                     direnv_mode: params.direnv_mode,
+                    cos: None,
                 },
             )
             .await

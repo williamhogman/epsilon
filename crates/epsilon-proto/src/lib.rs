@@ -87,7 +87,7 @@ pub use inbox::{
 };
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
 pub use mesh::{
-    CrossNodeBudgetSummary, DaemonRpcMethod, GatewayNodeSnapshot, MAX_NODE_LABEL_LEN,
+    CosSummary, CrossNodeBudgetSummary, DaemonRpcMethod, GatewayNodeSnapshot, MAX_NODE_LABEL_LEN,
     MESH_INVITE_TOKEN_VERSION, MeshErrorKind, MeshGatewaySnapshot, MeshInviteToken,
     NodeCapabilities, NodeCertClaims, NodeHealthState, NodeTrustTier, PeerRecord,
     ProjectSpendReport, ReadOnlyProxyMethod, RpcAccessClass, RpcProxyRequest, RpcProxyResponse,
@@ -108,8 +108,9 @@ pub use pairing::{
     validate_pair_relay_hint,
 };
 pub use project::{
-    DirenvMode, MAX_PROJECT_SLUG_LEN, ProjectRecord, ProjectSlug, ProjectSlugResolution,
-    RemoteProjectSummary, TokenBudget,
+    CosBoundaryPolicy, DirenvMode, MAX_PROJECT_SLUG_LEN, ProjectCosConfig, ProjectKind,
+    ProjectRecord, ProjectSlug, ProjectSlugResolution, RemoteProjectSummary, ReplicationScope,
+    TokenBudget,
 };
 pub use qr::{DEFAULT_QR_QUIET_ZONE, EcLevel, MAX_QR_VERSION, MIN_QR_VERSION, QrCode, QrError};
 pub use reflection::{
@@ -151,5 +152,6 @@ pub use tool::{
     BashArgs, CoreTool, ImageAttachment, ToolCall, ToolDefinition, ToolResult, ViewImageArgs,
 };
 pub use user_agent::{
-    EpochFenceNotice, UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord,
+    CosBackupSnapshot, CosRecord, EpochFenceNotice, MESH_COS_SCOPE_ID, UserAgentBackupSnapshot,
+    UserAgentPlacement, UserAgentRecord,
 };
