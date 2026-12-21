@@ -200,16 +200,58 @@ fn error_response(err: &CoordError) -> Resp {
     json_response(status, &payload)
 }
 
-fn parse_query_u64(query: Option<&str>, key: &str) -> Option<u64> {
+fn parse_query_str<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
     let q = query?;
     for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=')
             && k == key
         {
-            return v.parse::<u64>().ok();
+            return Some(v);
         }
     }
     None
+}
+
+fn parse_query_u64(query: Option<&str>, key: &str) -> Option<u64> {
+    parse_query_str(query, key)?.parse::<u64>().ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairPollExpect {
+    AnyActivity,
+    HostConfirm,
+    JoinerConfirm,
+    JoinerAttempt,
+}
+
+impl PairPollExpect {
+    fn parse(raw: Option<&str>) -> CoordResult<Self> {
+        match raw {
+            None => Ok(Self::AnyActivity),
+            Some("host_confirm") => Ok(Self::HostConfirm),
+            Some("joiner_confirm") => Ok(Self::JoinerConfirm),
+            Some("joiner_attempt") => Ok(Self::JoinerAttempt),
+            Some(other) => Err(CoordError::InvalidInput(format!(
+                "invalid pair poll expect '{other}' (expected host_confirm|joiner_confirm|joiner_attempt)"
+            ))),
+        }
+    }
+
+    fn is_satisfied(self, snap: &crate::pairing::PairSlotPollResponse) -> bool {
+        if snap.status != crate::pairing::SlotStatus::Open {
+            return true;
+        }
+        match self {
+            Self::AnyActivity => {
+                snap.joiner_p_b_b64.is_some()
+                    || snap.host_confirm.is_some()
+                    || snap.joiner_confirm.is_some()
+            }
+            Self::HostConfirm => snap.host_confirm.is_some(),
+            Self::JoinerConfirm => snap.joiner_confirm.is_some(),
+            Self::JoinerAttempt => snap.joiner_p_b_b64.is_some(),
+        }
+    }
 }
 
 async fn read_body_limited(req: Request<Incoming>, max_bytes: usize) -> CoordResult<Bytes> {
@@ -402,29 +444,29 @@ async fn dispatch_authenticated(
             let wait_ms = parse_query_u64(query, "wait_ms")
                 .unwrap_or(0)
                 .min(MAX_LONG_POLL_WAIT_MS);
-            let (initial, notify) = {
-                let pairing = state
-                    .pairing
-                    .lock()
-                    .map_err(|_| CoordError::Transport("pairing lock poisoned".to_owned()))?;
-                pairing.poll_slot(slot_id, now_ms)?
-            };
-            let has_activity = initial.joiner_p_b_b64.is_some()
-                || initial.host_confirm.is_some()
-                || initial.joiner_confirm.is_some();
-            if wait_ms == 0 || has_activity {
-                return Ok(json_response(StatusCode::OK, &initial));
+            let expect = PairPollExpect::parse(parse_query_str(query, "expect"))?;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            loop {
+                let (fut, remaining) = {
+                    let pairing = state
+                        .pairing
+                        .lock()
+                        .map_err(|_| CoordError::Transport("pairing lock poisoned".to_owned()))?;
+                    let cur_now = state.clock.now_ms();
+                    let (snap, notify) = pairing.poll_slot(slot_id, cur_now)?;
+                    if wait_ms == 0 || expect.is_satisfied(&snap) {
+                        return Ok(json_response(StatusCode::OK, &snap));
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(json_response(StatusCode::OK, &snap));
+                    }
+                    let mut fut = Box::pin(notify.notified_owned());
+                    fut.as_mut().enable();
+                    (fut, remaining)
+                };
+                let _ = tokio::time::timeout(remaining, fut).await;
             }
-            let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notify.notified()).await;
-            let now2 = state.clock.now_ms();
-            let (updated, _) = {
-                let pairing = state
-                    .pairing
-                    .lock()
-                    .map_err(|_| CoordError::Transport("pairing lock poisoned".to_owned()))?;
-                pairing.poll_slot(slot_id, now2)?
-            };
-            return Ok(json_response(StatusCode::OK, &updated));
         }
     }
 
@@ -440,27 +482,30 @@ async fn dispatch_authenticated(
             let wait_ms = parse_query_u64(query, "wait_ms")
                 .unwrap_or(0)
                 .min(MAX_LONG_POLL_WAIT_MS);
-            let (initial, notify) = {
-                let mut mbox = state
-                    .mailbox
-                    .lock()
-                    .map_err(|_| CoordError::Transport("mailbox lock poisoned".to_owned()))?;
-                mbox.poll(mailbox_id, after_seq, now_ms)?
-            };
-            if wait_ms == 0 || !initial.envelopes.is_empty() {
-                return Ok(json_response(StatusCode::OK, &initial));
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            loop {
+                let (fut, remaining) = {
+                    let mut mbox = state
+                        .mailbox
+                        .lock()
+                        .map_err(|_| CoordError::Transport("mailbox lock poisoned".to_owned()))?;
+                    let cur_now = state.clock.now_ms();
+                    let (resp, notify_opt) =
+                        mbox.poll_with_waiter(mailbox_id, after_seq, cur_now, wait_ms > 0)?;
+                    if wait_ms == 0 || !resp.envelopes.is_empty() {
+                        return Ok(json_response(StatusCode::OK, &resp));
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(json_response(StatusCode::OK, &resp));
+                    }
+                    let notify = notify_opt.expect("waiter notify present when wait_ms > 0");
+                    let mut fut = Box::pin(notify.notified_owned());
+                    fut.as_mut().enable();
+                    (fut, remaining)
+                };
+                let _ = tokio::time::timeout(remaining, fut).await;
             }
-            let notified = notify.notified();
-            let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
-            let now2 = state.clock.now_ms();
-            let (updated, _) = {
-                let mut mbox = state
-                    .mailbox
-                    .lock()
-                    .map_err(|_| CoordError::Transport("mailbox lock poisoned".to_owned()))?;
-                mbox.poll(mailbox_id, after_seq, now2)?
-            };
-            return Ok(json_response(StatusCode::OK, &updated));
         }
 
         if let Some(mailbox_id) = rest.strip_suffix("/head")

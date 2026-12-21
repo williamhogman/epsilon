@@ -233,14 +233,27 @@ fn mailbox_aad(mailbox_id: &str, expires_at_ms: u64, head_hash_hex: &str) -> Vec
     aad
 }
 
+fn is_64_lowercase_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 impl SignedMailboxHead {
-    /// Verify this signed head's Ed25519 signature and optional pinned sender public key.
+    /// Verify this signed head's Ed25519 signature, 64-hex `PeerId` <-> `pubkey_hex` binding,
+    /// and optional pinned sender public key.
     pub fn verify(&self, expected_sender_pubkey_hex: Option<&str>) -> CoordResult<()> {
         validate_mailbox_id(&self.mailbox_id)?;
         if self.causal_seq == 0 {
             return Err(CoordError::CausalChainBroken(
                 "causal_seq must be >= 1".to_owned(),
             ));
+        }
+        if is_64_lowercase_hex(self.sender_node_id.as_str())
+            && self.sender_node_id.as_str() != self.sender_pubkey_hex
+        {
+            return Err(CoordError::IdentityMismatch {
+                expected: self.sender_node_id.as_str().to_owned(),
+                actual: self.sender_pubkey_hex.clone(),
+            });
         }
         if let Some(expected_pk) = expected_sender_pubkey_hex
             && self.sender_pubkey_hex != expected_pk
@@ -460,13 +473,13 @@ pub fn open_mailbox_envelope(
 // ============================================================================
 
 /// Client-side anti-equivocation verifier tracking signed causal head hashes per
-/// `(mailbox_id, sender_node_id)` across polls and across multiple coordinators.
+/// `(mailbox_id, sender_node_id, sender_pubkey_hex)` across polls and across multiple coordinators.
 #[derive(Debug, Default, Clone)]
 pub struct HeadChainVerifier {
-    /// Keyed by `(mailbox_id, sender_node_id)` -> `(causal_seq -> head_hash_hex)`.
-    seen: BTreeMap<(String, String), BTreeMap<u64, String>>,
+    /// Keyed by `(mailbox_id, sender_node_id, sender_pubkey_hex)` -> `(causal_seq -> head_hash_hex)`.
+    seen: BTreeMap<(String, String, String), BTreeMap<u64, String>>,
     /// Also tracks observed `prev_head_hash_hex` links `(causal_seq -> prev_hash)`.
-    prev_links: BTreeMap<(String, String), BTreeMap<u64, Option<String>>>,
+    prev_links: BTreeMap<(String, String, String), BTreeMap<u64, Option<String>>>,
 }
 
 impl HeadChainVerifier {
@@ -498,6 +511,7 @@ impl HeadChainVerifier {
         let key = (
             head.mailbox_id.clone(),
             head.sender_node_id.as_str().to_owned(),
+            head.sender_pubkey_hex.clone(),
         );
         let hashes = self.seen.entry(key.clone()).or_default();
         let prevs = self.prev_links.entry(key).or_default();
@@ -548,7 +562,29 @@ impl HeadChainVerifier {
     /// Return the latest verified `(causal_seq, head_hash_hex)` for `(mailbox_id, sender_node_id)`.
     pub fn latest_head(&self, mailbox_id: &str, sender_node_id: &PeerId) -> Option<(u64, &str)> {
         self.seen
-            .get(&(mailbox_id.to_owned(), sender_node_id.as_str().to_owned()))?
+            .iter()
+            .filter(|((m, id, _), _)| m == mailbox_id && id == sender_node_id.as_str())
+            .filter_map(|(_, seqs)| {
+                seqs.iter()
+                    .next_back()
+                    .map(|(seq, hash)| (*seq, hash.as_str()))
+            })
+            .max_by_key(|(seq, _)| *seq)
+    }
+
+    /// Return the latest verified `(causal_seq, head_hash_hex)` for a specific pinned public key.
+    pub fn latest_head_for_pubkey(
+        &self,
+        mailbox_id: &str,
+        sender_node_id: &PeerId,
+        sender_pubkey_hex: &str,
+    ) -> Option<(u64, &str)> {
+        self.seen
+            .get(&(
+                mailbox_id.to_owned(),
+                sender_node_id.as_str().to_owned(),
+                sender_pubkey_hex.to_owned(),
+            ))?
             .iter()
             .next_back()
             .map(|(seq, hash)| (*seq, hash.as_str()))
@@ -580,8 +616,8 @@ struct MailboxBucket {
 }
 
 impl MailboxBucket {
-    fn new() -> Self {
-        let (broadcast, _) = broadcast::channel(256);
+    fn new(broadcast_capacity: usize) -> Self {
+        let (broadcast, _) = broadcast::channel(broadcast_capacity.clamp(16, 64));
         Self {
             next_server_seq: 1,
             envelopes: VecDeque::new(),
@@ -642,8 +678,9 @@ impl MailboxStore {
                 snapshot.version
             )));
         }
+        let cap = self.broadcast_capacity();
         for (mailbox_id, persisted) in snapshot.mailboxes {
-            let mut bucket = MailboxBucket::new();
+            let mut bucket = MailboxBucket::new(cap);
             bucket.next_server_seq = persisted.next_server_seq.max(1);
             for stored in persisted.envelopes {
                 if stored.envelope.expires_at_ms > now_ms {
@@ -706,7 +743,12 @@ impl MailboxStore {
         Ok(())
     }
 
-    /// Evict all expired envelopes across all mailboxes.
+    fn broadcast_capacity(&self) -> usize {
+        self.limits.max_envelopes_per_mailbox.clamp(16, 64)
+    }
+
+    /// Evict all expired envelopes across all mailboxes while preserving empty buckets
+    /// that still have active WebSocket or HTTP long-poll waiters attached.
     pub fn prune_expired(&mut self, now_ms: u64) {
         let mut empty_ids = Vec::new();
         for (id, bucket) in &mut self.mailboxes {
@@ -726,9 +768,10 @@ impl MailboxStore {
             }
         }
         for id in empty_ids {
-            // Keep bucket if active WS/poll subscribers exist; otherwise remove.
+            // Keep bucket if active WS subscribers OR HTTP long-poll waiters exist; otherwise remove.
             if let Some(bucket) = self.mailboxes.get(&id)
                 && bucket.broadcast.receiver_count() == 0
+                && Arc::strong_count(&bucket.notify) <= 1
             {
                 self.mailboxes.remove(&id);
             }
@@ -782,12 +825,13 @@ impl MailboxStore {
             ));
         }
 
+        let broadcast_cap = self.broadcast_capacity();
         // Evict oldest items in target ring-buffer if per-mailbox count or byte cap would be exceeded.
         {
             let bucket = self
                 .mailboxes
                 .entry(mailbox_id.to_owned())
-                .or_insert_with(MailboxBucket::new);
+                .or_insert_with(|| MailboxBucket::new(broadcast_cap));
             while bucket.envelopes.len() >= self.limits.max_envelopes_per_mailbox
                 || bucket.total_bytes.saturating_add(env_size) > self.limits.max_bytes_per_mailbox
             {
@@ -830,7 +874,7 @@ impl MailboxStore {
         let bucket = self
             .mailboxes
             .entry(mailbox_id.to_owned())
-            .or_insert_with(MailboxBucket::new);
+            .or_insert_with(|| MailboxBucket::new(broadcast_cap));
         let server_seq = bucket.next_server_seq;
         bucket.next_server_seq += 1;
 
@@ -855,20 +899,42 @@ impl MailboxStore {
         })
     }
 
-    /// Poll all unexpired envelopes with `server_seq > after_seq`, returning a [`Notify`] handle
-    /// for HTTP long-poll waiting when none are immediately ready.
-    pub fn poll(
+    /// Poll all unexpired envelopes with `server_seq > after_seq`.
+    ///
+    /// When `create_waiter` is `false` (non-waiting poll), absent mailboxes return an empty
+    /// response without allocating any bucket. When `create_waiter` is `true` (long-poll),
+    /// `max_mailboxes` is strictly enforced before creating a waiter bucket.
+    pub fn poll_with_waiter(
         &mut self,
         mailbox_id: &str,
         after_seq: u64,
         now_ms: u64,
-    ) -> CoordResult<(MailboxPollResponse, Arc<Notify>)> {
+        create_waiter: bool,
+    ) -> CoordResult<(MailboxPollResponse, Option<Arc<Notify>>)> {
         validate_mailbox_id(mailbox_id)?;
         self.prune_expired(now_ms);
+        if !self.mailboxes.contains_key(mailbox_id) {
+            if !create_waiter {
+                return Ok((
+                    MailboxPollResponse {
+                        mailbox_id: mailbox_id.to_owned(),
+                        latest_server_seq: 0,
+                        envelopes: Vec::new(),
+                    },
+                    None,
+                ));
+            }
+            if self.mailboxes.len() >= self.limits.max_mailboxes {
+                return Err(CoordError::QuotaExceeded(
+                    "coordinator max_mailboxes quota reached".to_owned(),
+                ));
+            }
+        }
+        let broadcast_cap = self.broadcast_capacity();
         let bucket = self
             .mailboxes
             .entry(mailbox_id.to_owned())
-            .or_insert_with(MailboxBucket::new);
+            .or_insert_with(|| MailboxBucket::new(broadcast_cap));
         let envelopes: Vec<StoredMailboxEnvelope> = bucket
             .envelopes
             .iter()
@@ -880,11 +946,23 @@ impl MailboxStore {
             latest_server_seq: bucket.latest_server_seq(),
             envelopes,
         };
-        Ok((resp, Arc::clone(&bucket.notify)))
+        let notify = create_waiter.then(|| Arc::clone(&bucket.notify));
+        Ok((resp, notify))
+    }
+
+    /// Convenience wrapper polling with waiter registration enabled.
+    pub fn poll(
+        &mut self,
+        mailbox_id: &str,
+        after_seq: u64,
+        now_ms: u64,
+    ) -> CoordResult<(MailboxPollResponse, Arc<Notify>)> {
+        let (resp, notify) = self.poll_with_waiter(mailbox_id, after_seq, now_ms, true)?;
+        Ok((resp, notify.expect("waiter notify created")))
     }
 
     /// Subscribe to a mailbox for WebSocket live delivery, returning backlog (`server_seq > after_seq`)
-    /// plus a live broadcast receiver.
+    /// plus a live broadcast receiver. Enforces `max_mailboxes` before inserting a new bucket.
     pub fn subscribe_ws(
         &mut self,
         mailbox_id: &str,
@@ -896,10 +974,18 @@ impl MailboxStore {
     )> {
         validate_mailbox_id(mailbox_id)?;
         self.prune_expired(now_ms);
+        if !self.mailboxes.contains_key(mailbox_id)
+            && self.mailboxes.len() >= self.limits.max_mailboxes
+        {
+            return Err(CoordError::QuotaExceeded(
+                "coordinator max_mailboxes quota reached".to_owned(),
+            ));
+        }
+        let broadcast_cap = self.broadcast_capacity();
         let bucket = self
             .mailboxes
             .entry(mailbox_id.to_owned())
-            .or_insert_with(MailboxBucket::new);
+            .or_insert_with(|| MailboxBucket::new(broadcast_cap));
         let rx = bucket.broadcast.subscribe();
         let backlog: Vec<StoredMailboxEnvelope> = bucket
             .envelopes
@@ -945,5 +1031,9 @@ impl MailboxStore {
 
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
+    }
+
+    pub fn mailbox_count(&self) -> usize {
+        self.mailboxes.len()
     }
 }

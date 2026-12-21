@@ -266,8 +266,26 @@ impl CoordClient {
         slot_id: &str,
         wait_ms: u64,
     ) -> CoordResult<PairSlotPollResponse> {
+        self.poll_pair_slot_expect(slot_id, wait_ms, None).await
+    }
+
+    /// Poll a pairing slot with an optional `expect` condition (`host_confirm`,
+    /// `joiner_confirm`, or `joiner_attempt`) so long-polls wait for the target peer's frame.
+    pub async fn poll_pair_slot_expect(
+        &self,
+        slot_id: &str,
+        wait_ms: u64,
+        expect: Option<&str>,
+    ) -> CoordResult<PairSlotPollResponse> {
         let path = format!("/v1/pair/slots/{slot_id}/poll");
-        let query = (wait_ms > 0).then(|| format!("wait_ms={wait_ms}"));
+        let mut params = Vec::new();
+        if wait_ms > 0 {
+            params.push(format!("wait_ms={wait_ms}"));
+        }
+        if let Some(exp) = expect {
+            params.push(format!("expect={exp}"));
+        }
+        let query = (!params.is_empty()).then(|| params.join("&"));
         let (status, bytes) = self
             .send_json_request(Method::GET, &path, query.as_deref(), Vec::new())
             .await?;
@@ -424,7 +442,9 @@ impl CoordClient {
         .await?;
 
         // Poll until host posts its confirmation frame or slot burns/fails.
-        let poll = self.poll_pair_slot(slot_id, wait_ms).await?;
+        let poll = self
+            .poll_pair_slot_expect(slot_id, wait_ms, Some("host_confirm"))
+            .await?;
         let Some(host_frame) = poll.host_confirm else {
             return Err(CoordError::KeyConfirmationFailed);
         };
@@ -622,9 +642,19 @@ impl MultiCoordClient {
                 .await
             {
                 Ok((status, bytes)) if status.is_success() => {
-                    let ann: NodeAnnouncement = serde_json::from_slice(&bytes)
-                        .map_err(|e| CoordError::Serialization(e.to_string()))?;
-                    ann.verify(target_id, expected_pubkey_hex, client.clock.now_ms())?;
+                    let ann: NodeAnnouncement = match serde_json::from_slice(&bytes) {
+                        Ok(ann) => ann,
+                        Err(e) => {
+                            errors.push(format!("{}: serialization error: {e}", client.base_url()));
+                            continue;
+                        }
+                    };
+                    if let Err(e) =
+                        ann.verify(target_id, expected_pubkey_hex, client.clock.now_ms())
+                    {
+                        errors.push(format!("{}: {e}", client.base_url()));
+                        continue;
+                    }
                     let replace = best
                         .as_ref()
                         .map(|cur| ann.epoch > cur.epoch)

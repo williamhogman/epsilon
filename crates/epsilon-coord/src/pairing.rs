@@ -618,6 +618,29 @@ impl PairIdentityProof {
         if !PeerId::is_valid(self.node_id.as_str()) {
             return Err(CoordError::InvalidInput("invalid peer node_id".to_owned()));
         }
+        if self.node_id.as_str().len() == 64
+            && self
+                .node_id
+                .as_str()
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && self.node_id.as_str() != self.node_pubkey_hex
+        {
+            return Err(CoordError::IdentityMismatch {
+                expected: self.node_id.as_str().to_owned(),
+                actual: self.node_pubkey_hex.clone(),
+            });
+        }
+        if self.x25519_pubkey_hex.len() != 64
+            || !self
+                .x25519_pubkey_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(CoordError::InvalidInput(
+                "x25519_pubkey_hex must be 64 lowercase hex characters".to_owned(),
+            ));
+        }
         let canonical = canonical_identity_proof_bytes(
             self.role,
             &self.node_id,
