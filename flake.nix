@@ -672,6 +672,7 @@
         let
           epsilonOverlay = final: prev: {
             epsilon = self.packages.${final.stdenv.hostPlatform.system}.epsilon;
+            epsilon-coord = self.packages.${final.stdenv.hostPlatform.system}.epsilon-coord;
           } // lib.optionalAttrs ((self.packages.${prev.stdenv.hostPlatform.system} or { }) ? epsilon-macos) {
             epsilon-macos = self.packages.${final.stdenv.hostPlatform.system}.epsilon-macos;
           };
@@ -726,6 +727,36 @@
               description = "Native Rust coding-agent harness";
               license = with pkgs.lib.licenses; [ mit asl20 ];
               mainProgram = "epsilon";
+              platforms = systems;
+            };
+          };
+
+          epsilon-coord = pkgs.rustPlatform.buildRustPackage {
+            pname = "epsilon-coord";
+            version = "0.1.0";
+            src = ./.;
+
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+            };
+
+            nativeBuildInputs = [
+              pkgs.pkg-config
+              pkgs.lld
+            ];
+
+            buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+              pkgs.libiconv
+            ];
+
+            cargoBuildFlags = [ "-p" "epsilon-coord" "--bin" "epsilon-coord" ];
+
+            doCheck = false;
+
+            meta = {
+              description = "Trustless global coordinator for epsilon Personal Mesh and multiplayer swarms";
+              license = with pkgs.lib.licenses; [ mit asl20 ];
+              mainProgram = "epsilon-coord";
               platforms = systems;
             };
           };
@@ -1188,7 +1219,7 @@ SH
             }
           );
         in {
-          inherit epsilon;
+          inherit epsilon epsilon-coord;
           default = epsilon;
         } // darwinPackages);
 
@@ -1388,6 +1419,9 @@ SH
         in {
           default = epsilonModule;
           epsilon = epsilonModule;
+          epsilon-coord = import ./nix/epsilon-coord-module.nix {
+            packageForSystem = system: self.packages.${system}.epsilon-coord;
+          };
         };
 
       darwinModules =
@@ -1943,6 +1977,10 @@ SH
               ];
             };
 
+          fakeCoord = pkgs.writeShellScriptBin "epsilon-coord" ''
+            exit 0
+          '';
+
           evalNixos = serviceCfg:
             lib.nixosSystem {
               inherit system;
@@ -1963,6 +2001,26 @@ SH
               ];
             };
 
+          evalNixosCoord = serviceCfg:
+            lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.epsilon-coord
+                {
+                  system.stateVersion = "24.11";
+                  boot.loader.grub.enable = false;
+                  fileSystems."/" = {
+                    device = "/dev/null";
+                    fsType = "ext4";
+                  };
+                  services.epsilon-coord = {
+                    enable = true;
+                    package = fakeCoord;
+                  } // serviceCfg;
+                }
+              ];
+            };
+
           # Overlay evaluation check (pure eval, never builds Rust or Swift).
           overlayOk =
             let
@@ -1975,6 +2033,7 @@ SH
                 overlays = [ self.overlays.epsilon ];
               };
               expectedDrv = builtins.unsafeDiscardStringContext self.packages.${system}.epsilon.drvPath;
+              expectedCoordDrv = builtins.unsafeDiscardStringContext self.packages.${system}.epsilon-coord.drvPath;
               macAppOverlayOk =
                 if pkgs.stdenv.hostPlatform.isDarwin then
                   let
@@ -1995,6 +2054,12 @@ SH
             && overlaidDefault.epsilon.meta.mainProgram == "epsilon"
             && builtins.unsafeDiscardStringContext overlaidDefault.epsilon.drvPath == expectedDrv
             && builtins.unsafeDiscardStringContext overlaidNamed.epsilon.drvPath == expectedDrv
+            && overlaidDefault ? epsilon-coord
+            && overlaidNamed ? epsilon-coord
+            && overlaidDefault.epsilon-coord.pname == "epsilon-coord"
+            && overlaidDefault.epsilon-coord.meta.mainProgram == "epsilon-coord"
+            && builtins.unsafeDiscardStringContext overlaidDefault.epsilon-coord.drvPath == expectedCoordDrv
+            && builtins.unsafeDiscardStringContext overlaidNamed.epsilon-coord.drvPath == expectedCoordDrv
             && macAppOverlayOk;
 
           # NixOS module evaluation check (Linux only).
@@ -2106,6 +2171,72 @@ SH
             && failedAssertions varLibPctTmpfilesEval == [ ]
             && !(varLibPctTmpfilesEval.config.systemd.services.epsilon.serviceConfig ? StateDirectory)
             && builtins.elem "d /var/lib/epsilon%%m 0700 epsilon epsilon -" varLibPctTmpfilesEval.config.systemd.tmpfiles.rules
+            && builtins.all (e: failedAssertions e != [ ]) negCases;
+
+          # NixOS epsilon-coord module evaluation check (Linux only).
+          nixosCoordOk =
+            let
+              privateEval = evalNixosCoord {
+                mode = "private";
+                accessTokenFile = "/run/agenix/coord-token";
+                trustForwardedFor = true;
+                maxMailboxBytes = 16777216;
+                maxPinAttempts = 5;
+                pinTtlSeconds = 180;
+                maxConnections = 128;
+                relayUrl = "https://relay.example.com:8443";
+                allowNodes = [ "node-a:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" ];
+                allowCas = [ "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210" ];
+              };
+              ipv6OpenEval = evalNixosCoord {
+                mode = "open";
+                listenAddress = "::1";
+                port = 8777;
+                powBits = 14;
+              };
+              negCases = [
+                (evalNixosCoord { mode = "private"; accessTokenFile = "/nix/store/fake-token"; })
+                (evalNixosCoord { mode = "private"; accessTokenFile = contextSecret; })
+                (evalNixosCoord { mode = "private"; accessTokenFile = "/run/secrets/bad:colon"; })
+                (evalNixosCoord { mode = "private"; accessTokenFile = null; allowNodes = [ ]; allowCas = [ ]; })
+                (evalNixosCoord { mode = "open"; stateDir = "/nix/store/fake-state"; })
+                (evalNixosCoord { mode = "open"; stateDir = "/var/lib/../etc/coord"; })
+                (evalNixosCoord { mode = "open"; stateDir = "/srv/coord"; })
+                (evalNixosCoord { mode = "open"; listenAddress = "not-an-ip"; })
+                (evalNixosCoord { mode = "open"; listenAddress = "[::1]"; })
+                (evalNixosCoord { mode = "open"; relayUrl = "ftp://relay.example.com"; })
+              ];
+              privSvc = privateEval.config.systemd.services.epsilon-coord.serviceConfig;
+              openSvc = ipv6OpenEval.config.systemd.services.epsilon-coord.serviceConfig;
+            in
+            failedAssertions privateEval == [ ]
+            && privSvc.DynamicUser == true
+            && privSvc.StateDirectory == "epsilon-coord"
+            && privSvc.StateDirectoryMode == "0700"
+            && privSvc.UMask == "0077"
+            && privSvc.NoNewPrivileges == true
+            && privSvc.ProtectSystem == "strict"
+            && privSvc.ProtectHome == true
+            && privSvc.PrivateTmp == true
+            && privSvc.CapabilityBoundingSet == ""
+            && privSvc.LockPersonality == true
+            && privSvc.RestrictAddressFamilies == [ "AF_INET" "AF_INET6" ]
+            && privSvc.LoadCredential == [ "access-token:/run/agenix/coord-token" ]
+            && lib.hasInfix "\"--access-token-file\" \"%d/access-token\"" privSvc.ExecStart
+            && lib.hasInfix "\"--trust-forwarded-for\"" privSvc.ExecStart
+            && lib.hasInfix "\"--bind\" \"127.0.0.1:7777\"" privSvc.ExecStart
+            && lib.hasInfix "\"--state-dir\" \"/var/lib/epsilon-coord\"" privSvc.ExecStart
+            && lib.hasInfix "\"--max-mailbox-bytes\" \"16777216\"" privSvc.ExecStart
+            && lib.hasInfix "\"--max-pin-attempts\" \"5\"" privSvc.ExecStart
+            && lib.hasInfix "\"--pin-ttl-seconds\" \"180\"" privSvc.ExecStart
+            && lib.hasInfix "\"--max-connections\" \"128\"" privSvc.ExecStart
+            && lib.hasInfix "\"--relay-url\" \"https://relay.example.com:8443\"" privSvc.ExecStart
+            && failedAssertions ipv6OpenEval == [ ]
+            && openSvc.LoadCredential == [ ]
+            && !(lib.hasInfix "--access-token-file" openSvc.ExecStart)
+            && lib.hasInfix "\"--bind\" \"[::1]:8777\"" openSvc.ExecStart
+            && lib.hasInfix "\"--mode\" \"open\"" openSvc.ExecStart
+            && lib.hasInfix "\"--pow-bits\" \"14\"" openSvc.ExecStart
             && builtins.all (e: failedAssertions e != [ ]) negCases;
 
           # nix-darwin module evaluation check (all systems).
@@ -2784,6 +2915,7 @@ SH
           bootstrap-wrapper-test = bootstrapWrapperTest;
         } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           nixos-module-eval = mkEvalCheck "nixos-module-eval" nixosOk;
+          nixos-coord-module-eval = mkEvalCheck "nixos-coord-module-eval" nixosCoordOk;
         });
     };
 }
