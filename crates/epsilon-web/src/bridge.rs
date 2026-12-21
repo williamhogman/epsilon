@@ -633,10 +633,11 @@ mod tests {
                     Message::Text(_) => received_texts += 1,
                     Message::Ping(payload) => {
                         received_pings += 1;
-                        client_ws
-                            .send(Message::Pong(payload))
-                            .await
-                            .expect("send Pong");
+                        // Allow write failure when draining buffered Ping frames after the
+                        // bridge has already closed cleanly on daemon EOF. If Pong writes
+                        // actually fail during the 180ms flood (>3x pong_timeout), the bridge
+                        // tears down early with CloseCode::Away and the assertions below fail.
+                        let _ = client_ws.send(Message::Pong(payload)).await;
                     }
                     Message::Close(frame) => {
                         close_reason = frame;
