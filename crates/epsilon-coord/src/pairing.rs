@@ -26,7 +26,9 @@ use tokio::sync::Notify;
 use url::Url;
 
 use crate::auth::TokenBucket;
-use crate::config::{MAX_PAIR_ATTEMPTS, PairingLimits};
+use crate::config::{
+    MAX_CONFIGURABLE_PIN_ATTEMPTS, MIN_PAIR_TTL_MS, MIN_PIN_ATTEMPTS, PairingLimits,
+};
 use crate::error::{CoordError, CoordResult};
 
 /// Invite URI scheme and authority prefix for coordinator pairing.
@@ -819,14 +821,14 @@ impl PairSlotState {
         self.active_attempt_id = None;
     }
 
-    fn snapshot(&self) -> PairSlotPollResponse {
+    fn snapshot(&self, max_attempts: u8) -> PairSlotPollResponse {
         PairSlotPollResponse {
             slot_id: self.slot_id.clone(),
             status: self.status,
             expires_at_ms: self.expires_at_ms,
             attempts_used: self.attempts_used,
             failed_attempts: self.failed_attempts,
-            max_attempts: MAX_PAIR_ATTEMPTS,
+            max_attempts,
             active_attempt_id: self.active_attempt_id.clone(),
             joiner_p_b_b64: self.joiner_p_b_b64.clone(),
             host_confirm: self.host_confirm.clone(),
@@ -850,6 +852,12 @@ impl PairingBroker {
             slots: BTreeMap::new(),
             next_attempt_seq: 1,
         }
+    }
+
+    fn effective_max_attempts(&self) -> u8 {
+        self.limits
+            .max_pin_attempts
+            .clamp(MIN_PIN_ATTEMPTS, MAX_CONFIGURABLE_PIN_ATTEMPTS)
     }
 
     fn validate_point_b64(b64: &str) -> CoordResult<()> {
@@ -908,7 +916,7 @@ impl PairingBroker {
         let ttl_ms = req
             .ttl_ms
             .unwrap_or(self.limits.default_ttl_ms)
-            .clamp(5_000, self.limits.max_ttl_ms);
+            .clamp(MIN_PAIR_TTL_MS, self.limits.max_ttl_ms);
         let expires_at_ms = now_ms.saturating_add(ttl_ms);
 
         let state = PairSlotState {
@@ -935,7 +943,7 @@ impl PairingBroker {
         Ok(CreatePairSlotResponse {
             slot_id,
             expires_at_ms,
-            max_attempts: MAX_PAIR_ATTEMPTS,
+            max_attempts: self.effective_max_attempts(),
         })
     }
 
@@ -963,7 +971,12 @@ impl PairingBroker {
         if !slot.rate_bucket.try_consume(now_ms) {
             return Err(CoordError::RateLimited);
         }
-        if slot.attempts_used >= MAX_PAIR_ATTEMPTS {
+        let max_attempts = self.effective_max_attempts();
+        let slot = self
+            .slots
+            .get_mut(slot_id)
+            .ok_or(CoordError::SlotNotFound)?;
+        if slot.attempts_used >= max_attempts {
             slot.status = SlotStatus::Burned;
             slot.scrub_payloads();
             slot.notify.notify_waiters();
@@ -984,7 +997,7 @@ impl PairingBroker {
             attempt_id,
             host_p_a_b64: slot.host_p_a_b64.clone(),
             attempts_used: slot.attempts_used,
-            max_attempts: MAX_PAIR_ATTEMPTS,
+            max_attempts,
         })
     }
 
@@ -1013,6 +1026,11 @@ impl PairingBroker {
             ));
         }
 
+        let max_attempts = self.effective_max_attempts();
+        let slot = self
+            .slots
+            .get_mut(slot_id)
+            .ok_or(CoordError::SlotNotFound)?;
         match req.action {
             PairConfirmAction::SubmitFrame { frame } => {
                 match req.role {
@@ -1020,7 +1038,7 @@ impl PairingBroker {
                     PairRole::Joiner => slot.joiner_confirm = Some(frame),
                 }
                 slot.notify.notify_waiters();
-                Ok(slot.snapshot())
+                Ok(slot.snapshot(max_attempts))
             }
             PairConfirmAction::ReportFailure => {
                 slot.failed_attempts = slot.failed_attempts.saturating_add(1);
@@ -1028,20 +1046,18 @@ impl PairingBroker {
                 slot.host_confirm = None;
                 slot.joiner_confirm = None;
                 slot.active_attempt_id = None;
-                if slot.failed_attempts >= MAX_PAIR_ATTEMPTS
-                    || slot.attempts_used >= MAX_PAIR_ATTEMPTS
-                {
+                if slot.failed_attempts >= max_attempts || slot.attempts_used >= max_attempts {
                     slot.status = SlotStatus::Burned;
                     slot.scrub_payloads();
                     slot.notify.notify_waiters();
                     return Err(CoordError::SlotBurned);
                 }
                 slot.notify.notify_waiters();
-                Ok(slot.snapshot())
+                Ok(slot.snapshot(max_attempts))
             }
             PairConfirmAction::MarkCompleted => {
                 slot.status = SlotStatus::Completed;
-                let snap = slot.snapshot();
+                let snap = slot.snapshot(max_attempts);
                 slot.scrub_payloads();
                 slot.notify.notify_waiters();
                 Ok(snap)
@@ -1055,15 +1071,18 @@ impl PairingBroker {
         now_ms: u64,
     ) -> CoordResult<(PairSlotPollResponse, Arc<Notify>)> {
         validate_slot_id(slot_id)?;
+        let max_attempts = self.effective_max_attempts();
         let slot = self.slots.get(slot_id).ok_or(CoordError::SlotNotFound)?;
         match slot.status {
             SlotStatus::Burned => return Err(CoordError::SlotBurned),
-            SlotStatus::Completed => return Ok((slot.snapshot(), Arc::clone(&slot.notify))),
+            SlotStatus::Completed => {
+                return Ok((slot.snapshot(max_attempts), Arc::clone(&slot.notify)));
+            }
             SlotStatus::Open => {}
         }
         if slot.expires_at_ms <= now_ms {
             return Err(CoordError::SlotExpired);
         }
-        Ok((slot.snapshot(), Arc::clone(&slot.notify)))
+        Ok((slot.snapshot(max_attempts), Arc::clone(&slot.notify)))
     }
 }

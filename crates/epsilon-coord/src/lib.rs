@@ -26,8 +26,10 @@ pub use auth::{
 pub use client::{CompletedPairing, CoordClient, MultiCoordClient};
 pub use config::{
     COORD_PROTOCOL_VERSION, CoordServerConfig, CoordServerInfo, DEFAULT_MAX_BODY_BYTES,
-    DEFAULT_PAIR_TTL_MS, DirectoryLimits, HostingMode, MAX_PAIR_ATTEMPTS, MAX_PAIR_TTL_MS,
-    MailboxLimits, OpenModeConfig, PairingLimits, PrivateModeConfig, RelayConfig,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_PAIR_TTL_MS, DirectoryLimits, HostingMode,
+    MAX_CONFIGURABLE_PIN_ATTEMPTS, MAX_PAIR_ATTEMPTS, MAX_PAIR_TTL_MS, MIN_PAIR_TTL_MS,
+    MIN_PIN_ATTEMPTS, MailboxLimits, OpenModeConfig, PairingLimits, PrivateModeConfig, RelayConfig,
+    extract_client_ip, read_access_token_file, resolve_access_token, resolve_storage_path,
 };
 pub use directory::{
     DirectoryEpochTracker, DirectoryStore, NodeAnnouncement, blinded_directory_key,

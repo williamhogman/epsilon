@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 use epsilon_coord::{
-    CoordServerConfig, CoordServerHandle, HostingMode, MailboxLimits, OpenModeConfig,
-    PrivateModeConfig, RelayConfig, SystemClock,
+    CoordServerConfig, CoordServerHandle, DEFAULT_MAX_CONNECTIONS, HostingMode, MAX_PAIR_ATTEMPTS,
+    MailboxLimits, OpenModeConfig, PairingLimits, PrivateModeConfig, RelayConfig, SystemClock,
+    resolve_access_token, resolve_storage_path,
 };
 use epsilon_proto::PeerId;
 use tracing::info;
@@ -27,7 +28,7 @@ enum ModeArg {
     about = "Trustless global coordinator for epsilon Personal Mesh and cross-CA multiplayer swarms"
 )]
 struct Args {
-    /// Socket address to bind HTTP/WebSocket listener on.
+    /// Socket address to bind HTTP/WebSocket listener on (supports IPv4 or `[IPv6]:port`).
     #[arg(long, default_value = "127.0.0.1:7777")]
     bind: SocketAddr,
 
@@ -35,9 +36,13 @@ struct Args {
     #[arg(long, value_enum, default_value = "open")]
     mode: ModeArg,
 
-    /// Private mode bearer access token.
+    /// Private mode inline bearer access token (mutually exclusive with `--access-token-file`).
     #[arg(long)]
     access_token: Option<String>,
+
+    /// Private mode runtime file containing the bearer access token (mutually exclusive with `--access-token`).
+    #[arg(long)]
+    access_token_file: Option<PathBuf>,
 
     /// Private mode allowed node in `<peer_id>:<pubkey_hex>` format (or `<64-hex-pubkey>`). Repeatable.
     #[arg(long = "allow-node")]
@@ -51,6 +56,10 @@ struct Args {
     #[arg(long, default_value_t = 12)]
     pow_bits: u8,
 
+    /// Trust the rightmost valid IP in `X-Forwarded-For` when running behind a trusted reverse proxy.
+    #[arg(long, default_value_t = false)]
+    trust_forwarded_for: bool,
+
     /// Optional co-hosted or referenced `iroh-relay` URL advertised via `/v1/info`.
     #[arg(long)]
     relay_url: Option<String>,
@@ -59,13 +68,35 @@ struct Args {
     #[arg(long = "stun-url")]
     stun_urls: Vec<String>,
 
-    /// Optional pure-Rust atomic snapshot file path for durable encrypted mailbox persistence.
+    /// Optional pure-Rust atomic snapshot file path for durable encrypted mailbox persistence
+    /// (mutually exclusive with `--state-dir`).
     #[arg(long)]
     storage_path: Option<PathBuf>,
 
+    /// Optional runtime state directory; persists encrypted mailbox snapshot at `<DIR>/mailbox.snapshot.json`
+    /// (mutually exclusive with `--storage-path`).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+
     /// Maximum global bytes retained across all encrypted mailboxes.
-    #[arg(long, default_value_t = 32 * 1024 * 1024)]
-    max_total_bytes: usize,
+    #[arg(
+        long = "max-mailbox-bytes",
+        alias = "max-total-bytes",
+        default_value_t = 32 * 1024 * 1024
+    )]
+    max_mailbox_bytes: usize,
+
+    /// Maximum failed pairing PIN attempts before a slot is permanently burned (`1..=10`).
+    #[arg(long, default_value_t = MAX_PAIR_ATTEMPTS)]
+    max_pin_attempts: u8,
+
+    /// Default pairing slot TTL in seconds (`1..=900`).
+    #[arg(long, default_value_t = 300)]
+    pin_ttl_seconds: u64,
+
+    /// Maximum concurrent TCP/WebSocket connections enforced on the accept loop (`>= 1`).
+    #[arg(long, default_value_t = DEFAULT_MAX_CONNECTIONS)]
+    max_connections: usize,
 }
 
 #[tokio::main]
@@ -78,10 +109,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    let access_token = resolve_access_token(args.access_token, args.access_token_file.as_deref())?;
+    let storage_path = resolve_storage_path(args.storage_path, args.state_dir)?;
+    let pin_ttl_ms = args.pin_ttl_seconds.saturating_mul(1_000);
+
     let hosting_mode = match args.mode {
         ModeArg::Private => {
             let mut cfg = PrivateModeConfig {
-                access_token: args.access_token,
+                access_token,
                 ..PrivateModeConfig::default()
             };
             for raw in args.allow_nodes {
@@ -110,11 +145,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             iroh_relay_url: args.relay_url,
             stun_urls: args.stun_urls,
         },
+        pairing_limits: PairingLimits {
+            default_ttl_ms: pin_ttl_ms,
+            max_pin_attempts: args.max_pin_attempts,
+            ..PairingLimits::default()
+        },
         mailbox_limits: MailboxLimits {
-            max_total_bytes: args.max_total_bytes,
+            max_total_bytes: args.max_mailbox_bytes,
             ..MailboxLimits::default()
         },
-        storage_path: args.storage_path,
+        storage_path,
+        trust_forwarded_for: args.trust_forwarded_for,
+        max_connections: args.max_connections,
         ..CoordServerConfig::default()
     };
 

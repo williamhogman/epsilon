@@ -18,7 +18,7 @@ use rand::TryRngCore;
 use rand::rngs::OsRng;
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -28,7 +28,7 @@ use tracing::warn;
 
 use crate::auth::{RateLimiter, authorize_request};
 use crate::config::{
-    COORD_PROTOCOL_VERSION, CoordServerConfig, CoordServerInfo, HostingMode, MAX_PAIR_ATTEMPTS,
+    COORD_PROTOCOL_VERSION, CoordServerConfig, CoordServerInfo, HostingMode, extract_client_ip,
 };
 use crate::directory::{DirectoryStore, NodeAnnouncement};
 use crate::error::{CoordError, CoordResult};
@@ -59,6 +59,7 @@ pub struct CoordServerHandle {
 impl CoordServerHandle {
     /// Bind and start an `epsilon-coord` server on `config.bind_addr`.
     pub async fn bind(config: CoordServerConfig, clock: Arc<dyn Clock>) -> CoordResult<Self> {
+        config.validate()?;
         let now_ms = clock.now_ms();
         let mailbox_store = MailboxStore::open(
             config.mailbox_limits.clone(),
@@ -68,6 +69,8 @@ impl CoordServerHandle {
         let listener = TcpListener::bind(config.bind_addr).await?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, _) = broadcast::channel(8);
+        let max_connections = config.max_connections;
+        let conn_semaphore = Arc::new(Semaphore::new(max_connections));
 
         let state = Arc::new(SharedState {
             directory: Mutex::new(DirectoryStore::new(config.directory_limits.clone())),
@@ -94,12 +97,30 @@ impl CoordServerHandle {
                                 continue;
                             }
                         };
+                        let permit = match Arc::clone(&conn_semaphore).try_acquire_owned() {
+                            Ok(permit) => Arc::new(permit),
+                            Err(_) => {
+                                warn!(
+                                    peer = %peer_addr,
+                                    max_connections,
+                                    "coord max_connections reached; rejecting connection"
+                                );
+                                drop(stream);
+                                continue;
+                            }
+                        };
                         let conn_state = Arc::clone(&state);
                         let mut conn_shutdown = state.shutdown_tx.subscribe();
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
+                            let svc_permit = Arc::clone(&permit);
                             let svc = service_fn(move |req| {
-                                handle_request(Arc::clone(&conn_state), peer_addr, req)
+                                handle_request(
+                                    Arc::clone(&conn_state),
+                                    peer_addr,
+                                    Arc::clone(&svc_permit),
+                                    req,
+                                )
                             });
                             let conn = http1::Builder::new()
                                 .serve_connection(io, svc)
@@ -115,6 +136,7 @@ impl CoordServerHandle {
                                     conn.as_mut().graceful_shutdown();
                                 }
                             }
+                            drop(permit);
                         });
                     }
                 }
@@ -212,7 +234,7 @@ fn build_server_info(cfg: &CoordServerConfig) -> CoordServerInfo {
         relay: cfg.relay.clone(),
         max_envelope_bytes: cfg.mailbox_limits.max_envelope_bytes,
         max_mailbox_ttl_ms: cfg.mailbox_limits.max_ttl_ms,
-        max_pair_attempts: MAX_PAIR_ATTEMPTS,
+        max_pair_attempts: cfg.pairing_limits.max_pin_attempts,
     }
 }
 
@@ -225,7 +247,8 @@ fn check_auth(
     body: &[u8],
     now_ms: u64,
 ) -> CoordResult<()> {
-    let client_key = peer_addr.ip().to_string();
+    let client_key =
+        extract_client_ip(peer_addr, headers, state.config.trust_forwarded_for).to_string();
     let mut limiter = state
         .rate_limiter
         .lock()
@@ -245,6 +268,7 @@ fn check_auth(
 async fn handle_request(
     state: Arc<SharedState>,
     peer_addr: SocketAddr,
+    conn_permit: Arc<OwnedSemaphorePermit>,
     req: Request<Incoming>,
 ) -> Result<Resp, std::convert::Infallible> {
     let method = req.method().clone();
@@ -274,6 +298,7 @@ async fn handle_request(
             mailbox_id.to_owned(),
             query.as_deref(),
             now_ms,
+            conn_permit,
         ));
     }
 
@@ -470,6 +495,7 @@ fn handle_mailbox_ws_upgrade(
     mailbox_id: String,
     query: Option<&str>,
     now_ms: u64,
+    conn_permit: Arc<OwnedSemaphorePermit>,
 ) -> Resp {
     let Some(ws_key) = req
         .headers()
@@ -499,6 +525,7 @@ fn handle_mailbox_ws_upgrade(
     let shutdown_rx = state.shutdown_tx.subscribe();
 
     tokio::spawn(async move {
+        let _permit = conn_permit;
         match on_upgrade.await {
             Ok(upgraded) => {
                 serve_mailbox_ws(upgraded, backlog, rx, shutdown_rx).await;

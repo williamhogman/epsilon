@@ -3,22 +3,38 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use epsilon_crypto::Zeroizing;
 use epsilon_proto::PeerId;
+use http::HeaderMap;
 use serde::{Deserialize, Serialize};
+
+use crate::error::{CoordError, CoordResult};
 
 /// Wire protocol version advertised by `/v1/info`.
 pub const COORD_PROTOCOL_VERSION: &str = "epsilon-coord/v1";
 
-/// Maximum failed pairing attempts before a pairing slot is permanently burned (`410 Gone`).
+/// Default maximum failed pairing attempts before a pairing slot is permanently burned (`410 Gone`).
 pub const MAX_PAIR_ATTEMPTS: u8 = 3;
+
+/// Minimum configurable failed pairing attempts before slot burn.
+pub const MIN_PIN_ATTEMPTS: u8 = 1;
+
+/// Maximum configurable failed pairing attempts before slot burn.
+pub const MAX_CONFIGURABLE_PIN_ATTEMPTS: u8 = 10;
 
 /// Default pairing slot TTL in milliseconds (5 minutes).
 pub const DEFAULT_PAIR_TTL_MS: u64 = 300_000;
 
+/// Minimum pairing slot TTL in milliseconds (1 second).
+pub const MIN_PAIR_TTL_MS: u64 = 1_000;
+
 /// Maximum pairing slot TTL in milliseconds (15 minutes).
 pub const MAX_PAIR_TTL_MS: u64 = 900_000;
+
+/// Default maximum concurrent TCP connections enforced by `CoordServerHandle`.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
 /// Default maximum HTTP request body size (256 KiB).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024;
@@ -169,6 +185,7 @@ pub struct PairingLimits {
     pub max_slots: usize,
     pub default_ttl_ms: u64,
     pub max_ttl_ms: u64,
+    pub max_pin_attempts: u8,
     pub per_slot_rate_capacity: u32,
     pub per_slot_rate_refill_per_sec: f64,
 }
@@ -179,9 +196,35 @@ impl Default for PairingLimits {
             max_slots: 4_096,
             default_ttl_ms: DEFAULT_PAIR_TTL_MS,
             max_ttl_ms: MAX_PAIR_TTL_MS,
+            max_pin_attempts: MAX_PAIR_ATTEMPTS,
             per_slot_rate_capacity: 12,
             per_slot_rate_refill_per_sec: 2.0,
         }
+    }
+}
+
+impl PairingLimits {
+    /// Validate pairing limits fail-closed (`max_pin_attempts` in `1..=10`, TTL bounds sane).
+    pub fn validate(&self) -> CoordResult<()> {
+        if !(MIN_PIN_ATTEMPTS..=MAX_CONFIGURABLE_PIN_ATTEMPTS).contains(&self.max_pin_attempts) {
+            return Err(CoordError::InvalidInput(format!(
+                "max_pin_attempts {} out of allowed range {}..={}",
+                self.max_pin_attempts, MIN_PIN_ATTEMPTS, MAX_CONFIGURABLE_PIN_ATTEMPTS
+            )));
+        }
+        if self.default_ttl_ms < MIN_PAIR_TTL_MS || self.default_ttl_ms > MAX_PAIR_TTL_MS {
+            return Err(CoordError::InvalidInput(format!(
+                "default_ttl_ms {} out of allowed range {}..={}",
+                self.default_ttl_ms, MIN_PAIR_TTL_MS, MAX_PAIR_TTL_MS
+            )));
+        }
+        if self.max_ttl_ms < self.default_ttl_ms || self.max_ttl_ms > MAX_PAIR_TTL_MS {
+            return Err(CoordError::InvalidInput(format!(
+                "max_ttl_ms {} must be in {}..={}",
+                self.max_ttl_ms, self.default_ttl_ms, MAX_PAIR_TTL_MS
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -223,6 +266,12 @@ pub struct CoordServerConfig {
     /// Optional path for pure-Rust atomic snapshot persistence of unexpired encrypted mailbox state.
     pub storage_path: Option<PathBuf>,
     pub max_body_bytes: usize,
+    /// When `false` (default), ignore `X-Forwarded-For` and rate-limit strictly by TCP `peer_addr.ip()`.
+    /// When `true`, extract the rightmost valid IP from `X-Forwarded-For` (resisting client-side
+    /// leftmost spoofing behind a trusted reverse proxy), falling back to `peer_addr.ip()`.
+    pub trust_forwarded_for: bool,
+    /// Maximum concurrent TCP/WebSocket connections allowed (`>= 1`, fail-closed).
+    pub max_connections: usize,
 }
 
 impl Default for CoordServerConfig {
@@ -236,8 +285,114 @@ impl Default for CoordServerConfig {
             mailbox_limits: MailboxLimits::default(),
             storage_path: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            trust_forwarded_for: false,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
         }
     }
+}
+
+impl CoordServerConfig {
+    /// Validate server configuration fail-closed before binding.
+    pub fn validate(&self) -> CoordResult<()> {
+        if self.max_connections == 0 {
+            return Err(CoordError::InvalidInput(
+                "max_connections must be >= 1".to_owned(),
+            ));
+        }
+        if self.mailbox_limits.max_total_bytes == 0 {
+            return Err(CoordError::InvalidInput(
+                "max_total_bytes must be >= 1".to_owned(),
+            ));
+        }
+        self.pairing_limits.validate()?;
+        Ok(())
+    }
+}
+
+/// Read an operator Private-mode access token from a runtime file path, trimming trailing `\r`/`\n`
+/// and failing closed on missing, unreadable, or empty files (never exposing secret contents).
+pub fn read_access_token_file(path: &Path) -> CoordResult<Zeroizing<String>> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        CoordError::InvalidInput(format!(
+            "failed to read access token file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        return Err(CoordError::InvalidInput(format!(
+            "access token file '{}' is empty",
+            path.display()
+        )));
+    }
+    Ok(Zeroizing::new(trimmed.to_owned()))
+}
+
+/// Resolve mutually exclusive `--access-token` vs `--access-token-file` fail-closed.
+pub fn resolve_access_token(
+    inline_token: Option<String>,
+    token_file: Option<&Path>,
+) -> CoordResult<Option<String>> {
+    match (inline_token, token_file) {
+        (Some(_), Some(_)) => Err(CoordError::InvalidInput(
+            "cannot specify both --access-token and --access-token-file".to_owned(),
+        )),
+        (None, Some(path)) => {
+            let tok = read_access_token_file(path)?;
+            Ok(Some((*tok).clone()))
+        }
+        (Some(tok), None) => {
+            if tok.trim().is_empty() {
+                return Err(CoordError::InvalidInput(
+                    "access token cannot be empty".to_owned(),
+                ));
+            }
+            Ok(Some(tok))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// Resolve mutually exclusive `--storage-path` vs `--state-dir` (`<DIR>/mailbox.snapshot.json`).
+pub fn resolve_storage_path(
+    storage_path: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+) -> CoordResult<Option<PathBuf>> {
+    match (storage_path, state_dir) {
+        (Some(_), Some(_)) => Err(CoordError::InvalidInput(
+            "cannot specify both --storage-path and --state-dir".to_owned(),
+        )),
+        (None, Some(dir)) => Ok(Some(dir.join("mailbox.snapshot.json"))),
+        (Some(path), None) => Ok(Some(path)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Extract the effective client IP for rate limiting.
+///
+/// When `trust_forwarded_for` is `false`, `X-Forwarded-For` is ignored completely and `peer_addr.ip()`
+/// is returned. When `true`, the **rightmost valid IP** in `X-Forwarded-For` is returned (preventing
+/// client-side leftmost XFF spoofing behind a trusted reverse proxy), falling back to `peer_addr.ip()`.
+pub fn extract_client_ip(
+    peer_addr: SocketAddr,
+    headers: &HeaderMap,
+    trust_forwarded_for: bool,
+) -> IpAddr {
+    if !trust_forwarded_for {
+        return peer_addr.ip();
+    }
+    for header_val in headers.get_all("x-forwarded-for").iter().rev() {
+        let Ok(raw) = header_val.to_str() else {
+            continue;
+        };
+        for part in raw.rsplit(',') {
+            let candidate = part.trim().trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = candidate.parse::<IpAddr>() {
+                return ip;
+            }
+        }
+    }
+    peer_addr.ip()
 }
 
 /// Public server info returned by `GET /v1/info`.

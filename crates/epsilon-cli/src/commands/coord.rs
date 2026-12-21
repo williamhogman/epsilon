@@ -8,9 +8,10 @@ use std::sync::Arc;
 use clap::{Args, Subcommand, ValueEnum};
 use epsilon_coord::{
     CoordAuth, CoordClient, CoordServerConfig, CoordServerHandle, CreatePairSlotRequest,
-    DirectoryEpochTracker, HostingMode, MailboxLimits, MailboxPayloadKind, NodeAnnouncement,
-    OpenModeConfig, PairInviteUri, PinFormat, PrivateModeConfig, RelayConfig, Spake2Host,
-    SystemClock, X25519KeyPair, generate_mobile_pin, open_mailbox_envelope, seal_mailbox_envelope,
+    DEFAULT_MAX_CONNECTIONS, DirectoryEpochTracker, HostingMode, MAX_PAIR_ATTEMPTS, MailboxLimits,
+    MailboxPayloadKind, NodeAnnouncement, OpenModeConfig, PairInviteUri, PairingLimits, PinFormat,
+    PrivateModeConfig, RelayConfig, Spake2Host, SystemClock, X25519KeyPair, generate_mobile_pin,
+    open_mailbox_envelope, resolve_access_token, resolve_storage_path, seal_mailbox_envelope,
 };
 use epsilon_crypto::{Clock, Ed25519KeyPair, SwarmKey, encode_base64};
 use epsilon_proto::PeerId;
@@ -60,20 +61,36 @@ pub enum CoordCommands {
         mode: CoordModeArg,
         #[arg(long)]
         access_token: Option<String>,
+        #[arg(long)]
+        access_token_file: Option<PathBuf>,
         #[arg(long = "allow-node")]
         allow_nodes: Vec<String>,
         #[arg(long = "allow-ca")]
         allow_cas: Vec<String>,
         #[arg(long, default_value_t = 12)]
         pow_bits: u8,
+        #[arg(long, default_value_t = false)]
+        trust_forwarded_for: bool,
         #[arg(long)]
         relay_url: Option<String>,
         #[arg(long = "stun-url")]
         stun_urls: Vec<String>,
         #[arg(long)]
         storage_path: Option<PathBuf>,
-        #[arg(long, default_value_t = 32 * 1024 * 1024)]
-        max_total_bytes: usize,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(
+            long = "max-mailbox-bytes",
+            alias = "max-total-bytes",
+            default_value_t = 32 * 1024 * 1024
+        )]
+        max_mailbox_bytes: usize,
+        #[arg(long, default_value_t = MAX_PAIR_ATTEMPTS)]
+        max_pin_attempts: u8,
+        #[arg(long, default_value_t = 300)]
+        pin_ttl_seconds: u64,
+        #[arg(long, default_value_t = DEFAULT_MAX_CONNECTIONS)]
+        max_connections: usize,
     },
     /// Inspect public coordinator capability advertisement (`GET /v1/info`).
     Info {
@@ -222,18 +239,29 @@ pub async fn run_coord_command(args: CoordArgs) -> CliResult<()> {
             bind,
             mode,
             access_token,
+            access_token_file,
             allow_nodes,
             allow_cas,
             pow_bits,
+            trust_forwarded_for,
             relay_url,
             stun_urls,
             storage_path,
-            max_total_bytes,
+            state_dir,
+            max_mailbox_bytes,
+            max_pin_attempts,
+            pin_ttl_seconds,
+            max_connections,
         } => {
+            let resolved_token = resolve_access_token(access_token, access_token_file.as_deref())
+                .map_err(map_coord_err)?;
+            let resolved_storage =
+                resolve_storage_path(storage_path, state_dir).map_err(map_coord_err)?;
+            let pin_ttl_ms = pin_ttl_seconds.saturating_mul(1_000);
             let hosting_mode = match mode {
                 CoordModeArg::Private => {
                     let mut cfg = PrivateModeConfig {
-                        access_token,
+                        access_token: resolved_token,
                         ..PrivateModeConfig::default()
                     };
                     for raw in allow_nodes {
@@ -262,11 +290,18 @@ pub async fn run_coord_command(args: CoordArgs) -> CliResult<()> {
                     iroh_relay_url: relay_url,
                     stun_urls,
                 },
+                pairing_limits: PairingLimits {
+                    default_ttl_ms: pin_ttl_ms,
+                    max_pin_attempts,
+                    ..PairingLimits::default()
+                },
                 mailbox_limits: MailboxLimits {
-                    max_total_bytes,
+                    max_total_bytes: max_mailbox_bytes,
                     ..MailboxLimits::default()
                 },
-                storage_path,
+                storage_path: resolved_storage,
+                trust_forwarded_for,
+                max_connections,
                 ..CoordServerConfig::default()
             };
             let handle = CoordServerHandle::bind(config, clock)

@@ -3812,11 +3812,22 @@ fn parses_epsilon_coord_subcommands() {
         "coord",
         "serve",
         "--bind",
-        "127.0.0.1:7788",
+        "[::1]:7788",
         "--mode",
         "private",
-        "--access-token",
-        "secret-tok",
+        "--access-token-file",
+        "/run/credentials/epsilon-coord.service/access-token",
+        "--trust-forwarded-for",
+        "--state-dir",
+        "/var/lib/epsilon-coord",
+        "--max-mailbox-bytes",
+        "16777216",
+        "--max-pin-attempts",
+        "5",
+        "--pin-ttl-seconds",
+        "180",
+        "--max-connections",
+        "128",
         "--relay-url",
         "https://relay.example.test",
     ])
@@ -3827,18 +3838,53 @@ fn parses_epsilon_coord_subcommands() {
                 bind,
                 mode,
                 access_token,
+                access_token_file,
+                trust_forwarded_for,
+                state_dir,
+                max_mailbox_bytes,
+                max_pin_attempts,
+                pin_ttl_seconds,
+                max_connections,
                 relay_url,
                 ..
             } => {
-                assert_eq!(bind.to_string(), "127.0.0.1:7788");
+                assert_eq!(bind.to_string(), "[::1]:7788");
                 assert_eq!(mode, super::coord::CoordModeArg::Private);
-                assert_eq!(access_token.as_deref(), Some("secret-tok"));
+                assert_eq!(access_token, None);
+                assert_eq!(
+                    access_token_file.as_deref(),
+                    Some(std::path::Path::new(
+                        "/run/credentials/epsilon-coord.service/access-token"
+                    ))
+                );
+                assert!(trust_forwarded_for);
+                assert_eq!(
+                    state_dir.as_deref(),
+                    Some(std::path::Path::new("/var/lib/epsilon-coord"))
+                );
+                assert_eq!(max_mailbox_bytes, 16_777_216);
+                assert_eq!(max_pin_attempts, 5);
+                assert_eq!(pin_ttl_seconds, 180);
+                assert_eq!(max_connections, 128);
                 assert_eq!(relay_url.as_deref(), Some("https://relay.example.test"));
             }
             other => panic!("unexpected coord subcommand: {other:?}"),
         },
         other => panic!("unexpected top-level command: {other:?}"),
     }
+
+    // Legacy `--max-total-bytes` alias continues to parse cleanly.
+    let alias_cli = Cli::try_parse_from(["epsilon", "coord", "serve", "--max-total-bytes", "4096"])
+        .expect("max-total-bytes alias parses");
+    assert!(matches!(
+        alias_cli.command,
+        Some(Commands::Coord(super::coord::CoordArgs {
+            command: super::coord::CoordCommands::Serve {
+                max_mailbox_bytes: 4096,
+                ..
+            }
+        }))
+    ));
 
     let info_cli =
         Cli::try_parse_from(["epsilon", "coord", "info", "--url", "http://127.0.0.1:7777"])
