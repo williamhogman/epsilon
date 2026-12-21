@@ -28,7 +28,23 @@ struct HealthRow {
 #[derive(Default)]
 struct TaskSummary {
     running: BTreeSet<TaskId>,
+    swarm_waits: BTreeSet<TaskId>,
     last_event: Option<u64>,
+}
+
+// Recognize a direct CLI invocation only. A script that mentions a wait,
+// possibly in a comment or as an argument, tells us nothing about its phase.
+fn is_swarm_wait(command: &str) -> bool {
+    use crate::commands::Cli;
+    use clap::Parser;
+
+    let command = command.trim_matches([' ', '\t', '\r', '\n']);
+    let words = command.split_ascii_whitespace();
+    words.clone().take(3).eq(["epsilon", "swarm", "wait"])
+        && command
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_,. =\t".contains(&b))
+        && Cli::try_parse_from(words).is_ok()
 }
 
 fn rows<T: DeserializeOwned>(mut response: Value, key: &str) -> CliResult<Vec<T>> {
@@ -78,6 +94,9 @@ fn project(
         if matches!(task.state, TaskState::Running) {
             if task.finished_at_ms.is_some() {
                 return Err(CliError::Usage("running task has a finish time".into()));
+            }
+            if is_swarm_wait(&task.command) {
+                summary.swarm_waits.insert(task.id.clone());
             }
             summary.running.insert(task.id);
         }
@@ -140,6 +159,7 @@ fn project(
         row["head_id"] = json!(session.head_id);
         row["running_tasks"] = json!(tasks.running.len());
         row["running_task_ids"] = json!(tasks.running);
+        row["swarm_wait_task_ids"] = json!(tasks.swarm_waits);
         row["last_task_event_ms"] = json!(tasks.last_event);
         row["last_health_sample"] = by_health.remove(sid).unwrap_or_default();
     }
@@ -173,6 +193,12 @@ pub(super) fn render(row: &Value, state: MemberState) -> String {
     ));
     if row["running_tasks"] != 0 {
         parts.push(format!("ids={}", row["running_task_ids"]));
+    }
+    if let Some(waits) = row["swarm_wait_task_ids"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+    {
+        parts.push(format!("swarm_wait_tasks={}", waits.len()));
     }
     if let Some(ms) = row["last_task_event_ms"].as_u64() {
         parts.push(format!("last_task_event={}", timestamp(ms)));

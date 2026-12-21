@@ -81,7 +81,10 @@ or a new turn. Neither timestamp proves current progress.
 
 The view shows recorded wait and block reasons when available. Members
 hosted on another peer or without a matching session show unknown activity.
-A missing health sample is `null`. The added fields omit commands, logs and
+A missing health sample is `null`. The `swarm_wait_task_ids` field identifies
+running tasks whose recorded command is a simple, direct `epsilon swarm wait`
+invocation. A wait can be quiet. Complex shell scripts remain unclassified,
+and this label leaves the health sample unchanged. The added fields omit commands, logs and
 transcript text. Use a running task ID with `epsilon task status` on the same
 node to investigate further.
 

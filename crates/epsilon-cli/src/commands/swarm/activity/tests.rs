@@ -133,6 +133,46 @@ fn no_join_across_swarms_members_or_peers() {
 }
 
 #[test]
+fn direct_swarm_wait_is_visible_without_revealing_arguments_or_overriding_health() {
+    let mut wait = task("a");
+    wait.command =
+        "epsilon swarm wait --swarm sw --members private-name --timeout-ms 1234\n".into();
+    let mut finished = wait.clone();
+    finished.id = "done".into();
+    finished.state = TaskState::Exited { exit_code: 0 };
+    let mut sample = health();
+    sample.badge.tone = epsilon_proto::BadgeTone::Stuck;
+    let data = project(
+        &roster(),
+        vec![session()],
+        vec![wait, finished, task("b")],
+        vec![sample],
+    )
+    .unwrap();
+    let row = &data["worker"];
+    assert_eq!(row["swarm_wait_task_ids"], json!(["a"]));
+    assert_eq!(row["running_tasks"], 2);
+    assert!(!data.to_string().contains("private"));
+    let text = render(row, MemberState::Working);
+    assert!(text.contains("swarm_wait_tasks=1"));
+    assert!(text.contains("last_health_sample=stuck"));
+    assert!(is_swarm_wait(
+        "epsilon swarm wait --members=a,b --any --json"
+    ));
+    for other in [
+        "echo epsilon swarm wait",
+        "epsilon swarm wait; echo more",
+        "epsilon swarm wait --members $NAME",
+        "epsilon swarm wait\necho more",
+        "epsilon swarm wait --help",
+        "epsilon swarm wait --invalid",
+        "epsilon swarm waiting",
+    ] {
+        assert!(!is_swarm_wait(other), "{other}");
+    }
+}
+
+#[test]
 fn rejects_malformed_or_ambiguous_evidence() {
     for invalid in [json!({}), json!({"tasks":null}), json!({"tasks":[{}]})] {
         assert!(rows::<TaskInfo>(invalid, "tasks").is_err());
