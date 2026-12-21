@@ -63,7 +63,15 @@ pub use card::{
     CardTransitionParams, CardTriageOp, MAX_CARD_ACTIONS, MAX_CARD_BODY_BYTES, MAX_CARD_CHOICES,
     MAX_CARD_DATA_JSON_BYTES, MAX_CARD_TYPE_TAG_LEN,
 };
-pub use compute::{BootstrapCommandPlan, ComputeBudget, VmHandle, VmSpec, VmState};
+pub use compute::{
+    AttachmentMode, BootstrapCommandPlan, COMPUTE_PROTOCOL_VERSION_V1, ComputeBudget,
+    ComputeProviderInfo, ProviderCapabilities, SANDBOX_ERR_AUTH_REQUIRED,
+    SANDBOX_ERR_BUSY_OR_QUOTA, SANDBOX_ERR_DIRTY_WORKSPACE, SANDBOX_ERR_EXEC_TIMEOUT,
+    SANDBOX_ERR_NOT_FOUND, SANDBOX_ERR_PATH_OUTSIDE_WORKSPACE, SandboxExecChunk,
+    SandboxExecOutputStream, SandboxExecRequest, SandboxExecResult, SandboxHandle,
+    SandboxSalvageFormat, SandboxSalvageResult, SandboxSignal, SandboxSpec, SandboxState,
+    SandboxSyncDirection, SandboxSyncResult, SandboxSyncSpec, VmHandle, VmSpec, VmState,
+};
 pub use dispatch::{
     ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, DEFAULT_MAX_CONCURRENT_REMOTE_WORKERS,
     DEFAULT_MAX_DISPATCH_TTL_MS, DispatchAck, DispatchAckStatus, DispatchWireFrame,

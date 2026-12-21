@@ -8,6 +8,7 @@ members = [
     "crates/epsilon-bus",
     "crates/epsilon-gemini",
     "crates/epsilon-openai",
+    "crates/epsilon-compute",
     "crates/epsilon-mcp",
     "crates/epsilon-workspace",
     "crates/epsilon-daemon",
@@ -33,6 +34,7 @@ epsilon-core = { path = "crates/epsilon-core" }
 epsilon-bus = { path = "crates/epsilon-bus" }
 epsilon-gemini = { path = "crates/epsilon-gemini" }
 epsilon-openai = { path = "crates/epsilon-openai" }
+epsilon-compute = { path = "crates/epsilon-compute" }
 epsilon-mcp = { path = "crates/epsilon-mcp" }
 epsilon-workspace = { path = "crates/epsilon-workspace" }
 epsilon-daemon = { path = "crates/epsilon-daemon" }

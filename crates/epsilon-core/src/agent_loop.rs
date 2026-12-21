@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use epsilon_proto::{
-    AssistantPart, BashArgs, CoreTool, DaemonEvent, DirenvMode, DrainInterruptPhase, EntryId,
-    EntryKind, ImageAttachment, ModelConfig, PromptMode, ScopeId, SessionEntry, SessionId,
-    SessionMeta, SessionState, SwarmId, SystemNoticeKind, TaskInfo, TokenUsage, ToolCall,
-    ToolResult, ViewImageArgs,
+    AssistantPart, AttachmentMode, BashArgs, CoreTool, DaemonEvent, DirenvMode,
+    DrainInterruptPhase, EntryId, EntryKind, ImageAttachment, ModelConfig, PromptMode, ScopeId,
+    SessionEntry, SessionId, SessionMeta, SessionState, SwarmId, SystemNoticeKind, TaskInfo,
+    TokenUsage, ToolCall, ToolResult, ViewImageArgs,
 };
 use futures::channel::mpsc::UnboundedSender;
 use futures::future::FusedFuture;
@@ -100,6 +100,10 @@ pub struct AgentLoopConfig {
     /// Optional `direnv` mode override forwarded into `BashRunRequest.direnv_mode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direnv_mode: Option<DirenvMode>,
+    /// Optional remote sandbox attachment mode (`RemoteExec` splits host `state_fs` from
+    /// sandbox `workspace_fs` and exports `EPSILON_SANDBOX_MODE=remote_exec` into `bash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<AttachmentMode>,
 }
 
 impl AgentLoopConfig {
@@ -123,6 +127,7 @@ impl AgentLoopConfig {
             max_turn_iterations: DEFAULT_MAX_TURN_ITERATIONS,
             is_reflector: false,
             direnv_mode: None,
+            sandbox_mode: None,
         }
     }
 
@@ -393,6 +398,9 @@ pub struct TurnRunSummary {
 /// `ProcessRunner`, and `ModelClient` (ADR 0003, ADR 0004, PR-01, PR-02, PR-03, PR-10).
 pub struct AgentLoop {
     deps: AgentRuntimeDeps,
+    /// Workspace-tree filesystem seam used for `view_image` and remote workspace operations,
+    /// isolated from host-local `deps.fs` (`state_fs`) in `RemoteExec` sandbox sessions.
+    workspace_fs: Arc<dyn WorkspaceFs>,
     config: AgentLoopConfig,
     session_id: SessionId,
     model_config: ModelConfig,
@@ -434,8 +442,10 @@ impl AgentLoop {
             direnv_mode: config.direnv_mode,
         };
 
+        let workspace_fs = Arc::clone(&deps.fs);
         let mut agent = Self {
             deps,
+            workspace_fs,
             config,
             session_id,
             model_config: model,
@@ -515,8 +525,10 @@ impl AgentLoop {
                 .await?;
         }
 
+        let workspace_fs = Arc::clone(&deps.fs);
         let mut agent = Self {
             deps,
+            workspace_fs,
             config,
             session_id,
             model_config: active_model,
@@ -550,6 +562,28 @@ impl AgentLoop {
     /// Attach an event sink to observe all `DaemonEvent` emissions in exact deterministic order.
     pub fn set_event_sink(&mut self, tx: Option<UnboundedSender<DaemonEvent>>) {
         self.event_tx = tx;
+    }
+
+    /// Bind an explicit workspace filesystem seam (such as `RemoteWorkspaceFs` for `RemoteExec`
+    /// sandboxes), keeping daemon session logs and metadata strictly on host `state_fs`.
+    pub fn with_workspace_fs(mut self, workspace_fs: Arc<dyn WorkspaceFs>) -> Self {
+        self.workspace_fs = workspace_fs;
+        self
+    }
+
+    /// Replace the workspace filesystem seam bound to this `AgentLoop`.
+    pub fn set_workspace_fs(&mut self, workspace_fs: Arc<dyn WorkspaceFs>) {
+        self.workspace_fs = workspace_fs;
+    }
+
+    /// Host-local state filesystem seam used for session JSONL logs and daemon metadata.
+    pub fn state_fs(&self) -> &Arc<dyn WorkspaceFs> {
+        &self.deps.fs
+    }
+
+    /// Workspace-tree filesystem seam used for `view_image` and sandbox workspace I/O.
+    pub fn workspace_fs(&self) -> &Arc<dyn WorkspaceFs> {
+        &self.workspace_fs
     }
 
     /// Obtain a clone of the shared control handle for mid-turn steering, follow-ups, and cancel.
@@ -1454,6 +1488,13 @@ impl AgentLoop {
         if let Some(scope_id) = &self.config.scope_id {
             env.insert("EPSILON_SCOPE".to_owned(), scope_id.as_str().to_owned());
         }
+        if let Some(mode) = self.config.sandbox_mode {
+            let mode_str = match mode {
+                AttachmentMode::RemoteExec => "remote_exec",
+                AttachmentMode::MeshPeer => "mesh_peer",
+            };
+            env.insert("EPSILON_SANDBOX_MODE".to_owned(), mode_str.to_owned());
+        }
 
         let is_background = args.background.unwrap_or(false);
         let req = BashRunRequest {
@@ -1627,6 +1668,14 @@ impl AgentLoop {
                         .fs
                         .write_bytes(&path, fallback_body.as_bytes())
                         .await?;
+                    if self.config.sandbox_mode == Some(AttachmentMode::RemoteExec) {
+                        let mirror_path =
+                            format!("/tmp/epsilon-logs/{safe_session}-{safe_call}.log");
+                        let _ = self
+                            .workspace_fs
+                            .write_bytes(&mirror_path, fallback_body.as_bytes())
+                            .await;
+                    }
                     Some(path)
                 }
             };
@@ -1654,6 +1703,14 @@ impl AgentLoop {
                             .fs
                             .write_bytes(&path, full_output.as_bytes())
                             .await?;
+                        if self.config.sandbox_mode == Some(AttachmentMode::RemoteExec) {
+                            let mirror_path =
+                                format!("/tmp/epsilon-logs/{safe_session}-{safe_call}.log");
+                            let _ = self
+                                .workspace_fs
+                                .write_bytes(&mirror_path, full_output.as_bytes())
+                                .await;
+                        }
                         Some(path)
                     }
                 }
@@ -1733,7 +1790,7 @@ impl AgentLoop {
         };
 
         let resolved_path = join_posix_path(&self.config.workspace_path, &args.path);
-        let bytes = match self.deps.fs.read_bytes(&resolved_path).await {
+        let bytes = match self.workspace_fs.read_bytes(&resolved_path).await {
             Ok(b) => b,
             Err(err) => {
                 return ToolResult {

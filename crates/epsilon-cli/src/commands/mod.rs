@@ -2,6 +2,7 @@
 
 mod args;
 mod board_v2;
+mod compute;
 mod daemon;
 mod gemini;
 pub mod service;
@@ -37,6 +38,7 @@ pub use crate::connect::{
 };
 
 use self::board_v2::run_board_v2_command;
+use self::compute::run_compute_command;
 use self::daemon::run_daemon_command;
 use self::gemini::{run_cache_command, run_file_command, run_models_command, run_patch_command};
 use self::session::{run_mcp_command, run_schedule_command, run_session_command, run_task_command};
@@ -273,6 +275,10 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         Some(Commands::Mcp(args)) => {
             let conn = transport.connect().await?;
             run_mcp_command(conn.client(), conn.is_remote(), args).await
+        }
+        Some(Commands::Compute(args)) => {
+            let conn = transport.connect().await?;
+            run_compute_command(conn.client(), args).await
         }
         Some(Commands::Cache(args)) => {
             let conn = transport.connect().await?;

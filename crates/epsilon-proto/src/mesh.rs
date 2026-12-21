@@ -783,6 +783,16 @@ pub enum DaemonRpcMethod {
     AgentSalvage,
     #[serde(rename = "artifact.gc")]
     ArtifactGc,
+    #[serde(rename = "compute.providers")]
+    ComputeProviders,
+    #[serde(rename = "compute.provision")]
+    ComputeProvision,
+    #[serde(rename = "compute.list")]
+    ComputeList,
+    #[serde(rename = "compute.status")]
+    ComputeStatus,
+    #[serde(rename = "compute.destroy")]
+    ComputeDestroy,
 
     // --- ProjectMutate (44) ---
     #[serde(rename = "swarm.create")]
@@ -1070,6 +1080,11 @@ impl DaemonRpcMethod {
         Self::AgentUnstick,
         Self::AgentSalvage,
         Self::ArtifactGc,
+        Self::ComputeProviders,
+        Self::ComputeProvision,
+        Self::ComputeList,
+        Self::ComputeStatus,
+        Self::ComputeDestroy,
         // ProjectMutate (37)
         Self::SwarmCreate,
         Self::SwarmAdd,
@@ -1261,6 +1276,11 @@ impl DaemonRpcMethod {
             Self::AgentUnstick => "agent.unstick",
             Self::AgentSalvage => "agent.salvage",
             Self::ArtifactGc => "artifact.gc",
+            Self::ComputeProviders => "compute.providers",
+            Self::ComputeProvision => "compute.provision",
+            Self::ComputeList => "compute.list",
+            Self::ComputeStatus => "compute.status",
+            Self::ComputeDestroy => "compute.destroy",
             // ProjectMutate
             Self::SwarmCreate => "swarm.create",
             Self::SwarmAdd => "swarm.add",
@@ -1453,6 +1473,11 @@ impl DaemonRpcMethod {
             "agent.unstick" => Some(Self::AgentUnstick),
             "agent.salvage" => Some(Self::AgentSalvage),
             "artifact.gc" => Some(Self::ArtifactGc),
+            "compute.providers" => Some(Self::ComputeProviders),
+            "compute.provision" => Some(Self::ComputeProvision),
+            "compute.list" => Some(Self::ComputeList),
+            "compute.status" => Some(Self::ComputeStatus),
+            "compute.destroy" => Some(Self::ComputeDestroy),
             // ProjectMutate
             "swarm.create" => Some(Self::SwarmCreate),
             "swarm.add" => Some(Self::SwarmAdd),
@@ -1644,7 +1669,12 @@ impl DaemonRpcMethod {
             | Self::AgentNudge
             | Self::AgentUnstick
             | Self::AgentSalvage
-            | Self::ArtifactGc => RpcAccessClass::OwnerAdmin,
+            | Self::ArtifactGc
+            | Self::ComputeProviders
+            | Self::ComputeProvision
+            | Self::ComputeList
+            | Self::ComputeStatus
+            | Self::ComputeDestroy => RpcAccessClass::OwnerAdmin,
 
             Self::SwarmCreate
             | Self::SwarmAdd
@@ -2268,7 +2298,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 180);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 185);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -2297,7 +2327,7 @@ mod tests {
         }
 
         assert_eq!(counts[&RpcAccessClass::LocalOnly], 33);
-        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 55);
+        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 60);
         assert_eq!(counts[&RpcAccessClass::ProjectMutate], 44);
         assert_eq!(counts[&RpcAccessClass::ScopedRead], 34);
         assert_eq!(counts[&RpcAccessClass::NodeRead], 13);

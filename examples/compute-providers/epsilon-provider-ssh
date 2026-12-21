@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Reference vendor-neutral `epsilon-compute-v1` provider wrapping a bare SSH host (`RemoteExec`).
+
+Configured in user-local `~/.config/epsilon/compute.json` (mode 0600):
+  "ssh-box": {
+    "command": "/path/to/epsilon-provider-ssh",
+    "args": ["--host", "devbox.example.net", "--key", "~/.ssh/id_ed25519"],
+    "default_attachment": "remote_exec"
+  }
+"""
+
+import argparse
+import base64
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+WRITE_LOCK = threading.Lock()
+SANDBOXES = {}
+ACTIVE_PROCS = {}
+
+
+def send(obj):
+    line = json.dumps(obj, separators=(",", ":")) + "\n"
+    with WRITE_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def send_ok(req_id, result):
+    send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+
+def send_err(req_id, code, message):
+    send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+
+def validate_slug(label, value):
+    if not isinstance(value, str) or not SLUG_RE.match(value):
+        raise ValueError(f"invalid {label}: {value!r}")
+
+
+def ssh_base(cfg):
+    cmd = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-T",
+    ]
+    if cfg.key:
+        cmd.extend(["-i", os.path.expanduser(cfg.key)])
+    target = f"{cfg.user}@{cfg.host}" if cfg.user else cfg.host
+    cmd.append(target)
+    return cmd
+
+
+def ssh_run(cfg, remote_cmd, input_bytes=None):
+    return subprocess.run(
+        [*ssh_base(cfg), remote_cmd],
+        input=input_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+
+
+def handle_request(req, cfg):
+    req_id = req.get("id")
+    method = req.get("method")
+    params = req.get("params") or {}
+
+    try:
+        if method == "provider.hello":
+            send_ok(
+                req_id,
+                {
+                    "protocol_version": 1,
+                    "provider_name": "ssh-box",
+                    "capabilities": {
+                        "protocol_version": 1,
+                        "remote_exec": True,
+                        "mesh_peer": False,
+                        "pause_resume": False,
+                        "file_io": True,
+                        "git_sync": False,
+                        "salvage_export": True,
+                        "control_callback": False,
+                        "supported_profiles": ["default"],
+                    },
+                },
+            )
+            return
+
+        if method == "sandbox.provision":
+            spec = params["spec"]
+            validate_slug("name", spec["name"])
+            validate_slug("provider", spec["provider"])
+            sid = f"ssh-{uuid.uuid4().hex[:12]}"
+            base = os.path.normpath(cfg.base_dir)
+            if not base.startswith("/") or base == "/":
+                send_err(req_id, -32602, f"invalid base_dir '{cfg.base_dir}'")
+                return
+            raw_workdir = spec.get("workdir") or f"{base}/{sid}"
+            if "\x00" in raw_workdir or "\\" in raw_workdir or ".." in raw_workdir.split("/"):
+                send_err(req_id, -32006, f"invalid workdir '{raw_workdir}'")
+                return
+            workdir = os.path.normpath(raw_workdir)
+            if not workdir.startswith(base + "/") or workdir == "/":
+                send_err(req_id, -32006, f"workdir '{workdir}' must be a strict subdirectory under '{base}'")
+                return
+            res = ssh_run(cfg, f"mkdir -p -- {shlex.quote(workdir)}")
+            if res.returncode != 0:
+                send_err(req_id, -32002, res.stderr.decode("utf-8", errors="replace").strip())
+                return
+            handle = {
+                "id": sid,
+                "name": spec["name"],
+                "provider": spec["provider"],
+                "state": "running",
+                "attachment": "remote_exec",
+                "workspace_path": workdir,
+                "estimated_cost_cents": spec.get("estimated_cost_cents", 0),
+                "created_at_ms": int(time.time() * 1000),
+            }
+            SANDBOXES[sid] = handle
+            send_ok(req_id, handle)
+            return
+
+        if method == "sandbox.status":
+            sid = params["id"]
+            validate_slug("id", sid)
+            h = SANDBOXES.get(sid)
+            if h is None:
+                send_err(req_id, -32001, f"sandbox '{sid}' not found")
+            else:
+                send_ok(req_id, h)
+            return
+
+        if method == "sandbox.list":
+            send_ok(req_id, {"sandboxes": list(SANDBOXES.values())})
+            return
+
+        if method == "sandbox.salvage":
+            sid = params["id"]
+            validate_slug("id", sid)
+            h = SANDBOXES.get(sid)
+            if h is None:
+                send_err(req_id, -32001, f"sandbox '{sid}' not found")
+                return
+            base = os.path.normpath(cfg.base_dir)
+            ws_norm = os.path.normpath(h["workspace_path"])
+            if ws_norm == "/" or not ws_norm.startswith(base + "/"):
+                send_err(req_id, -32006, f"refusing to salvage path outside base_dir: {ws_norm}")
+                return
+            wd = shlex.quote(ws_norm)
+            res = ssh_run(cfg, f"cd {wd} && if [ -e .git ]; then git status --porcelain; fi")
+            if res.returncode != 0:
+                stderr = res.stderr.decode("utf-8", errors="replace").strip()
+                send_err(req_id, -32002, f"unable to verify dirty workspace state: {stderr}")
+                return
+            dirty = res.stdout.decode("utf-8", errors="replace").strip()
+            if not dirty:
+                send_ok(req_id, {"dirty": False, "artifact_b64": None, "summary": "clean"})
+                return
+            diff_res = ssh_run(cfg, f"cd {wd} && git diff HEAD")
+            if diff_res.returncode != 0:
+                stderr = diff_res.stderr.decode("utf-8", errors="replace").strip()
+                send_err(req_id, -32002, f"git diff failed during salvage: {stderr}")
+                return
+            payload = diff_res.stdout or dirty.encode("utf-8")
+            send_ok(
+                req_id,
+                {
+                    "dirty": True,
+                    "artifact_b64": base64.b64encode(payload).decode("ascii"),
+                    "summary": f"uncommitted changes: {dirty}",
+                },
+            )
+            return
+
+        if method == "sandbox.destroy":
+            sid = params["id"]
+            validate_slug("id", sid)
+            h = SANDBOXES.get(sid)
+            if h is None:
+                send_err(req_id, -32001, f"sandbox '{sid}' not found")
+                return
+            base = os.path.normpath(cfg.base_dir)
+            ws_norm = os.path.normpath(h["workspace_path"])
+            if ws_norm == "/" or not ws_norm.startswith(base + "/"):
+                send_err(req_id, -32006, f"refusing to destroy path outside base_dir: {ws_norm}")
+                return
+            wd = shlex.quote(ws_norm)
+            if not params.get("force", False):
+                res = ssh_run(cfg, f"cd {wd} && if [ -e .git ]; then git status --porcelain; fi")
+                if res.returncode != 0:
+                    stderr = res.stderr.decode("utf-8", errors="replace").strip()
+                    send_err(req_id, -32002, f"unable to verify dirty workspace state: {stderr}")
+                    return
+                dirty = res.stdout.decode("utf-8", errors="replace").strip()
+                if dirty:
+                    send_err(req_id, -32004, f"uncommitted changes in workspace: {dirty}")
+                    return
+            rm_res = ssh_run(cfg, f"rm -rf -- {wd}")
+            if rm_res.returncode != 0:
+                stderr = rm_res.stderr.decode("utf-8", errors="replace").strip()
+                send_err(req_id, -32002, f"failed removing remote sandbox workspace: {stderr}")
+                return
+            h["state"] = "destroyed"
+            send_ok(req_id, {"destroyed": True})
+            return
+
+        if method == "sandbox.exec":
+            sid = params["id"]
+            validate_slug("id", sid)
+            h = SANDBOXES.get(sid)
+            if h is None:
+                send_err(req_id, -32001, f"sandbox '{sid}' not found")
+                return
+            exec_id = params["exec_id"]
+            cwd = params.get("cwd") or h["workspace_path"]
+            env_parts = []
+            for k, v in (params.get("env") or {}).items():
+                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(k)):
+                    send_err(req_id, -32602, f"invalid env key '{k}'")
+                    return
+                env_parts.append(f"{k}={shlex.quote(str(v))}")
+            env_prefix = " ".join(env_parts)
+            remote_cmd = f"cd {shlex.quote(cwd)} && {env_prefix} bash -c {shlex.quote(params['command'])}"
+            proc = subprocess.Popen(
+                [*ssh_base(cfg), remote_cmd],
+                stdin=subprocess.PIPE if params.get("stdin_open") else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            ACTIVE_PROCS[exec_id] = proc
+
+            def pump(pipe, stream_name):
+                while True:
+                    chunk = pipe.read(65536)
+                    if not chunk:
+                        break
+                    send(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "sandbox.exec.output",
+                            "params": {
+                                "exec_id": exec_id,
+                                "stream": stream_name,
+                                "data_b64": base64.b64encode(chunk).decode("ascii"),
+                            },
+                        }
+                    )
+
+            t_out = threading.Thread(target=pump, args=(proc.stdout, "stdout"), daemon=True)
+            t_err = threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            timed_out = False
+            timeout_ms = params.get("timeout_ms")
+            try:
+                proc.wait(timeout=(timeout_ms / 1000.0) if timeout_ms else None)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                proc.kill()
+                proc.wait()
+            finally:
+                t_out.join()
+                t_err.join()
+                ACTIVE_PROCS.pop(exec_id, None)
+
+            rc = proc.returncode
+            sig = -rc if rc < 0 else None
+            send_ok(req_id, {"exit_code": rc, "signal": sig, "timed_out": timed_out})
+            return
+
+        if method == "sandbox.exec.cancel":
+            proc = ACTIVE_PROCS.get(params.get("exec_id"))
+            if proc is None:
+                send_ok(req_id, {"signaled": False})
+                return
+            proc.kill() if params.get("signal") == "KILL" else proc.terminate()
+            send_ok(req_id, {"signaled": True})
+            return
+
+        if method == "sandbox.read_file":
+            sid = params["id"]
+            validate_slug("id", sid)
+            h = SANDBOXES.get(sid)
+            if h is None:
+                send_err(req_id, -32001, f"sandbox '{sid}' not found")
+                return
+            raw_path = params["path"]
+            max_bytes = int(params.get("max_bytes", 10485760))
+            ws = os.path.normpath(h["workspace_path"])
+            if not raw_path or "\x00" in raw_path or "\\" in raw_path or ".." in raw_path.split("/"):
+                send_err(req_id, -32006, f"path denied: {raw_path}")
+                return
+            cand = raw_path if raw_path.startswith("/") else os.path.join(ws, raw_path)
+            path = os.path.normpath(cand)
+            if not (path == ws or path.startswith(ws + "/") or path == "/tmp/epsilon-logs" or path.startswith("/tmp/epsilon-logs/")):
+                send_err(req_id, -32006, f"path '{raw_path}' escapes sandbox workspace '{ws}'")
+                return
+            res = ssh_run(cfg, f"cat -- {shlex.quote(path)}")
+            if res.returncode != 0:
+                send_err(req_id, -32001, res.stderr.decode("utf-8", errors="replace").strip())
+                return
+            if len(res.stdout) > max_bytes:
+                send_err(req_id, -32002, f"file exceeds max_bytes ({max_bytes})")
+                return
+            send_ok(
+                req_id,
+                {
+                    "data_b64": base64.b64encode(res.stdout).decode("ascii"),
+                    "size": len(res.stdout),
+                },
+            )
+            return
+
+        if method == "sandbox.write_file":
+            sid = params["id"]
+            validate_slug("id", sid)
+            h = SANDBOXES.get(sid)
+            if h is None:
+                send_err(req_id, -32001, f"sandbox '{sid}' not found")
+                return
+            raw_path = params["path"]
+            ws = os.path.normpath(h["workspace_path"])
+            if not raw_path or "\x00" in raw_path or "\\" in raw_path or ".." in raw_path.split("/"):
+                send_err(req_id, -32006, f"path denied: {raw_path}")
+                return
+            cand = raw_path if raw_path.startswith("/") else os.path.join(ws, raw_path)
+            path = os.path.normpath(cand)
+            if not (path == ws or path.startswith(ws + "/")):
+                send_err(req_id, -32006, f"path '{raw_path}' escapes sandbox workspace '{ws}'")
+                return
+            raw = base64.b64decode(params["data_b64"])
+            parent = os.path.dirname(path) or "/"
+            res = ssh_run(
+                cfg,
+                f"mkdir -p -- {shlex.quote(parent)} && cat > {shlex.quote(path)}",
+                input_bytes=raw,
+            )
+            if res.returncode != 0:
+                send_err(req_id, -32002, res.stderr.decode("utf-8", errors="replace").strip())
+                return
+            send_ok(req_id, {"written": len(raw)})
+            return
+
+        send_err(req_id, -32601, f"unsupported method '{method}'")
+    except Exception as exc:
+        send_err(req_id, -32603, str(exc))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Reference SSH epsilon-compute-v1 provider")
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--user", default="")
+    parser.add_argument("--key", default="")
+    parser.add_argument("--base-dir", default="/tmp/epsilon-sandboxes")
+    cfg = parser.parse_args()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        threading.Thread(target=handle_request, args=(req, cfg), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()

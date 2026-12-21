@@ -442,6 +442,12 @@ pub struct DaemonState {
     scope_board_lock: AsyncMutex<()>,
     /// Per-upload ownership & project authz metadata for streaming `artifact.put_chunk`.
     active_artifact_uploads: AsyncMutex<BTreeMap<String, ActiveArtifactUploadAuth>>,
+    /// Vendor-neutral compute provider registry loaded from `<global_config_dir>/compute.json`.
+    compute_registry: Arc<epsilon_compute::ComputeRegistry>,
+    /// Per-session `RemoteExec` sandbox bindings (`state_fs` stays host-local, `workspace_fs` +
+    /// `ProcessRunner` route to the bound sandbox), durably persisted across restarts at
+    /// `<home>/compute/session_sandboxes.json`.
+    session_sandboxes: StdMutex<BTreeMap<SessionId, crate::compute_rpc::SessionSandboxEntry>>,
 }
 
 impl DaemonState {
@@ -642,6 +648,27 @@ impl DaemonState {
         ));
         let safe_file_reader: Arc<dyn SafeFileReader> =
             Arc::new(OsSafeFileReader::new(Some(config.home_dir.clone())));
+        let compute_config_path = config.global_config_dir.join("compute.json");
+        let compute_registry = Arc::new(epsilon_compute::ComputeRegistry::load_from_path_or_error(
+            &compute_config_path,
+            Arc::clone(&clock),
+            Arc::clone(&rng),
+        ));
+        if compute_registry.config_error().is_none()
+            && !compute_registry.is_empty()
+            && let Err(err) = compute_registry.reconcile_all().await
+        {
+            // Never block daemon startup or unrelated non-compute operations when a compute
+            // provider is unavailable; allocations will retry reconciliation and fail closed (`[D8]`).
+            warn!("compute provider startup reconciliation incomplete: {err}");
+        }
+
+        let session_sandboxes_path = config
+            .home_dir
+            .join("compute")
+            .join("session_sandboxes.json");
+        let persisted_session_sandboxes =
+            load_persisted_session_sandboxes(&session_sandboxes_path, &compute_registry)?;
 
         let state = Arc::new(Self {
             config,
@@ -731,6 +758,8 @@ impl DaemonState {
             safe_file_reader,
             scope_board_lock: AsyncMutex::new(()),
             active_artifact_uploads: AsyncMutex::new(BTreeMap::new()),
+            compute_registry,
+            session_sandboxes: StdMutex::new(persisted_session_sandboxes),
         });
 
         state.hydrate_reflection_tracker_from_telemetry();
@@ -1097,6 +1126,50 @@ impl DaemonState {
 
     pub(crate) fn agent_deps_pub(&self) -> AgentRuntimeDeps {
         self.agent_deps()
+    }
+
+    pub(crate) fn compute_registry(&self) -> &Arc<epsilon_compute::ComputeRegistry> {
+        &self.compute_registry
+    }
+
+    pub(crate) fn bind_session_sandbox(
+        &self,
+        session_id: SessionId,
+        binding: crate::compute_rpc::SandboxSessionBinding,
+    ) -> CoreResult<()> {
+        let path = self
+            .config
+            .home_dir
+            .join("compute")
+            .join("session_sandboxes.json");
+        let mut guard = self
+            .session_sandboxes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut snapshot: BTreeMap<String, epsilon_proto::SandboxHandle> = guard
+            .iter()
+            .map(|(sid, entry)| (sid.as_str().to_owned(), entry.handle().clone()))
+            .collect();
+        snapshot.insert(session_id.as_str().to_owned(), binding.handle.clone());
+        // Hold `session_sandboxes` lock across atomic write+rename so concurrent bindings can
+        // never race on temp files or overwrite a newer snapshot with a stale one.
+        persist_session_sandboxes_atomic(&path, &snapshot)?;
+        guard.insert(
+            session_id,
+            crate::compute_rpc::SessionSandboxEntry::Bound(binding),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn session_sandbox_entry(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<crate::compute_rpc::SessionSandboxEntry> {
+        self.session_sandboxes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_id)
+            .cloned()
     }
 
     pub(crate) fn session_path_for_pub(&self, project_key: &str, session_id: &SessionId) -> String {
@@ -2443,6 +2516,11 @@ impl DaemonState {
                 | DaemonRpcMethod::McpTools
                 | DaemonRpcMethod::McpCall
                 | DaemonRpcMethod::McpRestart
+                | DaemonRpcMethod::ComputeProviders
+                | DaemonRpcMethod::ComputeProvision
+                | DaemonRpcMethod::ComputeList
+                | DaemonRpcMethod::ComputeStatus
+                | DaemonRpcMethod::ComputeDestroy
                 | DaemonRpcMethod::TaskList
                 | DaemonRpcMethod::TaskStatus
                 | DaemonRpcMethod::TaskInput
@@ -2693,6 +2771,11 @@ impl DaemonState {
             "mcp.tools" => self.rpc_mcp_tools(params).await,
             "mcp.call" => self.rpc_mcp_call(params).await,
             "mcp.restart" => self.rpc_mcp_restart(params).await,
+            "compute.providers" => self.rpc_compute_providers(params).await,
+            "compute.provision" => self.rpc_compute_provision(params).await,
+            "compute.list" => self.rpc_compute_list(params).await,
+            "compute.status" => self.rpc_compute_status(params).await,
+            "compute.destroy" => self.rpc_compute_destroy(params).await,
             "telemetry.sessions" => self.rpc_telemetry_sessions(params).await,
             "telemetry.reflections" => self.rpc_telemetry_reflections(params).await,
             "telemetry.record_reflection" => {
@@ -3456,6 +3539,10 @@ fn clone_core_error(err: &CoreError) -> CoreError {
         },
         CoreError::Mcp(s) => CoreError::Mcp(s.clone()),
         CoreError::InvalidState(s) => CoreError::InvalidState(s.clone()),
+        CoreError::ComputeProviderUnavailable(s) => {
+            CoreError::ComputeProviderUnavailable(s.clone())
+        }
+        CoreError::AuthRequired(s) => CoreError::AuthRequired(s.clone()),
         CoreError::Cancelled => CoreError::Cancelled,
     }
 }
@@ -3586,6 +3673,140 @@ pub(super) fn validate_project_config_path_param(
         verify_repo_relative_path_contained(root, &norm, field, false)?;
     }
     Ok(norm)
+}
+
+fn load_persisted_session_sandboxes(
+    path: &std::path::Path,
+    compute_registry: &epsilon_compute::ComputeRegistry,
+) -> CoreResult<BTreeMap<SessionId, crate::compute_rpc::SessionSandboxEntry>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => {
+            return Err(CoreError::Io(format!(
+                "failed inspecting persisted session sandbox bindings '{}': {err}",
+                path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CoreError::InvalidEntry(format!(
+            "persisted session sandbox bindings '{}' must not be a symlink",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(CoreError::InvalidEntry(format!(
+                "persisted session sandbox bindings '{}' has insecure permissions {:04o}; expected 0600",
+                path.display(),
+                mode
+            )));
+        }
+    }
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        CoreError::Io(format!(
+            "failed reading persisted session sandbox bindings '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let parsed: BTreeMap<String, epsilon_proto::SandboxHandle> = serde_json::from_str(&raw)
+        .map_err(|err| {
+            CoreError::InvalidEntry(format!(
+                "malformed persisted session sandbox bindings '{}': {err}",
+                path.display()
+            ))
+        })?;
+    let mut restored = BTreeMap::new();
+    for (sid_str, handle) in parsed {
+        epsilon_core::validate_sandbox_handle(&handle, &handle.provider, None, None)?;
+        let sid = SessionId::from(sid_str);
+        let entry = match (
+            compute_registry.remote_runner_for(&handle),
+            compute_registry.remote_fs_for(&handle),
+        ) {
+            (Ok(runner), Ok(workspace_fs)) => crate::compute_rpc::SessionSandboxEntry::Bound(
+                crate::compute_rpc::SandboxSessionBinding {
+                    handle,
+                    runner,
+                    workspace_fs,
+                },
+            ),
+            (Err(err), _) | (_, Err(err)) => {
+                warn!(
+                    session_id = %sid,
+                    provider = %handle.provider,
+                    sandbox_id = %handle.id,
+                    "persisted sandbox binding unavailable after restart; session will fail closed: {err}"
+                );
+                crate::compute_rpc::SessionSandboxEntry::Unavailable {
+                    handle,
+                    error: err.to_string(),
+                }
+            }
+        };
+        restored.insert(sid, entry);
+    }
+    Ok(restored)
+}
+
+fn persist_session_sandboxes_atomic(
+    path: &std::path::Path,
+    bindings: &BTreeMap<String, epsilon_proto::SandboxHandle>,
+) -> CoreResult<()> {
+    use std::io::Write as _;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            CoreError::Io(format!(
+                "failed creating directory '{}' for session sandbox bindings: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    let payload = serde_json::to_string_pretty(bindings).map_err(|err| {
+        CoreError::InvalidEntry(format!(
+            "failed serializing session sandbox bindings: {err}"
+        ))
+    })?;
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path).map_err(|err| {
+        CoreError::Io(format!(
+            "failed creating temp session sandbox bindings '{}': {err}",
+            tmp_path.display()
+        ))
+    })?;
+    if let Err(err) = file
+        .write_all(payload.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CoreError::Io(format!(
+            "failed writing temp session sandbox bindings '{}': {err}",
+            tmp_path.display()
+        )));
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        CoreError::Io(format!(
+            "failed committing session sandbox bindings '{}': {err}",
+            path.display()
+        ))
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]

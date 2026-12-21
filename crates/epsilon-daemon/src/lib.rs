@@ -9,6 +9,7 @@ pub mod board_v2;
 pub mod bus_rpc;
 pub mod card_rpc;
 pub mod client;
+pub mod compute_rpc;
 pub mod direnv;
 pub mod env_file;
 pub mod events;

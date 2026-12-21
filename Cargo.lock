@@ -977,6 +977,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "epsilon-compute"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "epsilon-core",
+ "epsilon-proto",
+ "futures",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "epsilon-core"
 version = "0.1.0"
 dependencies = [
@@ -1016,6 +1033,7 @@ dependencies = [
  "base64 0.22.1",
  "dirs",
  "epsilon-bus",
+ "epsilon-compute",
  "epsilon-core",
  "epsilon-gemini",
  "epsilon-mcp",
@@ -1124,6 +1142,7 @@ name = "epsilon-sim"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "epsilon-compute",
  "epsilon-core",
  "epsilon-iui",
  "epsilon-proto",

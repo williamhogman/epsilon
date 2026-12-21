@@ -228,6 +228,10 @@ pub(super) async fn run_swarm_command(
             requester,
             node,
             node_selector,
+            provider,
+            profile,
+            attachment,
+            approve_budget,
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
             let requester_name = resolve_requester(requester);
@@ -291,6 +295,18 @@ pub(super) async fn run_swarm_command(
                 }
                 if let Some(sel) = node_selector {
                     obj.insert("node_selector".to_owned(), Value::String(sel));
+                }
+                if let Some(prov) = provider {
+                    obj.insert("provider".to_owned(), Value::String(prov));
+                }
+                if let Some(prof) = profile {
+                    obj.insert("profile".to_owned(), Value::String(prof));
+                }
+                if let Some(att) = crate::commands::compute::cli_attachment_to_wire(attachment)? {
+                    obj.insert("attachment".to_owned(), json!(att));
+                }
+                if approve_budget {
+                    obj.insert("approve_budget".to_owned(), json!(true));
                 }
             }
             let val = client.call("swarm.add", params).await?;

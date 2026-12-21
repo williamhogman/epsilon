@@ -9,6 +9,7 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 dirs = { workspace = true }
 epsilon-bus = { workspace = true }
+epsilon-compute = { workspace = true }
 epsilon-core = { workspace = true }
 epsilon-gemini = { workspace = true }
 epsilon-mcp = { workspace = true }

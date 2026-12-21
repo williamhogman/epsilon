@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""Reference vendor-neutral `epsilon-compute-v1` provider wrapping Docker CLI (`RemoteExec`).
+
+Configured in user-local `~/.config/epsilon/compute.json` (mode 0600):
+  "docker-local": {
+    "command": "/path/to/epsilon-provider-docker",
+    "args": ["--network", "bridge"],
+    "default_attachment": "remote_exec",
+    "default_profile": "ubuntu-dev"
+  }
+"""
+
+import argparse
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+DEFAULT_IMAGE = "ubuntu:24.04"
+LABEL_PREFIX = "io.epsilon.compute"
+WRITE_LOCK = threading.Lock()
+ACTIVE_PROCS = {}
+
+
+def send(obj):
+    line = json.dumps(obj, separators=(",", ":")) + "\n"
+    with WRITE_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def send_ok(req_id, result):
+    send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+
+def send_err(req_id, code, message):
+    send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+
+def validate_slug(label, value):
+    if not isinstance(value, str) or not SLUG_RE.match(value):
+        raise ValueError(f"invalid {label}: {value!r}")
+
+
+def container_name(sandbox_id):
+    return f"epsilon-sbx-{sandbox_id}"
+
+
+def docker_run(args, check=True, input_bytes=None):
+    return subprocess.run(
+        ["docker", *args],
+        input=input_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=check,
+    )
+
+
+def inspect_handle(sandbox_id):
+    res = docker_run(
+        [
+            "inspect",
+            "--format",
+            "{{.State.Status}}\t{{index .Config.Labels \"io.epsilon.compute.name\"}}\t{{index .Config.Labels \"io.epsilon.compute.provider\"}}\t{{index .Config.Labels \"io.epsilon.compute.workdir\"}}\t{{index .Config.Labels \"io.epsilon.compute.created_ms\"}}",
+            container_name(sandbox_id),
+        ],
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    parts = res.stdout.decode("utf-8", errors="replace").strip().split("\t")
+    while len(parts) < 5:
+        parts.append("")
+    raw_status, name, provider, workdir, created_ms = parts[:5]
+    state_map = {
+        "running": "running",
+        "paused": "paused",
+        "created": "provisioning",
+        "exited": "stopped",
+        "dead": "failed",
+    }
+    return {
+        "id": sandbox_id,
+        "name": name or sandbox_id,
+        "provider": provider or "docker-local",
+        "state": state_map.get(raw_status, "stopped"),
+        "attachment": "remote_exec",
+        "workspace_path": workdir or "/workspace",
+        "estimated_cost_cents": 0,
+        "created_at_ms": int(created_ms) if created_ms.isdigit() else 0,
+    }
+
+
+def validate_contained_path(workspace_path, raw_path, allow_logs=False):
+    if not raw_path or "\x00" in raw_path or "\\" in raw_path:
+        raise ValueError(f"path denied: {raw_path}")
+    ws = os.path.normpath(workspace_path)
+    if not ws.startswith("/") or ws == "/":
+        raise ValueError(f"invalid workspace path: {workspace_path}")
+    if ".." in raw_path.split("/"):
+        raise ValueError(f"path denied: {raw_path}")
+    candidate = raw_path if raw_path.startswith("/") else os.path.join(ws, raw_path)
+    norm = os.path.normpath(candidate)
+    if norm == ws or norm.startswith(ws + "/"):
+        return norm
+    if allow_logs and (norm == "/tmp/epsilon-logs" or norm.startswith("/tmp/epsilon-logs/")):
+        return norm
+    raise ValueError(f"path '{raw_path}' escapes sandbox workspace '{ws}'")
+
+
+def check_dirty(sandbox_id, workdir):
+    res = docker_run(
+        [
+            "exec",
+            "-w",
+            workdir,
+            container_name(sandbox_id),
+            "sh",
+            "-c",
+            "if [ -e .git ]; then git status --porcelain; fi",
+        ],
+        check=False,
+    )
+    if res.returncode != 0:
+        stderr = res.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"unable to verify dirty workspace state (fail-closed): {stderr}")
+    return res.stdout.decode("utf-8", errors="replace").strip()
+
+
+def handle_request(req, network):
+    req_id = req.get("id")
+    method = req.get("method")
+    params = req.get("params") or {}
+
+    try:
+        if method == "provider.hello":
+            send_ok(
+                req_id,
+                {
+                    "protocol_version": 1,
+                    "provider_name": "docker-local",
+                    "capabilities": {
+                        "protocol_version": 1,
+                        "remote_exec": True,
+                        "mesh_peer": False,
+                        "pause_resume": True,
+                        "file_io": True,
+                        "git_sync": False,
+                        "salvage_export": True,
+                        "control_callback": False,
+                        "supported_profiles": ["ubuntu-dev"],
+                    },
+                },
+            )
+            return
+
+        if method == "sandbox.provision":
+            spec = params["spec"]
+            validate_slug("name", spec["name"])
+            validate_slug("provider", spec["provider"])
+            sandbox_id = f"dkr-{uuid.uuid4().hex[:12]}"
+            image = spec.get("image") or DEFAULT_IMAGE
+            workdir = spec.get("workdir") or "/workspace"
+            created_ms = int(time.time() * 1000)
+
+            args = [
+                "run",
+                "-d",
+                "--name",
+                container_name(sandbox_id),
+                "--network",
+                network,
+                "--label",
+                f"{LABEL_PREFIX}=true",
+                "--label",
+                f"{LABEL_PREFIX}.id={sandbox_id}",
+                "--label",
+                f"{LABEL_PREFIX}.name={spec['name']}",
+                "--label",
+                f"{LABEL_PREFIX}.provider={spec['provider']}",
+                "--label",
+                f"{LABEL_PREFIX}.workdir={workdir}",
+                "--label",
+                f"{LABEL_PREFIX}.created_ms={created_ms}",
+            ]
+            for k, v in (spec.get("env") or {}).items():
+                args.extend(["-e", f"{k}={v}"])
+            if not workdir.startswith("/") or os.path.normpath(workdir) == "/" or "\x00" in workdir:
+                send_err(req_id, -32602, f"invalid workdir '{workdir}'")
+                return
+            args.extend([image, "sh", "-c", 'mkdir -p -- "$1" && exec sleep infinity', "_", workdir])
+
+            res = docker_run(args, check=False)
+            if res.returncode != 0:
+                send_err(req_id, -32002, res.stderr.decode("utf-8", errors="replace").strip())
+                return
+            send_ok(
+                req_id,
+                {
+                    "id": sandbox_id,
+                    "name": spec["name"],
+                    "provider": spec["provider"],
+                    "state": "running",
+                    "attachment": "remote_exec",
+                    "workspace_path": workdir,
+                    "estimated_cost_cents": spec.get("estimated_cost_cents", 0),
+                    "created_at_ms": created_ms,
+                },
+            )
+            return
+
+        if method == "sandbox.status":
+            sid = params["id"]
+            validate_slug("id", sid)
+            handle = inspect_handle(sid)
+            if handle is None:
+                send_err(req_id, -32001, f"sandbox '{sid}' not found")
+            else:
+                send_ok(req_id, handle)
+            return
+
+        if method == "sandbox.list":
+            res = docker_run(
+                [
+                    "ps",
+                    "-a",
+                    "--filter",
+                    f"label={LABEL_PREFIX}=true",
+                    "--format",
+                    "{{.Label \"io.epsilon.compute.id\"}}",
+                ],
+                check=False,
+            )
+            if res.returncode != 0:
+                stderr = res.stderr.decode("utf-8", errors="replace").strip()
+                send_err(req_id, -32002, f"docker ps failed: {stderr}")
+                return
+            handles = []
+            for sid in res.stdout.decode("utf-8", errors="replace").splitlines():
+                sid = sid.strip()
+                if sid:
+                    h = inspect_handle(sid)
+                    if h is not None:
+                        handles.append(h)
+            send_ok(req_id, {"sandboxes": handles})
+            return
+
+        if method == "sandbox.pause":
+            sid = params["id"]
+            validate_slug("id", sid)
+            docker_run(["pause", container_name(sid)])
+            send_ok(req_id, inspect_handle(sid))
+            return
+
+        if method == "sandbox.resume":
+            sid = params["id"]
+            validate_slug("id", sid)
+            docker_run(["unpause", container_name(sid)])
+            send_ok(req_id, inspect_handle(sid))
+            return
+
+        if method == "sandbox.salvage":
+            sid = params["id"]
+            validate_slug("id", sid)
+            handle = inspect_handle(sid)
+            if handle is None:
+                send_err(req_id, -32001, f"sandbox '{sid}' not found")
+                return
+            workdir = handle["workspace_path"]
+            dirty = check_dirty(sid, workdir)
+            if not dirty:
+                send_ok(req_id, {"dirty": False, "artifact_b64": None, "summary": "clean"})
+                return
+            diff_res = docker_run(
+                ["exec", "-w", workdir, container_name(sid), "git", "diff", "HEAD"],
+                check=False,
+            )
+            if diff_res.returncode != 0:
+                stderr = diff_res.stderr.decode("utf-8", errors="replace").strip()
+                send_err(req_id, -32002, f"git diff failed during salvage: {stderr}")
+                return
+            payload = diff_res.stdout or dirty.encode("utf-8")
+            send_ok(
+                req_id,
+                {
+                    "dirty": True,
+                    "artifact_b64": base64.b64encode(payload).decode("ascii"),
+                    "summary": f"uncommitted changes: {dirty}",
+                },
+            )
+            return
+
+        if method == "sandbox.destroy":
+            sid = params["id"]
+            validate_slug("id", sid)
+            force = bool(params.get("force", False))
+            handle = inspect_handle(sid)
+            if handle is None:
+                send_err(req_id, -32001, f"sandbox '{sid}' not found")
+                return
+            if not force:
+                dirty = check_dirty(sid, handle["workspace_path"])
+                if dirty:
+                    send_err(req_id, -32004, f"uncommitted changes in workspace: {dirty}")
+                    return
+            docker_run(["rm", "-f", container_name(sid)])
+            send_ok(req_id, {"destroyed": True})
+            return
+
+        if method == "sandbox.exec":
+            sid = params["id"]
+            validate_slug("id", sid)
+            exec_id = params["exec_id"]
+            command = params["command"]
+            cwd = params.get("cwd") or "/workspace"
+            env = params.get("env") or {}
+            timeout_ms = params.get("timeout_ms")
+
+            args = ["docker", "exec", "-i", "-w", cwd]
+            for k, v in env.items():
+                args.extend(["-e", f"{k}={v}"])
+            args.extend([container_name(sid), "bash", "-lc", command])
+
+            proc = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE if params.get("stdin_open") else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            ACTIVE_PROCS[exec_id] = proc
+
+            def pump(pipe, stream_name):
+                while True:
+                    chunk = pipe.read(65536)
+                    if not chunk:
+                        break
+                    send(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "sandbox.exec.output",
+                            "params": {
+                                "exec_id": exec_id,
+                                "stream": stream_name,
+                                "data_b64": base64.b64encode(chunk).decode("ascii"),
+                            },
+                        }
+                    )
+
+            t_out = threading.Thread(target=pump, args=(proc.stdout, "stdout"), daemon=True)
+            t_err = threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            timed_out = False
+            try:
+                proc.wait(timeout=(timeout_ms / 1000.0) if timeout_ms else None)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                proc.kill()
+                proc.wait()
+            finally:
+                t_out.join()
+                t_err.join()
+                ACTIVE_PROCS.pop(exec_id, None)
+
+            rc = proc.returncode
+            sig = -rc if rc < 0 else None
+            send_ok(req_id, {"exit_code": rc, "signal": sig, "timed_out": timed_out})
+            return
+
+        if method == "sandbox.exec.stdin":
+            proc = ACTIVE_PROCS.get(params.get("exec_id"))
+            if proc is None or proc.stdin is None:
+                send_err(req_id, -32001, "exec stdin unavailable")
+                return
+            data = base64.b64decode(params.get("data_b64", ""))
+            if data:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+            if params.get("eof"):
+                proc.stdin.close()
+            send_ok(req_id, {})
+            return
+
+        if method == "sandbox.exec.cancel":
+            proc = ACTIVE_PROCS.get(params.get("exec_id"))
+            if proc is None:
+                send_ok(req_id, {"signaled": False})
+                return
+            if params.get("signal") == "KILL":
+                proc.kill()
+            else:
+                proc.terminate()
+            send_ok(req_id, {"signaled": True})
+            return
+
+        if method == "sandbox.read_file":
+            sid = params["id"]
+            validate_slug("id", sid)
+            h = inspect_handle(sid)
+            if h is None:
+                send_err(req_id, -32001, f"sandbox '{sid}' not found")
+                return
+            max_bytes = int(params.get("max_bytes", 10485760))
+            try:
+                path = validate_contained_path(h["workspace_path"], params["path"], allow_logs=True)
+            except ValueError as err:
+                send_err(req_id, -32006, str(err))
+                return
+            res = docker_run(
+                ["exec", container_name(sid), "cat", "--", path],
+                check=False,
+            )
+            if res.returncode != 0:
+                send_err(req_id, -32001, res.stderr.decode("utf-8", errors="replace").strip())
+                return
+            if len(res.stdout) > max_bytes:
+                send_err(req_id, -32002, f"file exceeds max_bytes ({max_bytes})")
+                return
+            send_ok(
+                req_id,
+                {
+                    "data_b64": base64.b64encode(res.stdout).decode("ascii"),
+                    "size": len(res.stdout),
+                },
+            )
+            return
+
+        if method == "sandbox.write_file":
+            sid = params["id"]
+            validate_slug("id", sid)
+            h = inspect_handle(sid)
+            if h is None:
+                send_err(req_id, -32001, f"sandbox '{sid}' not found")
+                return
+            try:
+                path = validate_contained_path(h["workspace_path"], params["path"], allow_logs=False)
+            except ValueError as err:
+                send_err(req_id, -32006, str(err))
+                return
+            raw = base64.b64decode(params["data_b64"])
+            parent = os.path.dirname(path) or "/"
+            res = docker_run(
+                [
+                    "exec",
+                    "-i",
+                    container_name(sid),
+                    "sh",
+                    "-c",
+                    'mkdir -p -- "$1" && cat > "$2"',
+                    "sh",
+                    parent,
+                    path,
+                ],
+                check=False,
+                input_bytes=raw,
+            )
+            if res.returncode != 0:
+                send_err(req_id, -32002, res.stderr.decode("utf-8", errors="replace").strip())
+                return
+            send_ok(req_id, {"written": len(raw)})
+            return
+
+        send_err(req_id, -32601, f"unsupported method '{method}'")
+    except Exception as exc:
+        send_err(req_id, -32603, str(exc))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Reference Docker epsilon-compute-v1 provider")
+    parser.add_argument("--network", default="bridge")
+    args = parser.parse_args()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        threading.Thread(target=handle_request, args=(req, args.network), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()

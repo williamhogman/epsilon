@@ -46,6 +46,12 @@ pub enum CoreError {
     #[error("invalid state transition: {0}")]
     InvalidState(String),
 
+    #[error("compute provider unavailable: {0}")]
+    ComputeProviderUnavailable(String),
+
+    #[error("compute provider authentication required: {0}")]
+    AuthRequired(String),
+
     #[error("operation cancelled")]
     Cancelled,
 }
