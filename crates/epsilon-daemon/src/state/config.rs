@@ -47,6 +47,7 @@ pub struct DaemonConfig {
     pub scheduler_tick_ms: u64,
     pub transient_retry_base_backoff_ms: u64,
     pub stream_watchdog_config: StreamWatchdogConfig,
+    pub stream_watchdog_config_explicit: bool,
     pub max_file_upload_bytes: usize,
     pub max_transfer_bytes: u64,
     pub max_concurrent_transfers: usize,
@@ -152,6 +153,7 @@ impl DaemonConfig {
             stream_watchdog_config: StreamWatchdogConfig::from_env_lookup(|k| {
                 std::env::var(k).ok()
             }),
+            stream_watchdog_config_explicit: false,
             max_file_upload_bytes: MAX_GEMINI_FILE_UPLOAD_BYTES,
             max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
             max_concurrent_transfers: MAX_CONCURRENT_TRANSFERS,
@@ -216,6 +218,7 @@ impl DaemonConfig {
 
     pub fn with_stream_watchdog_config(mut self, config: StreamWatchdogConfig) -> Self {
         self.stream_watchdog_config = config;
+        self.stream_watchdog_config_explicit = true;
         self
     }
 

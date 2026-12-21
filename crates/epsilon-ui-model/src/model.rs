@@ -1669,11 +1669,10 @@ impl UiModel {
                                 extra_dirty = extra_dirty.union(DirtySections::IUI);
                             }
                         }
-                        2 => {
-                            self.iui.clear_streaming_turn(sid.as_str());
-                            extra_dirty = extra_dirty.union(DirtySections::IUI);
-                        }
-                        3 if self.state.session_state != SessionState::Streaming => {
+                        2 | 3 => {
+                            // Clear streaming IUI state unconditionally on TurnError/Retry/Cancel (2)
+                            // and SnapshotCatchUp (3) because `apply_session_open_payload` always
+                            // rebuilds `transcript` strictly from committed entries.
                             self.iui.clear_streaming_turn(sid.as_str());
                             extra_dirty = extra_dirty.union(DirtySections::IUI);
                         }

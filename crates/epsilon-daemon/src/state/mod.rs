@@ -26,9 +26,9 @@ use epsilon_core::{
     JoinPredicate, McpClient, ModelClient, NonHumanWaitTimeoutPolicy, ProcessRunner, ProjectStore,
     ProviderCircuitBreaker, QueuedSystemNotice, RngSource, RpcReplayCache, SafeFileReader,
     Scheduler, SchedulerTrigger, ScopeRecoveryBudgetConfig, ScopeRecoveryBudgetState, ScopeStore,
-    ScopeSyncLog, SessionTree, SwarmManager, TurnRunSummary, USER_AGENT_AGENT_ID,
-    USER_AGENT_SCOPE_ID, UserAgentStore, VictimRank, WorkspaceBackend, WorkspaceFs,
-    chief_of_staff_boot_snapshot, join_posix_path, normalize_posix_path, sha256_hex,
+    ScopeSyncLog, SessionTree, StreamWatchdogConfig, SwarmManager, TurnRunSummary,
+    USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentStore, VictimRank, WorkspaceBackend,
+    WorkspaceFs, chief_of_staff_boot_snapshot, join_posix_path, normalize_posix_path, sha256_hex,
     user_agent_to_agent_record, user_agent_to_scope_node,
 };
 
@@ -492,7 +492,10 @@ impl DaemonState {
             (Some(m), g, o) => {
                 let default_provider = provider_for_model(&config.default_model.model);
                 ProviderRuntimeState {
-                    model: m,
+                    model: Arc::new(WatchdogModelClient::new(
+                        m,
+                        config.stream_watchdog_config.clone(),
+                    )),
                     gemini_configured: g.is_some() || default_provider == ModelProvider::Gemini,
                     openai_configured: o.is_some() || default_provider == ModelProvider::OpenAi,
                     gemini_client: g,
@@ -514,12 +517,19 @@ impl DaemonState {
                 })?;
                 let env_file_loaded = loaded_env.is_some();
                 let file_env = loaded_env.unwrap_or_default();
+                let overlay = EnvOverlay::new(&file_env, false);
+                let watchdog_config = if config.stream_watchdog_config_explicit {
+                    config.stream_watchdog_config.clone()
+                } else {
+                    StreamWatchdogConfig::from_env_lookup(|k| overlay.lookup(k))
+                };
                 let init = MultiProviderModelClient::from_env_with_overlay(
                     &file_env,
                     false,
                     Some(&config.home_dir),
+                    watchdog_config.clone(),
                 );
-                let env_model_override = EnvOverlay::new(&file_env, false).model_override();
+                let env_model_override = overlay.model_override();
                 let readiness = resolve_provider_readiness(
                     &config.default_model,
                     config.default_model_explicit,
@@ -535,7 +545,10 @@ impl DaemonState {
                 let gemini_configured = init.gemini_client.is_some();
                 let openai_configured = init.openai_client.is_some();
                 ProviderRuntimeState {
-                    model: Arc::new(init.router),
+                    model: Arc::new(WatchdogModelClient::new(
+                        Arc::new(init.router),
+                        watchdog_config,
+                    )),
                     gemini_client: init.gemini_client,
                     openai_client: init.openai_client,
                     gemini_configured,
@@ -578,7 +591,10 @@ impl DaemonState {
                     openai_error.clone(),
                 );
                 ProviderRuntimeState {
-                    model: Arc::new(router),
+                    model: Arc::new(WatchdogModelClient::new(
+                        Arc::new(router),
+                        config.stream_watchdog_config.clone(),
+                    )),
                     gemini_client: g,
                     openai_client: o,
                     gemini_configured,
@@ -592,12 +608,8 @@ impl DaemonState {
             }
         };
         let provider_runtime = Arc::new(StdRwLock::new(initial_runtime));
-        let reloadable_model: Arc<dyn ModelClient> =
+        let model: Arc<dyn ModelClient> =
             Arc::new(ReloadableModelClient::new(Arc::clone(&provider_runtime)));
-        let model: Arc<dyn ModelClient> = Arc::new(WatchdogModelClient::new(
-            reloadable_model,
-            config.stream_watchdog_config.clone(),
-        ));
 
         let workspace: Arc<dyn WorkspaceBackend> = config
             .workspace
@@ -1876,10 +1888,16 @@ impl DaemonState {
                 .home_dir
                 .join("openai_background_responses.json"),
         );
+        let watchdog_config = if self.config.stream_watchdog_config_explicit {
+            self.config.stream_watchdog_config.clone()
+        } else {
+            StreamWatchdogConfig::from_env_lookup(|k| overlay.lookup_with(k, &process_lookup))
+        };
         let init = MultiProviderModelClient::from_lookup_for_daemon(
             |k| overlay.lookup_with(k, &process_lookup),
             default_gcloud_dir.as_deref(),
             pending_responses_path,
+            watchdog_config.clone(),
         );
         let env_model_override = overlay.model_override_with(&process_lookup);
         let gemini_configured = init.gemini_client.is_some();
@@ -1895,7 +1913,10 @@ impl DaemonState {
         );
 
         let new_state = ProviderRuntimeState {
-            model: Arc::new(init.router),
+            model: Arc::new(WatchdogModelClient::new(
+                Arc::new(init.router),
+                watchdog_config,
+            )),
             gemini_client: init.gemini_client,
             openai_client: init.openai_client,
             gemini_configured,

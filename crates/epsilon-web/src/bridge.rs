@@ -223,8 +223,8 @@ pub async fn bridge_ws_to_daemon_io_with_heartbeat<S, R, W>(
     let mut daemon_lines = BoundedLineReader::new(max_frame_bytes);
 
     let now = Instant::now();
-    let mut ping_interval =
-        tokio::time::interval_at(now + heartbeat.ping_interval, heartbeat.ping_interval);
+    let ping_period = heartbeat.ping_interval.max(Duration::from_millis(1));
+    let mut ping_interval = tokio::time::interval_at(now + ping_period, ping_period);
     ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let pong_deadline = tokio::time::sleep_until(now + heartbeat.pong_timeout);
     tokio::pin!(pong_deadline);
@@ -337,6 +337,21 @@ pub async fn bridge_ws_to_daemon_io_with_heartbeat<S, R, W>(
                     }
                 }
             }
+            _ = ping_interval.tick() => {
+                match tokio::time::timeout(
+                    heartbeat.write_timeout,
+                    ws_tx.send(Message::Ping(Default::default())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => break None,
+                    Err(_) => {
+                        warn!("timed out writing WebSocket heartbeat Ping; tearing down");
+                        break None;
+                    }
+                }
+            }
             daemon_res = daemon_lines.next_line(&mut daemon_reader) => {
                 match daemon_res {
                     Ok(None) => {
@@ -386,21 +401,6 @@ pub async fn bridge_ws_to_daemon_io_with_heartbeat<S, R, W>(
                             code: CloseCode::Error,
                             reason: "daemon read failed".into(),
                         });
-                    }
-                }
-            }
-            _ = ping_interval.tick() => {
-                match tokio::time::timeout(
-                    heartbeat.write_timeout,
-                    ws_tx.send(Message::Ping(Default::default())),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => break None,
-                    Err(_) => {
-                        warn!("timed out writing WebSocket heartbeat Ping; tearing down");
-                        break None;
                     }
                 }
             }
@@ -565,5 +565,136 @@ mod tests {
         let mut daemon_buf = Vec::new();
         let _ = daemon_rx.read_to_end(&mut daemon_buf).await;
         assert!(daemon_buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_sustained_daemon_streaming_does_not_starve_ping_heartbeat() {
+        use futures::{SinkExt, StreamExt};
+        use std::time::Duration;
+        use tokio::sync::watch;
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        use super::{WsHeartbeatConfig, bridge_ws_to_daemon_io_with_heartbeat};
+
+        let (client_ws_io, server_ws_io) = tokio::io::duplex(256 * 1024);
+        let (mut daemon_tx, daemon_read) = tokio::io::duplex(256 * 1024);
+        let (daemon_write, _daemon_rx) = tokio::io::duplex(64 * 1024);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let heartbeat = WsHeartbeatConfig {
+            ping_interval: Duration::from_millis(15),
+            pong_timeout: Duration::from_millis(55),
+            write_timeout: Duration::from_millis(500),
+        };
+
+        let bridge = tokio::spawn(bridge_ws_to_daemon_io_with_heartbeat(
+            server_ws_io,
+            daemon_read,
+            daemon_write,
+            64 * 1024,
+            shutdown_rx,
+            heartbeat,
+        ));
+
+        // Continuously flood daemon JSON lines for >3x `pong_timeout` (~180ms) with zero gaps so
+        // `daemon_lines.next_line` stays continuously ready.
+        let writer = tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            let mut sent = 0usize;
+            while start.elapsed() < Duration::from_millis(180) || sent < 100 {
+                let line = format!("{{\"seq\":{sent},\"delta\":\"token-{sent}\"}}\n");
+                daemon_tx
+                    .write_all(line.as_bytes())
+                    .await
+                    .expect("bridge must remain open during sustained streaming");
+                sent += 1;
+                if sent.is_multiple_of(8) {
+                    daemon_tx.flush().await.expect("flush");
+                    tokio::task::yield_now().await;
+                }
+            }
+            daemon_tx.flush().await.expect("final flush");
+            daemon_tx.shutdown().await.expect("daemon EOF");
+            sent
+        });
+
+        let mut client_ws =
+            WebSocketStream::from_raw_socket(client_ws_io, Role::Client, None).await;
+        let mut received_texts = 0usize;
+        let mut received_pings = 0usize;
+        let mut close_reason = None;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = client_ws.next().await {
+                match item.expect("valid ws frame from bridge") {
+                    Message::Text(_) => received_texts += 1,
+                    Message::Ping(payload) => {
+                        received_pings += 1;
+                        client_ws
+                            .send(Message::Pong(payload))
+                            .await
+                            .expect("send Pong");
+                    }
+                    Message::Close(frame) => {
+                        close_reason = frame;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("client stream must complete cleanly when daemon finishes");
+
+        let total_sent = writer.await.expect("daemon writer join");
+        bridge.await.expect("bridge join");
+
+        assert_eq!(
+            received_texts, total_sent,
+            "all daemon frames must be delivered without premature heartbeat teardown"
+        );
+        assert!(
+            received_pings >= 2,
+            "bridge must emit Ping heartbeats during sustained streaming, got {received_pings}"
+        );
+        let close = close_reason.expect("expected normal close frame on daemon EOF");
+        assert_eq!(close.code, CloseCode::Normal);
+        assert_eq!(close.reason.as_str(), "daemon closed stream");
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_clamps_zero_ping_interval_without_panicking() {
+        use std::time::Duration;
+        use tokio::sync::watch;
+
+        use super::{WsHeartbeatConfig, bridge_ws_to_daemon_io_with_heartbeat};
+
+        let (_client_ws_io, server_ws_io) = tokio::io::duplex(16 * 1024);
+        let (_daemon_tx, daemon_read) = tokio::io::duplex(16 * 1024);
+        let (daemon_write, _daemon_rx) = tokio::io::duplex(16 * 1024);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let heartbeat = WsHeartbeatConfig {
+            ping_interval: Duration::ZERO,
+            pong_timeout: Duration::from_millis(40),
+            write_timeout: Duration::from_millis(100),
+        };
+
+        let bridge = tokio::spawn(bridge_ws_to_daemon_io_with_heartbeat(
+            server_ws_io,
+            daemon_read,
+            daemon_write,
+            16 * 1024,
+            shutdown_rx,
+            heartbeat,
+        ));
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), bridge)
+            .await
+            .expect("bridge exits cleanly")
+            .expect("Duration::ZERO ping_interval must not panic");
     }
 }

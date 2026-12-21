@@ -65,6 +65,21 @@ impl SseParser {
         self.max_event_bytes
     }
 
+    /// Return `true` when the parser holds buffered bytes or fields belonging to an in-progress
+    /// SSE event (as opposed to blank-line keepalives, split `:` comments, or an incomplete
+    /// leading UTF-8 BOM).
+    pub fn has_pending_event_data(&self) -> bool {
+        if self.done {
+            return false;
+        }
+        self.saw_data
+            || self.event_type.is_some()
+            || (self.bom_checked
+                && !self.buffer.is_empty()
+                && !self.buffer.starts_with(b":")
+                && self.buffer != b"\r")
+    }
+
     /// Feed an arbitrary slice of bytes from the HTTP response body and return
     /// all complete [`SseFrame`]s parsed so far.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> CoreResult<Vec<SseFrame>> {

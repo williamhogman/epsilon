@@ -470,3 +470,150 @@ async fn openai_hung_502_error_body_read_is_bounded() {
         "expected HTTP 502 error, got: {err}"
     );
 }
+
+#[tokio::test]
+async fn openai_blank_line_keepalives_and_split_comments_still_hit_comment_only_cap() {
+    for (label, mode) in [("blank-lines", 0u8), ("split-comments", 1u8)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            read_http_request(&mut socket).await;
+            let headers = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: keep-alive\r\n\r\n",
+            );
+            socket.write_all(headers.as_bytes()).await.expect("headers");
+            let first = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
+            socket.write_all(first.as_bytes()).await.expect("first");
+            socket.flush().await.expect("flush");
+
+            for i in 0..40 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if mode == 0 {
+                    let blank: &[u8] = if i % 2 == 0 { b"\r\n" } else { b"\n" };
+                    if socket.write_all(blank).await.is_err() {
+                        break;
+                    }
+                } else {
+                    if socket.write_all(b": ").await.is_err() {
+                        break;
+                    }
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    if socket.write_all(b"ping\n").await.is_err() {
+                        break;
+                    }
+                }
+                if socket.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let auth = OpenAiAuth::with_base_url("sk-test", format!("http://{addr}")).expect("auth");
+        let client = OpenAiClient::new(auth)
+            .expect("client")
+            .with_retry_policy(RetryPolicy::no_retries())
+            .with_stream_watchdog_config(fast_watchdog_config());
+
+        let mut stream = client
+            .stream_turn(sample_request(ThinkingLevel::Off))
+            .await
+            .expect("open stream");
+
+        let mut err_msg = None;
+        let bounded = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(item) = stream.next().await {
+                if let Err(err) = item {
+                    err_msg = Some(err.to_string());
+                    break;
+                }
+            }
+        })
+        .await;
+
+        server.abort();
+        assert!(
+            bounded.is_ok(),
+            "{label}: stream must abort on comment_only_cap_ms instead of hanging"
+        );
+        let err = err_msg.expect("expected comment-only cap abort error");
+        assert!(
+            err.contains("comment-only keepalive cap"),
+            "{label}: expected comment-only keepalive cap error, got: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn openai_in_order_event_then_comment_in_same_chunk_does_not_false_abort() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        read_http_request(&mut socket).await;
+        let headers = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+        );
+        socket.write_all(headers.as_bytes()).await.expect("headers");
+        let first = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello \"}\n\n";
+        socket.write_all(first.as_bytes()).await.expect("first");
+        socket.flush().await.expect("flush");
+
+        let _ = ready_rx.await;
+        let combined = concat!(
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"world\"}\n\n",
+            ": ping\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n",
+        );
+        socket
+            .write_all(combined.as_bytes())
+            .await
+            .expect("combined");
+        socket.flush().await.expect("flush");
+        socket.shutdown().await.expect("shutdown");
+    });
+
+    let auth = OpenAiAuth::with_base_url("sk-test", format!("http://{addr}")).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries())
+        .with_stream_watchdog_config(fast_watchdog_config());
+
+    let mut stream = client
+        .stream_turn(sample_request(ThinkingLevel::Off))
+        .await
+        .expect("open stream");
+
+    let mut text = String::new();
+    while let Some(item) = stream.next().await {
+        if let ModelStreamEvent::TextDelta { text: t, .. } = item.expect("first delta must succeed")
+        {
+            text.push_str(&t);
+            break;
+        }
+    }
+    assert_eq!(text, "hello ");
+
+    ready_tx.send(()).expect("signal server");
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    let mut saw_done = false;
+    while let Some(item) = stream.next().await {
+        match item.expect("in-order TextDelta before Comment must NOT false-abort") {
+            ModelStreamEvent::TextDelta { text: t, .. } => text.push_str(&t),
+            ModelStreamEvent::Done { .. } => saw_done = true,
+            _ => {}
+        }
+    }
+    server.await.expect("server join");
+    assert_eq!(text, "hello world");
+    assert!(saw_done);
+}

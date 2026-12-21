@@ -1387,8 +1387,12 @@ impl SseStreamState {
         for frame in frames {
             match frame {
                 SseFrame::Done => {
+                    let now_ms = self.now_ms();
                     match self.converter.finish_on_done() {
-                        Ok(Some(done_event)) => self.pending.push_back(Ok(done_event)),
+                        Ok(Some(done_event)) => {
+                            self.watchdog.on_stream_event(&done_event, now_ms);
+                            self.pending.push_back(Ok(done_event));
+                        }
                         Ok(None) => {}
                         Err(err) => self.pending.push_back(Err(err)),
                     }
@@ -1415,8 +1419,8 @@ impl SseStreamState {
                     ) {
                         Ok(events) => {
                             let converter_phase = self.converter.current_phase();
+                            let now_ms = self.now_ms();
                             if events.is_empty() {
-                                let now_ms = self.now_ms();
                                 self.watchdog.on_stream_event(
                                     &ModelStreamEvent::StreamProgress {
                                         phase: converter_phase,
@@ -1427,6 +1431,12 @@ impl SseStreamState {
                                 );
                                 self.maybe_emit_progress(converter_phase, false);
                             } else {
+                                // Feed semantic events to the watchdog in exact wire frame order
+                                // BEFORE any subsequent frame (e.g. a trailing `SseFrame::Comment`
+                                // in the same TCP chunk) is evaluated.
+                                for ev in &events {
+                                    self.watchdog.on_stream_event(ev, now_ms);
+                                }
                                 let implied = implied_event_phase(&events);
                                 self.pending.extend(events.into_iter().map(Ok));
                                 let phase_diverged = match implied {
@@ -1434,6 +1444,14 @@ impl SseStreamState {
                                     None => self.last_progress_phase != Some(converter_phase),
                                 };
                                 if phase_diverged {
+                                    self.watchdog.on_stream_event(
+                                        &ModelStreamEvent::StreamProgress {
+                                            phase: converter_phase,
+                                            wire_bytes_received: self.wire_bytes_received,
+                                            is_comment_only: false,
+                                        },
+                                        now_ms,
+                                    );
                                     self.emit_progress_now(converter_phase, false);
                                 } else {
                                     self.last_progress_was_comment = false;
@@ -1485,15 +1503,7 @@ fn build_sse_event_stream(
         loop {
             if let Some(item) = state.pending.pop_front() {
                 match item {
-                    Ok(ev) => {
-                        let now_ms = state.now_ms();
-                        state.watchdog.on_stream_event(&ev, now_ms);
-                        if let Some(err) = state.check_watchdog_abort(now_ms) {
-                            state.finished = true;
-                            return Some((Err(err), state));
-                        }
-                        return Some((Ok(ev), state));
-                    }
+                    Ok(ev) => return Some((Ok(ev), state)),
                     Err(err) => {
                         state.finished = true;
                         return Some((Err(err), state));
@@ -1531,19 +1541,34 @@ fn build_sse_event_stream(
                     match state.parser.push_bytes(&chunk) {
                         Ok(frames) => {
                             if frames.is_empty() && !chunk.is_empty() {
-                                // Partial multi-chunk SSE frame still accumulating: record wire
-                                // progress so large tool-call payloads never false-abort.
                                 let phase = state.converter.current_phase();
                                 let now_ms = state.now_ms();
-                                state.watchdog.on_stream_event(
-                                    &ModelStreamEvent::StreamProgress {
-                                        phase,
-                                        wire_bytes_received: state.wire_bytes_received,
-                                        is_comment_only: false,
-                                    },
-                                    now_ms,
-                                );
-                                state.maybe_emit_progress(phase, false);
+                                if state.parser.has_pending_event_data() {
+                                    // Partial multi-chunk SSE event still accumulating: record
+                                    // genuine wire progress so large payloads never false-abort.
+                                    state.watchdog.on_stream_event(
+                                        &ModelStreamEvent::StreamProgress {
+                                            phase,
+                                            wire_bytes_received: state.wire_bytes_received,
+                                            is_comment_only: false,
+                                        },
+                                        now_ms,
+                                    );
+                                    state.maybe_emit_progress(phase, false);
+                                } else {
+                                    // Blank-line keepalive (`\n` / `\r\n`), split `:` comment
+                                    // chunk, or incomplete BOM: count strictly as comment-only
+                                    // liveness so `comment_only_cap_ms` cannot be defeated.
+                                    state
+                                        .watchdog
+                                        .on_wire_comment(state.wire_bytes_received, now_ms);
+                                    if let Some(err) = state.check_watchdog_abort(now_ms) {
+                                        state.pending.push_back(Err(err));
+                                        state.finished = true;
+                                    } else {
+                                        state.maybe_emit_progress(phase, true);
+                                    }
+                                }
                             } else {
                                 state.ingest_frames(frames);
                             }
@@ -1572,8 +1597,12 @@ fn build_sse_event_stream(
                         }
                     }
                     if !state.finished {
+                        let now_ms = state.now_ms();
                         match state.converter.finish_on_eof() {
-                            Ok(Some(done_event)) => state.pending.push_back(Ok(done_event)),
+                            Ok(Some(done_event)) => {
+                                state.watchdog.on_stream_event(&done_event, now_ms);
+                                state.pending.push_back(Ok(done_event));
+                            }
                             Ok(None) => {}
                             Err(err) => state.pending.push_back(Err(err)),
                         }

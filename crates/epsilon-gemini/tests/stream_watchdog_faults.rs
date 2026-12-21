@@ -520,3 +520,161 @@ async fn gemini_hung_502_error_body_read_is_bounded() {
         "expected HTTP 502 error, got: {err}"
     );
 }
+
+#[tokio::test]
+async fn gemini_blank_line_keepalives_and_split_comments_still_hit_comment_only_cap() {
+    for (label, mode) in [("blank-lines", 0u8), ("split-comments", 1u8)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            read_http_request(&mut socket).await;
+            let headers = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: keep-alive\r\n\r\n",
+            );
+            socket.write_all(headers.as_bytes()).await.expect("headers");
+            let first = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]}}]}\n\n";
+            socket.write_all(first.as_bytes()).await.expect("first");
+            socket.flush().await.expect("flush");
+
+            // Continuously send blank-line keepalives OR split `:` comment chunks faster than
+            // `content_idle_ms` (80ms) so wire silence never triggers, while never delivering any
+            // semantic SSE event. Must hit `comment_only_cap_ms` (140ms).
+            for i in 0..40 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if mode == 0 {
+                    let blank: &[u8] = if i % 2 == 0 { b"\r\n" } else { b"\n" };
+                    if socket.write_all(blank).await.is_err() {
+                        break;
+                    }
+                } else {
+                    if socket.write_all(b": ").await.is_err() {
+                        break;
+                    }
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    if socket.write_all(b"ping\n").await.is_err() {
+                        break;
+                    }
+                }
+                if socket.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let cfg = fast_watchdog_config();
+        let auth = GeminiAuth::api_key_with_base_url("test-key", format!("http://{addr}"));
+        let client = GeminiClient::new(auth)
+            .expect("client")
+            .with_retry_policy(RetryPolicy::no_retries())
+            .with_stream_watchdog_config(cfg);
+
+        let mut stream = client
+            .stream_turn(sample_request(ThinkingLevel::Off))
+            .await
+            .expect("open stream");
+
+        let mut err_msg = None;
+        let bounded = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(item) = stream.next().await {
+                if let Err(err) = item {
+                    err_msg = Some(err.to_string());
+                    break;
+                }
+            }
+        })
+        .await;
+
+        server.abort();
+        assert!(
+            bounded.is_ok(),
+            "{label}: stream must abort on comment_only_cap_ms instead of hanging"
+        );
+        let err = err_msg.expect("expected comment-only cap abort error");
+        assert!(
+            err.contains("comment-only keepalive cap"),
+            "{label}: expected comment-only keepalive cap error, got: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gemini_in_order_event_then_comment_in_same_chunk_does_not_false_abort() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        read_http_request(&mut socket).await;
+        let headers = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+        );
+        socket.write_all(headers.as_bytes()).await.expect("headers");
+        let first = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello \"}]}}]}\n\n";
+        socket.write_all(first.as_bytes()).await.expect("first");
+        socket.flush().await.expect("flush");
+
+        // Wait until client has consumed the first delta, then send a single TCP chunk containing
+        // `[Event(TextDelta), Comment(": ping"), Event(finishReason=STOP)]` together.
+        let _ = ready_rx.await;
+        let combined = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"world\"}]}}]}\n\n",
+            ": ping\n",
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n",
+        );
+        socket
+            .write_all(combined.as_bytes())
+            .await
+            .expect("combined");
+        socket.flush().await.expect("flush");
+        socket.shutdown().await.expect("shutdown");
+    });
+
+    let cfg = fast_watchdog_config(); // content_idle_ms = 80, comment_only_cap_ms = 140
+    let auth = GeminiAuth::api_key_with_base_url("test-key", format!("http://{addr}"));
+    let client = GeminiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries())
+        .with_stream_watchdog_config(cfg);
+
+    let mut stream = client
+        .stream_turn(sample_request(ThinkingLevel::Off))
+        .await
+        .expect("open stream");
+
+    // Consume the first TextDelta so watchdog enters StreamingContent at t ~= 0.
+    let mut text = String::new();
+    while let Some(item) = stream.next().await {
+        if let ModelStreamEvent::TextDelta { text: t, .. } = item.expect("first delta must succeed")
+        {
+            text.push_str(&t);
+            break;
+        }
+    }
+    assert_eq!(text, "hello ");
+
+    // Have the server push `[Event(TextDelta("world")), Comment(": ping"), STOP]` into the kernel
+    // socket buffer, then wait past `comment_only_cap_ms` (140ms) before polling again so the
+    // biased `select!` reads the ready chunk right past `comment_only_cap_ms`.
+    ready_tx.send(()).expect("signal server");
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    let mut saw_done = false;
+    while let Some(item) = stream.next().await {
+        match item.expect("in-order TextDelta before Comment must NOT false-abort") {
+            ModelStreamEvent::TextDelta { text: t, .. } => text.push_str(&t),
+            ModelStreamEvent::Done { .. } => saw_done = true,
+            _ => {}
+        }
+    }
+    server.await.expect("server join");
+    assert_eq!(text, "hello world");
+    assert!(saw_done);
+}

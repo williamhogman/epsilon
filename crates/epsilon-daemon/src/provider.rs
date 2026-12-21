@@ -581,6 +581,7 @@ impl MultiProviderModelClient {
         file_env: &BTreeMap<String, String>,
         prefer_file: bool,
         home_dir: Option<&Path>,
+        watchdog_config: StreamWatchdogConfig,
     ) -> MultiProviderEnvInit {
         let overlay = EnvOverlay::new(file_env, prefer_file);
         let default_gcloud_dir = overlay
@@ -592,6 +593,7 @@ impl MultiProviderModelClient {
             GeminiAuth::from_env_with_paths(|k| overlay.lookup(k), default_gcloud_dir.as_deref()),
             OpenAiAuth::from_env_lookup(|k| overlay.lookup(k)),
             pending_responses_path,
+            watchdog_config,
         )
     }
 
@@ -601,6 +603,7 @@ impl MultiProviderModelClient {
         lookup: F,
         default_gcloud_dir: Option<&Path>,
         pending_responses_path: Option<PathBuf>,
+        watchdog_config: StreamWatchdogConfig,
     ) -> MultiProviderEnvInit
     where
         F: Fn(&str) -> Option<String>,
@@ -609,21 +612,26 @@ impl MultiProviderModelClient {
             GeminiAuth::from_env_with_paths(&lookup, default_gcloud_dir),
             OpenAiAuth::from_env_lookup(&lookup),
             pending_responses_path,
+            watchdog_config,
         )
     }
 
     /// Initialize daemon-managed Gemini and OpenAI clients from resolved auth values with
     /// provider-level `RetryPolicy::no_retries()` so retries happen strictly at ONE layer
-    /// (eliminating the 4x4 = 16x retry storm, Proposed ADR 0025 / ADR 0026).
+    /// (eliminating the 4x4 = 16x retry storm, Proposed ADR 0025 / ADR 0026) and aligned
+    /// [`StreamWatchdogConfig`] budgets.
     pub fn from_auth_for_daemon(
         gemini_auth: CoreResult<GeminiAuth>,
         openai_auth: CoreResult<OpenAiAuth>,
         pending_responses_path: Option<PathBuf>,
+        watchdog_config: StreamWatchdogConfig,
     ) -> MultiProviderEnvInit {
         let (gemini_client, gemini_error) = match gemini_auth.and_then(GeminiClient::new) {
             Ok(client) => (
                 Some(Arc::new(
-                    client.with_retry_policy(GeminiRetryPolicy::no_retries()),
+                    client
+                        .with_retry_policy(GeminiRetryPolicy::no_retries())
+                        .with_stream_watchdog_config(watchdog_config.clone()),
                 )),
                 None,
             ),
@@ -632,7 +640,9 @@ impl MultiProviderModelClient {
 
         let (openai_client, openai_error) = match openai_auth.and_then(OpenAiClient::new) {
             Ok(client) => {
-                let client = client.with_retry_policy(OpenAiRetryPolicy::no_retries());
+                let client = client
+                    .with_retry_policy(OpenAiRetryPolicy::no_retries())
+                    .with_stream_watchdog_config(watchdog_config);
                 let client = match pending_responses_path {
                     Some(path) => client.with_pending_responses_path(path),
                     None => client,
@@ -670,6 +680,7 @@ impl MultiProviderModelClient {
             GeminiAuth::from_env(),
             OpenAiAuth::from_env(),
             pending_responses_path,
+            StreamWatchdogConfig::from_env_lookup(|k| std::env::var(k).ok()),
         )
     }
 
@@ -991,6 +1002,7 @@ mod tests {
             )),
             OpenAiAuth::with_base_url("test-openai-key", &base_url),
             None,
+            StreamWatchdogConfig::enforced_default(),
         );
 
         let g_client = init.gemini_client.as_ref().expect("gemini configured");

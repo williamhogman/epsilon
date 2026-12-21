@@ -5,7 +5,7 @@ use epsilon_core::{CoreError, CoreResult};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
-use crate::client::{GeminiClient, append_pagination_query, read_json_response};
+use crate::client::{GeminiClient, append_pagination_query};
 use crate::wire::{WireContent, WireTool};
 
 /// Request body for `POST /v1beta/cachedContents` (AI Studio) or
@@ -140,7 +140,8 @@ impl GeminiClient {
                 false,
             )
             .await?;
-        read_json_response(response, &secret, "Gemini create_cached_content").await
+        self.read_json_response(response, &secret, "Gemini create_cached_content")
+            .await
     }
 
     /// Retrieve an existing `CachedContent` resource by resource `name` (`[D29]`).
@@ -151,7 +152,8 @@ impl GeminiClient {
         let (response, secret) = self
             .execute_rest_request(Method::GET, url, &[], None, true)
             .await?;
-        read_json_response(response, &secret, "Gemini get_cached_content").await
+        self.read_json_response(response, &secret, "Gemini get_cached_content")
+            .await
     }
 
     /// List `CachedContent` resources with optional pagination parameters (`[D29]`).
@@ -167,7 +169,8 @@ impl GeminiClient {
         let (response, secret) = self
             .execute_rest_request(Method::GET, url, &[], None, true)
             .await?;
-        read_json_response(response, &secret, "Gemini list_cached_contents").await
+        self.read_json_response(response, &secret, "Gemini list_cached_contents")
+            .await
     }
 
     /// Update the TTL of an existing `CachedContent` resource via `PATCH` with `updateMask=ttl` (`[D29]`).
@@ -205,7 +208,8 @@ impl GeminiClient {
                 false,
             )
             .await?;
-        read_json_response(response, &secret, "Gemini update_cached_content_ttl").await
+        self.read_json_response(response, &secret, "Gemini update_cached_content_ttl")
+            .await
     }
 
     /// Delete an existing `CachedContent` resource by resource `name` (`[D29]`).

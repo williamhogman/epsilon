@@ -6,7 +6,7 @@ use epsilon_core::{CoreError, CoreResult};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
-use crate::client::{GeminiClient, append_pagination_query, read_json_response};
+use crate::client::{GeminiClient, append_pagination_query};
 
 /// Maximum number of paginated responses `GeminiClient::list_all_models` will follow before
 /// failing closed so a misbehaving server cannot cause an infinite loop.
@@ -68,7 +68,8 @@ impl GeminiClient {
         let (response, secret) = self
             .execute_rest_request(Method::GET, url, &[], None, true)
             .await?;
-        read_json_response(response, &secret, "Gemini list_models").await
+        self.read_json_response(response, &secret, "Gemini list_models")
+            .await
     }
 
     /// Fetch all available Gemini models across paginated responses (`[D29]`).

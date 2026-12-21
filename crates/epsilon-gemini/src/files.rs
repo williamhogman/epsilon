@@ -8,9 +8,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::auth::{redact_secret, redact_secrets};
-use crate::client::{
-    GeminiClient, append_pagination_query, read_json_response, read_json_response_with_redactions,
-};
+use crate::client::{GeminiClient, append_pagination_query};
 use crate::wire::WireApiError;
 
 /// Processing lifecycle state of a Gemini File API resource (`[D29]`).
@@ -174,13 +172,14 @@ impl GeminiClient {
             )
             .await?;
 
-        let raw_value: Value = read_json_response_with_redactions(
-            finalize_response,
-            &finalize_secret,
-            &extra_secrets,
-            "Gemini File API upload finalize",
-        )
-        .await?;
+        let raw_value: Value = self
+            .read_json_response_with_redactions(
+                finalize_response,
+                &finalize_secret,
+                &extra_secrets,
+                "Gemini File API upload finalize",
+            )
+            .await?;
 
         parse_upload_finalize_response(raw_value, &finalize_secret, &extra_secrets)
     }
@@ -195,7 +194,8 @@ impl GeminiClient {
         let (response, secret) = self
             .execute_rest_request(Method::GET, url, &[], None, true)
             .await?;
-        read_json_response(response, &secret, "Gemini get_file").await
+        self.read_json_response(response, &secret, "Gemini get_file")
+            .await
     }
 
     /// List uploaded Gemini File API resources (`GET /v1beta/files`, `[D29]`).
@@ -211,7 +211,8 @@ impl GeminiClient {
         let (response, secret) = self
             .execute_rest_request(Method::GET, url, &[], None, true)
             .await?;
-        read_json_response(response, &secret, "Gemini list_files").await
+        self.read_json_response(response, &secret, "Gemini list_files")
+            .await
     }
 
     /// Delete an uploaded Gemini File API resource (`DELETE /v1beta/{name}`, `[D29]`).

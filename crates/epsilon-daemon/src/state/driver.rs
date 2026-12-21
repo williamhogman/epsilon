@@ -67,93 +67,173 @@ impl SessionDriverGuard {
     }
 }
 
+/// Double-panic / cancellation-safe RAII guard held by the async panic cleanup task spawned from
+/// [`SessionDriverGuard::drop`]. Guarantees `dispatch.running` and `dispatch.active_drivers` can
+/// never leak even if the cleanup task itself panics or is cancelled during shutdown.
+struct PanicCleanupGuard {
+    state: Arc<DaemonState>,
+    record: Arc<SessionRecord>,
+    armed: bool,
+    released_running: bool,
+}
+
+impl Drop for PanicCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            {
+                let mut dispatch = self
+                    .record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !self.released_running {
+                    dispatch.in_turn = false;
+                    dispatch.in_compact = false;
+                    dispatch.running = false;
+                    dispatch.pending_cancel_reason = None;
+                }
+                dispatch.active_drivers = dispatch.active_drivers.saturating_sub(1);
+            }
+            self.state.drain_notify.notify_waiters();
+        }
+    }
+}
+
 impl Drop for SessionDriverGuard {
     fn drop(&mut self) {
-        let mut drained_waiters: Vec<oneshot::Sender<CoreResult<TurnRunSummary>>> = Vec::new();
-        {
-            let mut dispatch = self
-                .record
-                .dispatch
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !self.loop_exited {
-                dispatch.in_turn = false;
-                dispatch.in_compact = false;
-                dispatch.running = false;
-                dispatch.pending_cancel_reason = None;
-                drained_waiters = std::mem::take(&mut dispatch.control_waiters);
+        if self.loop_exited {
+            {
+                let mut dispatch = self
+                    .record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                dispatch.active_drivers = dispatch.active_drivers.saturating_sub(1);
             }
-            dispatch.active_drivers = dispatch.active_drivers.saturating_sub(1);
+            self.state.drain_notify.notify_waiters();
+            return;
         }
 
-        if !self.loop_exited {
-            let err_msg = "session driver terminated unexpectedly".to_owned();
-            let done_tx = self.active_done_tx.take();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let state = Arc::clone(&self.state);
-                let record = Arc::clone(&self.record);
-                handle.spawn(async move {
-                    // 1. Drain any pre-panic events queued in the session event forwarder so
-                    //    `TurnError` and `SessionStateChanged { Idle }` are ordered strictly
-                    //    after any pre-panic `Streaming` / `TurnStarted` events.
-                    state.flush_session_events(&record).await;
+        let err_msg = "session driver terminated unexpectedly".to_owned();
+        let done_tx = self.active_done_tx.take();
 
-                    let scope = EventScope::Session(record.session_id.clone());
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // Keep `dispatch.running = true` and `dispatch.active_drivers` held across the
+            // async panic cleanup task so concurrent prompts queue cleanly into `dispatch.inbox`,
+            // `daemon.drain` waits for cleanup, and no replacement driver can race with
+            // `cancel_for_drain_without_entry()` or `TurnError` publication.
+            let drained_waiters = {
+                let mut dispatch = self
+                    .record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                dispatch.in_turn = false;
+                dispatch.in_compact = false;
+                dispatch.pending_cancel_reason = None;
+                std::mem::take(&mut dispatch.control_waiters)
+            };
+
+            let state = Arc::clone(&self.state);
+            let record = Arc::clone(&self.record);
+            handle.spawn(async move {
+                let mut cleanup_guard = PanicCleanupGuard {
+                    state: Arc::clone(&state),
+                    record: Arc::clone(&record),
+                    armed: true,
+                    released_running: false,
+                };
+
+                // 1. Flush pre-panic session events so `TurnError` and
+                //    `SessionStateChanged { Idle }` are ordered strictly after pre-panic events.
+                state.flush_session_events(&record).await;
+
+                // 2. Publish `TurnError` while we still hold `dispatch.running = true` so it can
+                //    never interleave with a subsequent turn's event stream.
+                let scope = EventScope::Session(record.session_id.clone());
+                state.events.publish(
+                    scope.clone(),
+                    DaemonEvent::TurnError {
+                        session_id: record.session_id.clone(),
+                        message: err_msg.clone(),
+                    },
+                );
+
+                // 3. Lock `record.agent` and cancel any orphaned foreground subprocess / dirty
+                //    turn state back to `Idle`.
+                let emitted_idle_via_agent = {
+                    let mut agent = record.agent.lock().await;
+                    if agent.state() != SessionState::Idle {
+                        agent.cancel_for_drain_without_entry().await;
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                // 4. Flush post-cancel events.
+                state.flush_session_events(&record).await;
+
+                // 5. Reset snapshot state to `Idle` and publish `SessionStateChanged { Idle }` if
+                //    the agent cancel path did not already emit it.
+                {
+                    let mut snap = record
+                        .snapshot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    snap.summary.state = SessionState::Idle;
+                }
+                if !emitted_idle_via_agent {
                     state.events.publish(
-                        scope.clone(),
-                        DaemonEvent::TurnError {
+                        scope,
+                        DaemonEvent::SessionStateChanged {
                             session_id: record.session_id.clone(),
-                            message: err_msg.clone(),
+                            state: SessionState::Idle,
                         },
                     );
+                }
 
-                    // 2. Reset `AgentLoop` state back to `Idle` (and cancel any orphaned
-                    //    foreground subprocess) if no replacement driver has already started.
-                    let emitted_idle_via_agent = {
-                        let mut agent = record.agent.lock().await;
-                        let another_driver_active = {
-                            let dispatch = record
-                                .dispatch
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            dispatch.running || dispatch.active_drivers > 0
-                        };
-                        if !another_driver_active && agent.state() != SessionState::Idle {
-                            agent.cancel_for_drain_without_entry().await;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    state.flush_session_events(&record).await;
-
-                    let still_no_driver = {
-                        let dispatch = record
-                            .dispatch
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        !dispatch.running && dispatch.active_drivers == 0
-                    };
-                    if still_no_driver {
-                        let mut snap = record
-                            .snapshot
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        snap.summary.state = SessionState::Idle;
+                // 6. Decide under `record.dispatch` lock whether to hand off directly to a fresh
+                //    driver for queued inbox / control work, or release `dispatch.running` and
+                //    `active_drivers`.
+                let handoff_guard = {
+                    let mut dispatch = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let ctrl = record.control();
+                    let has_pending_work = !dispatch.inbox.is_empty()
+                        || ctrl.has_pending_steer()
+                        || ctrl.has_pending_follow_up()
+                        || ctrl.is_cancel_requested();
+                    if has_pending_work
+                        && !dispatch.killed
+                        && !dispatch.terminating
+                        && !state.is_draining()
+                    {
+                        // Transfer our held `dispatch.running = true` and `active_drivers` slot
+                        // directly to the new `SessionDriverGuard` without dropping to 0 or
+                        // double-incrementing.
+                        cleanup_guard.armed = false;
+                        Some(SessionDriverGuard::new(
+                            Arc::clone(&state),
+                            Arc::clone(&record),
+                        ))
+                    } else {
+                        dispatch.running = false;
+                        cleanup_guard.released_running = true;
+                        None
                     }
-                    if !emitted_idle_via_agent && still_no_driver {
-                        state.events.publish(
-                            scope,
-                            DaemonEvent::SessionStateChanged {
-                                session_id: record.session_id.clone(),
-                                state: SessionState::Idle,
-                            },
-                        );
-                    }
+                };
 
-                    let _ = state
-                        .maybe_transition_swarm_member_to_waiting(&record)
-                        .await;
+                if let Some(new_guard) = handoff_guard {
+                    let state_clone = Arc::clone(&state);
+                    let record_clone = Arc::clone(&record);
+                    tokio::spawn(async move {
+                        state_clone
+                            .run_session_driver(record_clone, new_guard)
+                            .await;
+                    });
                     if !drained_waiters.is_empty() || done_tx.is_some() {
                         resolve_turn_waiters(
                             drained_waiters,
@@ -161,38 +241,73 @@ impl Drop for SessionDriverGuard {
                             Err(CoreError::Model(err_msg)),
                         );
                     }
+                } else {
+                    // `dispatch.running` is now `false` while `active_drivers` is still held by
+                    // `cleanup_guard`, matching normal driver exit so
+                    // `maybe_transition_swarm_member_to_waiting` observes `!dispatch.running`
+                    // while `daemon.drain` still waits for swarm cleanup.
+                    let _ = state
+                        .maybe_transition_swarm_member_to_waiting(&record)
+                        .await;
+                    {
+                        let mut dispatch = record
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        dispatch.active_drivers = dispatch.active_drivers.saturating_sub(1);
+                        cleanup_guard.armed = false;
+                    }
                     state.drain_notify.notify_waiters();
-                });
-            } else {
-                {
-                    let mut snap = self
-                        .record
-                        .snapshot
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    snap.summary.state = SessionState::Idle;
+                    if !drained_waiters.is_empty() || done_tx.is_some() {
+                        resolve_turn_waiters(
+                            drained_waiters,
+                            done_tx,
+                            Err(CoreError::Model(err_msg)),
+                        );
+                    }
                 }
-                let scope = EventScope::Session(self.record.session_id.clone());
-                self.state.events.publish(
-                    scope.clone(),
-                    DaemonEvent::TurnError {
-                        session_id: self.record.session_id.clone(),
-                        message: err_msg.clone(),
-                    },
-                );
-                self.state.events.publish(
-                    scope,
-                    DaemonEvent::SessionStateChanged {
-                        session_id: self.record.session_id.clone(),
-                        state: SessionState::Idle,
-                    },
-                );
-                if !drained_waiters.is_empty() || done_tx.is_some() {
-                    resolve_turn_waiters(drained_waiters, done_tx, Err(CoreError::Model(err_msg)));
-                }
-                self.state.drain_notify.notify_waiters();
-            }
+            });
         } else {
+            // Runtime already tearing down: fall back cleanly to synchronous reset.
+            let drained_waiters = {
+                let mut dispatch = self
+                    .record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                dispatch.in_turn = false;
+                dispatch.in_compact = false;
+                dispatch.running = false;
+                dispatch.pending_cancel_reason = None;
+                dispatch.active_drivers = dispatch.active_drivers.saturating_sub(1);
+                std::mem::take(&mut dispatch.control_waiters)
+            };
+            {
+                let mut snap = self
+                    .record
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                snap.summary.state = SessionState::Idle;
+            }
+            let scope = EventScope::Session(self.record.session_id.clone());
+            self.state.events.publish(
+                scope.clone(),
+                DaemonEvent::TurnError {
+                    session_id: self.record.session_id.clone(),
+                    message: err_msg.clone(),
+                },
+            );
+            self.state.events.publish(
+                scope,
+                DaemonEvent::SessionStateChanged {
+                    session_id: self.record.session_id.clone(),
+                    state: SessionState::Idle,
+                },
+            );
+            if !drained_waiters.is_empty() || done_tx.is_some() {
+                resolve_turn_waiters(drained_waiters, done_tx, Err(CoreError::Model(err_msg)));
+            }
             self.state.drain_notify.notify_waiters();
         }
     }
@@ -2078,6 +2193,8 @@ pub fn is_transient_model_error(err: &CoreError) -> bool {
         || lower.contains("exceeded max_turn_iterations")
         || lower.contains("budget exhausted")
         || lower.contains("budget exceeded")
+        || lower.contains("persistentpolling")
+        || lower.contains("background response")
     {
         return false;
     }
@@ -2560,6 +2677,8 @@ mod tests {
             "no scripted turn queued in FakeModelClient",
             "exceeded max_turn_iterations (100)",
             "project budget exhausted",
+            "OpenAI provider stream stalled in PersistentPolling (comment-only keepalive cap 900000ms exceeded after 900001ms)",
+            "OpenAI background response resp_123 did not reach a terminal state after 600 polls",
         ] {
             assert!(
                 !is_transient_model_error(&CoreError::Model(msg.to_owned())),

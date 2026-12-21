@@ -374,6 +374,8 @@ fn transient_model_error_classifier_covers_stalls_truncated_eof_and_h2_resets() 
         "OpenAI API not found (HTTP 404): model not found",
         "project token budget exhausted",
         "configuration error: missing key",
+        "OpenAI provider stream stalled in PersistentPolling (comment-only keepalive cap 900000ms exceeded after 900001ms)",
+        "OpenAI background response resp_abc123 did not reach a terminal state after 600 polls",
     ];
     for msg in non_retryable_cases {
         assert!(
@@ -519,5 +521,208 @@ async fn session_driver_guard_drop_recovers_session_and_swarm_member_on_panic() 
         member_state,
         MemberState::Waiting,
         "swarm member must not remain wedged in Working after driver panic"
+    );
+}
+
+struct PanicOnceThenSucceedClient {
+    attempts: AtomicUsize,
+    started_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release_rx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+#[async_trait]
+impl ModelClient for PanicOnceThenSucceedClient {
+    async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+            if let Some(tx) = self.started_tx.lock().expect("lock").take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().await.take() {
+                let _ = rx.await;
+            }
+            panic!("simulated panic while follow-up work is queued in dispatch.inbox");
+        }
+        Ok(Box::pin(stream::iter(vec![
+            Ok(ModelStreamEvent::TextDelta {
+                text: "Follow-up turn succeeded cleanly".to_owned(),
+                thought_signature: None,
+            }),
+            Ok(ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            }),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn session_driver_panic_cleanup_hands_off_queued_inbox_without_spurious_turn_error() {
+    let tmp = TempDir::new().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).expect("ws");
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let model = Arc::new(PanicOnceThenSucceedClient {
+        attempts: AtomicUsize::new(0),
+        started_tx: std::sync::Mutex::new(Some(started_tx)),
+        release_rx: tokio::sync::Mutex::new(Some(release_rx)),
+    });
+
+    let cfg = DaemonConfig::for_home_dir(tmp.path().join("home"))
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_stream_watchdog_config(fast_watchdog_config());
+    let (state, _hub) = DaemonState::initialize(cfg).await.expect("daemon state");
+
+    let created = rpc_call(
+        &state,
+        "session.create",
+        json!({ "workspace_path": workspace.to_string_lossy() }),
+    )
+    .await
+    .expect("session.create");
+    let sid = SessionId::from(created["session_id"].as_str().expect("session_id"));
+
+    let mut sub = state.subscribe_events(EventScope::Session(sid.clone()), Some(0));
+
+    // Start turn 1 (will block inside `stream_turn` until we queue turn 2).
+    let state_t1 = Arc::clone(&state);
+    let sid_t1 = sid.clone();
+    let t1 = tokio::spawn(async move {
+        rpc_call(
+            &state_t1,
+            "session.prompt",
+            json!({ "session_id": sid_t1.as_str(), "text": "turn 1 panic", "wait": true }),
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), started_rx)
+        .await
+        .expect("turn 1 must enter stream_turn")
+        .expect("started_tx");
+
+    // Enqueue turn 2 into `dispatch.inbox` while turn 1 is active (`wait: false` returns
+    // immediately after pushing onto `dispatch.inbox`).
+    let queued = rpc_call(
+        &state,
+        "session.prompt",
+        json!({
+            "session_id": sid.as_str(),
+            "text": "turn 2 follow-up",
+            "mode": "follow_up",
+            "wait": false,
+        }),
+    )
+    .await
+    .expect("follow-up prompt must enqueue");
+    assert_eq!(queued["was_running"], true);
+
+    // Release turn 1 so it panics with turn 2 guaranteed in `dispatch.inbox`.
+    release_tx.send(()).expect("release panic");
+
+    let t1_err = tokio::time::timeout(Duration::from_secs(3), t1)
+        .await
+        .expect("turn 1 waiter must resolve promptly")
+        .expect("turn 1 task join")
+        .expect_err("panicking turn 1 must fail");
+    assert!(
+        t1_err
+            .message
+            .contains("session driver terminated unexpectedly"),
+        "unexpected turn 1 error: {}",
+        t1_err.message
+    );
+
+    // Wait deterministically for the follow-up turn to complete and settle back to Idle.
+    let mut events = Vec::new();
+    let mut saw_follow_up_delta = false;
+    let mut settled_idle_after_follow_up = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(env) = sub.rx.recv().await {
+            if matches!(
+                &env.event,
+                DaemonEvent::TurnTextDelta { session_id, delta }
+                    if *session_id == sid && delta.contains("Follow-up turn succeeded cleanly")
+            ) {
+                saw_follow_up_delta = true;
+            }
+            let is_idle = matches!(
+                &env.event,
+                DaemonEvent::SessionStateChanged {
+                    session_id,
+                    state: SessionState::Idle,
+                } if *session_id == sid
+            );
+            events.push(env.event);
+            if saw_follow_up_delta && is_idle {
+                settled_idle_after_follow_up = true;
+                break;
+            }
+        }
+    })
+    .await
+    .expect("queued follow-up work must execute and settle to Idle after panic cleanup");
+    assert!(settled_idle_after_follow_up);
+
+    // Verify strictly one TurnError occurred, and strictly BEFORE the follow-up turn started
+    // producing output (no spurious TurnError injected into the follow-up turn).
+    let turn_error_positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ev)| matches!(ev, DaemonEvent::TurnError { .. }).then_some(i))
+        .collect();
+    assert_eq!(
+        turn_error_positions.len(),
+        1,
+        "expected exactly 1 TurnError, got: {events:?}"
+    );
+    let follow_up_delta_pos = events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                DaemonEvent::TurnTextDelta { delta, .. }
+                    if delta.contains("Follow-up turn succeeded cleanly")
+            )
+        })
+        .expect("follow-up TurnTextDelta must be emitted");
+    assert!(
+        turn_error_positions[0] < follow_up_delta_pos,
+        "TurnError must strictly precede follow-up turn output: {events:?}"
+    );
+
+    // Wait briefly for `SessionDriverGuard::drop` to decrement `active_drivers` after emitting
+    // Idle (normal exit drops guard after `maybe_transition_swarm_member_to_waiting`).
+    let mut active_turns = u64::MAX;
+    for _ in 0..50 {
+        let status = rpc_call(&state, "daemon.info", json!({}))
+            .await
+            .expect("daemon.info");
+        active_turns = status["active_turns"].as_u64().unwrap_or(u64::MAX);
+        if active_turns == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        active_turns, 0,
+        "active_drivers must return cleanly to 0 after follow-up turn completes"
+    );
+
+    let opened = rpc_call(
+        &state,
+        "session.open",
+        json!({ "session_id": sid.as_str() }),
+    )
+    .await
+    .expect("session.open");
+    assert_eq!(opened["session"]["state"], "idle");
+    assert!(
+        opened["entries"]
+            .to_string()
+            .contains("Follow-up turn succeeded cleanly"),
+        "follow-up assistant turn must be persisted in session entries"
     );
 }
