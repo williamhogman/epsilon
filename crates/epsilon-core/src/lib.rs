@@ -82,11 +82,13 @@ pub use compute::{
 };
 pub use discovery::{
     AgentsDoc, BuiltinSkill, DEFAULT_MAX_MEMORY_MD_BYTES, DiscoveryBundle, DiscoveryConfig,
-    MAX_SKILL_BODY_BYTES, MAX_SKILL_DESC_CHARS, MAX_SKILL_DESCRIPTION_CHARS,
-    MAX_SKILL_FRONTMATTER_BYTES, PromptTemplate, RESERVED_BUILTIN_SKILL_NAMES, SkillSource,
-    SkillSummary, SwarmPromptContext, SystemPromptInput, build_system_prompt, builtin_skills,
+    MAX_OWNER_CONTEXT_MD_BYTES, MAX_SKILL_BODY_BYTES, MAX_SKILL_DESC_CHARS,
+    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FRONTMATTER_BYTES, PromptTemplate,
+    RESERVED_BUILTIN_SKILL_NAMES, SkillSource, SkillSummary, SwarmPromptContext, SystemPromptInput,
+    bound_memory_markdown, bound_owner_context_markdown, build_system_prompt, builtin_skills,
     discover_context, format_boot_skills_prompt, get_builtin_skill, join_posix_path,
-    normalize_posix_path, resolve_boot_skills, resolve_boot_skills_with_options,
+    normalize_posix_path, read_bounded_memory_markdown, read_bounded_owner_context_markdown,
+    resolve_boot_skills, resolve_boot_skills_with_options,
 };
 pub use dispatch::{
     ApprovalQueueStore, DispatchDedupEntry, DispatchDedupLog, InboundDecision, InboundEvalContext,
@@ -131,8 +133,10 @@ pub use mesh::{
 };
 pub use project::{
     CreateProjectRequest, ProjectStore, UpdateProjectRequest, aggregate_cross_node_budgets,
-    canonicalize_or_validate_git_remote, normalize_git_remote, resolve_cross_node_project_slug,
-    suggest_project_slug, validate_project_slug,
+    canonicalize_or_validate_git_remote, generate_area_uuid, normalize_git_remote,
+    resolve_cross_node_project_slug, resolve_cross_node_project_slug_with_area,
+    suggest_project_slug, validate_area_uuid, validate_project_cos_invariants,
+    validate_project_slug,
 };
 pub use project_config::{
     BudgetSection, EffectiveProjectConfig, LEGACY_MCP_JSON_REL_PATH, LEGACY_WORKTREE_TOML_REL_PATH,
@@ -169,9 +173,11 @@ pub use safe_file::{
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
 pub use scope::{
-    DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, ScopeCapability, ScopeStore,
-    authorize_skill_ref, build_agent_tree_from_records, is_repo_skill_allowlisted,
-    sort_agent_records, validate_spawn_provenance,
+    DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, PROJECT_COS_AGENT_PREFIX,
+    PROJECT_COS_SCOPE_PREFIX, ScopeCapability, ScopeStore, authorize_skill_ref,
+    build_agent_tree_from_records, is_cos_scope_id, is_repo_skill_allowlisted,
+    parse_project_cos_scope_id, project_cos_agent_id, project_cos_scope_id, sort_agent_records,
+    validate_spawn_provenance,
 };
 pub use seams::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, DirtyStatus, McpClient, ModelClient,
@@ -208,10 +214,13 @@ pub use swarm::{
 };
 pub use tools::ToolRegistry;
 pub use user_agent::{
-    MAX_SERVER_ID_LEN, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentManager, UserAgentStore,
-    build_user_agent_system_prompt, build_user_agent_system_prompt_with_projects,
-    chief_of_staff_boot_snapshot, format_user_agent_workspace_context, is_ed25519_peer_id_hex,
-    sign_backup_snapshot, sign_epoch_fence, user_agent_from_agent_record,
+    CosInstanceStore, CosRegistryStore, MAX_BACKUP_MEMORY_MD_BYTES, MAX_SERVER_ID_LEN,
+    USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentManager, UserAgentStore,
+    build_cos_system_prompt, build_user_agent_system_prompt,
+    build_user_agent_system_prompt_with_projects, chief_of_staff_boot_snapshot,
+    cos_to_agent_record, cos_to_scope_node, cos_to_summary, format_user_agent_workspace_context,
+    is_ed25519_peer_id_hex, project_cos_boot_snapshot, sign_backup_snapshot,
+    sign_cos_backup_snapshot, sign_cos_epoch_fence, sign_epoch_fence, user_agent_from_agent_record,
     user_agent_to_agent_record, user_agent_to_scope_node, validate_server_id,
     verify_backup_snapshot, verify_epoch_fence,
 };

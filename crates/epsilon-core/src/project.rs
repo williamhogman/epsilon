@@ -2,15 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use epsilon_proto::{
-    CrossNodeBudgetSummary, DirenvMode, MAX_PROJECT_SLUG_LEN, ModelConfig, PeerId, ProjectRecord,
-    ProjectSlug, ProjectSlugResolution, ProjectSpendReport, ReflectionPolicy, RemoteProjectSummary,
-    TokenBudget, TokenUsage,
+    CosBoundaryPolicy, CrossNodeBudgetSummary, DirenvMode, MAX_PROJECT_SLUG_LEN, ModelConfig,
+    PeerId, ProjectCosConfig, ProjectKind, ProjectRecord, ProjectSlug, ProjectSlugResolution,
+    ProjectSpendReport, ReflectionPolicy, RemoteProjectSummary, ReplicationScope, TokenBudget,
+    TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::bus::sha256_hex;
 use crate::discovery::{join_posix_path, normalize_posix_path};
 use crate::error::{CoreError, CoreResult};
-use crate::seams::{Clock, WorkspaceFs};
+use crate::seams::{Clock, RngSource, WorkspaceFs};
 
 /// Maximum accepted raw length of a git remote URL before normalization (`PR-08`).
 const MAX_GIT_REMOTE_LEN: usize = 1024;
@@ -21,6 +23,149 @@ pub fn validate_project_slug(slug: &str) -> CoreResult<()> {
     ProjectSlug::parse(slug)
         .map(|_| ())
         .map_err(CoreError::InvalidEntry)
+}
+
+/// Validate and normalize a canonical lowercase UUID (`8-4-4-4-12` hex) used to auto-link
+/// repo-less `ProjectKind::Area` spaces across paired Personal Mesh nodes (`[D69]`, `PR-08`).
+pub fn validate_area_uuid(raw: &str) -> CoreResult<String> {
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(CoreError::InvalidEntry(
+            "area_uuid must not contain NUL or control characters".to_owned(),
+        ));
+    }
+    let normalized = raw.trim().to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    let valid_len = bytes.len() == 36;
+    let valid_hyphens = valid_len
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-';
+    let valid_hex = valid_len
+        && bytes.iter().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *b == b'-'
+            } else {
+                matches!(*b, b'0'..=b'9' | b'a'..=b'f')
+            }
+        });
+    if !valid_hyphens || !valid_hex {
+        return Err(CoreError::InvalidEntry(format!(
+            "invalid area_uuid '{raw}': expected canonical 36-char hex UUID (8-4-4-4-12)"
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Format 16 bytes into a canonical lowercase RFC-4122 v4-shaped UUID string (`PR-01`).
+fn format_uuid_v4_bytes(mut bytes: [u8; 16]) -> String {
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+/// Deterministically generate a canonical UUID for a new `ProjectKind::Area` via [`RngSource`] (`PR-01`).
+pub fn generate_area_uuid(rng: &dyn RngSource) -> String {
+    let hi = rng.next_u64().to_be_bytes();
+    let lo = rng.next_u64().to_be_bytes();
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&hi);
+    bytes[8..].copy_from_slice(&lo);
+    format_uuid_v4_bytes(bytes)
+}
+
+fn derive_deterministic_area_uuid(slug: &ProjectSlug, created_at_ms: u64, dir: &str) -> String {
+    let digest = sha256_hex(
+        format!(
+            "epsilon.project.area_uuid.v1\0{}\0{created_at_ms}\0{dir}",
+            slug.as_str()
+        )
+        .as_bytes(),
+    );
+    let mut bytes = [0u8; 16];
+    for (idx, chunk) in digest
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take(16)
+        .enumerate()
+    {
+        let hi = (chunk[0] as char).to_digit(16).unwrap_or(0) as u8;
+        let lo = (chunk[1] as char).to_digit(16).unwrap_or(0) as u8;
+        bytes[idx] = (hi << 4) | lo;
+    }
+    format_uuid_v4_bytes(bytes)
+}
+
+/// Enforce fail-closed `ProjectKind::Area` and `CosBoundaryPolicy::Sealed` invariants (`PR-08`):
+/// - `ProjectKind::Area` must carry a valid `area_uuid` and must not carry a `canonical_git_remote`.
+/// - `CosBoundaryPolicy::Sealed` requires `ReplicationScope::OwnerDevicesOnly` and forbids
+///   `inherit_global_mcp == Some(true)`.
+pub fn validate_project_cos_invariants(
+    kind: ProjectKind,
+    canonical_git_remote: Option<&str>,
+    area_uuid: Option<&str>,
+    inherit_global_mcp: Option<bool>,
+    cos: Option<&ProjectCosConfig>,
+) -> CoreResult<()> {
+    if let Some(uuid) = area_uuid {
+        validate_area_uuid(uuid)?;
+    }
+    if kind == ProjectKind::Repo && area_uuid.is_some() {
+        return Err(CoreError::InvalidEntry(
+            "ProjectKind::Repo must not set area_uuid".to_owned(),
+        ));
+    }
+    if kind == ProjectKind::Area {
+        if area_uuid.is_none() {
+            return Err(CoreError::InvalidEntry(
+                "ProjectKind::Area requires a valid area_uuid".to_owned(),
+            ));
+        }
+        if canonical_git_remote.is_some_and(|r| !r.trim().is_empty()) {
+            return Err(CoreError::InvalidEntry(
+                "ProjectKind::Area is repo-less and must not set canonical_git_remote".to_owned(),
+            ));
+        }
+    }
+    if let Some(cos_cfg) = cos {
+        if let Some(ref peer) = cos_cfg.pinned_node {
+            PeerId::parse(peer.as_str()).map_err(CoreError::InvalidEntry)?;
+        }
+        if cos_cfg.boundary == CosBoundaryPolicy::Sealed {
+            if cos_cfg.replication_scope != ReplicationScope::OwnerDevicesOnly {
+                return Err(CoreError::InvalidEntry(
+                    "Sealed CoS boundary requires replication_scope = owner_devices_only"
+                        .to_owned(),
+                ));
+            }
+            if inherit_global_mcp == Some(true) {
+                return Err(CoreError::InvalidEntry(
+                    "Sealed CoS boundary forbids inherit_global_mcp = true".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Normalize a raw git remote URL into a canonical lowercase `host/path` identifier for
@@ -296,6 +441,24 @@ pub fn resolve_cross_node_project_slug(
     repo_path: &str,
     peer_projects: &[RemoteProjectSummary],
 ) -> CoreResult<ProjectSlugResolution> {
+    resolve_cross_node_project_slug_with_area(
+        proposed,
+        canonical_remote,
+        None,
+        repo_path,
+        peer_projects,
+    )
+}
+
+/// Resolve a cross-node [`ProjectSlug`] deterministically across both git-backed `Repo` projects
+/// (`canonical_git_remote`) and repo-less `Area` spaces (`area_uuid`) (`[D69]`, `PR-01`, `PR-08`).
+pub fn resolve_cross_node_project_slug_with_area(
+    proposed: Option<&ProjectSlug>,
+    canonical_remote: Option<&str>,
+    area_uuid: Option<&str>,
+    repo_path: &str,
+    peer_projects: &[RemoteProjectSummary],
+) -> CoreResult<ProjectSlugResolution> {
     if let Some(slug) = proposed {
         validate_project_slug(slug.as_str())?;
     }
@@ -304,9 +467,13 @@ pub fn resolve_cross_node_project_slug(
         Some(raw) if !raw.trim().is_empty() => Some(canonicalize_or_validate_git_remote(raw)?),
         _ => None,
     };
+    let normalized_area_uuid = match area_uuid {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_area_uuid(raw)?),
+        _ => None,
+    };
 
-    // Normalize peer remotes deterministically so raw or canonical peer summaries match cleanly.
-    let mut normalized_peers: Vec<(PeerId, ProjectSlug, Option<String>)> =
+    // Normalize peer remotes and area UUIDs deterministically.
+    let mut normalized_peers: Vec<(PeerId, ProjectSlug, Option<String>, Option<String>)> =
         Vec::with_capacity(peer_projects.len());
     for peer in peer_projects {
         validate_project_slug(peer.slug.as_str())?;
@@ -314,13 +481,22 @@ pub fn resolve_cross_node_project_slug(
             Some(r) if !r.trim().is_empty() => Some(canonicalize_or_validate_git_remote(r)?),
             _ => None,
         };
-        normalized_peers.push((peer.peer_id.clone(), peer.slug.clone(), peer_remote));
+        let peer_area_uuid = match peer.area_uuid.as_deref() {
+            Some(u) if !u.trim().is_empty() => Some(validate_area_uuid(u)?),
+            _ => None,
+        };
+        normalized_peers.push((
+            peer.peer_id.clone(),
+            peer.slug.clone(),
+            peer_remote,
+            peer_area_uuid,
+        ));
     }
 
-    // 1. Auto-link when normalized `canonical_git_remote` matches one or more paired peers.
+    // 1a. Auto-link when normalized `canonical_git_remote` matches one or more paired peers.
     if let Some(ref remote) = normalized_remote {
         let mut by_slug: BTreeMap<ProjectSlug, BTreeSet<PeerId>> = BTreeMap::new();
-        for (peer_id, slug, peer_remote) in &normalized_peers {
+        for (peer_id, slug, peer_remote, _) in &normalized_peers {
             if peer_remote.as_deref() == Some(remote.as_str()) {
                 by_slug
                     .entry(slug.clone())
@@ -340,6 +516,35 @@ pub fn resolve_cross_node_project_slug(
                 slug: matched_slug,
                 matched_peers: peers.into_iter().collect(),
                 canonical_remote: remote.clone(),
+                area_uuid: None,
+            });
+        }
+    }
+
+    // 1b. Auto-link when `area_uuid` matches one or more paired peers (`ProjectKind::Area`).
+    if let Some(ref uuid) = normalized_area_uuid {
+        let mut by_slug: BTreeMap<ProjectSlug, BTreeSet<PeerId>> = BTreeMap::new();
+        for (peer_id, slug, _, peer_uuid) in &normalized_peers {
+            if peer_uuid.as_deref() == Some(uuid.as_str()) {
+                by_slug
+                    .entry(slug.clone())
+                    .or_default()
+                    .insert(peer_id.clone());
+            }
+        }
+        if by_slug.len() > 1 {
+            let slugs: Vec<&str> = by_slug.keys().map(ProjectSlug::as_str).collect();
+            return Err(CoreError::InvalidState(format!(
+                "conflicting peer project slugs for area_uuid '{uuid}': {}",
+                slugs.join(", ")
+            )));
+        }
+        if let Some((matched_slug, peers)) = by_slug.into_iter().next() {
+            return Ok(ProjectSlugResolution::AutoLinked {
+                slug: matched_slug,
+                matched_peers: peers.into_iter().collect(),
+                canonical_remote: format!("area:{uuid}"),
+                area_uuid: Some(uuid.clone()),
             });
         }
     }
@@ -353,12 +558,13 @@ pub fn resolve_cross_node_project_slug(
     let mut taken_slugs: BTreeSet<String> = BTreeSet::new();
     taken_slugs.insert(candidate.as_str().to_owned());
 
-    for (peer_id, slug, peer_remote) in &normalized_peers {
+    for (peer_id, slug, peer_remote, peer_uuid) in &normalized_peers {
         taken_slugs.insert(slug.as_str().to_owned());
         if slug == &candidate {
-            // Different or missing remote on either side -> never silently merge unrelated repos.
+            // Different or missing remote/area_uuid -> never silently merge unrelated projects.
             let same_remote = normalized_remote.is_some() && peer_remote == &normalized_remote;
-            if !same_remote {
+            let same_area = normalized_area_uuid.is_some() && peer_uuid == &normalized_area_uuid;
+            if !same_remote && !same_area {
                 conflicting_peers.insert(peer_id.clone());
             }
         }
@@ -423,7 +629,12 @@ fn disambiguate_slug(
 pub struct CreateProjectRequest {
     pub slug: ProjectSlug,
     pub title: String,
+    #[serde(default)]
     pub repo_path: String,
+    #[serde(default)]
+    pub kind: ProjectKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_uuid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_git_remote: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -432,12 +643,16 @@ pub struct CreateProjectRequest {
     pub token_budget: Option<TokenBudget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_config_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherit_global_mcp: Option<bool>,
     #[serde(default)]
     pub skills_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflection_policy: Option<ReflectionPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direnv_mode: Option<DirenvMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cos: Option<ProjectCosConfig>,
 }
 
 /// Patch payload for updating an existing `ProjectRecord`.
@@ -453,12 +668,18 @@ pub struct UpdateProjectRequest {
     pub token_budget: Option<Option<TokenBudget>>,
     /// `Some(Some(path))` sets mcp_config_path; `Some(None)` clears it; `None` keeps existing.
     pub mcp_config_path: Option<Option<String>>,
+    /// `Some(Some(flag))` sets inherit_global_mcp; `Some(None)` resets to policy default; `None` keeps existing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherit_global_mcp: Option<Option<bool>>,
     pub skills_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflection_policy: Option<ReflectionPolicy>,
     /// `Some(Some(mode))` sets direnv_mode; `Some(None)` clears it; `None` keeps existing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direnv_mode: Option<Option<DirenvMode>>,
+    /// `Some(Some(cos))` sets CoS config; `Some(None)` clears it; `None` keeps existing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cos: Option<Option<ProjectCosConfig>>,
 }
 
 /// Pure deterministic persistence store for first-class `Project` records under
@@ -502,19 +723,35 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
         Ok(join_posix_path(&dir, "project.json"))
     }
 
-    /// Create and atomically persist a new project record; fails closed on invalid slug or duplicate.
+    /// Canonical isolated non-git workspace path `<home>/projects/<slug>/workspace` for a
+    /// `ProjectKind::Area` space (`PR-08`).
+    pub fn project_workspace_dir(&self, slug: &str) -> CoreResult<String> {
+        let dir = self.project_dir(slug)?;
+        Ok(join_posix_path(&dir, "workspace"))
+    }
+
+    /// Convenience helper to create a repo-less `ProjectKind::Area` space with an RNG-generated
+    /// `area_uuid` when not explicitly supplied (`PR-01`, `PR-08`).
+    pub async fn create_area(
+        &self,
+        mut req: CreateProjectRequest,
+        rng: &dyn RngSource,
+    ) -> CoreResult<ProjectRecord> {
+        req.kind = ProjectKind::Area;
+        if req.area_uuid.as_deref().is_none_or(|u| u.trim().is_empty()) {
+            req.area_uuid = Some(generate_area_uuid(rng));
+        }
+        self.create(req).await
+    }
+
+    /// Create and atomically persist a new project record; fails closed on invalid slug,
+    /// duplicate, or violated `Area`/`Sealed` invariants (`PR-08`).
     pub async fn create(&self, req: CreateProjectRequest) -> CoreResult<ProjectRecord> {
         validate_project_slug(req.slug.as_str())?;
         let title = req.title.trim();
         if title.is_empty() {
             return Err(CoreError::InvalidEntry(
                 "project title must not be empty".to_owned(),
-            ));
-        }
-        let repo_raw = req.repo_path.trim();
-        if repo_raw.is_empty() {
-            return Err(CoreError::InvalidEntry(
-                "project repo_path must not be empty".to_owned(),
             ));
         }
 
@@ -527,15 +764,71 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
             )));
         }
 
+        let now_ms = self.clock.now_ms();
+        let (repo_path, area_uuid) = match req.kind {
+            ProjectKind::Repo => {
+                let repo_raw = req.repo_path.trim();
+                if repo_raw.is_empty() {
+                    return Err(CoreError::InvalidEntry(
+                        "project repo_path must not be empty".to_owned(),
+                    ));
+                }
+                let uuid = match req.area_uuid {
+                    Some(raw) if !raw.trim().is_empty() => Some(validate_area_uuid(&raw)?),
+                    _ => None,
+                };
+                (normalize_posix_path(repo_raw), uuid)
+            }
+            ProjectKind::Area => {
+                let ws_dir = if req.repo_path.trim().is_empty() {
+                    self.project_workspace_dir(req.slug.as_str())?
+                } else {
+                    normalize_posix_path(req.repo_path.trim())
+                };
+                let uuid = match req.area_uuid {
+                    Some(raw) if !raw.trim().is_empty() => validate_area_uuid(&raw)?,
+                    _ => derive_deterministic_area_uuid(&req.slug, now_ms, &dir),
+                };
+                (ws_dir, Some(uuid))
+            }
+        };
+
         let canonical_git_remote = match req.canonical_git_remote {
-            Some(raw) if !raw.trim().is_empty() => Some(canonicalize_or_validate_git_remote(&raw)?),
+            Some(raw) if !raw.trim().is_empty() => {
+                if req.kind == ProjectKind::Area {
+                    return Err(CoreError::InvalidEntry(
+                        "ProjectKind::Area is repo-less and must not set canonical_git_remote"
+                            .to_owned(),
+                    ));
+                }
+                Some(canonicalize_or_validate_git_remote(&raw)?)
+            }
             _ => None,
         };
-        let now_ms = self.clock.now_ms();
+
+        let is_sealed = req
+            .cos
+            .as_ref()
+            .is_some_and(|c| c.boundary == CosBoundaryPolicy::Sealed);
+        let inherit_global_mcp = match (is_sealed, req.inherit_global_mcp) {
+            (true, None) => Some(false),
+            (_, explicit) => explicit,
+        };
+
+        validate_project_cos_invariants(
+            req.kind,
+            canonical_git_remote.as_deref(),
+            area_uuid.as_deref(),
+            inherit_global_mcp,
+            req.cos.as_ref(),
+        )?;
+
         let record = ProjectRecord {
             slug: req.slug,
             title: title.to_owned(),
-            repo_path: normalize_posix_path(repo_raw),
+            repo_path: repo_path.clone(),
+            kind: req.kind,
+            area_uuid,
             canonical_git_remote,
             default_model: req.default_model,
             token_budget: req.token_budget,
@@ -543,6 +836,7 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
                 .mcp_config_path
                 .map(|p| p.trim().to_owned())
                 .filter(|p| !p.is_empty()),
+            inherit_global_mcp,
             skills_paths: req
                 .skills_paths
                 .into_iter()
@@ -551,16 +845,21 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
                 .collect(),
             reflection_policy: req.reflection_policy.unwrap_or_default(),
             direnv_mode: req.direnv_mode,
+            cos: req.cos,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
 
         self.fs.create_dir_all(&dir).await?;
+        if record.kind == ProjectKind::Area {
+            self.fs.create_dir_all(&repo_path).await?;
+        }
         self.write_record(&path, &record).await?;
         Ok(record)
     }
 
-    /// Load one project record by slug, failing closed on missing or corrupt JSON.
+    /// Load one project record by slug, failing closed on missing, corrupt JSON, or violated
+    /// `Area`/`Sealed` invariants.
     pub async fn get(&self, slug: &str) -> CoreResult<ProjectRecord> {
         let path = self.project_file(slug)?;
         let raw = match self.fs.read_to_string(&path).await {
@@ -579,6 +878,13 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
                 record.slug
             )));
         }
+        validate_project_cos_invariants(
+            record.kind,
+            record.canonical_git_remote.as_deref(),
+            record.area_uuid.as_deref(),
+            record.inherit_global_mcp,
+            record.cos.as_ref(),
+        )?;
         Ok(record)
     }
 
@@ -659,9 +965,29 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
         if let Some(policy) = req.reflection_policy {
             record.reflection_policy = policy;
         }
+        if let Some(inherit_opt) = req.inherit_global_mcp {
+            record.inherit_global_mcp = inherit_opt;
+        }
         if let Some(direnv_opt) = req.direnv_mode {
             record.direnv_mode = direnv_opt;
         }
+        if let Some(cos_opt) = req.cos {
+            if cos_opt
+                .as_ref()
+                .is_some_and(|c| c.boundary == CosBoundaryPolicy::Sealed)
+                && record.inherit_global_mcp.is_none()
+            {
+                record.inherit_global_mcp = Some(false);
+            }
+            record.cos = cos_opt;
+        }
+        validate_project_cos_invariants(
+            record.kind,
+            record.canonical_git_remote.as_deref(),
+            record.area_uuid.as_deref(),
+            record.inherit_global_mcp,
+            record.cos.as_ref(),
+        )?;
         record.updated_at_ms = self.clock.now_ms();
         let path = self.project_file(slug)?;
         self.write_record(&path, &record).await?;
@@ -906,6 +1232,7 @@ mod tests {
             slug: ProjectSlug::from("app"),
             title: "App".to_owned(),
             canonical_git_remote: Some("example.com/acme/app".to_owned()),
+            area_uuid: None,
         }];
 
         // Same remote in different URL format -> AutoLinked!
@@ -922,6 +1249,7 @@ mod tests {
                 slug: ProjectSlug::from("app"),
                 matched_peers: vec![peer_a.clone()],
                 canonical_remote: "example.com/acme/app".to_owned(),
+                area_uuid: None,
             }
         );
 
@@ -964,12 +1292,14 @@ mod tests {
                 slug: ProjectSlug::from("app-one"),
                 title: "App 1".to_owned(),
                 canonical_git_remote: Some("example.com/acme/app".to_owned()),
+                area_uuid: None,
             },
             RemoteProjectSummary {
                 peer_id: peer_b,
                 slug: ProjectSlug::from("app-two"),
                 title: "App 2".to_owned(),
                 canonical_git_remote: Some("example.com/acme/app".to_owned()),
+                area_uuid: None,
             },
         ];
         assert!(
@@ -981,5 +1311,303 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn area_projects_auto_link_by_area_uuid_and_enforce_sealed_invariants() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct TestClock(u64);
+        impl Clock for TestClock {
+            fn now_ms(&self) -> u64 {
+                self.0
+            }
+        }
+        struct TestRng(AtomicU64);
+        impl RngSource for TestRng {
+            fn next_u64(&self) -> u64 {
+                self.0.fetch_add(1, Ordering::Relaxed)
+            }
+        }
+        #[derive(Default)]
+        struct MemFs {
+            files: Mutex<BTreeMap<String, Vec<u8>>>,
+            dirs: Mutex<BTreeSet<String>>,
+        }
+        #[async_trait::async_trait]
+        impl WorkspaceFs for MemFs {
+            async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| CoreError::NotFound(path.to_owned()))
+            }
+            async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+                let bytes = self.read_bytes(path).await?;
+                String::from_utf8(bytes).map_err(|e| CoreError::InvalidEntry(e.to_string()))
+            }
+            async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(path.to_owned(), data.to_vec());
+                Ok(())
+            }
+            async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
+                let mut g = self.files.lock().unwrap();
+                let entry = g.entry(path.to_owned()).or_default();
+                entry.extend_from_slice(line.as_bytes());
+                entry.push(b'\n');
+                Ok(())
+            }
+            async fn exists(&self, path: &str) -> CoreResult<bool> {
+                Ok(self.files.lock().unwrap().contains_key(path)
+                    || self.dirs.lock().unwrap().contains(path))
+            }
+            async fn list_dir(&self, _path: &str) -> CoreResult<Vec<String>> {
+                Ok(Vec::new())
+            }
+            async fn create_dir_all(&self, path: &str) -> CoreResult<()> {
+                self.dirs.lock().unwrap().insert(path.to_owned());
+                Ok(())
+            }
+            async fn remove_file(&self, path: &str) -> CoreResult<()> {
+                self.files.lock().unwrap().remove(path);
+                Ok(())
+            }
+        }
+
+        let fs = Arc::new(MemFs::default());
+        let store = ProjectStore::new("/home/u/.epsilon", fs.clone(), Arc::new(TestClock(5000)));
+        let rng = TestRng(AtomicU64::new(0x1122_3344_5566_7788));
+
+        futures::executor::block_on(async {
+            // 1. Sealed Area succeeds with OwnerDevicesOnly and auto-defaults inherit_global_mcp = Some(false).
+            let area = store
+                .create_area(
+                    CreateProjectRequest {
+                        slug: ProjectSlug::parse("finances").unwrap(),
+                        title: "Finances".to_owned(),
+                        repo_path: String::new(),
+                        kind: ProjectKind::Area,
+                        area_uuid: None,
+                        canonical_git_remote: None,
+                        default_model: None,
+                        token_budget: None,
+                        mcp_config_path: None,
+                        inherit_global_mcp: None,
+                        skills_paths: Vec::new(),
+                        reflection_policy: None,
+                        direnv_mode: None,
+                        cos: Some(ProjectCosConfig {
+                            enabled: true,
+                            boundary: CosBoundaryPolicy::Sealed,
+                            replication_scope: ReplicationScope::OwnerDevicesOnly,
+                            pinned_node: Some(PeerId::from("local")),
+                            model: None,
+                            schedule_model: None,
+                        }),
+                    },
+                    &rng,
+                )
+                .await
+                .expect("create sealed area");
+            assert_eq!(area.kind, ProjectKind::Area);
+            assert_eq!(
+                area.repo_path,
+                "/home/u/.epsilon/projects/finances/workspace"
+            );
+            assert!(fs.exists(&area.repo_path).await.unwrap());
+            let area_uuid = area.area_uuid.clone().expect("auto-generated area_uuid");
+            assert!(validate_area_uuid(&area_uuid).is_ok());
+            assert_eq!(area.inherit_global_mcp, Some(false));
+            assert!(area.is_sealed());
+            assert!(!area.effective_inherit_global_mcp());
+
+            // 2. Sealed + MeshWide fails closed.
+            let bad_repl = store
+                .create_area(
+                    CreateProjectRequest {
+                        slug: ProjectSlug::parse("bad-repl").unwrap(),
+                        title: "Bad Repl".to_owned(),
+                        repo_path: String::new(),
+                        kind: ProjectKind::Area,
+                        area_uuid: None,
+                        canonical_git_remote: None,
+                        default_model: None,
+                        token_budget: None,
+                        mcp_config_path: None,
+                        inherit_global_mcp: Some(false),
+                        skills_paths: Vec::new(),
+                        reflection_policy: None,
+                        direnv_mode: None,
+                        cos: Some(ProjectCosConfig {
+                            enabled: true,
+                            boundary: CosBoundaryPolicy::Sealed,
+                            replication_scope: ReplicationScope::MeshWide,
+                            pinned_node: None,
+                            model: None,
+                            schedule_model: None,
+                        }),
+                    },
+                    &rng,
+                )
+                .await;
+            assert!(bad_repl.is_err());
+
+            // 3. Sealed + inherit_global_mcp = Some(true) fails closed.
+            let bad_mcp = store
+                .create_area(
+                    CreateProjectRequest {
+                        slug: ProjectSlug::parse("bad-mcp").unwrap(),
+                        title: "Bad MCP".to_owned(),
+                        repo_path: String::new(),
+                        kind: ProjectKind::Area,
+                        area_uuid: None,
+                        canonical_git_remote: None,
+                        default_model: None,
+                        token_budget: None,
+                        mcp_config_path: None,
+                        inherit_global_mcp: Some(true),
+                        skills_paths: Vec::new(),
+                        reflection_policy: None,
+                        direnv_mode: None,
+                        cos: Some(ProjectCosConfig {
+                            enabled: true,
+                            boundary: CosBoundaryPolicy::Sealed,
+                            replication_scope: ReplicationScope::OwnerDevicesOnly,
+                            pinned_node: None,
+                            model: None,
+                            schedule_model: None,
+                        }),
+                    },
+                    &rng,
+                )
+                .await;
+            assert!(bad_mcp.is_err());
+
+            // 3b. Repo with area_uuid fails closed (prevents ambiguous cross-node identity).
+            let bad_repo_uuid = store
+                .create(CreateProjectRequest {
+                    slug: ProjectSlug::parse("repo-with-uuid").unwrap(),
+                    title: "Bad Repo UUID".to_owned(),
+                    repo_path: "/srv/bad-repo".to_owned(),
+                    kind: ProjectKind::Repo,
+                    area_uuid: Some(generate_area_uuid(&rng)),
+                    canonical_git_remote: None,
+                    default_model: None,
+                    token_budget: None,
+                    mcp_config_path: None,
+                    inherit_global_mcp: None,
+                    skills_paths: Vec::new(),
+                    reflection_policy: None,
+                    direnv_mode: None,
+                    cos: None,
+                })
+                .await;
+            assert!(bad_repo_uuid.is_err());
+
+            // 4. Area with canonical_git_remote fails closed.
+            let bad_remote = store
+                .create_area(
+                    CreateProjectRequest {
+                        slug: ProjectSlug::parse("bad-remote").unwrap(),
+                        title: "Bad Remote".to_owned(),
+                        repo_path: String::new(),
+                        kind: ProjectKind::Area,
+                        area_uuid: None,
+                        canonical_git_remote: Some("https://github.com/org/repo.git".to_owned()),
+                        default_model: None,
+                        token_budget: None,
+                        mcp_config_path: None,
+                        inherit_global_mcp: None,
+                        skills_paths: Vec::new(),
+                        reflection_policy: None,
+                        direnv_mode: None,
+                        cos: None,
+                    },
+                    &rng,
+                )
+                .await;
+            assert!(bad_remote.is_err());
+
+            // 5. Cross-node Area auto-linking by area_uuid and collision protection.
+            let peer_mac = PeerId::from("peer-mac-1");
+            let peer_ipad = PeerId::from("peer-ipad-1");
+            let peers = vec![RemoteProjectSummary {
+                peer_id: peer_mac.clone(),
+                slug: ProjectSlug::from("finances"),
+                title: "Finances".to_owned(),
+                canonical_git_remote: None,
+                area_uuid: Some(area_uuid.clone()),
+            }];
+            let linked = resolve_cross_node_project_slug_with_area(
+                Some(&ProjectSlug::from("money")),
+                None,
+                Some(&area_uuid),
+                "/home/u/.epsilon/projects/money/workspace",
+                &peers,
+            )
+            .expect("area auto-link");
+            assert_eq!(
+                linked,
+                ProjectSlugResolution::AutoLinked {
+                    slug: ProjectSlug::from("finances"),
+                    matched_peers: vec![peer_mac.clone()],
+                    canonical_remote: format!("area:{area_uuid}"),
+                    area_uuid: Some(area_uuid.clone()),
+                }
+            );
+
+            // Different area_uuid wanting the same slug -> Collision!
+            let other_uuid = generate_area_uuid(&rng);
+            let collision = resolve_cross_node_project_slug_with_area(
+                Some(&ProjectSlug::from("finances")),
+                None,
+                Some(&other_uuid),
+                "/home/u/.epsilon/projects/finances/workspace",
+                &peers,
+            )
+            .expect("area collision");
+            assert_eq!(
+                collision,
+                ProjectSlugResolution::Collision {
+                    slug: ProjectSlug::from("finances"),
+                    conflicting_peers: vec![peer_mac.clone()],
+                    suggested_slug: ProjectSlug::from("finances-2"),
+                }
+            );
+
+            // Conflicting peer slugs for same area_uuid -> fail closed!
+            let conflict_peers = vec![
+                RemoteProjectSummary {
+                    peer_id: peer_mac,
+                    slug: ProjectSlug::from("finances"),
+                    title: "Finances".to_owned(),
+                    canonical_git_remote: None,
+                    area_uuid: Some(area_uuid.clone()),
+                },
+                RemoteProjectSummary {
+                    peer_id: peer_ipad,
+                    slug: ProjectSlug::from("family-money"),
+                    title: "Money".to_owned(),
+                    canonical_git_remote: None,
+                    area_uuid: Some(area_uuid.clone()),
+                },
+            ];
+            assert!(
+                resolve_cross_node_project_slug_with_area(
+                    None,
+                    None,
+                    Some(&area_uuid),
+                    "/ws",
+                    &conflict_peers,
+                )
+                .is_err()
+            );
+        });
     }
 }

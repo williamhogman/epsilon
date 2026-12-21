@@ -2411,6 +2411,15 @@ impl DaemonState {
                 | DaemonRpcMethod::UserAgentFence
                 | DaemonRpcMethod::UserAgentBackupExport
                 | DaemonRpcMethod::UserAgentBackupApply
+                | DaemonRpcMethod::CosList
+                | DaemonRpcMethod::CosEnable
+                | DaemonRpcMethod::CosDisable
+                | DaemonRpcMethod::CosStatus
+                | DaemonRpcMethod::CosPrompt
+                | DaemonRpcMethod::CosMigrate
+                | DaemonRpcMethod::CosFence
+                | DaemonRpcMethod::CosBackupExport
+                | DaemonRpcMethod::CosBackupApply
                 | DaemonRpcMethod::ModelsList
                 | DaemonRpcMethod::ModelsCacheCreate
                 | DaemonRpcMethod::ModelsCacheGet

@@ -1,30 +1,43 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use epsilon_proto::{
-    AgentKind, AgentLifecycleState, AgentRecord, BootSkillSnapshot, EntryId, EntryKind,
-    EpochFenceNotice, ModelConfig, PeerId, ProjectRecord, ScopeId, ScopeKind, ScopeNode,
+    AgentKind, AgentLifecycleState, AgentRecord, BootSkillSnapshot, CosBoundaryPolicy, CosRecord,
+    CosSummary, EntryId, EntryKind, EpochFenceNotice, MESH_COS_SCOPE_ID, ModelConfig, PeerId,
+    ProjectKind, ProjectRecord, ProjectSlug, ReplicationScope, ScopeId, ScopeKind, ScopeNode,
     ScopePolicy, SessionEntry, SessionId, SessionMeta, SkillNamespace, SkillRef,
     UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
 
 use crate::bus::{SignatureSigner, SignatureVerifier, constant_time_eq, sha256_hex};
-use crate::discovery::{get_builtin_skill, join_posix_path, normalize_posix_path};
+use crate::discovery::{
+    DEFAULT_MAX_MEMORY_MD_BYTES, bound_memory_markdown, bound_owner_context_markdown,
+    get_builtin_skill, join_posix_path, normalize_posix_path, read_bounded_memory_markdown,
+    read_bounded_owner_context_markdown,
+};
 use crate::error::{CoreError, CoreResult};
-use crate::scope::{DEFAULT_MESH_SCOPE_ID, ScopeStore};
+use crate::project::validate_project_slug;
+use crate::scope::{
+    DEFAULT_MESH_SCOPE_ID, ScopeStore, is_cos_scope_id, parse_project_cos_scope_id,
+    project_cos_agent_id, project_cos_scope_id,
+};
 use crate::seams::{Clock, RngSource, WorkspaceFs};
 use crate::session_tree::SessionTree;
 
 /// Canonical `ScopeId` for the persistent Mesh-scoped Chief of Staff / User Agent (`OPP-03`, ADR 0021).
-pub const USER_AGENT_SCOPE_ID: &str = "user-agent";
+pub const USER_AGENT_SCOPE_ID: &str = MESH_COS_SCOPE_ID;
 
 /// Canonical `agent_id` for the persistent Mesh-scoped Chief of Staff / User Agent (`PR-02`).
 pub const USER_AGENT_AGENT_ID: &str = "user-agent";
 
-/// Maximum length in bytes for a pinned User Agent `server_id`.
+/// Maximum length in bytes for a pinned User Agent / CoS `server_id`.
 pub const MAX_SERVER_ID_LEN: usize = 128;
+
+/// Maximum UTF-8 byte size for `memory/MEMORY.md` embedded inside a signed [`UserAgentBackupSnapshot`]
+/// (`PR-08`).
+pub const MAX_BACKUP_MEMORY_MD_BYTES: usize = 256 * 1024;
 
 /// Validate a home server identifier for `UserAgentPlacement::Pinned`.
 pub fn validate_server_id(server_id: &str) -> CoreResult<()> {
@@ -50,8 +63,46 @@ pub fn is_ed25519_peer_id_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Sign a monotonic [`EpochFenceNotice`] announcing migration of the persistent User Agent to
-/// `new_home_peer` at `new_epoch > previous_epoch` (`[D56]`, `[D71]`, `PR-08`).
+fn validate_cos_scope_id(cos_id: &ScopeId) -> CoreResult<()> {
+    if !ScopeId::is_valid(cos_id.as_str()) || !is_cos_scope_id(cos_id) {
+        return Err(CoreError::InvalidEntry(format!(
+            "invalid cos_id '{cos_id}': expected '{USER_AGENT_SCOPE_ID}' or 'cos.<valid-project-slug>'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_sealed_replication_invariant(
+    boundary: CosBoundaryPolicy,
+    replication_scope: ReplicationScope,
+) -> CoreResult<()> {
+    if boundary == CosBoundaryPolicy::Sealed
+        && replication_scope != ReplicationScope::OwnerDevicesOnly
+    {
+        return Err(CoreError::InvalidEntry(
+            "Sealed CoS boundary requires replication_scope = owner_devices_only".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_backup_memory_markdown(md: &str) -> CoreResult<()> {
+    if md.as_bytes().contains(&0) {
+        return Err(CoreError::InvalidEntry(
+            "backup snapshot memory_markdown must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if md.len() > MAX_BACKUP_MEMORY_MD_BYTES {
+        return Err(CoreError::InvalidEntry(format!(
+            "backup snapshot memory_markdown ({} bytes) exceeds maximum {MAX_BACKUP_MEMORY_MD_BYTES} bytes",
+            md.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Sign a v1 monotonic [`EpochFenceNotice`] announcing migration of the Mesh User Agent
+/// (`cos_id = None`, exact v1 canonical bytes, `[D56]`, `[D71]`, `PR-02`, `PR-08`).
 pub fn sign_epoch_fence(
     session_id: SessionId,
     new_home_peer: PeerId,
@@ -60,6 +111,29 @@ pub fn sign_epoch_fence(
     issued_at_ms: u64,
     signer: &dyn SignatureSigner,
 ) -> CoreResult<EpochFenceNotice> {
+    sign_cos_epoch_fence(
+        ScopeId::from(USER_AGENT_SCOPE_ID),
+        session_id,
+        new_home_peer,
+        new_epoch,
+        previous_epoch,
+        issued_at_ms,
+        signer,
+    )
+}
+
+/// Sign a monotonic [`EpochFenceNotice`] for any CoS scope (`"user-agent"` -> v1 canonical bytes,
+/// `"cos.<slug>"` -> domain-separated v2 canonical bytes, `PR-02`, `PR-08`).
+pub fn sign_cos_epoch_fence(
+    cos_id: ScopeId,
+    session_id: SessionId,
+    new_home_peer: PeerId,
+    new_epoch: u64,
+    previous_epoch: u64,
+    issued_at_ms: u64,
+    signer: &dyn SignatureSigner,
+) -> CoreResult<EpochFenceNotice> {
+    validate_cos_scope_id(&cos_id)?;
     if session_id.as_str().trim().is_empty() {
         return Err(CoreError::InvalidEntry(
             "epoch fence session_id must not be empty".to_owned(),
@@ -83,7 +157,13 @@ pub fn sign_epoch_fence(
             "epoch fence issuer_public_key_hex must not be empty".to_owned(),
         ));
     }
+    let wire_cos_id = if cos_id.as_str() == USER_AGENT_SCOPE_ID {
+        None
+    } else {
+        Some(cos_id)
+    };
     let mut notice = EpochFenceNotice {
+        cos_id: wire_cos_id,
         session_id,
         new_home_peer,
         new_epoch,
@@ -108,6 +188,9 @@ pub fn verify_epoch_fence(
     notice: &EpochFenceNotice,
     verifier: &dyn SignatureVerifier,
 ) -> CoreResult<()> {
+    if let Some(ref cos_id) = notice.cos_id {
+        validate_cos_scope_id(cos_id)?;
+    }
     if notice.session_id.as_str().trim().is_empty() {
         return Err(CoreError::InvalidEntry(
             "epoch fence session_id must not be empty".to_owned(),
@@ -144,7 +227,7 @@ pub fn verify_epoch_fence(
     Ok(())
 }
 
-/// Build and sign a verifiable [`UserAgentBackupSnapshot`] from the active home server's
+/// Build and sign a verifiable v1 [`UserAgentBackupSnapshot`] from the active home server's
 /// `SessionEntry` sequence (`[D56]`, `[D71]`, `PR-02`, `PR-08`).
 pub fn sign_backup_snapshot(
     session_id: SessionId,
@@ -154,6 +237,35 @@ pub fn sign_backup_snapshot(
     created_at_ms: u64,
     signer: &dyn SignatureSigner,
 ) -> CoreResult<UserAgentBackupSnapshot> {
+    sign_cos_backup_snapshot(
+        None,
+        session_id,
+        home_peer,
+        epoch,
+        entries,
+        None,
+        created_at_ms,
+        signer,
+    )
+}
+
+/// Build and sign a verifiable [`UserAgentBackupSnapshot`] (v1 when `cos_id` and `memory_markdown`
+/// are both `None`, domain-separated v2 otherwise so `cos.migrate` preserves `memory/MEMORY.md`
+/// losslessly, `PR-02`, `PR-08`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_cos_backup_snapshot(
+    cos_id: Option<ScopeId>,
+    session_id: SessionId,
+    home_peer: PeerId,
+    epoch: u64,
+    entries: Vec<SessionEntry>,
+    memory_markdown: Option<String>,
+    created_at_ms: u64,
+    signer: &dyn SignatureSigner,
+) -> CoreResult<UserAgentBackupSnapshot> {
+    if let Some(ref id) = cos_id {
+        validate_cos_scope_id(id)?;
+    }
     if session_id.as_str().trim().is_empty() {
         return Err(CoreError::InvalidEntry(
             "backup snapshot session_id must not be empty".to_owned(),
@@ -168,6 +280,13 @@ pub fn sign_backup_snapshot(
     }
     let jsonl = validate_and_encode_backup_entries(&session_id, &entries)?;
     let entries_sha256_hex = sha256_hex(jsonl.as_bytes());
+    let memory_sha256_hex = match memory_markdown.as_deref() {
+        Some(md) => {
+            validate_backup_memory_markdown(md)?;
+            Some(sha256_hex(md.as_bytes()))
+        }
+        None => None,
+    };
     let issuer_public_key_hex = signer.public_key_hex();
     if issuer_public_key_hex.is_empty() {
         return Err(CoreError::InvalidEntry(
@@ -185,12 +304,19 @@ pub fn sign_backup_snapshot(
             issuer_public_key_hex, home_peer
         )));
     }
+    let wire_cos_id = match cos_id {
+        Some(id) if id.as_str() == USER_AGENT_SCOPE_ID && memory_markdown.is_none() => None,
+        other => other,
+    };
     let mut snapshot = UserAgentBackupSnapshot {
+        cos_id: wire_cos_id,
         session_id,
         home_peer,
         epoch,
         entries_sha256_hex,
         entries,
+        memory_markdown,
+        memory_sha256_hex,
         created_at_ms,
         issuer_public_key_hex,
         signature_hex: String::new(),
@@ -205,13 +331,17 @@ pub fn sign_backup_snapshot(
     Ok(snapshot)
 }
 
-/// Verify structural invariants, canonical JSONL SHA-256 digest, Ed25519 `home_peer` key binding,
-/// and cryptographic signature on a [`UserAgentBackupSnapshot`] fail-closed (`[D56]`, `[D71]`,
-/// `PR-02`, `PR-08`). Returns the verified canonical JSONL representation.
+/// Verify structural invariants, canonical JSONL SHA-256 digest, optional `memory/MEMORY.md`
+/// SHA-256 digest, Ed25519 `home_peer` key binding, and cryptographic signature on a
+/// [`UserAgentBackupSnapshot`] fail-closed (`[D56]`, `[D71]`, `PR-02`, `PR-08`).
+/// Returns the verified canonical JSONL representation.
 pub fn verify_backup_snapshot(
     snapshot: &UserAgentBackupSnapshot,
     verifier: &dyn SignatureVerifier,
 ) -> CoreResult<String> {
+    if let Some(ref cos_id) = snapshot.cos_id {
+        validate_cos_scope_id(cos_id)?;
+    }
     if snapshot.session_id.as_str().trim().is_empty() {
         return Err(CoreError::InvalidEntry(
             "backup snapshot session_id must not be empty".to_owned(),
@@ -249,6 +379,27 @@ pub fn verify_backup_snapshot(
         return Err(CoreError::InvalidState(
             "backup snapshot entries_sha256_hex digest mismatch".to_owned(),
         ));
+    }
+    match (
+        snapshot.memory_markdown.as_deref(),
+        snapshot.memory_sha256_hex.as_deref(),
+    ) {
+        (Some(md), Some(digest)) => {
+            validate_backup_memory_markdown(md)?;
+            let actual_mem_digest = sha256_hex(md.as_bytes());
+            if !constant_time_eq(actual_mem_digest.as_bytes(), digest.as_bytes()) {
+                return Err(CoreError::InvalidState(
+                    "backup snapshot memory_sha256_hex digest mismatch".to_owned(),
+                ));
+            }
+        }
+        (None, None) => {}
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(CoreError::InvalidState(
+                "backup snapshot memory_markdown and memory_sha256_hex must both be present or both be absent"
+                    .to_owned(),
+            ));
+        }
     }
     let payload = snapshot.canonical_bytes();
     if !verifier.verify(
@@ -308,16 +459,36 @@ pub fn chief_of_staff_boot_snapshot() -> BootSkillSnapshot {
     }
 }
 
-/// Project a [`UserAgentRecord`] into a unified Mesh-scoped [`ScopeNode`] (`OPP-03`, ADR 0021).
-pub fn user_agent_to_scope_node(record: &UserAgentRecord) -> ScopeNode {
+/// Build the canonical [`BootSkillSnapshot`] for `builtin:project-cos` (`OPP-10`, ADR 0021).
+pub fn project_cos_boot_snapshot() -> BootSkillSnapshot {
+    let prompt_text = get_builtin_skill("project-cos")
+        .map(|s| s.prompt_text.to_owned())
+        .unwrap_or_default();
+    BootSkillSnapshot {
+        skill_ref: SkillRef {
+            namespace: SkillNamespace::Builtin,
+            name: "project-cos".to_owned(),
+        },
+        sha256_hex: sha256_hex(prompt_text.as_bytes()),
+        prompt_text,
+    }
+}
+
+/// Project any [`CosRecord`] into its unified [`ScopeNode`] (`Mesh -> user-agent` or
+/// `Mesh -> Project -> cos.<slug>`, `OPP-03`, ADR 0021).
+pub fn cos_to_scope_node(record: &CosRecord) -> ScopeNode {
     let pinned_node = match &record.placement {
         UserAgentPlacement::Pinned { server_id } => Some(PeerId::from(server_id.clone())),
     };
+    let parent_id = match &record.project {
+        Some(slug) => Some(ScopeId::from(slug.as_str())),
+        None => Some(ScopeId::from(DEFAULT_MESH_SCOPE_ID)),
+    };
     ScopeNode {
-        scope_id: ScopeId::from(USER_AGENT_SCOPE_ID),
-        parent_id: Some(ScopeId::from(DEFAULT_MESH_SCOPE_ID)),
+        scope_id: record.cos_id.clone(),
+        parent_id,
         kind: ScopeKind::Agent,
-        label: "Chief of Staff".to_owned(),
+        label: record.label.clone(),
         policy: ScopePolicy {
             default_model: Some(record.model.clone()),
             allow_repo_skills: Some(false),
@@ -330,25 +501,28 @@ pub fn user_agent_to_scope_node(record: &UserAgentRecord) -> ScopeNode {
     }
 }
 
-/// Project a [`UserAgentRecord`] into a unified Layer-2 [`AgentRecord`] (`PR-02`, ADR 0021).
-pub fn user_agent_to_agent_record(
-    record: &UserAgentRecord,
-    state: AgentLifecycleState,
-) -> AgentRecord {
+/// Project any [`CosRecord`] into a unified Layer-2 [`AgentRecord`] (`OPP-03`, ADR 0021).
+pub fn cos_to_agent_record(record: &CosRecord, state: AgentLifecycleState) -> AgentRecord {
     let host_peer = match &record.placement {
         UserAgentPlacement::Pinned { server_id } => Some(PeerId::from(server_id.clone())),
     };
+    let agent_id = match &record.project {
+        Some(slug) => {
+            project_cos_agent_id(slug).unwrap_or_else(|_| format!("cos/{}", slug.as_str()))
+        }
+        None => USER_AGENT_AGENT_ID.to_owned(),
+    };
     AgentRecord {
-        agent_id: USER_AGENT_AGENT_ID.to_owned(),
+        agent_id: agent_id.clone(),
         session_id: record.session_id.clone(),
         kind: AgentKind::UserAgent,
-        name: USER_AGENT_AGENT_ID.to_owned(),
+        name: agent_id,
         state,
         model: record.model.clone(),
         workspace_path: record.home_dir.clone(),
         workspace_mode: Some(WorkspaceMode::Isolated),
         branch: None,
-        project: None,
+        project: record.project.clone(),
         swarm_id: None,
         host_peer,
         parent: None,
@@ -356,6 +530,37 @@ pub fn user_agent_to_agent_record(
         epoch: Some(record.epoch),
         created_at_ms: record.created_at_ms,
     }
+}
+
+/// Project a [`CosRecord`] into a lightweight [`CosSummary`] for gateway snapshots.
+pub fn cos_to_summary(record: &CosRecord) -> CosSummary {
+    let pinned_node = match &record.placement {
+        UserAgentPlacement::Pinned { server_id } => Some(PeerId::from(server_id.clone())),
+    };
+    CosSummary {
+        cos_id: record.cos_id.clone(),
+        project: record.project.clone(),
+        label: record.label.clone(),
+        boundary: record.boundary,
+        replication_scope: record.replication_scope,
+        enabled: record.enabled,
+        session_id: record.session_id.clone(),
+        pinned_node,
+        epoch: record.epoch,
+    }
+}
+
+/// Project a [`UserAgentRecord`] into a unified Mesh-scoped [`ScopeNode`] (`OPP-03`, ADR 0021).
+pub fn user_agent_to_scope_node(record: &UserAgentRecord) -> ScopeNode {
+    cos_to_scope_node(&CosRecord::from_mesh_user_agent(record.clone()))
+}
+
+/// Project a [`UserAgentRecord`] into a unified Layer-2 [`AgentRecord`] (`PR-02`, ADR 0021).
+pub fn user_agent_to_agent_record(
+    record: &UserAgentRecord,
+    state: AgentLifecycleState,
+) -> AgentRecord {
+    cos_to_agent_record(&CosRecord::from_mesh_user_agent(record.clone()), state)
 }
 
 /// Convert a unified [`AgentRecord`] for the persistent Mesh-scoped agent back into the legacy
@@ -414,7 +619,8 @@ pub fn build_user_agent_system_prompt(record: &UserAgentRecord) -> String {
 /// `epsilon doctor`) and forbids inventing nonexistent CLI flags. When projects are registered,
 /// lists their canonical slugs and paths in deterministic sorted order.
 pub fn format_user_agent_workspace_context(projects: &[ProjectRecord]) -> String {
-    if projects.is_empty() {
+    let mut sorted: Vec<&ProjectRecord> = projects.iter().filter(|p| !p.is_sealed()).collect();
+    if sorted.is_empty() {
         return "## Current Workspace Ground Truth\n\
                 \n\
                 - Registered projects: **0** (no projects are registered on this daemon yet).\n\
@@ -425,7 +631,6 @@ pub fn format_user_agent_workspace_context(projects: &[ProjectRecord]) -> String
             .to_owned();
     }
 
-    let mut sorted: Vec<&ProjectRecord> = projects.iter().collect();
     sorted.sort_by(|a, b| a.slug.as_str().cmp(b.slug.as_str()));
 
     let mut out = format!(
@@ -434,8 +639,14 @@ pub fn format_user_agent_workspace_context(projects: &[ProjectRecord]) -> String
     );
     for proj in sorted {
         out.push_str(&format!("  - `{}` — `{}`", proj.slug, proj.repo_path));
+        if proj.kind == ProjectKind::Area {
+            out.push_str(" [area]");
+        }
         if let Some(ref model) = proj.default_model {
             out.push_str(&format!(" (default model: `{}`)", model.model));
+        }
+        if proj.cos.as_ref().is_some_and(|c| c.enabled) {
+            out.push_str(&format!(" (Project CoS: `cos.{}`)", proj.slug));
         }
         out.push('\n');
     }
@@ -445,8 +656,36 @@ pub fn format_user_agent_workspace_context(projects: &[ProjectRecord]) -> String
     out
 }
 
+fn format_project_cos_workspace_context(
+    slug: &ProjectSlug,
+    projects: &[ProjectRecord],
+    boundary: CosBoundaryPolicy,
+) -> String {
+    let matching = projects.iter().find(|p| &p.slug == slug);
+    let mut out = "## Owning Project Ground Truth\n\n".to_owned();
+    if let Some(proj) = matching {
+        out.push_str(&format!(
+            "- Project slug: `{}` (title: `{}`, kind: `{}`)\n",
+            proj.slug, proj.title, proj.kind
+        ));
+        out.push_str(&format!("- Workspace/repo path: `{}`\n", proj.repo_path));
+        out.push_str(&format!("- Boundary policy: `{}`\n", boundary));
+        if let Some(ref model) = proj.default_model {
+            out.push_str(&format!("- Default model: `{}`\n", model.model));
+        }
+    } else {
+        out.push_str(&format!(
+            "- Project slug: `{slug}` (boundary policy: `{boundary}`)\n"
+        ));
+    }
+    out.push_str(
+        "- Operate strictly inside this project boundary; verify live swarm, board, and task status with read-only `epsilon` CLI commands before reporting state.",
+    );
+    out
+}
+
 /// Build the full Chief of Staff system prompt with live deterministic workspace ground truth
-/// (`projects` registered on the daemon).
+/// (`projects` registered on the daemon, automatically filtering out `Sealed` projects).
 pub fn build_user_agent_system_prompt_with_projects(
     record: &UserAgentRecord,
     projects: &[ProjectRecord],
@@ -454,6 +693,55 @@ pub fn build_user_agent_system_prompt_with_projects(
     let base = build_user_agent_system_prompt(record);
     let workspace_ctx = format_user_agent_workspace_context(projects);
     format!("{base}\n\n{workspace_ctx}")
+}
+
+/// Build the full system prompt for any CoS instance (Mesh CoS or Project/Area CoS), injecting:
+/// - Appropriate built-in skill (`builtin:chief-of-staff` vs `builtin:project-cos`),
+/// - Deterministic workspace ground truth (strictly excluding `Sealed` projects for Mesh CoS, and
+///   injecting ONLY the owning project's metadata for a Project CoS),
+/// - Optional bounded read-only `~/.epsilon/owner-context.md` (<= 2 KiB), and
+/// - Optional bounded isolated `<cos_home>/memory/MEMORY.md` (`DEFAULT_MAX_MEMORY_MD_BYTES`).
+pub fn build_cos_system_prompt(
+    record: &CosRecord,
+    projects: &[ProjectRecord],
+    memory_markdown: Option<&str>,
+    owner_context_md: Option<&str>,
+) -> String {
+    let server_id = match &record.placement {
+        UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+    };
+
+    let mut prompt = if let Some(ref slug) = record.project {
+        let skill_body = get_builtin_skill("project-cos")
+            .map(|s| s.prompt_text)
+            .unwrap_or("");
+        let base = format!(
+            "You are the persistent Project Chief of Staff ('cos/{slug}') for project '{slug}' in epsilon.\n\
+             Scope: {} (boundary: {}, replication: {}).\n\
+             Placement: pinned to home server '{server_id}' (epoch {}).\n\
+             Isolated home directory: {}.\n\n\
+             {skill_body}",
+            record.cos_id, record.boundary, record.replication_scope, record.epoch, record.home_dir
+        );
+        let workspace_ctx = format_project_cos_workspace_context(slug, projects, record.boundary);
+        format!("{base}\n\n{workspace_ctx}")
+    } else {
+        build_user_agent_system_prompt_with_projects(&record.to_user_agent_record(), projects)
+    };
+
+    if let Some(bounded_owner_ctx) = owner_context_md.and_then(bound_owner_context_markdown) {
+        prompt.push_str("\n\n## Shared Owner Context (owner-context.md, read-only)\n\n");
+        prompt.push_str(&bounded_owner_ctx);
+    }
+
+    if let Some(bounded_mem) =
+        memory_markdown.and_then(|raw| bound_memory_markdown(raw, DEFAULT_MAX_MEMORY_MD_BYTES))
+    {
+        prompt.push_str("\n\n## Durable Memory (memory/MEMORY.md)\n\n");
+        prompt.push_str(&bounded_mem);
+    }
+
+    prompt
 }
 
 /// Pure deterministic manager and persistence store for the singleton persistent User Agent
@@ -469,24 +757,35 @@ struct PendingEpochFenceCommit {
     notice: EpochFenceNotice,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     promoted_session_jsonl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promoted_memory_markdown: Option<String>,
+    #[serde(default)]
+    clear_memory_on_promote: bool,
 }
 
-/// Enforces monotonic `epoch` fencing on every write and migration so split-brain stale writers
-/// fail closed.
-pub struct UserAgentStore<F: WorkspaceFs + ?Sized> {
+/// Pure deterministic persistence store for a single Chief of Staff instance — either Mesh CoS
+/// (`cos_id = "user-agent"`, `base_dir = <home>/user-agent`) or a Project/Area CoS
+/// (`cos_id = "cos.<slug>"`, `base_dir = <home>/projects/<slug>/cos`) (`PR-01`, `PR-02`, `PR-08`).
+///
+/// Enforces monotonic `epoch` fencing, crash-recoverable `fence-pending.json` commits (covering
+/// both `session.jsonl` and `memory/MEMORY.md`), and cross-CoS anti-replay on every transition.
+pub struct CosInstanceStore<F: WorkspaceFs + ?Sized> {
     home_dir: String,
+    cos_id: ScopeId,
+    project: Option<ProjectSlug>,
+    base_dir: String,
     fs: Arc<F>,
     clock: Arc<dyn Clock>,
     rng: Arc<dyn RngSource>,
 }
 
-/// Alias emphasizing orchestration semantics alongside persistence.
-pub type UserAgentManager<F = dyn WorkspaceFs> = UserAgentStore<F>;
-
-impl<F: WorkspaceFs + ?Sized> Clone for UserAgentStore<F> {
+impl<F: WorkspaceFs + ?Sized> Clone for CosInstanceStore<F> {
     fn clone(&self) -> Self {
         Self {
             home_dir: self.home_dir.clone(),
+            cos_id: self.cos_id.clone(),
+            project: self.project.clone(),
+            base_dir: self.base_dir.clone(),
             fs: Arc::clone(&self.fs),
             clock: Arc::clone(&self.clock),
             rng: Arc::clone(&self.rng),
@@ -494,105 +793,224 @@ impl<F: WorkspaceFs + ?Sized> Clone for UserAgentStore<F> {
     }
 }
 
-impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
-    pub fn new(
+impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
+    /// Construct a store targeting the Mesh CoS (`"user-agent"`, `<home>/user-agent`).
+    pub fn mesh(
         home_dir: impl Into<String>,
         fs: Arc<F>,
         clock: Arc<dyn Clock>,
         rng: Arc<dyn RngSource>,
     ) -> Self {
+        let norm_home = normalize_posix_path(&home_dir.into());
+        let base_dir = join_posix_path(&norm_home, "user-agent");
         Self {
-            home_dir: normalize_posix_path(&home_dir.into()),
+            home_dir: norm_home,
+            cos_id: ScopeId::from(USER_AGENT_SCOPE_ID),
+            project: None,
+            base_dir,
             fs,
             clock,
             rng,
         }
     }
 
-    pub fn user_agent_dir(&self) -> String {
-        join_posix_path(&self.home_dir, "user-agent")
+    /// Construct a store targeting a Project/Area CoS (`"cos.<slug>"`, `<home>/projects/<slug>/cos`).
+    pub fn for_project(
+        home_dir: impl Into<String>,
+        slug: ProjectSlug,
+        fs: Arc<F>,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn RngSource>,
+    ) -> CoreResult<Self> {
+        validate_project_slug(slug.as_str())?;
+        let cos_id = project_cos_scope_id(&slug)?;
+        let norm_home = normalize_posix_path(&home_dir.into());
+        let base_dir = join_posix_path(
+            &join_posix_path(&join_posix_path(&norm_home, "projects"), slug.as_str()),
+            "cos",
+        );
+        Ok(Self {
+            home_dir: norm_home,
+            cos_id,
+            project: Some(slug),
+            base_dir,
+            fs,
+            clock,
+            rng,
+        })
+    }
+
+    pub fn cos_id(&self) -> &ScopeId {
+        &self.cos_id
+    }
+
+    pub fn project(&self) -> Option<&ProjectSlug> {
+        self.project.as_ref()
+    }
+
+    pub fn is_mesh_cos(&self) -> bool {
+        self.project.is_none() && self.cos_id.as_str() == USER_AGENT_SCOPE_ID
+    }
+
+    pub fn cos_dir(&self) -> &str {
+        &self.base_dir
     }
 
     pub fn meta_path(&self) -> String {
-        join_posix_path(&self.user_agent_dir(), "meta.json")
+        join_posix_path(&self.base_dir, "meta.json")
     }
 
     pub fn session_path(&self) -> String {
-        join_posix_path(&self.user_agent_dir(), "session.jsonl")
+        join_posix_path(&self.base_dir, "session.jsonl")
     }
 
     pub fn backup_session_path(&self) -> String {
-        join_posix_path(&self.user_agent_dir(), "backup.jsonl")
+        join_posix_path(&self.base_dir, "backup.jsonl")
+    }
+
+    pub fn backup_memory_path(&self) -> String {
+        join_posix_path(&self.base_dir, "backup-memory.md")
+    }
+
+    pub fn memory_dir(&self) -> String {
+        join_posix_path(&self.base_dir, "memory")
+    }
+
+    pub fn memory_path(&self) -> String {
+        join_posix_path(&self.memory_dir(), "MEMORY.md")
     }
 
     pub fn fence_path(&self) -> String {
-        join_posix_path(&self.user_agent_dir(), "fence.json")
+        join_posix_path(&self.base_dir, "fence.json")
     }
 
     pub fn pending_fence_path(&self) -> String {
-        join_posix_path(&self.user_agent_dir(), "fence-pending.json")
+        join_posix_path(&self.base_dir, "fence-pending.json")
     }
 
-    /// Canonical [`ScopeStore`] path backing unified persistent Mesh-scoped agents (`OPP-03`, ADR 0021).
+    /// Canonical [`ScopeStore`] path backing unified persistent CoS agents (`OPP-03`, ADR 0021).
     pub fn scope_store_path(&self) -> String {
         ScopeStore::store_path(&self.home_dir)
     }
 
-    async fn sync_scope_store(&self, record: &UserAgentRecord) -> CoreResult<()> {
+    async fn sync_scope_store(&self, record: &CosRecord) -> CoreResult<()> {
         let path = self.scope_store_path();
         let mut store = ScopeStore::load_or_new(self.fs.as_ref(), &path).await?;
         store.ensure_mesh_root(record.created_at_ms);
-        store.upsert_scope(user_agent_to_scope_node(record))?;
-        store.upsert_agent(user_agent_to_agent_record(
-            record,
-            AgentLifecycleState::Idle,
-        ))?;
-        store.set_agent_scope(USER_AGENT_AGENT_ID, ScopeId::from(USER_AGENT_SCOPE_ID))?;
-        store.set_agent_boot_skills(USER_AGENT_AGENT_ID, vec![chief_of_staff_boot_snapshot()])?;
+        if let Some(ref slug) = record.project {
+            let proj_scope_id = ScopeId::new(slug.as_str()).map_err(CoreError::InvalidEntry)?;
+            if store.get_scope(&proj_scope_id).is_none() {
+                store.upsert_scope(ScopeNode {
+                    scope_id: proj_scope_id,
+                    parent_id: Some(ScopeId::from(DEFAULT_MESH_SCOPE_ID)),
+                    kind: ScopeKind::Project,
+                    label: slug.as_str().to_owned(),
+                    policy: ScopePolicy::default(),
+                    workspace_mode: WorkspaceMode::Inherit,
+                    pinned_node: None,
+                    created_at_ms: record.created_at_ms,
+                })?;
+            }
+        }
+        let agent = cos_to_agent_record(record, AgentLifecycleState::Idle);
+        let agent_id = agent.agent_id.clone();
+        store.upsert_scope(cos_to_scope_node(record))?;
+        store.upsert_agent(agent)?;
+        store.set_agent_scope(&agent_id, record.cos_id.clone())?;
+        let boot_skill = if record.is_mesh_cos() {
+            chief_of_staff_boot_snapshot()
+        } else {
+            project_cos_boot_snapshot()
+        };
+        store.set_agent_boot_skills(&agent_id, vec![boot_skill])?;
         store.save(self.fs.as_ref(), &path).await
     }
 
-    async fn read_meta_raw(&self) -> CoreResult<Option<UserAgentRecord>> {
+    async fn read_meta_raw(&self) -> CoreResult<Option<CosRecord>> {
         let meta_path = self.meta_path();
         if self.fs.exists(&meta_path).await? {
             let raw = self.fs.read_to_string(&meta_path).await?;
-            let record: UserAgentRecord = serde_json::from_str(&raw).map_err(|err| {
-                CoreError::InvalidEntry(format!("corrupt user-agent metadata '{meta_path}': {err}"))
-            })?;
+            let record: CosRecord = if self.is_mesh_cos() {
+                let val: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+                    CoreError::InvalidEntry(format!(
+                        "corrupt user-agent metadata '{meta_path}': {err}"
+                    ))
+                })?;
+                let has_cos_fields = val.as_object().is_some_and(|obj| {
+                    const COS_ONLY_KEYS: &[&str] = &[
+                        "cos_id",
+                        "project",
+                        "label",
+                        "boundary",
+                        "replication_scope",
+                        "enabled",
+                    ];
+                    COS_ONLY_KEYS.iter().any(|k| obj.contains_key(*k))
+                });
+                if has_cos_fields {
+                    serde_json::from_value::<CosRecord>(val).map_err(|err| {
+                        CoreError::InvalidEntry(format!(
+                            "corrupt cos metadata '{meta_path}': {err}"
+                        ))
+                    })?
+                } else {
+                    let legacy: UserAgentRecord = serde_json::from_value(val).map_err(|err| {
+                        CoreError::InvalidEntry(format!(
+                            "corrupt user-agent metadata '{meta_path}': {err}"
+                        ))
+                    })?;
+                    CosRecord::from_mesh_user_agent(legacy)
+                }
+            } else {
+                serde_json::from_str(&raw).map_err(|err| {
+                    CoreError::InvalidEntry(format!("corrupt cos metadata '{meta_path}': {err}"))
+                })?
+            };
+
+            if record.label.trim().is_empty() {
+                return Err(CoreError::InvalidEntry(format!(
+                    "corrupt cos metadata '{meta_path}': label must not be empty"
+                )));
+            }
+            if record.cos_id != self.cos_id {
+                return Err(CoreError::InvalidEntry(format!(
+                    "corrupt cos metadata '{meta_path}': expected cos_id '{}', found '{}'",
+                    self.cos_id, record.cos_id
+                )));
+            }
+            if record.project != self.project {
+                return Err(CoreError::InvalidEntry(format!(
+                    "corrupt cos metadata '{meta_path}': project mismatch"
+                )));
+            }
             if record.epoch == 0 {
                 return Err(CoreError::InvalidEntry(format!(
-                    "corrupt user-agent metadata '{meta_path}': epoch must be >= 1"
+                    "corrupt cos metadata '{meta_path}': epoch must be >= 1"
                 )));
             }
             match &record.placement {
                 UserAgentPlacement::Pinned { server_id } => validate_server_id(server_id)?,
             }
+            validate_sealed_replication_invariant(record.boundary, record.replication_scope)?;
             return Ok(Some(record));
         }
 
-        // Fall back to unified ScopeStore when booted solely through `ScopeStore` (`OPP-03`, ADR 0021).
-        let scope_path = self.scope_store_path();
-        if self.fs.exists(&scope_path).await? {
-            let store = ScopeStore::load(self.fs.as_ref(), &scope_path).await?;
-            if let Some(agent) = store.get_agent(USER_AGENT_AGENT_ID) {
-                return Ok(Some(user_agent_from_agent_record(
-                    agent,
-                    agent.created_at_ms,
-                )?));
+        // Fall back to unified ScopeStore for Mesh CoS when booted solely through `ScopeStore` (`OPP-03`).
+        if self.is_mesh_cos() {
+            let scope_path = self.scope_store_path();
+            if self.fs.exists(&scope_path).await? {
+                let store = ScopeStore::load(self.fs.as_ref(), &scope_path).await?;
+                if let Some(agent) = store.get_agent(USER_AGENT_AGENT_ID) {
+                    let ua = user_agent_from_agent_record(agent, agent.created_at_ms)?;
+                    return Ok(Some(CosRecord::from_mesh_user_agent(ua)));
+                }
             }
         }
 
         Ok(None)
     }
 
-    /// Reconcile any staged `fence-pending.json` left behind by a mid-commit crash (`PR-02`, `PR-08`).
-    ///
-    /// `meta.json` is the single atomic commit point:
-    /// - If `meta.json` matches `(pending.session_id, pending.epoch)`, the fence committed and we
-    ///   finish materializing `session.jsonl` (if promoted) and `fence.json` idempotently.
-    /// - Otherwise (`meta.json` missing or still at an older/different epoch), the staged fence
-    ///   never committed and we remove `fence-pending.json` without touching `session.jsonl`.
-    async fn reconcile_pending_fence(&self) -> CoreResult<Option<UserAgentRecord>> {
+    async fn reconcile_pending_fence(&self) -> CoreResult<Option<CosRecord>> {
         let pending_path = self.pending_fence_path();
         if !self.fs.exists(&pending_path).await? {
             return self.read_meta_raw().await;
@@ -608,9 +1026,10 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         if pending.epoch == 0
             || pending.notice.new_epoch != pending.epoch
             || pending.notice.session_id != pending.session_id
+            || pending.notice.effective_cos_id() != self.cos_id.as_str()
         {
             return Err(CoreError::InvalidEntry(format!(
-                "corrupt pending epoch fence '{pending_path}': inconsistent epoch/session metadata"
+                "corrupt pending epoch fence '{pending_path}': inconsistent epoch/session/cos metadata"
             )));
         }
 
@@ -619,13 +1038,9 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
             meta.session_id == pending.session_id && meta.epoch == pending.epoch
         });
 
-        if committed {
-            // `session.jsonl` is durably written strictly BEFORE `fence.json` (and `remove_file`
-            // fsyncs the parent directory). As defense-in-depth against power-loss resurrection
-            // of `fence-pending.json`, if `fence.json` already exists with matching `session_id`
-            // and `new_epoch >= pending.epoch`, `session.jsonl` was already materialized and may
-            // contain newer post-migration turns — NEVER overwrite `session.jsonl`, only remove
-            // `fence-pending.json`.
+        if let Some(ref meta) = current_meta
+            && committed
+        {
             let fence_path = self.fence_path();
             let already_finalized = if self.fs.exists(&fence_path).await? {
                 let raw = self.fs.read_to_string(&fence_path).await?;
@@ -636,6 +1051,7 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
                         ))
                     })?;
                 existing_fence.session_id == pending.session_id
+                    && existing_fence.effective_cos_id() == self.cos_id.as_str()
                     && existing_fence.new_epoch >= pending.epoch
             } else {
                 false
@@ -648,12 +1064,28 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
                         .write_bytes(&self.session_path(), promoted_raw.as_bytes())
                         .await?;
                 }
+                if let Some(ref promoted_mem) = pending.promoted_memory_markdown {
+                    validate_backup_memory_markdown(promoted_mem)?;
+                    self.fs.create_dir_all(&self.memory_dir()).await?;
+                    self.fs
+                        .write_bytes(&self.memory_path(), promoted_mem.as_bytes())
+                        .await?;
+                } else if pending.clear_memory_on_promote {
+                    match self.fs.remove_file(&self.memory_path()).await {
+                        Ok(()) | Err(CoreError::NotFound(_)) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
                 let fence_json = serde_json::to_string_pretty(&pending.notice)
                     .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
                 self.fs
                     .write_bytes(&fence_path, fence_json.as_bytes())
                     .await?;
             }
+
+            // Always sync ScopeStore BEFORE deleting `fence-pending.json` so a crash between
+            // `fence.json` write and `scopes/store.json` update is crash-recoverable (`PR-08`).
+            self.sync_scope_store(meta).await?;
         }
 
         match self.fs.remove_file(&pending_path).await {
@@ -664,45 +1096,72 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         Ok(current_meta)
     }
 
-    /// Return the persisted [`UserAgentRecord`] if initialized, or `None` if not yet initialized.
-    /// Reconciles any incomplete crash-staged epoch fence and fails closed on corrupt JSON or
-    /// invalid epoch (`epoch == 0`).
-    pub async fn status(&self) -> CoreResult<Option<UserAgentRecord>> {
+    /// Return the persisted [`CosRecord`] if initialized, reconciling any incomplete staged fence.
+    pub async fn status(&self) -> CoreResult<Option<CosRecord>> {
         self.reconcile_pending_fence().await
     }
 
-    /// Load the initialized [`UserAgentRecord`] or fail closed with `NotFound`.
-    pub async fn require_record(&self) -> CoreResult<UserAgentRecord> {
+    /// Load the initialized [`CosRecord`] or fail closed with `NotFound`.
+    pub async fn require_record(&self) -> CoreResult<CosRecord> {
         self.status().await?.ok_or_else(|| {
-            CoreError::NotFound(
-                "user agent is not initialized (run `epsilon user-agent init --server <id>`)"
-                    .to_owned(),
-            )
+            if self.is_mesh_cos() {
+                CoreError::NotFound(
+                    "user agent is not initialized (run `epsilon user-agent init --server <id>`)"
+                        .to_owned(),
+                )
+            } else {
+                CoreError::NotFound(format!("CoS '{}' is not initialized", self.cos_id))
+            }
         })
     }
 
-    /// Initialize the singleton User Agent pinned to `server_id` at `epoch = 1` with a durable
-    /// JSONL session tree under `<home>/user-agent/session.jsonl`.
-    pub async fn init_pinned(
+    /// Initialize this CoS instance pinned to `server_id` at `epoch = 1` with a durable JSONL
+    /// session tree under `<base_dir>/session.jsonl`.
+    pub async fn init_pinned_cos(
         &self,
+        label: impl Into<String>,
         server_id: impl Into<String>,
         model: ModelConfig,
-    ) -> CoreResult<UserAgentRecord> {
+        boundary: CosBoundaryPolicy,
+        replication_scope: ReplicationScope,
+    ) -> CoreResult<CosRecord> {
         let server_id = server_id.into();
         validate_server_id(&server_id)?;
-
-        if self.status().await?.is_some() {
-            return Err(CoreError::InvalidState(
-                "user agent is already initialized; use migrate to change home server".to_owned(),
+        validate_sealed_replication_invariant(boundary, replication_scope)?;
+        let label = label.into();
+        let trimmed_label = label.trim();
+        if trimmed_label.is_empty() {
+            return Err(CoreError::InvalidEntry(
+                "CoS label must not be empty".to_owned(),
             ));
         }
 
-        let dir = self.user_agent_dir();
-        self.fs.create_dir_all(&dir).await?;
+        if self.status().await?.is_some() {
+            return Err(CoreError::InvalidState(format!(
+                "CoS '{}' is already initialized; use migrate to change home server",
+                self.cos_id
+            )));
+        }
+
+        self.fs.create_dir_all(&self.base_dir).await?;
 
         let now_ms = self.clock.now_ms();
-        let session_id = SessionId::from(self.rng.next_id("ua-sess"));
+        let session_prefix = if self.is_mesh_cos() {
+            "ua-sess"
+        } else {
+            "cos-sess"
+        };
+        let session_id = SessionId::from(self.rng.next_id(session_prefix));
         let root_id = EntryId::from(self.rng.next_id("ent"));
+
+        let agent_name = match &self.project {
+            Some(slug) => project_cos_agent_id(slug)?,
+            None => USER_AGENT_AGENT_ID.to_owned(),
+        };
+        let project_key = match &self.project {
+            Some(slug) => slug.as_str().to_owned(),
+            None => USER_AGENT_SCOPE_ID.to_owned(),
+        };
 
         let mut tree = SessionTree::new();
         tree.append(SessionEntry {
@@ -711,30 +1170,35 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
             ts_ms: now_ms,
             kind: EntryKind::SessionMeta(SessionMeta {
                 session_id: session_id.clone(),
-                project_key: "user-agent".to_owned(),
-                workspace_path: dir.clone(),
-                title: Some("Persistent User Agent".to_owned()),
+                project_key,
+                workspace_path: self.base_dir.clone(),
+                title: Some(trimmed_label.to_owned()),
                 model: model.clone(),
                 created_at_ms: now_ms,
                 head_id: Some(root_id),
                 swarm_id: None,
-                agent_name: Some("user-agent".to_owned()),
+                agent_name: Some(agent_name),
                 is_reflector: false,
                 direnv_mode: None,
             }),
             idempotency_key: None,
         })?;
 
-        let session_path = self.session_path();
         self.fs
-            .write_bytes(&session_path, tree.to_jsonl()?.as_bytes())
+            .write_bytes(&self.session_path(), tree.to_jsonl()?.as_bytes())
             .await?;
 
-        let record = UserAgentRecord {
+        let record = CosRecord {
+            cos_id: self.cos_id.clone(),
+            project: self.project.clone(),
+            label: trimmed_label.to_owned(),
+            boundary,
+            replication_scope,
+            enabled: true,
             session_id,
             placement: UserAgentPlacement::Pinned { server_id },
             epoch: 1,
-            home_dir: dir,
+            home_dir: self.base_dir.clone(),
             model,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -743,47 +1207,61 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         Ok(record)
     }
 
+    /// Toggle `enabled` without touching `session.jsonl` or `memory/MEMORY.md` (`PR-02`).
+    pub async fn set_enabled(&self, enabled: bool) -> CoreResult<CosRecord> {
+        let mut current = self.require_record().await?;
+        current.enabled = enabled;
+        current.updated_at_ms = self.clock.now_ms();
+        self.write_meta(&current).await?;
+        Ok(current)
+    }
+
     /// Verify that `expected_epoch == current.epoch`; fails closed on stale or future epochs.
-    pub async fn assert_epoch(&self, expected_epoch: u64) -> CoreResult<UserAgentRecord> {
+    pub async fn assert_epoch(&self, expected_epoch: u64) -> CoreResult<CosRecord> {
         let current = self.require_record().await?;
         if expected_epoch != current.epoch {
             return Err(CoreError::InvalidState(format!(
-                "user-agent epoch fence rejected: expected epoch {expected_epoch}, current epoch is {}",
-                current.epoch
+                "CoS '{}' epoch fence rejected: expected epoch {expected_epoch}, current epoch is {}",
+                self.cos_id, current.epoch
             )));
         }
         Ok(current)
     }
 
-    /// Atomically persist an updated [`UserAgentRecord`] enforcing BOTH:
-    /// 1. `expected_epoch == current.epoch` (no stale writer), AND
-    /// 2. `next.epoch > current.epoch` (strictly monotonic epoch bump).
+    /// Atomically persist an updated [`CosRecord`] enforcing BOTH `expected_epoch == current.epoch`
+    /// and strictly monotonic `next.epoch > current.epoch`.
     pub async fn write_fenced_epoch_transition(
         &self,
         expected_epoch: u64,
-        next: UserAgentRecord,
-    ) -> CoreResult<UserAgentRecord> {
+        next: CosRecord,
+    ) -> CoreResult<CosRecord> {
         let current = self.assert_epoch(expected_epoch).await?;
+        if next.cos_id != self.cos_id || next.project != self.project {
+            return Err(CoreError::InvalidEntry(format!(
+                "CoS epoch transition identity mismatch for '{}'",
+                self.cos_id
+            )));
+        }
         if next.epoch <= current.epoch {
             return Err(CoreError::InvalidState(format!(
-                "user-agent epoch must strictly increase: attempted epoch {} <= current epoch {}",
-                next.epoch, current.epoch
+                "CoS '{}' epoch must strictly increase: attempted epoch {} <= current epoch {}",
+                self.cos_id, next.epoch, current.epoch
             )));
         }
         match &next.placement {
             UserAgentPlacement::Pinned { server_id } => validate_server_id(server_id)?,
         }
+        validate_sealed_replication_invariant(next.boundary, next.replication_scope)?;
         self.write_meta(&next).await?;
         Ok(next)
     }
 
-    /// Migrate the User Agent's pinned home server, requiring `expected_epoch == current.epoch`
-    /// and atomically bumping `epoch += 1` (`[D56]`, ADR 0014).
+    /// Migrate this CoS's pinned home server, bumping `epoch += 1` (`[D56]`).
     pub async fn migrate_home(
         &self,
         expected_epoch: u64,
         new_server_id: impl Into<String>,
-    ) -> CoreResult<UserAgentRecord> {
+    ) -> CoreResult<CosRecord> {
         let new_server_id = new_server_id.into();
         validate_server_id(&new_server_id)?;
 
@@ -791,8 +1269,8 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         let new_epoch = current
             .epoch
             .checked_add(1)
-            .ok_or_else(|| CoreError::InvalidState("user-agent epoch overflow".to_owned()))?;
-        let next = UserAgentRecord {
+            .ok_or_else(|| CoreError::InvalidState("CoS epoch overflow".to_owned()))?;
+        let next = CosRecord {
             placement: UserAgentPlacement::Pinned {
                 server_id: new_server_id,
             },
@@ -804,20 +1282,19 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
             .await
     }
 
-    /// Load the User Agent's durable JSONL session tree (`PR-02`).
+    /// Load this CoS's durable JSONL session tree (`PR-02`).
     pub async fn load_session_tree(&self) -> CoreResult<SessionTree> {
         let _ = self.require_record().await?;
         let raw = self.fs.read_to_string(&self.session_path()).await?;
         SessionTree::from_jsonl(&raw)
     }
 
-    /// Append a validated [`SessionEntry`] to `<home>/user-agent/session.jsonl`, fenced on
-    /// `expected_epoch == current.epoch` (`PR-02`, `PR-08`).
+    /// Append a validated [`SessionEntry`] to `session.jsonl`, fenced on `expected_epoch`.
     pub async fn append_entry_fenced(
         &self,
         expected_epoch: u64,
         entry: SessionEntry,
-    ) -> CoreResult<UserAgentRecord> {
+    ) -> CoreResult<CosRecord> {
         let current = self.assert_epoch(expected_epoch).await?;
         let session_path = self.session_path();
         let raw = self.fs.read_to_string(&session_path).await?;
@@ -829,46 +1306,122 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         Ok(current)
     }
 
-    /// Verify and apply a signed [`EpochFenceNotice`] (`[D56]`, `[D71]`, `PR-02`, `PR-08`):
-    /// - Strictly enforces cryptographic signature, issuer authority, matching `session_id`, and
-    ///   strictly increasing `new_epoch > current.epoch`.
-    /// - Updates `placement = Pinned { server_id: notice.new_home_peer }` and `epoch = notice.new_epoch`,
-    ///   fencing the previous home server against split-brain writes.
-    /// - Promotes verified `backup.jsonl` -> `session.jsonl` (atomically replacing any stale
-    ///   pre-fence `session.jsonl`) ONLY when `local_peer == Some(notice.new_home_peer)` and this
-    ///   node was not already the active home, preserving lossless history on round-trip
-    ///   (`A -> B -> A`) and multi-hop (`A -> B -> C`) migrations (`PR-02`).
+    /// Read bounded `<cos_home>/memory/MEMORY.md` (`DEFAULT_MAX_MEMORY_MD_BYTES`).
+    pub async fn read_memory_markdown(&self) -> CoreResult<Option<String>> {
+        read_bounded_memory_markdown(self.fs.as_ref(), &self.base_dir).await
+    }
+
+    /// Read raw `<cos_home>/memory/MEMORY.md` for lossless backup snapshot export (`PR-02`, `PR-08`).
+    pub async fn read_raw_memory_markdown(&self) -> CoreResult<Option<String>> {
+        let path = self.memory_path();
+        if !self.fs.exists(&path).await? {
+            return Ok(None);
+        }
+        let bytes = self.fs.read_bytes(&path).await?;
+        if bytes.contains(&0) {
+            return Err(CoreError::InvalidEntry(format!(
+                "memory file '{path}' must not contain NUL bytes"
+            )));
+        }
+        let raw = String::from_utf8(bytes).map_err(|err| {
+            CoreError::InvalidEntry(format!("memory file '{path}' invalid UTF-8: {err}"))
+        })?;
+        validate_backup_memory_markdown(&raw)?;
+        Ok(Some(raw))
+    }
+
+    /// Read bounded shared `~/.epsilon/owner-context.md` (<= 2 KiB).
+    pub async fn read_owner_context_markdown(&self) -> CoreResult<Option<String>> {
+        read_bounded_owner_context_markdown(self.fs.as_ref(), &self.home_dir).await
+    }
+
+    /// Build the live system prompt for this CoS reading `<cos_home>/memory/MEMORY.md` and
+    /// optional `~/.epsilon/owner-context.md` directly from [`WorkspaceFs`] (fixing V1-1).
+    pub async fn build_live_system_prompt(&self, projects: &[ProjectRecord]) -> CoreResult<String> {
+        let record = self.require_record().await?;
+        let memory_md = self.read_memory_markdown().await?;
+        let owner_ctx = self.read_owner_context_markdown().await?;
+        Ok(build_cos_system_prompt(
+            &record,
+            projects,
+            memory_md.as_deref(),
+            owner_ctx.as_deref(),
+        ))
+    }
+
+    /// Export and sign a verifiable backup snapshot covering both `session.jsonl` and any present
+    /// `memory/MEMORY.md` (`PR-02`, `PR-08`).
+    pub async fn export_backup_snapshot(
+        &self,
+        local_peer: PeerId,
+        signer: &dyn SignatureSigner,
+    ) -> CoreResult<UserAgentBackupSnapshot> {
+        self.assert_active_home_writer(local_peer.as_str()).await?;
+        let current = self.require_record().await?;
+        let tree = self.load_session_tree().await?;
+        let entries: Vec<SessionEntry> = tree
+            .entry_ids()
+            .iter()
+            .filter_map(|id| tree.get(id).cloned())
+            .collect();
+        let memory_md = self.read_raw_memory_markdown().await?;
+        let wire_cos_id = if self.is_mesh_cos() && memory_md.is_none() {
+            None
+        } else {
+            Some(self.cos_id.clone())
+        };
+        sign_cos_backup_snapshot(
+            wire_cos_id,
+            current.session_id,
+            local_peer,
+            current.epoch,
+            entries,
+            memory_md,
+            self.clock.now_ms(),
+            signer,
+        )
+    }
+
+    /// Verify and apply a signed [`EpochFenceNotice`] (`PR-02`, `PR-08`).
     pub async fn apply_epoch_fence(
         &mut self,
         notice: &EpochFenceNotice,
         local_peer: Option<&str>,
         verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<UserAgentRecord> {
+    ) -> CoreResult<CosRecord> {
         self.apply_epoch_fence_with_allowlist(notice, local_peer, None, verifier)
             .await
     }
 
-    /// Same as [`Self::apply_epoch_fence`], enforcing an explicit fail-closed issuer public-key
-    /// allowlist when `allowed_issuers` is `Some` (`PR-08`).
+    /// Verify and apply a signed [`EpochFenceNotice`] with optional issuer allowlist, promoting
+    /// BOTH `backup.jsonl` -> `session.jsonl` AND `backup-memory.md` -> `memory/MEMORY.md`
+    /// atomically via `fence-pending.json` (`PR-02`, `PR-08`).
     pub async fn apply_epoch_fence_with_allowlist(
         &mut self,
         notice: &EpochFenceNotice,
         local_peer: Option<&str>,
         allowed_issuers: Option<&BTreeSet<String>>,
         verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<UserAgentRecord> {
+    ) -> CoreResult<CosRecord> {
         verify_epoch_fence(notice, verifier)?;
+        if notice.effective_cos_id() != self.cos_id.as_str() {
+            return Err(CoreError::InvalidState(format!(
+                "epoch fence cos_id '{}' does not match target CoS '{}'",
+                notice.effective_cos_id(),
+                self.cos_id
+            )));
+        }
         let current = self.require_record().await?;
         if notice.session_id != current.session_id {
             return Err(CoreError::InvalidState(format!(
-                "epoch fence session_id '{}' does not match local user-agent session '{}'",
-                notice.session_id, current.session_id
+                "epoch fence session_id '{}' does not match local CoS '{}' session '{}'",
+                notice.session_id, self.cos_id, current.session_id
             )));
         }
         if notice.new_epoch <= current.epoch {
             return Err(CoreError::InvalidState(format!(
-                "stale user-agent epoch fence rejected: notice epoch {} <= current epoch {}",
-                notice.new_epoch, current.epoch
+                "stale epoch fence rejected for '{}': notice epoch {} <= current epoch {}",
+                self.cos_id, notice.new_epoch, current.epoch
             )));
         }
 
@@ -876,7 +1429,6 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
             UserAgentPlacement::Pinned { server_id } => server_id.clone(),
         };
 
-        // Fail-closed issuer allowlist enforcement (`PR-08`).
         match allowed_issuers {
             Some(allowlist) => {
                 let permitted = allowlist.iter().any(|allowed_key| {
@@ -918,22 +1470,29 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         let is_new_home = local_peer.is_some_and(|lp| lp == notice.new_home_peer.as_str());
         let was_already_home = local_peer.is_some_and(|lp| lp == previous_home.as_str());
 
-        // Validate backup BEFORE mutating any persisted file if this node is becoming the new home
-        // so a corrupt backup fails closed atomically without leaving a partial transition (`PR-02`).
-        let promoted_backup_raw = if is_new_home && !was_already_home {
+        let (promoted_backup_raw, promoted_memory_raw) = if is_new_home && !was_already_home {
             let backup_path = self.backup_session_path();
-            if self.fs.exists(&backup_path).await? {
+            let sess = if self.fs.exists(&backup_path).await? {
                 let raw = self.fs.read_to_string(&backup_path).await?;
                 let _tree = SessionTree::from_jsonl(&raw)?;
                 Some(raw)
             } else {
                 None
-            }
+            };
+            let backup_mem_path = self.backup_memory_path();
+            let mem = if self.fs.exists(&backup_mem_path).await? {
+                let raw = self.fs.read_to_string(&backup_mem_path).await?;
+                validate_backup_memory_markdown(&raw)?;
+                Some(raw)
+            } else {
+                None
+            };
+            (sess, mem)
         } else {
-            None
+            (None, None)
         };
 
-        let next = UserAgentRecord {
+        let next = CosRecord {
             placement: UserAgentPlacement::Pinned {
                 server_id: notice.new_home_peer.as_str().to_owned(),
             },
@@ -942,30 +1501,24 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
             ..current
         };
 
-        // Pre-serialize all outputs before touching disk so serialization errors never tear state.
+        let clear_memory_on_promote =
+            promoted_backup_raw.is_some() && promoted_memory_raw.is_none();
         let pending = PendingEpochFenceCommit {
             session_id: next.session_id.clone(),
             epoch: next.epoch,
             notice: notice.clone(),
             promoted_session_jsonl: promoted_backup_raw,
+            promoted_memory_markdown: promoted_memory_raw,
+            clear_memory_on_promote,
         };
         let pending_json = serde_json::to_string_pretty(&pending)
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
-        let meta_json = serde_json::to_string_pretty(&next)
-            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        let meta_json = self.serialize_meta(&next)?;
         let fence_json = serde_json::to_string_pretty(notice)
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
 
-        let dir = self.user_agent_dir();
-        self.fs.create_dir_all(&dir).await?;
+        self.fs.create_dir_all(&self.base_dir).await?;
 
-        // Ordered atomic commit (`PR-02`, `PR-08`):
-        // 1. Persist single staging record (`fence-pending.json`) WITHOUT touching `session.jsonl`.
-        // 2. Atomically commit `meta.json` (single commit point). If this fails, remove the
-        //    staging file so `session.jsonl` and `meta.json` remain untouched at the old epoch.
-        // 3. Materialize `session.jsonl` (if promoted) and `fence.json`, then remove
-        //    `fence-pending.json`. Any crash between steps 2 and 3 is idempotently completed by
-        //    `reconcile_pending_fence` on the very next read or write.
         let pending_path = self.pending_fence_path();
         self.fs
             .write_bytes(&pending_path, pending_json.as_bytes())
@@ -985,14 +1538,27 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
                 .write_bytes(&self.session_path(), backup_raw.as_bytes())
                 .await?;
         }
+        if let Some(ref promoted_mem) = pending.promoted_memory_markdown {
+            self.fs.create_dir_all(&self.memory_dir()).await?;
+            self.fs
+                .write_bytes(&self.memory_path(), promoted_mem.as_bytes())
+                .await?;
+        } else if pending.clear_memory_on_promote {
+            match self.fs.remove_file(&self.memory_path()).await {
+                Ok(()) | Err(CoreError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
         self.fs
             .write_bytes(&self.fence_path(), fence_json.as_bytes())
             .await?;
+        // Sync ScopeStore strictly BEFORE deleting `fence-pending.json` so any I/O fault in
+        // `scopes/store.json` is recovered on the very next read/write (`PR-08`).
+        self.sync_scope_store(&next).await?;
         match self.fs.remove_file(&pending_path).await {
             Ok(()) | Err(CoreError::NotFound(_)) => {}
             Err(err) => return Err(err),
         }
-        self.sync_scope_store(&next).await?;
 
         Ok(next)
     }
@@ -1006,40 +1572,69 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         };
         if active_server != local_server_id {
             return Err(CoreError::InvalidState(format!(
-                "user-agent writer '{local_server_id}' is fenced: active pinned home is '{active_server}' at epoch {}",
-                current.epoch
+                "CoS '{}' writer '{local_server_id}' is fenced: active pinned home is '{active_server}' at epoch {}",
+                self.cos_id, current.epoch
             )));
         }
         Ok(())
     }
 
-    /// Verify and atomically persist a read-only [`UserAgentBackupSnapshot`] (`[D56]`, `[D71]`,
-    /// `PR-02`, `PR-08`).
+    /// Verify and atomically persist a read-only [`UserAgentBackupSnapshot`] (including optional
+    /// `memory/MEMORY.md` staged at `backup-memory.md`, `PR-02`, `PR-08`).
     ///
-    /// Fails closed on invalid signature, digest mismatch, corrupt `SessionTree`, session ID
-    /// mismatch, stale epoch (`snapshot.epoch < current.epoch`), or mismatched home peer
-    /// (`snapshot.home_peer != active_pinned_home`). Returns the verified snapshot epoch.
+    /// On a cold standby (`status() == None`), Mesh CoS initializes as `Standard` + `MeshWide`,
+    /// whereas a Project/Area CoS defaults **fail-closed** to `Sealed` + `OwnerDevicesOnly` so a
+    /// `Sealed` CoS can never be silently downgraded to `Standard`/`MeshWide`! Callers holding an
+    /// authenticated `ProjectRecord` should call [`Self::apply_backup_snapshot_with_policy`].
     pub async fn apply_backup_snapshot(
         &mut self,
         snapshot: &UserAgentBackupSnapshot,
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<u64> {
+        let (default_boundary, default_repl) = if self.is_mesh_cos() {
+            (CosBoundaryPolicy::Standard, ReplicationScope::MeshWide)
+        } else {
+            (
+                CosBoundaryPolicy::Sealed,
+                ReplicationScope::OwnerDevicesOnly,
+            )
+        };
+        self.apply_backup_snapshot_with_policy(snapshot, default_boundary, default_repl, verifier)
+            .await
+    }
+
+    /// Same as [`Self::apply_backup_snapshot`], applying an explicit validated
+    /// `(boundary, replication_scope)` when initializing a cold standby (`PR-08`).
+    pub async fn apply_backup_snapshot_with_policy(
+        &mut self,
+        snapshot: &UserAgentBackupSnapshot,
+        cold_start_boundary: CosBoundaryPolicy,
+        cold_start_replication_scope: ReplicationScope,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<u64> {
+        validate_sealed_replication_invariant(cold_start_boundary, cold_start_replication_scope)?;
         let jsonl = verify_backup_snapshot(snapshot, verifier)?;
-        let dir = self.user_agent_dir();
-        self.fs.create_dir_all(&dir).await?;
+        if snapshot.effective_cos_id() != self.cos_id.as_str() {
+            return Err(CoreError::InvalidState(format!(
+                "backup snapshot cos_id '{}' does not match target CoS '{}'",
+                snapshot.effective_cos_id(),
+                self.cos_id
+            )));
+        }
+        self.fs.create_dir_all(&self.base_dir).await?;
 
         match self.status().await? {
             Some(mut current) => {
                 if snapshot.session_id != current.session_id {
                     return Err(CoreError::InvalidState(format!(
-                        "backup snapshot session_id '{}' does not match local user-agent session '{}'",
-                        snapshot.session_id, current.session_id
+                        "backup snapshot session_id '{}' does not match local CoS '{}' session '{}'",
+                        snapshot.session_id, self.cos_id, current.session_id
                     )));
                 }
                 if snapshot.epoch < current.epoch {
                     return Err(CoreError::InvalidState(format!(
-                        "stale backup snapshot rejected: snapshot epoch {} < current epoch {}",
-                        snapshot.epoch, current.epoch
+                        "stale backup snapshot rejected for '{}': snapshot epoch {} < current epoch {}",
+                        self.cos_id, snapshot.epoch, current.epoch
                     )));
                 }
                 let active_home = match &current.placement {
@@ -1064,13 +1659,30 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
                     ));
                 };
                 let now_ms = self.clock.now_ms();
-                let record = UserAgentRecord {
+                let default_label = match &self.project {
+                    Some(slug) => format!("{slug} CoS"),
+                    None => "Chief of Staff".to_owned(),
+                };
+                let label = meta
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or(default_label);
+                let record = CosRecord {
+                    cos_id: self.cos_id.clone(),
+                    project: self.project.clone(),
+                    label,
+                    boundary: cold_start_boundary,
+                    replication_scope: cold_start_replication_scope,
+                    enabled: true,
                     session_id: snapshot.session_id.clone(),
                     placement: UserAgentPlacement::Pinned {
                         server_id: snapshot.home_peer.as_str().to_owned(),
                     },
                     epoch: snapshot.epoch,
-                    home_dir: dir,
+                    home_dir: self.base_dir.clone(),
                     model: meta.model.clone(),
                     created_at_ms: meta.created_at_ms,
                     updated_at_ms: now_ms,
@@ -1082,16 +1694,396 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         self.fs
             .write_bytes(&self.backup_session_path(), jsonl.as_bytes())
             .await?;
+        let backup_mem_path = self.backup_memory_path();
+        if let Some(ref md) = snapshot.memory_markdown {
+            self.fs.write_bytes(&backup_mem_path, md.as_bytes()).await?;
+        } else {
+            match self.fs.remove_file(&backup_mem_path).await {
+                Ok(()) | Err(CoreError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
         Ok(snapshot.epoch)
     }
 
-    async fn write_meta(&self, record: &UserAgentRecord) -> CoreResult<()> {
-        let json = serde_json::to_string_pretty(record)
-            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+    fn serialize_meta(&self, record: &CosRecord) -> CoreResult<String> {
+        // Persist full `CosRecord` for both Mesh CoS and Project CoS. Because `CosRecord` is a
+        // strict superset of `UserAgentRecord` (which has no `deny_unknown_fields`), legacy
+        // readers deserialize `user-agent/meta.json` losslessly while `enabled`, `label`,
+        // `boundary`, and `replication_scope` are never silently dropped (`PR-02`, `[D4]`).
+        serde_json::to_string_pretty(record).map_err(|err| CoreError::InvalidEntry(err.to_string()))
+    }
+
+    async fn write_meta(&self, record: &CosRecord) -> CoreResult<()> {
+        if record.label.trim().is_empty() {
+            return Err(CoreError::InvalidEntry(format!(
+                "CoS '{}' label must not be empty",
+                record.cos_id
+            )));
+        }
+        let json = self.serialize_meta(record)?;
         self.fs
             .write_bytes(&self.meta_path(), json.as_bytes())
             .await?;
         self.sync_scope_store(record).await
+    }
+}
+
+/// Deterministic registry enumerating and managing all Chief of Staff instances under `<home>`:
+/// Mesh CoS (`<home>/user-agent/`) plus every opt-in Project/Area CoS (`<home>/projects/<slug>/cos/`)
+/// (`PR-01`, `PR-02`, `PR-08`).
+pub struct CosRegistryStore<F: WorkspaceFs + ?Sized> {
+    home_dir: String,
+    fs: Arc<F>,
+    clock: Arc<dyn Clock>,
+    rng: Arc<dyn RngSource>,
+}
+
+impl<F: WorkspaceFs + ?Sized> Clone for CosRegistryStore<F> {
+    fn clone(&self) -> Self {
+        Self {
+            home_dir: self.home_dir.clone(),
+            fs: Arc::clone(&self.fs),
+            clock: Arc::clone(&self.clock),
+            rng: Arc::clone(&self.rng),
+        }
+    }
+}
+
+impl<F: WorkspaceFs + ?Sized> CosRegistryStore<F> {
+    pub fn new(
+        home_dir: impl Into<String>,
+        fs: Arc<F>,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn RngSource>,
+    ) -> Self {
+        Self {
+            home_dir: normalize_posix_path(&home_dir.into()),
+            fs,
+            clock,
+            rng,
+        }
+    }
+
+    pub fn home_dir(&self) -> &str {
+        &self.home_dir
+    }
+
+    /// Return the store for the Mesh CoS (`"user-agent"`).
+    pub fn mesh_cos(&self) -> CosInstanceStore<F> {
+        CosInstanceStore::mesh(
+            self.home_dir.clone(),
+            Arc::clone(&self.fs),
+            Arc::clone(&self.clock),
+            Arc::clone(&self.rng),
+        )
+    }
+
+    /// Return the store for a specific Project/Area CoS (`"cos.<slug>"`).
+    pub fn project_cos(&self, slug: &ProjectSlug) -> CoreResult<CosInstanceStore<F>> {
+        CosInstanceStore::for_project(
+            self.home_dir.clone(),
+            slug.clone(),
+            Arc::clone(&self.fs),
+            Arc::clone(&self.clock),
+            Arc::clone(&self.rng),
+        )
+    }
+
+    /// Resolve a [`ScopeId`] (`"user-agent"` or `"cos.<slug>"`) into its [`CosInstanceStore`],
+    /// failing closed on any other scope identifier (`PR-08`).
+    pub fn instance(&self, cos_id: &ScopeId) -> CoreResult<CosInstanceStore<F>> {
+        validate_cos_scope_id(cos_id)?;
+        if cos_id.as_str() == USER_AGENT_SCOPE_ID {
+            return Ok(self.mesh_cos());
+        }
+        let slug = parse_project_cos_scope_id(cos_id).ok_or_else(|| {
+            CoreError::InvalidEntry(format!("invalid project CoS scope_id '{cos_id}'"))
+        })?;
+        self.project_cos(&slug)
+    }
+
+    /// Look up one CoS record by `cos_id`.
+    pub async fn get(&self, cos_id: &ScopeId) -> CoreResult<Option<CosRecord>> {
+        self.instance(cos_id)?.status().await
+    }
+
+    /// List all persisted CoS instances in deterministic order: Mesh CoS (`"user-agent"`) first if
+    /// initialized, followed by Project/Area CoS records sorted by `ProjectSlug` (`PR-01`).
+    pub async fn list(&self) -> CoreResult<Vec<CosRecord>> {
+        let mut out = Vec::new();
+        if let Some(mesh) = self.mesh_cos().status().await? {
+            out.push(mesh);
+        }
+
+        let projects_root = join_posix_path(&self.home_dir, "projects");
+        if self.fs.exists(&projects_root).await? {
+            let entries = match self.fs.list_dir(&projects_root).await {
+                Ok(entries) => entries,
+                Err(CoreError::NotFound(_)) => Vec::new(),
+                Err(err) => return Err(err),
+            };
+            let mut by_slug: BTreeMap<ProjectSlug, CosRecord> = BTreeMap::new();
+            for entry in entries {
+                if validate_project_slug(&entry).is_err() {
+                    continue;
+                }
+                let slug = ProjectSlug(entry);
+                let store = self.project_cos(&slug)?;
+                if !self.fs.exists(&store.meta_path()).await?
+                    && !self.fs.exists(&store.pending_fence_path()).await?
+                {
+                    continue;
+                }
+                if let Some(record) = store.status().await? {
+                    by_slug.insert(slug, record);
+                }
+            }
+            out.extend(by_slug.into_values());
+        }
+
+        Ok(out)
+    }
+
+    /// Project all persisted CoS instances into lightweight [`CosSummary`] records.
+    pub async fn list_summaries(&self) -> CoreResult<Vec<CosSummary>> {
+        Ok(self.list().await?.iter().map(cos_to_summary).collect())
+    }
+
+    /// Enable (or losslessly re-enable) a Project/Area CoS for `project`, preserving any existing
+    /// `session.jsonl` and `memory/MEMORY.md` when re-enabling a previously disabled CoS (`PR-02`).
+    pub async fn enable_project_cos(
+        &self,
+        project: &ProjectRecord,
+        server_id: impl Into<String>,
+        model: ModelConfig,
+        boundary: CosBoundaryPolicy,
+        replication_scope: ReplicationScope,
+    ) -> CoreResult<CosRecord> {
+        let server_id = server_id.into();
+        validate_server_id(&server_id)?;
+        validate_sealed_replication_invariant(boundary, replication_scope)?;
+        if boundary == CosBoundaryPolicy::Sealed && project.inherit_global_mcp == Some(true) {
+            return Err(CoreError::InvalidEntry(format!(
+                "cannot enable Sealed CoS for project '{}' while project.inherit_global_mcp is true",
+                project.slug
+            )));
+        }
+        let store = self.project_cos(&project.slug)?;
+        if let Some(mut existing) = store.status().await? {
+            let existing_server = match &existing.placement {
+                UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+            };
+            if existing_server != server_id.as_str() {
+                return Err(CoreError::InvalidState(format!(
+                    "CoS '{}' is already pinned to '{existing_server}' (epoch {}); migrate with an epoch fence instead of re-enabling on '{server_id}'",
+                    existing.cos_id, existing.epoch
+                )));
+            }
+            existing.enabled = true;
+            existing.boundary = boundary;
+            existing.replication_scope = replication_scope;
+            existing.model = model;
+            existing.updated_at_ms = self.clock.now_ms();
+            store.write_meta(&existing).await?;
+            return Ok(existing);
+        }
+        let label = format!("{} CoS", project.title);
+        store
+            .init_pinned_cos(label, server_id, model, boundary, replication_scope)
+            .await
+    }
+
+    /// Disable a Project/Area CoS while preserving `session.jsonl` and `memory/MEMORY.md`
+    /// losslessly on disk (`PR-02`).
+    pub async fn disable_project_cos(&self, slug: &ProjectSlug) -> CoreResult<CosRecord> {
+        self.project_cos(slug)?.set_enabled(false).await
+    }
+}
+
+/// Zero-break wrapper over [`CosInstanceStore`] for the singleton Mesh User Agent
+/// (`<home>/user-agent/meta.json`, `PR-02`, ADR 0014).
+pub struct UserAgentStore<F: WorkspaceFs + ?Sized> {
+    inner: CosInstanceStore<F>,
+}
+
+/// Alias emphasizing orchestration semantics alongside persistence.
+pub type UserAgentManager<F = dyn WorkspaceFs> = UserAgentStore<F>;
+
+impl<F: WorkspaceFs + ?Sized> Clone for UserAgentStore<F> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
+    pub fn new(
+        home_dir: impl Into<String>,
+        fs: Arc<F>,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn RngSource>,
+    ) -> Self {
+        Self {
+            inner: CosInstanceStore::mesh(home_dir, fs, clock, rng),
+        }
+    }
+
+    pub fn as_cos_store(&self) -> &CosInstanceStore<F> {
+        &self.inner
+    }
+
+    pub fn user_agent_dir(&self) -> String {
+        self.inner.cos_dir().to_owned()
+    }
+
+    pub fn meta_path(&self) -> String {
+        self.inner.meta_path()
+    }
+
+    pub fn session_path(&self) -> String {
+        self.inner.session_path()
+    }
+
+    pub fn backup_session_path(&self) -> String {
+        self.inner.backup_session_path()
+    }
+
+    pub fn fence_path(&self) -> String {
+        self.inner.fence_path()
+    }
+
+    pub fn pending_fence_path(&self) -> String {
+        self.inner.pending_fence_path()
+    }
+
+    pub fn scope_store_path(&self) -> String {
+        self.inner.scope_store_path()
+    }
+
+    pub async fn status(&self) -> CoreResult<Option<UserAgentRecord>> {
+        Ok(self.inner.status().await?.map(|r| r.to_user_agent_record()))
+    }
+
+    pub async fn require_record(&self) -> CoreResult<UserAgentRecord> {
+        Ok(self.inner.require_record().await?.to_user_agent_record())
+    }
+
+    pub async fn init_pinned(
+        &self,
+        server_id: impl Into<String>,
+        model: ModelConfig,
+    ) -> CoreResult<UserAgentRecord> {
+        let rec = self
+            .inner
+            .init_pinned_cos(
+                "Persistent User Agent",
+                server_id,
+                model,
+                CosBoundaryPolicy::Standard,
+                ReplicationScope::MeshWide,
+            )
+            .await?;
+        Ok(rec.to_user_agent_record())
+    }
+
+    pub async fn assert_epoch(&self, expected_epoch: u64) -> CoreResult<UserAgentRecord> {
+        Ok(self
+            .inner
+            .assert_epoch(expected_epoch)
+            .await?
+            .to_user_agent_record())
+    }
+
+    pub async fn write_fenced_epoch_transition(
+        &self,
+        expected_epoch: u64,
+        next: UserAgentRecord,
+    ) -> CoreResult<UserAgentRecord> {
+        let current = self.inner.assert_epoch(expected_epoch).await?;
+        let merged = CosRecord {
+            session_id: next.session_id,
+            placement: next.placement,
+            epoch: next.epoch,
+            home_dir: next.home_dir,
+            model: next.model,
+            created_at_ms: next.created_at_ms,
+            updated_at_ms: next.updated_at_ms,
+            ..current
+        };
+        let rec = self
+            .inner
+            .write_fenced_epoch_transition(expected_epoch, merged)
+            .await?;
+        Ok(rec.to_user_agent_record())
+    }
+
+    pub async fn migrate_home(
+        &self,
+        expected_epoch: u64,
+        new_server_id: impl Into<String>,
+    ) -> CoreResult<UserAgentRecord> {
+        let rec = self
+            .inner
+            .migrate_home(expected_epoch, new_server_id)
+            .await?;
+        Ok(rec.to_user_agent_record())
+    }
+
+    pub async fn load_session_tree(&self) -> CoreResult<SessionTree> {
+        self.inner.load_session_tree().await
+    }
+
+    pub async fn append_entry_fenced(
+        &self,
+        expected_epoch: u64,
+        entry: SessionEntry,
+    ) -> CoreResult<UserAgentRecord> {
+        let rec = self
+            .inner
+            .append_entry_fenced(expected_epoch, entry)
+            .await?;
+        Ok(rec.to_user_agent_record())
+    }
+
+    pub async fn apply_epoch_fence(
+        &mut self,
+        notice: &EpochFenceNotice,
+        local_peer: Option<&str>,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<UserAgentRecord> {
+        let rec = self
+            .inner
+            .apply_epoch_fence(notice, local_peer, verifier)
+            .await?;
+        Ok(rec.to_user_agent_record())
+    }
+
+    pub async fn apply_epoch_fence_with_allowlist(
+        &mut self,
+        notice: &EpochFenceNotice,
+        local_peer: Option<&str>,
+        allowed_issuers: Option<&BTreeSet<String>>,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<UserAgentRecord> {
+        let rec = self
+            .inner
+            .apply_epoch_fence_with_allowlist(notice, local_peer, allowed_issuers, verifier)
+            .await?;
+        Ok(rec.to_user_agent_record())
+    }
+
+    pub async fn assert_active_home_writer(&self, local_server_id: &str) -> CoreResult<()> {
+        self.inner.assert_active_home_writer(local_server_id).await
+    }
+
+    pub async fn apply_backup_snapshot(
+        &mut self,
+        snapshot: &UserAgentBackupSnapshot,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<u64> {
+        self.inner.apply_backup_snapshot(snapshot, verifier).await
     }
 }
 
@@ -1201,10 +2193,25 @@ mod tests {
             Ok(())
         }
         async fn exists(&self, path: &str) -> CoreResult<bool> {
-            Ok(self.files.lock().unwrap().contains_key(path))
+            let norm = normalize_posix_path(path);
+            let prefix = format!("{norm}/");
+            let guard = self.files.lock().unwrap();
+            Ok(guard.contains_key(&norm) || guard.keys().any(|k| k.starts_with(&prefix)))
         }
-        async fn list_dir(&self, _path: &str) -> CoreResult<Vec<String>> {
-            Ok(Vec::new())
+        async fn list_dir(&self, path: &str) -> CoreResult<Vec<String>> {
+            let norm = normalize_posix_path(path);
+            let prefix = format!("{norm}/");
+            let guard = self.files.lock().unwrap();
+            let mut names = BTreeSet::new();
+            for key in guard.keys() {
+                if let Some(rest) = key.strip_prefix(&prefix)
+                    && let Some(first) = rest.split('/').next()
+                    && !first.is_empty()
+                {
+                    names.insert(first.to_owned());
+                }
+            }
+            Ok(names.into_iter().collect())
         }
         async fn create_dir_all(&self, _path: &str) -> CoreResult<()> {
             Ok(())
@@ -1460,6 +2467,8 @@ mod tests {
                 epoch: 2,
                 notice: fence_2.clone(),
                 promoted_session_jsonl: Some(backup_jsonl.clone()),
+                promoted_memory_markdown: None,
+                clear_memory_on_promote: false,
             };
             fs.write_bytes(
                 &store.pending_fence_path(),
@@ -1517,6 +2526,8 @@ mod tests {
                 epoch: 2,
                 notice: fence_2.clone(),
                 promoted_session_jsonl: Some(backup_jsonl.clone()),
+                promoted_memory_markdown: None,
+                clear_memory_on_promote: false,
             };
             fs.write_bytes(
                 &store.pending_fence_path(),
@@ -1579,13 +2590,17 @@ mod tests {
             slug: epsilon_proto::ProjectSlug::parse("zeta-service").unwrap(),
             title: "Zeta".to_owned(),
             repo_path: "/srv/zeta".to_owned(),
+            kind: ProjectKind::Repo,
+            area_uuid: None,
             canonical_git_remote: None,
             default_model: Some(ModelConfig::new("gpt-5")),
             token_budget: None,
             mcp_config_path: None,
+            inherit_global_mcp: None,
             skills_paths: Vec::new(),
             reflection_policy: Default::default(),
             direnv_mode: None,
+            cos: None,
             created_at_ms: 1,
             updated_at_ms: 1,
         };
@@ -1593,13 +2608,17 @@ mod tests {
             slug: epsilon_proto::ProjectSlug::parse("alpha-core").unwrap(),
             title: "Alpha".to_owned(),
             repo_path: "/srv/alpha".to_owned(),
+            kind: ProjectKind::Repo,
+            area_uuid: None,
             canonical_git_remote: None,
             default_model: None,
             token_budget: None,
             mcp_config_path: None,
+            inherit_global_mcp: None,
             skills_paths: Vec::new(),
             reflection_policy: Default::default(),
             direnv_mode: None,
+            cos: None,
             created_at_ms: 2,
             updated_at_ms: 2,
         };
@@ -1620,5 +2639,652 @@ mod tests {
             .find("`zeta-service` — `/srv/zeta` (default model: `gpt-5`)")
             .expect("zeta listed");
         assert!(idx_alpha < idx_zeta);
+    }
+
+    #[test]
+    fn cos_system_prompt_excludes_sealed_projects_isolates_project_cos_and_injects_memory_and_owner_context()
+     {
+        let fs = Arc::new(FaultInjectingFs::default());
+        let registry = CosRegistryStore::new(
+            "/home/sim/.epsilon",
+            fs.clone(),
+            Arc::new(TestClock(std::sync::atomic::AtomicU64::new(1_000))),
+            Arc::new(TestRng(std::sync::atomic::AtomicU64::new(100))),
+        );
+
+        let proj_standard = ProjectRecord {
+            slug: ProjectSlug::parse("lovable").unwrap(),
+            title: "Lovable".to_owned(),
+            repo_path: "/srv/lovable".to_owned(),
+            kind: ProjectKind::Repo,
+            area_uuid: None,
+            canonical_git_remote: None,
+            default_model: Some(ModelConfig::new("gemini-4-neon")),
+            token_budget: None,
+            mcp_config_path: None,
+            inherit_global_mcp: Some(true),
+            skills_paths: Vec::new(),
+            reflection_policy: Default::default(),
+            direnv_mode: None,
+            cos: Some(epsilon_proto::ProjectCosConfig {
+                enabled: true,
+                boundary: CosBoundaryPolicy::Standard,
+                replication_scope: ReplicationScope::MeshWide,
+                pinned_node: Some(PeerId::from("orcrist")),
+                model: None,
+                schedule_model: None,
+            }),
+            created_at_ms: 10,
+            updated_at_ms: 10,
+        };
+        let proj_sealed = ProjectRecord {
+            slug: ProjectSlug::parse("finances").unwrap(),
+            title: "Secret Finances".to_owned(),
+            repo_path: "/home/sim/.epsilon/projects/finances/workspace".to_owned(),
+            kind: ProjectKind::Area,
+            area_uuid: Some("11111111-2222-4333-8444-555555555555".to_owned()),
+            canonical_git_remote: None,
+            default_model: None,
+            token_budget: None,
+            mcp_config_path: None,
+            inherit_global_mcp: Some(false),
+            skills_paths: Vec::new(),
+            reflection_policy: Default::default(),
+            direnv_mode: None,
+            cos: Some(epsilon_proto::ProjectCosConfig {
+                enabled: true,
+                boundary: CosBoundaryPolicy::Sealed,
+                replication_scope: ReplicationScope::OwnerDevicesOnly,
+                pinned_node: Some(PeerId::from("local")),
+                model: None,
+                schedule_model: None,
+            }),
+            created_at_ms: 20,
+            updated_at_ms: 20,
+        };
+
+        futures::executor::block_on(async {
+            let mesh_store = registry.mesh_cos();
+            mesh_store
+                .init_pinned_cos(
+                    "Chief of Staff",
+                    "local",
+                    ModelConfig::new("gemini-4-neon"),
+                    CosBoundaryPolicy::Standard,
+                    ReplicationScope::MeshWide,
+                )
+                .await
+                .expect("init mesh cos");
+            fs.write_bytes(
+                &mesh_store.memory_path(),
+                b"- Mesh CoS priority: keep builds green",
+            )
+            .await
+            .unwrap();
+            let oversized_owner_ctx = format!("Timezone: Europe/Stockholm\n{}", "A".repeat(4096));
+            fs.write_bytes(
+                "/home/sim/.epsilon/owner-context.md",
+                oversized_owner_ctx.as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            let all_projects = vec![proj_standard.clone(), proj_sealed.clone()];
+            let mesh_prompt = mesh_store
+                .build_live_system_prompt(&all_projects)
+                .await
+                .expect("mesh prompt");
+            assert!(mesh_prompt.contains("`lovable`"));
+            assert!(mesh_prompt.contains("Project CoS: `cos.lovable`"));
+            assert!(
+                !mesh_prompt.contains("finances") && !mesh_prompt.contains("Secret Finances"),
+                "Sealed project must NEVER appear in Mesh CoS system prompt"
+            );
+            assert!(mesh_prompt.contains("Mesh CoS priority: keep builds green"));
+            assert!(mesh_prompt.contains("Timezone: Europe/Stockholm"));
+            assert!(mesh_prompt.contains("owner-context.md truncated at 2048 bytes"));
+
+            // When ALL registered projects are Sealed, Mesh CoS sees 0 projects (never leaks count).
+            let sealed_only_prompt = mesh_store
+                .build_live_system_prompt(std::slice::from_ref(&proj_sealed))
+                .await
+                .expect("sealed-only mesh prompt");
+            assert!(sealed_only_prompt.contains("Registered projects: **0**"));
+            assert!(!sealed_only_prompt.contains("finances"));
+
+            // Project CoS gets ONLY its own project metadata + builtin:project-cos + its own MEMORY.md.
+            registry
+                .enable_project_cos(
+                    &proj_standard,
+                    "orcrist",
+                    ModelConfig::new("gemini-4-neon"),
+                    CosBoundaryPolicy::Standard,
+                    ReplicationScope::MeshWide,
+                )
+                .await
+                .expect("enable lovable cos");
+            let lovable_store = registry.project_cos(&proj_standard.slug).unwrap();
+            fs.write_bytes(
+                &lovable_store.memory_path(),
+                b"- Lovable CoS note: SuperFS Phase A1 complete",
+            )
+            .await
+            .unwrap();
+            let lovable_prompt = lovable_store
+                .build_live_system_prompt(&all_projects)
+                .await
+                .expect("lovable prompt");
+            assert!(lovable_prompt.contains("cos/lovable"));
+            assert!(lovable_prompt.contains("# Project / Area Chief of Staff Meta-Agent"));
+            assert!(lovable_prompt.contains("Lovable CoS note: SuperFS Phase A1 complete"));
+            assert!(lovable_prompt.contains("Timezone: Europe/Stockholm"));
+            assert!(
+                !lovable_prompt.contains("finances")
+                    && !lovable_prompt.contains("Mesh CoS priority"),
+                "Project CoS must never receive sibling projects or Mesh CoS memory"
+            );
+        });
+    }
+
+    #[test]
+    fn cos_registry_v2_fence_backup_memory_migration_anti_replay_and_crash_recovery() {
+        let fs_a = Arc::new(FaultInjectingFs::default());
+        let fs_b = Arc::new(FaultInjectingFs::default());
+        let peer_a = "a".repeat(64);
+        let peer_b = "b".repeat(64);
+        let signer_a = TestSigner(peer_a.clone());
+
+        let reg_a = CosRegistryStore::new(
+            "/home/a/.epsilon",
+            fs_a.clone(),
+            Arc::new(TestClock(std::sync::atomic::AtomicU64::new(1_000))),
+            Arc::new(TestRng(std::sync::atomic::AtomicU64::new(10))),
+        );
+        let reg_b = CosRegistryStore::new(
+            "/home/b/.epsilon",
+            fs_b.clone(),
+            Arc::new(TestClock(std::sync::atomic::AtomicU64::new(2_000))),
+            Arc::new(TestRng(std::sync::atomic::AtomicU64::new(20))),
+        );
+
+        let proj_alpha = ProjectRecord {
+            slug: ProjectSlug::parse("alpha").unwrap(),
+            title: "Alpha".to_owned(),
+            repo_path: "/srv/alpha".to_owned(),
+            kind: ProjectKind::Repo,
+            area_uuid: None,
+            canonical_git_remote: None,
+            default_model: None,
+            token_budget: None,
+            mcp_config_path: None,
+            inherit_global_mcp: Some(true),
+            skills_paths: Vec::new(),
+            reflection_policy: Default::default(),
+            direnv_mode: None,
+            cos: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        let proj_beta = ProjectRecord {
+            slug: ProjectSlug::parse("beta").unwrap(),
+            title: "Beta".to_owned(),
+            repo_path: "/srv/beta".to_owned(),
+            kind: ProjectKind::Repo,
+            area_uuid: None,
+            canonical_git_remote: None,
+            default_model: None,
+            token_budget: None,
+            mcp_config_path: None,
+            inherit_global_mcp: Some(true),
+            skills_paths: Vec::new(),
+            reflection_policy: Default::default(),
+            direnv_mode: None,
+            cos: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+
+        futures::executor::block_on(async {
+            // Enable Mesh CoS + beta + alpha on A; verify deterministic list order (Mesh first, then sorted slug).
+            reg_a
+                .mesh_cos()
+                .init_pinned_cos(
+                    "Chief of Staff",
+                    peer_a.clone(),
+                    ModelConfig::new("gpt-5"),
+                    CosBoundaryPolicy::Standard,
+                    ReplicationScope::MeshWide,
+                )
+                .await
+                .unwrap();
+            let rec_beta = reg_a
+                .enable_project_cos(
+                    &proj_beta,
+                    peer_a.clone(),
+                    ModelConfig::new("gpt-5"),
+                    CosBoundaryPolicy::Standard,
+                    ReplicationScope::MeshWide,
+                )
+                .await
+                .unwrap();
+            let rec_alpha = reg_a
+                .enable_project_cos(
+                    &proj_alpha,
+                    peer_a.clone(),
+                    ModelConfig::new("gpt-5"),
+                    CosBoundaryPolicy::Standard,
+                    ReplicationScope::MeshWide,
+                )
+                .await
+                .unwrap();
+
+            let listed = reg_a.list().await.unwrap();
+            let listed_ids: Vec<&str> = listed.iter().map(|r| r.cos_id.as_str()).collect();
+            assert_eq!(listed_ids, vec!["user-agent", "cos.alpha", "cos.beta"]);
+            assert_eq!(reg_a.list_summaries().await.unwrap().len(), 3);
+
+            // Write durable MEMORY.md for cos.alpha and verify disable/re-enable preserves it losslessly.
+            let alpha_a = reg_a.project_cos(&proj_alpha.slug).unwrap();
+            let memory_content = "# Alpha Durable Memory\n- Ship v2 backup with MEMORY.md\n";
+            fs_a.write_bytes(&alpha_a.memory_path(), memory_content.as_bytes())
+                .await
+                .unwrap();
+            let disabled = reg_a.disable_project_cos(&proj_alpha.slug).await.unwrap();
+            assert!(!disabled.enabled);
+            assert_eq!(
+                alpha_a.read_raw_memory_markdown().await.unwrap().as_deref(),
+                Some(memory_content)
+            );
+            let reenabled = reg_a
+                .enable_project_cos(
+                    &proj_alpha,
+                    peer_a.clone(),
+                    ModelConfig::new("gpt-5"),
+                    CosBoundaryPolicy::Standard,
+                    ReplicationScope::MeshWide,
+                )
+                .await
+                .unwrap();
+            assert!(reenabled.enabled);
+            assert_eq!(reenabled.session_id, rec_alpha.session_id);
+
+            // Export v2 backup snapshot containing BOTH session.jsonl and memory/MEMORY.md.
+            let snap = alpha_a
+                .export_backup_snapshot(PeerId::from(peer_a.clone()), &signer_a)
+                .await
+                .expect("export v2 snapshot");
+            assert_eq!(snap.cos_id, Some(ScopeId::from("cos.alpha")));
+            assert_eq!(snap.memory_markdown.as_deref(), Some(memory_content));
+            assert!(snap.memory_sha256_hex.is_some());
+
+            // Tampering memory_markdown or stripping digest fails verification fail-closed.
+            let mut tampered_mem = snap.clone();
+            tampered_mem.memory_markdown = Some("TAMPERED".to_owned());
+            assert!(verify_backup_snapshot(&tampered_mem, &TestVerifier).is_err());
+            let mut stripped_digest = snap.clone();
+            stripped_digest.memory_sha256_hex = None;
+            assert!(verify_backup_snapshot(&stripped_digest, &TestVerifier).is_err());
+
+            // Cross-CoS anti-replay: snapshot for cos.alpha MUST be rejected on cos.beta and Mesh CoS!
+            let mut beta_b = reg_b.project_cos(&proj_beta.slug).unwrap();
+            assert!(
+                beta_b
+                    .apply_backup_snapshot(&snap, &TestVerifier)
+                    .await
+                    .is_err()
+            );
+            let mut mesh_b = reg_b.mesh_cos();
+            assert!(
+                mesh_b
+                    .apply_backup_snapshot(&snap, &TestVerifier)
+                    .await
+                    .is_err()
+            );
+
+            // Standby B applies cos.alpha backup snapshot cleanly (stages backup.jsonl + backup-memory.md).
+            let mut alpha_b = reg_b.project_cos(&proj_alpha.slug).unwrap();
+            alpha_b
+                .apply_backup_snapshot(&snap, &TestVerifier)
+                .await
+                .expect("standby B applies v2 snapshot");
+
+            // Sign v2 EpochFenceNotice for cos.alpha -> peer_b at epoch 2.
+            let fence_alpha = sign_cos_epoch_fence(
+                ScopeId::from("cos.alpha"),
+                rec_alpha.session_id.clone(),
+                PeerId::from(peer_b.clone()),
+                2,
+                1,
+                2_500,
+                &signer_a,
+            )
+            .expect("sign v2 fence");
+            assert_eq!(fence_alpha.cos_id, Some(ScopeId::from("cos.alpha")));
+
+            // Cross-CoS fence replay MUST fail closed on cos.beta and on Mesh CoS!
+            let mut beta_a = reg_a.project_cos(&proj_beta.slug).unwrap();
+            assert!(
+                beta_a
+                    .apply_epoch_fence(&fence_alpha, Some(&peer_b), &TestVerifier)
+                    .await
+                    .is_err()
+            );
+            let v1_mesh_fence = sign_epoch_fence(
+                rec_beta.session_id.clone(),
+                PeerId::from(peer_b.clone()),
+                2,
+                1,
+                2_500,
+                &signer_a,
+            )
+            .unwrap();
+            assert!(
+                beta_a
+                    .apply_epoch_fence(&v1_mesh_fence, Some(&peer_b), &TestVerifier)
+                    .await
+                    .is_err(),
+                "v1 Mesh fence MUST NOT apply to Project CoS"
+            );
+
+            // Crash-recovery test on Standby B: fail MEMORY.md write AFTER meta.json commits!
+            fs_b.fail_next_write_ending_with("MEMORY.md");
+            alpha_b
+                .apply_epoch_fence(&fence_alpha, Some(&peer_b), &TestVerifier)
+                .await
+                .expect_err("injected MEMORY.md crash");
+            assert!(fs_b.exists(&alpha_b.pending_fence_path()).await.unwrap());
+
+            // Next status() reconciles fence-pending.json and promotes BOTH session.jsonl and MEMORY.md!
+            let recovered = alpha_b
+                .status()
+                .await
+                .expect("reconcile status")
+                .expect("present");
+            assert_eq!(recovered.epoch, 2);
+            assert!(!fs_b.exists(&alpha_b.pending_fence_path()).await.unwrap());
+            assert!(fs_b.exists(&alpha_b.fence_path()).await.unwrap());
+            assert_eq!(
+                alpha_b.read_raw_memory_markdown().await.unwrap().as_deref(),
+                Some(memory_content),
+                "MEMORY.md must be promoted losslessly after post-commit crash recovery"
+            );
+            assert_eq!(
+                alpha_b
+                    .load_session_tree()
+                    .await
+                    .expect("promoted session tree")
+                    .root_meta()
+                    .expect("root meta")
+                    .session_id,
+                rec_alpha.session_id
+            );
+
+            // Sealed CoS with MeshWide rejected fail-closed in registry.
+            assert!(
+                reg_a
+                    .enable_project_cos(
+                        &proj_beta,
+                        peer_a.clone(),
+                        ModelConfig::new("gpt-5"),
+                        CosBoundaryPolicy::Sealed,
+                        ReplicationScope::MeshWide,
+                    )
+                    .await
+                    .is_err()
+            );
+
+            // Sealed CoS rejected fail-closed when project.inherit_global_mcp == Some(true).
+            assert!(
+                reg_a
+                    .enable_project_cos(
+                        &proj_beta,
+                        peer_a.clone(),
+                        ModelConfig::new("gpt-5"),
+                        CosBoundaryPolicy::Sealed,
+                        ReplicationScope::OwnerDevicesOnly,
+                    )
+                    .await
+                    .is_err(),
+                "Sealed CoS must fail closed when project.inherit_global_mcp == Some(true)"
+            );
+
+            // Re-enabling an existing CoS with a mismatched server_id fails closed instead of silently ignoring it.
+            assert!(
+                reg_a
+                    .enable_project_cos(
+                        &proj_alpha,
+                        peer_b.clone(),
+                        ModelConfig::new("gpt-5"),
+                        CosBoundaryPolicy::Standard,
+                        ReplicationScope::MeshWide,
+                    )
+                    .await
+                    .is_err(),
+                "re-enable with mismatched server_id must fail closed"
+            );
+
+            // Cold-start `apply_backup_snapshot` on a Project CoS defaults fail-closed to Sealed + OwnerDevicesOnly.
+            assert_eq!(recovered.boundary, CosBoundaryPolicy::Sealed);
+            assert_eq!(
+                recovered.replication_scope,
+                ReplicationScope::OwnerDevicesOnly
+            );
+
+            // Mesh CoS `set_enabled(false)` persists honestly across reload AND remains PR-02 compatible with UserAgentRecord.
+            let mesh_a = reg_a.mesh_cos();
+            let mesh_disabled = mesh_a.set_enabled(false).await.unwrap();
+            assert!(!mesh_disabled.enabled);
+            let mesh_reloaded = mesh_a.status().await.unwrap().unwrap();
+            assert!(!mesh_reloaded.enabled);
+            let mesh_raw = fs_a.read_to_string(&mesh_a.meta_path()).await.unwrap();
+            let legacy_ua: UserAgentRecord =
+                serde_json::from_str(&mesh_raw).expect("PR-02 legacy UserAgentRecord decode");
+            assert_eq!(legacy_ua.session_id, mesh_reloaded.session_id);
+
+            // Crash-recovery of ScopeStore sync: fail `scopes/store.json` write AFTER `fence.json` writes,
+            // verify `fence-pending.json` remains and next `status()` reconciles ScopeStore to the new epoch!
+            let signer_b = TestSigner(peer_b.clone());
+            let fence_3 = sign_cos_epoch_fence(
+                ScopeId::from("cos.alpha"),
+                rec_alpha.session_id.clone(),
+                PeerId::from(peer_a.clone()),
+                3,
+                2,
+                3_500,
+                &signer_b,
+            )
+            .unwrap();
+            // Ping-pong migration back to A after deleting MEMORY.md on B: stale MEMORY.md on A MUST be cleared!
+            fs_b.remove_file(&alpha_b.memory_path()).await.unwrap();
+            let snap_b_no_mem = alpha_b
+                .export_backup_snapshot(PeerId::from(peer_b.clone()), &signer_b)
+                .await
+                .unwrap();
+            assert!(snap_b_no_mem.memory_markdown.is_none());
+
+            let mut alpha_a_mut = reg_a.project_cos(&proj_alpha.slug).unwrap();
+            // First advance A's fence to epoch 2 (so A knows B is active home at epoch 2), then apply B's no-mem backup!
+            alpha_a_mut
+                .apply_epoch_fence(&fence_alpha, Some(&peer_a), &TestVerifier)
+                .await
+                .unwrap();
+            alpha_a_mut
+                .apply_backup_snapshot_with_policy(
+                    &snap_b_no_mem,
+                    CosBoundaryPolicy::Standard,
+                    ReplicationScope::MeshWide,
+                    &TestVerifier,
+                )
+                .await
+                .unwrap();
+
+            // Inject write failure on `store.json` during A's takeover at epoch 3.
+            fs_a.fail_next_write_ending_with("store.json");
+            let mut allow_b = BTreeSet::new();
+            allow_b.insert(peer_b.clone());
+            alpha_a_mut
+                .apply_epoch_fence_with_allowlist(
+                    &fence_3,
+                    Some(&peer_a),
+                    Some(&allow_b),
+                    &TestVerifier,
+                )
+                .await
+                .expect_err("injected ScopeStore write failure");
+            assert!(
+                fs_a.exists(&alpha_a_mut.pending_fence_path())
+                    .await
+                    .unwrap(),
+                "fence-pending.json must remain until ScopeStore sync succeeds"
+            );
+            let reconciled_a = alpha_a_mut.status().await.unwrap().unwrap();
+            assert_eq!(reconciled_a.epoch, 3);
+            assert!(
+                !fs_a
+                    .exists(&alpha_a_mut.pending_fence_path())
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                alpha_a_mut.read_raw_memory_markdown().await.unwrap(),
+                None,
+                "stale epoch-1 MEMORY.md on A must be cleared when ping-pong backup has no MEMORY.md"
+            );
+            let synced_scopes = ScopeStore::load(fs_a.as_ref(), &alpha_a_mut.scope_store_path())
+                .await
+                .unwrap();
+            assert_eq!(
+                synced_scopes.get_agent("cos/alpha").and_then(|a| a.epoch),
+                Some(3),
+                "reconcile_pending_fence must sync ScopeStore to epoch 3"
+            );
+
+            // sign_cos_backup_snapshot(Some("user-agent"), ..., None, ...) normalizes to exact v1 wire/bytes.
+            let mesh_tree = mesh_a.load_session_tree().await.unwrap();
+            let mesh_entries: Vec<SessionEntry> = mesh_tree
+                .entry_ids()
+                .iter()
+                .filter_map(|id| mesh_tree.get(id).cloned())
+                .collect();
+            let mesh_v1_snap = sign_cos_backup_snapshot(
+                Some(ScopeId::from(USER_AGENT_SCOPE_ID)),
+                mesh_reloaded.session_id.clone(),
+                PeerId::from(peer_a.clone()),
+                1,
+                mesh_entries,
+                None,
+                4_000,
+                &signer_a,
+            )
+            .unwrap();
+            assert_eq!(mesh_v1_snap.cos_id, None);
+            assert!(
+                mesh_v1_snap
+                    .canonical_bytes()
+                    .starts_with(b"epsilon.user_agent.backup_snapshot.v1\0")
+            );
+            verify_backup_snapshot(&mesh_v1_snap, &TestVerifier).unwrap();
+
+            // Tampered Mesh CoS meta.json with corrupt CosRecord field MUST fail closed (no silent legacy fallback).
+            let tampered_meta = serde_json::json!({
+                "cos_id": "user-agent",
+                "label": "Chief of Staff",
+                "boundary": "bogus_policy",
+                "session_id": mesh_reloaded.session_id,
+                "placement": { "kind": "pinned", "server_id": peer_a },
+                "epoch": 1,
+                "home_dir": mesh_a.cos_dir(),
+                "model": ModelConfig::new("gpt-5"),
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            });
+            fs_a.write_bytes(
+                &mesh_a.meta_path(),
+                serde_json::to_string(&tampered_meta).unwrap().as_bytes(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                mesh_a.status().await.is_err(),
+                "corrupt CosRecord field in Mesh CoS meta.json must fail closed without falling back to UserAgentRecord"
+            );
+
+            // Cold-start standby receiving a backup snapshot with whitespace-only title falls back cleanly to default label.
+            let fs_cold = Arc::new(FaultInjectingFs::default());
+            let mut cold_gamma = CosInstanceStore::for_project(
+                "/home/cold/.epsilon",
+                ProjectSlug::parse("gamma").unwrap(),
+                fs_cold.clone(),
+                Arc::new(TestClock(std::sync::atomic::AtomicU64::new(5_000))),
+                Arc::new(TestRng(std::sync::atomic::AtomicU64::new(50))),
+            )
+            .unwrap();
+            let blank_title_entry = SessionEntry {
+                id: EntryId::from("ent-gamma-root"),
+                parent_id: None,
+                ts_ms: 5_000,
+                kind: EntryKind::SessionMeta(SessionMeta {
+                    session_id: SessionId::from("cos-sess-gamma"),
+                    project_key: "gamma".to_owned(),
+                    workspace_path: "/home/a/.epsilon/projects/gamma/cos".to_owned(),
+                    title: Some("   ".to_owned()),
+                    model: ModelConfig::new("gpt-5"),
+                    created_at_ms: 5_000,
+                    head_id: Some(EntryId::from("ent-gamma-root")),
+                    swarm_id: None,
+                    agent_name: Some("cos/gamma".to_owned()),
+                    is_reflector: false,
+                    direnv_mode: None,
+                }),
+                idempotency_key: None,
+            };
+            let blank_snap = sign_cos_backup_snapshot(
+                Some(ScopeId::from("cos.gamma")),
+                SessionId::from("cos-sess-gamma"),
+                PeerId::from(peer_a.clone()),
+                1,
+                vec![blank_title_entry],
+                None,
+                5_001,
+                &signer_a,
+            )
+            .unwrap();
+            cold_gamma
+                .apply_backup_snapshot(&blank_snap, &TestVerifier)
+                .await
+                .expect("whitespace-only title falls back cleanly without poisoning meta.json");
+            let cold_rec = cold_gamma.status().await.unwrap().unwrap();
+            assert_eq!(cold_rec.label, "gamma CoS");
+
+            // UserAgentStore::write_fenced_epoch_transition preserves CosRecord-only fields (`enabled`, `label`).
+            let fs_ua = Arc::new(FaultInjectingFs::default());
+            let ua_store = UserAgentStore::new(
+                "/home/ua/.epsilon",
+                fs_ua,
+                Arc::new(TestClock(std::sync::atomic::AtomicU64::new(6_000))),
+                Arc::new(TestRng(std::sync::atomic::AtomicU64::new(60))),
+            );
+            let ua_rec = ua_store
+                .init_pinned(peer_a.clone(), ModelConfig::new("gpt-5"))
+                .await
+                .unwrap();
+            ua_store.as_cos_store().set_enabled(false).await.unwrap();
+            let next_ua = UserAgentRecord {
+                epoch: 2,
+                placement: UserAgentPlacement::Pinned {
+                    server_id: peer_b.clone(),
+                },
+                updated_at_ms: 6_500,
+                ..ua_rec
+            };
+            ua_store
+                .write_fenced_epoch_transition(1, next_ua)
+                .await
+                .unwrap();
+            let preserved = ua_store.as_cos_store().status().await.unwrap().unwrap();
+            assert_eq!(preserved.epoch, 2);
+            assert!(!preserved.enabled);
+            assert_eq!(preserved.label, "Persistent User Agent");
+        });
     }
 }

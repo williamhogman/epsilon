@@ -3784,13 +3784,17 @@ mod tests {
                 slug: proj_slug.clone(),
                 title: "Durable Unit".to_owned(),
                 repo_path: repo_dir.to_string_lossy().into_owned(),
+                kind: epsilon_proto::ProjectKind::Repo,
+                area_uuid: None,
                 canonical_git_remote: None,
                 default_model: None,
                 token_budget: None,
                 mcp_config_path: None,
+                inherit_global_mcp: None,
                 skills_paths: Vec::new(),
                 reflection_policy: Some(ReflectionPolicy::OnAnomaly),
                 direnv_mode: None,
+                cos: None,
             })
             .await
             .expect("create project");

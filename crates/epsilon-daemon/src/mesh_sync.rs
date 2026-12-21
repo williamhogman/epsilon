@@ -1335,6 +1335,7 @@ impl DaemonState {
                 slug: p.slug,
                 title: p.title,
                 canonical_git_remote: p.canonical_git_remote,
+                area_uuid: p.area_uuid,
             })
             .collect())
     }
