@@ -1606,26 +1606,27 @@ impl DaemonState {
         let wakeup_guard = (!is_self_stop).then(|| self.begin_session_wakeup(&owner_sid));
 
         struct ExternalKillAckGuard<'a> {
-            state: &'a DaemonState,
+            pending_guard: Option<crate::os_seams::PendingTaskExitGuard>,
+            drain_notify: &'a tokio::sync::Notify,
         }
         impl Drop for ExternalKillAckGuard<'_> {
             fn drop(&mut self) {
-                if let Some(os_runner) = &self.state.os_process {
-                    os_runner.ack_task_exit_handled();
-                }
-                self.state.drain_notify.notify_waiters();
+                drop(self.pending_guard.take());
+                self.drain_notify.notify_waiters();
             }
         }
 
         let (updated_opt, transitioned_to_killed, ack_guard) =
             if let Some(os_runner) = &self.os_process {
                 let reserve_exit_delivery = !is_self_stop;
-                let (updated, transitioned) = os_runner
+                let (updated, transitioned, pending_guard) = os_runner
                     .kill_task_with_outcome(&params.task_id, reserve_exit_delivery)
                     .await
                     .map_err(map_core_err)?;
-                let guard = (reserve_exit_delivery && transitioned)
-                    .then_some(ExternalKillAckGuard { state: self });
+                let guard = pending_guard.map(|pg| ExternalKillAckGuard {
+                    pending_guard: Some(pg),
+                    drain_notify: &self.drain_notify,
+                });
                 (Some(updated), transitioned, guard)
             } else {
                 self.process

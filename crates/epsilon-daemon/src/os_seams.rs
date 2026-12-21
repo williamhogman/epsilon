@@ -1089,6 +1089,22 @@ pub struct OsProcessRunner {
     watchdog: Option<Arc<crate::liveness::ProcessWatchdogRegistry>>,
 }
 
+/// RAII reservation guard for a single pending task exit delivery (`pending_exit_deliveries`).
+///
+/// Created synchronously inside [`OsProcessRunner::kill_task_with_outcome`] the instant
+/// `pending_exit_deliveries` is incremented, so dropping or aborting the future mid-await can
+/// never leak the counter or wedge `daemon.drain`.
+#[derive(Debug)]
+pub struct PendingTaskExitGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for PendingTaskExitGuard {
+    fn drop(&mut self) {
+        decrement_pending_exit_deliveries(&self.counter);
+    }
+}
+
 struct SpawnedBashChild {
     child: Child,
     root: epsilon_core::ProcessIdentity,
@@ -1654,14 +1670,15 @@ impl OsProcessRunner {
     /// claimed the unique `Running -> Killed` transition.
     ///
     /// When `reserve_exit_delivery` is `true` and this call claims the transition, increments
-    /// `pending_exit_deliveries` while holding `shared_info` (before state leaves `Running`) so
-    /// `running_or_pending_tasks_count()` never observes a false-zero gap before the caller routes
-    /// the external-cancellation wakeup and calls [`Self::ack_task_exit_handled`].
+    /// `pending_exit_deliveries` while holding `shared_info` (before state leaves `Running`) and
+    /// immediately creates a [`PendingTaskExitGuard`] held across all `.await` points and returned
+    /// to the caller so dropping or cancelling this future mid-await can never leak
+    /// `pending_exit_deliveries` or wedge `daemon.drain`.
     pub async fn kill_task_with_outcome(
         &self,
         task_id: &TaskId,
         reserve_exit_delivery: bool,
-    ) -> CoreResult<(TaskInfo, bool)> {
+    ) -> CoreResult<(TaskInfo, bool, Option<PendingTaskExitGuard>)> {
         let (killed, kill_notify, mut exited_rx, info_arc) = {
             let tasks = self
                 .tasks
@@ -1684,25 +1701,32 @@ impl OsProcessRunner {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
-            return Ok((info, false));
+            return Ok((info, false, None));
         }
 
         // Atomically claim the unique `Running -> Killed` transition under `shared_info` so
         // concurrent natural exits, duplicate `task.kill` RPCs, and shutdown sweeps can never
         // double-emit or produce a false-zero `running_or_pending_tasks_count()` gap.
-        let claimed_kill = {
+        // Construct `PendingTaskExitGuard` synchronously in the same block so cancellation at any
+        // subsequent `.await` releases `pending_exit_deliveries` automatically.
+        let (claimed_kill, pending_guard) = {
             let guard = info_arc
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.state != TaskState::Running {
-                false
+                (false, None)
             } else if !killed.swap(true, Ordering::SeqCst) {
-                if reserve_exit_delivery {
+                let pending_guard = if reserve_exit_delivery {
                     self.pending_exit_deliveries.fetch_add(1, Ordering::SeqCst);
-                }
-                true
+                    Some(PendingTaskExitGuard {
+                        counter: Arc::clone(&self.pending_exit_deliveries),
+                    })
+                } else {
+                    None
+                };
+                (true, pending_guard)
             } else {
-                false
+                (false, None)
             }
         };
 
@@ -1718,7 +1742,7 @@ impl OsProcessRunner {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
-            return Ok((info, false));
+            return Ok((info, false, None));
         }
 
         // F1-H1: Delegate process-group termination exclusively to the background reaper task,
@@ -1736,7 +1760,7 @@ impl OsProcessRunner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        Ok((final_info, true))
+        Ok((final_info, true, pending_guard))
     }
 
     /// List all tracked background tasks (optionally filtered to a single session) in deterministic
@@ -4784,6 +4808,71 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(dead, "background pid {pid} must be terminated");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_task_with_outcome_drop_mid_await_does_not_leak_pending_exit_deliveries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Use a 500ms SIGTERM->SIGKILL grace window with a SIGTERM-ignoring child so
+        // `kill_task_with_outcome(..., true)` reliably suspends at `exited_rx.wait_for(...).await`.
+        let runner = Arc::new(
+            OsProcessRunner::new(
+                dir.path().join("logs"),
+                Arc::new(SystemClock),
+                Arc::new(SystemRng),
+            )
+            .with_direnv_mode(DirenvMode::Off)
+            .with_kill_grace_ms(500),
+        );
+
+        let ready_file = dir.path().join("term_trap_ready");
+        let mut bg_req = make_test_req(
+            format!(
+                "trap '' TERM; echo ready > '{}'; while :; do sleep 1; done",
+                ready_file.display()
+            ),
+            dir.path(),
+        );
+        bg_req.background = true;
+        let task = runner.spawn_background(bg_req).await.expect("spawn bg");
+
+        for _ in 0..100 {
+            if ready_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready_file.exists(), "child must install SIGTERM trap first");
+        assert_eq!(runner.pending_exit_deliveries(), 0);
+
+        // Start `kill_task_with_outcome(..., true)` and drop its future mid-await via a short timeout.
+        let aborted = tokio::time::timeout(
+            Duration::from_millis(50),
+            runner.kill_task_with_outcome(&task.id, true),
+        )
+        .await;
+        assert!(
+            aborted.is_err(),
+            "future should have timed out and been dropped mid-await while SIGTERM grace is active"
+        );
+
+        // RAII `PendingTaskExitGuard` MUST have released `pending_exit_deliveries` immediately on drop!
+        assert_eq!(
+            runner.pending_exit_deliveries(),
+            0,
+            "dropping kill_task_with_outcome mid-await must not leak pending_exit_deliveries"
+        );
+
+        // Wait for the background reaper's SIGKILL escalation to finish tearing down the child.
+        let (final_info, second_claimed, second_guard) = runner
+            .kill_task_with_outcome(&task.id, true)
+            .await
+            .expect("wait for teardown");
+        assert!(!second_claimed);
+        assert!(second_guard.is_none());
+        assert_eq!(final_info.state, TaskState::Killed);
+        assert_eq!(runner.running_or_pending_tasks_count(), 0);
     }
 
     #[cfg(unix)]

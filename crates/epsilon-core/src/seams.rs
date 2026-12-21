@@ -114,6 +114,19 @@ fn scan_fd0_command(
                 *saw_search_tool = true;
             }
         }
+        // Also inspect bare subshells `(cd /tmp && rg)` whose body was preserved by paren tracking.
+        let trimmed_stage = first_stage.trim();
+        if trimmed_stage.starts_with('(')
+            && trimmed_stage.ends_with(')')
+            && trimmed_stage.len() >= 2
+        {
+            scan_fd0_command(
+                &trimmed_stage[1..trimmed_stage.len() - 1],
+                depth + 1,
+                saw_search_tool,
+                saw_interactive_read,
+            );
+        }
         // Also inspect `$(...)` command substitutions inside the first stage (e.g. `out=$(rg pat)`).
         for inner in extract_command_substitutions(first_stage) {
             scan_fd0_command(inner, depth + 1, saw_search_tool, saw_interactive_read);
@@ -126,6 +139,7 @@ fn extract_command_substitutions(stage: &str) -> Vec<&str> {
     let mut subs = Vec::new();
     let mut i = 0usize;
     let mut in_single = false;
+    let mut in_double = false;
     let mut escaped = false;
 
     while i < bytes.len() {
@@ -140,8 +154,13 @@ fn extract_command_substitutions(stage: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
-        if b == b'\'' {
+        if !in_double && b == b'\'' {
             in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
             i += 1;
             continue;
         }
@@ -220,6 +239,7 @@ fn split_shell_list_segments(command: &str) -> Vec<&str> {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut paren_depth = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -244,6 +264,16 @@ fn split_shell_list_segments(command: &str) -> Vec<&str> {
             continue;
         }
         if !in_single && !in_double {
+            if b == b'(' {
+                paren_depth = paren_depth.saturating_add(1);
+                i += 1;
+                continue;
+            }
+            if b == b')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
             // Detect unquoted heredoc operator `<<` / `<<-` (excluding herestring `<<<`) so
             // literal heredoc body lines are never misparsed as executable shell segments.
             if b == b'<'
@@ -257,30 +287,40 @@ fn split_shell_list_segments(command: &str) -> Vec<&str> {
                 continue;
             }
             if b == b'\n' {
-                segments.push(&command[start..i]);
-                i += 1;
-                if !pending_heredocs.is_empty() {
+                if paren_depth == 0 {
+                    segments.push(&command[start..i]);
+                    i += 1;
+                    if !pending_heredocs.is_empty() {
+                        for (delim, strip_tabs) in pending_heredocs.drain(..) {
+                            i = skip_heredoc_body(command, i, &delim, strip_tabs);
+                        }
+                    }
+                    start = i;
+                    continue;
+                } else if !pending_heredocs.is_empty() {
+                    i += 1;
                     for (delim, strip_tabs) in pending_heredocs.drain(..) {
                         i = skip_heredoc_body(command, i, &delim, strip_tabs);
                     }
+                    continue;
                 }
-                start = i;
-                continue;
             }
-            let split_len = if b == b';' {
-                1
-            } else if i + 1 < bytes.len()
-                && ((b == b'&' && bytes[i + 1] == b'&') || (b == b'|' && bytes[i + 1] == b'|'))
-            {
-                2
-            } else {
-                0
-            };
-            if split_len > 0 {
-                segments.push(&command[start..i]);
-                i += split_len;
-                start = i;
-                continue;
+            if paren_depth == 0 {
+                let split_len = if b == b';' {
+                    1
+                } else if i + 1 < bytes.len()
+                    && ((b == b'&' && bytes[i + 1] == b'&') || (b == b'|' && bytes[i + 1] == b'|'))
+                {
+                    2
+                } else {
+                    0
+                };
+                if split_len > 0 {
+                    segments.push(&command[start..i]);
+                    i += split_len;
+                    start = i;
+                    continue;
+                }
             }
         }
         i += 1;
@@ -310,10 +350,11 @@ fn parse_heredoc_delimiter(command: &str, mut i: usize) -> Option<(String, bool,
     while i < bytes.len() {
         let b = bytes[i];
         if escaped {
-            delim.push(b as char);
+            let ch = command[i..].chars().next()?;
+            delim.push(ch);
             escaped = false;
             consumed_any = true;
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         if !in_single && b == b'\\' {
@@ -385,6 +426,7 @@ fn first_pipeline_stage(segment: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut paren_depth = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -408,8 +450,20 @@ fn first_pipeline_stage(segment: &str) -> &str {
             i += 1;
             continue;
         }
-        if !in_single && !in_double && b == b'|' {
-            return &segment[..i];
+        if !in_single && !in_double {
+            if b == b'(' {
+                paren_depth = paren_depth.saturating_add(1);
+                i += 1;
+                continue;
+            }
+            if b == b')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            if paren_depth == 0 && b == b'|' {
+                return &segment[..i];
+            }
         }
         i += 1;
     }
@@ -431,7 +485,7 @@ fn is_shell_env_assignment(token: &str) -> bool {
 fn leading_command_basename(stage: &str) -> Option<&str> {
     let mut tokens = stage.split_whitespace().peekable();
     while let Some(tok) = tokens.next() {
-        let cleaned = tok.trim_matches(|c| matches!(c, '(' | '{' | '!' | '"' | '\''));
+        let cleaned = tok.trim_matches(|c| matches!(c, '(' | ')' | '{' | '}' | '!' | '"' | '\''));
         if cleaned.is_empty() || is_shell_env_assignment(cleaned) {
             continue;
         }
@@ -854,8 +908,13 @@ mod tests {
             "timeout -k 2 10 rg needle",
             "if rg -q needle; then echo found; fi",
             "(rg needle)",
+            "(rg)",
+            "(cd /tmp && rg)",
             "out=$(rg --no-config needle)",
             "v=$(rg needle)",
+            "count=$(rg -l needle | wc -l)",
+            "out=$(cd /tmp && rg)",
+            "echo \"don't fail: $(rg needle)\"",
             "cat <<'EOF'\nhello\nEOF\nrg needle",
             "grep needle",
             "ag needle",
@@ -888,6 +947,8 @@ mod tests {
             "cat <<'EOF'\nrg needle\nEOF",
             "cat <<-'END'\n\trg needle\n\tEND",
             "cat <<EOF | grep needle\nrg needle\nEOF",
+            "cat <<\\é\nrg needle\né",
+            "printf \"don't %s\\n\" '$(rg needle)' && cat",
             "echo $$ > /tmp/pid; exec sleep 30",
             "echo \"rg needle\"",
         ] {
