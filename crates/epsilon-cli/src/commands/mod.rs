@@ -1,6 +1,7 @@
 //! Full CLI argument parser and command dispatcher for `epsilon` (ADRs 0003..0010, 0014, 0016, 0017).
 
 mod args;
+mod board_routing;
 mod board_v2;
 mod compute;
 mod daemon;

@@ -996,3 +996,477 @@ fn resolve_iroh_relay_precedence_and_upgrade_preservation_and_validation() {
         "expected --iroh-relay=local in {args:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn board_routing_and_post_visibility_runtime_mock_rpc() {
+    use std::collections::BTreeSet;
+
+    use epsilon_daemon::RpcClient;
+    use epsilon_proto::{BoardEntry, RpcRequest, RpcResponse, ServerFrame};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    use super::board_routing::ExplicitResponseKind;
+    use super::board_v2::select_board_routing_reports;
+
+    async fn with_dynamic_mock_rpc<H, F, Fut>(
+        handler: H,
+        f: F,
+    ) -> (CliResult<()>, Vec<(String, Value)>)
+    where
+        H: Fn(&str, &Value) -> Value + Send + 'static,
+        F: FnOnce(RpcClient) -> Fut,
+        Fut: std::future::Future<Output = CliResult<()>>,
+    {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let sock = dir.path().join("mock-board-routing.sock");
+        let listener = UnixListener::bind(&sock).expect("bind mock unix socket");
+
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: RpcRequest = serde_json::from_str(&line).expect("parse RpcRequest");
+                let reply = handler(&req.method, &req.params);
+                captured.push((req.method.clone(), req.params.clone()));
+                let frame = ServerFrame::Response(RpcResponse::ok(req.id, reply));
+                let mut encoded = serde_json::to_string(&frame).expect("encode frame");
+                encoded.push('\n');
+                writer.write_all(encoded.as_bytes()).await.expect("write");
+                writer.flush().await.expect("flush");
+            }
+            captured
+        });
+
+        let client = RpcClient::connect_unix(&sock)
+            .await
+            .expect("connect mock rpc");
+        let res = f(client).await;
+        let captured = server.await.expect("join mock server");
+        (res, captured)
+    }
+
+    async fn with_capturing_mock_rpc<F, Fut>(
+        reply: Value,
+        f: F,
+    ) -> (CliResult<()>, Vec<(String, Value)>)
+    where
+        F: FnOnce(RpcClient) -> Fut,
+        Fut: std::future::Future<Output = CliResult<()>>,
+    {
+        with_dynamic_mock_rpc(move |_, _| reply.clone(), f).await
+    }
+
+    // #10 in `thr-synth` routed to worker-1 & worker-2.
+    let synth_entry_10 = json!({
+        "seq": 10,
+        "swarm_id": "sw-synth",
+        "from": "lead-alpha",
+        "mentions": ["worker-1", "worker-2"],
+        "body": "Assigning @worker-1 @worker-2 and noting `@worker-3`",
+        "ts_ms": 1000,
+        "op_id": "op-10",
+        "kind": "message",
+        "thread_id": "thr-synth",
+        "is_resolved": false
+    });
+    // #11: Cross-thread direct causal reply to `op-10` from worker-1 (no `thread_id` set).
+    // A single thread-filtered `board.list` would drop this; two-pass fetch captures it!
+    let synth_entry_11 = json!({
+        "seq": 11,
+        "swarm_id": "sw-synth",
+        "from": "worker-1",
+        "mentions": ["lead-alpha"],
+        "body": "Direct reply from worker-1",
+        "ts_ms": 1010,
+        "op_id": "op-11",
+        "kind": "message",
+        "reply_to": "op-10",
+        "is_resolved": false
+    });
+    // #12: Later unlinked post from worker-2 (no `reply_to`, no `thread_id`).
+    // MUST NOT clear worker-2 from `unconfirmed`!
+    let synth_entry_12 = json!({
+        "seq": 12,
+        "swarm_id": "sw-synth",
+        "from": "worker-2",
+        "mentions": [],
+        "body": "Unrelated status note from worker-2",
+        "ts_ms": 1020,
+        "op_id": "op-12",
+        "kind": "message",
+        "is_resolved": false
+    });
+    let all_rows = vec![
+        synth_entry_10.clone(),
+        synth_entry_11.clone(),
+        synth_entry_12.clone(),
+    ];
+
+    let make_filtering_handler = |rows: Vec<Value>| {
+        move |_method: &str, params: &Value| {
+            let since = params.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
+            let tid = params.get("thread_id").and_then(Value::as_str);
+            let filtered: Vec<Value> = rows
+                .iter()
+                .filter(|row| {
+                    let seq_ok = row
+                        .get("seq")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|s| s > since);
+                    let thread_ok = match tid {
+                        Some(want) => row.get("thread_id").and_then(Value::as_str) == Some(want),
+                        None => true,
+                    };
+                    seq_ok && thread_ok
+                })
+                .cloned()
+                .collect();
+            json!({
+                "swarm_id": "sw-synth",
+                "last_seq": 12,
+                "entries": filtered,
+                "messages": filtered,
+            })
+        }
+    };
+
+    // Verify semantic result directly on the exact same two-pass selection:
+    // #10 sees cross-thread #11 (`ReplyTo` from worker-1) AND keeps worker-2 unconfirmed
+    // despite unlinked #12!
+    let typed_all: Vec<BoardEntry> = all_rows
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()).expect("BoardEntry"))
+        .collect();
+    let thread_targets = BTreeSet::from([10u64]);
+    let thread_reports =
+        select_board_routing_reports(&typed_all, Some(&thread_targets), None, true, Some(1))
+            .expect("two-pass thread pending report");
+    assert_eq!(thread_reports.len(), 1);
+    assert_eq!(thread_reports[0].seq, 10);
+    assert_eq!(thread_reports[0].delivery.explicit_responses.len(), 1);
+    assert_eq!(
+        thread_reports[0].delivery.explicit_responses[0].member,
+        "worker-1"
+    );
+    assert_eq!(
+        thread_reports[0].delivery.explicit_responses[0].kind,
+        ExplicitResponseKind::ReplyTo
+    );
+    assert_eq!(thread_reports[0].delivery.unconfirmed, vec!["worker-2"]);
+    assert_eq!(thread_reports[0].delivery.later_unlinked_posts.len(), 1);
+    assert_eq!(thread_reports[0].delivery.later_unlinked_posts[0].seq, 12);
+
+    // 1. `board routing` valid calls in both text and --json modes with genuine mock filtering.
+    for json_out in [false, true] {
+        // `--thread thr-synth` MUST make two read-only `board.list` calls:
+        // Pass 1 filtered by `thread_id: "thr-synth"`, Pass 2 unfiltered from `min_seq - 1` (9).
+        let (res, calls) = with_dynamic_mock_rpc(
+            make_filtering_handler(all_rows.clone()),
+            |client| async move {
+                run_board_v2_command(
+                    &client,
+                    BoardArgs {
+                        json: json_out,
+                        command: BoardCommands::Routing {
+                            swarm: Some("sw-synth".to_owned()),
+                            seq: None,
+                            since: Some(5),
+                            limit: Some(1),
+                            thread: Some("thr-synth".to_owned()),
+                            pending_only: true,
+                        },
+                    },
+                )
+                .await
+            },
+        )
+        .await;
+        res.expect("valid board routing with --thread must succeed");
+        assert_eq!(calls.len(), 2, "expected two-pass board.list for --thread");
+        assert_eq!(calls[0].0, "board.list");
+        assert_eq!(calls[0].1["swarm_id"], json!("sw-synth"));
+        assert_eq!(calls[0].1["include_resolutions"], json!(true));
+        assert_eq!(calls[0].1["since_seq"], json!(5));
+        assert_eq!(calls[0].1["thread_id"], json!("thr-synth"));
+        assert_eq!(calls[1].0, "board.list");
+        assert_eq!(calls[1].1["swarm_id"], json!("sw-synth"));
+        assert_eq!(calls[1].1["include_resolutions"], json!(true));
+        assert_eq!(calls[1].1["since_seq"], json!(9));
+        assert!(
+            calls[1].1.get("thread_id").is_none(),
+            "pass 2 must omit thread_id so cross-thread causal responses are visible"
+        );
+
+        // Empty `--thread` match issues only Pass 1 (no redundant Pass 2) and succeeds.
+        let (empty_thr_res, empty_thr_calls) = with_dynamic_mock_rpc(
+            make_filtering_handler(all_rows.clone()),
+            |client| async move {
+                run_board_v2_command(
+                    &client,
+                    BoardArgs {
+                        json: json_out,
+                        command: BoardCommands::Routing {
+                            swarm: Some("sw-synth".to_owned()),
+                            seq: None,
+                            since: None,
+                            limit: None,
+                            thread: Some("thr-empty".to_owned()),
+                            pending_only: false,
+                        },
+                    },
+                )
+                .await
+            },
+        )
+        .await;
+        empty_thr_res.expect("empty --thread match must succeed cleanly");
+        assert_eq!(empty_thr_calls.len(), 1);
+
+        // `--seq 10` without `--thread` makes 1 call with `since_seq = 9`.
+        let (seq_res, seq_calls) = with_dynamic_mock_rpc(
+            make_filtering_handler(all_rows.clone()),
+            |client| async move {
+                run_board_v2_command(
+                    &client,
+                    BoardArgs {
+                        json: json_out,
+                        command: BoardCommands::Routing {
+                            swarm: Some("sw-synth".to_owned()),
+                            seq: Some(10),
+                            since: None,
+                            limit: None,
+                            thread: None,
+                            pending_only: false,
+                        },
+                    },
+                )
+                .await
+            },
+        )
+        .await;
+        seq_res.expect("valid board routing --seq 10 must succeed");
+        assert_eq!(seq_calls.len(), 1);
+        assert_eq!(seq_calls[0].0, "board.list");
+        assert_eq!(seq_calls[0].1["since_seq"], json!(9));
+        assert_eq!(seq_calls[0].1["include_resolutions"], json!(true));
+
+        // `--seq 99` missing fails closed with CliError::Usage.
+        let (missing_res, _) = with_dynamic_mock_rpc(
+            make_filtering_handler(all_rows.clone()),
+            |client| async move {
+                run_board_v2_command(
+                    &client,
+                    BoardArgs {
+                        json: json_out,
+                        command: BoardCommands::Routing {
+                            swarm: Some("sw-synth".to_owned()),
+                            seq: Some(99),
+                            since: None,
+                            limit: None,
+                            thread: None,
+                            pending_only: false,
+                        },
+                    },
+                )
+                .await
+            },
+        )
+        .await;
+        let missing_err = missing_res.expect_err("missing --seq must fail closed");
+        assert!(
+            matches!(missing_err, CliError::Usage(_))
+                && missing_err.to_string().contains("#99 not found"),
+            "unexpected missing seq err: {missing_err}"
+        );
+
+        // Duplicate `seq` in `board.list` fails closed.
+        let dup_reply = json!({
+            "swarm_id": "sw-synth",
+            "last_seq": 10,
+            "entries": [synth_entry_10.clone(), synth_entry_10.clone()],
+            "messages": [synth_entry_10.clone(), synth_entry_10.clone()],
+        });
+        let (dup_res, _) = with_capturing_mock_rpc(dup_reply, |client| async move {
+            run_board_v2_command(
+                &client,
+                BoardArgs {
+                    json: json_out,
+                    command: BoardCommands::Routing {
+                        swarm: Some("sw-synth".to_owned()),
+                        seq: None,
+                        since: None,
+                        limit: None,
+                        thread: None,
+                        pending_only: false,
+                    },
+                },
+            )
+            .await
+        })
+        .await;
+        let dup_err = dup_res.expect_err("duplicate seq must fail closed");
+        assert!(
+            dup_err.to_string().contains("duplicate board entry seq"),
+            "unexpected duplicate seq err: {dup_err}"
+        );
+
+        // `--limit 0` fails closed before issuing any RPC.
+        let (zero_limit_res, zero_calls) = with_dynamic_mock_rpc(
+            make_filtering_handler(all_rows.clone()),
+            |client| async move {
+                run_board_v2_command(
+                    &client,
+                    BoardArgs {
+                        json: json_out,
+                        command: BoardCommands::Routing {
+                            swarm: Some("sw-synth".to_owned()),
+                            seq: None,
+                            since: None,
+                            limit: Some(0),
+                            thread: None,
+                            pending_only: false,
+                        },
+                    },
+                )
+                .await
+            },
+        )
+        .await;
+        assert!(matches!(zero_limit_res, Err(CliError::Usage(_))));
+        assert!(zero_calls.is_empty(), "--limit 0 must fail before RPC");
+
+        // Malformed `board.list` responses fail closed.
+        for bad_payload in [
+            json!({}),
+            json!({ "entries": [{}] }),
+            json!({ "entries": [synth_entry_10.clone(), {}] }),
+            json!({ "entries": [synth_entry_10.clone()], "messages": [{}] }),
+        ] {
+            let (bad_res, _) = with_capturing_mock_rpc(bad_payload.clone(), |client| async move {
+                run_board_v2_command(
+                    &client,
+                    BoardArgs {
+                        json: json_out,
+                        command: BoardCommands::Routing {
+                            swarm: Some("sw-synth".to_owned()),
+                            seq: None,
+                            since: None,
+                            limit: None,
+                            thread: None,
+                            pending_only: false,
+                        },
+                    },
+                )
+                .await
+            })
+            .await;
+            let err = bad_res.expect_err("malformed board.list payload must fail closed");
+            assert!(
+                err.to_string().contains("board.list"),
+                "expected board.list context in err: {err}"
+            );
+        }
+    }
+
+    // 2. `board post` v1 (legacy) and v2 paths in both text and --json modes.
+    let v1_post_reply = json!({
+        "message": {
+            "seq": 20,
+            "swarm_id": "sw-synth",
+            "from": "lead-alpha",
+            "mentions": ["lead-alpha"],
+            "body": "Synthetic status: `@worker-1`, `@worker-2`, `@worker-3`, `@worker-4`",
+            "ts_ms": 2000
+        },
+        "wake_ups": [
+            { "member": "lead-alpha", "session_id": "sess-lead" }
+        ]
+    });
+    let v2_post_reply = json!({
+        "entry": {
+            "seq": 21,
+            "swarm_id": "sw-synth",
+            "from": "lead-alpha",
+            "mentions": ["worker-1"],
+            "body": "Handoff for @worker-1\n```\n@worker-2\n```",
+            "ts_ms": 2010,
+            "op_id": "op-21",
+            "kind": "handoff",
+            "thread_id": "thr-synth"
+        },
+        "wake_ups": [
+            { "member": "worker-1", "session_id": "sess-w1" }
+        ]
+    });
+
+    for json_out in [false, true] {
+        // Legacy v1 path
+        let (v1_res, v1_calls) =
+            with_capturing_mock_rpc(v1_post_reply.clone(), |client| async move {
+                run_board_v2_command(
+                    &client,
+                    BoardArgs {
+                        json: json_out,
+                        command: BoardCommands::Post {
+                            swarm: Some("sw-synth".to_owned()),
+                            from: Some("lead-alpha".to_owned()),
+                            delegated_by: None,
+                            to: vec!["@lead-alpha".to_owned()],
+                            urgent: false,
+                            kind: None,
+                            thread: None,
+                            reply_to: None,
+                            payload_json: None,
+                            file: None,
+                            message: vec![
+                                "Synthetic status: `@worker-1`, `@worker-2`, `@worker-3`, `@worker-4`"
+                                    .to_owned(),
+                            ],
+                        },
+                    },
+                )
+                .await
+            })
+            .await;
+        v1_res.expect("board post v1 path must succeed");
+        assert_eq!(v1_calls.len(), 1);
+        assert_eq!(v1_calls[0].0, "board.post");
+        assert_eq!(v1_calls[0].1["swarm_id"], json!("sw-synth"));
+        assert_eq!(v1_calls[0].1["to"], json!(["@lead-alpha"]));
+
+        // v2 path
+        let (v2_res, v2_calls) =
+            with_capturing_mock_rpc(v2_post_reply.clone(), |client| async move {
+                run_board_v2_command(
+                    &client,
+                    BoardArgs {
+                        json: json_out,
+                        command: BoardCommands::Post {
+                            swarm: Some("sw-synth".to_owned()),
+                            from: Some("lead-alpha".to_owned()),
+                            delegated_by: None,
+                            to: vec![],
+                            urgent: false,
+                            kind: Some("handoff".to_owned()),
+                            thread: Some("thr-synth".to_owned()),
+                            reply_to: None,
+                            payload_json: None,
+                            file: None,
+                            message: vec!["Handoff for @worker-1\n```\n@worker-2\n```".to_owned()],
+                        },
+                    },
+                )
+                .await
+            })
+            .await;
+        v2_res.expect("board post v2 path must succeed");
+        assert_eq!(v2_calls.len(), 1);
+        assert_eq!(v2_calls[0].0, "board.post");
+        assert_eq!(v2_calls[0].1["kind"], json!("handoff"));
+        assert_eq!(v2_calls[0].1["thread_id"], json!("thr-synth"));
+    }
+}

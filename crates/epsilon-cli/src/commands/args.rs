@@ -1902,6 +1902,27 @@ pub enum BoardCommands {
         #[arg(long, value_name = "ID")]
         swarm: Option<String>,
     },
+    /// Inspect read-only routing and direct causal response status for swarm board entries.
+    Routing {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Inspect a single board entry by exact sequence number.
+        #[arg(long, value_name = "SEQ", conflicts_with_all = ["since", "limit"])]
+        seq: Option<u64>,
+        /// Only inspect entries with `seq > since`.
+        #[arg(long, value_name = "SEQ")]
+        since: Option<u64>,
+        /// Return only the last `N` matching entries (must be >= 1).
+        #[arg(short = 'n', long, value_name = "N")]
+        limit: Option<usize>,
+        /// Filter by Board v2 thread identifier.
+        #[arg(long, value_name = "THREAD_ID")]
+        thread: Option<String>,
+        /// Only show entries with at least one unconfirmed routed recipient (no direct reply/resolve).
+        #[arg(long)]
+        pending_only: bool,
+    },
 }
 
 #[derive(Debug, Args)]

@@ -2,6 +2,9 @@
 //!
 //! Owned by `prim-board-v2` during Phase 2.
 
+use std::collections::BTreeSet;
+
+use epsilon_core::{CanonicalBoardKind, canonical_board_kind};
 use epsilon_daemon::RpcClient;
 use epsilon_proto::{
     BoardEntry, BoardEntryKind, BoardPayload, BoardResolutionStatus, BoardThreadSummary,
@@ -9,6 +12,11 @@ use epsilon_proto::{
 };
 use serde_json::{Value, json};
 
+use super::board_routing::{
+    BoardRoutingReport, analyze_board_entry_routing_report, analyze_post_routing,
+    extract_woken_members_from_post_response, format_board_routing_report,
+    format_post_routing_lines,
+};
 use super::swarm::run_board_command_legacy;
 use super::{
     BoardArgs, BoardCommands, CliError, CliResult, ENV_EPSILON_AGENT, non_empty_env_string,
@@ -141,6 +149,17 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
                 .and_then(|v| serde_json::from_value::<BoardEntry>(v.clone()).ok())
             {
                 println!("{}", format_posted_entry_line(&entry));
+                let woken = extract_woken_members_from_post_response(&val);
+                let analysis = analyze_post_routing(
+                    &entry.body,
+                    entry.kind,
+                    Some(&to),
+                    &entry.mentions,
+                    woken,
+                );
+                for line in format_post_routing_lines(&analysis) {
+                    println!("{line}");
+                }
             } else {
                 print_json(&val)?;
             }
@@ -325,8 +344,251 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
                 }
             }
         }
+        BoardCommands::Routing {
+            swarm,
+            seq,
+            since,
+            limit,
+            thread,
+            pending_only,
+        } => {
+            if limit == Some(0) {
+                return Err(CliError::Usage(
+                    "`--limit` / `-n` must be greater than 0".to_owned(),
+                ));
+            }
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let thread_id = validate_cli_optional_id("--thread", thread)?;
+
+            let effective_since = seq.map(|s| s.saturating_sub(1)).or(since);
+
+            let (last_seq, reports) = if let Some(tid) = thread_id {
+                // Pass 1: let the daemon resolve authoritative thread membership
+                // (including implicit thread-root grouping).
+                let mut thread_params = json!({
+                    "swarm_id": swarm_id,
+                    "include_resolutions": true,
+                    "thread_id": tid,
+                });
+                if let Some(since_seq) = effective_since
+                    && let Some(obj) = thread_params.as_object_mut()
+                {
+                    obj.insert("since_seq".to_owned(), json!(since_seq));
+                }
+                let val1 = client.call("board.list", thread_params).await?;
+                let (val1, resolved_thread_entries) = parse_board_list_response(val1)?;
+                let thread_entries: Vec<BoardEntry> = resolved_thread_entries
+                    .into_iter()
+                    .map(|r| r.entry)
+                    .collect();
+                let seen_thread_seqs = validate_unique_board_seqs(&thread_entries)?;
+                let last_seq_1 = val1
+                    .get("last_seq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| thread_entries.iter().map(|e| e.seq).max().unwrap_or(0));
+
+                let target_seqs: BTreeSet<u64> = if let Some(target_seq) = seq {
+                    if !seen_thread_seqs.contains(&target_seq) {
+                        return Err(CliError::Usage(format!(
+                            "board entry #{target_seq} not found"
+                        )));
+                    }
+                    BTreeSet::from([target_seq])
+                } else {
+                    thread_entries
+                        .iter()
+                        .filter(|entry| {
+                            !entry.is_resolution_op()
+                                && canonical_board_kind(entry) != CanonicalBoardKind::Event
+                        })
+                        .map(|entry| entry.seq)
+                        .collect()
+                };
+
+                if let Some(&min_target_seq) = target_seqs.iter().next() {
+                    // Pass 2: fetch full subsequent history without `thread_id` so cross-thread
+                    // `reply_to` / `resolves_op_id` responses and unlinked activity are visible.
+                    let full_params = json!({
+                        "swarm_id": swarm_id,
+                        "include_resolutions": true,
+                        "since_seq": min_target_seq.saturating_sub(1),
+                    });
+                    let val2 = client.call("board.list", full_params).await?;
+                    let (val2, resolved_full) = parse_board_list_response(val2)?;
+                    let full_entries: Vec<BoardEntry> =
+                        resolved_full.into_iter().map(|r| r.entry).collect();
+                    let last_seq_2 = val2
+                        .get("last_seq")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| full_entries.iter().map(|e| e.seq).max().unwrap_or(0));
+                    let reports = select_board_routing_reports(
+                        &full_entries,
+                        Some(&target_seqs),
+                        seq,
+                        pending_only,
+                        limit,
+                    )?;
+                    (last_seq_2, reports)
+                } else {
+                    (last_seq_1, Vec::new())
+                }
+            } else {
+                let mut params = json!({
+                    "swarm_id": swarm_id,
+                    "include_resolutions": true,
+                });
+                if let Some(since_seq) = effective_since
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("since_seq".to_owned(), json!(since_seq));
+                }
+                let val = client.call("board.list", params).await?;
+                let (val, resolved_entries) = parse_board_list_response(val)?;
+                let all_entries: Vec<BoardEntry> =
+                    resolved_entries.into_iter().map(|r| r.entry).collect();
+                let last_seq = val
+                    .get("last_seq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| all_entries.iter().map(|e| e.seq).max().unwrap_or(0));
+                let reports =
+                    select_board_routing_reports(&all_entries, None, seq, pending_only, limit)?;
+                (last_seq, reports)
+            };
+
+            if json_out {
+                print_json(&json!({
+                    "swarm_id": swarm_id,
+                    "last_seq": last_seq,
+                    "entries": reports,
+                }))?;
+            } else if reports.is_empty() {
+                println!("no matching board entries");
+            } else {
+                for report in &reports {
+                    println!("{}", format_board_routing_report(report));
+                }
+            }
+        }
     }
     Ok(())
+}
+
+fn parse_board_list_response(val: Value) -> CliResult<(Value, Vec<ResolvedBoardEntry>)> {
+    if !val.is_object() {
+        return Err(CliError::Usage(
+            "invalid `board.list` daemon response: expected JSON object".to_owned(),
+        ));
+    }
+    let entries_val = val.get("entries").ok_or_else(|| {
+        CliError::Usage("invalid `board.list` daemon response: missing `entries` field".to_owned())
+    })?;
+    if !entries_val.is_array() {
+        return Err(CliError::Usage(
+            "invalid `board.list` daemon response: `entries` must be an array".to_owned(),
+        ));
+    }
+    let entries: Vec<ResolvedBoardEntry> =
+        serde_json::from_value(entries_val.clone()).map_err(|err| {
+            CliError::Usage(format!(
+                "invalid `board.list` daemon response: invalid `entries` field: {err}"
+            ))
+        })?;
+    if let Some(messages_val) = val.get("messages") {
+        if !messages_val.is_array() {
+            return Err(CliError::Usage(
+                "invalid `board.list` daemon response: `messages` must be an array".to_owned(),
+            ));
+        }
+        let _: Vec<BoardEntry> = serde_json::from_value(messages_val.clone()).map_err(|err| {
+            CliError::Usage(format!(
+                "invalid `board.list` daemon response: invalid `messages` field: {err}"
+            ))
+        })?;
+    }
+    Ok((val, entries))
+}
+
+fn validate_unique_board_seqs(entries: &[BoardEntry]) -> CliResult<BTreeSet<u64>> {
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        if !seen.insert(entry.seq) {
+            return Err(CliError::Usage(format!(
+                "invalid `board.list` daemon response: duplicate board entry seq #{}",
+                entry.seq
+            )));
+        }
+    }
+    Ok(seen)
+}
+
+pub(super) fn select_board_routing_reports(
+    all_entries: &[BoardEntry],
+    target_seqs: Option<&BTreeSet<u64>>,
+    seq: Option<u64>,
+    pending_only: bool,
+    limit: Option<usize>,
+) -> CliResult<Vec<BoardRoutingReport>> {
+    if limit == Some(0) {
+        return Err(CliError::Usage(
+            "`--limit` / `-n` must be greater than 0".to_owned(),
+        ));
+    }
+
+    let seen_seqs = validate_unique_board_seqs(all_entries)?;
+    let mut sorted_entries = all_entries.to_vec();
+    sorted_entries.sort_by_key(|entry| entry.seq);
+
+    let mut reports: Vec<BoardRoutingReport> = if let Some(target_seq) = seq {
+        if let Some(allowed) = target_seqs
+            && !allowed.contains(&target_seq)
+        {
+            return Err(CliError::Usage(format!(
+                "board entry #{target_seq} not found"
+            )));
+        }
+        let Some(idx) = sorted_entries.iter().position(|e| e.seq == target_seq) else {
+            return Err(CliError::Usage(format!(
+                "board entry #{target_seq} not found"
+            )));
+        };
+        vec![analyze_board_entry_routing_report(&sorted_entries, idx)]
+    } else if let Some(allowed) = target_seqs {
+        for &expected_seq in allowed {
+            if !seen_seqs.contains(&expected_seq) {
+                return Err(CliError::Usage(format!(
+                    "board entry #{expected_seq} not found"
+                )));
+            }
+        }
+        sorted_entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| allowed.contains(&entry.seq))
+            .map(|(idx, _)| analyze_board_entry_routing_report(&sorted_entries, idx))
+            .collect()
+    } else {
+        sorted_entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                !entry.is_resolution_op()
+                    && canonical_board_kind(entry) != CanonicalBoardKind::Event
+            })
+            .map(|(idx, _)| analyze_board_entry_routing_report(&sorted_entries, idx))
+            .collect()
+    };
+
+    if pending_only {
+        reports.retain(|report| !report.delivery.unconfirmed.is_empty());
+    }
+    if let Some(n) = limit
+        && reports.len() > n
+    {
+        let drop_count = reports.len() - n;
+        reports.drain(..drop_count);
+    }
+
+    Ok(reports)
 }
 
 fn validate_cli_required_id(flag: &str, raw: &str) -> CliResult<String> {
@@ -468,7 +730,7 @@ mod tests {
 
     use super::{
         format_posted_entry_line, format_resolved_entry_line, format_thread_summary_line,
-        validate_cli_optional_id,
+        select_board_routing_reports, validate_cli_optional_id,
     };
     use crate::commands::{BoardArgs, BoardCommands, Commands, parse_cli_from};
 
@@ -571,6 +833,197 @@ mod tests {
                 ..
             }))
         ));
+
+        let routing = parse_cli_from([
+            "epsilon",
+            "board",
+            "routing",
+            "--swarm",
+            "sw-synth",
+            "--since",
+            "3",
+            "-n",
+            "5",
+            "--thread",
+            "thr-synth",
+            "--pending-only",
+            "--json",
+        ])
+        .expect("board routing parses");
+        match routing.command {
+            Some(Commands::Board(BoardArgs {
+                json: true,
+                command:
+                    BoardCommands::Routing {
+                        swarm,
+                        seq,
+                        since,
+                        limit,
+                        thread,
+                        pending_only,
+                    },
+            })) => {
+                assert_eq!(swarm.as_deref(), Some("sw-synth"));
+                assert_eq!(seq, None);
+                assert_eq!(since, Some(3));
+                assert_eq!(limit, Some(5));
+                assert_eq!(thread.as_deref(), Some("thr-synth"));
+                assert!(pending_only);
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+
+        let routing_seq = parse_cli_from([
+            "epsilon", "board", "routing", "--swarm", "sw-synth", "--seq", "12",
+        ])
+        .expect("board routing --seq parses");
+        assert!(matches!(
+            routing_seq.command,
+            Some(Commands::Board(BoardArgs {
+                json: false,
+                command: BoardCommands::Routing {
+                    seq: Some(12),
+                    since: None,
+                    limit: None,
+                    ..
+                },
+            }))
+        ));
+
+        // `--seq` conflicts with `--since` and `--limit`.
+        assert!(
+            parse_cli_from(["epsilon", "board", "routing", "--seq", "12", "--since", "5"]).is_err()
+        );
+        assert!(
+            parse_cli_from(["epsilon", "board", "routing", "--seq", "12", "--limit", "2"]).is_err()
+        );
+        assert!(parse_cli_from(["epsilon", "board", "routing", "--seq", "12", "-n", "2"]).is_err());
+    }
+
+    #[test]
+    fn board_routing_selection_sorts_rejects_duplicate_seq_and_keeps_unlinked_pending() {
+        let e1 = BoardEntry {
+            seq: 1,
+            swarm_id: SwarmId::from("sw-synth"),
+            from: "lead-alpha".to_owned(),
+            delegated_by: None,
+            mentions: vec!["worker-1".to_owned()],
+            body: "Task for @worker-1".to_owned(),
+            ts_ms: 100,
+            op_id: Some("op-1".to_owned()),
+            origin_peer: None,
+            lamport_ts: Some(1),
+            kind: BoardEntryKind::DecisionRequest,
+            thread_id: Some("thr-1".to_owned()),
+            reply_to: None,
+            payload: None,
+            resolves_op_id: None,
+            resolution: None,
+        };
+        let e2 = BoardEntry {
+            seq: 2,
+            swarm_id: SwarmId::from("sw-synth"),
+            from: "worker-1".to_owned(),
+            delegated_by: None,
+            mentions: vec![],
+            body: "resolved".to_owned(),
+            ts_ms: 110,
+            op_id: Some("op-2".to_owned()),
+            origin_peer: None,
+            lamport_ts: Some(2),
+            kind: BoardEntryKind::Message,
+            thread_id: Some("thr-1".to_owned()),
+            reply_to: None,
+            payload: None,
+            resolves_op_id: Some("op-1".to_owned()),
+            resolution: Some(BoardResolution {
+                status: BoardResolutionStatus::Approved,
+                chosen_option: None,
+                rationale: None,
+                resolved_by: Some("worker-1".to_owned()),
+                resolved_at_ms: Some(110),
+                resolver_op_id: Some("op-2".to_owned()),
+            }),
+        };
+        let e3 = BoardEntry {
+            seq: 3,
+            swarm_id: SwarmId::from("sw-synth"),
+            from: "lead-alpha".to_owned(),
+            delegated_by: None,
+            mentions: vec!["worker-2".to_owned()],
+            body: "Still waiting on @worker-2".to_owned(),
+            ts_ms: 120,
+            op_id: Some("op-3".to_owned()),
+            origin_peer: None,
+            lamport_ts: Some(3),
+            kind: BoardEntryKind::Message,
+            thread_id: None,
+            reply_to: None,
+            payload: None,
+            resolves_op_id: None,
+            resolution: None,
+        };
+        // #4: later unlinked post from worker-2 MUST NOT clear #3 from unconfirmed / --pending-only!
+        let e4 = BoardEntry {
+            seq: 4,
+            swarm_id: SwarmId::from("sw-synth"),
+            from: "worker-2".to_owned(),
+            delegated_by: None,
+            mentions: vec![],
+            body: "unrelated status note".to_owned(),
+            ts_ms: 130,
+            op_id: Some("op-4".to_owned()),
+            origin_peer: None,
+            lamport_ts: Some(4),
+            kind: BoardEntryKind::Message,
+            thread_id: None,
+            reply_to: None,
+            payload: None,
+            resolves_op_id: None,
+            resolution: None,
+        };
+
+        // Pass unsorted entries to verify deterministic sorting by `seq` before reporting/limit.
+        let unsorted = vec![e4.clone(), e3.clone(), e1.clone(), e2.clone()];
+
+        let all =
+            select_board_routing_reports(&unsorted, None, None, false, None).expect("all reports");
+        assert_eq!(all.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 3, 4]);
+        assert!(all[0].delivery.unconfirmed.is_empty());
+        assert_eq!(all[0].delivery.explicit_responses.len(), 1);
+        assert_eq!(all[0].delivery.explicit_responses[0].seq, 2);
+        assert_eq!(all[1].delivery.unconfirmed, vec!["worker-2"]);
+        assert_eq!(all[1].delivery.later_unlinked_posts.len(), 1);
+        assert_eq!(all[1].delivery.later_unlinked_posts[0].seq, 4);
+
+        // `--pending-only` MUST still include #3 even though worker-2 posted unlinked #4.
+        let pending = select_board_routing_reports(&unsorted, None, None, true, None)
+            .expect("pending reports");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].seq, 3);
+        assert_eq!(pending[0].delivery.unconfirmed, vec!["worker-2"]);
+
+        // `--limit 2` on unsorted input returns the last 2 entries in ascending seq order (#3, #4).
+        let limited = select_board_routing_reports(&unsorted, None, None, false, Some(2))
+            .expect("limited reports");
+        assert_eq!(
+            limited.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+
+        // Duplicate `seq` MUST fail closed.
+        let dup_entries = vec![e1.clone(), e1];
+        let dup_err = select_board_routing_reports(&dup_entries, None, None, false, None)
+            .expect_err("duplicate seq must fail closed");
+        assert!(dup_err.to_string().contains("duplicate board entry seq #1"));
+
+        // `--limit 0` fails closed.
+        assert!(select_board_routing_reports(&unsorted, None, None, false, Some(0)).is_err());
+
+        // `--seq 99` missing fails closed.
+        let missing = select_board_routing_reports(&unsorted, None, Some(99), false, None)
+            .expect_err("missing seq must fail closed");
+        assert!(missing.to_string().contains("#99 not found"));
     }
 
     #[test]

@@ -256,6 +256,19 @@ epsilon board open --swarm auth-refactor
 epsilon board resolve op-0193a4f2 --swarm auth-refactor --status approved --choice "Option A" --rationale "Lowest risk"
 ```
 
+#### Routing visibility and causal response status (proposed)
+
+`epsilon` keeps four states distinct: routing (addressed recipients), wake (daemon wake-up dispatch), direct causal response, and unconfirmed delivery.
+
+After each non-`--json` `epsilon board post`, the CLI prints a `routing:` line (`effective`, explicit `--to`, and body `@mentions`, ignored for `card` and `card_response` entries, with `none (0 routed)` when empty), a separate `wake:` line when the daemon returns `wake_ups`, and an advisory note if unrouted `@name` tokens appear inside Markdown inline code spans or fenced code blocks (preserving intentional code quoting without altering daemon routing or auto-reposting).
+
+Use read-only `epsilon board routing` to inspect routing alongside direct causal responses (`resolves` or `reply_to` pointing to the exact target `op_id`) and `unconfirmed` recipients. Because `board.list` does not record daemon wake receipts, wake status is reported as `not-in-board-log`. A direct causal response may still be a refusal and does not prove acceptance; shared `thread_id` chatter and later unlinked posts are never treated as direct responses and never clear `unconfirmed`:
+
+```bash
+epsilon board routing --swarm auth-refactor --pending-only
+epsilon board routing --swarm auth-refactor --seq 12 --json
+```
+
 ### Structured Cards (`epsilon card`)
 
 When an agent needs a structured answer, approval, review, or artifact handoff from `@user` or another agent, use `epsilon card`. Supported card kinds are `question`, `approval`, `handoff`, `review`, `artifact`, `alert`, and `custom`.
