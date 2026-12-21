@@ -96,3 +96,4 @@ commit or SHA-256 reviewed, concrete checks tried, and result (`REFUTED` or
 | [0024](0024-mesh-first-transport-and-full-node-rpc.md) | Mesh-first unified DaemonTransport and receiver-enforced full-node RPC | Proposed | Pending owner review |
 | [0025](0025-unified-logical-ui-model.md) | Unified pure-Rust logical UI model crate across all clients | Accepted | Owner [D3] |
 | [0026](0026-epsilon-intelligent-ui.md) | Epsilon Intelligent UI: Layer 1 pure-Rust streaming compiler, 4-tier execution ladder, and CardKind::Interactive | Accepted | Owner [D3] |
+| [0027](0027-trustless-global-coordinator-and-multiplayer-foundation.md) | Trustless global coordinator (epsilon-coord) and cross-CA multiplayer foundation | Accepted | Owner [D3] |
