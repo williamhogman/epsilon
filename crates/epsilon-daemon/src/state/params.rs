@@ -85,7 +85,10 @@ pub fn map_core_err(err: impl Into<CoreError>) -> RpcError {
         CoreError::CorruptSessionLog { .. } => error_codes::CORRUPT_LOG,
         CoreError::Mcp(_) => error_codes::MCP_ERROR,
         CoreError::Workspace(_) => error_codes::WORKSPACE_ERROR,
-        CoreError::Process(_) => error_codes::PROCESS_ERROR,
+        CoreError::Process(_) | CoreError::ComputeProviderUnavailable(_) => {
+            error_codes::PROCESS_ERROR
+        }
+        CoreError::AuthRequired(_) => error_codes::INVALID_STATE,
         CoreError::Model(_) => error_codes::MODEL_ERROR,
         CoreError::Io(_) => error_codes::IO_ERROR,
         CoreError::Cancelled => error_codes::CANCELLED,
@@ -641,6 +644,18 @@ pub(super) struct SwarmAddParams {
     pub(super) dispatch_ttl_ms: Option<u64>,
     #[serde(default)]
     pub(super) await_ack_ms: Option<u64>,
+    /// Optional compute provider name from `~/.config/epsilon/compute.json` (`epsilon-compute-v1`).
+    #[serde(default)]
+    pub(super) provider: Option<String>,
+    /// Optional compute provider profile/flavor name.
+    #[serde(default)]
+    pub(super) profile: Option<String>,
+    /// Optional compute attachment mode (`remote_exec` or `mesh_peer`).
+    #[serde(default)]
+    pub(super) attachment: Option<epsilon_proto::AttachmentMode>,
+    /// Explicit per-call owner approval for external compute spend (`[D8]`).
+    #[serde(default)]
+    pub(super) approve_budget: Option<bool>,
     /// Server-side `EPSILON_CALLER_TOKEN` presented by agent subprocesses (`#7 §3.2`, `F2-C4`).
     #[serde(default)]
     pub(super) caller_token: Option<String>,

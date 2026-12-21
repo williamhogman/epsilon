@@ -358,6 +358,65 @@ impl DaemonState {
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
 
+        let compute_provider = if let Some(ref raw_provider) = params.provider {
+            let trimmed = raw_provider.trim();
+            if trimmed.is_empty() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "'provider' must not be empty",
+                ));
+            }
+            if params.node.is_some() || params.node_selector.is_some() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "cannot combine 'provider' with remote mesh 'node' or 'node_selector'",
+                ));
+            }
+            if params.attachment == Some(epsilon_proto::AttachmentMode::MeshPeer) {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "attachment 'mesh_peer' is not yet supported in Phase 1; use 'remote_exec' or omit '--attachment'",
+                ));
+            }
+            let resolved = self
+                .compute_registry()
+                .resolve_provider_name(Some(trimmed))
+                .map_err(map_core_err)?;
+            let caps = self
+                .compute_registry()
+                .capabilities(Some(&resolved))
+                .await
+                .map_err(map_core_err)?;
+            if !caps.remote_exec || !caps.file_io {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "compute provider '{resolved}' cannot host a RemoteExec swarm worker: requires capabilities remote_exec=true and file_io=true (reported remote_exec={}, file_io={})",
+                    caps.remote_exec, caps.file_io
+                ))));
+            }
+            self.compute_registry()
+                .ensure_reconciled_for_allocation()
+                .await
+                .map_err(map_core_err)?;
+            let approve_budget = params.approve_budget.unwrap_or(false);
+            let requested_instances = params.shards.unwrap_or(1);
+            let budget = self.compute_registry().budget();
+            if !budget.owner_approved && !approve_budget {
+                return Err(map_core_err(CoreError::InvalidState(
+                    "owner approval required for external compute spend ([D8]); set budget.owner_approved=true in compute.json or pass --approve-budget".to_owned(),
+                )));
+            }
+            let projected_active = budget.active_instances.saturating_add(requested_instances);
+            if projected_active > budget.max_instances {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "compute instance cap reached ({} active + {} requested > {} max)",
+                    budget.active_instances, requested_instances, budget.max_instances
+                ))));
+            }
+            Some((resolved, approve_budget))
+        } else {
+            None
+        };
+
         // F2-C4: Authenticate `EPSILON_CALLER_TOKEN` server-side, IGNORING any client-supplied
         // `params.provenance`, and enforce `ScopeRecoveryBudgetState` + `StructuralHopKey`!
         let _ignored_client_prov = params.provenance;
@@ -531,7 +590,121 @@ impl DaemonState {
             Some(Some(raw)) => Some(normalize_rpc_cached_content(Some(raw))?),
         };
 
-        let (spawned, session_paths, wakeup_guards) = {
+        // When `--provider` is specified, validate target member names and provision ALL remote
+        // sandboxes BEFORE mutating the swarm roster so a provider failure can NEVER persist an
+        // unbound worker capable of falling back to host-local execution (`[D8]`).
+        let mut pre_provisioned: BTreeMap<String, crate::compute_rpc::SandboxSessionBinding> =
+            BTreeMap::new();
+        if let Some((ref provider_name, approve_budget)) = compute_provider {
+            let planned_names: Vec<String> = match params.shards {
+                None => vec![params.name.clone()],
+                Some(0) => {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "shard count must be at least 1",
+                    ));
+                }
+                Some(count) => (1..=count)
+                    .map(|idx| format!("{}-{idx}", params.name))
+                    .collect(),
+            };
+            {
+                let swarm = swarm_arc.lock().await;
+                let requester_member = swarm.member(&requester).ok_or_else(|| {
+                    map_core_err(CoreError::NotFound(format!("swarm member '{requester}'")))
+                })?;
+                if requester_member.state == epsilon_proto::MemberState::Killed {
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "killed member '{requester}' cannot spawn workers"
+                    ))));
+                }
+                for worker_name in &planned_names {
+                    validate_id_slug("name", worker_name)?;
+                    if swarm.member(worker_name).is_some() {
+                        return Err(map_core_err(CoreError::InvalidState(format!(
+                            "swarm member '{worker_name}' already exists"
+                        ))));
+                    }
+                }
+                if let Some(ref src_name) = params.fork_from_member
+                    && swarm.member(src_name).is_none()
+                {
+                    return Err(map_core_err(CoreError::NotFound(format!(
+                        "fork source member '{src_name}'"
+                    ))));
+                }
+            }
+
+            for worker_name in planned_names {
+                let raw_sbx_name = format!("{}-{}", params.swarm_id, worker_name)
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '-'
+                        }
+                    })
+                    .take(63)
+                    .collect::<String>();
+                let sbx_name = if raw_sbx_name
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                {
+                    raw_sbx_name
+                } else {
+                    format!("s{raw_sbx_name}").chars().take(63).collect()
+                };
+                let spec = epsilon_proto::SandboxSpec {
+                    name: sbx_name,
+                    provider: provider_name.clone(),
+                    profile: params.profile.clone(),
+                    image: None,
+                    workdir: None,
+                    attachment: params.attachment,
+                    ttl_secs: None,
+                    idle_timeout_secs: None,
+                    env: BTreeMap::new(),
+                    provider_options: Value::Null,
+                    estimated_cost_cents: 0,
+                };
+                let step = async {
+                    let handle = self
+                        .compute_registry()
+                        .provision(spec, approve_budget)
+                        .await?;
+                    let runner = self.compute_registry().remote_runner_for(&handle)?;
+                    let workspace_fs = self.compute_registry().remote_fs_for(&handle)?;
+                    Ok::<_, CoreError>(crate::compute_rpc::SandboxSessionBinding {
+                        handle,
+                        runner,
+                        workspace_fs,
+                    })
+                }
+                .await;
+                match step {
+                    Ok(binding) => {
+                        pre_provisioned.insert(worker_name, binding);
+                    }
+                    Err(err) => {
+                        // Best-effort cleanup of any earlier shards provisioned in this call;
+                        // swarm roster has NOT been mutated. Any uncertain allocation remains
+                        // conservatively counted in the budget and surfaced in `--orphans`.
+                        for (_, prev) in pre_provisioned {
+                            let _ = self
+                                .compute_registry()
+                                .destroy(Some(&prev.handle.provider), &prev.handle.id, true)
+                                .await;
+                        }
+                        return Err(map_core_err(err));
+                    }
+                }
+            }
+        }
+
+        let add_result: Result<_, RpcError> = async {
             let mut swarm = swarm_arc.lock().await;
             let _workspace_dir_guard = validated_workspace_dir
                 .as_ref()
@@ -590,7 +763,7 @@ impl DaemonState {
                 .await
                 .map_err(map_core_err)?;
             let mut guards = Vec::new();
-            let paths: Vec<(String, String, String)> = members
+            let paths: Vec<(String, SessionId, String, String)> = members
                 .iter()
                 .map(|m| {
                     if start && !brief.trim().is_empty() {
@@ -598,15 +771,38 @@ impl DaemonState {
                     }
                     (
                         m.name.clone(),
+                        m.session_id.clone(),
                         m.workspace_path.clone(),
                         swarm.member_session_path(&m.name),
                     )
                 })
                 .collect();
-            (members, paths, guards)
+            Ok((members, paths, guards))
+        }
+        .await;
+
+        let (spawned, session_paths, wakeup_guards) = match add_result {
+            Ok(ok) => ok,
+            Err(err) => {
+                for (_, prev) in pre_provisioned {
+                    let _ = self
+                        .compute_registry()
+                        .destroy(Some(&prev.handle.provider), &prev.handle.id, true)
+                        .await;
+                }
+                return Err(err);
+            }
         };
 
-        for (name, workspace_path, session_path) in session_paths {
+        let mut provisioned_sandboxes = Vec::new();
+        for (name, session_id, workspace_path, session_path) in session_paths {
+            if let Some(binding) = pre_provisioned.remove(&name) {
+                let handle = binding.handle.clone();
+                self.bind_session_sandbox(session_id, binding)
+                    .map_err(map_core_err)?;
+                provisioned_sandboxes.push(handle);
+            }
+
             let record = self
                 .load_swarm_member_session(&params.swarm_id, &name, &workspace_path, &session_path)
                 .await
@@ -636,6 +832,10 @@ impl DaemonState {
         self.notify_swarm_activity(&params.swarm_id).await;
         self.sync_swarm_stall_status(&params.swarm_id).await;
         let mut response = json!({ "members": spawned });
+        if !provisioned_sandboxes.is_empty() {
+            response["sandboxes"] =
+                serde_json::to_value(&provisioned_sandboxes).unwrap_or(Value::Null);
+        }
         if let Some(prov) = agent_authored_prov {
             response["provenance"] = serde_json::to_value(prov).unwrap_or(Value::Null);
         }

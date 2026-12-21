@@ -1911,8 +1911,31 @@ impl DaemonState {
             )
             .await;
 
-        let agent = AgentLoop::load(self.agent_deps(), loop_cfg).await?;
+        let raw = self.fs.read_bytes(session_path).await?;
+        let mut deps = self.agent_deps();
+        let mut agent =
+            AgentLoop::load_from_raw_bytes(deps.clone(), loop_cfg.clone(), &raw).await?;
         let sid = agent.session_id().clone();
+        if let Some(entry) = self.session_sandbox_entry(&sid) {
+            match entry {
+                crate::compute_rpc::SessionSandboxEntry::Bound(binding) => {
+                    deps.process = Arc::clone(&binding.runner);
+                    loop_cfg.workspace_path = binding.handle.workspace_path.clone();
+                    loop_cfg.sandbox_mode = Some(binding.handle.attachment);
+                    agent = AgentLoop::load_from_raw_bytes(deps, loop_cfg, &raw)
+                        .await?
+                        .with_workspace_fs(Arc::clone(&binding.workspace_fs));
+                }
+                crate::compute_rpc::SessionSandboxEntry::Unavailable { handle, error } => {
+                    return Err(CoreError::ComputeProviderUnavailable(format!(
+                        "session '{}' is bound to sandbox '{}' on provider '{}' which is unavailable (refusing host-local fallback): {error}",
+                        sid.as_str(),
+                        handle.id,
+                        handle.provider
+                    )));
+                }
+            }
+        }
         if let Some(existing) = self.sessions.lock().await.get(&sid).cloned() {
             return Ok(existing);
         }
@@ -2118,7 +2141,30 @@ impl DaemonState {
             )
             .await;
 
-        let agent = AgentLoop::load_from_raw_bytes(self.agent_deps(), loop_cfg, &raw_bytes).await?;
+        let mut deps = self.agent_deps();
+        let mut agent =
+            AgentLoop::load_from_raw_bytes(deps.clone(), loop_cfg.clone(), &raw_bytes).await?;
+        let sid = agent.session_id().clone();
+        if let Some(entry) = self.session_sandbox_entry(&sid) {
+            match entry {
+                crate::compute_rpc::SessionSandboxEntry::Bound(binding) => {
+                    deps.process = Arc::clone(&binding.runner);
+                    loop_cfg.workspace_path = binding.handle.workspace_path.clone();
+                    loop_cfg.sandbox_mode = Some(binding.handle.attachment);
+                    agent = AgentLoop::load_from_raw_bytes(deps, loop_cfg, &raw_bytes)
+                        .await?
+                        .with_workspace_fs(Arc::clone(&binding.workspace_fs));
+                }
+                crate::compute_rpc::SessionSandboxEntry::Unavailable { handle, error } => {
+                    return Err(CoreError::ComputeProviderUnavailable(format!(
+                        "session '{}' is bound to sandbox '{}' on provider '{}' which is unavailable (refusing host-local fallback): {error}",
+                        sid.as_str(),
+                        handle.id,
+                        handle.provider
+                    )));
+                }
+            }
+        }
         Ok(self.register_agent_loop(agent).await)
     }
 

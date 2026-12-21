@@ -78,7 +78,12 @@ pub use circuit_breaker::{
     ProviderCircuitBreaker, is_breaker_trip_eligible,
 };
 pub use compute::{
-    BudgetedComputeManager, ComputeProvider, build_nixos_anywhere_bootstrap_plan, validate_vm_spec,
+    BudgetedComputeManager, BudgetedSandboxManager, ComputeProvider, SandboxDestroyOutcome,
+    SandboxExecTransport, SandboxProvider, SandboxReconcileReport, SharedComputeBudget,
+    build_nixos_anywhere_bootstrap_plan, is_definite_pre_allocation_rejection,
+    validate_sandbox_env_key, validate_sandbox_handle, validate_sandbox_id,
+    validate_sandbox_inventory, validate_sandbox_slug, validate_sandbox_spec,
+    validate_sandbox_workdir, validate_sandbox_workspace_path, validate_vm_spec,
 };
 pub use discovery::{
     AgentsDoc, BuiltinSkill, DEFAULT_MAX_MEMORY_MD_BYTES, DiscoveryBundle, DiscoveryConfig,
@@ -135,11 +140,12 @@ pub use project::{
     suggest_project_slug, validate_project_slug,
 };
 pub use project_config::{
-    BudgetSection, EffectiveProjectConfig, LEGACY_MCP_JSON_REL_PATH, LEGACY_WORKTREE_TOML_REL_PATH,
-    MAX_PROJECT_CONFIG_BYTES, McpSection, PROJECT_CONFIG_FILENAME, PROJECT_CONFIG_SCHEMA_VERSION,
-    ProjectConfig, ProjectConfigSource, ProjectSection, ProjectWorkspaceMode, SkillsSection,
-    SwarmsSection, WorkspaceSection, load_effective_project_config, parse_project_config,
-    render_default_epsilon_toml, resolve_effective_project_config, validate_repo_rel_path,
+    BudgetSection, ComputeSection, EffectiveProjectConfig, LEGACY_MCP_JSON_REL_PATH,
+    LEGACY_WORKTREE_TOML_REL_PATH, MAX_PROJECT_CONFIG_BYTES, McpSection, PROJECT_CONFIG_FILENAME,
+    PROJECT_CONFIG_SCHEMA_VERSION, ProjectConfig, ProjectConfigSource, ProjectSection,
+    ProjectWorkspaceMode, SkillsSection, SwarmsSection, WorkspaceSection,
+    load_effective_project_config, parse_project_config, render_default_epsilon_toml,
+    resolve_effective_project_config, validate_repo_rel_path,
 };
 pub use reflection::{
     BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID, BoardEventSubscription, CacheHitQuantiles,

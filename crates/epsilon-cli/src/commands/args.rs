@@ -694,6 +694,8 @@ pub enum Commands {
     File(FileArgs),
     /// Inspect or invoke daemon-managed MCP servers and tools.
     Mcp(McpArgs),
+    /// Provision, inspect, and destroy vendor-neutral remote/local compute sandboxes (`epsilon-compute-v1`).
+    Compute(ComputeArgs),
 
     // --- Agent Plumbing ---
     /// Apply deterministic atomic search/replace edits cleanly from `bash`.
@@ -1478,6 +1480,18 @@ pub enum SwarmCommands {
         /// Dispatch worker to a remote Personal Mesh peer matching a tag/capability/tier selector.
         #[arg(long, value_name = "TAG", conflicts_with = "worker_node")]
         node_selector: Option<String>,
+        /// Provision and attach a sandbox from `~/.config/epsilon/compute.json` (`epsilon-compute-v1`).
+        #[arg(long, value_name = "PROVIDER", conflicts_with_all = ["worker_node", "node_selector"])]
+        provider: Option<String>,
+        /// Optional provider-defined profile/flavor name (used with `--provider`).
+        #[arg(long, value_name = "PROFILE", requires = "provider")]
+        profile: Option<String>,
+        /// Sandbox execution attachment mode (`auto`, `remote-exec`, or `mesh-peer`).
+        #[arg(long, value_enum, requires = "provider")]
+        attachment: Option<CliAttachmentMode>,
+        /// Explicitly approve external compute spend for this spawn (`[D8]`).
+        #[arg(long, requires = "provider")]
+        approve_budget: bool,
     },
     /// Switch the model, server-side tools, or `CachedContent` prefix for a swarm member.
     Model {
@@ -1983,6 +1997,105 @@ pub enum ScheduleCommands {
     Cancel {
         /// Schedule identifier.
         id: String,
+    },
+}
+
+/// Sandbox execution attachment mode selector on the CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliAttachmentMode {
+    Auto,
+    #[value(name = "remote-exec", alias = "remote_exec")]
+    RemoteExec,
+    #[value(name = "mesh-peer", alias = "mesh_peer")]
+    MeshPeer,
+}
+
+impl CliAttachmentMode {
+    pub fn into_wire(self) -> Option<epsilon_proto::AttachmentMode> {
+        match self {
+            Self::Auto => None,
+            Self::RemoteExec => Some(epsilon_proto::AttachmentMode::RemoteExec),
+            Self::MeshPeer => Some(epsilon_proto::AttachmentMode::MeshPeer),
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct ComputeArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: ComputeCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ComputeCommands {
+    /// List configured compute providers, capabilities, and fail-closed budget status.
+    Providers,
+    /// Provision a new ephemeral sandbox through a configured provider.
+    Provision {
+        /// Sandbox slug name (`[a-z0-9][a-z0-9_-]{0,62}`).
+        name: String,
+        /// Provider key from `~/.config/epsilon/compute.json` (defaults to `default_provider`).
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+        /// Provider-defined profile/flavor name (for example `small`, `medium`).
+        #[arg(long, value_name = "PROFILE")]
+        profile: Option<String>,
+        /// Optional OCI image, template, or snapshot reference.
+        #[arg(long, value_name = "IMAGE")]
+        image: Option<String>,
+        /// Desired absolute workspace directory path inside the sandbox.
+        #[arg(long, value_name = "PATH")]
+        workdir: Option<String>,
+        /// Execution attachment mode (`auto`, `remote-exec`, or `mesh-peer`).
+        #[arg(long, value_enum)]
+        attachment: Option<CliAttachmentMode>,
+        /// Advisory max lifetime in seconds.
+        #[arg(long, value_name = "SECS")]
+        ttl_secs: Option<u64>,
+        /// Advisory idle pause/stop threshold in seconds.
+        #[arg(long, value_name = "SECS")]
+        idle_timeout_secs: Option<u64>,
+        /// Estimated cost in cents charged against the fail-closed `[D8]` compute budget.
+        #[arg(long, value_name = "CENTS", default_value_t = 0)]
+        estimated_cost_cents: u64,
+        /// Explicitly approve external compute spend for this call (`[D8]`).
+        #[arg(long)]
+        approve_budget: bool,
+    },
+    /// List sandboxes managed by configured compute providers.
+    List {
+        /// Filter to a single provider key.
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+        /// Show only untracked orphan sandboxes discovered during startup reconciliation.
+        #[arg(long)]
+        orphans: bool,
+    },
+    /// Query status for an existing sandbox.
+    Status {
+        /// Sandbox identifier.
+        id: String,
+        /// Provider key (defaults to `default_provider`).
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+    },
+    /// Destroy an existing sandbox (fails closed on dirty workspaces unless `--salvage` or `--force`).
+    Destroy {
+        /// Sandbox identifier.
+        id: String,
+        /// Provider key (defaults to `default_provider`).
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+        /// Bypass dirty-workspace protection (`PR-09`) and force destruction.
+        #[arg(long)]
+        force: bool,
+        /// Export a salvage artifact before destroying (`PR-09`).
+        #[arg(long)]
+        salvage: bool,
     },
 }
 

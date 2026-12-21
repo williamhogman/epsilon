@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use epsilon_proto::WorkspaceMode;
+use epsilon_proto::{AttachmentMode, WorkspaceMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
@@ -81,6 +81,23 @@ pub struct ProjectConfig {
     pub budget: BudgetSection,
     #[serde(default)]
     pub swarms: SwarmsSection,
+    #[serde(default)]
+    pub compute: ComputeSection,
+}
+
+/// Optional non-secret `[compute]` advisory defaults in checked-in `epsilon.toml` (`[D59]`).
+///
+/// Provider binary paths, hostnames, cloud project IDs, and credentials are strictly forbidden
+/// here and live solely in user-local `~/.config/epsilon/compute.json` (mode `0600`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComputeSection {
+    #[serde(default)]
+    pub default_profile: Option<String>,
+    #[serde(default)]
+    pub preferred_attachment: Option<AttachmentMode>,
+    #[serde(default)]
+    pub workdir: Option<String>,
 }
 
 /// Optional `[project]` metadata section in `epsilon.toml`.
@@ -336,6 +353,17 @@ fn validate_and_normalize_project_config(cfg: &mut ProjectConfig) -> CoreResult<
 
     for entry in &mut cfg.skills.paths {
         *entry = validate_repo_rel_path(entry, "skills.paths")?;
+    }
+
+    if let Some(ref mut profile) = cfg.compute.default_profile {
+        let trimmed = profile.trim();
+        crate::compute::validate_sandbox_slug("compute.default_profile", trimmed)?;
+        *profile = trimmed.to_owned();
+    }
+    if let Some(ref mut workdir) = cfg.compute.workdir {
+        let trimmed = workdir.trim();
+        crate::compute::validate_sandbox_workdir(trimmed)?;
+        *workdir = normalize_posix_path(trimmed);
     }
 
     Ok(())
@@ -1282,6 +1310,39 @@ mod tests {
         clean
             .validate_untrusted_hooks_and_skills(false)
             .expect("clean config passes untrusted check");
+    }
+
+    #[test]
+    fn compute_section_accepts_non_secret_advisory_hints_and_rejects_secrets_or_bad_paths() {
+        let parsed = parse_project_config(
+            "schema_version = 1\n[compute]\ndefault_profile = \"medium\"\npreferred_attachment = \"remote_exec\"\nworkdir = \"/workspace\"\n",
+        )
+        .expect("parse [compute] section");
+        assert_eq!(parsed.compute.default_profile.as_deref(), Some("medium"));
+        assert_eq!(
+            parsed.compute.preferred_attachment,
+            Some(AttachmentMode::RemoteExec)
+        );
+        assert_eq!(parsed.compute.workdir.as_deref(), Some("/workspace"));
+
+        // Unknown fields (such as provider binary paths or hostnames) fail closed.
+        assert!(
+            parse_project_config(
+                "schema_version = 1\n[compute]\ncommand = \"/usr/local/bin/provider\"\n"
+            )
+            .is_err()
+        );
+        // Traversal or /nix/store workdir fails closed.
+        assert!(
+            parse_project_config(
+                "schema_version = 1\n[compute]\nworkdir = \"/workspace/../etc\"\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_project_config("schema_version = 1\n[compute]\nworkdir = \"/nix/store/abc\"\n")
+                .is_err()
+        );
     }
 
     #[test]

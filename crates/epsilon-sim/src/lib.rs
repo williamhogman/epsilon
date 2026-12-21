@@ -15,7 +15,7 @@ pub use bus::{
     FakeEnvelopeCipher, FaultProfile,
 };
 pub use clock::{SeededRng, SleepGapEvent, VirtualClock};
-pub use compute::FakeComputeProvider;
+pub use compute::{FakeComputeProvider, FakeSandboxProvider};
 pub use fs::FakeFs;
 pub use liveness::{
     FakeProcessInspector, FakeProcessTelemetrySampler, FakeWorktreeLivenessInspector,
