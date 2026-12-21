@@ -12,8 +12,8 @@ use epsilon_core::{
 use epsilon_proto::{
     AgentDisposition, BoardMessage, BoardPayload, CausalProvenance, DaemonEvent, EntryKind,
     EventScope, FaultClass, MemberState, PromptMode, ScheduleId, SessionEntry, SessionId,
-    SessionMeta, SessionOutcome, SessionState, SwarmId, SystemNoticeKind, TaskInfo, TokenUsage,
-    WorkspaceMode,
+    SessionMeta, SessionOutcome, SessionState, SwarmId, SystemNoticeKind, TaskInfo, TaskState,
+    TokenUsage, WorkspaceMode,
 };
 use tokio::sync::oneshot;
 use tracing::{info, warn};
@@ -1289,8 +1289,9 @@ impl DaemonState {
                     || ctrl.has_pending_steer()
                     || ctrl.has_pending_follow_up()
             };
-            let skip_auto_reflection =
-                has_concurrent_work || self.has_running_tasks_for_session(&record.session_id);
+            let skip_auto_reflection = has_concurrent_work
+                || self.has_running_tasks_for_session(&record.session_id)
+                || self.is_session_waking(&record.session_id);
             self.handle_post_session_telemetry(
                 snap.meta,
                 snap.entries,
@@ -2097,6 +2098,9 @@ impl DaemonState {
         &self,
         record: &SessionRecord,
     ) -> bool {
+        if self.is_session_waking(&record.session_id) {
+            return false;
+        }
         let exit_decision = self.evaluate_session_turn_exit(record).await;
         if !exit_decision.flush_unacked_children.is_empty() {
             // Precedence #5: DO NOT SLEEP while unacked child faults exist!
@@ -2538,18 +2542,35 @@ pub(super) fn build_task_completed_batch_notice(tasks: &[TaskInfo]) -> QueuedSys
     lines.push(format!("{} background tasks finished:", tasks.len()));
     let mut ids = Vec::with_capacity(tasks.len());
     for task in tasks {
+        let command_summary = epsilon_core::truncate_command_summary(
+            &task.command,
+            epsilon_core::DEFAULT_COMMAND_SUMMARY_MAX_CHARS,
+        );
         ids.push(task.id.as_str().to_owned());
-        lines.push(format!(
-            "- Background task {} (`{}`) finished with state {:?}. Log: {}",
-            task.id,
-            task.command,
-            task.state,
-            task.log_path.as_deref().unwrap_or("none")
-        ));
+        if task.state == TaskState::Killed {
+            lines.push(format!(
+                "- Background task {} (`{}`) was cancelled externally (state {:?}). Log: {}",
+                task.id,
+                command_summary,
+                task.state,
+                task.log_path.as_deref().unwrap_or("none")
+            ));
+        } else {
+            lines.push(format!(
+                "- Background task {} (`{}`) finished with state {:?}. Log: {}",
+                task.id,
+                command_summary,
+                task.state,
+                task.log_path.as_deref().unwrap_or("none")
+            ));
+        }
     }
     let mut metadata = BTreeMap::new();
     metadata.insert("count".to_owned(), tasks.len().to_string());
     metadata.insert("task_ids".to_owned(), ids.join(","));
+    if tasks.iter().any(|t| t.state == TaskState::Killed) {
+        metadata.insert("cancelled_externally".to_owned(), "true".to_owned());
+    }
     if let Some(last) = tasks.last() {
         metadata.insert("task_id".to_owned(), last.id.as_str().to_owned());
         if let Some(log_path) = &last.log_path {

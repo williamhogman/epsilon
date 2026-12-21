@@ -258,6 +258,7 @@ async fn external_stdio_provider_full_contract_streaming_salvage_and_crash_recov
                 wait_ms: None,
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             Some(tx),
         )
@@ -342,6 +343,7 @@ async fn external_stdio_provider_full_contract_streaming_salvage_and_crash_recov
                 wait_ms: None,
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             None,
         )
@@ -442,6 +444,7 @@ async fn local_compute_provider_isolates_workspace_enforces_pr08_and_pr09_dirty_
                 wait_ms: None,
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             None,
         )

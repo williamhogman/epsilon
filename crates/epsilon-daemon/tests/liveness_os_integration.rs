@@ -1299,6 +1299,7 @@ async fn mf2_mf3_mf4_mf5_drain_pin_escaped_kill_multi_task_and_nonblocking_tokio
             background: true,
             wait_ms: None,
             direnv_mode: None,
+            stdin_open: None,
         })
         .await
         .expect("spawn bg mf2");
@@ -1391,6 +1392,7 @@ async fn mf2_mf3_mf4_mf5_drain_pin_escaped_kill_multi_task_and_nonblocking_tokio
             background: true,
             wait_ms: None,
             direnv_mode: None,
+            stdin_open: None,
         })
         .await
         .expect("spawn bg mf3");

@@ -127,6 +127,7 @@ async fn fake_process_runner_registers_backgrounded_task() {
                 wait_ms: Some(1_000),
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             None,
         )

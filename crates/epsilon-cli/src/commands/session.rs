@@ -227,7 +227,14 @@ pub(super) async fn run_task_command(
             }
         }
         TaskCommands::Kill { id } => {
-            let val = client.call("task.kill", json!({ "task_id": id })).await?;
+            let mut payload = json!({ "task_id": id });
+            if let Ok(caller_sid) = std::env::var("EPSILON_SESSION") {
+                let trimmed = caller_sid.trim();
+                if !trimmed.is_empty() {
+                    payload["caller_session_id"] = json!(trimmed);
+                }
+            }
+            let val = client.call("task.kill", payload).await?;
             if json_out {
                 print_json(&val)?;
             } else {

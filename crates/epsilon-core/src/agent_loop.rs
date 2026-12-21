@@ -8,7 +8,7 @@ use epsilon_proto::{
     AssistantPart, AttachmentMode, BashArgs, CoreTool, DaemonEvent, DirenvMode,
     DrainInterruptPhase, EntryId, EntryKind, ImageAttachment, ModelConfig, PromptMode, ScopeId,
     SessionEntry, SessionId, SessionMeta, SessionState, SwarmId, SystemNoticeKind, TaskInfo,
-    TokenUsage, ToolCall, ToolResult, ViewImageArgs,
+    TaskState, TokenUsage, ToolCall, ToolResult, ViewImageArgs,
 };
 use futures::channel::mpsc::UnboundedSender;
 use futures::future::FusedFuture;
@@ -787,23 +787,10 @@ impl AgentLoop {
     }
 
     /// Append a structured `SystemNoticeKind::TaskCompleted` entry when a background `bash` task
-    /// finishes so the agent wakes reactively without polling (`PR-03`, ADR 0003, ADR 0007).
+    /// finishes or is externally cancelled so the agent wakes reactively without polling
+    /// (`PR-03`, ADR 0003, ADR 0007).
     pub async fn deliver_task_completed(&mut self, task: &TaskInfo) -> CoreResult<SessionEntry> {
-        let command_summary =
-            truncate_command_summary(&task.command, DEFAULT_COMMAND_SUMMARY_MAX_CHARS);
-        let mut metadata = BTreeMap::new();
-        metadata.insert("task_id".to_owned(), task.id.as_str().to_owned());
-        metadata.insert("command".to_owned(), command_summary.clone());
-        if let Some(log_path) = &task.log_path {
-            metadata.insert("log_path".to_owned(), log_path.clone());
-        }
-        let body = format!(
-            "Background task {} (`{}`) finished with state {:?}. Log: {}",
-            task.id,
-            command_summary,
-            task.state,
-            task.log_path.as_deref().unwrap_or("none")
-        );
+        let (body, metadata) = format_task_exit_notice(task);
         self.emit(DaemonEvent::TaskExited { task: task.clone() });
         self.deliver_system_notice(
             SystemNoticeKind::TaskCompleted,
@@ -825,21 +812,7 @@ impl AgentLoop {
         if self.tree.contains_idempotency_key(&key) {
             return Ok(None);
         }
-        let command_summary =
-            truncate_command_summary(&task.command, DEFAULT_COMMAND_SUMMARY_MAX_CHARS);
-        let mut metadata = BTreeMap::new();
-        metadata.insert("task_id".to_owned(), task.id.as_str().to_owned());
-        metadata.insert("command".to_owned(), command_summary.clone());
-        if let Some(log_path) = &task.log_path {
-            metadata.insert("log_path".to_owned(), log_path.clone());
-        }
-        let body = format!(
-            "Background task {} (`{}`) finished with state {:?}. Log: {}",
-            task.id,
-            command_summary,
-            task.state,
-            task.log_path.as_deref().unwrap_or("none")
-        );
+        let (body, metadata) = format_task_exit_notice(task);
         self.emit(DaemonEvent::TaskExited { task: task.clone() });
         self.append_idempotent_system_notice(
             SystemNoticeKind::TaskCompleted,
@@ -1506,6 +1479,7 @@ impl AgentLoop {
             wait_ms: args.wait_ms,
             background: is_background,
             direnv_mode: self.config.direnv_mode,
+            stdin_open: args.stdin_open,
         };
 
         if is_background {
@@ -2303,6 +2277,37 @@ pub fn truncate_command_summary(cmd: &str, max_chars: usize) -> String {
     }
     let prefix: String = normalized.chars().take(max_chars).collect();
     format!("{prefix}... ({} bytes total)", cmd.len())
+}
+
+fn format_task_exit_notice(task: &TaskInfo) -> (String, BTreeMap<String, String>) {
+    let command_summary =
+        truncate_command_summary(&task.command, DEFAULT_COMMAND_SUMMARY_MAX_CHARS);
+    let mut metadata = BTreeMap::new();
+    metadata.insert("task_id".to_owned(), task.id.as_str().to_owned());
+    metadata.insert("command".to_owned(), command_summary.clone());
+    if let Some(log_path) = &task.log_path {
+        metadata.insert("log_path".to_owned(), log_path.clone());
+    }
+    let body = if task.state == TaskState::Killed {
+        metadata.insert("task_state".to_owned(), "killed".to_owned());
+        metadata.insert("cancelled_externally".to_owned(), "true".to_owned());
+        format!(
+            "Background task {} (`{}`) was cancelled externally (state {:?}). Log: {}",
+            task.id,
+            command_summary,
+            task.state,
+            task.log_path.as_deref().unwrap_or("none")
+        )
+    } else {
+        format!(
+            "Background task {} (`{}`) finished with state {:?}. Log: {}",
+            task.id,
+            command_summary,
+            task.state,
+            task.log_path.as_deref().unwrap_or("none")
+        )
+    };
+    (body, metadata)
 }
 
 /// Upper bound on each head/tail segment buffered in memory while draining live foreground

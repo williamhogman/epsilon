@@ -62,6 +62,8 @@ pub struct BashArgs {
     pub wait_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_open: Option<bool>,
 }
 
 /// Structured arguments for the `view_image` core tool.

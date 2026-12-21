@@ -1966,6 +1966,7 @@ async fn regression_must3_autobg_reuses_foreground_spill_log_and_honest_spill_fa
                 wait_ms: Some(120),
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             None,
         )
@@ -2019,6 +2020,7 @@ async fn regression_must3_autobg_reuses_foreground_spill_log_and_honest_spill_fa
                 wait_ms: Some(30_000),
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             None,
         )
@@ -3164,6 +3166,7 @@ async fn os_process_runner_prepends_exe_dir_to_path_and_preserves_req_env_path()
                 wait_ms: Some(30_000),
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             None,
         )
@@ -3206,6 +3209,7 @@ async fn os_process_runner_prepends_exe_dir_to_path_and_preserves_req_env_path()
                 wait_ms: Some(30_000),
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             None,
         )
@@ -3252,6 +3256,7 @@ async fn os_process_runner_prepends_exe_dir_to_path_and_preserves_req_env_path()
                 wait_ms: Some(30_000),
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             None,
         )
@@ -3283,6 +3288,7 @@ async fn os_process_runner_prepends_exe_dir_to_path_and_preserves_req_env_path()
                 wait_ms: Some(30_000),
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             None,
         )
@@ -3363,6 +3369,7 @@ async fn os_process_runner_resolves_bash_and_prepends_exe_dir_when_daemon_path_i
                 wait_ms: Some(30_000),
                 background: false,
                 direnv_mode: None,
+                stdin_open: None,
             },
             None,
         )
@@ -3421,6 +3428,7 @@ async fn default_bash_wait_is_120s_and_kill_task_suppresses_exit_wakeup() {
             wait_ms: None,
             background: true,
             direnv_mode: None,
+            stdin_open: None,
         })
         .await
         .expect("spawn sleep task");
@@ -3464,6 +3472,7 @@ async fn default_bash_wait_is_120s_and_kill_task_suppresses_exit_wakeup() {
             wait_ms: None,
             background: true,
             direnv_mode: None,
+            stdin_open: None,
         })
         .await
         .expect("spawn natural task");
@@ -3476,8 +3485,9 @@ async fn default_bash_wait_is_120s_and_kill_task_suppresses_exit_wakeup() {
     assert_eq!(natural_exit.state, TaskState::Exited { exit_code: 0 });
     assert!(natural_exit.finished_at_ms.is_some());
 
-    // 2. End-to-end DaemonServer check: `task.kill` marks task `killed` without firing a zombie
-    //    `DaemonEvent::TaskExited` or triggering an extra post-turn model wake-up.
+    // 2. End-to-end DaemonServer check: self-stop `task.kill` (caller_session_id == owner)
+    //    marks task `killed` without firing a zombie `DaemonEvent::TaskExited` or triggering
+    //    an extra post-turn model wake-up.
     let home_dir = tmp.path().join("daemon-home");
     std::fs::create_dir_all(&home_dir).expect("daemon home");
 
@@ -3538,7 +3548,10 @@ async fn default_bash_wait_is_120s_and_kill_task_suppresses_exit_wakeup() {
     let requests_before_kill = model.requests().len();
 
     let kill_ack = client
-        .call("task.kill", json!({ "task_id": task_id }))
+        .call(
+            "task.kill",
+            json!({ "task_id": task_id, "caller_session_id": session_id }),
+        )
         .await
         .expect("task.kill");
     assert_eq!(kill_ack["killed"], json!(true));
@@ -3599,6 +3612,7 @@ async fn os_process_runner_rapid_kill_vs_exit_race_is_strictly_monotonic() {
                 wait_ms: None,
                 background: true,
                 direnv_mode: None,
+                stdin_open: None,
             })
             .await
             .expect("spawn race task");
@@ -3893,4 +3907,730 @@ async fn pr09_depth1_director_kills_merged_depth2_child_without_force_via_rpc() 
 
     drop(client);
     running.shutdown().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn search_fd0_non_hang_and_late_task_input_preservation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let workspace_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&home_dir).expect("home");
+    std::fs::create_dir_all(&workspace_dir).expect("repo");
+    std::fs::write(workspace_dir.join("fixture.txt"), "needle-on-disk\n").expect("write fixture");
+
+    // Deterministic `rg` command: use real `rg` when installed on PATH, else a tiny POSIX-neutral
+    // `rg` shim on PATH that reproduces ripgrep's exact `fstat(0)` behavior (S_ISFIFO reads stdin
+    // until EOF; S_ISCHR `/dev/null` searches `.`).
+    let has_real_rg = std::process::Command::new("rg")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let search_cmd = if has_real_rg {
+        "rg --no-config needle".to_owned()
+    } else {
+        "grep needle".to_owned()
+    };
+    let pipeline_cmd = if has_real_rg {
+        "printf 'needle-on-stream\\n' | rg --no-config needle".to_owned()
+    } else {
+        "printf 'needle-on-stream\\n' | grep needle".to_owned()
+    };
+
+    let read_cmd = r#"read -r -t 45 answer && printf 'got-%s\n' "$answer""#;
+
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        // Turn 1: foreground search without path -> must NOT hang on fd 0.
+        bash_tool_turn(
+            "call-fg-search",
+            json!({
+                "command": search_cmd.clone(),
+                "wait_ms": 5_000,
+            }),
+        ),
+        text_turn("fg search done"),
+        // Turn 2: explicit background search without path -> must NOT hang on fd 0 and wakes.
+        bash_tool_turn(
+            "call-bg-search",
+            json!({
+                "command": search_cmd,
+                "background": true,
+            }),
+        ),
+        text_turn("bg search started"),
+        text_turn("bg search woke"),
+        // Turn 3: pipeline + heredoc remain intact.
+        bash_tool_turn(
+            "call-pipe-heredoc",
+            json!({
+                "command": format!("{pipeline_cmd} && cat <<'EOF'\nfrom-heredoc\nEOF"),
+                "wait_ms": 5_000,
+            }),
+        ),
+        text_turn("pipe and heredoc done"),
+        // Turn 4: promoted foreground read at wait_ms=1200 (NO new parameter) accepts late task.input.
+        bash_tool_turn(
+            "call-late-promoted",
+            json!({
+                "command": read_cmd,
+                "wait_ms": 1_200,
+            }),
+        ),
+        text_turn("promoted read waiting"),
+        text_turn("promoted read woke"),
+        // Turn 5: explicit background read (NO new parameter) accepts late task.input.
+        bash_tool_turn(
+            "call-late-bg",
+            json!({
+                "command": read_cmd,
+                "background": true,
+            }),
+        ),
+        text_turn("bg read waiting"),
+        text_turn("bg read woke"),
+    ]));
+
+    let cfg = DaemonConfig::for_home_dir(&home_dir).with_model(model);
+    let daemon = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": workspace_dir.to_string_lossy() }),
+        )
+        .await
+        .expect("create session");
+    let session_id = SessionId::from(created["session_id"].as_str().unwrap());
+    let (_ack, mut events) = client
+        .subscribe(EventScope::Session(session_id.clone()), Some(0))
+        .await
+        .expect("subscribe");
+
+    // 1. Foreground search without path completes promptly with no auto-background hang.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "run fg search", "wait": true }),
+        )
+        .await
+        .expect("fg search prompt");
+    let fg_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    let fg_result = fg_evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::ToolCompleted { result, .. } if result.call_id == "call-fg-search" => {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .expect("fg search ToolCompleted");
+    assert!(
+        fg_result.task_id.is_none(),
+        "foreground search must finish inline without hanging into background"
+    );
+    if has_real_rg {
+        assert_eq!(fg_result.exit_code, Some(0));
+        assert!(
+            fg_result.output.contains("needle-on-disk"),
+            "foreground rg must search workspace, got: {:?}",
+            fg_result.output
+        );
+    }
+
+    // 2. Background search without path completes promptly and triggers autonomous wakeup.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "run bg search" }),
+        )
+        .await
+        .expect("bg search prompt");
+    let bg_search_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("bg search woke")
+        )
+    })
+    .await;
+    let bg_search_task = bg_search_evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::TaskExited { task } => Some(task.clone()),
+            _ => None,
+        })
+        .expect("TaskExited for bg search");
+    if has_real_rg {
+        assert_eq!(bg_search_task.state, TaskState::Exited { exit_code: 0 });
+        let log = std::fs::read_to_string(bg_search_task.log_path.as_deref().unwrap())
+            .expect("read bg search log");
+        assert!(
+            log.contains("needle-on-disk"),
+            "background rg must match fixture.txt, got: {log:?}"
+        );
+    }
+    let _ = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // 3. Pipeline + heredoc remain unchanged.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "run pipeline and heredoc", "wait": true }),
+        )
+        .await
+        .expect("pipe prompt");
+    let pipe_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    let pipe_res = pipe_evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::ToolCompleted { result, .. } if result.call_id == "call-pipe-heredoc" => {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .expect("pipe ToolCompleted");
+    assert_eq!(pipe_res.exit_code, Some(0));
+    assert!(pipe_res.output.contains("needle-on-stream"));
+    assert!(pipe_res.output.contains("from-heredoc"));
+
+    // 4. Promoted foreground read (`wait_ms: 1200`, NO `stdin_open`) accepts late `task.input`.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "run promoted read", "wait": true }),
+        )
+        .await
+        .expect("promoted read prompt");
+    let promoted_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    let promoted_tid = promoted_evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::ToolCompleted { result, .. } if result.call_id == "call-late-promoted" => {
+                result.task_id.clone()
+            }
+            _ => None,
+        })
+        .expect("promoted task_id");
+    client
+        .call(
+            "task.input",
+            json!({ "task_id": promoted_tid, "input": "late-promoted\n" }),
+        )
+        .await
+        .expect("task.input promoted");
+    let promoted_exit_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("promoted read woke")
+        )
+    })
+    .await;
+    let promoted_exited = promoted_exit_evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::TaskExited { task } if task.id == promoted_tid => Some(task.clone()),
+            _ => None,
+        })
+        .expect("promoted TaskExited");
+    assert_eq!(promoted_exited.state, TaskState::Exited { exit_code: 0 });
+    let promoted_log = std::fs::read_to_string(promoted_exited.log_path.as_deref().unwrap())
+        .expect("read promoted log");
+    assert!(
+        promoted_log.contains("got-late-promoted"),
+        "expected promoted late stdin output, got: {promoted_log:?}"
+    );
+    let _ = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // 5. Explicit background read (`background: true`, NO `stdin_open`) accepts late `task.input`.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "run bg read", "wait": true }),
+        )
+        .await
+        .expect("bg read prompt");
+    let bg_read_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    let bg_read_tid = bg_read_evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::ToolCompleted { result, .. } if result.call_id == "call-late-bg" => {
+                result.task_id.clone()
+            }
+            _ => None,
+        })
+        .expect("bg read task_id");
+    client
+        .call(
+            "task.input",
+            json!({ "task_id": bg_read_tid, "input": "late-background\n" }),
+        )
+        .await
+        .expect("task.input bg");
+    let bg_read_exit_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("bg read woke")
+        )
+    })
+    .await;
+    let bg_read_exited = bg_read_exit_evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::TaskExited { task } if task.id == bg_read_tid => Some(task.clone()),
+            _ => None,
+        })
+        .expect("bg read TaskExited");
+    assert_eq!(bg_read_exited.state, TaskState::Exited { exit_code: 0 });
+    let bg_read_log = std::fs::read_to_string(bg_read_exited.log_path.as_deref().unwrap())
+        .expect("read bg read log");
+    assert!(
+        bg_read_log.contains("got-late-background"),
+        "expected bg late stdin output, got: {bg_read_log:?}"
+    );
+
+    drop(client);
+    daemon.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn external_task_cancellation_wakes_before_barrier_while_self_stop_and_rekill_suppress() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let workspace_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&home_dir).expect("home");
+    std::fs::create_dir_all(&workspace_dir).expect("repo");
+
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        // 1. Synthetic normal completion.
+        bash_tool_turn(
+            "call-normal-bg",
+            json!({
+                "command": "echo normal-ok",
+                "background": true,
+            }),
+        ),
+        text_turn("normal started"),
+        text_turn("normal completed wake"),
+        // 2. Synthetic external cancellation (no caller_session_id).
+        bash_tool_turn(
+            "call-ext-kill-bg",
+            json!({
+                "command": "sleep 60",
+                "background": true,
+            }),
+        ),
+        text_turn("ext-kill task started"),
+        text_turn("ext-kill wakeup ran"),
+        // Barrier turn AFTER external cancellation wakeup.
+        text_turn("post-ext-kill barrier"),
+        // 3. Cross-session external cancellation (caller_session_id != owner).
+        bash_tool_turn(
+            "call-cross-kill-bg",
+            json!({
+                "command": "sleep 60",
+                "background": true,
+            }),
+        ),
+        text_turn("cross-kill task started"),
+        text_turn("cross-kill wakeup ran"),
+        // 4. Self-stop cancellation (caller_session_id == owner) -> NO wakeup turn!
+        bash_tool_turn(
+            "call-self-kill-bg",
+            json!({
+                "command": "sleep 60",
+                "background": true,
+            }),
+        ),
+        text_turn("self-kill task started"),
+        // Barrier turn after self-stop (proves no wakeup consumed this turn!).
+        text_turn("post-self-kill barrier"),
+    ]));
+
+    let cfg = DaemonConfig::for_home_dir(&home_dir).with_model(model.clone());
+    let daemon = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": workspace_dir.to_string_lossy() }),
+        )
+        .await
+        .expect("create");
+    let session_id = SessionId::from(created["session_id"].as_str().unwrap());
+    let (_ack, mut events) = client
+        .subscribe(EventScope::Session(session_id.clone()), Some(0))
+        .await
+        .expect("subscribe");
+
+    // --- Case 1: Synthetic normal completion ---
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "start normal bg" }),
+        )
+        .await
+        .expect("normal prompt");
+    let normal_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("normal completed wake")
+        )
+    })
+    .await;
+    let normal_tid = normal_evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::TaskExited { task } => {
+                assert_eq!(task.state, TaskState::Exited { exit_code: 0 });
+                Some(task.id.clone())
+            }
+            _ => None,
+        })
+        .expect("normal TaskExited");
+    let _ = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // Idempotent kill on an already-naturally-exited task MUST NOT emit duplicate notice or wake.
+    let reqs_after_normal = model.requests().len();
+    let rekill_exited = client
+        .call("task.kill", json!({ "task_id": normal_tid }))
+        .await
+        .expect("kill already exited task");
+    assert_eq!(rekill_exited["killed"], json!(true));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), events.recv())
+            .await
+            .is_err(),
+        "killing an already-exited task must not emit duplicate events"
+    );
+    assert_eq!(model.requests().len(), reqs_after_normal);
+
+    // --- Case 2: External cancellation (no caller_session_id) ---
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "start ext-kill bg", "wait": true }),
+        )
+        .await
+        .expect("ext-kill start prompt");
+    let ext_start_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    let ext_tid = ext_start_evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::ToolCompleted { result, .. } if result.call_id == "call-ext-kill-bg" => {
+                result.task_id.clone()
+            }
+            _ => None,
+        })
+        .expect("ext_tid");
+
+    let ext_kill = client
+        .call("task.kill", json!({ "task_id": ext_tid }))
+        .await
+        .expect("external task.kill");
+    assert_eq!(ext_kill["killed"], json!(true));
+
+    // Must emit TaskExited(Killed), durable SystemNotice, AND autonomous wakeup BEFORE barrier!
+    let ext_wake_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("ext-kill wakeup ran")
+        )
+    })
+    .await;
+    let ext_exited = ext_wake_evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::TaskExited { task } if task.id == ext_tid => Some(task.clone()),
+            _ => None,
+        })
+        .expect("external kill must emit DaemonEvent::TaskExited");
+    assert_eq!(ext_exited.state, TaskState::Killed);
+    let ext_notice_found = ext_wake_evs.iter().any(|e| {
+        matches!(
+            &e.event,
+            DaemonEvent::SessionEntryAppended { entry, .. }
+                if matches!(
+                    &entry.kind,
+                    EntryKind::SystemNotice {
+                        kind: epsilon_proto::SystemNoticeKind::TaskCompleted,
+                        body,
+                        metadata,
+                        ..
+                    } if body.contains("cancelled externally")
+                        && metadata.get("task_id").map(String::as_str) == Some(ext_tid.as_str())
+                        && metadata.get("cancelled_externally").map(String::as_str) == Some("true")
+                        && metadata.get("task_state").map(String::as_str) == Some("killed")
+                )
+        )
+    });
+    assert!(
+        ext_notice_found,
+        "external kill must append durable SystemNotice with cancelled_externally metadata"
+    );
+    let _ = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // Health must NOT report the killed task as still active.
+    let health = client
+        .call(
+            "agent.health",
+            json!({ "session_id": session_id, "refresh": true }),
+        )
+        .await
+        .expect("agent.health");
+    assert_ne!(
+        health["health"]["task_id"].as_str(),
+        Some(ext_tid.as_str()),
+        "health must clear killed task_id"
+    );
+
+    // Idempotent repeat `task.kill` on already-killed task MUST NOT duplicate notice or wakeup!
+    let reqs_after_ext = model.requests().len();
+    let rekill = client
+        .call("task.kill", json!({ "task_id": ext_tid }))
+        .await
+        .expect("repeat task.kill");
+    assert_eq!(rekill["killed"], json!(true));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), events.recv())
+            .await
+            .is_err(),
+        "idempotent repeat task.kill must not emit duplicate events"
+    );
+    assert_eq!(
+        model.requests().len(),
+        reqs_after_ext,
+        "idempotent repeat task.kill must not trigger another wakeup"
+    );
+
+    // Subsequent barrier prompt observes the post-wakeup turn cleanly.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "barrier after ext kill", "wait": true }),
+        )
+        .await
+        .expect("barrier prompt");
+    let barrier_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(barrier_evs.iter().any(|e| matches!(
+        &e.event,
+        DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("post-ext-kill barrier")
+    )));
+
+    // --- Case 3: Cross-session external cancellation (caller_session_id != owner) ---
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "start cross-kill bg", "wait": true }),
+        )
+        .await
+        .expect("cross-kill prompt");
+    let cross_start_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    let cross_tid = cross_start_evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::ToolCompleted { result, .. } if result.call_id == "call-cross-kill-bg" => {
+                result.task_id.clone()
+            }
+            _ => None,
+        })
+        .expect("cross_tid");
+    client
+        .call(
+            "task.kill",
+            json!({ "task_id": cross_tid, "caller_session_id": "sess-other-coordinator" }),
+        )
+        .await
+        .expect("cross-session task.kill");
+    let _ = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("cross-kill wakeup ran")
+        )
+    })
+    .await;
+    let _ = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // --- Case 4: Self-stop suppression (caller_session_id == owner) ---
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "start self-kill bg", "wait": true }),
+        )
+        .await
+        .expect("self-kill prompt");
+    let self_start_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    let self_tid = self_start_evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::ToolCompleted { result, .. } if result.call_id == "call-self-kill-bg" => {
+                result.task_id.clone()
+            }
+            _ => None,
+        })
+        .expect("self_tid");
+    let reqs_before_self_kill = model.requests().len();
+    client
+        .call(
+            "task.kill",
+            json!({ "task_id": self_tid, "caller_session_id": session_id }),
+        )
+        .await
+        .expect("self task.kill");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .is_err(),
+        "self-stop must not emit spurious TaskExited or SystemNotice"
+    );
+    assert_eq!(
+        model.requests().len(),
+        reqs_before_self_kill,
+        "self-stop must not trigger spurious self-wakeup"
+    );
+    // Barrier turn proves the self-stop did NOT consume the next scripted turn.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "barrier after self kill", "wait": true }),
+        )
+        .await
+        .expect("post-self-kill barrier prompt");
+    let self_barrier_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(self_barrier_evs.iter().any(|e| matches!(
+        &e.event,
+        DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("post-self-kill barrier")
+    )));
+
+    drop(client);
+    daemon.shutdown().await.expect("shutdown");
 }

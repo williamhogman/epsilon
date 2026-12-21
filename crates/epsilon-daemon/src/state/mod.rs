@@ -371,6 +371,7 @@ pub struct DaemonState {
     waking_sessions: StdMutex<BTreeMap<SessionId, usize>>,
     scheduler: AsyncMutex<Scheduler>,
     tasks: StdMutex<BTreeMap<TaskId, TaskInfo>>,
+    claimed_external_kills: StdMutex<BTreeSet<TaskId>>,
     draining: AtomicBool,
     drain_notify: Arc<Notify>,
     /// Single-flight graceful drain controller (`#7 §4.1`, `F2-C7`), awaited by `SIGTERM`.
@@ -715,6 +716,7 @@ impl DaemonState {
             waking_sessions: StdMutex::new(BTreeMap::new()),
             scheduler: AsyncMutex::new(scheduler),
             tasks: StdMutex::new(BTreeMap::new()),
+            claimed_external_kills: StdMutex::new(BTreeSet::new()),
             draining: AtomicBool::new(false),
             drain_notify: Arc::new(Notify::new()),
             drain: Arc::new(DrainController::new()),

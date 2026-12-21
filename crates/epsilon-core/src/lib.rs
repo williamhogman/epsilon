@@ -190,7 +190,7 @@ pub use seams::{
     ModelEventStream, ModelMessage, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
     PipeLeakCheckOutcome, ProcessInspector, ProcessRunner, ProcessTelemetrySampler, RngSource,
     SalvageReport, SignalDeliveryOutcome, SignalTarget, WorkspaceBackend, WorkspaceFs,
-    WorkspaceHandle,
+    WorkspaceHandle, command_sniffs_fd0_non_interactively, should_open_bash_stdin,
 };
 pub use session_tree::{ActiveBranchTail, SessionTree};
 pub use stream_watchdog::{

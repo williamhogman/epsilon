@@ -1671,26 +1671,93 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_task_kill(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_task_kill(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: TaskIdParams = parse_params(params)?;
-        self.process
-            .kill_task(&params.task_id)
+        let before = self
+            .process
+            .task_status(&params.task_id)
             .await
             .map_err(map_core_err)?;
-        let updated_session = if let Ok(updated) = self.process.task_status(&params.task_id).await {
-            let sid = updated.session_id.clone();
-            self.record_task(updated);
-            Some(sid)
-        } else {
-            None
-        };
-        self.drain_notify.notify_waiters();
-        if let Some(sid) = updated_session {
-            let record_opt = self.sessions.lock().await.get(&sid).cloned();
-            if let Some(record) = record_opt {
-                self.maybe_transition_swarm_member_to_waiting(&record).await;
+        let owner_sid = before.session_id.clone();
+        let is_self_stop = params
+            .caller_session_id
+            .as_ref()
+            .is_some_and(|caller| caller == &owner_sid);
+
+        // Hold a session wakeup guard strictly BEFORE killing when this may be an external stop
+        // so neither `maybe_transition_swarm_member_to_waiting` nor a concurrent turn exit can
+        // transition the member to `Waiting` or arm/release a barrier before the external-kill
+        // wakeup is enqueued.
+        let wakeup_guard = (!is_self_stop).then(|| self.begin_session_wakeup(&owner_sid));
+
+        struct ExternalKillAckGuard<'a> {
+            pending_guard: Option<crate::os_seams::PendingTaskExitGuard>,
+            drain_notify: &'a tokio::sync::Notify,
+        }
+        impl Drop for ExternalKillAckGuard<'_> {
+            fn drop(&mut self) {
+                drop(self.pending_guard.take());
+                self.drain_notify.notify_waiters();
             }
         }
+
+        let (updated_opt, transitioned_to_killed, ack_guard) =
+            if let Some(os_runner) = &self.os_process {
+                let reserve_exit_delivery = !is_self_stop;
+                let (updated, transitioned, pending_guard) = os_runner
+                    .kill_task_with_outcome(&params.task_id, reserve_exit_delivery)
+                    .await
+                    .map_err(map_core_err)?;
+                let guard = pending_guard.map(|pg| ExternalKillAckGuard {
+                    pending_guard: Some(pg),
+                    drain_notify: &self.drain_notify,
+                });
+                (Some(updated), transitioned, guard)
+            } else {
+                self.process
+                    .kill_task(&params.task_id)
+                    .await
+                    .map_err(map_core_err)?;
+                let updated_opt = self.process.task_status(&params.task_id).await.ok();
+                let transitioned = if let Some(ref updated) = updated_opt
+                    && before.state == TaskState::Running
+                    && updated.state == TaskState::Killed
+                {
+                    self.claimed_external_kills
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(params.task_id.clone())
+                } else {
+                    false
+                };
+                (updated_opt, transitioned, None)
+            };
+
+        if transitioned_to_killed && !is_self_stop {
+            if let Some(updated) = updated_opt {
+                self.handle_task_exited(updated).await;
+            }
+            drop(wakeup_guard);
+            drop(ack_guard);
+        } else {
+            drop(wakeup_guard);
+            drop(ack_guard);
+            let updated_session = if let Some(updated) = updated_opt {
+                let sid = updated.session_id.clone();
+                self.record_task(updated);
+                Some(sid)
+            } else {
+                None
+            };
+            self.drain_notify.notify_waiters();
+            if let Some(sid) = updated_session {
+                let record_opt = self.sessions.lock().await.get(&sid).cloned();
+                if let Some(record) = record_opt {
+                    self.maybe_transition_swarm_member_to_waiting(&record).await;
+                }
+            }
+        }
+
         Ok(json!({
             "task_id": params.task_id,
             "killed": true,

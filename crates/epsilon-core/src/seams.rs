@@ -57,6 +57,501 @@ pub struct BashRunRequest {
     pub background: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direnv_mode: Option<DirenvMode>,
+    /// Optional explicit override for whether `fd 0` (`stdin`) stays open as a daemon-held pipe
+    /// (`Some(true)`) or is attached to `/dev/null` (`Some(false)`). When `None`, search CLIs
+    /// that sniff `fd 0` (`rg`, `ag`, `ack`, `ugrep`, `grep`, etc.) receive `/dev/null` in both
+    /// foreground and background so they never hang on an open pipe, while all other commands
+    /// keep `stdin` piped so existing auto-backgrounded and background `task.input` workflows
+    /// work with zero new parameter required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_open: Option<bool>,
+}
+
+/// Returns `true` when `command` invokes a search CLI tool (such as `rg`, `ag`, `ack`, `ugrep`,
+/// or `grep`) as the leading command of a shell segment without an explicit shell `read` stage.
+///
+/// Search tools inspect `fstat(0)`: when `fd 0` is a pipe (`S_ISFIFO`) rather than `/dev/null`
+/// (`S_ISCHR`), they read stdin until EOF instead of searching the working directory and hang
+/// indefinitely when `fd 0` is an open daemon-held pipe.
+pub fn command_sniffs_fd0_non_interactively(command: &str) -> bool {
+    let mut saw_search_tool = false;
+    let mut saw_interactive_read = false;
+    scan_fd0_command(command, 0, &mut saw_search_tool, &mut saw_interactive_read);
+    saw_search_tool && !saw_interactive_read
+}
+
+fn scan_fd0_command(
+    command: &str,
+    depth: u8,
+    saw_search_tool: &mut bool,
+    saw_interactive_read: &mut bool,
+) {
+    if depth > 4 {
+        return;
+    }
+    for segment in split_shell_list_segments(command) {
+        // Only inspect the first stage of each pipeline (downstream pipeline stages receive their
+        // `fd 0` from the upstream pipe regardless of outer bash `fd 0`).
+        let first_stage = first_pipeline_stage(segment);
+        if let Some(cmd_name) = leading_command_basename(first_stage) {
+            if cmd_name == "read" {
+                *saw_interactive_read = true;
+            } else if matches!(
+                cmd_name,
+                "rg" | "ag"
+                    | "ack"
+                    | "ack-grep"
+                    | "ug"
+                    | "ugrep"
+                    | "pt"
+                    | "sift"
+                    | "ucg"
+                    | "grep"
+                    | "egrep"
+                    | "fgrep"
+                    | "ggrep"
+            ) {
+                *saw_search_tool = true;
+            }
+        }
+        // Also inspect bare subshells `(cd /tmp && rg)` whose body was preserved by paren tracking.
+        let trimmed_stage = first_stage.trim();
+        if trimmed_stage.starts_with('(')
+            && trimmed_stage.ends_with(')')
+            && trimmed_stage.len() >= 2
+        {
+            scan_fd0_command(
+                &trimmed_stage[1..trimmed_stage.len() - 1],
+                depth + 1,
+                saw_search_tool,
+                saw_interactive_read,
+            );
+        }
+        // Also inspect `$(...)` command substitutions inside the first stage (e.g. `out=$(rg pat)`).
+        for inner in extract_command_substitutions(first_stage) {
+            scan_fd0_command(inner, depth + 1, saw_search_tool, saw_interactive_read);
+        }
+    }
+}
+
+fn extract_command_substitutions(stage: &str) -> Vec<&str> {
+    let bytes = stage.as_bytes();
+    let mut subs = Vec::new();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            // Skip arithmetic expansion `$((...))`.
+            if i + 2 < bytes.len() && bytes[i + 2] == b'(' {
+                i += 3;
+                continue;
+            }
+            let content_start = i + 2;
+            let mut j = content_start;
+            let mut paren_depth = 1usize;
+            let mut sub_single = false;
+            let mut sub_double = false;
+            let mut sub_escaped = false;
+            while j < bytes.len() && paren_depth > 0 {
+                let c = bytes[j];
+                if sub_escaped {
+                    sub_escaped = false;
+                    j += 1;
+                    continue;
+                }
+                if !sub_single && c == b'\\' {
+                    sub_escaped = true;
+                    j += 1;
+                    continue;
+                }
+                if !sub_double && c == b'\'' {
+                    sub_single = !sub_single;
+                } else if !sub_single && c == b'"' {
+                    sub_double = !sub_double;
+                } else if !sub_single && !sub_double {
+                    if c == b'(' {
+                        paren_depth += 1;
+                    } else if c == b')' {
+                        paren_depth -= 1;
+                        if paren_depth == 0 {
+                            subs.push(&stage[content_start..j]);
+                            break;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            i = j.saturating_add(1);
+            continue;
+        }
+        i += 1;
+    }
+    subs
+}
+
+/// Canonical `fd 0` (`stdin`) policy shared across `OsProcessRunner` and background remote exec:
+/// - Explicit `req.stdin_open == Some(true)` -> open pipe (`Stdio::piped()`) for `task.input`.
+/// - Explicit `req.stdin_open == Some(false)` -> `/dev/null` (`Stdio::null()`).
+/// - Unspecified (`None`):
+///   - Search/CLI commands that sniff `fd 0` (`rg`, `ag`, `ack`, `ugrep`, `grep`, etc.) receive
+///     `/dev/null` (`Stdio::null()`) in both foreground and background so they search `.` and
+///     never hang indefinitely on an open daemon-held pipe.
+///   - All other commands keep `fd 0` piped (`Stdio::piped()`), preserving 100% backward
+///     compatibility for existing `background: true` and auto-backgrounded `wait_ms` interactive
+///     `task.input` workflows without requiring any opt-in parameter.
+pub fn should_open_bash_stdin(req: &BashRunRequest) -> bool {
+    if let Some(explicit) = req.stdin_open {
+        return explicit;
+    }
+    !command_sniffs_fd0_non_interactively(&req.command)
+}
+
+fn split_shell_list_segments(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut segments = Vec::new();
+    let mut pending_heredocs: Vec<(String, bool)> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if b == b'(' {
+                paren_depth = paren_depth.saturating_add(1);
+                i += 1;
+                continue;
+            }
+            if b == b')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            // Detect unquoted heredoc operator `<<` / `<<-` (excluding herestring `<<<`) so
+            // literal heredoc body lines are never misparsed as executable shell segments.
+            if b == b'<'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'<'
+                && bytes.get(i + 2) != Some(&b'<')
+                && let Some((delim, strip_tabs, next_i)) = parse_heredoc_delimiter(command, i + 2)
+            {
+                pending_heredocs.push((delim, strip_tabs));
+                i = next_i;
+                continue;
+            }
+            if b == b'\n' {
+                if paren_depth == 0 {
+                    segments.push(&command[start..i]);
+                    i += 1;
+                    if !pending_heredocs.is_empty() {
+                        for (delim, strip_tabs) in pending_heredocs.drain(..) {
+                            i = skip_heredoc_body(command, i, &delim, strip_tabs);
+                        }
+                    }
+                    start = i;
+                    continue;
+                } else if !pending_heredocs.is_empty() {
+                    i += 1;
+                    for (delim, strip_tabs) in pending_heredocs.drain(..) {
+                        i = skip_heredoc_body(command, i, &delim, strip_tabs);
+                    }
+                    continue;
+                }
+            }
+            if paren_depth == 0 {
+                let split_len = if b == b';' {
+                    1
+                } else if i + 1 < bytes.len()
+                    && ((b == b'&' && bytes[i + 1] == b'&') || (b == b'|' && bytes[i + 1] == b'|'))
+                {
+                    2
+                } else {
+                    0
+                };
+                if split_len > 0 {
+                    segments.push(&command[start..i]);
+                    i += split_len;
+                    start = i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if start < command.len() {
+        segments.push(&command[start..]);
+    }
+    segments
+}
+
+fn parse_heredoc_delimiter(command: &str, mut i: usize) -> Option<(String, bool, usize)> {
+    let bytes = command.as_bytes();
+    let strip_tabs = if bytes.get(i) == Some(&b'-') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let mut delim = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut consumed_any = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            let ch = command[i..].chars().next()?;
+            delim.push(ch);
+            escaped = false;
+            consumed_any = true;
+            i += ch.len_utf8();
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            consumed_any = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            consumed_any = true;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            consumed_any = true;
+            i += 1;
+            continue;
+        }
+        if !in_single
+            && !in_double
+            && matches!(
+                b,
+                b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+            )
+        {
+            break;
+        }
+        let ch = command[i..].chars().next()?;
+        delim.push(ch);
+        consumed_any = true;
+        i += ch.len_utf8();
+    }
+    if consumed_any && !delim.is_empty() {
+        Some((delim, strip_tabs, i))
+    } else {
+        None
+    }
+}
+
+fn skip_heredoc_body(command: &str, mut i: usize, delim: &str, strip_tabs: bool) -> usize {
+    let bytes = command.as_bytes();
+    while i < bytes.len() {
+        let line_start = i;
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        let raw_line = &command[line_start..i];
+        let trimmed_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let candidate = if strip_tabs {
+            trimmed_cr.trim_start_matches('\t')
+        } else {
+            trimmed_cr
+        };
+        if i < bytes.len() && bytes[i] == b'\n' {
+            i += 1;
+        }
+        if candidate == delim {
+            break;
+        }
+    }
+    i
+}
+
+fn first_pipeline_stage(segment: &str) -> &str {
+    let bytes = segment.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if b == b'(' {
+                paren_depth = paren_depth.saturating_add(1);
+                i += 1;
+                continue;
+            }
+            if b == b')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            if paren_depth == 0 && b == b'|' {
+                return &segment[..i];
+            }
+        }
+        i += 1;
+    }
+    segment
+}
+
+fn is_shell_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn leading_command_basename(stage: &str) -> Option<&str> {
+    let mut tokens = stage.split_whitespace().peekable();
+    while let Some(tok) = tokens.next() {
+        let cleaned = tok.trim_matches(|c| matches!(c, '(' | ')' | '{' | '}' | '!' | '"' | '\''));
+        if cleaned.is_empty() || is_shell_env_assignment(cleaned) {
+            continue;
+        }
+        let base = cleaned.rsplit('/').next().unwrap_or(cleaned);
+        match base {
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" => {
+                continue;
+            }
+            "env" | "command" | "exec" | "time" | "nohup" => {
+                // Skip leading flags (e.g. `env -i`, `command -p`, `exec --`).
+                while let Some(&next) = tokens.peek() {
+                    if next == "--" {
+                        tokens.next();
+                        break;
+                    }
+                    if next.starts_with('-') || is_shell_env_assignment(next) {
+                        tokens.next();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            "nice" | "stdbuf" => {
+                while let Some(&next) = tokens.peek() {
+                    if next == "--" {
+                        tokens.next();
+                        break;
+                    }
+                    if next.starts_with('-') {
+                        let takes_val = matches!(next, "-n" | "-i" | "-o" | "-e");
+                        tokens.next();
+                        if takes_val {
+                            let _ = tokens.next();
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            "timeout" => {
+                while let Some(&next) = tokens.peek() {
+                    if next == "--" {
+                        tokens.next();
+                        break;
+                    }
+                    if next.starts_with('-') {
+                        let takes_val = matches!(next, "-k" | "-s" | "--kill-after" | "--signal");
+                        tokens.next();
+                        if takes_val {
+                            let _ = tokens.next();
+                        }
+                    } else if next.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                        tokens.next();
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            _ => return Some(base),
+        }
+    }
+    None
 }
 
 /// One live output chunk emitted while a `bash` invocation is running.
@@ -377,4 +872,114 @@ pub trait ProcessInspector: Send + Sync {
         session_id: &SessionId,
         root: crate::liveness::ProcessIdentity,
     ) -> CoreResult<PipeLeakCheckOutcome>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(
+        command: &str,
+        background: bool,
+        wait_ms: Option<u64>,
+        stdin_open: Option<bool>,
+    ) -> BashRunRequest {
+        BashRunRequest {
+            session_id: SessionId::from("sess-test"),
+            call_id: "call-1".to_owned(),
+            command: command.to_owned(),
+            cwd: "/tmp".to_owned(),
+            env: BTreeMap::new(),
+            wait_ms,
+            background,
+            direnv_mode: None,
+            stdin_open,
+        }
+    }
+
+    #[test]
+    fn search_commands_default_to_null_stdin_in_foreground_and_background() {
+        for cmd in [
+            "rg --no-config needle",
+            "cd /tmp/ws && rg --no-config needle",
+            "rg needle | head -n 5",
+            "FOO=1 /usr/bin/rg needle",
+            "env -i PATH=/usr/bin rg needle",
+            "timeout -k 2 10 rg needle",
+            "if rg -q needle; then echo found; fi",
+            "(rg needle)",
+            "(rg)",
+            "(cd /tmp && rg)",
+            "out=$(rg --no-config needle)",
+            "v=$(rg needle)",
+            "count=$(rg -l needle | wc -l)",
+            "out=$(cd /tmp && rg)",
+            "echo \"don't fail: $(rg needle)\"",
+            "cat <<'EOF'\nhello\nEOF\nrg needle",
+            "grep needle",
+            "ag needle",
+            "ack needle",
+            "ugrep needle",
+        ] {
+            assert!(
+                command_sniffs_fd0_non_interactively(cmd),
+                "expected search command to be detected: {cmd}"
+            );
+            assert!(
+                !should_open_bash_stdin(&req(cmd, false, Some(1200), None)),
+                "foreground search must use /dev/null: {cmd}"
+            );
+            assert!(
+                !should_open_bash_stdin(&req(cmd, true, None, None)),
+                "background search must use /dev/null: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_and_pipeline_commands_preserve_backward_compatible_stdin() {
+        for cmd in [
+            "cd /tmp/ws && read -r -t 45 answer && printf 'got-%s\\n' \"$answer\"",
+            "read -r line && echo \"got:$line\"",
+            "read -r pat && rg \"$pat\" .",
+            "printf 'needle-on-stream\\n' | rg --no-config needle",
+            "cat <<'EOF'\nfrom-heredoc\nEOF",
+            "cat <<'EOF'\nrg needle\nEOF",
+            "cat <<-'END'\n\trg needle\n\tEND",
+            "cat <<EOF | grep needle\nrg needle\nEOF",
+            "cat <<\\é\nrg needle\né",
+            "printf \"don't %s\\n\" '$(rg needle)' && cat",
+            "echo $$ > /tmp/pid; exec sleep 30",
+            "echo \"rg needle\"",
+        ] {
+            assert!(
+                !command_sniffs_fd0_non_interactively(cmd),
+                "command must preserve open stdin pipe: {cmd}"
+            );
+            assert!(
+                should_open_bash_stdin(&req(cmd, false, Some(1200), None)),
+                "promoted foreground wait_ms=1200 must keep stdin piped: {cmd}"
+            );
+            assert!(
+                should_open_bash_stdin(&req(cmd, true, None, None)),
+                "background task must keep stdin piped without opt-in flag: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_stdin_open_overrides_default_policy() {
+        assert!(should_open_bash_stdin(&req(
+            "rg --no-config needle",
+            true,
+            None,
+            Some(true)
+        )));
+        assert!(!should_open_bash_stdin(&req(
+            "read -r line",
+            true,
+            None,
+            Some(false)
+        )));
+    }
 }

@@ -383,6 +383,7 @@ mod tests {
                     wait_ms: None,
                     background: false,
                     direnv_mode: None,
+                    stdin_open: None,
                 },
                 Some(tx),
             )

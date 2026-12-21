@@ -611,7 +611,12 @@ async fn swarm_tree_and_recursive_kill_enforces_atomic_pr09_and_kills_tasks() {
     // Stop helper-1's background task so subtree is quiescent; dirty check MUST now fail closed
     // atomically with `DIRTY_WORKSPACE`, leaving parent intact!
     let bg_task_id = task_list[0]["id"].as_str().unwrap().to_owned();
-    rpc_ok(&state, "task.kill", json!({ "task_id": bg_task_id })).await;
+    rpc_ok(
+        &state,
+        "task.kill",
+        json!({ "task_id": bg_task_id, "caller_session_id": helper_sid }),
+    )
+    .await;
 
     let dirty_err = rpc_err(
         &state,
