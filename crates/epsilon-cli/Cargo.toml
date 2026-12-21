@@ -17,9 +17,12 @@ base64 = { workspace = true }
 clap = { workspace = true }
 dirs = { workspace = true }
 epsilon-bus = { workspace = true }
+epsilon-coord = { workspace = true }
 epsilon-core = { workspace = true }
+epsilon-crypto = { workspace = true }
 epsilon-daemon = { workspace = true }
 epsilon-proto = { workspace = true }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
 epsilon-tui = { workspace = true }
 epsilon-web = { workspace = true }
 libc = { workspace = true }

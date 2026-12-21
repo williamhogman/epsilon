@@ -1,0 +1,45 @@
+[package]
+name = "epsilon-coord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Trustless global coordinator and cross-CA multiplayer foundation for epsilon"
+
+[lib]
+name = "epsilon_coord"
+path = "src/lib.rs"
+
+[[bin]]
+name = "epsilon-coord"
+path = "src/main.rs"
+
+[dependencies]
+base64 = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "digest", "precomputed-tables", "zeroize"] }
+epsilon-crypto = { workspace = true }
+epsilon-proto = { workspace = true }
+futures = { workspace = true }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { version = "0.10", default-features = false }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+rand_chacha = { workspace = true }
+tempfile = { workspace = true }

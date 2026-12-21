@@ -65,7 +65,7 @@ pub struct Cli {
 Command Groups:
   Core:               setup, doctor, init, cos (alias: user-agent), status, tui, web, attach, ssh, run
   Projects & Swarms:  project, swarm, board, card, inbox, agent, session, task, schedule
-  Mesh & Pairing:     mesh, bus, policy, cp, git-sync
+  Mesh & Pairing:     mesh, bus, coord, policy, cp, git-sync
   Daemon & Models:    daemon, models, cache, file, mcp
   Agent Plumbing:     patch, read, show, artifact, telemetry"
 )]
@@ -675,6 +675,8 @@ pub enum Commands {
     Mesh(crate::mesh::MeshArgs),
     /// Manage zero-trust `epsilon-bus` identities, swarm CA certs, and rendezvous.
     Bus(crate::bus::BusArgs),
+    /// Run or interact with trustless global `epsilon-coord` coordinators.
+    Coord(super::coord::CoordArgs),
     /// Inspect or configure local-only receiver-side inbound execution policy.
     Policy(crate::policy_inbox::PolicyArgs),
     /// Copy files to or from a daemon workspace via verified chunked transfer.

@@ -1,0 +1,574 @@
+//! HTTP/1.1 + WebSocket server for `epsilon-coord` built over `hyper` 1 and `tokio-tungstenite`
+//! (ADR 0027).
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use epsilon_crypto::Clock;
+use futures::{SinkExt, StreamExt};
+use http::{HeaderMap, Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use rand::TryRngCore;
+use rand::rngs::OsRng;
+use serde::Serialize;
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
+use tracing::warn;
+
+use crate::auth::{RateLimiter, authorize_request};
+use crate::config::{
+    COORD_PROTOCOL_VERSION, CoordServerConfig, CoordServerInfo, HostingMode, MAX_PAIR_ATTEMPTS,
+};
+use crate::directory::{DirectoryStore, NodeAnnouncement};
+use crate::error::{CoordError, CoordResult};
+use crate::mailbox::{MailboxStore, SealedMailboxEnvelope, StoredMailboxEnvelope};
+use crate::pairing::{
+    CreatePairSlotRequest, PairingBroker, SubmitPairAttemptRequest, SubmitPairConfirmRequest,
+};
+
+const MAX_LONG_POLL_WAIT_MS: u64 = 30_000;
+
+struct SharedState {
+    config: CoordServerConfig,
+    clock: Arc<dyn Clock>,
+    rate_limiter: Mutex<RateLimiter>,
+    directory: Mutex<DirectoryStore>,
+    pairing: Mutex<PairingBroker>,
+    mailbox: Mutex<MailboxStore>,
+    shutdown_tx: broadcast::Sender<()>,
+}
+
+/// Running handle for an `epsilon-coord` server instance.
+pub struct CoordServerHandle {
+    addr: SocketAddr,
+    shutdown_tx: broadcast::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl CoordServerHandle {
+    /// Bind and start an `epsilon-coord` server on `config.bind_addr`.
+    pub async fn bind(config: CoordServerConfig, clock: Arc<dyn Clock>) -> CoordResult<Self> {
+        let now_ms = clock.now_ms();
+        let mailbox_store = MailboxStore::open(
+            config.mailbox_limits.clone(),
+            config.storage_path.clone(),
+            now_ms,
+        )?;
+        let listener = TcpListener::bind(config.bind_addr).await?;
+        let addr = listener.local_addr()?;
+        let (shutdown_tx, _) = broadcast::channel(8);
+
+        let state = Arc::new(SharedState {
+            directory: Mutex::new(DirectoryStore::new(config.directory_limits.clone())),
+            pairing: Mutex::new(PairingBroker::new(config.pairing_limits.clone())),
+            mailbox: Mutex::new(mailbox_store),
+            rate_limiter: Mutex::new(RateLimiter::default()),
+            config,
+            clock,
+            shutdown_tx: shutdown_tx.clone(),
+        });
+
+        let mut accept_shutdown_rx = shutdown_tx.subscribe();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = accept_shutdown_rx.recv() => {
+                        break;
+                    }
+                    accepted = listener.accept() => {
+                        let (stream, peer_addr) = match accepted {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                warn!(error = %err, "coord accept error");
+                                continue;
+                            }
+                        };
+                        let conn_state = Arc::clone(&state);
+                        let mut conn_shutdown = state.shutdown_tx.subscribe();
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req| {
+                                handle_request(Arc::clone(&conn_state), peer_addr, req)
+                            });
+                            let conn = http1::Builder::new()
+                                .serve_connection(io, svc)
+                                .with_upgrades();
+                            tokio::pin!(conn);
+                            tokio::select! {
+                                res = &mut conn => {
+                                    if let Err(err) = res {
+                                        tracing::debug!(error = %err, "coord HTTP connection ended");
+                                    }
+                                }
+                                _ = conn_shutdown.recv() => {
+                                    conn.as_mut().graceful_shutdown();
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            shutdown_tx,
+            task,
+        })
+    }
+
+    /// Return the actual bound socket address (useful when binding `127.0.0.1:0`).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Return the `http://...` base URL of this server.
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Gracefully shut down the server and await its accept loop.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(());
+        let _ = self.task.await;
+    }
+}
+
+type Resp = Response<Full<Bytes>>;
+
+fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Resp {
+    let encoded = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(encoded)))
+        .expect("valid HTTP response")
+}
+
+fn error_response(err: &CoordError) -> Resp {
+    let status = match err {
+        CoordError::InvalidInput(_)
+        | CoordError::InvalidPakePoint
+        | CoordError::InvalidPin(_)
+        | CoordError::Serialization(_) => StatusCode::BAD_REQUEST,
+        CoordError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+        CoordError::InvalidPow(_) => StatusCode::FORBIDDEN,
+        CoordError::NotFound | CoordError::SlotNotFound => StatusCode::NOT_FOUND,
+        CoordError::SlotBurned | CoordError::SlotCompleted | CoordError::SlotExpired => {
+            StatusCode::GONE
+        }
+        CoordError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        CoordError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        CoordError::QuotaExceeded(_) => StatusCode::INSUFFICIENT_STORAGE,
+        CoordError::Expired { .. } => StatusCode::GONE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let payload = serde_json::json!({ "error": err.to_string() });
+    json_response(status, &payload)
+}
+
+fn parse_query_u64(query: Option<&str>, key: &str) -> Option<u64> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return v.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+async fn read_body_limited(req: Request<Incoming>, max_bytes: usize) -> CoordResult<Bytes> {
+    let limited = Limited::new(req.into_body(), max_bytes);
+    let collected = limited
+        .collect()
+        .await
+        .map_err(|_| CoordError::PayloadTooLarge)?;
+    Ok(collected.to_bytes())
+}
+
+fn build_server_info(cfg: &CoordServerConfig) -> CoordServerInfo {
+    let (pow_difficulty_bits, pow_ttl_ms) = match &cfg.hosting_mode {
+        HostingMode::Open(o) => (Some(o.pow_difficulty_bits), Some(o.pow_ttl_ms)),
+        HostingMode::Private(_) => (None, None),
+    };
+    CoordServerInfo {
+        protocol_version: COORD_PROTOCOL_VERSION.to_owned(),
+        hosting_mode: cfg.hosting_mode.label().to_owned(),
+        pow_difficulty_bits,
+        pow_ttl_ms,
+        relay: cfg.relay.clone(),
+        max_envelope_bytes: cfg.mailbox_limits.max_envelope_bytes,
+        max_mailbox_ttl_ms: cfg.mailbox_limits.max_ttl_ms,
+        max_pair_attempts: MAX_PAIR_ATTEMPTS,
+    }
+}
+
+fn check_auth(
+    state: &SharedState,
+    peer_addr: SocketAddr,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+    body: &[u8],
+    now_ms: u64,
+) -> CoordResult<()> {
+    let client_key = peer_addr.ip().to_string();
+    let mut limiter = state
+        .rate_limiter
+        .lock()
+        .map_err(|_| CoordError::Transport("rate limiter lock poisoned".to_owned()))?;
+    authorize_request(
+        &state.config.hosting_mode,
+        &mut limiter,
+        &client_key,
+        headers,
+        method.as_str(),
+        path,
+        body,
+        now_ms,
+    )
+}
+
+async fn handle_request(
+    state: Arc<SharedState>,
+    peer_addr: SocketAddr,
+    req: Request<Incoming>,
+) -> Result<Resp, std::convert::Infallible> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let query = req.uri().query().map(str::to_owned);
+    let headers = req.headers().clone();
+    let now_ms = state.clock.now_ms();
+
+    // Public server capability advertisement: always accessible without auth so clients can
+    // discover relay URLs, hosting mode, and PoW parameters.
+    if method == Method::GET && path == "/v1/info" {
+        let info = build_server_info(&state.config);
+        return Ok(json_response(StatusCode::OK, &info));
+    }
+
+    // WebSocket upgrade route: `GET /v1/mailbox/{mailbox_id}/ws?after_seq=<N>`
+    if method == Method::GET
+        && let Some(rest) = path.strip_prefix("/v1/mailbox/")
+        && let Some(mailbox_id) = rest.strip_suffix("/ws")
+    {
+        if let Err(err) = check_auth(&state, peer_addr, &headers, &method, &path, &[], now_ms) {
+            return Ok(error_response(&err));
+        }
+        return Ok(handle_mailbox_ws_upgrade(
+            state,
+            req,
+            mailbox_id.to_owned(),
+            query.as_deref(),
+            now_ms,
+        ));
+    }
+
+    // Read body (bounded) before Private mode auth so body SHA-256 can be verified.
+    let body = match read_body_limited(req, state.config.max_body_bytes).await {
+        Ok(b) => b,
+        Err(err) => return Ok(error_response(&err)),
+    };
+
+    if let Err(err) = check_auth(&state, peer_addr, &headers, &method, &path, &body, now_ms) {
+        return Ok(error_response(&err));
+    }
+
+    let resp = match dispatch_authenticated(state, &method, &path, query.as_deref(), &body, now_ms)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => error_response(&err),
+    };
+    Ok(resp)
+}
+
+async fn dispatch_authenticated(
+    state: Arc<SharedState>,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    body: &[u8],
+    now_ms: u64,
+) -> CoordResult<Resp> {
+    // 1. Blinded Endpoint Directory: PUT/GET /v1/dir/{blinded_key}
+    if let Some(blinded_key) = path.strip_prefix("/v1/dir/") {
+        if method == Method::PUT {
+            let ann: NodeAnnouncement = serde_json::from_slice(body)
+                .map_err(|e| CoordError::Serialization(e.to_string()))?;
+            let mut dir = state
+                .directory
+                .lock()
+                .map_err(|_| CoordError::Transport("directory lock poisoned".to_owned()))?;
+            dir.put(blinded_key, ann, now_ms)?;
+            return Ok(json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "status": "ok" }),
+            ));
+        }
+        if method == Method::GET {
+            let mut dir = state
+                .directory
+                .lock()
+                .map_err(|_| CoordError::Transport("directory lock poisoned".to_owned()))?;
+            let ann = dir.get(blinded_key, now_ms)?;
+            return Ok(json_response(StatusCode::OK, &ann));
+        }
+    }
+
+    // 2. PAKE + Mobile PIN Pairing Broker:
+    //    POST /v1/pair/slots
+    //    POST /v1/pair/slots/{slot_id}/attempt
+    //    POST /v1/pair/slots/{slot_id}/confirm
+    //    GET  /v1/pair/slots/{slot_id}/poll?wait_ms=<M>
+    if path == "/v1/pair/slots" && method == Method::POST {
+        let req: CreatePairSlotRequest =
+            serde_json::from_slice(body).map_err(|e| CoordError::Serialization(e.to_string()))?;
+        let mut pairing = state
+            .pairing
+            .lock()
+            .map_err(|_| CoordError::Transport("pairing lock poisoned".to_owned()))?;
+        let mut rng = OsRng.unwrap_err();
+        let created = pairing.create_slot(req, now_ms, &mut rng)?;
+        return Ok(json_response(StatusCode::CREATED, &created));
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/pair/slots/") {
+        if let Some(slot_id) = rest.strip_suffix("/attempt")
+            && method == Method::POST
+        {
+            let req: SubmitPairAttemptRequest = serde_json::from_slice(body)
+                .map_err(|e| CoordError::Serialization(e.to_string()))?;
+            let mut pairing = state
+                .pairing
+                .lock()
+                .map_err(|_| CoordError::Transport("pairing lock poisoned".to_owned()))?;
+            let resp = pairing.submit_attempt(slot_id, req, now_ms)?;
+            return Ok(json_response(StatusCode::OK, &resp));
+        }
+        if let Some(slot_id) = rest.strip_suffix("/confirm")
+            && method == Method::POST
+        {
+            let req: SubmitPairConfirmRequest = serde_json::from_slice(body)
+                .map_err(|e| CoordError::Serialization(e.to_string()))?;
+            let mut pairing = state
+                .pairing
+                .lock()
+                .map_err(|_| CoordError::Transport("pairing lock poisoned".to_owned()))?;
+            let resp = pairing.submit_confirm(slot_id, req, now_ms)?;
+            return Ok(json_response(StatusCode::OK, &resp));
+        }
+        if let Some(slot_id) = rest.strip_suffix("/poll")
+            && method == Method::GET
+        {
+            let wait_ms = parse_query_u64(query, "wait_ms")
+                .unwrap_or(0)
+                .min(MAX_LONG_POLL_WAIT_MS);
+            let (initial, notify) = {
+                let pairing = state
+                    .pairing
+                    .lock()
+                    .map_err(|_| CoordError::Transport("pairing lock poisoned".to_owned()))?;
+                pairing.poll_slot(slot_id, now_ms)?
+            };
+            let has_activity = initial.joiner_p_b_b64.is_some()
+                || initial.host_confirm.is_some()
+                || initial.joiner_confirm.is_some();
+            if wait_ms == 0 || has_activity {
+                return Ok(json_response(StatusCode::OK, &initial));
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notify.notified()).await;
+            let now2 = state.clock.now_ms();
+            let (updated, _) = {
+                let pairing = state
+                    .pairing
+                    .lock()
+                    .map_err(|_| CoordError::Transport("pairing lock poisoned".to_owned()))?;
+                pairing.poll_slot(slot_id, now2)?
+            };
+            return Ok(json_response(StatusCode::OK, &updated));
+        }
+    }
+
+    // 3. Blinded Encrypted Mailbox:
+    //    POST /v1/mailbox/{mailbox_id}
+    //    GET  /v1/mailbox/{mailbox_id}/poll?after_seq=<N>&wait_ms=<M>
+    //    GET  /v1/mailbox/{mailbox_id}/head
+    if let Some(rest) = path.strip_prefix("/v1/mailbox/") {
+        if let Some(mailbox_id) = rest.strip_suffix("/poll")
+            && method == Method::GET
+        {
+            let after_seq = parse_query_u64(query, "after_seq").unwrap_or(0);
+            let wait_ms = parse_query_u64(query, "wait_ms")
+                .unwrap_or(0)
+                .min(MAX_LONG_POLL_WAIT_MS);
+            let (initial, notify) = {
+                let mut mbox = state
+                    .mailbox
+                    .lock()
+                    .map_err(|_| CoordError::Transport("mailbox lock poisoned".to_owned()))?;
+                mbox.poll(mailbox_id, after_seq, now_ms)?
+            };
+            if wait_ms == 0 || !initial.envelopes.is_empty() {
+                return Ok(json_response(StatusCode::OK, &initial));
+            }
+            let notified = notify.notified();
+            let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
+            let now2 = state.clock.now_ms();
+            let (updated, _) = {
+                let mut mbox = state
+                    .mailbox
+                    .lock()
+                    .map_err(|_| CoordError::Transport("mailbox lock poisoned".to_owned()))?;
+                mbox.poll(mailbox_id, after_seq, now2)?
+            };
+            return Ok(json_response(StatusCode::OK, &updated));
+        }
+
+        if let Some(mailbox_id) = rest.strip_suffix("/head")
+            && method == Method::GET
+        {
+            let mut mbox = state
+                .mailbox
+                .lock()
+                .map_err(|_| CoordError::Transport("mailbox lock poisoned".to_owned()))?;
+            let heads = mbox.heads(mailbox_id, now_ms)?;
+            return Ok(json_response(StatusCode::OK, &heads));
+        }
+
+        if !rest.contains('/') && method == Method::POST {
+            let env: SealedMailboxEnvelope = serde_json::from_slice(body)
+                .map_err(|e| CoordError::Serialization(e.to_string()))?;
+            let mut mbox = state
+                .mailbox
+                .lock()
+                .map_err(|_| CoordError::Transport("mailbox lock poisoned".to_owned()))?;
+            let pushed = mbox.push(rest, env, now_ms)?;
+            return Ok(json_response(StatusCode::CREATED, &pushed));
+        }
+    }
+
+    Err(CoordError::NotFound)
+}
+
+fn handle_mailbox_ws_upgrade(
+    state: Arc<SharedState>,
+    req: Request<Incoming>,
+    mailbox_id: String,
+    query: Option<&str>,
+    now_ms: u64,
+) -> Resp {
+    let Some(ws_key) = req
+        .headers()
+        .get(header::SEC_WEBSOCKET_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return error_response(&CoordError::InvalidInput(
+            "missing Sec-WebSocket-Key header".to_owned(),
+        ));
+    };
+
+    let after_seq = parse_query_u64(query, "after_seq").unwrap_or(0);
+    let sub_result = {
+        let Ok(mut mbox) = state.mailbox.lock() else {
+            return error_response(&CoordError::Transport("mailbox lock poisoned".to_owned()));
+        };
+        mbox.subscribe_ws(&mailbox_id, after_seq, now_ms)
+    };
+    let (backlog, rx) = match sub_result {
+        Ok(pair) => pair,
+        Err(err) => return error_response(&err),
+    };
+
+    let accept_key = derive_accept_key(ws_key.as_bytes());
+    let on_upgrade = hyper::upgrade::on(req);
+    let shutdown_rx = state.shutdown_tx.subscribe();
+
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                serve_mailbox_ws(upgraded, backlog, rx, shutdown_rx).await;
+            }
+            Err(err) => {
+                warn!(error = %err, "mailbox WebSocket upgrade failed");
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::SEC_WEBSOCKET_ACCEPT, accept_key)
+        .body(Full::new(Bytes::new()))
+        .expect("valid 101 Switching Protocols response")
+}
+
+async fn serve_mailbox_ws(
+    upgraded: hyper::upgrade::Upgraded,
+    backlog: Vec<StoredMailboxEnvelope>,
+    mut rx: broadcast::Receiver<StoredMailboxEnvelope>,
+    mut shutdown_rx: broadcast::Receiver<()>,
+) {
+    let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+    let mut last_sent_seq = 0u64;
+
+    for item in backlog {
+        last_sent_seq = last_sent_seq.max(item.server_seq);
+        if let Ok(text) = serde_json::to_string(&item)
+            && ws.send(Message::Text(text.into())).await.is_err()
+        {
+            return;
+        }
+    }
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.recv() => {
+                let _ = ws.close(None).await;
+                break;
+            }
+            recv = rx.recv() => {
+                match recv {
+                    Ok(item) => {
+                        if item.server_seq <= last_sent_seq {
+                            continue;
+                        }
+                        last_sent_seq = item.server_seq;
+                        if let Ok(text) = serde_json::to_string(&item)
+                            && ws.send(Message::Text(text.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = ws.next() => {
+                match incoming {
+                    Some(Ok(Message::Ping(data))) => {
+                        let _ = ws.send(Message::Pong(data)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}

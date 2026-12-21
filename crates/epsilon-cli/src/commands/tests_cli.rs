@@ -3804,3 +3804,69 @@ fn dirty_git_tree_detector_flags_uncommitted_changes_for_swarm_add_inherit() {
         "untracked/modified file must be reported dirty"
     );
 }
+
+#[test]
+fn parses_epsilon_coord_subcommands() {
+    let cli = Cli::try_parse_from([
+        "epsilon",
+        "coord",
+        "serve",
+        "--bind",
+        "127.0.0.1:7788",
+        "--mode",
+        "private",
+        "--access-token",
+        "secret-tok",
+        "--relay-url",
+        "https://relay.example.test",
+    ])
+    .expect("coord serve parses");
+    match cli.command {
+        Some(Commands::Coord(args)) => match args.command {
+            super::coord::CoordCommands::Serve {
+                bind,
+                mode,
+                access_token,
+                relay_url,
+                ..
+            } => {
+                assert_eq!(bind.to_string(), "127.0.0.1:7788");
+                assert_eq!(mode, super::coord::CoordModeArg::Private);
+                assert_eq!(access_token.as_deref(), Some("secret-tok"));
+                assert_eq!(relay_url.as_deref(), Some("https://relay.example.test"));
+            }
+            other => panic!("unexpected coord subcommand: {other:?}"),
+        },
+        other => panic!("unexpected top-level command: {other:?}"),
+    }
+
+    let info_cli =
+        Cli::try_parse_from(["epsilon", "coord", "info", "--url", "http://127.0.0.1:7777"])
+            .expect("coord info parses");
+    assert!(matches!(
+        info_cli.command,
+        Some(Commands::Coord(super::coord::CoordArgs {
+            command: super::coord::CoordCommands::Info { .. }
+        }))
+    ));
+
+    let pair_cli = Cli::try_parse_from([
+        "epsilon",
+        "coord",
+        "pair-host",
+        "--url",
+        "http://127.0.0.1:7777",
+        "--pin-format",
+        "words",
+    ])
+    .expect("coord pair-host parses");
+    assert!(matches!(
+        pair_cli.command,
+        Some(Commands::Coord(super::coord::CoordArgs {
+            command: super::coord::CoordCommands::PairHost {
+                pin_format: super::coord::CoordPinFormatArg::Words,
+                ..
+            }
+        }))
+    ));
+}

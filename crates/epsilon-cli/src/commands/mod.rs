@@ -4,6 +4,7 @@ mod args;
 mod board_routing;
 mod board_v2;
 mod compute;
+pub mod coord;
 mod daemon;
 mod gemini;
 pub mod service;
@@ -40,6 +41,7 @@ pub use crate::connect::{
 
 use self::board_v2::run_board_v2_command;
 use self::compute::run_compute_command;
+use self::coord::run_coord_command;
 use self::daemon::run_daemon_command;
 use self::gemini::{run_cache_command, run_file_command, run_models_command, run_patch_command};
 use self::session::{run_mcp_command, run_schedule_command, run_session_command, run_task_command};
@@ -319,6 +321,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         Some(Commands::Cp(args)) => run_cp_command(&transport, args).await,
         Some(Commands::GitSync(args)) => run_git_sync_command(&transport, args).await,
         Some(Commands::Bus(args)) => crate::bus::run_bus(&transport, args).await,
+        Some(Commands::Coord(args)) => run_coord_command(args).await,
         Some(Commands::Mesh(args)) => {
             crate::mesh::run_mesh(&transport, &endpoints, autostart, args).await
         }
