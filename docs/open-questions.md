@@ -23,13 +23,50 @@ cited as `[D#]`.
 
 ## Needs the owner
 
-None currently escalated from blocked work. All Milestone 1 architectural
-design questions closed in the 2026-12-11 design interview (ADRs 0003 through
-0010), `[Q-COMPUTE-PROVIDER]` closed in `[D60]` `[D62]`, and operational
-questions `[Q-GATE-ENFORCEMENT]` and `[Q-VERDICT-VALIDITY]` closed via Accepted
-ADRs 0022 and 0023. Production rollout approval (`[Q-ROLLOUT-SCOPE]`, including
-the `[D59]` pre-public-release scrub checklist and remote GitHub branch
-protection `[D3]`) remains tracked under `## Open`.
+All Milestone 1 architectural design questions closed in the 2026-12-11 design
+interview (ADRs 0003 through 0010), `[Q-COMPUTE-PROVIDER]` closed in `[D60]`
+`[D62]`, and operational questions `[Q-GATE-ENFORCEMENT]` and
+`[Q-VERDICT-VALIDITY]` closed via Accepted ADRs 0022 and 0023. Production
+rollout approval (`[Q-ROLLOUT-SCOPE]`, including the `[D59]` pre-public-release
+scrub checklist and remote GitHub branch protection `[D3]`) remains tracked
+under `## Open`.
+
+### [Q-H12-SEALED-AUTHZ] Residual `CosBoundaryPolicy::Sealed` authz bypasses after H12 Fix Round 1 (Open)
+
+- Status: **Open** (escalated under ADR 0015 bounded-effort rules after 1
+  reviewer fix round; all H12 code is held unpushed and out of integration
+  pending owner direction).
+- Context: During harness finding H12 (CoS return path, honest `board.post`
+  delivery/wake receipts, and `multi-cos-phase1` fail-closed `Sealed` boundary
+  hardening), Fix Round 1 resolved 3 of 5 initial reviewer findings (Board
+  `#127`), but independent fresh-context ADR 0015 re-review (Board `#145`,
+  escalated at `#146`) refuted with 2 concrete residual `MUST-FIX` security
+  gaps on non-`OwnerDevice` `DevServer` callers:
+  1. `crates/epsilon-daemon/src/mesh_authz.rs` (`AgentGet` and `AgentTree` /
+     `redact_user_agent_and_sealed_tree_nodes`): checks `AgentRecord.project`
+     directly instead of resolving the session's workspace-inferred project via
+     `session_project_for(&session_id)` (unlike `session.list`, `agent.list`,
+     `agent.health`, `mesh.node.summary`, and `filter_catch_up_snapshot`).
+     Default CLI `session.create` calls store `AgentRecord { project: None }`,
+     allowing workspace-inferred solo `Sealed` sessions to leak through
+     `agent.tree` and `agent.get` by `agent_id`.
+  2. `crates/epsilon-daemon/src/artifact_rpc.rs` (`rpc_artifact_get` by
+     `card_id`): checks `is_user_agent_scope` and `caller_allowed_projects`
+     when `scope_id` is omitted, but omits `scope_project_for(&card_scope)` ->
+     `is_project_sealed`, exposing an existence/kind oracle (`INVALID_PARAMS`
+     instead of uniform `NOT_FOUND` on non-artifact `Sealed` cards) and
+     permitting reads of content-deduplicated CAS blobs referenced by `Sealed`
+     artifact cards when blob provenance does not list the sealed project.
+- Proposed options (Proposed, not executed without owner decision):
+  - **Option A**: Authorize one targeted follow-up patch closing both residual
+    `Sealed` checks (`session_project_for` in `AgentGet`/`AgentTree` and
+    `is_project_sealed` in `rpc_artifact_get` by `card_id`) with synthetic
+    regression tests and a fresh-context ADR 0015 re-review before integrating
+    H12.
+  - **Option B**: Keep H12 held out of the current harness integration wave and
+    defer H12 `Sealed` authz + CoS return-path integration to a separate
+    owner-scoped follow-up slice.
+- Closes by: owner decision authorizing Option A or Option B.
 
 ## Open
 
