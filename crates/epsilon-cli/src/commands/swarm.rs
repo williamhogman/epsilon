@@ -1,6 +1,8 @@
 //! Swarm coordination, project registry, user-agent, and board CLI subcommands
 //! (ADRs 0007, 0010, 0014).
 
+mod activity;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::Duration;
@@ -169,11 +171,20 @@ pub(super) async fn run_swarm_command(
                 print_json(&val)?;
             }
         }
-        SwarmCommands::Status { swarm } => {
+        SwarmCommands::Status { swarm, activity } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let val = client
+            let mut val = client
                 .call("swarm.status", json!({ "swarm_id": swarm_id }))
                 .await?;
+            if activity {
+                let roster: SwarmRoster = serde_json::from_value(val["roster"].clone())?;
+                if roster.swarm_id != swarm_id {
+                    return Err(CliError::Usage(
+                        "swarm.status returned a different swarm".into(),
+                    ));
+                }
+                val["activity"] = activity::collect(client, &roster).await?;
+            }
             if json_out {
                 print_json(&val)?;
             } else if let Some(roster) = val
@@ -205,6 +216,12 @@ pub(super) async fn run_swarm_command(
                         branch,
                         member.session_id
                     );
+                    if activity {
+                        println!(
+                            "    {}",
+                            activity::render(&val["activity"][&member.name], member.state)
+                        );
+                    }
                 }
             } else {
                 print_json(&val)?;
