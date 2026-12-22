@@ -661,6 +661,60 @@ async fn cli_binary_swarm_spawn_ephemeral_and_swarm_wait_json_and_timeout_exit_c
     running.shutdown().await.expect("shutdown");
 }
 
+#[tokio::test]
+async fn swarm_wait_timeout_keeps_combined_json_parseable_and_human_errors_visible() {
+    let model = Arc::new(ScriptedGateModelClient::new());
+    let mut gate = model.add_gate("WAIT_OUTPUT_GATE");
+    let (temp, socket, repo, running, client) = start_test_daemon(model).await;
+    client
+        .call(
+            "swarm.create",
+            json!({"swarm_id": "output", "title": "Wait output", "base_repo_path": repo}),
+        )
+        .await
+        .unwrap();
+    client
+        .call(
+            "swarm.add",
+            json!({"swarm_id": "output", "name": "slow", "brief": "WAIT_OUTPUT_GATE"}),
+        )
+        .await
+        .unwrap();
+    gate.wait_entered().await;
+
+    let wait = async |member: &str, json: bool| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_epsilon"));
+        cmd.env_clear()
+            .args(["--local", "--no-autostart", "--home"])
+            .arg(temp.path().join("home"))
+            .arg("--sock")
+            .arg(&socket)
+            .args(["swarm", "wait", "--swarm", "output", "--members", member])
+            .args(["--timeout-ms", "50"]);
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.output().await.unwrap()
+    };
+    let machine = wait("slow", true).await;
+    let human = wait("slow", false).await;
+    let invalid = wait("unknown", true).await;
+    gate.release();
+    running.shutdown().await.unwrap();
+
+    assert_eq!(machine.status.code(), Some(1));
+    assert!(machine.stderr.is_empty(), "{machine:?}");
+    let result: Value = serde_json::from_slice(&machine.stdout).unwrap();
+    assert_eq!(result["timed_out"], true);
+    assert_eq!(result["settled"], false);
+    assert_eq!(result["members"][0]["state"], "working");
+    assert_eq!(human.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&human.stderr).contains("timed out waiting for swarm"));
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown swarm member"));
+}
+
 fn make_mock_roster(swarm_id: &str, worker_state: MemberState) -> Value {
     json!({
         "swarm_id": swarm_id,

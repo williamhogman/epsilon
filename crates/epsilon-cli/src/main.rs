@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use epsilon_cli::commands::{Cli, Commands, run_cli};
+use epsilon_cli::commands::{Cli, CliError, Commands, run_cli};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -44,7 +44,10 @@ async fn main() -> ExitCode {
     match run_cli(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err}");
+            // The harness can merge stderr into stdout. Keep JSON results parseable.
+            if !matches!(err, CliError::ReportedJson(_)) {
+                eprintln!("error: {err}");
+            }
             ExitCode::from(err.exit_code())
         }
     }
