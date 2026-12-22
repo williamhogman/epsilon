@@ -33,11 +33,16 @@ pub(crate) fn render_diagnostics_drawer(state: &WebUiState, out: &mut String) {
     render_header(state, conn_cls, &conn_label, out);
 
     out.push_str(r#"<div class="eps-diag-body" data-scroll-key="diagnostics" tabindex="0">"#);
+    if !state.recent_rpc_errors.is_empty() {
+        render_errors_card(state, out);
+    }
     render_mesh_card(state, out);
     render_daemon_card(state, out);
     render_policy_card(state, out);
     render_budget_card(state, out);
-    render_errors_card(state, out);
+    if state.recent_rpc_errors.is_empty() {
+        render_errors_card(state, out);
+    }
 
     out.push_str(r#"<pre class="eps-diag-snapshot-source" hidden>"#);
     push_escaped(out, &snapshot_json);
@@ -71,12 +76,12 @@ fn render_header(state: &WebUiState, conn_cls: &str, conn_label: &str, out: &mut
     out.push_str(r#"<div class="eps-diag-actions">"#);
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-diag-btn" data-action="refresh-diagnostics">{}<span>Refresh Mesh</span></button>"#,
+        r#"<button type="button" class="eps-diag-btn" data-action="refresh-diagnostics" title="Refresh diagnostics">{}<span>Refresh</span></button>"#,
         icons::REFRESH
     );
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-diag-btn" data-action="copy-text" data-copy-target="diagnostics">{}<span>Copy Diagnostic Snapshot</span></button>"#,
+        r#"<button type="button" class="eps-diag-btn" data-action="copy-text" data-copy-target="diagnostics" title="Copy diagnostic snapshot">{}<span>Copy snapshot</span></button>"#,
         icons::COPY
     );
     let _ = write!(
@@ -419,7 +424,12 @@ fn render_daemon_card(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<div class="eps-diag-card-head">"#);
     out.push_str(r#"<h3 class="eps-diag-card-title">Daemon &amp; Runtime</h3>"#);
     if let Some(daemon) = &state.daemon_info {
-        if daemon.draining {
+        if !matches!(
+            state.connection,
+            crate::transport::ConnectionStatus::Connected
+        ) {
+            out.push_str(r#"<span class="eps-diag-badge eps-diag-badge-warn">Last known</span>"#);
+        } else if daemon.draining {
             out.push_str(r#"<span class="eps-diag-badge eps-diag-badge-warn">Draining</span>"#);
         } else {
             out.push_str(r#"<span class="eps-diag-badge eps-diag-badge-ok">Active</span>"#);
@@ -604,7 +614,9 @@ fn render_budget_card(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<span class="eps-diag-card-meta eps-diag-mono">mesh.budget.summary</span>"#);
     out.push_str("</div>");
 
-    if budgets.is_empty() {
+    if budgets.is_empty() && state.budget_summary.is_none() {
+        out.push_str(r#"<p class="eps-diag-empty">Token spend not loaded yet.</p>"#);
+    } else if budgets.is_empty() {
         out.push_str(r#"<p class="eps-diag-empty">No project token spend recorded.</p>"#);
     } else {
         out.push_str(r#"<ul class="eps-diag-budget-list">"#);
@@ -650,7 +662,7 @@ fn render_budget_item(b: &CrossNodeBudgetSummary, out: &mut String) {
         );
         let _ = write!(
             out,
-            r#"<div class="eps-diag-bar-track" role="progressbar" aria-valuenow="{aria_pct}" aria-valuemin="0" aria-valuemax="100"><span class="eps-diag-bar-fill eps-diag-bar-{bucket} {tone_cls}"></span></div>"#
+            r#"<div class="eps-diag-bar-track" role="progressbar" aria-valuenow="{aria_pct}" aria-valuemin="0" aria-valuemax="100" aria-label="Local token spend"><span class="eps-diag-bar-fill eps-diag-bar-{bucket} {tone_cls}"></span></div>"#
         );
     } else {
         let _ = write!(
@@ -704,7 +716,7 @@ fn render_errors_card(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<div class="eps-diag-card-head">"#);
     out.push_str(r#"<h3 class="eps-diag-card-title">Recent RPC Errors &amp; Events</h3>"#);
     if state.recent_rpc_errors.is_empty() {
-        out.push_str(r#"<span class="eps-diag-badge eps-diag-badge-ok">Nominal</span>"#);
+        out.push_str(r#"<span class="eps-diag-card-meta">0 events</span>"#);
     } else {
         let _ = write!(
             out,
@@ -714,7 +726,14 @@ fn render_errors_card(state: &WebUiState, out: &mut String) {
     }
     out.push_str("</div>");
 
-    if state.recent_rpc_errors.is_empty() {
+    if state.recent_rpc_errors.is_empty()
+        && !matches!(
+            state.connection,
+            crate::transport::ConnectionStatus::Connected
+        )
+    {
+        out.push_str(r#"<p class="eps-diag-empty">No recent errors recorded. Waiting for the daemon connection.</p>"#);
+    } else if state.recent_rpc_errors.is_empty() {
         out.push_str(
             r#"<div class="eps-diag-nominal"><span class="eps-diag-dot is-online" aria-hidden="true"></span><span>All systems nominal — no recent RPC or transport errors.</span></div>"#,
         );

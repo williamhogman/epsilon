@@ -6,7 +6,10 @@
 
 use std::fmt::Write as _;
 
-use epsilon_proto::{CrossNodeBudgetSummary, MemberState, NodeHealthState, UserAgentPlacement};
+use epsilon_proto::{
+    CrossNodeBudgetSummary, MemberState, NodeHealthState, SessionId, SessionState,
+    UserAgentPlacement,
+};
 #[cfg(test)]
 use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
 use epsilon_ui_model::{
@@ -18,12 +21,9 @@ use crate::html::{
     escape_html, format_compact_tokens, format_concise_time, format_transport_chip,
     member_dot_class, member_state_label, render_tree_guides, session_dot_class, short_path,
 };
-use crate::icons;
+use crate::icons::{self, MOBILE};
 use crate::state::{WebSessionSummary, WebUiState};
 use crate::transport::{ConnectionStatus, SwarmTab, ThemeMode, WebView};
-
-/// Minimal geometric mobile-device icon matching `icons.rs` stroke language.
-const MOBILE_ICON: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="1.8" width="7" height="12.4" rx="1.6"/><line x1="7.2" y1="11.6" x2="8.8" y2="11.6"/></svg>"#;
 
 #[cfg(test)]
 pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
@@ -74,13 +74,15 @@ pub(crate) fn render_sidebar_with_views(
 
     // 1. Pinned Top Navigation above scroll: Chief of Staff + Attention Inbox + Filter Bar
     out.push_str(r#"<div class="eps-sidebar-primary">"#);
-    render_user_agent_card(state, tree, out);
+    render_pinned_session_row(state, tree, out);
     render_inbox_shortcut(state, tree, out);
     if !ob.onboarding_complete {
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-setup-pill" data-action="onboarding-reopen" title="Open progressive Setup Guide"><span>Setup Guide</span><span class="eps-chip eps-chip-accent eps-tabular">{}/{}</span></button>"#,
-            ob.completed_steps, ob.total_steps
+            r#"<button type="button" class="eps-setup-pill" data-action="onboarding-reopen" title="Open Setup Guide">{}<span>Setup Guide</span><span class="eps-tabular">{}/{}</span></button>"#,
+            icons::SLIDERS,
+            ob.completed_steps,
+            ob.total_steps
         );
     }
     render_sidebar_filter_bar(tree, out);
@@ -180,38 +182,54 @@ pub(crate) fn render_sidebar_with_views(
     out.push_str("</aside>");
 }
 
-fn render_user_agent_card(state: &WebUiState, tree: &SidebarTreeView, out: &mut String) {
-    let (active_cls, subtitle) = if let Some(ua) = &tree.user_agent {
-        let is_active = state.active_view == WebView::Transcript
-            && state.active_session_id.as_ref() == Some(&ua.session_id);
-        let placement_raw = match &ua.placement {
-            UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+fn local_session_selected(state: &WebUiState, sid: &SessionId) -> bool {
+    state.active_view == WebView::Transcript
+        && state.remote_session_view.is_none()
+        && state.active_session_id.as_ref() == Some(sid)
+}
+
+fn render_pinned_session_row(state: &WebUiState, tree: &SidebarTreeView, out: &mut String) {
+    let mut title = "Chief of Staff (User Agent)".to_owned();
+    let (selected, waiting) = if let Some(ua) = &tree.user_agent {
+        let UserAgentPlacement::Pinned { server_id } = &ua.placement;
+        let placement = sanitize_human_label(server_id.as_str(), "Personal device");
+        let _ = write!(title, " · {placement}");
+        let waiting = if state.remote_session_view.is_none()
+            && state.active_session_id.as_ref() == Some(&ua.session_id)
+        {
+            state.session_state == SessionState::Waiting
+        } else {
+            state
+                .sessions
+                .iter()
+                .any(|s| s.session_id == ua.session_id && s.state == SessionState::Waiting)
         };
-        let placement = sanitize_human_label(placement_raw, "Personal device");
-        (
-            if is_active { " is-active" } else { "" },
-            format!("User Agent · {placement}"),
+        (local_session_selected(state, &ua.session_id), waiting)
+    } else {
+        (false, false)
+    };
+    let active = if selected { " is-active" } else { "" };
+    let (dot_cls, status) = if tree.chief_of_staff_active {
+        ("dot-working", "Working")
+    } else if waiting {
+        ("dot-waiting", "Waiting")
+    } else {
+        ("dot-muted", "")
+    };
+    if !status.is_empty() {
+        let _ = write!(title, " · {status}");
+    }
+    let title = escape_html(&title);
+    let session_attr = tree.user_agent.as_ref().map_or_else(String::new, |ua| {
+        format!(
+            r#" data-session-id="{}""#,
+            escape_html(ua.session_id.as_str())
         )
-    } else {
-        ("", "User Agent · Personal assistant".to_owned())
-    };
-    let esc_sub = escape_html(&subtitle);
-    let busy_cls = if tree.chief_of_staff_active {
-        " is-busy"
-    } else {
-        ""
-    };
+    });
     let _ = write!(
         out,
-        r#"<div class="eps-ua-wrap"><button type="button" class="eps-ua-card{active_cls}{busy_cls}" data-action="open-user-agent" title="Chief of Staff — {esc_sub}"><span class="eps-ua-icon">{}</span><span class="eps-nav-item-text"><span class="eps-nav-title" title="Chief of Staff">Chief of Staff</span><span class="eps-nav-sub" title="{esc_sub}">{esc_sub}</span></span>"#,
-        icons::SPARKLE,
+        r#"<button type="button" class="eps-nav-item eps-session-row{active}" data-action="open-user-agent"{session_attr} title="{title}" aria-current="{selected}"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-item-text"><span class="eps-nav-title">Chief of Staff</span></span><span class="eps-sr-only">{status}</span></button>"#,
     );
-    if tree.chief_of_staff_active {
-        out.push_str(
-            r#"<span class="eps-live-pulse" title="Chief of Staff is working" aria-hidden="true"></span>"#,
-        );
-    }
-    out.push_str("</button></div>");
 }
 
 fn render_inbox_shortcut(state: &WebUiState, tree: &SidebarTreeView, out: &mut String) {
@@ -768,7 +786,7 @@ fn render_project_session_row(state: &WebUiState, s: &WebSessionSummary, out: &m
     out.push_str(r#"<li class="eps-session-li eps-thread-li">"#);
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-nav-item eps-thread-row{active}" data-action="open-session" data-session-id="{sid}" title="{esc_title}"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-title" title="{esc_title}">{esc_title}</span>"#
+        r#"<button type="button" class="eps-nav-item eps-thread-row{active}" data-action="open-session" data-session-id="{sid}" title="{esc_title}" aria-current="{is_active}"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-item-text"><span class="eps-nav-title" title="{esc_title}">{esc_title}</span>{ts_html}</span>"#
     );
     if is_remote && let Some(peer) = &s.host_peer {
         let label = sanitize_human_label(&state.peer_label(peer), "remote");
@@ -778,11 +796,11 @@ fn render_project_session_row(state: &WebUiState, s: &WebSessionSummary, out: &m
             r#"<span class="eps-node-pill" title="Hosted on {esc_label}">{esc_label}</span>"#
         );
     }
-    let _ = write!(out, r#"{ts_html}</button>"#);
+    out.push_str("</button>");
     if !is_remote {
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-promote-btn" data-action="open-promote-modal" data-session-id="{sid}" title="Promote thread to a Swarm">{} Promote</button>"#,
+            r#"<button type="button" class="eps-promote-btn" data-action="open-promote-modal" data-session-id="{sid}" title="Promote thread to a Swarm">{}<span class="eps-sr-only">Promote to Swarm</span></button>"#,
             icons::PROMOTE
         );
     }
@@ -796,9 +814,7 @@ fn render_solo_session_row(
     out: &mut String,
 ) {
     let sid = escape_html(s.session_id.as_str());
-    let is_active = state.active_view == WebView::Transcript
-        && state.remote_session_view.is_none()
-        && state.active_session_id.as_ref() == Some(&s.session_id);
+    let is_active = local_session_selected(state, &s.session_id);
     let active = if is_active { " is-active" } else { "" };
     let title = s.title.as_deref().unwrap_or(s.session_id.as_str());
     let esc_title = escape_html(title);
@@ -824,12 +840,12 @@ fn render_solo_session_row(
     out.push_str(r#"<li class="eps-session-li">"#);
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-nav-item eps-session-row{active}" data-action="open-session" data-session-id="{sid}" title="{esc_title}"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-item-text"><span class="eps-nav-title" title="{esc_title}">{esc_title}</span><span class="eps-nav-sub" title="{esc_sub}">{esc_sub}</span></span>{ts_html}</button>"#,
+        r#"<button type="button" class="eps-nav-item eps-session-row{active}" data-action="open-session" data-session-id="{sid}" title="{esc_title}" aria-current="{is_active}"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-item-text"><span class="eps-nav-title" title="{esc_title}">{esc_title}</span><span class="eps-nav-meta"><span class="eps-nav-sub" title="{esc_sub}">{esc_sub}</span>{ts_html}</span></span></button>"#,
     );
     if allow_promote {
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-promote-btn" data-action="open-promote-modal" data-session-id="{sid}" title="Promote solo session to a Swarm">{} Promote</button>"#,
+            r#"<button type="button" class="eps-promote-btn" data-action="open-promote-modal" data-session-id="{sid}" title="Promote solo session to a Swarm">{}<span class="eps-sr-only">Promote to Swarm</span></button>"#,
             icons::PROMOTE
         );
     }
@@ -886,7 +902,12 @@ fn render_solo_sessions_section(state: &WebUiState, tree: &SidebarTreeView, out:
 }
 
 fn render_devices_strip(state: &WebUiState, out: &mut String) {
-    if state.mesh_nodes.is_empty() {
+    // A lone healthy local node is already represented by the footer status.
+    if state
+        .mesh_nodes
+        .iter()
+        .all(|node| node.is_local && state.effective_node_health(node) == NodeHealthState::Online)
+    {
         return;
     }
     out.push_str(r#"<section class="eps-sidebar-section eps-devices-section">"#);
@@ -1009,7 +1030,7 @@ fn render_sidebar_footer(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<div class="eps-sidebar-footer-actions">"#);
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-footer-icon-btn{paired_cls}" data-action="open-modal" data-modal="pair_mobile" title="{pair_title}" aria-label="{pair_title}">{MOBILE_ICON}</button>"#
+        r#"<button type="button" class="eps-footer-icon-btn{paired_cls}" data-action="open-modal" data-modal="pair_mobile" title="{pair_title}" aria-label="{pair_title}">{MOBILE}</button>"#
     );
     let _ = write!(
         out,

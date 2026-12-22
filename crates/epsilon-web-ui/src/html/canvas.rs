@@ -16,9 +16,10 @@ use crate::artifact_state::TurnArtifactItem;
 use crate::commands::filter_slash_commands;
 use crate::html::{
     active_member_branch, artifact_drawer, connection_pill, escape_html, format_compact_tokens,
-    format_transport_chip, format_usage, onboarding, short_path, short_peer_id, swarm_inbox,
+    format_concise_time, format_transport_chip, format_usage, onboarding, short_path,
+    short_peer_id, swarm_inbox,
 };
-use crate::icons;
+use crate::icons::{self, MOBILE};
 use crate::iui_render;
 use crate::markdown::{escape_html_attr, render_markdown, strip_ansi};
 use crate::state::{
@@ -26,9 +27,6 @@ use crate::state::{
     WebUiState, model_badges, thinking_level_label, truncate_single_line,
 };
 use crate::transport::{ConnectionStatus, SwarmTab, ThemeMode, WebView};
-
-/// Minimal geometric mobile-device icon matching `icons.rs` stroke language (`WUI-P1-05`).
-const MOBILE_ICON: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="1.8" width="7" height="12.4" rx="1.6"/><line x1="7.2" y1="11.6" x2="8.8" y2="11.6"/></svg>"#;
 
 pub(crate) fn render_header_and_banners_with_onboarding(
     state: &WebUiState,
@@ -83,6 +81,7 @@ pub(crate) fn render_streaming_tail_article_with_iui(
             item,
             ts_ms,
             state.show_trace,
+            None,
             &[],
             active_sid,
             iui,
@@ -303,8 +302,8 @@ pub(crate) fn render_workspace_with_views(
 }
 
 use epsilon_ui_model::{
-    UserPromptKind, build_turn_artifact_map, civil_from_days, classify_user_prompt,
-    has_trace_items, is_internal_wakeup_prompt, is_raw_hex_id, item_entry_id,
+    ActivityPillView, ActivitySummary, UserPromptKind, build_turn_artifact_map,
+    classify_user_prompt, is_internal_wakeup_prompt, is_raw_hex_id, item_entry_id,
 };
 
 fn resolve_swarm_title<'a>(state: &'a WebUiState, swarm_id: &'a str) -> &'a str {
@@ -390,7 +389,7 @@ fn resolve_session_title(state: &WebUiState) -> (Option<&str>, &str) {
             .filter(|s| !s.is_empty())
     {
         if pending == "Chief of Staff" {
-            return (Some("User Agent"), "Chief of Staff");
+            return (None, "Chief of Staff");
         }
         if let Some((sw, member)) = pending.split_once(" / ") {
             return (Some(resolve_swarm_title(state, sw)), member);
@@ -399,10 +398,10 @@ fn resolve_session_title(state: &WebUiState) -> (Option<&str>, &str) {
     }
 
     if let Some(meta) = &state.session_meta {
-        if state.is_user_agent_session(&meta.session_id)
+        if (state.remote_session_view.is_none() && state.is_user_agent_session(&meta.session_id))
             || meta.agent_name.as_deref() == Some("user-agent")
         {
-            return (Some("User Agent"), "Chief of Staff");
+            return (None, "Chief of Staff");
         }
         let swarm_crumb = meta
             .swarm_id
@@ -486,6 +485,9 @@ fn resolve_session_title(state: &WebUiState) -> (Option<&str>, &str) {
     }
 
     if let Some(sid) = &state.active_session_id {
+        if state.remote_session_view.is_none() && state.is_user_agent_session(sid) {
+            return (None, "Chief of Staff");
+        }
         if let Some(summary) = state.sessions.iter().find(|s| &s.session_id == sid)
             && let Some(title) = summary.title.as_deref().filter(|s| !s.is_empty())
         {
@@ -499,7 +501,7 @@ fn resolve_session_title(state: &WebUiState) -> (Option<&str>, &str) {
         return (None, fallback);
     }
 
-    (None, "epsilon")
+    (None, "Home")
 }
 
 fn render_header(state: &WebUiState, out: &mut String) {
@@ -585,8 +587,9 @@ fn render_header(state: &WebUiState, out: &mut String) {
         } else {
             SwarmTab::Chat
         };
-        let board_count = state.board_messages.len();
-        let active_swarm_unread = state.swarm_unread_mentions_for_key(&swarm_key);
+        // The Board may be paged. Its loaded row count is not a total.
+        let unread = state.swarm_unread_mentions_for_key(&swarm_key);
+        let board_title = (unread > 0).then(|| format!("Unread mentions: {unread}"));
         // WUI-P1-02: Display active (Working | Waiting) agent count synced with sidebar,
         // with tooltip surfacing retired count.
         let active_agents = state.swarm_active_member_count(&swarm_key);
@@ -609,22 +612,20 @@ fn render_header(state: &WebUiState, out: &mut String) {
         };
 
         out.push_str(r#"<nav class="eps-swarm-tabs" role="tablist" aria-label="Swarm views">"#);
-        for (tab, key, label, badge_opt, accent, title_opt) in [
-            (SwarmTab::Chat, "chat", "Chat", None, false, None),
+        for (tab, key, label, badge_opt, title_opt) in [
+            (SwarmTab::Chat, "chat", "Chat", None, None),
             (
                 SwarmTab::Board,
                 "board",
                 "Board",
-                Some(board_count),
-                active_swarm_unread > 0,
                 None,
+                board_title.as_deref(),
             ),
             (
                 SwarmTab::Agents,
                 "agents",
                 "Org Tree",
                 Some(active_agents),
-                false,
                 Some(agents_title.as_str()),
             ),
         ] {
@@ -632,7 +633,6 @@ fn render_header(state: &WebUiState, out: &mut String) {
             let active_cls = if is_active { " is-active" } else { "" };
             let aria_sel = if is_active { "true" } else { "false" };
             let tabindex = if is_active { "0" } else { "-1" };
-            let tone = if accent { " is-accent" } else { "" };
             let title_attr = title_opt
                 .map(|t| format!(r#" title="{}""#, escape_html(t)))
                 .unwrap_or_default();
@@ -643,7 +643,12 @@ fn render_header(state: &WebUiState, out: &mut String) {
             if let Some(badge) = badge_opt {
                 let _ = write!(
                     out,
-                    r#"<span class="eps-tab-count{tone} eps-tabular">{badge}</span>"#
+                    r#"<span class="eps-tab-count eps-tabular">{badge}</span>"#
+                );
+            } else if tab == SwarmTab::Board && unread > 0 {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-dot dot-waiting" aria-hidden="true"></span><span class="eps-sr-only">{unread} unread mentions</span>"#
                 );
             }
             out.push_str("</button>");
@@ -723,15 +728,9 @@ fn render_header(state: &WebUiState, out: &mut String) {
     let is_transcript_view = state.active_view != WebView::Inbox
         && !(state.active_view == WebView::Swarm && state.swarm_tab != SwarmTab::Chat);
     if is_transcript_view && state.active_session_id.is_some() {
-        let tree_count = state.session_total_entries.max(state.tree_entries.len());
-        let count_html = if tree_count > 0 {
-            format!(r#"<span class="eps-pill-count eps-tabular">{tree_count}</span>"#)
-        } else {
-            String::new()
-        };
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-header-pill eps-branches-pill" data-action="open-branches-modal" title="Open Session Branches timeline (⌘T)">{}<span>Branches</span>{count_html}</button>"#,
+            r#"<button type="button" class="eps-header-pill eps-branches-pill" data-action="open-branches-modal" aria-label="Session branches" title="Open Session Branches timeline (⌘T)">{}<span>Branches</span></button>"#,
             icons::BRANCH
         );
     }
@@ -744,8 +743,8 @@ fn render_header(state: &WebUiState, out: &mut String) {
         );
     }
 
-    // WUI-P1-05: When sidebar is collapsed, surface Pair Mobile shortcut + labeled Diagnostics pill.
-    if !state.sidebar_open {
+    // Inbox already includes pairing next to its filters.
+    if !state.sidebar_open && state.active_view != WebView::Inbox {
         let paired_cls = if state.rendezvous_pairing.is_some() {
             " is-active"
         } else {
@@ -758,9 +757,11 @@ fn render_header(state: &WebUiState, out: &mut String) {
         };
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-icon-btn eps-pair-quick-btn{paired_cls}" data-action="open-modal" data-modal="pair_mobile" title="{pair_title}" aria-label="{pair_title}">{MOBILE_ICON}</button>"#
+            r#"<button type="button" class="eps-icon-btn eps-pair-quick-btn{paired_cls}" data-action="open-modal" data-modal="pair_mobile" title="{pair_title}" aria-label="{pair_title}">{MOBILE}</button>"#
         );
+    }
 
+    if !state.sidebar_open {
         let (conn_cls, conn_label) = connection_pill(&state.connection);
         let diag_active = if state.diagnostics_open {
             " is-active"
@@ -780,17 +781,10 @@ fn render_header(state: &WebUiState, out: &mut String) {
         );
     }
 
-    if is_transcript_view && (has_trace_items(state) || state.show_trace) {
-        let trace_active = if state.show_trace { " is-active" } else { "" };
-        let trace_pressed = if state.show_trace { "true" } else { "false" };
-        let trace_label = if state.show_trace {
-            "Hide trace"
-        } else {
-            "Show trace"
-        };
+    if is_transcript_view && state.show_trace {
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-trace-toggle{trace_active}" data-action="toggle-trace" aria-pressed="{trace_pressed}" title="Toggle raw execution trajectory (/trace)">{}<span>{trace_label}</span></button>"#,
+            r#"<button type="button" class="eps-trace-toggle is-active" data-action="toggle-trace" aria-pressed="true" title="Hide execution trace (/trace)">{}<span>Hide trace</span></button>"#,
             icons::TERMINAL
         );
     }
@@ -814,7 +808,7 @@ fn render_banners(state: &WebUiState, ob: &OnboardingView, out: &mut String) {
         ConnectionStatus::Reconnecting { attempt } => {
             let _ = write!(
                 out,
-                r#"<div class="eps-banner eps-banner-warn" role="status"><span>Reconnecting to daemon (attempt {attempt})... replay will resume seamlessly without duplicates.</span><button type="button" class="eps-banner-link" data-action="onboarding-retry-connect">Retry Connection</button><button type="button" class="eps-banner-link" data-action="open-diagnostics">Inspect Diagnostics</button></div>"#
+                r#"<div class="eps-banner eps-banner-warn" role="status"><span>Reconnecting to daemon (attempt {attempt})…</span><button type="button" class="eps-banner-link" data-action="onboarding-retry-connect">Retry Connection</button><button type="button" class="eps-banner-link" data-action="open-diagnostics">Inspect Diagnostics</button></div>"#
             );
         }
         ConnectionStatus::Disconnected { reason } => {
@@ -870,146 +864,69 @@ fn render_banners(state: &WebUiState, ob: &OnboardingView, out: &mut String) {
     }
 }
 
-#[derive(Default)]
-struct ActivitySummary {
-    steps: usize,
-    running: bool,
-    failed: usize,
-    active_tool: Option<String>,
-    active_command: Option<String>,
-    active_lines: usize,
-    thinking_active: bool,
-}
-
-impl ActivitySummary {
-    fn flush(&mut self, out: &mut String, tail_session_state: Option<SessionState>) {
-        let live_tail = tail_session_state.is_some_and(|st| {
-            matches!(
-                st,
-                SessionState::Streaming
-                    | SessionState::RunningTool
-                    | SessionState::Compacting
-                    | SessionState::Waiting
-            )
-        });
-        let is_live = self.running || live_tail;
-        if self.steps == 0 && !is_live {
-            return;
-        }
-        let (state_cls, dot_cls, label, cmd_preview) = if is_live {
-            let step_suffix = if self.steps > 0 {
-                let w = if self.steps == 1 { "step" } else { "steps" };
-                format!(" · {} {w}", self.steps)
-            } else {
-                String::new()
-            };
-            if let Some(tool) = &self.active_tool {
-                let lines_suffix = if self.active_lines > 0 {
-                    format!(" · {} lines", self.active_lines)
-                } else {
-                    String::new()
-                };
-                (
-                    " is-running is-live",
-                    "dot-working",
-                    format!("Running {tool}{step_suffix}{lines_suffix}"),
-                    self.active_command.clone(),
-                )
-            } else if tail_session_state == Some(SessionState::Compacting) {
-                (
-                    " is-running is-live",
-                    "dot-working",
-                    "Compacting conversation context…".to_owned(),
-                    None,
-                )
-            } else if self.thinking_active {
-                (
-                    " is-running is-live",
-                    "dot-working",
-                    format!("Thinking…{step_suffix}"),
-                    None,
-                )
-            } else if tail_session_state == Some(SessionState::RunningTool) {
-                (
-                    " is-running is-live",
-                    "dot-working",
-                    format!("Running tool…{step_suffix}"),
-                    self.active_command.clone(),
-                )
-            } else {
-                (
-                    " is-running is-live",
-                    "dot-working",
-                    format!("Working…{step_suffix}"),
-                    self.active_command.clone(),
-                )
-            }
-        } else if self.failed > 0 {
-            let step_word = if self.steps == 1 { "step" } else { "steps" };
-            (
-                " is-error",
-                "dot-waiting",
-                format!(
-                    "Completed {} {step_word} · {} failed",
-                    self.steps, self.failed
-                ),
-                None,
-            )
-        } else {
-            let step_word = if self.steps == 1 { "step" } else { "steps" };
-            (
-                "",
-                "dot-ok",
-                format!("Completed in {} {step_word}", self.steps),
-                None,
-            )
-        };
-        out.push_str(r#"<div class="eps-activity-row">"#);
+/// Successful activity shares the response action line. Failures and live work
+/// stay in the transcript even when the assistant has not produced text.
+fn render_activity(pill: &ActivityPillView, idx: usize, out: &mut String) {
+    if pill.is_live {
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-activity-pill{state_cls}" data-action="toggle-trace" title="Click to inspect full execution trace"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-activity-label">{}</span>"#,
-            escape_html(&label)
+            r#"<details class="eps-activity-row is-live"><summary class="eps-activity-pill" id="eps-live-activity-{idx}"><span class="eps-dot dot-working" aria-hidden="true"></span>Working…"#
         );
-        if let Some(cmd) = cmd_preview.filter(|s| !s.trim().is_empty()) {
+        if pill.failed > 0 {
             let _ = write!(
                 out,
-                r#"<code class="eps-activity-cmd">$ {}</code>"#,
-                escape_html(&truncate_single_line(&cmd, 64))
+                r#"<span class="eps-activity-failure">{} failed</span>"#,
+                pill.failed
             );
         }
         let _ = write!(
             out,
-            r#"<span class="eps-activity-meta">Show trace</span>{}</button></div>"#,
+            r#"{}</summary><div class="eps-activity-detail">"#,
             icons::CHEVRON_RIGHT
         );
-        *self = Self::default();
+        if pill.label != "Working…" {
+            let _ = write!(out, "<span>{}</span>", escape_html(&pill.label));
+        }
+        if let Some(cmd) = pill
+            .command_preview
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let _ = write!(
+                out,
+                r#"<code class="eps-activity-cmd">$ {}</code>"#,
+                escape_html(&truncate_single_line(&strip_ansi(cmd), 64))
+            );
+        }
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-activity-pill" data-action="toggle-trace" data-turn-index="{idx}">Inspect full trace {}</button></div></details>"#,
+            icons::CHEVRON_RIGHT
+        );
+    } else {
+        let (tone, text) = if pill.is_error {
+            (" is-error", escape_html(&pill.label))
+        } else {
+            let noun = if pill.steps == 1 { "step" } else { "steps" };
+            ("", format!("{} {noun}", pill.steps))
+        };
+        let label = escape_html(&pill.label);
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-activity-pill{tone}" data-action="toggle-trace" data-turn-index="{idx}" aria-label="{label}. Inspect execution trace" title="{label}. Inspect execution trace (/trace)">{text}{}</button>"#,
+            icons::CHEVRON_RIGHT
+        );
     }
 }
 
 /// Format a millisecond timestamp into a semantic `<time class="eps-ts">` element (`WUI-P1-15`).
 fn render_time_el(ts_ms: u64, out: &mut String) {
-    const Y2K_MS: u64 = 946_684_800_000;
-    if ts_ms == 0 {
-        return;
-    }
-    if ts_ms < Y2K_MS {
+    if let Some((iso, short)) = format_concise_time(ts_ms) {
         let _ = write!(
             out,
-            r#"<time class="eps-ts" datetime="{ts_ms}ms" title="{ts_ms} ms">{ts_ms} ms</time>"#
+            r#"<time class="eps-ts" datetime="{iso}" title="{iso}">{short} UTC</time>"#
         );
-        return;
     }
-    let total_secs = ts_ms / 1_000;
-    let days = (total_secs / 86_400) as i64;
-    let sec_of_day = total_secs % 86_400;
-    let hour = sec_of_day / 3_600;
-    let min = (sec_of_day % 3_600) / 60;
-    let sec = sec_of_day % 60;
-    let (year, month, day) = civil_from_days(days);
-    let _ = write!(
-        out,
-        r#"<time class="eps-ts" datetime="{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z" title="{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC">{month:02}-{day:02} {hour:02}:{min:02}</time>"#
-    );
 }
 
 fn render_loading_skeleton(state: &WebUiState, out: &mut String) {
@@ -1079,13 +996,15 @@ fn render_transcript_stream_inner(
         .map(|e| (e.id.as_str(), e.ts_ms))
         .collect();
     let artifacts_by_turn = build_turn_artifact_map(state);
+    // Waiting accepts queued prompts, but no tool or stream is active.
+    let waiting = state.session_state == SessionState::Waiting;
     if state.transcript.is_empty() && !state.is_session_busy() {
         let show_living_guide =
             ob.visible && (state.active_session_id.is_none() || !ob.ready_for_turns);
         if show_living_guide {
             onboarding::render_onboarding_panel(state, ob, false, out);
         } else {
-            render_empty_transcript(ob, out);
+            render_empty_transcript(state, ob, out);
         }
     } else if state.show_trace {
         for (idx, item) in state.transcript.iter().enumerate() {
@@ -1094,9 +1013,12 @@ fn render_transcript_stream_inner(
                 .get(&idx)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            render_transcript_item(idx, item, ts_ms, true, turn_arts, active_sid, iui, out);
+            render_transcript_item(
+                idx, item, ts_ms, true, None, turn_arts, active_sid, iui, out,
+            );
         }
         if state.is_session_busy()
+            && !waiting
             && !matches!(
                 state.transcript.last(),
                 Some(WebTranscriptItem::AssistantTurn(t)) if t.streaming
@@ -1106,13 +1028,18 @@ fn render_transcript_stream_inner(
                 Some(WebTranscriptItem::BashBlock(b)) if b.running
             )
         {
-            let mut tail = ActivitySummary::default();
-            tail.flush(out, Some(state.session_state));
+            let label = if state.session_state == SessionState::Compacting {
+                "Compacting conversation context…"
+            } else {
+                "Working…"
+            };
+            let _ = write!(
+                out,
+                r#"<div class="eps-streaming-placeholder is-live"><span class="eps-dot dot-pulse" aria-hidden="true"></span>{label}</div>"#,
+            );
         }
     } else {
-        // [D77] + #242: Calm human-focused primary view that folds raw trajectory items into a
-        // quiet activity pill while surfacing live tool name, command preview, and step progress
-        // so tool-heavy Chief of Staff turns never feel stuck.
+        // [D77] Fold the execution trace into the response or a single live disclosure.
         let mut activity = ActivitySummary::default();
         let last_idx = state.transcript.len().saturating_sub(1);
         let mut tail_is_streaming_text = false;
@@ -1125,11 +1052,8 @@ fn render_transcript_stream_inner(
                     if block.running {
                         activity.running = true;
                         activity.active_tool = Some("bash".to_owned());
-                        if !block.command.trim().is_empty() {
-                            activity.active_command = Some(block.command.clone());
-                        }
-                        activity.active_lines = block.line_count();
-                    } else if !block.command.trim().is_empty() {
+                        // Keep the HTML stable across output chunks to preserve
+                        // open details. The full trace still shows live line counts.
                         activity.active_command = Some(block.command.clone());
                     }
                     if block.is_failed() {
@@ -1154,13 +1078,24 @@ fn render_transcript_stream_inner(
                         }
                     }
                     if !turn.text.is_empty() {
-                        activity.flush(out, None);
+                        let mut summary = activity.flush_pill(None);
+                        if let Some(pill) = summary.take_if(|p| p.is_error || p.is_live) {
+                            render_activity(&pill, idx, out);
+                        }
                         let turn_arts = artifacts_by_turn
                             .get(&idx)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
                         render_transcript_item(
-                            idx, item, ts_ms, false, turn_arts, active_sid, iui, out,
+                            idx,
+                            item,
+                            ts_ms,
+                            false,
+                            summary.as_ref(),
+                            turn_arts,
+                            active_sid,
+                            iui,
+                            out,
                         );
                         if is_tail && turn.streaming {
                             tail_is_streaming_text = true;
@@ -1173,52 +1108,84 @@ fn render_transcript_stream_inner(
                 | WebTranscriptItem::ImageAttachment(_)
                 | WebTranscriptItem::TurnError { .. }
                 | WebTranscriptItem::Cancelled { .. } => {
-                    activity.flush(out, None);
-                    render_transcript_item(idx, item, ts_ms, false, &[], active_sid, iui, out);
+                    if let Some(pill) = activity.flush_pill(None) {
+                        render_activity(&pill, idx, out);
+                    }
+                    render_transcript_item(
+                        idx,
+                        item,
+                        ts_ms,
+                        false,
+                        None,
+                        &[],
+                        active_sid,
+                        iui,
+                        out,
+                    );
                 }
             }
         }
-        let tail_state = if state.is_session_busy() && !tail_is_streaming_text {
+        let tail_state = if state.is_session_busy() && !waiting && !tail_is_streaming_text {
             Some(state.session_state)
         } else {
             None
         };
-        activity.flush(out, tail_state);
+        if let Some(pill) = activity.flush_pill(tail_state) {
+            render_activity(&pill, state.transcript.len(), out);
+        }
+    }
+    if waiting {
+        out.push_str(
+            r#"<div class="eps-streaming-placeholder is-waiting"><span class="eps-dot dot-waiting" aria-hidden="true"></span>Waiting</div>"#,
+        );
     }
     out.push_str("</section>");
 }
 
-fn render_empty_transcript(ob: &OnboardingView, out: &mut String) {
+fn remote_readonly(state: &WebUiState) -> bool {
+    state.is_remote_session_read_only()
+        || (state.remote_session_view.is_none() && state.active_swarm_host_peer.is_some())
+}
+
+fn render_empty_transcript(state: &WebUiState, ob: &OnboardingView, out: &mut String) {
     out.push_str(r#"<div class="eps-empty-hero">"#);
     let _ = write!(
         out,
-        r#"<div class="eps-empty-mark">{}</div>"#,
-        icons::BRAND_MARK
+        r#"<div class="eps-empty-mark" aria-hidden="true">{}{}{}</div>"#,
+        icons::BRANCHES,
+        icons::BRAND_MARK,
+        icons::BRANCHES
     );
+    if remote_readonly(state) || is_active_session_retired(state) {
+        out.push_str("<h2>No messages yet</h2><p>This transcript is read-only.</p></div>");
+        return;
+    }
     out.push_str("<h2>What would you like to build?</h2>");
-    out.push_str(
-        r#"<p>Write a prompt below to wake Chief of Staff, spin up a focused swarm, or jump anywhere with <kbd>⌘K</kbd>.</p>"#,
-    );
+    out.push_str("<p>Edit a prompt or write your own.</p>");
     out.push_str(r#"<div class="eps-empty-starters">"#);
-    for (label, prompt) in [
+    for (icon, label, prompt) in [
         (
+            icons::FOLDER,
             "Explore this repository",
             "Explore this repository and summarize its architecture.",
         ),
         (
+            icons::TERMINAL,
             "Run verification checks",
             "Run the project verification suite and summarize any findings.",
         ),
         (
+            icons::SWARM,
             "Plan a coordinated swarm",
             "Help me design a multi-agent swarm plan for this feature.",
         ),
     ] {
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-starter-chip" data-action="use-starter" data-prompt="{}">{}</button>"#,
-            escape_html(prompt),
-            escape_html(label)
+            r#"<button type="button" class="eps-starter-chip" data-action="use-starter" data-prompt="{}">{icon}<span>{}</span>{}</button>"#,
+            escape_html_attr(prompt),
+            escape_html(label),
+            icons::CHEVRON_RIGHT
         );
     }
     out.push_str("</div>");
@@ -1228,11 +1195,6 @@ fn render_empty_transcript(ob: &OnboardingView, out: &mut String) {
         r#"<button type="button" class="eps-quick-pill" data-action="open-modal" data-modal="new_swarm">{}<span>New Swarm</span></button>"#,
         icons::SWARM
     );
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-quick-pill" data-action="onboarding-launch-cos">{}<span>Chief of Staff</span></button>"#,
-        icons::SPARKLE
-    );
     if !ob.onboarding_complete {
         let _ = write!(
             out,
@@ -1240,11 +1202,6 @@ fn render_empty_transcript(ob: &OnboardingView, out: &mut String) {
             icons::DIAGNOSTICS
         );
     }
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-quick-pill" data-action="open-modal" data-modal="command_palette">{}<span>Command Palette</span><kbd>⌘K</kbd></button>"#,
-        icons::SEARCH
-    );
     out.push_str("</div></div>");
 }
 
@@ -1254,6 +1211,7 @@ fn render_transcript_item(
     item: &WebTranscriptItem,
     ts_ms: Option<u64>,
     show_trace: bool,
+    activity: Option<&ActivityPillView>,
     turn_artifacts: &[TurnArtifactItem],
     active_session_id: Option<&str>,
     iui: &IuiView,
@@ -1390,23 +1348,34 @@ fn render_transcript_item(
             }
 
             if !turn.text.is_empty() {
+                let _ = write!(
+                    out,
+                    r#"<div class="eps-item-head">{}<span class="eps-item-role">Assistant</span>"#,
+                    icons::BRAND_MARK
+                );
                 if let Some(ts) = ts_ms {
-                    out.push_str(r#"<div class="eps-item-head">"#);
                     render_time_el(ts, out);
+                }
+                if !turn.streaming || activity.is_some() {
+                    out.push_str(r#"<div class="eps-msg-actions eps-assistant-actions">"#);
+                    if let Some(pill) = activity {
+                        render_activity(pill, idx, out);
+                    }
+                    if !turn.streaming {
+                        let copy_text =
+                            build_clean_assistant_copy_text(turn, active_session_id, iui);
+                        let copy_attr = escape_html_attr(&copy_text);
+                        let _ = write!(
+                            out,
+                            r#"<button type="button" class="eps-msg-copy-btn" data-action="copy-text" data-copy-target="assistant" data-copy-text="{copy_attr}" title="Copy response">{}<span>Copy</span></button>"#,
+                            icons::COPY
+                        );
+                    }
                     out.push_str("</div>");
                 }
-                out.push_str(r#"<div class="eps-prose">"#);
+                out.push_str(r#"</div><div class="eps-prose">"#);
                 render_assistant_prose(turn, active_session_id, iui, out);
                 out.push_str("</div>");
-                if !turn.streaming {
-                    let copy_text = build_clean_assistant_copy_text(turn, active_session_id, iui);
-                    let copy_attr = escape_html_attr(&copy_text);
-                    let _ = write!(
-                        out,
-                        r#"<div class="eps-msg-actions eps-assistant-actions"><button type="button" class="eps-msg-copy-btn" data-action="copy-text" data-copy-target="assistant" data-copy-text="{copy_attr}" title="Copy response">{}<span>Copy</span></button></div>"#,
-                        icons::COPY
-                    );
-                }
             } else if turn.streaming && (!show_trace || turn.thought.is_none()) {
                 out.push_str(
                     r#"<div class="eps-streaming-placeholder"><span class="eps-dot dot-pulse"></span><span>Working…</span></div>"#,
@@ -1686,6 +1655,11 @@ fn render_image_card(marker: &ImageMarkerView, out: &mut String) {
 
 fn render_model_popover(state: &WebUiState, out: &mut String) {
     let thinking_lbl = thinking_level_label(state.model_config.thinking_level);
+    let mut model_title = format!("{} · {thinking_lbl} thinking", state.model_config.model);
+    for badge in model_badges(&state.model_config) {
+        model_title.push(' ');
+        model_title.push_str(badge);
+    }
     let open_attr = if state.model_popover_open {
         " open"
     } else {
@@ -1702,9 +1676,11 @@ fn render_model_popover(state: &WebUiState, out: &mut String) {
         out,
         r#"<details class="eps-model-popover" data-popover="model"{open_attr}>"#
     );
+    let model_title = escape_html_attr(&model_title);
     let _ = write!(
         out,
-        r#"<summary class="eps-model-trigger" title="Model, thinking &amp; capabilities"><span class="eps-model-trigger-name eps-tabular">{}</span><span class="eps-model-trigger-think">({thinking_lbl})</span>{}</summary>"#,
+        r#"<summary class="eps-model-trigger" title="{model_title}" aria-label="Model settings, {model_title}">{}<span class="eps-model-trigger-name">{}</span><span class="eps-model-trigger-think">({thinking_lbl})</span>{}</summary>"#,
+        icons::SLIDERS,
         escape_html(&state.model_config.model),
         icons::CHEVRON_DOWN
     );
@@ -1766,6 +1742,14 @@ fn render_model_popover(state: &WebUiState, out: &mut String) {
 
     // Quiet secondary session utilities tucked inside popover
     out.push_str(r#"<div class="eps-popover-footer">"#);
+    if state.total_usage.total_tokens > 0 {
+        let _ = write!(
+            out,
+            r#"<span class="eps-usage-summary eps-tabular" title="{}">{} tokens</span>"#,
+            format_usage(&state.total_usage),
+            format_compact_tokens(state.total_usage.total_tokens)
+        );
+    }
     let _ = write!(
         out,
         r#"<button type="button" class="eps-popover-action" data-action="compact-session" title="Compact session (/compact)"{disabled_attr}>{}<span>Compact</span></button>"#,
@@ -1813,8 +1797,7 @@ pub(crate) fn render_composer_dock_with_onboarding(
 
     let is_busy = state.is_session_busy();
     let is_retired = is_active_session_retired(state);
-    let is_remote_readonly = state.is_remote_session_read_only()
-        || (state.remote_session_view.is_none() && state.active_swarm_host_peer.is_some());
+    let is_remote_readonly = remote_readonly(state);
     let composer_disabled = is_remote_readonly || is_retired;
     let disabled_attr = if composer_disabled {
         r#" disabled aria-disabled="true""#
@@ -1838,48 +1821,35 @@ pub(crate) fn render_composer_dock_with_onboarding(
     } else if is_remote_readonly {
         "Read-only remote view — controls disabled".to_owned()
     } else if is_busy {
-        "Queue a follow-up, or press ⌘⏎ to steer mid-turn…".to_owned()
-    } else if !ob.healthy {
-        "Daemon offline — start epsilon daemon to send messages".to_owned()
-    } else if state.active_session_id.is_none() {
-        "Message Chief of Staff… (type / for commands)".to_owned()
+        if state.pending_prompt_mode == PromptMode::Steer {
+            "Steer after this tool…".to_owned()
+        } else {
+            "Queue for the next turn…".to_owned()
+        }
+    } else if !ob.healthy || (ob.visible && !ob.ready_for_turns) {
+        "Type / for commands…".to_owned()
     } else {
-        "Ask anything… (type / for commands)".to_owned()
+        "Message or / for commands…".to_owned()
     };
 
     let form_cls = if composer_disabled {
         "eps-composer is-readonly"
+    } else if ob.visible && !ob.ready_for_turns && state.transcript.is_empty() && !is_busy {
+        // Slash commands and drafts remain available while setup blocks model turns.
+        "eps-composer is-setup"
     } else {
         "eps-composer"
     };
     let _ = write!(
         out,
-        r#"<form class="{form_cls}" data-action="submit-prompt"><textarea name="prompt" class="eps-composer-input" rows="1" aria-label="Message prompt" placeholder="{}"{disabled_attr}>{}</textarea>"#,
+        r#"<form class="{form_cls}" data-action="submit-prompt"><textarea name="prompt" class="eps-composer-input" rows="1" aria-label="Message prompt" placeholder="{}" title="Enter to send, Shift+Enter for a new line, / for commands"{disabled_attr}>{}</textarea>"#,
         escape_html(&placeholder),
         escape_html(&state.composer_text)
     );
 
     out.push_str(r#"<div class="eps-composer-bar">"#);
 
-    // Left: subtle model popover + quiet active capability badges + token usage
-    out.push_str(r#"<div class="eps-composer-pills">"#);
     render_model_popover(state, out);
-    for badge in model_badges(&state.model_config) {
-        let _ = write!(
-            out,
-            r#"<span class="eps-chip eps-chip-accent eps-cap-badge">{}</span>"#,
-            escape_html(badge)
-        );
-    }
-    if state.total_usage.total_tokens > 0 {
-        let _ = write!(
-            out,
-            r#"<span class="eps-usage-summary eps-tabular" title="{}">{} tok</span>"#,
-            format_usage(&state.total_usage),
-            format_compact_tokens(state.total_usage.total_tokens)
-        );
-    }
-    out.push_str("</div>");
 
     // Right: Steer/Follow-up pending mode toggle (WUI-P1-13) + Stop (when busy) + Send button
     out.push_str(r#"<div class="eps-composer-actions">"#);
@@ -1899,16 +1869,30 @@ pub(crate) fn render_composer_dock_with_onboarding(
             icons::STOP
         );
     }
+    // Home has no transcript title identifying the recipient. Keep it visible
+    // while editing, including when a starter has filled the textarea.
+    let home_draft = state.active_session_id.is_none()
+        && state.remote_session_view.is_none()
+        && !state.session_loading
+        && !is_busy
+        && !composer_disabled
+        && ob.ready_for_turns;
+    if home_draft {
+        out.push_str(r#"<span class="eps-draft-recipient">To Chief of Staff</span>"#);
+    }
+    let send_label = match (is_busy, state.pending_prompt_mode) {
+        (true, PromptMode::Steer) => "Steer after the current tool",
+        (true, _) => "Queue follow-up",
+        _ if home_draft => "Send to Chief of Staff",
+        _ => "Send",
+    };
     let _ = write!(
         out,
-        r#"<button type="submit" class="eps-send-btn" title="Send (Enter)" aria-label="Send"{disabled_attr}>{}</button>"#,
+        r#"<button type="submit" class="eps-send-btn" title="{send_label} (Enter)" aria-label="{send_label}"{disabled_attr}>{}</button>"#,
         icons::SEND
     );
     out.push_str("</div></div></form>");
 
-    out.push_str(
-        r#"<div class="eps-composer-hints"><span><kbd>Enter</kbd> send</span><span><kbd>⇧⏎</kbd> newline</span><span><kbd>⌘⏎</kbd> steer</span><span><kbd>/</kbd> commands</span><span><kbd>⌘K</kbd> palette</span></div>"#,
-    );
     out.push_str("</div></div>");
 }
 
@@ -1942,6 +1926,28 @@ mod tests {
             fault_counters: Default::default(),
             disposition: None,
         }
+    }
+
+    #[test]
+    fn empty_transcript_starters_only_target_writable_composers() {
+        let mut state = WebUiState::new();
+        let ob = derive_onboarding_view(
+            &state,
+            SurfaceCapabilities::web(),
+            &OnboardingState::default(),
+        );
+        let mut local = String::new();
+        render_empty_transcript(&state, &ob, &mut local);
+        assert!(local.contains(r#"data-action="use-starter" data-prompt="#));
+        state.remote_session_view = Some(RemoteSessionContext {
+            peer_id: PeerId::from("peer-mac-1"),
+            node_label: "mac".to_owned(),
+            session_id: SessionId::from("sess-rem-1"),
+        });
+        let mut remote = String::new();
+        render_empty_transcript(&state, &ob, &mut remote);
+        assert!(remote.contains("read-only"));
+        assert!(!remote.contains(r#"data-action="use-starter""#));
     }
 
     #[test]
