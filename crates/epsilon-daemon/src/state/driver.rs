@@ -735,6 +735,10 @@ impl DaemonState {
                 }
             }
 
+            if !was_consume_cancel {
+                self.ensure_session_unpersisted_usage_baseline(&record.session_id, agent.tree());
+            }
+
             let mut retry_aborted_by_drain = false;
             let mut result = match preflight {
                 Err(preflight_err) => {
@@ -1147,9 +1151,11 @@ impl DaemonState {
                         } else {
                             recorded_at_ms.saturating_sub(turn_started_ms)
                         };
+                        let unpersisted_usage = self.session_unpersisted_usage(&record.session_id);
                         Some(PostTurnTelemetrySnapshot {
                             meta,
                             entries,
+                            unpersisted_usage,
                             source_session_path,
                             outcome,
                             recorded_at_ms,
@@ -1261,6 +1267,7 @@ impl DaemonState {
                 self.handle_post_session_telemetry(
                     snap.meta,
                     snap.entries,
+                    snap.unpersisted_usage,
                     snap.source_session_path,
                     snap.outcome,
                     snap.recorded_at_ms,
@@ -1295,6 +1302,7 @@ impl DaemonState {
             self.handle_post_session_telemetry(
                 snap.meta,
                 snap.entries,
+                snap.unpersisted_usage,
                 snap.source_session_path,
                 snap.outcome,
                 snap.recorded_at_ms,
@@ -1386,6 +1394,10 @@ impl DaemonState {
                     let _ = agent.cancel(reason).await;
                     summary.cancelled = true;
                     summary.final_state = agent.state();
+                    self.record_session_unpersisted_usage(
+                        &record.session_id,
+                        summary.unpersisted_usage,
+                    );
                     return (Ok(summary), false);
                 }
                 RetryWaitOutcome::Draining => {
@@ -1421,6 +1433,10 @@ impl DaemonState {
                     self.record_session_project_usage(record, summary.total_usage)
                         .await;
                 }
+                self.record_session_unpersisted_usage(
+                    &record.session_id,
+                    summary.unpersisted_usage,
+                );
                 return (Err(budget_err), false);
             }
             retry_idx += 1;
@@ -1429,6 +1445,7 @@ impl DaemonState {
             // prior iterations' `TurnRunSummary` usage/counts accumulate losslessly (`[D62]`).
             result = agent.run_pending_into(&mut summary).await;
         }
+        self.record_session_unpersisted_usage(&record.session_id, summary.unpersisted_usage);
         match result {
             Ok(()) => (Ok(summary), aborted_by_drain),
             Err(err) => {
@@ -2606,12 +2623,16 @@ pub(super) fn merge_turn_summaries(base: &mut TurnRunSummary, extra: TurnRunSumm
         .saturating_add(extra.tool_calls_skipped);
     base.cancelled |= extra.cancelled;
     base.total_usage = base.total_usage.saturating_add(extra.total_usage);
+    base.unpersisted_usage = base
+        .unpersisted_usage
+        .saturating_add(extra.unpersisted_usage);
     base.final_state = extra.final_state;
 }
 
 struct PostTurnTelemetrySnapshot {
     meta: SessionMeta,
     entries: Vec<SessionEntry>,
+    unpersisted_usage: TokenUsage,
     source_session_path: String,
     outcome: SessionOutcome,
     recorded_at_ms: u64,
