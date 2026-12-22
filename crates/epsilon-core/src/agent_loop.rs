@@ -389,6 +389,16 @@ fn normalize_attempt_usage_total(mut u: TokenUsage) -> TokenUsage {
     u
 }
 
+/// Account already-observed cumulative `TokenUsage` when an active model stream exits via
+/// cancellation or Phase-2 drain interruption without persisting an `EntryKind::AssistantTurn`.
+fn record_cancelled_stream_usage(summary: &mut TurnRunSummary, usage: Option<TokenUsage>) {
+    if let Some(u) = usage {
+        let normalized = normalize_attempt_usage_total(u);
+        summary.total_usage = summary.total_usage.saturating_add(normalized);
+        summary.unpersisted_usage = summary.unpersisted_usage.saturating_add(normalized);
+    }
+}
+
 /// Summary returned after an `AgentLoop` run cycle settles.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnRunSummary {
@@ -399,8 +409,9 @@ pub struct TurnRunSummary {
     pub total_usage: TokenUsage,
     /// Cumulative token usage from model attempts in this run that did NOT persist an
     /// `EntryKind::AssistantTurn` to `session.jsonl` (e.g., stream errors, blocked/malformed
-    /// terminal outcomes, or failed attempts prior to a transient retry). Strictly excludes
-    /// persisted `AssistantTurn` attempts so telemetry never double-counts them.
+    /// terminal outcomes, failed attempts prior to a transient retry, or mid-stream user/drain
+    /// cancellations). Strictly excludes persisted `AssistantTurn` attempts so telemetry never
+    /// double-counts them.
     pub unpersisted_usage: TokenUsage,
     pub final_state: SessionState,
     /// Set when the turn was interrupted by `DrainController` Phase-1 early eviction or Phase-2
@@ -1138,8 +1149,10 @@ impl AgentLoop {
                 };
                 let Some(item_opt) = next_item else {
                     // Cancelled mid-stream: drop stream immediately without committing any
-                    // partial AssistantTurn or executing buffered tool calls (`PR-02`, `PR-07`).
+                    // partial AssistantTurn or executing buffered tool calls (`PR-02`, `PR-07`),
+                    // while accounting any already-observed cumulative usage (`[D62]`, `[D79]`).
                     drop(stream);
+                    record_cancelled_stream_usage(summary, usage);
                     let (reason, is_drain) = self
                         .control
                         .take_cancel_with_kind()
@@ -1161,6 +1174,7 @@ impl AgentLoop {
 
                 if let Some((reason, is_drain)) = self.control.take_cancel_with_kind() {
                     drop(stream);
+                    record_cancelled_stream_usage(summary, usage);
                     if is_drain {
                         let phase = self.classify_pre_tool_drain_phase();
                         self.cancel_for_drain_without_entry().await;
@@ -4697,6 +4711,194 @@ mod tests {
             1,
             "iteration 1 tool call must NOT re-execute on retry"
         );
+    }
+
+    #[test]
+    fn mid_stream_cancel_and_drain_interrupt_account_observed_usage_on_both_exits() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        #[derive(Clone, Copy)]
+        enum CancelExitMode {
+            /// Arm cancel and return `Poll::Pending` so `select_biased!` takes Exit (a).
+            BeforeNextPoll,
+            /// Arm cancel and return `Poll::Ready(Some(Ok(...)))` so post-item check takes Exit (b).
+            AfterNextItem,
+        }
+
+        struct DeterministicCancelStream {
+            step: usize,
+            control: AgentControlHandle,
+            exit_mode: CancelExitMode,
+            is_drain: bool,
+            emit_usage: bool,
+        }
+
+        impl futures::Stream for DeterministicCancelStream {
+            type Item = CoreResult<ModelStreamEvent>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                let step = self.step;
+                self.step += 1;
+                if self.emit_usage {
+                    match step {
+                        0 => {
+                            return Poll::Ready(Some(Ok(ModelStreamEvent::Usage(TokenUsage {
+                                prompt_tokens: 13,
+                                cached_tokens: 2,
+                                thought_tokens: 0,
+                                output_tokens: 4,
+                                total_tokens: 17,
+                            }))));
+                        }
+                        1 => {
+                            // Latest cumulative frame with `total_tokens: 0` to verify normalization.
+                            return Poll::Ready(Some(Ok(ModelStreamEvent::Usage(TokenUsage {
+                                prompt_tokens: 15,
+                                cached_tokens: 3,
+                                thought_tokens: 0,
+                                output_tokens: 6,
+                                total_tokens: 0,
+                            }))));
+                        }
+                        2 => {
+                            if self.is_drain {
+                                self.control.request_drain_interrupt();
+                            } else {
+                                self.control.request_cancel(Some("unit-cancel".to_owned()));
+                            }
+                            return match self.exit_mode {
+                                CancelExitMode::BeforeNextPoll => Poll::Pending,
+                                CancelExitMode::AfterNextItem => {
+                                    Poll::Ready(Some(Ok(ModelStreamEvent::TextDelta {
+                                        text: "ignored-after-cancel".to_owned(),
+                                        thought_signature: None,
+                                    })))
+                                }
+                            };
+                        }
+                        _ => return Poll::Pending,
+                    }
+                } else if step == 0 {
+                    if self.is_drain {
+                        self.control.request_drain_interrupt();
+                    } else {
+                        self.control
+                            .request_cancel(Some("unit-cancel-zero".to_owned()));
+                    }
+                    return match self.exit_mode {
+                        CancelExitMode::BeforeNextPoll => Poll::Pending,
+                        CancelExitMode::AfterNextItem => {
+                            Poll::Ready(Some(Ok(ModelStreamEvent::TextDelta {
+                                text: "ignored-zero".to_owned(),
+                                thought_signature: None,
+                            })))
+                        }
+                    };
+                }
+                Poll::Pending
+            }
+        }
+
+        struct DeterministicCancelModel {
+            control: Mutex<Option<AgentControlHandle>>,
+            exit_mode: CancelExitMode,
+            is_drain: bool,
+            emit_usage: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl ModelClient for DeterministicCancelModel {
+            async fn stream_turn(
+                &self,
+                _req: ModelRequest,
+            ) -> CoreResult<crate::seams::ModelEventStream> {
+                let control = self
+                    .control
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .expect("control wired");
+                Ok(Box::pin(DeterministicCancelStream {
+                    step: 0,
+                    control,
+                    exit_mode: self.exit_mode,
+                    is_drain: self.is_drain,
+                    emit_usage: self.emit_usage,
+                }))
+            }
+        }
+
+        for exit_mode in [
+            CancelExitMode::BeforeNextPoll,
+            CancelExitMode::AfterNextItem,
+        ] {
+            for is_drain in [false, true] {
+                for emit_usage in [true, false] {
+                    let model = Arc::new(DeterministicCancelModel {
+                        control: Mutex::new(None),
+                        exit_mode,
+                        is_drain,
+                        emit_usage,
+                    });
+                    let process = Arc::new(CountingBashProcess {
+                        run_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    });
+                    let mut agent = make_test_agent(model.clone(), process);
+                    *model.control.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(agent.control_handle());
+
+                    let summary = futures::executor::block_on(
+                        agent.submit_prompt("cancel test", PromptMode::Normal),
+                    )
+                    .expect("cancelled cleanly");
+
+                    assert!(summary.cancelled);
+                    assert_eq!(summary.final_state, SessionState::Idle);
+                    let expected = if emit_usage {
+                        TokenUsage {
+                            prompt_tokens: 15,
+                            cached_tokens: 3,
+                            thought_tokens: 0,
+                            output_tokens: 6,
+                            total_tokens: 21,
+                        }
+                    } else {
+                        TokenUsage::default()
+                    };
+                    assert_eq!(summary.total_usage, expected);
+                    assert_eq!(summary.unpersisted_usage, expected);
+
+                    let branch = agent.tree().active_branch().unwrap();
+                    assert!(
+                        !branch
+                            .iter()
+                            .any(|e| matches!(e.kind, EntryKind::AssistantTurn { .. }))
+                    );
+                    if is_drain {
+                        assert_eq!(
+                            summary.drain_interrupt_phase,
+                            Some(DrainInterruptPhase::PurePreTool)
+                        );
+                        assert!(
+                            !branch
+                                .iter()
+                                .any(|e| matches!(e.kind, EntryKind::Cancelled { .. }))
+                        );
+                    } else {
+                        assert_eq!(summary.drain_interrupt_phase, None);
+                        assert!(
+                            branch
+                                .iter()
+                                .any(|e| matches!(e.kind, EntryKind::Cancelled { .. }))
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
