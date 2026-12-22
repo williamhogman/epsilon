@@ -1304,6 +1304,7 @@ fn read_proc_threads_bounded(pid: u32, fd0_pipe_inode: Option<u64>) -> Sampled<V
             wchan_str,
             Some(
                 "unix_stream_read_generic"
+                    | "unix_stream_data_wait"
                     | "unix_dgram_recvmsg"
                     | "tcp_recvmsg"
                     | "sk_wait_data"
