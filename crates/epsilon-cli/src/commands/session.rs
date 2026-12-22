@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use epsilon_daemon::RpcClient;
+use epsilon_daemon::{RpcClient, RpcClientError};
 use epsilon_proto::{
     McpCallResult, McpServerInfo, McpToolInfo, ModelConfig, ScheduleInfo, ScheduleKind, TaskInfo,
 };
@@ -515,8 +515,37 @@ fn parse_mcp_call_arguments(raw_arg: Option<&str>) -> CliResult<Value> {
 }
 
 // -----------------------------------------------------------------------------
-// Session tools command (`epsilon session tools`)
+// Session inspection and tools
 // -----------------------------------------------------------------------------
+
+/// A zero-length tail retrieves just the session metadata. Omitting the limit preserves
+/// the complete snapshot, including off-branch entries, for existing JSON consumers.
+pub(super) async fn open_snapshot(
+    client: &RpcClient,
+    session_id: &epsilon_proto::SessionId,
+    tail_limit: Option<usize>,
+    before_entry_id: Option<String>,
+) -> CliResult<Value> {
+    let mut params = json!({ "session_id": session_id });
+    if let Some(limit) = tail_limit {
+        params["tail_limit"] = json!(limit);
+        params["include_active_branch"] = json!(false);
+        if let Some(cursor) = before_entry_id {
+            params["before_entry_id"] = Value::String(cursor);
+        }
+    }
+    client.call("session.open", params).await.map_err(|err| {
+        if tail_limit != Some(0)
+            && let RpcClientError::Disconnected(reason) = &err
+            && reason.starts_with("server frame exceeded maximum size (")
+        {
+            return CliError::Usage(format!(
+                "{err}\nRequest a smaller page with --tail-limit <COUNT> --json. Each entry must fit in one frame."
+            ));
+        }
+        err.into()
+    })
+}
 
 pub(super) async fn run_session_command(client: &RpcClient, args: SessionArgs) -> CliResult<()> {
     let json_out = args.json;
@@ -548,9 +577,7 @@ pub(super) async fn run_session_command(client: &RpcClient, args: SessionArgs) -
                 || clear_cached_content;
 
             if !has_mutation {
-                let opened = client
-                    .call("session.open", json!({ "session_id": session_id }))
-                    .await?;
+                let opened = open_snapshot(client, &session_id, Some(0), None).await?;
                 if json_out {
                     print_json(&json!({
                         "session_id": session_id,

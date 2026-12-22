@@ -681,29 +681,44 @@ async fn run_session_cli_command(
             }
             Ok(())
         }
-        SessionCliCommands::Open { session_id } => {
+        SessionCliCommands::Open {
+            session_id,
+            tail_limit,
+            before_entry_id,
+        } => {
             let sid = resolve_session_id(session_id)?;
-            let val = client
-                .call("session.open", json!({ "session_id": sid }))
-                .await?;
+            let limit = tail_limit.map(|n| n.get()).or((!json_out).then_some(0));
+            let val = session::open_snapshot(client, &sid, limit, before_entry_id).await?;
             if json_out {
                 print_json(&val)?;
             } else {
-                let meta = val
-                    .get("meta")
-                    .or_else(|| val.get("session"))
-                    .unwrap_or(&val);
-                let model = meta
-                    .get("model")
-                    .and_then(|m| m.get("model"))
+                let summary = val.get("session").unwrap_or(&val);
+                let model = summary
+                    .pointer("/model/model")
+                    .or_else(|| val.pointer("/meta/model/model"))
                     .and_then(Value::as_str)
                     .unwrap_or("-");
-                let state = val.get("state").and_then(Value::as_str).unwrap_or("idle");
-                let entries_count = val
-                    .get("entries")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len);
-                println!("session {sid} state={state} model={model} entries={entries_count}");
+                let state = summary
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| CliError::Usage("session.open missing state".into()))?;
+                let total = val
+                    .get("total_entries")
+                    .or_else(|| summary.get("entries_count"))
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| CliError::Usage("session.open missing entry count".into()))?;
+                let mut line = format!("session {sid} state={state} model={model} entries={total}");
+                if tail_limit.is_some() {
+                    let entries = val["entries"]
+                        .as_array()
+                        .ok_or_else(|| CliError::Usage("session.open missing page".into()))?;
+                    line.push_str(&format!(" page_entries={}", entries.len()));
+                    if let Some(cursor) = val["next_before_id"].as_str() {
+                        line.push_str(&format!(" next_before_id={cursor}"));
+                    }
+                }
+                println!("{line}");
             }
             Ok(())
         }

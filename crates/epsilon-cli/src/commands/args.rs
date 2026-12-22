@@ -1188,6 +1188,17 @@ pub enum SessionCliCommands {
     Open {
         /// Target session ID (defaults to `$EPSILON_SESSION`).
         session_id: Option<String>,
+        /// Page the active branch in chronological order. Use --json to see entry contents.
+        #[arg(long, visible_alias = "tail", value_name = "COUNT")]
+        tail_limit: Option<std::num::NonZeroUsize>,
+        /// Pass next_before_id from the previous page to fetch older entries.
+        #[arg(
+            long,
+            requires = "tail_limit",
+            value_name = "ENTRY_ID",
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
+        before_entry_id: Option<String>,
     },
     /// Inspect the full branch tree for a session (`session.tree`).
     Tree {
