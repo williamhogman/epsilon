@@ -1644,7 +1644,20 @@ async fn regression_finding3_cancellation_during_direnv_and_post_direnv_never_le
         "bash must NEVER be spawned when cancelled during direnv resolution"
     );
 
-    // 3b. Post-direnv cancellation (cache is now warm or completes): `bash` child is reaped cleanly!
+    // Cancellation leaves the shared export running. Wait for it here so it
+    // cannot consume phase 3b's deadline for observing the child PID.
+    let resolution = runner
+        .direnv_resolver()
+        .resolve(&repo, DirenvMode::On)
+        .await
+        .expect("shared direnv export must finish");
+    assert!(matches!(resolution, DirenvResolution::Applied { .. }));
+    assert!(
+        !bash_marker.exists(),
+        "cancelled bash ran after direnv finished"
+    );
+
+    // 3b. Post-direnv cancellation: `bash` child is reaped cleanly!
     std::fs::write(state_dir.join("export_behavior"), "ok").unwrap();
     let bash_pid_file = tmp.path().join("bash_child.pid");
     let sid_b = SessionId::from("rf3-post-direnv");
