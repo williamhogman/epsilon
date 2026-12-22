@@ -205,6 +205,12 @@ epsilon inbox list
 
 `epsilon` talks natively to Google Gemini (AI Studio or Vertex AI) and the OpenAI Responses API directly from your machine or dev VM. The daemon loads `~/.epsilon/daemon.env` (mode `0600`) plus its process environment at startup and supports zero-restart hot reload via `epsilon setup`.
 
+### Enterprise HTTPS on macOS (proposed)
+
+The daemon's OpenAI and Gemini clients trust the bundled WebPKI roots plus roots from the macOS Keychain. If the daemon starts with `SSL_CERT_FILE` or `SSL_CERT_DIR` set, those paths replace the Keychain as the source of additional roots. Certificate and hostname checks remain enabled.
+
+If your network inspects HTTPS and your administrator supplies a trusted PEM bundle, set `SSL_CERT_FILE` to its absolute path in the daemon's launch environment.
+
 ### Gemini AI Studio
 
 Set `GEMINI_API_KEY` (or the fallback `GOOGLE_API_KEY`):
