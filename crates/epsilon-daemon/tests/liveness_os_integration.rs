@@ -169,6 +169,45 @@ mod linux_os_tests {
         );
     }
 
+    // Runner sockets must not become evidence of an external wait. Mark inherited
+    // descriptors close-on-exec so Rust's spawn error channel works until exec and
+    // the sampler can never observe an intermediate wrapper with the wrong sockets.
+    fn isolated_wait_command(program: &str) -> Command {
+        let mut command = Command::new(program);
+        // SAFETY: the post-fork callback only makes direct syscalls and captures
+        // errno. It allocates nothing and changes only the child's descriptor table.
+        unsafe {
+            let open_max = libc::sysconf(libc::_SC_OPEN_MAX);
+            command.pre_exec(move || {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) == 0
+                {
+                    return Ok(());
+                }
+                // Older kernels or sandbox policies may not support close_range.
+                // Fail spawn on any error except an unused descriptor slot.
+                let limit = i32::try_from(open_max)
+                    .ok()
+                    .filter(|n| *n >= 3)
+                    .ok_or_else(std::io::Error::last_os_error)?;
+                for fd in 3..limit {
+                    if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                        let error = std::io::Error::last_os_error();
+                        if error.raw_os_error() != Some(libc::EBADF) {
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+        command
+    }
+
     #[test]
     fn os_lin_02_netlink_sock_diag_external_unix_daemon_vs_in_tree_socketpair() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -183,7 +222,7 @@ mod linux_os_tests {
             }
         });
 
-        let mut ext_child = Command::new("python3")
+        let mut ext_child = isolated_wait_command("python3")
             .arg("-c")
             .arg(format!(
                 "import socket; s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect({:?}); s.recv(16)",
@@ -249,7 +288,7 @@ mod linux_os_tests {
         );
 
         // Counter-case: in-tree socketpair() deadlock -> peer_outside_tree == false -> NOT WaitingExternal!
-        let mut pair_child = Command::new("python3")
+        let mut pair_child = isolated_wait_command("python3")
             .arg("-c")
             .arg("import socket; a,b=socket.socketpair(); a.recv(16)")
             .stdin(Stdio::null())
@@ -414,7 +453,7 @@ mod linux_os_tests {
     #[test]
     fn os_lin_06_foreground_stdin_starvation_vs_multithreaded_external_unix_socket() {
         // Single-threaded `bash -c 'read -r line'` blocked on daemon stdin pipe.
-        let mut child = Command::new("bash")
+        let mut child = isolated_wait_command("bash")
             .arg("-c")
             .arg("read -r line")
             .stdin(Stdio::piped())
@@ -624,7 +663,7 @@ mod linux_os_tests {
     #[test]
     fn os_lin_10_in_tree_loopback_tcp_deadlock_and_spinlock_wall_ceiling() {
         // Real in-tree 127.0.0.1 TCP client+server deadlock inside one process tree!
-        let mut child = Command::new("python3")
+        let mut child = isolated_wait_command("python3")
             .arg("-c")
             .arg("import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(1); p=s.getsockname()[1]; c=socket.create_connection(('127.0.0.1',p)); a,_=s.accept(); c.recv(16)")
             .stdin(Stdio::null())
@@ -734,13 +773,59 @@ mod linux_os_tests {
             100,
             &guard,
         );
-        let _ = child.wait();
         assert_eq!(outcome, TeardownOutcome::KilledSigkill);
-        // Zero survivors in process group!
-        let alive = unsafe { libc::kill(-(pid as i32), 0) == 0 };
+
+        // As in OS-LIN-07, keep the dead leader unreaped to pin its PGID. Init
+        // may still be reaping adopted zombies. A live member fails immediately.
+        let pgid = pid as i32;
+        let leader = read_proc_stat(pid).expect("unreaped group leader");
+        assert_eq!(leader.starttime, root.start_token);
+        assert_eq!(leader.pgrp, pgid);
+        assert_eq!(leader.state_char, 'Z', "OS-LIN-11: surviving leader");
+        // Use the same reaping budget as OS-LIN-13.
+        let reaped = wait_until(Duration::from_secs(2), || {
+            let mut zombies = false;
+            for entry in std::fs::read_dir("/proc").expect("enumerate processes") {
+                let name = entry.expect("process entry").file_name();
+                let Ok(member) = name.to_string_lossy().parse::<i32>() else {
+                    continue;
+                };
+                if member == pgid {
+                    continue;
+                }
+                // SAFETY: getpgid only queries membership. Processes can disappear
+                // between enumeration, this query, and reading their stat file.
+                let group = unsafe { libc::getpgid(member) };
+                if group == -1 {
+                    assert_eq!(
+                        std::io::Error::last_os_error().raw_os_error(),
+                        Some(libc::ESRCH)
+                    );
+                } else if group == pgid {
+                    match read_proc_stat(member as u32) {
+                        Ok(stat) if stat.pgrp == pgid => {
+                            assert_eq!(stat.state_char, 'Z', "OS-LIN-11: survivor {stat:?}");
+                            zombies = true;
+                        }
+                        Ok(_) => {} // PID reused outside this pinned group.
+                        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
+                        Err(e) => panic!("read group member {member}: {e}"),
+                    }
+                }
+            }
+            !zombies
+        });
+        child.wait().expect("reap group leader");
+        assert!(reaped, "OS-LIN-11: adopted zombies were not reaped");
+        // Signal zero only probes existence. Permission errors must not pass.
+        let alive = unsafe { libc::kill(-pgid, 0) == 0 };
         assert!(
             !alive,
             "OS-LIN-11: SIGSTOP-freeze + SIGKILL+SIGCONT must leave 0 survivors"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
         );
     }
 
