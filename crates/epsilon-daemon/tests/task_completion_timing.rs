@@ -20,7 +20,7 @@ use epsilon_core::{
 };
 use epsilon_daemon::{
     DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonServer, DrainReviveManifest, DrainReviveWork,
-    OsProcessRunner, RpcClient, SystemClock, SystemRng,
+    OsProcessRunner, RpcClient, SystemRng,
 };
 use epsilon_proto::{
     EntryKind, ModelConfig, SessionEntry, SessionId, SystemNoticeKind, TaskId, TaskInfo, TaskState,
@@ -29,7 +29,7 @@ use epsilon_proto::{
 use futures::stream;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 fn init_git_repo(dir: &Path) {
     let run = |args: &[&str]| {
@@ -70,25 +70,65 @@ fn ok_text_events(text: &str) -> Vec<CoreResult<ModelStreamEvent>> {
     ]
 }
 
-/// Deterministic gated model client that holds the first turn matching `gate_substring` on a
-/// `Notify` barrier without relying on timing sleeps.
+struct GateState {
+    armed: bool,
+    entered_tx: watch::Sender<bool>,
+    _entered_rx: watch::Receiver<bool>,
+    release_tx: watch::Sender<bool>,
+    _release_rx: watch::Receiver<bool>,
+}
+
+/// Deterministic gated model client that holds one armed turn matching `gate_substring` using
+/// level-triggered `watch` channels with retained receivers and `send_replace` so early signals
+/// are unconditionally stored and lost wakeups are impossible.
 struct GatedModelClient {
     gate_substring: Option<String>,
-    gate_entered: Arc<Notify>,
-    gate_release: Arc<Notify>,
-    gate_triggered: Mutex<bool>,
+    gate: Mutex<GateState>,
     recorded: Mutex<Vec<ModelRequest>>,
 }
 
 impl GatedModelClient {
     fn new(gate_substring: Option<&str>) -> Self {
+        let (entered_tx, entered_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
         Self {
             gate_substring: gate_substring.map(str::to_owned),
-            gate_entered: Arc::new(Notify::new()),
-            gate_release: Arc::new(Notify::new()),
-            gate_triggered: Mutex::new(false),
+            gate: Mutex::new(GateState {
+                armed: gate_substring.is_some(),
+                entered_tx,
+                _entered_rx: entered_rx,
+                release_tx,
+                _release_rx: release_rx,
+            }),
             recorded: Mutex::new(Vec::new()),
         }
+    }
+
+    fn arm_gate(&self) {
+        let mut guard = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+        let (entered_tx, entered_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+        guard.armed = true;
+        guard.entered_tx = entered_tx;
+        guard._entered_rx = entered_rx;
+        guard.release_tx = release_tx;
+        guard._release_rx = release_rx;
+    }
+
+    async fn wait_until_gated(&self, timeout: Duration) {
+        let mut entered_rx = {
+            let guard = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+            guard.entered_tx.subscribe()
+        };
+        tokio::time::timeout(timeout, entered_rx.wait_for(|&entered| entered))
+            .await
+            .expect("timed out waiting for gated model turn to enter")
+            .expect("gate entered channel closed");
+    }
+
+    fn release_gate(&self) {
+        let guard = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = guard.release_tx.send_replace(true);
     }
 
     fn requests(&self) -> Vec<ModelRequest> {
@@ -124,23 +164,24 @@ impl ModelClient for GatedModelClient {
             .gate_substring
             .as_deref()
             .is_some_and(|needle| req_text.contains(needle));
-        let wait_for_release = if should_gate {
-            let mut triggered = self
-                .gate_triggered
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if !*triggered {
-                *triggered = true;
-                true
+        let release_rx = if should_gate {
+            let mut guard = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.armed {
+                guard.armed = false;
+                // Subscribe to `release_tx` BEFORE signaling `entered_tx` via `send_replace` so
+                // both an early `entered` signal (before `wait_until_gated` subscribes) and an
+                // immediate `release_gate()` call are unconditionally retained.
+                let rx = guard.release_tx.subscribe();
+                let _ = guard.entered_tx.send_replace(true);
+                Some(rx)
             } else {
-                false
+                None
             }
         } else {
-            false
+            None
         };
-        if wait_for_release {
-            self.gate_entered.notify_waiters();
-            self.gate_release.notified().await;
+        if let Some(mut rx) = release_rx {
+            let _ = rx.wait_for(|&released| released).await;
         }
 
         Ok(Box::pin(stream::iter(ok_text_events("acknowledged"))))
@@ -152,6 +193,26 @@ struct StubClock(u64);
 impl Clock for StubClock {
     fn now_ms(&self) -> u64 {
         self.0
+    }
+}
+
+struct AdvancingTestClock(std::sync::atomic::AtomicU64);
+
+impl AdvancingTestClock {
+    fn new(initial_ms: u64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(initial_ms))
+    }
+
+    fn advance(&self, delta_ms: u64) -> u64 {
+        self.0
+            .fetch_add(delta_ms, std::sync::atomic::Ordering::SeqCst)
+            + delta_ms
+    }
+}
+
+impl Clock for AdvancingTestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -325,6 +386,50 @@ fn find_line_for_task<'a>(body: &'a str, task_id: &str) -> &'a str {
     body.lines()
         .find(|line| line.contains(task_id))
         .unwrap_or_else(|| panic!("expected line containing {task_id:?} in notice body:\n{body}"))
+}
+
+#[tokio::test]
+async fn gated_model_client_retains_early_entered_and_release_signals() {
+    let model = Arc::new(GatedModelClient::new(Some("early-gate")));
+    let req = ModelRequest {
+        model: ModelConfig::new("gemini-2.5-flash"),
+        system_instruction: None,
+        contents: vec![epsilon_core::ModelMessage {
+            role: epsilon_core::ModelMessageRole::User,
+            parts: vec![ModelPart::Text {
+                text: "early-gate".to_owned(),
+                thought_signature: None,
+            }],
+        }],
+        tools: Vec::new(),
+    };
+
+    // Start the gated turn and wait until `stream_turn` has already disarmed the gate and called
+    // `entered_tx.send_replace(true)` BEFORE calling `wait_until_gated`.
+    let m1 = Arc::clone(&model);
+    let r1 = req.clone();
+    let h1 = tokio::spawn(async move { m1.stream_turn(r1).await.expect("stream_turn 1") });
+    wait_for_condition(Duration::from_secs(5), || {
+        let m = Arc::clone(&model);
+        async move { !m.gate.lock().unwrap_or_else(|p| p.into_inner()).armed }
+    })
+    .await;
+
+    model.wait_until_gated(Duration::from_secs(5)).await;
+    model.release_gate();
+    let _ = tokio::time::timeout(Duration::from_secs(5), h1)
+        .await
+        .expect("stream_turn 1 must finish after release_gate")
+        .expect("join h1");
+
+    // Re-arm and verify early release before `stream_turn` enters is also retained.
+    model.arm_gate();
+    model.release_gate();
+    let _ = tokio::time::timeout(Duration::from_secs(5), model.stream_turn(req))
+        .await
+        .expect("re-armed stream_turn must observe pre-stored release")
+        .expect("stream_turn 2");
+    model.wait_until_gated(Duration::from_secs(5)).await;
 }
 
 #[tokio::test]
@@ -534,11 +639,7 @@ async fn absent_finished_at_ms_never_fabricates_timestamp_single_and_mixed_batch
         .await
         .expect("session.prompt");
 
-    wait_for_condition(Duration::from_secs(10), || {
-        let m = Arc::clone(&model);
-        async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
-    })
-    .await;
+    model.wait_until_gated(Duration::from_secs(10)).await;
 
     let mixed_tasks = [
         TaskInfo {
@@ -576,7 +677,7 @@ async fn absent_finished_at_ms_never_fabricates_timestamp_single_and_mixed_batch
         state.handle_task_exited(info).await;
     }
 
-    model.gate_release.notify_waiters();
+    model.release_gate();
     wait_for_condition(Duration::from_secs(10), || {
         let m = Arc::clone(&model);
         let c = &client;
@@ -663,11 +764,8 @@ async fn absent_finished_at_ms_never_fabricates_timestamp_single_and_mixed_batch
         .unwrap()
         .to_owned();
 
-    // Reset gate to hold turn on `sid_all_none`.
-    *model
-        .gate_triggered
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = false;
+    // Re-arm gate cleanly to hold turn on `sid_all_none`.
+    model.arm_gate();
     client
         .call(
             "session.prompt",
@@ -680,11 +778,7 @@ async fn absent_finished_at_ms_never_fabricates_timestamp_single_and_mixed_batch
         .await
         .expect("session.prompt all-none");
 
-    wait_for_condition(Duration::from_secs(10), || {
-        let m = Arc::clone(&model);
-        async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
-    })
-    .await;
+    model.wait_until_gated(Duration::from_secs(10)).await;
 
     for idx in 1..=2 {
         state
@@ -701,7 +795,7 @@ async fn absent_finished_at_ms_never_fabricates_timestamp_single_and_mixed_batch
             .await;
     }
 
-    model.gate_release.notify_waiters();
+    model.release_gate();
     wait_for_condition(Duration::from_secs(10), || {
         let m = Arc::clone(&model);
         let c = &client;
@@ -776,11 +870,7 @@ async fn batched_distinct_exit_times_and_killed_preserve_per_id_association_and_
         .await
         .expect("session.prompt");
 
-    wait_for_condition(Duration::from_secs(10), || {
-        let m = Arc::clone(&model);
-        async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
-    })
-    .await;
+    model.wait_until_gated(Duration::from_secs(10)).await;
 
     let huge_command = format!("python3 -c '{}'", "x".repeat(12_000));
     let batch = [
@@ -819,7 +909,7 @@ async fn batched_distinct_exit_times_and_killed_preserve_per_id_association_and_
         state.handle_task_exited(task).await;
     }
 
-    model.gate_release.notify_waiters();
+    model.release_gate();
     wait_for_condition(Duration::from_secs(10), || {
         let m = Arc::clone(&model);
         let c = &client;
@@ -909,9 +999,10 @@ async fn end_to_end_queued_results_with_newer_running_task_and_optional_task_sta
     init_git_repo(repo.path());
 
     let model = Arc::new(GatedModelClient::new(Some("hold-e2e-turn")));
+    let test_clock = Arc::new(AdvancingTestClock::new(1_740_000_000_000));
     let os_runner = Arc::new(OsProcessRunner::new(
         home.path().join("logs"),
-        Arc::new(SystemClock),
+        test_clock.clone(),
         Arc::new(SystemRng),
     ));
     let cfg = DaemonConfig::for_home_dir(home.path())
@@ -949,11 +1040,7 @@ async fn end_to_end_queued_results_with_newer_running_task_and_optional_task_sta
         .await
         .expect("session.prompt A");
 
-    wait_for_condition(Duration::from_secs(10), || {
-        let m = Arc::clone(&model);
-        async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
-    })
-    .await;
+    model.wait_until_gated(Duration::from_secs(10)).await;
 
     // Earlier task starts and finishes while Turn 1 is still active.
     let early_task = os_runner
@@ -1007,7 +1094,7 @@ async fn end_to_end_queued_results_with_newer_running_task_and_optional_task_sta
 
     // Release Turn 1 -> daemon must deliver the queued TaskCompleted for `early_task` at Idle
     // even though `task.status` was already read and `newer_running_a` is still Running.
-    model.gate_release.notify_waiters();
+    model.release_gate();
     wait_for_condition(Duration::from_secs(10), || {
         let m = Arc::clone(&model);
         let c = &client;
@@ -1103,10 +1190,7 @@ async fn end_to_end_queued_results_with_newer_running_task_and_optional_task_sta
         .to_owned();
 
     let reqs_before_b = model.requests().len();
-    *model
-        .gate_triggered
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = false;
+    model.arm_gate();
     client
         .call(
             "session.prompt",
@@ -1119,14 +1203,11 @@ async fn end_to_end_queued_results_with_newer_running_task_and_optional_task_sta
         .await
         .expect("session.prompt B");
 
-    wait_for_condition(Duration::from_secs(10), || {
-        let m = Arc::clone(&model);
-        async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
-    })
-    .await;
+    model.wait_until_gated(Duration::from_secs(10)).await;
 
-    // Spawn two earlier tasks that exit with distinct real timestamps during Turn 1 (without calling
-    // RPC `task.status`).
+    // Spawn two earlier tasks with deterministically distinct timestamps via `test_clock`
+    // (without calling RPC `task.status` and without wall-clock sleeps).
+    let expected_ts_b1 = test_clock.advance(5_000);
     let early_b1 = os_runner
         .spawn_background(BashRunRequest {
             session_id: SessionId::from(sid_b.as_str()),
@@ -1142,19 +1223,20 @@ async fn end_to_end_queued_results_with_newer_running_task_and_optional_task_sta
         .await
         .expect("spawn early b1");
 
-    // Wait deterministically until b1 exits and is enqueued before spawning b2 so their exit order
-    // and real exit timestamps are strictly distinct.
+    // Wait deterministically until b1 exits and is enqueued before advancing the test clock and
+    // spawning b2.
     wait_for_condition(Duration::from_secs(10), || {
         let runner = Arc::clone(&os_runner);
         async move { runner.running_or_pending_tasks_count() == 0 }
     })
     .await;
 
+    let expected_ts_b2 = test_clock.advance(5_000);
     let early_b2 = os_runner
         .spawn_background(BashRunRequest {
             session_id: SessionId::from(sid_b.as_str()),
             call_id: "call-early-b2".to_owned(),
-            command: "sleep 0.02 && echo early_b2".to_owned(),
+            command: "echo early_b2".to_owned(),
             cwd: repo.path().to_string_lossy().into_owned(),
             env: BTreeMap::new(),
             wait_ms: None,
@@ -1185,9 +1267,11 @@ async fn end_to_end_queued_results_with_newer_running_task_and_optional_task_sta
         .expect("runner status b2")
         .finished_at_ms
         .expect("b2 finished_at_ms");
+    assert_eq!(ts_b1, expected_ts_b1);
+    assert_eq!(ts_b2, expected_ts_b2);
     assert!(
         ts_b2 > ts_b1,
-        "b2 must record a strictly later real exit timestamp than b1 ({ts_b1} vs {ts_b2})"
+        "b2 must record a strictly later exit timestamp than b1 ({ts_b1} vs {ts_b2})"
     );
 
     // Now start a newer unrelated running task before Turn 1 finishes.
@@ -1207,7 +1291,7 @@ async fn end_to_end_queued_results_with_newer_running_task_and_optional_task_sta
         .expect("spawn newer running task B");
     assert_eq!(os_runner.running_or_pending_tasks_count(), 1);
 
-    model.gate_release.notify_waiters();
+    model.release_gate();
     wait_for_condition(Duration::from_secs(10), || {
         let m = Arc::clone(&model);
         let c = &client;
@@ -1328,15 +1412,16 @@ async fn idempotent_and_drain_revive_delivery_preserves_finished_at_ms_without_d
     let repo = TempDir::new().expect("repo tempdir");
     init_git_repo(repo.path());
 
-    let model1 = Arc::new(GatedModelClient::new(None));
+    let model1 = Arc::new(GatedModelClient::new(Some("hold-drain-revive-turn")));
+    let revive_clock = Arc::new(AdvancingTestClock::new(1_750_000_042_000));
     let os_runner1 = Arc::new(OsProcessRunner::new(
         home.path().join("logs"),
-        Arc::new(SystemClock),
+        revive_clock.clone(),
         Arc::new(SystemRng),
     ));
     let cfg1 = DaemonConfig::for_home_dir(home.path())
         .with_os_process(Arc::clone(&os_runner1))
-        .with_model(model1);
+        .with_model(model1.clone());
     let running1 = DaemonServer::bind(cfg1)
         .await
         .expect("bind daemon 1")
@@ -1344,6 +1429,9 @@ async fn idempotent_and_drain_revive_delivery_preserves_finished_at_ms_without_d
     let client1 = RpcClient::connect_unix(running1.socket_path())
         .await
         .expect("connect 1");
+    let drain_client1 = RpcClient::connect_unix(running1.socket_path())
+        .await
+        .expect("connect drain client 1");
 
     let sid = client1
         .call(
@@ -1359,11 +1447,26 @@ async fn idempotent_and_drain_revive_delivery_preserves_finished_at_ms_without_d
         .unwrap()
         .to_owned();
 
+    // Hold Turn 1 on the deterministic watch gate so `bg_task` finishes and queues its
+    // `TaskCompleted` item while Turn 1 is still active (zero reliance on wall-clock sleeps).
+    client1
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": sid,
+                "text": "hold-drain-revive-turn",
+                "wait": false,
+            }),
+        )
+        .await
+        .expect("session.prompt hold-drain-revive-turn");
+    model1.wait_until_gated(Duration::from_secs(10)).await;
+
     let bg_task = os_runner1
         .spawn_background(BashRunRequest {
             session_id: SessionId::from(sid.as_str()),
             call_id: "call-revive-bg".to_owned(),
-            command: "sleep 0.03 && echo revive_done".to_owned(),
+            command: "echo revive_done".to_owned(),
             cwd: repo.path().to_string_lossy().into_owned(),
             env: BTreeMap::new(),
             wait_ms: None,
@@ -1374,11 +1477,40 @@ async fn idempotent_and_drain_revive_delivery_preserves_finished_at_ms_without_d
         .await
         .expect("spawn revive bg task");
 
-    let drain = client1
-        .call("daemon.drain", json!({ "timeout_ms": 15_000 }))
-        .await
-        .expect("daemon.drain");
+    // Wait deterministically until `bg_task` exits AND `handle_os_task_exited` finishes enqueuing
+    // `PendingSessionWork::TaskCompleted` into `sid`'s inbox behind the active Turn 1.
+    wait_for_condition(Duration::from_secs(10), || {
+        let runner = Arc::clone(&os_runner1);
+        async move { runner.running_or_pending_tasks_count() == 0 }
+    })
+    .await;
+
+    // Enter draining mode while Turn 1 is still held so the queued `TaskCompleted` cannot execute
+    // during drain and is guaranteed to flush into `drain_revive.json`.
+    let drain_handle = tokio::spawn(async move {
+        drain_client1
+            .call("daemon.drain", json!({ "timeout_ms": 15_000 }))
+            .await
+            .expect("daemon.drain")
+    });
+    wait_for_condition(Duration::from_secs(10), || {
+        let c = &client1;
+        async move {
+            c.call("daemon.info", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["draining"].as_bool())
+                == Some(true)
+        }
+    })
+    .await;
+
+    // Release Turn 1 -> daemon drains cleanly and persists the queued `TaskCompleted` for revival.
+    model1.release_gate();
+    let drain = drain_handle.await.expect("join drain task");
     assert_eq!(drain["drained"], json!(true));
+    assert_eq!(drain["active_turns"], json!(0));
+    assert_eq!(drain["running_tasks"], json!(0));
     assert_eq!(drain["revive_count"], json!(1));
 
     let manifest: DrainReviveManifest = serde_json::from_str(
