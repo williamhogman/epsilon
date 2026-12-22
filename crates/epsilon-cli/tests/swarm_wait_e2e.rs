@@ -208,6 +208,42 @@ async fn start_test_daemon(
     (tmp, socket_path, repo_dir, running, client)
 }
 
+// The swarm subscription precedes the initial roster read. Only a session
+// subscription proves that await_swarm_members has selected its watched members.
+async fn wait_client_with_roster_barrier(
+    socket_path: &Path,
+) -> (RpcClient, tokio::sync::oneshot::Receiver<()>) {
+    use epsilon_proto::RpcRequest;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let stream = tokio::net::UnixStream::connect(socket_path)
+        .await
+        .expect("connect wait client");
+    let (responses, mut daemon) = stream.into_split();
+    let (requests, writer) = tokio::io::duplex(64 * 1024);
+    let (captured, ready) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut requests = BufReader::new(requests);
+        let mut line = String::new();
+        while requests.read_line(&mut line).await.expect("read request") > 0 {
+            daemon
+                .write_all(line.as_bytes())
+                .await
+                .expect("forward request");
+            let req: RpcRequest = serde_json::from_str(&line).expect("parse request");
+            if req.method == "events.subscribe" && req.params["scope"]["kind"] == "session" {
+                captured.send(()).expect("signal roster captured");
+                tokio::io::copy(&mut requests, &mut daemon)
+                    .await
+                    .expect("forward remaining requests");
+                return;
+            }
+            line.clear();
+        }
+    });
+    (RpcClient::connect_io(responses, writer), ready)
+}
+
 #[tokio::test]
 async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_unknown() {
     let model = Arc::new(ScriptedGateModelClient::new());
@@ -296,9 +332,7 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
     w1_gate.wait_entered().await;
     w_eph_gate.wait_entered().await;
 
-    let wait_client = RpcClient::connect_unix(&socket_path)
-        .await
-        .expect("wait client");
+    let (wait_client, roster_ready) = wait_client_with_roster_barrier(&socket_path).await;
     let wait_swarm = swarm_id.clone();
     let wait_task = tokio::spawn(async move {
         await_swarm_members(
@@ -311,7 +345,9 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
         .await
     });
 
-    // Release both workers after starting wait -> reactive settlement!
+    roster_ready
+        .await
+        .expect("capture roster before auto-retirement");
     w1_gate.release();
     w_eph_gate.release();
 
@@ -353,9 +389,7 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
         .expect("add w-fault");
     w_fault_gate.wait_entered().await;
 
-    let fault_client = RpcClient::connect_unix(&socket_path)
-        .await
-        .expect("fault client");
+    let (fault_client, roster_ready) = wait_client_with_roster_barrier(&socket_path).await;
     let fault_swarm = swarm_id.clone();
     let fault_task = tokio::spawn(async move {
         await_swarm_members(
@@ -367,6 +401,7 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
         )
         .await
     });
+    roster_ready.await.expect("capture roster before fault");
     w_fault_gate.release();
 
     let fault_res = fault_task
@@ -422,9 +457,7 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
     w_slow_gate.wait_entered().await;
     w_fast_gate.wait_entered().await;
 
-    let any_client = RpcClient::connect_unix(&socket_path)
-        .await
-        .expect("any client");
+    let (any_client, roster_ready) = wait_client_with_roster_barrier(&socket_path).await;
     let any_swarm = swarm_id.clone();
     let any_task = tokio::spawn(async move {
         await_swarm_members(
@@ -436,6 +469,9 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
         )
         .await
     });
+    roster_ready
+        .await
+        .expect("capture roster before fast worker settles");
     w_fast_gate.release();
 
     let any_res = any_task
