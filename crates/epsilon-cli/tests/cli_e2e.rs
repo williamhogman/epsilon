@@ -1562,11 +1562,76 @@ async fn daemon_defaults_to_gemini_4_neon_and_honors_epsilon_model_precedence() 
     assert_eq!(cli_override["thinking_level"], json!("high"));
 }
 
+/// Stop the isolated daemon before its TempDir disappears, including on assertion failure.
+struct DetachedLogDaemon<'a> {
+    home: &'a Path,
+}
+
+impl<'a> DetachedLogDaemon<'a> {
+    async fn start(home: &'a Path) -> Self {
+        let guard = Self { home };
+        // Exercise real autostart in a child so its default logging is independent of the
+        // test runner's RUST_LOG. Mutating the test process environment would race other tests.
+        let mut cmd = epsilon_tokio_cmd();
+        isolate_daemon_auth_env(&mut cmd, &home.join("empty-gcloud"));
+        let started = cmd
+            .env_remove("RUST_LOG")
+            .env_remove("EPSILON_IROH_PORT")
+            .env("EPSILON_DIRENV", "off")
+            .env("HOME", home)
+            .args(["--local", "--home"])
+            .arg(home)
+            .arg("--sock")
+            .arg(home.join("daemon.sock"))
+            .args(["session", "list", "--json"])
+            .output()
+            .await
+            .expect("autostart detached daemon");
+        assert!(
+            started.status.success(),
+            "autostart failed: {}",
+            String::from_utf8_lossy(&started.stderr)
+        );
+        guard
+    }
+
+    fn stop_command(&self) -> StdCommand {
+        let mut cmd = epsilon_std_cmd();
+        cmd.args(["--local", "--no-autostart", "--home"])
+            .arg(self.home)
+            .arg("--sock")
+            .arg(self.home.join("daemon.sock"))
+            .args(["daemon", "stop"]);
+        cmd
+    }
+}
+
+impl Drop for DetachedLogDaemon<'_> {
+    fn drop(&mut self) {
+        if self.home.join("daemon.pid").exists() {
+            // Use the CLI's lock and PID checks even when unwinding.
+            let _ = self.stop_command().output();
+        }
+    }
+}
+
+#[tokio::test]
+async fn detached_log_daemon_is_stopped_on_unwind() {
+    let home = tempfile::tempdir().expect("tempdir unwind");
+    let guard = DetachedLogDaemon::start(home.path()).await;
+    let pid = home.path().join("daemon.pid");
+    let sock = home.path().join("daemon.sock");
+    assert!(pid.exists() && sock.exists());
+    let result = std::panic::catch_unwind(move || {
+        let _guard = guard;
+        panic!("simulated assertion failure after autostart");
+    });
+    assert!(result.is_err());
+    assert!(!pid.exists() && !sock.exists());
+}
+
 #[tokio::test]
 async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
-    use epsilon_cli::connect::{
-        DEFAULT_AUTOSTART_TIMEOUT, DaemonEndpoints, connect_local_daemon_with_options,
-    };
     use epsilon_proto::{EventScope, SessionId, SessionState};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -1785,18 +1850,10 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
     // 3. Detached autostart creates `<home>/logs` (`0700`) and redirects logs to `<home>/logs/daemon.log`.
     {
         let home = tempfile::tempdir().expect("tempdir autostart log");
-        let endpoints = DaemonEndpoints::resolve_from(Some(home.path()), None, None, None);
-
-        let client = connect_local_daemon_with_options(
-            &endpoints,
-            true,
-            Some(Path::new(epsilon_bin())),
-            None,
-            Some("local"),
-            DEFAULT_AUTOSTART_TIMEOUT,
-        )
-        .await
-        .expect("autostart detached daemon");
+        let guard = DetachedLogDaemon::start(home.path()).await;
+        let client = RpcClient::connect_unix(home.path().join("daemon.sock"))
+            .await
+            .expect("connect to autostarted daemon");
         let info = client
             .call("daemon.info", json!({}))
             .await
@@ -1840,22 +1897,18 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
         );
 
         // Clean up detached daemon via `epsilon daemon stop`.
-        let home_path = home.path().to_path_buf();
-        let stop_out = tokio::task::spawn_blocking(move || {
-            epsilon_std_cmd()
-                .arg("--home")
-                .arg(&home_path)
-                .args(["daemon", "stop"])
-                .output()
-                .expect("stop detached daemon")
-        })
-        .await
-        .expect("join stop detached");
+        let mut stop = guard.stop_command();
+        let stop_out = tokio::task::spawn_blocking(move || stop.output())
+            .await
+            .expect("join stop detached")
+            .expect("stop detached daemon");
         assert!(
             stop_out.status.success(),
             "failed to stop detached daemon: {}",
             String::from_utf8_lossy(&stop_out.stderr)
         );
+        assert!(!home.path().join("daemon.pid").exists());
+        assert!(!home.path().join("daemon.sock").exists());
     }
 
     // 4. Stale unlocked `daemon.pid` (even containing a live PID) MUST be treated as stale
