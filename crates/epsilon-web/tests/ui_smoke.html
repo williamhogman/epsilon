@@ -1,0 +1,227 @@
+<!doctype html>
+<!-- Serve this file at /ui_smoke.html on an isolated loopback test origin with
+     the release /app.js, /style.css and /epsilon_web_ui.wasm. No daemon needed.
+     Run at desktop and compact widths. The result is html[data-test=pass|fail]. -->
+<html lang="en" data-test="pending">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebUI smoke test</title>
+<link rel="stylesheet" href="/style.css">
+<div id="app"></div>
+<script>
+"use strict";
+const page = document.documentElement;
+history.replaceState(null, "", location.pathname);
+function fail(error) {
+  page.dataset.test = "fail";
+  page.dataset.reason = String(error);
+  console.error(error);
+}
+window.addEventListener("error", event => fail(event.message));
+window.addEventListener("unhandledrejection", event => fail(event.reason));
+
+const session = {
+  session_id: "planner", title: "Plan the release", workspace_path: "/work/atlas",
+  state: "idle", head_id: "question"
+};
+const members = {};
+for (const name of ["coordinator", "docs", "tests"]) {
+  members[name] = {
+    name, session_id: name, state: name === "docs" ? "waiting" : "working",
+    model: { model: "gemini-4-neon" }, workspace_mode: "inherit",
+    workspace_path: session.workspace_path,
+    parent: name === "coordinator" ? null : "coordinator"
+  };
+}
+const roster = {
+  swarm_id: "release", title: "Release checks", project: "atlas", members,
+  created_at_ms: 1, base_repo_path: session.workspace_path
+};
+const replies = {
+  "daemon.info": { default_model: "gemini-4-neon", model_configured: true },
+  "project.list": { projects: [{
+    slug: "atlas", title: "Atlas", repo_path: session.workspace_path,
+    created_at_ms: 1, updated_at_ms: 1
+  }] },
+  "swarm.list": { swarms: [roster] },
+  "inbox.list": { approvals: [], open_cards: [{
+    card_id: "card-cos", swarm_id: "self-host", from: "planner", title: "Release",
+    state: "open", kind: { card_kind: "question", prompt: "Should we deploy?" }
+  }] },
+  "session.list": { sessions: [session] },
+  "session.open": { session, entries: [{
+    id: "question", ts_ms: 1,
+    kind: { type: "user_message", text: "What do we still need to ship Atlas?" }
+  }] }
+};
+
+let socket, booted;
+const prompts = [];
+const initializations = [];
+const ready = new Promise(resolve => { booted = resolve; });
+window.WebSocket = class extends EventTarget {
+  static OPEN = 1;
+  readyState = WebSocket.OPEN;
+  constructor() {
+    super();
+    socket = this;
+    queueMicrotask(() => this.dispatchEvent(new Event("open")));
+  }
+  send(raw) {
+    const { method, id, params } = JSON.parse(raw);
+    if (method === "user_agent.init") initializations.push(id);
+    if (method === "session.prompt") prompts.push(params);
+    if (method === "session.open" && params.session_id === "ua-1") {
+      queueMicrotask(() => this.receive({ frame: "response", id,
+        result: { session: { session_id: "ua-1", state: "idle" }, entries: [] } }));
+    } else if (Object.hasOwn(replies, method)) {
+      queueMicrotask(() => this.receive({ frame: "response", id, result: replies[method] }));
+    }
+    if (method === "daemon.info") booted();
+  }
+  receive(frame) {
+    this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) }));
+  }
+  close() {}
+};
+</script>
+<script src="/app.js"></script>
+<script>
+async function frame() {
+  // Deliver queued fixture responses before waiting for their DOM patch.
+  await Promise.resolve();
+  await new Promise(requestAnimationFrame);
+}
+function check(ok, message) {
+  if (!ok) throw new Error(message);
+}
+function get(selector) {
+  const element = document.querySelector(selector);
+  check(element, "Missing " + selector);
+  return element;
+}
+function click(action) {
+  const buttons = document.querySelectorAll('[data-action="' + action + '"]:not([disabled])');
+  const button = Array.from(buttons).find(el => !el.closest("[inert]") && el.getClientRects().length);
+  check(button, "Missing interactive " + action);
+  button.focus();
+  button.click();
+}
+function key(key, ctrlKey = false) {
+  document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
+    key, ctrlKey, bubbles: true, cancelable: true
+  }));
+}
+function showSidebar() {
+  if (!document.querySelector(".has-sidebar")) click("toggle-sidebar");
+  check(document.querySelector(".has-sidebar"), "Sidebar did not open");
+}
+function stream(seq, type, delta) {
+  socket.receive({
+    frame: "event", seq, scope: { kind: "session", id: session.session_id },
+    event: { type, session_id: session.session_id, delta }
+  });
+}
+
+async function checkHandoff(prompt) {
+  get(prompt).value = "Keep the original draft";
+  showSidebar();
+  click("open-inbox");
+  await frame();
+  click("discuss-with-cos");
+  check(initializations.length === 1, "Missing delayed Chief of Staff initialization");
+  key("Enter");
+  check(!document.querySelector(prompt) && !prompts.length,
+    "Handoff was sendable from the previous session");
+  socket.receive({ frame: "response", id: initializations[0], result: { user_agent: {
+    session_id: "ua-1", placement: { kind: "pinned", server_id: "local" },
+    model: { model: "gemini-4-neon" }, epoch: 1, home_dir: "/work/ua",
+    created_at_ms: 1, updated_at_ms: 1
+  } } });
+  await frame();
+  check(location.hash === "#cos" && get(prompt).value.includes("Should we deploy?") &&
+    !prompts.length, "Chief of Staff prefill missing or automatically sent");
+
+  get(prompt).value = "Existing Chief of Staff draft";
+  showSidebar();
+  click("open-inbox");
+  await frame();
+  click("discuss-with-cos");
+  await frame();
+  check(get(prompt).value.startsWith("Existing Chief of Staff draft") &&
+    get(prompt).value.includes("Should we deploy?"), "Existing Chief of Staff draft lost");
+  get(prompt).focus();
+  key("Enter");
+  check(prompts.length === 1 && prompts[0].session_id === "ua-1" &&
+    prompts[0].text.includes("Should we deploy?"), "Incorrect handoff destination");
+  showSidebar();
+  click("open-session");
+  await frame();
+  check(get(prompt).value === "Keep the original draft", "Source draft overwritten");
+}
+
+async function test() {
+  await ready;
+  await frame();
+  const prompt = 'textarea[name="prompt"]';
+  check(get('[data-scroll-key="transcript"]').scrollTop === 0, "Empty view scrolled");
+  get(prompt).value = "Draft";
+  const starter = get('[data-action="use-starter"]').dataset.prompt;
+  click("use-starter");
+  check(document.activeElement === get(prompt) && get(prompt).value === "Draft\n" + starter,
+    "Starter replaced a draft or missed focus");
+  showSidebar();
+  if (innerWidth <= 1024) {
+    check(document.activeElement.closest(".eps-sidebar"), "Drawer did not take focus");
+    key("Escape");
+    check(!get('[data-region="workspace"]').inert, "Workspace stayed inert");
+    check(document.activeElement.dataset.action === "toggle-sidebar", "Lost drawer trigger");
+    showSidebar();
+  }
+  const theme = page.dataset.theme;
+  click("toggle-theme");
+  check(page.dataset.theme !== theme, "Theme did not change");
+  click("toggle-theme");
+  click("open-inbox");
+  check(location.hash === "#inbox", "Inbox navigation failed");
+  check(!get('[data-region="workspace"]').inert, "Inbox is inert");
+
+  showSidebar();
+  click("open-swarm");
+  const board = 'textarea[name="board_text"]';
+  get(board).value = "Check packaging";
+  key("k", true);
+  check(document.activeElement.name === "palette_query", "Palette focus");
+  key("Escape");
+  get(board).value += " and docs";
+  get(board).dispatchEvent(new Event("input", { bubbles: true }));
+  get('[data-tab="agents"]').click();
+  get('[data-tab="board"]').click();
+  check(get(board).value === "Check packaging and docs", "Board draft lost");
+
+  showSidebar();
+  click("open-session");
+  await frame();
+  check(get(".eps-transcript").textContent.includes("ship Atlas"), "Session did not hydrate");
+  await checkHandoff(prompt);
+  get(prompt).focus();
+  get(prompt).value = "What about the changelog?";
+  get(prompt).setSelectionRange(3, 5);
+  stream(1, "turn_started");
+  await frame();
+  check(document.activeElement === get(prompt) && get(prompt).selectionStart === 3 &&
+    get(prompt).selectionEnd === 5 && get(prompt).value.startsWith("What"), "Draft or focus lost");
+  stream(2, "turn_text_delta", "## Release checklist\n\n- Review the migration guide\n");
+  key("k", true); // A synchronous modal update consumes the queued streaming mask.
+  check(get(".is-streaming .eps-prose").textContent.includes("migration"), "Lost coalesced update");
+  key("Escape");
+  const prose = get(".is-streaming .eps-prose");
+  stream(3, "turn_text_delta", "- Check the installer on a clean machine");
+  await frame();
+  check(prose.isConnected && prose.textContent.includes("installer"), "Stream tail was replaced or stale");
+  get('[data-action="cancel-turn"]');
+  if (page.dataset.test === "pending") page.dataset.test = "pass";
+}
+test().catch(fail);
+</script>
+</html>

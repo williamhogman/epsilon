@@ -25,7 +25,7 @@
   const FOCUSABLE_SELECTOR =
     'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
-  // Dirty-region bitmask constants matching crates/epsilon-web-ui/src/state.rs
+  // Dirty-region bitmask constants matching crates/epsilon-ui-model/src/state.rs
   const DIRTY_STREAM_TAIL = 1 << 0;
   const DIRTY_PALETTE_LIST = 1 << 1;
   const DIRTY_SLASH_MENU = 1 << 2;
@@ -55,7 +55,6 @@
   const REGION_TRANSCRIPT = 8;
   const REGION_HEADER = 9;
   const REGION_SHELL_META = 10;
-  const REGION_STREAM_ARTICLE = 11;
   const REGION_COMPOSER = 12;
   const REGION_IUI = 13;
 
@@ -99,7 +98,7 @@
 
   // History / Hash navigation state (WUI-P0-05)
   let initialBootHash = window.location.hash || "";
-  let initialHashApplied = false;
+  const sessionRow = ':is([data-action="open-session"], [data-action="open-user-agent"])[data-session-id]';
   let isApplyingPopstate = false;
   let hasSyncedInitialHash = false;
   let lastPushedHash = "";
@@ -125,6 +124,12 @@
 
   function isCompactViewport() {
     return window.innerWidth <= COMPACT_BREAKPOINT_PX;
+  }
+
+  let compactViewport = isCompactViewport();
+
+  function preferredSidebarOpen() {
+    return !isCompactViewport() && storageGet(STORAGE_KEYS.sidebar) !== "0";
   }
 
   function putTranscriptDomCache(sid, entry) {
@@ -445,7 +450,22 @@
     "data-modal",
     "data-tool",
     "data-turn-index",
+    "data-duration-ms",
+    "data-mention-name",
   ];
+
+  const WORKSPACE_DISCLOSURE = "details:is([data-picker-key], .eps-inbox-snoozed)";
+
+  function disclosureSelector(details) {
+    return details.dataset.pickerKey
+      ? `details[data-picker-key="${CSS.escape(details.dataset.pickerKey)}"]`
+      : "details.eps-inbox-snoozed";
+  }
+
+  function closePickerAndRestoreFocus(picker) {
+    picker.open = false;
+    picker.querySelector("summary")?.focus({ preventScroll: true });
+  }
 
   function captureFocusDescriptor(container) {
     const active = document.activeElement;
@@ -453,7 +473,9 @@
       return null;
     }
 
+    const disclosure = active.closest(WORKSPACE_DISCLOSURE);
     const desc = {
+      disclosure: disclosure && disclosureSelector(disclosure),
       id: active.id || null,
       tag: active.tagName,
       action: active.getAttribute("data-action") || null,
@@ -495,6 +517,11 @@
     if (!container || !desc) return false;
     let target = null;
 
+    if (desc.disclosure) {
+      container = container.querySelector(desc.disclosure);
+      if (!container) return false;
+      if (desc.tag === "SUMMARY") target = container.querySelector(":scope > summary");
+    }
     if (desc.id) {
       target = container.querySelector(`#${CSS.escape(desc.id)}`);
     }
@@ -925,7 +952,7 @@
       typeof knownDist === "number"
         ? knownDist
         : scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    const shouldHide = pinned || dist <= 64;
+    const shouldHide = pinned || dist <= 64 || scroller.classList.contains("is-empty");
     if (btn.hidden !== shouldHide) {
       btn.hidden = shouldHide;
     }
@@ -1048,10 +1075,40 @@
     dispatchUiEvent({ type: "load_older_entries" }, true);
   }
 
-  function saveCurrentChatViewState() {
-    if (!currentSessionId) return;
-    const scroller = root.querySelector('[data-scroll-key="transcript"]');
+  // Home has a named recipient but no active session. Keep its draft separate
+  // until the local pinned conversation is selected, even across Inbox visits.
+  function isHomeRecipient(ta) {
+    const recipient = chatViewState.get(null)?.recipient;
+    return ta?.form?.querySelector(".eps-draft-recipient") &&
+      (!recipient || recipient === pinnedSessionId());
+  }
+
+  function rememberHomeDraft(ta) {
+    if (currentSessionId || !isHomeRecipient(ta)) return;
+    if (!ta.value) {
+      chatViewState.delete(null);
+      return;
+    }
+    const recipient = chatViewState.get(null)?.recipient || pinnedSessionId();
+    chatViewState.set(null, { draft: ta.value, recipient });
+  }
+
+  function mergePinnedDrafts(saved, home) {
+    if (!saved || saved === home) return home;
+    if (!home) return saved;
+    // Both drafts must stay literal when submitted together. Match the
+    // model's Unicode whitespace trimming before the leading slash.
+    const literal = text => /^\p{White_Space}*\//u.test(text) ? "> " + text : text;
+    return literal(saved) + "\n\n" + literal(home);
+  }
+
+  function saveCurrentChatViewState(commandConsumed = false) {
     const ta = root.querySelector('textarea[name="prompt"]');
+    if (!currentSessionId) {
+      if (!commandConsumed) rememberHomeDraft(ta);
+      return;
+    }
+    const scroller = root.querySelector('[data-scroll-key="transcript"]');
     const prev = chatViewState.get(currentSessionId) || {};
     let isPinned = stickToBottom;
     if (scroller) {
@@ -1062,32 +1119,18 @@
     chatViewState.set(currentSessionId, {
       scrollTop: scroller ? scroller.scrollTop : prev.scrollTop ?? null,
       stickToBottom: isPinned,
-      draft: ta ? ta.value : prev.draft ?? "",
+      draft: commandConsumed ? "" : ta?.value ?? prev.draft ?? "",
     });
   }
 
-  function restoreChatViewStateFor(nextSid) {
+  function restoreChatScroll(scroller, nextSid) {
     const saved = nextSid ? chatViewState.get(nextSid) : null;
-    const scroller = root.querySelector('[data-scroll-key="transcript"]');
-    const ta = root.querySelector('textarea[name="prompt"]');
-    if (ta) {
-      const nextDraft = saved ? saved.draft || "" : "";
-      if (ta.value !== nextDraft) {
-        ta.value = nextDraft;
-        autoResizeTextarea(ta);
-      }
-    }
-    if (scroller) {
-      if (saved && saved.stickToBottom === false && typeof saved.scrollTop === "number") {
-        stickToBottom = false;
-        scroller.scrollTop = saved.scrollTop;
-      } else {
-        stickToBottom = true;
-        scroller.scrollTop = scroller.scrollHeight;
-      }
-      updateJumpLatestButton(scroller);
+    if (saved && saved.stickToBottom === false && typeof saved.scrollTop === "number") {
+      stickToBottom = false;
+      scroller.scrollTop = saved.scrollTop;
     } else {
       stickToBottom = true;
+      scroller.scrollTop = scroller.scrollHeight;
     }
   }
 
@@ -1099,7 +1142,7 @@
       const scroller = ev.target.closest(
         '[data-scroll-key="transcript"], [data-scroll-key="board"]'
       );
-      if (!scroller) return;
+      if (!scroller || scroller.classList.contains("is-empty")) return;
       const isBoard = scroller.dataset.scrollKey === "board";
       if (isBoard ? boardStickToBottom : stickToBottom) {
         scroller.scrollTop = scroller.scrollHeight;
@@ -1164,22 +1207,12 @@
     if (wsSlot) wsSlot.inert = modalOpen || diagOpen || mobileSidebarOpen;
     if (diagSlot) diagSlot.inert = modalOpen;
 
-    const overlay = modalOpen
-      ? modalSlot.querySelector(".eps-modal") || modalSlot
-      : diagOpen
-        ? diagSlot.querySelector(".eps-diagnostics-drawer") || diagSlot
-        : null;
-    const overlayOpen = Boolean(overlay);
-
-    if (overlayOpen && !lastOverlayActive) {
-      if (
-        document.activeElement &&
-        root.contains(document.activeElement) &&
-        !overlay.contains(document.activeElement)
-      ) {
-        priorModalFocus = document.activeElement;
-      }
+    // A modal can replace another dialog or open over the compact sidebar.
+    // Move focus only if the active overlay does not already contain it.
+    const overlay = getActiveOverlayElement();
+    if (overlay && !overlay.contains(document.activeElement)) {
       const autoFocusTarget =
+        overlay.querySelector('[data-action="toggle-sidebar"]') ||
         overlay.querySelector("[autofocus]") ||
         overlay.querySelector(".eps-palette-input") ||
         overlay.querySelector(
@@ -1199,23 +1232,20 @@
         if (!overlay.hasAttribute("tabindex")) overlay.setAttribute("tabindex", "-1");
         overlay.focus();
       }
-    } else if (!overlayOpen && lastOverlayActive) {
-      if (focusComposerAfterSwitch) {
-        focusComposerAfterSwitch = false;
-        const ta = root.querySelector('textarea[name="prompt"]');
-        if (ta) ta.focus();
-      } else if (priorModalFocus && priorModalFocus.isConnected && !priorModalFocus.closest("[inert]")) {
-        priorModalFocus.focus();
-      } else {
-        const fallback =
-          root.querySelector('textarea[name="prompt"]') ||
-          root.querySelector('[data-action="toggle-sidebar"]');
-        if (fallback) fallback.focus();
+    } else if (!overlay && lastOverlayActive) {
+      if (!focusComposerAfterSwitch) {
+        // Opening the sidebar removes the header button. Restore its replacement.
+        const target = priorModalFocus?.isConnected && !priorModalFocus.closest("[inert]")
+          ? priorModalFocus
+          : wsSlot?.querySelector('[data-action="toggle-sidebar"]') ||
+            root.querySelector('textarea[name="prompt"]:not([disabled])') ||
+            root.querySelector("#eps-main-content");
+        target?.focus({ preventScroll: true });
       }
       priorModalFocus = null;
     }
 
-    lastOverlayActive = overlayOpen;
+    lastOverlayActive = Boolean(overlay);
   }
 
   // ---------------------------------------------------------------------------
@@ -1301,7 +1331,6 @@
     if (!modalSlot) return;
     const nextHtml = renderRegionStr(REGION_MODAL);
     if (lastRegionHtml.get(REGION_MODAL) === nextHtml) {
-      syncInertAndOverlayFocus();
       return;
     }
 
@@ -1331,8 +1360,6 @@
       if (savedScrolls) restoreScrollPositions(modalSlot, savedScrolls);
       if (savedFocus) restoreFocusDescriptor(modalSlot, savedFocus);
     }
-
-    syncInertAndOverlayFocus();
   }
 
   function patchDiagnosticsRegion() {
@@ -1340,7 +1367,6 @@
     if (!diagSlot) return;
     const nextHtml = renderRegionStr(REGION_DIAGNOSTICS);
     if (lastRegionHtml.get(REGION_DIAGNOSTICS) === nextHtml) {
-      syncInertAndOverlayFocus();
       return;
     }
 
@@ -1369,8 +1395,6 @@
       if (savedScrolls) restoreScrollPositions(diagSlot, savedScrolls);
       if (savedFocus) restoreFocusDescriptor(diagSlot, savedFocus);
     }
-
-    syncInertAndOverlayFocus();
   }
 
   // ---------------------------------------------------------------------------
@@ -1405,7 +1429,7 @@
 
   function syncHistoryHash(meta) {
     if (isApplyingPopstate || !window.history) return;
-    if (initialBootHash && !initialHashApplied) return;
+    if (initialBootHash) return;
     const nextHash = computeViewHash(meta);
     if (!nextHash) return;
     if (nextHash === lastPushedHash || nextHash === window.location.hash) {
@@ -1465,13 +1489,11 @@
     try {
       if (route.kind === "inbox") {
         dispatchUiEvent({ type: "open_inbox" }, true);
-      } else if (route.kind === "cos") {
-        saveCurrentChatViewState();
-        dispatchUiEvent({ type: "open_user_agent" }, true);
-      } else if (route.kind === "session") {
-        saveCurrentChatViewState();
-        optimisticHighlightSidebarSession(route.sessionId);
-        dispatchUiEvent({ type: "open_session", session_id: route.sessionId });
+      } else if (route.kind === "cos" || route.kind === "session") {
+        // A link may open an existing session, never initialize a User Agent.
+        const sid = route.sessionId || pinnedSessionId();
+        if (!sid) return false;
+        openSession(sid);
       } else if (route.kind === "swarm") {
         dispatchUiEvent(
           {
@@ -1493,32 +1515,31 @@
     }
   }
 
-  function maybeApplyInitialBootHash() {
-    if (initialHashApplied) return;
-    if (!initialBootHash) {
-      initialHashApplied = true;
-      return;
-    }
-    if (!wasm) return;
-    initialHashApplied = true;
-    applyHashRoute(initialBootHash);
+  function pinnedSessionId() {
+    return root.querySelector('[data-region="sidebar"] [data-action="open-user-agent"]')?.dataset.sessionId;
   }
 
-  window.addEventListener("popstate", () => {
-    if (window.location.hash && window.location.hash !== lastPushedHash) {
-      applyHashRoute(window.location.hash);
-    }
-  });
+  function maybeApplyInitialBootHash() {
+    const hash = initialBootHash;
+    if (!hash || !wasm) return;
+    // On cold boot the sidebar receives the pinned identity asynchronously.
+    if (hash === "#cos" && !pinnedSessionId()) return;
+    initialBootHash = "";
+    if (hash === window.location.hash) applyHashRoute(hash);
+  }
 
-  window.addEventListener("hashchange", () => {
-    if (
-      !isApplyingPopstate &&
-      window.location.hash &&
-      window.location.hash !== lastPushedHash
-    ) {
-      applyHashRoute(window.location.hash);
-    }
-  });
+  function cancelPendingPinnedLink() {
+    if (initialBootHash === "#cos") initialBootHash = "";
+  }
+
+  function navigateHistory() {
+    const hash = window.location.hash;
+    initialBootHash = wasm ? "" : hash;
+    if (wasm && !isApplyingPopstate && hash && hash !== lastPushedHash) applyHashRoute(hash);
+  }
+
+  window.addEventListener("popstate", navigateHistory);
+  window.addEventListener("hashchange", navigateHistory);
 
   // ---------------------------------------------------------------------------
   // Shell Mount & Targeted Region Patching (WUI-P0-01, WUI-P0-02, WUI-P0-04, WUI-P1-12)
@@ -1546,7 +1567,6 @@
 
     // Do NOT overwrite localStorage.eps_sidebar_open here (WUI-P0-02):
     // desktop toggle explicitly persists it.
-    syncInertAndOverlayFocus();
   }
 
   function mountFullShell() {
@@ -1569,7 +1589,7 @@
     const txScroller = root.querySelector('[data-scroll-key="transcript"]');
     if (txScroller) {
       bindTranscriptScroller(txScroller);
-      if (stickToBottom) txScroller.scrollTop = txScroller.scrollHeight;
+      if (stickToBottom && !meta.is_empty) txScroller.scrollTop = txScroller.scrollHeight;
       updateJumpLatestButton(txScroller);
     }
     const boardScroller = root.querySelector('[data-scroll-key="board"]');
@@ -1586,7 +1606,7 @@
     }
   }
 
-  function applyDirtyRegions(preserveDrafts) {
+  function applyDirtyRegions(preserveDrafts, eventType) {
     rafPending = false;
     if (!wasm) return;
 
@@ -1596,7 +1616,8 @@
       return;
     }
 
-    const mask = wasm.take_dirty_mask();
+    // The Rust model reports logical sections. Expand them into DOM regions below.
+    let mask = wasm.take_dirty_mask();
     if (mask === 0) return;
 
     function patchComposerRegion(syncTextareaFromWasm) {
@@ -1691,8 +1712,9 @@
       mask |= DIRTY_HEADER;
     }
 
-    // Fast path 1: Active streaming delta (plus optional composer busy toggle on TurnStarted)
-    if (mask === DIRTY_STREAM_TAIL || mask === (DIRTY_STREAM_TAIL | DIRTY_COMPOSER)) {
+    // Let Rust reconcile placeholders and activity pills when a turn starts.
+    // Once there is a live prose node, update only that node per token.
+    if (mask === DIRTY_STREAM_TAIL && currentView === "transcript") {
       if (currentSessionId) transcriptDomCache.delete(currentSessionId);
       const scroller = root.querySelector('[data-scroll-key="transcript"]');
       const prevDist = scroller
@@ -1706,7 +1728,6 @@
         : stickToBottom;
       if (!wasNearBottom) stickToBottom = false;
 
-      let patched = false;
       const proseEl = root.querySelector(".eps-assistant.is-streaming .eps-prose");
       if (proseEl) {
         const tailHtml = renderRegionStr(REGION_STREAM_TAIL);
@@ -1715,52 +1736,14 @@
           lastRegionHtml.set(REGION_STREAM_TAIL, tailHtml);
           lastRegionHtml.delete(REGION_TRANSCRIPT);
         }
-        patched = true;
-      } else {
-        const section = root.querySelector(".eps-transcript");
-        if (section && !section.querySelector(".eps-empty")) {
-          const articleHtml = renderRegionStr(REGION_STREAM_ARTICLE);
-          if (articleHtml) {
-            const tpl = document.createElement("template");
-            tpl.innerHTML = articleHtml;
-            const newArticle = tpl.content.firstElementChild;
-            const existingStreaming = section.querySelector(
-              ".eps-assistant.is-streaming"
-            );
-            if (existingStreaming && newArticle) {
-              existingStreaming.replaceWith(newArticle);
-              lastRegionHtml.delete(REGION_TRANSCRIPT);
-              patched = true;
-            } else if (newArticle) {
-              section.appendChild(newArticle);
-              lastRegionHtml.delete(REGION_TRANSCRIPT);
-              patched = true;
-            }
-          }
+        if (scroller && wasNearBottom && stickToBottom) {
+          scroller.scrollTop = scroller.scrollHeight;
+          updateJumpLatestButton(scroller, 0);
+        } else if (scroller) {
+          updateJumpLatestButton(scroller);
         }
+        return;
       }
-      if (!patched) {
-        const txSlot = root.querySelector('[data-region="transcript"]');
-        if (txSlot) {
-          const txHtml = renderRegionStr(REGION_TRANSCRIPT);
-          if (lastRegionHtml.get(REGION_TRANSCRIPT) !== txHtml) {
-            const savedBash = captureBashOutputScrolls(txSlot);
-            txSlot.innerHTML = txHtml;
-            lastRegionHtml.set(REGION_TRANSCRIPT, txHtml);
-            restoreBashOutputScrolls(txSlot, savedBash);
-          }
-        }
-      }
-      if (mask & DIRTY_COMPOSER) {
-        patchComposerRegion(false);
-      }
-      if (scroller && wasNearBottom && stickToBottom) {
-        scroller.scrollTop = scroller.scrollHeight;
-        updateJumpLatestButton(scroller, 0);
-      } else if (scroller) {
-        updateJumpLatestButton(scroller);
-      }
-      return;
     }
 
     // Fast path 2: Cmd+K query typing or ArrowUp/Down — patch ONLY .eps-palette-results!
@@ -1805,14 +1788,22 @@
     const nextComposerTextVersion = meta.composer_text_version || 0;
     const sessionChanged = prevSessionId !== nextSessionId;
     const viewChanged = prevView !== nextView;
+    const composerChanged = nextComposerTextVersion !== prevComposerTextVersion;
+    const setupChanged = lastShellMeta?.onboarding_stage !== meta.onboarding_stage ||
+      lastShellMeta?.onboarding_visible !== meta.onboarding_visible;
+    const wasEmpty = Boolean(lastShellMeta?.is_empty);
+    // Setup forms start at the top. Keep their scroll only within the same step.
+    const resetEmptyScroll = setupChanged || sessionChanged || viewChanged || !wasEmpty;
+
+    // A successful slash selection replaces the old input. Navigation can
+    // happen in this patch or after first-time Chief of Staff initialization.
+    const slashApplied = eventType === "slash_select" && composerChanged;
+    if (slashApplied && !prevSessionId) chatViewState.delete(null);
 
     // Save chat view state when switching sessions OR navigating away from transcript (WUI-P1-12)
-    if (
-      (sessionChanged || (prevView === "transcript" && nextView !== "transcript")) &&
-      prevSessionId
-    ) {
-      saveCurrentChatViewState();
-      if (sessionChanged) {
+    if (sessionChanged || (prevView === "transcript" && nextView !== "transcript")) {
+      saveCurrentChatViewState(slashApplied);
+      if (sessionChanged && prevSessionId) {
         pendingOlderAnchor = null;
         const prevTxSlot = root.querySelector('[data-region="transcript"]');
         const prevSection = prevTxSlot ? prevTxSlot.firstElementChild : null;
@@ -1851,9 +1842,13 @@
     if ((mask & DIRTY_ONBOARDING) && (nextView === "inbox" || meta.is_empty)) {
       mask |= DIRTY_WORKSPACE | DIRTY_TRANSCRIPT;
     }
-    if (mask & DIRTY_IUI) {
+    // WebSocket frames can coalesce with input before requestAnimationFrame.
+    // Reconcile any subregion that could not use its isolated fast path.
+    if (mask & (DIRTY_IUI | DIRTY_STREAM_TAIL)) {
       mask |= DIRTY_TRANSCRIPT;
     }
+    if (mask & DIRTY_PALETTE_LIST) mask |= DIRTY_MODAL;
+    if (mask & DIRTY_SLASH_MENU) mask |= DIRTY_COMPOSER;
 
     lastShellMeta = meta;
     currentSessionId = nextSessionId;
@@ -1862,6 +1857,10 @@
     currentShowTrace = nextShowTrace;
     currentComposerTextVersion = nextComposerTextVersion;
     currentArtifactDrawerOpen = nextArtifactDrawerOpen;
+
+    if (!lastOverlayActive && (mask & (DIRTY_SHELL | DIRTY_MODAL | DIRTY_DIAGNOSTICS))) {
+      priorModalFocus = root.contains(document.activeElement) ? document.activeElement : null;
+    }
 
     if (mask & DIRTY_SHELL) {
       applyShellClasses(meta);
@@ -1881,6 +1880,8 @@
           if (nextSbScroll && prevSbScroll > 0) nextSbScroll.scrollTop = prevSbScroll;
           if (savedSbFocus) restoreFocusDescriptor(sbSlot, savedSbFocus);
         }
+        const home = chatViewState.get(null);
+        if (home) home.recipient ||= pinnedSessionId();
       }
     }
 
@@ -1898,7 +1899,11 @@
         const nextWsHtml = renderRegionStr(REGION_WORKSPACE);
         if (lastRegionHtml.get(REGION_WORKSPACE) !== nextWsHtml) {
           // Capture all live workspace UI state before patching (WUI-P0-01)
-          const savedWsFocus = !viewChanged ? captureFocusDescriptor(wsSlot) : null;
+          const savedWsFocus = !viewChanged || document.activeElement?.matches('[role="tab"]')
+            ? captureFocusDescriptor(wsSlot) : null;
+          const openDisclosures = viewChanged ? [] : Array.from(
+            wsSlot.querySelectorAll(WORKSPACE_DISCLOSURE + "[open]"), disclosureSelector
+          );
           const prevTaVal = preserveDrafts
             ? wsSlot.querySelector('textarea[name="prompt"]')?.value ?? null
             : null;
@@ -1962,6 +1967,9 @@
           wsSlot.innerHTML = nextWsHtml;
           lastRegionHtml.set(REGION_WORKSPACE, nextWsHtml);
           invalidateWorkspaceInnerCache();
+          for (const selector of openDisclosures) {
+            wsSlot.querySelector(selector)?.setAttribute("open", "");
+          }
 
           const nextPopover = wsSlot.querySelector("details.eps-model-popover");
           if (nextPopover && wasPopoverOpen) {
@@ -1974,11 +1982,13 @@
           if (nextTxScroller) {
             bindTranscriptScroller(nextTxScroller);
             restoreBashOutputScrolls(wsSlot, prevBashScrolls);
-            if (pendingTraceAnchor) {
+            if (meta.is_empty) {
+              nextTxScroller.scrollTop = resetEmptyScroll ? 0 : prevTxScrollTop;
+            } else if (pendingTraceAnchor) {
               applyTraceViewportAnchor(nextTxScroller, pendingTraceAnchor);
               pendingTraceAnchor = null;
             } else if (sessionChanged || viewChanged) {
-              restoreChatViewStateFor(nextSessionId);
+              restoreChatScroll(nextTxScroller, nextSessionId);
             } else if (stickToBottom) {
               nextTxScroller.scrollTop = nextTxScroller.scrollHeight;
             } else if (prevTxScrollTop > 0) {
@@ -1987,9 +1997,9 @@
             updateJumpLatestButton(nextTxScroller);
           }
 
-          if (prevTaVal !== null && !sessionChanged && !viewChanged) {
+          if (prevTaVal !== null && !sessionChanged && !viewChanged && !composerChanged) {
             const nextTa = wsSlot.querySelector('textarea[name="prompt"]');
-            if (nextTa && nextTa.value === "" && prevTaVal !== "") {
+            if (nextTa && nextTa.value !== prevTaVal) {
               nextTa.value = prevTaVal;
               autoResizeTextarea(nextTa);
             }
@@ -2087,7 +2097,7 @@
         }
       }
     } else {
-      currentBoardKey = null;
+      if (nextView !== "board") currentBoardKey = null;
       const cachedDom =
         sessionChanged && nextSessionId
           ? transcriptDomCache.get(nextSessionId)
@@ -2152,16 +2162,18 @@
         if (scroller && (didMutateTranscript || sessionChanged || pendingTraceAnchor || pendingOlderAnchor)) {
           scroller.classList.toggle("is-empty", Boolean(meta.is_empty));
           bindTranscriptScroller(scroller);
-          if (pendingTraceAnchor) {
+          if (meta.is_empty) {
+            scroller.scrollTop = resetEmptyScroll ? 0 : prevScrollTop;
+          } else if (pendingTraceAnchor) {
             applyTraceViewportAnchor(scroller, pendingTraceAnchor);
             pendingTraceAnchor = null;
           } else if (sessionChanged) {
-            restoreChatViewStateFor(nextSessionId);
+            restoreChatScroll(scroller, nextSessionId);
           } else if (pendingOlderAnchor) {
             const delta = scroller.scrollHeight - pendingOlderAnchor.scrollHeight;
             scroller.scrollTop = pendingOlderAnchor.scrollTop + Math.max(0, delta);
             pendingOlderAnchor = null;
-          } else if (wasNearBottom) {
+          } else if (wasNearBottom || wasEmpty) {
             stickToBottom = true;
             scroller.scrollTop = scroller.scrollHeight;
           } else {
@@ -2172,22 +2184,47 @@
       }
 
       if (mask & (DIRTY_COMPOSER | DIRTY_WORKSPACE)) {
-        const syncText =
-          sessionChanged ||
-          !preserveDrafts ||
-          nextComposerTextVersion !== prevComposerTextVersion;
-        patchComposerRegion(syncText);
-        if (sessionChanged) {
-          const saved = nextSessionId ? chatViewState.get(nextSessionId) : null;
-          const nextTa = root.querySelector('textarea[name="prompt"]');
-          if (nextTa) {
-            const nextDraft = saved && typeof saved.draft === "string" ? saved.draft : "";
-            if (nextTa.value !== nextDraft) {
-              nextTa.value = nextDraft;
-              autoResizeTextarea(nextTa);
-            }
-          }
+        patchComposerRegion(sessionChanged || composerChanged);
+        updateJumpLatestButton();
+      }
+    }
+
+    // A delayed Card handoff can finish in the same frame as a different
+    // navigation. Only the confirmed Chief of Staff can receive that prefill.
+    if (nextView === "transcript" && (sessionChanged || viewChanged)) {
+      const ta = root.querySelector('textarea[name="prompt"]');
+      if (ta) {
+        const home = chatViewState.get(null);
+        // aria-current also requires a local view, unlike an ID match alone.
+        const localPinned = meta.is_cos && nextSessionId === root.querySelector(
+          '[data-region="sidebar"] [data-action="open-user-agent"][aria-current="true"]'
+        )?.dataset.sessionId;
+        const canRestore = nextSessionId ? !meta.is_cos || localPinned : isHomeRecipient(ta);
+        const saved = canRestore ? chatViewState.get(nextSessionId) : null;
+        let draft = saved?.draft ?? "";
+        if (localPinned && home?.recipient === nextSessionId) {
+          draft = mergePinnedDrafts(draft, home.draft);
+          chatViewState.set(nextSessionId, { ...saved, draft });
+          chatViewState.delete(null);
         }
+        if (composerChanged && localPinned && ta.value) {
+          // A leading slash would make the brief command arguments on Enter.
+          const brief = ta.value;
+          if (draft.trimStart().startsWith("/")) {
+            ta.value = brief + "\n\n" + draft;
+          } else if (draft) {
+            ta.value = draft.endsWith(brief) || draft.startsWith(brief + "\n\n")
+              ? draft : draft + "\n\n" + brief;
+          }
+          ta.focus({ preventScroll: true });
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        } else {
+          ta.value = draft;
+        }
+        autoResizeTextarea(ta);
+        // Drafts are per chat, but slash selection uses the model's single
+        // composer. Reconcile it before Enter can act on the previous chat.
+        dispatchUiEvent({ type: "update_composer", text: ta.value }, true);
       }
     }
 
@@ -2200,13 +2237,19 @@
     }
 
     syncInertAndOverlayFocus();
+    if (nextSessionId || nextView !== "transcript") cancelPendingPinnedLink();
     syncHistoryHash(meta);
     syncPairingV3Polling(meta);
 
     if (focusComposerAfterSwitch && !lastOverlayActive) {
       focusComposerAfterSwitch = false;
-      const ta = root.querySelector('textarea[name="prompt"]');
-      if (ta) ta.focus();
+      const target = root.querySelector('textarea[name="prompt"]:not([disabled])') ||
+        root.querySelector("#eps-main-content");
+      target?.focus({ preventScroll: true });
+    }
+
+    if (initialBootHash === "#cos" && (mask & DIRTY_SIDEBAR)) {
+      maybeApplyInitialBootHash();
     }
   }
 
@@ -2369,7 +2412,7 @@
     // Send outgoing RPCs BEFORE touching the DOM so network latency overlaps rendering (NET-1/UX-1).
     flushOutgoing();
     flushHostEffects();
-    applyDirtyRegions(preserveDrafts);
+    applyDirtyRegions(preserveDrafts, evt.type);
   }
 
   function dispatchUiIntent(intentPayload, preserveDrafts = false, isSecret = false) {
@@ -2448,14 +2491,20 @@
     flushOutgoing();
   }
 
+  function openSession(sessionId) {
+    saveCurrentChatViewState();
+    optimisticHighlightSidebarSession(sessionId);
+    dispatchUiEvent({ type: "open_session", session_id: sessionId });
+  }
+
   function optimisticHighlightSidebarSession(sessionId) {
     const sb = root.querySelector('[data-region="sidebar"]');
     if (!sb) return;
-    sb.querySelectorAll('[data-action="open-session"].is-active').forEach((el) => {
+    sb.querySelectorAll(sessionRow + ".is-active").forEach((el) => {
       el.classList.remove("is-active");
     });
     const target = sb.querySelector(
-      `[data-action="open-session"][data-session-id="${CSS.escape(sessionId)}"]`
+      `${sessionRow}[data-session-id="${CSS.escape(sessionId)}"]`
     );
     if (target) target.classList.add("is-active");
   }
@@ -2536,6 +2585,7 @@
 
   function fallbackExecCommandCopy(text) {
     return new Promise((resolve, reject) => {
+      const focused = document.activeElement;
       const ta = document.createElement("textarea");
       ta.value = text;
       ta.setAttribute("readonly", "");
@@ -2554,6 +2604,7 @@
         reject(err);
       } finally {
         ta.remove();
+        if (focused?.isConnected) focused.focus({ preventScroll: true });
       }
     });
   }
@@ -2618,29 +2669,29 @@
       if (src) text = src.textContent || "";
     }
 
-    if (!text) return;
+    copyWithFeedback(btn, text);
+  }
 
-    const resetLabel =
-      btn.dataset.copyLabel ||
-      (target === "diagnostics" ? "Copy Diagnostic Snapshot" : "Copy");
-
-    const showCopied = () => {
+  function copyWithFeedback(btn, text) {
+    const labelEl = btn.querySelector("span") || btn;
+    btn.dataset.copyLabel ||= labelEl.textContent;
+    const showResult = (copied) => {
       if (!btn.isConnected) return;
       const prevTimer = copyResetTimers.get(btn);
       if (prevTimer) window.clearTimeout(prevTimer);
-      const labelEl = btn.querySelector("span") || btn;
-      labelEl.textContent = "Copied";
-      btn.classList.add("is-copied");
+      labelEl.textContent = copied ? "Copied" : "Copy failed";
+      btn.classList.toggle("is-copied", copied);
       const tid = window.setTimeout(() => {
         copyResetTimers.delete(btn);
         if (!btn.isConnected) return;
-        labelEl.textContent = resetLabel;
+        labelEl.textContent = btn.dataset.copyLabel;
         btn.classList.remove("is-copied");
       }, 1200);
       copyResetTimers.set(btn, tid);
     };
 
-    writeClipboardText(text).then(showCopied).catch(() => {});
+    if (!text) return showResult(false);
+    writeClipboardText(text).then(() => showResult(true), () => showResult(false));
   }
 
   // ---------------------------------------------------------------------------
@@ -2741,6 +2792,7 @@
       "close",
       (ev) => {
         if (ws !== sock) return;
+        cancelPendingPinnedLink();
         if (AUTH_WS_CLOSE_CODES.has(ev.code)) {
           wsAuthBlocked = true;
           wsAuthErrorReason =
@@ -2780,6 +2832,12 @@
     if (document.visibilityState === "visible") scheduleReconnect(true);
   });
   window.addEventListener("resize", () => {
+    if (compactViewport === isCompactViewport()) return;
+    compactViewport = isCompactViewport();
+    if (wasm && lastShellMeta && lastShellMeta.sidebar_open !== preferredSidebarOpen()) {
+      dispatchUiEvent({ type: "set_sidebar_open", open: preferredSidebarOpen() }, true);
+      return;
+    }
     syncInertAndOverlayFocus();
   });
   window.addEventListener("pagehide", () => {
@@ -2829,6 +2887,9 @@
   );
 
   document.addEventListener("click", (ev) => {
+    for (const picker of root.querySelectorAll("details[data-picker-key][open]")) {
+      if (!picker.contains(ev.target)) picker.open = false;
+    }
     const openPopover = root.querySelector("details.eps-model-popover[open]");
     if (openPopover && !openPopover.contains(ev.target)) {
       openPopover.open = false;
@@ -2849,7 +2910,7 @@
 
   // Hover-intent & pointerdown prefetch for instant cold switches (NET-3)
   root.addEventListener("pointerover", (ev) => {
-    const btn = ev.target.closest('[data-action="open-session"]');
+    const btn = ev.target.closest(sessionRow);
     if (!btn) return;
     const sid = btn.dataset.sessionId;
     if (!sid || sid === currentSessionId || sid === lastPrefetchHoverSid) return;
@@ -2862,7 +2923,7 @@
   });
 
   root.addEventListener("pointerout", (ev) => {
-    const btn = ev.target.closest('[data-action="open-session"]');
+    const btn = ev.target.closest(sessionRow);
     if (!btn) return;
     if (prefetchTimerId !== null) {
       window.clearTimeout(prefetchTimerId);
@@ -2873,7 +2934,7 @@
 
   root.addEventListener("pointerdown", (ev) => {
     if (ev.button !== 0) return;
-    const btn = ev.target.closest('[data-action="open-session"]');
+    const btn = ev.target.closest(sessionRow);
     if (!btn) return;
     const sid = btn.dataset.sessionId;
     if (sid) dispatchSilentPrefetch(sid);
@@ -2896,6 +2957,9 @@
     }
 
     const action = btn.dataset.action;
+    cancelPendingPinnedLink();
+    const picker = btn.closest("details[data-picker-key][open]");
+    if (picker) closePickerAndRestoreFocus(picker);
     if (action === "reload-page") {
       window.location.reload();
       return;
@@ -3002,25 +3066,7 @@
       return;
     }
     if (action === "copy-artifact-path") {
-      const pathText = btn.dataset.copyPath || "";
-      if (!pathText) return;
-      const showCopied = () => {
-        if (!btn.isConnected) return;
-        const prevTimer = copyResetTimers.get(btn);
-        if (prevTimer) window.clearTimeout(prevTimer);
-        const labelEl = btn.querySelector("span") || btn;
-        const resetLabel = btn.dataset.copyLabel || "Copy Path";
-        labelEl.textContent = "Copied";
-        btn.classList.add("is-copied");
-        const tid = window.setTimeout(() => {
-          copyResetTimers.delete(btn);
-          if (!btn.isConnected) return;
-          labelEl.textContent = resetLabel;
-          btn.classList.remove("is-copied");
-        }, 1200);
-        copyResetTimers.set(btn, tid);
-      };
-      writeClipboardText(pathText).then(showCopied).catch(() => {});
+      copyWithFeedback(btn, btn.dataset.copyPath);
       return;
     }
     if (action === "open-file-ref") {
@@ -3108,9 +3154,11 @@
     }
     if (action === "use-starter") {
       const ta = root.querySelector('textarea[name="prompt"]');
-      if (ta && btn.dataset.prompt) {
-        ta.value = btn.dataset.prompt;
-        autoResizeTextarea(ta);
+      if (ta && !ta.disabled && btn.dataset.prompt) {
+        // A starting point is editable. Never replace a draft or send it here.
+        const separator = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
+        ta.value += separator + btn.dataset.prompt;
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
         ta.focus();
       }
       return;
@@ -3231,9 +3279,14 @@
           true
         );
       }
-    } else if (action === "open-user-agent" || action === "open-cos") {
-      saveCurrentChatViewState();
-      dispatchUiEvent({ type: "open_user_agent" });
+    } else if (action === "open-session" || action === "open-user-agent" || action === "open-cos") {
+      if (btn.dataset.sessionId) {
+        focusComposerAfterSwitch = isCompactViewport() && lastShellMeta.sidebar_open;
+        openSession(btn.dataset.sessionId);
+      } else if (action !== "open-session") {
+        saveCurrentChatViewState();
+        dispatchUiEvent({ type: "open_user_agent" });
+      }
       autoCloseCompactSidebar();
     } else if (action === "refresh-projects") {
       dispatchUiEvent({ type: "refresh_projects" }, true);
@@ -3354,15 +3407,6 @@
         },
         false
       );
-      const ta = root.querySelector('textarea[name="prompt"]');
-      if (ta) {
-        ta.focus();
-        const len = ta.value.length;
-        if (typeof ta.setSelectionRange === "function") {
-          ta.setSelectionRange(len, len);
-        }
-        autoResizeTextarea(ta);
-      }
     } else if (action === "toggle-retired-workers") {
       dispatchUiEvent(
         {
@@ -3394,12 +3438,6 @@
       dispatchUiEvent({ type: "switch_branch", target_id: btn.dataset.entryId }, true);
     } else if (action === "refresh-tree") {
       dispatchUiEvent({ type: "refresh_tree" }, true);
-    } else if (action === "open-session") {
-      const sid = btn.dataset.sessionId;
-      saveCurrentChatViewState();
-      if (sid) optimisticHighlightSidebarSession(sid);
-      dispatchUiEvent({ type: "open_session", session_id: sid });
-      autoCloseCompactSidebar();
     } else if (action === "refresh-sessions") {
       dispatchUiEvent({ type: "refresh_sessions" }, true);
     } else if (action === "open-swarm") {
@@ -3492,6 +3530,7 @@
 
   // Live input handling (composer auto-resize, / slash menu, Command Palette, Board drafts/@mention, Agents filter, IUI sliders/inputs)
   root.addEventListener("input", (ev) => {
+    cancelPendingPinnedLink();
     const target = ev.target;
     if (!target) return;
     if (
@@ -3508,6 +3547,7 @@
       return;
     }
     if (target.name === "prompt" && target.tagName === "TEXTAREA") {
+      rememberHomeDraft(target);
       autoResizeTextarea(target);
       const val = target.value;
       const slashOpen = Boolean(root.querySelector(".eps-slash-menu"));
@@ -3546,6 +3586,8 @@
     if (currentSessionId) {
       const prev = chatViewState.get(currentSessionId) || {};
       chatViewState.set(currentSessionId, { ...prev, draft: "" });
+    } else {
+      chatViewState.delete(null);
     }
     dispatchUiEvent({
       type: "submit_prompt",
@@ -3850,9 +3892,7 @@
 
     // Direct chat cycle chord: Alt+ArrowUp / Alt+ArrowDown (UX-7)
     if (ev.altKey && !mod && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
-      const items = Array.from(
-        root.querySelectorAll('[data-action="open-session"]')
-      );
+      const items = Array.from(root.querySelectorAll(sessionRow));
       if (items.length > 1) {
         ev.preventDefault();
         const curIdx = items.findIndex(
@@ -3862,16 +3902,18 @@
         const nextIdx =
           curIdx < 0 ? 0 : (curIdx + delta + items.length) % items.length;
         const nextSid = items[nextIdx]?.dataset.sessionId;
-        if (nextSid) {
-          saveCurrentChatViewState();
-          optimisticHighlightSidebarSession(nextSid);
-          dispatchUiEvent({ type: "open_session", session_id: nextSid });
-        }
+        if (nextSid) openSession(nextSid);
       }
       return;
     }
 
     if (ev.key === "Escape") {
+      const picker = !lastOverlayActive && root.querySelector("details[data-picker-key][open]");
+      if (picker) {
+        ev.preventDefault();
+        closePickerAndRestoreFocus(picker);
+        return;
+      }
       // 1. Close Board @mention autocomplete menu
       if (mentionMenuState) {
         ev.preventDefault();
@@ -4039,11 +4081,7 @@
     ) {
       const inboxPanel = root.querySelector(".eps-inbox-canvas, .eps-panel.eps-inbox");
       if (!inboxPanel) return;
-      const overlayOpen = Boolean(
-        root.querySelector(".eps-modal") ||
-          root.querySelector(".eps-diagnostics-drawer")
-      );
-      if (overlayOpen) return;
+      if (getActiveOverlayElement()) return;
 
       if (ev.key === "j") {
         ev.preventDefault();
@@ -4098,19 +4136,10 @@
       JSON.stringify({ type: "set_theme", theme: preferredTheme })
     );
     // Mobile/tablet (<= 1024px) defaults sidebar closed without clobbering desktop localStorage (WUI-P0-02)
-    if (isCompactViewport()) {
-      callWithString(
-        wasm.handle_ui_event,
-        JSON.stringify({ type: "set_sidebar_open", open: false })
-      );
-    } else {
-      const savedSidebar = storageGet(STORAGE_KEYS.sidebar);
-      const desktopOpen = savedSidebar === "0" ? false : true;
-      callWithString(
-        wasm.handle_ui_event,
-        JSON.stringify({ type: "set_sidebar_open", open: desktopOpen })
-      );
-    }
+    callWithString(
+      wasm.handle_ui_event,
+      JSON.stringify({ type: "set_sidebar_open", open: preferredSidebarOpen() })
+    );
   }
 
   async function instantiateWasm() {

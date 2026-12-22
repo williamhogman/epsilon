@@ -48,11 +48,16 @@ pub const IMAGE: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" 
 
 pub const INBOX: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.4 9.4 4 3.5h8l1.6 5.9v2.8a1.5 1.5 0 0 1-1.5 1.5H3.9a1.5 1.5 0 0 1-1.5-1.5Z"/><path d="M2.4 9.4h3.5l1 1.8h2.2l1-1.8h3.5"/></svg>"#;
 
+pub const MOBILE: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="1.8" width="7" height="12.4" rx="1.6"/><line x1="7.2" y1="11.6" x2="8.8" y2="11.6"/></svg>"#;
+
 pub const NODE: &str = r#"<svg class="eps-ico eps-ico-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.4" y="2.8" width="11.2" height="7.6" rx="1.8"/><line x1="5.4" y1="13" x2="10.6" y2="13"/><line x1="8" y1="10.4" x2="8" y2="13"/></svg>"#;
 
 pub const PROMOTE: &str = r#"<svg class="eps-ico eps-ico-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="12.6" x2="8" y2="3.4"/><polyline points="4.5 6.9 8 3.4 11.5 6.9"/></svg>"#;
 
-pub const BRAND_MARK: &str = r#"<svg class="eps-brand-svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.2" width="15.6" height="15.6" rx="4.5"/><path d="M13.4 5.8H8.5a2.1 2.1 0 0 0 0 4.2h3.4M8.5 10a2.1 2.1 0 0 0 0 4.2h4.9"/></svg>"#;
+/// Half of the branching ornament flanking the mark in the empty conversation.
+pub const BRANCHES: &str = r#"<svg class="eps-branches" viewBox="0 0 124 64" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M8 32h109M42 8h19c22 0 20 24 42 24M24 56h17c23 0 21-24 44-24"/><g fill="currentColor" stroke="none"><circle cx="8" cy="32" r="3"/><circle cx="42" cy="8" r="3"/><circle cx="24" cy="56" r="3"/><circle cx="104" cy="32" r="3"/></g></svg>"#;
+
+pub const BRAND_MARK: &str = r#"<svg class="eps-brand-svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.2 5H8a2.5 2.5 0 0 0 0 5h4M8 10a2.5 2.5 0 0 0 0 5h6.2"/></svg>"#;
 
 pub const COPY: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.6"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>"#;
 

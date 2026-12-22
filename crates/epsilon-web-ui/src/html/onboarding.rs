@@ -246,44 +246,60 @@ pub(crate) fn render_onboarding_panel(
         onboarding.stage_index
     );
 
-    // Header + progress pill + Dismiss button (when inline)
-    out.push_str(r#"<div class="eps-ob-head"><div class="eps-ob-head-left">"#);
+    if !in_modal {
+        out.push_str(r#"<div class="eps-ob-head">"#);
+        let _ = write!(
+            out,
+            r#"<h2 class="eps-ob-title">{}Setup Guide</h2>"#,
+            icons::BRAND_MARK
+        );
+        if onboarding.stage != OnboardingStage::Stage0ConnectionHealth {
+            out.push_str(
+                r#"<button type="button" class="eps-btn eps-btn-sm eps-btn-ghost" data-action="onboarding-dismiss">Dismiss</button>"#,
+            );
+        }
+        out.push_str("</div>");
+    }
+
     let _ = write!(
         out,
-        r#"<span class="eps-ob-brand">{}</span><div><h2 class="eps-ob-title">Getting started with epsilon</h2><p class="eps-ob-subtitle">Step {} of {} · {}</p></div></div>"#,
-        icons::BRAND_MARK,
-        (onboarding.stage_index + 1).min(onboarding.total_steps),
-        onboarding.total_steps,
-        escape_html(stage_headline(onboarding.stage))
-    );
-    out.push_str(r#"<div class="eps-ob-head-right">"#);
-    let _ = write!(
-        out,
-        r#"<span class="eps-chip eps-chip-accent eps-tabular">{}/{} complete</span>"#,
+        r#"<ol class="eps-ob-steps" aria-label="Setup progress, {} of {} complete">"#,
         onboarding.completed_steps, onboarding.total_steps
     );
-    if !in_modal && onboarding.stage != OnboardingStage::Stage0ConnectionHealth {
-        out.push_str(
-            r#"<button type="button" class="eps-btn eps-btn-xs eps-btn-ghost" data-action="onboarding-dismiss">Dismiss</button>"#,
-        );
-    }
-    out.push_str("</div></div>");
-
-    // 4-step progress checklist driven strictly by `onboarding.steps`
-    out.push_str(r#"<ol class="eps-ob-steps" aria-label="Onboarding steps">"#);
     for step in &onboarding.steps {
-        let (st_cls, badge_cls, badge_lbl) = match step.status {
-            OnboardingStepStatus::Done => ("is-done", "eps-chip-ok", "Done"),
-            OnboardingStepStatus::ActionNeeded => ("is-current", "eps-chip-warn", "Action needed"),
-            OnboardingStepStatus::Ready => ("is-ready", "eps-chip-accent", "Ready"),
-            OnboardingStepStatus::Locked => ("is-locked", "eps-chip-subtle", "Waiting"),
+        let (st_cls, status) = match step.status {
+            OnboardingStepStatus::Done => ("is-done", "Done"),
+            OnboardingStepStatus::ActionNeeded => ("is-current", "Action needed"),
+            OnboardingStepStatus::Ready => ("is-ready", "Ready"),
+            OnboardingStepStatus::Locked => ("is-locked", "Waiting"),
+        };
+        let current = if step.stage_index == onboarding.stage_index {
+            r#" aria-current="step""#
+        } else {
+            ""
+        };
+        let label = match step.action_id.as_str() {
+            "reconnect_daemon" => "Daemon",
+            "configure_provider" => "Provider",
+            "register_project" => "Project",
+            "launch_cos" => "Launch",
+            _ => &step.title,
         };
         let _ = write!(
             out,
-            r#"<li class="eps-ob-step {st_cls}" data-step-index="{}"><div class="eps-ob-step-top"><span class="eps-ob-step-num eps-tabular">{}</span><strong class="eps-ob-step-title">{}</strong><span class="eps-chip {badge_cls}">{badge_lbl}</span></div><p class="eps-ob-step-detail">{}</p></li>"#,
+            r#"<li class="eps-ob-step {st_cls}" data-step-index="{}"{current} title="{} · {status}"><span class="eps-ob-step-num eps-tabular" aria-hidden="true">"#,
             step.stage_index,
-            step.stage_index + 1,
-            escape_html(&step.title),
+            escape_html_attr(&step.title),
+        );
+        if step.status == OnboardingStepStatus::Done {
+            out.push_str(icons::CHECK);
+        } else {
+            let _ = write!(out, "{}", step.stage_index + 1);
+        }
+        let _ = write!(
+            out,
+            r#"</span><span>{}</span><span class="eps-sr-only">{status}. {}</span></li>"#,
+            escape_html(label),
             escape_html(&step.detail)
         );
     }
@@ -317,15 +333,6 @@ pub(crate) fn render_onboarding_panel(
     }
 
     out.push_str("</section>");
-}
-
-fn stage_headline(stage: OnboardingStage) -> &'static str {
-    match stage {
-        OnboardingStage::Stage0ConnectionHealth => "Daemon connection health",
-        OnboardingStage::Stage1ProviderSetup => "Configure a model provider",
-        OnboardingStage::Stage2FirstWorkspace => "Register your first workspace",
-        OnboardingStage::Stage3PairAndLaunch => "Pair mobile & launch Chief of Staff",
-    }
 }
 
 fn render_stage0_card(onboarding: &OnboardingView, out: &mut String) {
@@ -383,7 +390,7 @@ fn render_stage1_provider_card(
     let r = &onboarding.readiness;
     out.push_str(r#"<div class="eps-ob-card eps-ob-stage1">"#);
     out.push_str(
-        r#"<h3>Connect a model provider</h3><p class="eps-ob-card-desc">Save a Gemini or OpenAI API key to your local daemon (<code class="eps-inline-code">mode 0600</code>). Keys are sent over your local loopback daemon connection and never stored in browser storage or DOM.</p>"#,
+        r#"<h3>Connect a model provider</h3><p class="eps-ob-card-desc">Enter a Gemini or OpenAI key and choose a default model. Your local daemon saves the key in <code class="eps-inline-code">daemon.env</code> with owner-only access.</p>"#,
     );
 
     // Live readiness badges
@@ -458,11 +465,11 @@ fn render_stage1_provider_card(
     );
     let _ = write!(
         out,
-        r#"<label class="eps-field" for="eps-ob-{id_prefix}-gemini-key"><span>Gemini API Key <em class="eps-muted">(GEMINI_API_KEY)</em></span><input id="eps-ob-{id_prefix}-gemini-key" type="password" name="gemini_api_key" class="eps-input" value="" autocomplete="off" spellcheck="false" placeholder="AIza…" /></label>"#,
+        r#"<label class="eps-field" for="eps-ob-{id_prefix}-gemini-key"><span>Gemini API key <em class="eps-muted">(GEMINI_API_KEY)</em></span><input id="eps-ob-{id_prefix}-gemini-key" type="password" name="gemini_api_key" class="eps-input" value="" autocomplete="off" spellcheck="false" placeholder="AIza…" /></label>"#,
     );
     let _ = write!(
         out,
-        r#"<label class="eps-field" for="eps-ob-{id_prefix}-openai-key"><span>OpenAI API Key <em class="eps-muted">(OPENAI_API_KEY, optional)</em></span><input id="eps-ob-{id_prefix}-openai-key" type="password" name="openai_api_key" class="eps-input" value="" autocomplete="off" spellcheck="false" placeholder="sk-…" /></label>"#,
+        r#"<label class="eps-field" for="eps-ob-{id_prefix}-openai-key"><span>OpenAI API key <em class="eps-muted">(OPENAI_API_KEY)</em></span><input id="eps-ob-{id_prefix}-openai-key" type="password" name="openai_api_key" class="eps-input" value="" autocomplete="off" spellcheck="false" placeholder="sk-…" /></label>"#,
     );
 
     // Default model selector seeded from available_models + FALLBACK_MODELS + readiness.default_model
@@ -501,12 +508,12 @@ fn render_stage1_provider_card(
     let save_lbl = if r.reload_in_flight {
         "Verifying…"
     } else {
-        "Save & Verify"
+        "Save &amp; Verify"
     };
     let reload_lbl = if r.reload_in_flight {
         "Reloading…"
     } else {
-        "Reload daemon.env & Re-check"
+        "Reload daemon.env &amp; Re-check"
     };
     let _ = write!(
         out,
@@ -523,14 +530,22 @@ fn render_stage2_workspace_card(
 ) {
     out.push_str(r#"<div class="eps-ob-card eps-ob-stage2">"#);
     out.push_str(
-        r#"<h3>Register your first project</h3><p class="eps-ob-card-desc">Point epsilon at a local git repository to unlock isolated worktrees, multi-agent swarms, and artifact drawers.</p>"#,
+        r#"<h3>Register your first project</h3><p class="eps-ob-card-desc">Choose a local Git repository for your first swarm.</p>"#,
     );
     let id_prefix = if in_modal { "modal" } else { "inline" };
     render_register_project_form_inner(state, false, id_prefix, out);
 
-    if !onboarding.starter_actions.is_empty() {
-        out.push_str(r#"<div class="eps-ob-starters-wrap"><span class="eps-ob-starters-label">Or start right away</span><div class="eps-ob-starters">"#);
-        render_starter_action_buttons(&onboarding.starter_actions, out);
+    // The form already provides the primary register_project action.
+    let mut alternatives = onboarding
+        .starter_actions
+        .iter()
+        .filter(|action| action.id != "register_project")
+        .peekable();
+    if alternatives.peek().is_some() {
+        out.push_str(r#"<div class="eps-ob-starters-wrap"><span class="eps-ob-starters-label">Need help getting started?</span><div class="eps-ob-starters">"#);
+        for action in alternatives {
+            render_starter_action_buttons(std::slice::from_ref(action), out);
+        }
         out.push_str("</div></div>");
     }
     out.push_str("</div>");
@@ -543,7 +558,7 @@ fn render_stage3_pair_and_launch_card(
 ) {
     out.push_str(r#"<div class="eps-ob-card eps-ob-stage3">"#);
     out.push_str(
-        r#"<h3>Pair mobile &amp; launch Chief of Staff</h3><p class="eps-ob-card-desc">Your daemon and workspace are ready. Pair an iPhone or secondary device with a single-use <code class="eps-inline-code">epsilon-pair://v3#</code> QR code, or launch Chief of Staff now.</p>"#,
+        r#"<h3>Start working with epsilon</h3><p class="eps-ob-card-desc">Launch Chief of Staff to coordinate projects, or create a swarm for a specific task.</p>"#,
     );
 
     render_pairing_v3_section(&onboarding.pairing, onboarding.device_paired, out);
@@ -552,7 +567,7 @@ fn render_stage3_pair_and_launch_card(
     let _ = write!(
         out,
         r#"<button type="button" class="eps-btn eps-btn-primary" data-action="onboarding-launch-cos">{}<span>Launch Chief of Staff</span></button>"#,
-        icons::SPARKLE
+        icons::CHAT
     );
     out.push_str(
         r#"<button type="button" class="eps-btn eps-btn-ghost" data-action="open-modal" data-modal="new_swarm">New Swarm</button>"#,
@@ -667,7 +682,7 @@ pub(crate) fn render_pairing_v3_section(
         };
         let _ = write!(
             out,
-            r#"<div class="eps-pair-v3-idle"><p class="eps-muted">Generate a single-use, short-lived <code class="eps-inline-code">epsilon-pair://v3#</code> QR code to scan with Epsilon iOS or another trusted device.</p><button type="button" class="eps-btn eps-btn-secondary" data-action="onboarding-start-pair-v3"{busy_attr}>{gen_lbl}</button></div>"#
+            r#"<div class="eps-pair-v3-idle"><p class="eps-muted">To pair a trusted mobile device, generate a one-time QR code and scan it on that device.</p><button type="button" class="eps-btn eps-btn-secondary" data-action="onboarding-start-pair-v3"{busy_attr}>{gen_lbl}</button></div>"#
         );
     }
 
@@ -914,7 +929,7 @@ pub(crate) fn render_pair_mobile_v3_modal(
     let _ = write!(
         out,
         r#"<button type="button" class="eps-btn eps-btn-primary" data-action="onboarding-launch-cos">{}<span>Launch Chief of Staff</span></button>"#,
-        icons::SPARKLE
+        icons::CHAT
     );
     out.push_str(
         r#"<button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Done</button>"#,
@@ -932,6 +947,24 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn setup_progress_identifies_current_stage_and_escapes_details() {
+        let model = UiModel::new(SurfaceCapabilities::web(), 1_700_000_000_000);
+        let mut ob = model.onboarding_view();
+        let selected = ob.stage_index;
+        ob.steps[usize::from(selected)].detail = "<script>unsafe()</script>".to_owned();
+        for in_modal in [false, true] {
+            let mut panel = String::new();
+            render_onboarding_panel(model.state(), &ob, in_modal, &mut panel);
+            assert_eq!(panel.matches(r#"aria-current="step""#).count(), 1);
+            assert!(panel.contains(&format!(
+                r#"data-step-index="{selected}" aria-current="step""#
+            )));
+            assert!(panel.contains("&lt;script&gt;"));
+            assert!(!panel.contains("<script>"));
+        }
+    }
 
     #[test]
     fn stage0_offline_renders_recovery_card_and_never_all_clear() {

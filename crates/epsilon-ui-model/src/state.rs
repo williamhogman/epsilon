@@ -641,6 +641,7 @@ const SESSION_CACHE_CAPACITY: usize = 24;
 const MAX_CONCURRENT_PREFETCHES: usize = 2;
 /// Hard bound on Day-1 Chief-of-Staff prompts queued while `user_agent.init` is in flight.
 pub(crate) const MAX_PENDING_COS_PROMPTS: usize = 16;
+const OPENING_COS_HANDOFF: &str = "Opening Chief of Staff… Dismiss to cancel.";
 
 /// Cached per-session transcript state for `<16ms` instant Frame-0 warm switches (`NET-2`).
 #[derive(Debug, Clone)]
@@ -1059,6 +1060,14 @@ pub fn finalize_visible_tree_topology(rows: &mut [SwarmTreeRow]) {
     }
 }
 
+/// A Card brief is a prefill for the initialized Chief of Staff, never a queued prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CosHandoff {
+    source: Option<SessionId>,
+    req_seq: u64,
+    brief: String,
+}
+
 /// Pending RPC request category so responses automatically hydrate state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingRequest {
@@ -1088,7 +1097,7 @@ enum PendingRequest {
     },
     ProjectList,
     UserAgentStatus,
-    UserAgentInit,
+    UserAgentInit(Option<CosHandoff>),
     ModelsList,
     TaskList,
     TaskKill(TaskId),
@@ -1176,7 +1185,7 @@ impl PendingRequest {
             Self::BoardList { .. } => "board.list",
             Self::ProjectList => "project.list",
             Self::UserAgentStatus => "user_agent.status",
-            Self::UserAgentInit => "user_agent.init",
+            Self::UserAgentInit(_) => "user_agent.init",
             Self::ModelsList => "models.list",
             Self::TaskList => "task.list",
             Self::TaskKill(_) => "task.kill",
@@ -1218,7 +1227,7 @@ impl PendingRequest {
             Self::SessionCreate
             | Self::SwitchBranch { .. }
             | Self::SwarmCreate
-            | Self::UserAgentInit
+            | Self::UserAgentInit(_)
             | Self::TaskKill(_)
             | Self::InboxApprove { .. }
             | Self::InboxDeny { .. }
@@ -1674,6 +1683,49 @@ impl WebUiState {
             if let Some(evicted) = self.session_cache_order.pop_front() {
                 self.session_cache.remove(&evicted);
             }
+        }
+    }
+
+    fn begin_local_session_switch(&mut self) {
+        self.save_active_session_to_cache();
+        self.session_open_seq = self.session_open_seq.wrapping_add(1);
+        self.remote_session_view = None;
+        self.active_swarm_host_peer = None;
+        self.queued_prompts.clear();
+    }
+
+    fn open_local_session<T: WebTransport>(&mut self, sid: SessionId, transport: &mut T) {
+        self.begin_local_session_switch();
+        self.active_view = WebView::Transcript;
+        if let Some(cached_seq) = self.try_hydrate_from_cache(&sid) {
+            self.pending_session_title = None;
+            // Frame-0 cache hit: subscribe incrementally with explicit `Some(after_seq)`
+            // (including `Some(0)`) so events `1..N` emitted after caching are never dropped.
+            let scope = EventScope::Session(sid);
+            let after_seq = cached_seq.max(self.after_seq(&scope));
+            let _ = self.dispatch_action(
+                WebAction::Subscribe {
+                    scope,
+                    after_seq: Some(after_seq),
+                },
+                transport,
+            );
+        } else {
+            let provisional_title = self.provisional_title_for_session(&sid);
+            self.active_session_id = Some(sid.clone());
+            self.session_meta = None;
+            self.session_state = SessionState::Idle;
+            self.transcript.clear();
+            self.tree_entries.clear();
+            self.rendered_entry_ids.clear();
+            self.turn_artifacts.clear();
+            self.session_total_entries = 0;
+            self.has_older_entries = false;
+            self.oldest_entry_id = None;
+            self.pending_session_title = provisional_title;
+            self.session_loading = true;
+            self.bump_transcript_version();
+            let _ = self.dispatch_action(WebAction::OpenSession { session_id: sid }, transport);
         }
     }
 
@@ -2335,6 +2387,39 @@ impl WebUiState {
     }
 
     fn handle_ui_event_inner<T: WebTransport>(&mut self, event: UiEvent, transport: &mut T) {
+        // Retire the request on cancellation, including navigation away and back
+        // without opening another session. Late replies cannot revive the brief.
+        if matches!(
+            event,
+            UiEvent::DismissBanner
+                | UiEvent::OpenInbox
+                | UiEvent::OpenSession { .. }
+                | UiEvent::JumpToWorker { .. }
+                | UiEvent::CancelTurn
+                | UiEvent::SwitchView { .. }
+                | UiEvent::OpenSwarm { .. }
+                | UiEvent::ConnectionChanged {
+                    status: ConnectionStatus::Reconnecting { .. }
+                        | ConnectionStatus::Disconnected { .. }
+                }
+        ) {
+            let mut cancelled = false;
+            self.pending_requests.retain(|_, pending| {
+                if matches!(pending, PendingRequest::UserAgentInit(Some(_))) {
+                    cancelled = true;
+                    // An explicit Day-1 submission may share this initialization.
+                    *pending = PendingRequest::UserAgentInit(None);
+                    return !self.pending_cos_prompts.is_empty();
+                }
+                true
+            });
+            if cancelled && self.status_banner.as_deref() == Some(OPENING_COS_HANDOFF) {
+                self.clear_banner();
+            }
+            if cancelled && matches!(event, UiEvent::CancelTurn) {
+                return;
+            }
+        }
         match event {
             UiEvent::SwitchView { view } => match view {
                 WebView::Tree => {
@@ -2587,46 +2672,10 @@ impl WebUiState {
                 }
             }
             UiEvent::OpenUserAgent => {
-                self.save_active_session_to_cache();
-                self.session_open_seq = self.session_open_seq.wrapping_add(1);
-                self.remote_session_view = None;
-                self.active_swarm_host_peer = None;
-                self.queued_prompts.clear();
-                if let Some(ua) = self.user_agent.clone() {
-                    self.active_view = WebView::Transcript;
-                    if let Some(cached_seq) = self.try_hydrate_from_cache(&ua.session_id) {
-                        self.pending_session_title = None;
-                        let scope = EventScope::Session(ua.session_id);
-                        let after_seq = cached_seq.max(self.after_seq(&scope));
-                        let _ = self.dispatch_action(
-                            WebAction::Subscribe {
-                                scope,
-                                after_seq: Some(after_seq),
-                            },
-                            transport,
-                        );
-                    } else {
-                        self.active_session_id = Some(ua.session_id.clone());
-                        self.session_meta = None;
-                        self.session_state = SessionState::Idle;
-                        self.transcript.clear();
-                        self.tree_entries.clear();
-                        self.rendered_entry_ids.clear();
-                        self.turn_artifacts.clear();
-                        self.session_total_entries = 0;
-                        self.has_older_entries = false;
-                        self.oldest_entry_id = None;
-                        self.pending_session_title = Some("Chief of Staff".to_owned());
-                        self.session_loading = true;
-                        self.bump_transcript_version();
-                        let _ = self.dispatch_action(
-                            WebAction::OpenSession {
-                                session_id: ua.session_id,
-                            },
-                            transport,
-                        );
-                    }
+                if let Some(ua) = &self.user_agent {
+                    self.open_local_session(ua.session_id.clone(), transport);
                 } else {
+                    self.begin_local_session_switch();
                     self.pending_session_title = Some("Chief of Staff".to_owned());
                     self.session_loading = true;
                     let _ = self.dispatch_action(
@@ -3134,12 +3183,6 @@ impl WebUiState {
             }
             UiEvent::OpenSession { session_id } => {
                 let sid = SessionId::from(session_id);
-                self.save_active_session_to_cache();
-                self.session_open_seq = self.session_open_seq.wrapping_add(1);
-                self.remote_session_view = None;
-                self.active_swarm_host_peer = None;
-                self.active_view = WebView::Transcript;
-                self.queued_prompts.clear();
                 // Record last-visited session if this session belongs to a known local swarm.
                 if let Some(sw_key) = self
                     .swarm_rosters
@@ -3152,37 +3195,7 @@ impl WebUiState {
                     self.last_swarm_session
                         .insert(Self::swarm_key_storage_id(&sw_key), sid.clone());
                 }
-                if let Some(cached_seq) = self.try_hydrate_from_cache(&sid) {
-                    self.pending_session_title = None;
-                    // Frame-0 cache hit: subscribe incrementally with explicit `Some(after_seq)`
-                    // (including `Some(0)`) so events `1..N` emitted after caching are never dropped.
-                    let scope = EventScope::Session(sid);
-                    let after_seq = cached_seq.max(self.after_seq(&scope));
-                    let _ = self.dispatch_action(
-                        WebAction::Subscribe {
-                            scope,
-                            after_seq: Some(after_seq),
-                        },
-                        transport,
-                    );
-                } else {
-                    let provisional_title = self.provisional_title_for_session(&sid);
-                    self.active_session_id = Some(sid.clone());
-                    self.session_meta = None;
-                    self.session_state = SessionState::Idle;
-                    self.transcript.clear();
-                    self.tree_entries.clear();
-                    self.rendered_entry_ids.clear();
-                    self.turn_artifacts.clear();
-                    self.session_total_entries = 0;
-                    self.has_older_entries = false;
-                    self.oldest_entry_id = None;
-                    self.pending_session_title = provisional_title;
-                    self.session_loading = true;
-                    self.bump_transcript_version();
-                    let _ =
-                        self.dispatch_action(WebAction::OpenSession { session_id: sid }, transport);
-                }
+                self.open_local_session(sid, transport);
             }
             UiEvent::PrefetchSession {
                 session_id,
@@ -4116,13 +4129,13 @@ impl WebUiState {
                 };
                 self.save_active_session_to_cache();
                 self.session_open_seq = self.session_open_seq.wrapping_add(1);
-                self.composer_text = brief;
-                self.bump_composer_text_version();
                 self.remote_session_view = None;
                 self.active_swarm_host_peer = None;
-                self.active_view = WebView::Transcript;
                 if let Some(ua) = self.user_agent.clone() {
+                    self.active_view = WebView::Transcript;
                     self.active_session_id = Some(ua.session_id.clone());
+                    self.composer_text = brief;
+                    self.bump_composer_text_version();
                     self.pending_session_title = Some("Chief of Staff".to_owned());
                     self.session_loading = true;
                     let _ = self.dispatch_action(
@@ -4132,13 +4145,18 @@ impl WebUiState {
                         transport,
                     );
                 } else {
-                    self.pending_session_title = Some("Chief of Staff".to_owned());
-                    self.session_loading = true;
-                    let _ = self.dispatch_action(
-                        WebAction::UserAgentInit {
-                            server_id: "local".to_owned(),
-                            model: Some(self.model_config.clone()),
-                        },
+                    // Keep the Inbox visible and the source composer untouched.
+                    self.active_view = WebView::Inbox;
+                    let handoff = CosHandoff {
+                        source: self.active_session_id.clone(),
+                        req_seq: self.session_open_seq,
+                        brief,
+                    };
+                    self.set_info_banner(OPENING_COS_HANDOFF);
+                    let _ = self.request_user_agent_init(
+                        "local".to_owned(),
+                        Some(self.model_config.clone()),
+                        Some(handoff),
                         transport,
                     );
                 }
@@ -4513,18 +4531,7 @@ impl WebUiState {
                 transport.enqueue_request(req)?;
             }
             WebAction::UserAgentInit { server_id, model } => {
-                if self.has_in_flight_user_agent_init() {
-                    return Ok(());
-                }
-                let mut params = json!({ "server_id": server_id });
-                if let Some(m) = model
-                    && let Some(obj) = params.as_object_mut()
-                {
-                    obj.insert("model".to_owned(), json!(m));
-                }
-                let req =
-                    self.alloc_request("user_agent.init", params, PendingRequest::UserAgentInit);
-                transport.enqueue_request(req)?;
+                self.request_user_agent_init(server_id, model, None, transport)?;
             }
             WebAction::ListSwarms => {
                 let req = self.alloc_request("swarm.list", json!({}), PendingRequest::SwarmList);
@@ -6670,10 +6677,12 @@ impl WebUiState {
                             err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
                         }
                     }
-                    Some(PendingRequest::UserAgentInit) => {
+                    Some(PendingRequest::UserAgentInit(handoff)) => {
                         self.pending_cos_prompts.clear();
-                        self.session_loading = false;
-                        self.pending_session_title = None;
+                        if handoff.is_none() {
+                            self.session_loading = false;
+                            self.pending_session_title = None;
+                        }
                         err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
                     }
                     Some(
@@ -6955,8 +6964,30 @@ impl WebUiState {
                         self.apply_user_agent_payload(&val, false);
                         self.dirty_mask |= DIRTY_SIDEBAR;
                     }
-                    Some(PendingRequest::UserAgentInit) => {
-                        self.apply_user_agent_payload(&val, true);
+                    Some(PendingRequest::UserAgentInit(handoff)) => {
+                        let current = handoff.as_ref().is_none_or(|h| {
+                            h.req_seq == self.session_open_seq
+                                && h.source == self.active_session_id
+                                && self.active_view == WebView::Inbox
+                        });
+                        self.apply_user_agent_payload(&val, current);
+                        if let Some(handoff) = handoff
+                            && current
+                        {
+                            if self
+                                .active_session_id
+                                .as_ref()
+                                .is_some_and(|id| self.is_user_agent_session(id))
+                            {
+                                self.composer_text = handoff.brief;
+                                self.bump_composer_text_version();
+                                self.dirty_mask |= DIRTY_COMPOSER;
+                            } else {
+                                self.set_error_banner(
+                                    "Chief of Staff initialization returned no session.",
+                                );
+                            }
+                        }
                         self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER;
                     }
                     Some(PendingRequest::ModelsList) => {
@@ -7820,16 +7851,48 @@ impl WebUiState {
         true
     }
 
+    fn request_user_agent_init<T: WebTransport>(
+        &mut self,
+        server_id: String,
+        model: Option<ModelConfig>,
+        handoff: Option<CosHandoff>,
+        transport: &mut T,
+    ) -> Result<(), crate::transport::TransportError> {
+        if let Some(PendingRequest::UserAgentInit(previous)) = self
+            .pending_requests
+            .values_mut()
+            .find(|req| matches!(req, PendingRequest::UserAgentInit(_)))
+        {
+            *previous = handoff;
+            return Ok(());
+        }
+        let mut params = json!({ "server_id": server_id });
+        if let Some(m) = model
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("model".to_owned(), json!(m));
+        }
+        let req = self.alloc_request(
+            "user_agent.init",
+            params,
+            PendingRequest::UserAgentInit(handoff),
+        );
+        transport.enqueue_request(req)
+    }
+
     pub(crate) fn has_in_flight_user_agent_init(&self) -> bool {
         self.pending_requests
             .values()
-            .any(|req| matches!(req, PendingRequest::UserAgentInit))
+            .any(|req| matches!(req, PendingRequest::UserAgentInit(_)))
     }
 
     pub(crate) fn on_local_disconnect(&mut self) {
+        if self.status_banner.as_deref() == Some(OPENING_COS_HANDOFF) {
+            self.clear_banner();
+        }
         self.pending_cos_prompts.clear();
         self.pending_requests
-            .retain(|_, req| !matches!(req, PendingRequest::UserAgentInit));
+            .retain(|_, req| !matches!(req, PendingRequest::UserAgentInit(_)));
     }
 
     fn apply_models_list_payload(&mut self, val: &Value) {
@@ -11366,6 +11429,160 @@ mod state_engine_tests {
 
     use super::*;
     use crate::transport::QueueTransport;
+
+    #[test]
+    fn pinned_user_agent_and_session_open_share_cache_and_subscription() {
+        let sid = SessionId::from("ua-1");
+        let mut state = WebUiState::new();
+        state.user_agent = Some(UserAgentRecord {
+            session_id: sid.clone(),
+            placement: epsilon_proto::UserAgentPlacement::Pinned {
+                server_id: "home".to_owned(),
+            },
+            epoch: 1,
+            home_dir: "/work/ua".to_owned(),
+            model: ModelConfig::new(DEFAULT_MODEL_NAME),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+        for cached in [None, Some(0), Some(7)] {
+            let mut initial = state.clone();
+            if let Some(seq) = cached {
+                initial.hydrate_session(test_meta("ua-1", None), SessionState::Idle, vec![], seq);
+                initial.save_active_session_to_cache();
+            }
+            initial.hydrate_session(test_meta("source", None), SessionState::Idle, vec![], 0);
+            initial.transcript.push(WebTranscriptItem::UserMessage {
+                id: None,
+                text: "Source only".to_owned(),
+                mode: PromptMode::Normal,
+            });
+            let open = |event| {
+                let mut ui = initial.clone();
+                let mut transport = QueueTransport::default();
+                ui.handle_ui_event(event, &mut transport);
+                assert_eq!(ui.active_session_id.as_ref(), Some(&sid));
+                assert_eq!(ui.active_view, WebView::Transcript);
+                assert!(ui.transcript.is_empty());
+                assert_eq!(ui.session_loading, cached.is_none());
+                assert_eq!(
+                    ui.pending_session_title.as_deref(),
+                    cached.is_none().then_some("Chief of Staff")
+                );
+                assert_eq!(
+                    ui.session_meta.as_ref().map(|m| &m.session_id),
+                    cached.map(|_| &sid)
+                );
+                transport.drain_outgoing_requests()
+            };
+            let requests = open(UiEvent::OpenUserAgent);
+            assert_eq!(
+                requests,
+                open(UiEvent::OpenSession {
+                    session_id: "ua-1".to_owned()
+                })
+            );
+            assert_eq!(requests.len(), if cached.is_some() { 1 } else { 2 });
+            if cached.is_none() {
+                assert_eq!(requests[0].method, "session.open");
+                assert_eq!(requests[0].params["session_id"], "ua-1");
+            }
+            let sub = requests.last().unwrap();
+            assert_eq!(sub.method, "events.subscribe");
+            assert_eq!(sub.params["scope"], json!(EventScope::Session(sid.clone())));
+            assert_eq!(sub.params["after_seq"].as_u64(), cached);
+        }
+    }
+
+    #[test]
+    fn card_handoff_waits_for_matching_chief_of_staff_and_never_submits() {
+        let mut state = WebUiState::new();
+        state.hydrate_session(test_meta("source", None), SessionState::Idle, vec![], 0);
+        state.composer_text = "Source draft".to_owned();
+        let version = state.composer_text_version;
+        state.active_view = WebView::Inbox;
+        state.apply_inbox_list_payload(&json!({
+            "approvals": [],
+            "open_cards": [{
+                "card_id":"card-cos", "swarm_id":"self-host", "state":"open",
+                "from":"planner", "title":"Release",
+                "kind":{"card_kind":"question", "prompt":"Should we deploy?"}
+            }]
+        }));
+        let mut transport = QueueTransport::default();
+        state.handle_ui_event(
+            UiEvent::DiscussCardWithCos {
+                card_id: "card-cos".to_owned(),
+                is_approval: false,
+            },
+            &mut transport,
+        );
+        let requests = transport.drain_outgoing_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "user_agent.init");
+        let id = requests[0].id.clone();
+        let success = RpcResponse::ok(
+            id.clone(),
+            json!({
+                "user_agent": {
+                    "session_id":"ua-1", "placement":{"kind":"pinned","server_id":"local"},
+                    "model":{"model":"gemini-4-neon"}, "epoch":1, "home_dir":"/work/ua",
+                    "created_at_ms":1, "updated_at_ms":1
+                }
+            }),
+        );
+        let assert_preserved = |s: &WebUiState| {
+            assert_eq!(s.composer_text, "Source draft");
+            assert_eq!(s.composer_text_version, version);
+            assert!(s.pending_cos_prompts.is_empty());
+        };
+        assert_preserved(&state);
+        assert_eq!(state.active_view, WebView::Inbox);
+        for cancel in [
+            UiEvent::DismissBanner,
+            UiEvent::OpenSession {
+                session_id: "other".to_owned(),
+            },
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Disconnected {
+                    reason: "offline".to_owned(),
+                },
+            },
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Reconnecting { attempt: 1 },
+            },
+        ] {
+            let mut cancelled = state.clone();
+            cancelled.handle_ui_event(cancel, &mut transport);
+            let selected = cancelled.active_session_id.clone();
+            cancelled.apply_rpc_response(success.clone());
+            assert_preserved(&cancelled);
+            assert_eq!(cancelled.active_session_id, selected);
+        }
+        for reply in [
+            RpcResponse::err(
+                id.clone(),
+                RpcError::new(RpcError::INTERNAL_ERROR, "failed"),
+            ),
+            RpcResponse::ok(id.clone(), json!({"user_agent":null})),
+        ] {
+            let mut failed = state.clone();
+            failed.apply_rpc_response(reply);
+            failed.apply_rpc_response(success.clone());
+            assert_preserved(&failed);
+            assert_eq!(failed.active_view, WebView::Inbox);
+        }
+        state.apply_rpc_response(success);
+        assert_eq!(state.active_session_id, Some(SessionId::from("ua-1")));
+        assert!(state.composer_text.contains("Should we deploy?"));
+        assert_ne!(state.composer_text_version, version);
+        assert!(
+            state
+                .pending_followups
+                .iter()
+                .all(|action| !matches!(action, WebAction::SendPrompt { .. }))
+        );
+    }
 
     fn test_meta(id: &str, head: Option<&str>) -> SessionMeta {
         SessionMeta {

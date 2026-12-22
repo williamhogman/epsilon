@@ -1,6 +1,5 @@
 /* ============================================================================
    On-Demand Engineering Diagnostics Drawer ([D72])
-   Unified Warm Paper Light Mode & Deep Obsidian Dark Mode semantic tokens.
    ============================================================================ */
 
 /* WUI-P0-01: Render Diagnostics backdrop & drawer immediately at opacity: 1
@@ -19,6 +18,8 @@
 .eps-diag-drawer {
   width: min(620px, 100vw);
   height: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   background: var(--bg-surface);
   border-left: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-lg);
@@ -40,7 +41,7 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px 12px;
-  padding: 14px 20px;
+  padding: max(16px, env(safe-area-inset-top)) 24px 16px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -57,9 +58,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: var(--radius-xs);
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
   background: var(--accent-soft);
   color: var(--accent);
   flex-shrink: 0;
@@ -67,9 +68,9 @@
 
 .eps-diag-title {
   margin: 0;
-  font-size: 15px;
+  font-size: 19px;
   font-weight: 600;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.025em;
   color: var(--text-primary);
 }
 
@@ -103,7 +104,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
@@ -120,7 +121,9 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
+  margin-left: auto;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .eps-diag-btn {
@@ -128,11 +131,11 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
+  height: 34px;
   padding: 0 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
+  background: var(--bg-surface);
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-size: 12px;
@@ -170,8 +173,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
   padding: 0;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
@@ -194,37 +197,38 @@
 .eps-diag-body {
   flex: 1;
   overflow-y: auto;
-  padding: 16px 20px 28px;
+  padding: 0 24px max(24px, env(safe-area-inset-bottom));
+  min-height: 0;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
-  gap: 14px;
 }
 
 .eps-diag-card {
-  background: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  padding: 14px 16px;
-  box-shadow: var(--shadow-sm);
+  padding-block: 20px;
+  min-width: 0;
+  flex: none;
+}
+
+.eps-diag-card + .eps-diag-card {
+  border-top: 1px solid var(--border-subtle);
 }
 
 .eps-diag-card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-bottom: 12px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--border-subtle);
 }
 
 .eps-diag-card-title {
   margin: 0;
-  font-size: 11.5px;
+  font-size: 15px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--text-secondary);
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
 }
 
 .eps-diag-card-meta {
@@ -236,15 +240,15 @@
 .eps-diag-kv {
   display: grid;
   grid-template-columns: minmax(136px, 0.9fr) minmax(0, 1.7fr);
-  gap: 8px 14px;
+  gap: 10px 16px;
   margin: 0;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.45;
   align-items: start;
 }
 
 .eps-diag-kv dt {
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-weight: 500;
 }
 
@@ -279,7 +283,7 @@
   display: inline-block;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
+  font-size: 12px;
   padding: 1px 6px;
   border-radius: var(--radius-xs);
   background: var(--bg-code);
@@ -298,7 +302,7 @@
 }
 
 .eps-diag-meta {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
@@ -445,7 +449,7 @@
   gap: 6px;
   padding: 10px 12px;
   border-radius: var(--radius-sm);
-  background: var(--bg-surface);
+  background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
 }
 
@@ -463,7 +467,7 @@
   flex-wrap: wrap;
   gap: 6px;
   padding-left: 15px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--status-error-text, var(--status-error));
 }
 
@@ -491,7 +495,7 @@
   flex-wrap: wrap;
   gap: 6px 10px;
   padding-left: 15px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .eps-diag-peer-endpoints {
@@ -592,6 +596,7 @@
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
   font-size: 12.5px;
 }
 
@@ -617,7 +622,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  flex-wrap: wrap;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 
@@ -678,7 +684,7 @@
 }
 
 .eps-diag-node-spend-summary {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--text-muted);
   cursor: pointer;
@@ -707,7 +713,7 @@
   padding: 5px 8px;
   border-radius: var(--radius-xs);
   background: var(--bg-subtle);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .eps-diag-node-spend-peer {
@@ -733,10 +739,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
+  line-height: 1.5;
   font-size: 12.5px;
   color: var(--text-secondary);
 }
@@ -747,7 +750,7 @@
   gap: 5px;
   padding: 9px 11px;
   border-radius: var(--radius-sm);
-  background: var(--bg-surface);
+  background: var(--status-error-soft);
   border: 1px solid var(--border-subtle);
   border-left: 2px solid var(--status-error);
 }
@@ -808,15 +811,15 @@
   }
 
   .eps-diag-header {
-    padding: 12px 14px;
+    padding: max(12px, env(safe-area-inset-top)) 14px 12px;
   }
 
   .eps-diag-body {
-    padding: 12px 14px max(24px, env(safe-area-inset-bottom));
+    padding-inline: 14px;
   }
 
   .eps-diag-card {
-    padding: 12px 13px;
+    padding-block: 16px;
   }
 
   .eps-diag-peer-details {
@@ -837,16 +840,42 @@
 
   .eps-diag-kv dt {
     margin-top: 6px;
-    font-size: 11.5px;
+    font-size: 12px;
   }
 
   .eps-diag-kv dt:first-child {
     margin-top: 0;
   }
 
+  .eps-diag-header {
+    position: relative;
+    padding-right: 14px;
+    gap: 8px;
+  }
+
+  .eps-diag-title-group {
+    padding-right: 44px;
+    min-height: 40px;
+  }
+
+  .eps-diag-title-icon {
+    display: none;
+  }
+
   .eps-diag-actions {
     width: 100%;
-    justify-content: flex-end;
+  }
+
+  .eps-diag-btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .eps-diag-icon-btn {
+    position: absolute;
+    top: max(12px, env(safe-area-inset-top));
+    right: 12px;
+    width: 40px;
   }
 }
 
