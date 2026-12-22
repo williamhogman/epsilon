@@ -937,13 +937,18 @@ impl DaemonState {
             loop {
                 let ctrl = record.control();
                 if ctrl.is_cancel_requested() {
+                    let is_drain_cancel = ctrl.is_drain_interrupt_requested();
                     let reason = record
                         .dispatch
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .pending_cancel_reason
                         .take();
-                    let _ = agent.cancel(reason).await;
+                    if is_drain_cancel {
+                        agent.cancel_for_drain_without_entry().await;
+                    } else {
+                        let _ = agent.cancel(reason).await;
+                    }
                     if let Ok(ref mut summary) = result {
                         summary.cancelled = true;
                         summary.final_state = agent.state();
@@ -2627,6 +2632,9 @@ pub(super) fn merge_turn_summaries(base: &mut TurnRunSummary, extra: TurnRunSumm
         .unpersisted_usage
         .saturating_add(extra.unpersisted_usage);
     base.final_state = extra.final_state;
+    if extra.drain_interrupt_phase.is_some() {
+        base.drain_interrupt_phase = extra.drain_interrupt_phase;
+    }
 }
 
 struct PostTurnTelemetrySnapshot {
