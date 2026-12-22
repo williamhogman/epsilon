@@ -2279,34 +2279,54 @@ pub fn truncate_command_summary(cmd: &str, max_chars: usize) -> String {
     format!("{prefix}... ({} bytes total)", cmd.len())
 }
 
-fn format_task_exit_notice(task: &TaskInfo) -> (String, BTreeMap<String, String>) {
-    let command_summary =
-        truncate_command_summary(&task.command, DEFAULT_COMMAND_SUMMARY_MAX_CHARS);
-    let mut metadata = BTreeMap::new();
-    metadata.insert("task_id".to_owned(), task.id.as_str().to_owned());
-    metadata.insert("command".to_owned(), command_summary.clone());
-    if let Some(log_path) = &task.log_path {
-        metadata.insert("log_path".to_owned(), log_path.clone());
-    }
-    let body = if task.state == TaskState::Killed {
-        metadata.insert("task_state".to_owned(), "killed".to_owned());
-        metadata.insert("cancelled_externally".to_owned(), "true".to_owned());
+/// Format a single background task completion result line, pairing `task.id` with exact
+/// `finished_at_ms=<ms>` when supplied (and omitting `finished_at_ms` when `None`).
+pub fn format_task_exit_line(task: &TaskInfo, command_summary: &str) -> String {
+    let finished_part = match task.finished_at_ms {
+        Some(ms) => format!(" finished_at_ms={ms}"),
+        None => String::new(),
+    };
+    if task.state == TaskState::Killed {
         format!(
-            "Background task {} (`{}`) was cancelled externally (state {:?}). Log: {}",
+            "Background task {}{} (`{}`) was cancelled externally (state {:?}). Log: {}",
             task.id,
+            finished_part,
             command_summary,
             task.state,
             task.log_path.as_deref().unwrap_or("none")
         )
     } else {
         format!(
-            "Background task {} (`{}`) finished with state {:?}. Log: {}",
+            "Background task {}{} (`{}`) finished with state {:?}. Log: {}",
             task.id,
+            finished_part,
             command_summary,
             task.state,
             task.log_path.as_deref().unwrap_or("none")
         )
-    };
+    }
+}
+
+fn format_task_exit_notice(task: &TaskInfo) -> (String, BTreeMap<String, String>) {
+    let command_summary =
+        truncate_command_summary(&task.command, DEFAULT_COMMAND_SUMMARY_MAX_CHARS);
+    let mut metadata = BTreeMap::new();
+    metadata.insert("task_id".to_owned(), task.id.as_str().to_owned());
+    metadata.insert("command".to_owned(), command_summary.clone());
+    if let Some(finished_at_ms) = task.finished_at_ms {
+        metadata.insert("finished_at_ms".to_owned(), finished_at_ms.to_string());
+    }
+    if let Some(log_path) = &task.log_path {
+        metadata.insert("log_path".to_owned(), log_path.clone());
+    }
+    if task.state == TaskState::Killed {
+        metadata.insert("task_state".to_owned(), "killed".to_owned());
+        metadata.insert("cancelled_externally".to_owned(), "true".to_owned());
+    }
+    let line = format_task_exit_line(task, &command_summary);
+    let body = format!(
+        "Queued task completion result (only this task ID, not other running tasks):\n{line}"
+    );
     (body, metadata)
 }
 
@@ -3769,9 +3789,60 @@ mod tests {
                 );
                 assert!(meta_cmd.ends_with(&format!("... ({} bytes total)", big_cmd.len())));
                 assert!(!meta_cmd.contains('\n'));
+                assert_eq!(
+                    metadata.get("finished_at_ms").map(String::as_str),
+                    Some("20")
+                );
+                assert!(body.contains("task-big finished_at_ms=20"));
             }
             other => panic!("expected SystemNotice, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn format_task_exit_notice_preserves_identity_and_optional_finished_at_ms() {
+        let exited = TaskInfo {
+            id: epsilon_proto::TaskId::from("task-ok"),
+            session_id: SessionId::from("sess-fmt"),
+            command: "echo ok".to_owned(),
+            cwd: "/repo".to_owned(),
+            state: TaskState::Exited { exit_code: 0 },
+            started_at_ms: 100,
+            finished_at_ms: Some(1_735_000_000_456),
+            log_path: Some("/logs/ok.log".to_owned()),
+        };
+        let (body, meta) = format_task_exit_notice(&exited);
+        assert!(body.contains("Queued task completion result"));
+        assert!(body.contains("not other running tasks"));
+        assert!(body.contains("Background task task-ok finished_at_ms=1735000000456"));
+        assert_eq!(
+            meta.get("finished_at_ms").map(String::as_str),
+            Some("1735000000456")
+        );
+
+        let killed_no_ts = TaskInfo {
+            id: epsilon_proto::TaskId::from("task-kill-nots"),
+            session_id: SessionId::from("sess-fmt"),
+            command: "sleep 10".to_owned(),
+            cwd: "/repo".to_owned(),
+            state: TaskState::Killed,
+            started_at_ms: 100,
+            finished_at_ms: None,
+            log_path: None,
+        };
+        let (killed_body, killed_meta) = format_task_exit_notice(&killed_no_ts);
+        assert!(killed_body.contains("Queued task completion result"));
+        assert!(killed_body.contains("cancelled externally"));
+        assert!(!killed_body.contains("finished_at_ms"));
+        assert!(!killed_meta.contains_key("finished_at_ms"));
+        assert_eq!(
+            killed_meta.get("cancelled_externally").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            killed_meta.get("task_state").map(String::as_str),
+            Some("killed")
+        );
     }
 
     #[test]
