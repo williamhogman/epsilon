@@ -17,14 +17,16 @@ use epsilon_core::reflection::{
     DEFAULT_CALIBRATION_MIN_SAMPLES, DEFAULT_DEFECT_COOLDOWN_MS, DEFAULT_SYNTHESIS_CRON_EXPR,
     DefectSuppressionReason, ReflectionBoardEvent, SCHEDULE_FIRED_SYNTHESIS_TARGET,
     SubscriptionDeliveryCursor, SubscriptionMatchOutcome, SynthesisGateDecision,
-    calibrate_telemetry, check_defect_suppression, deduplicate_sessions_latest,
-    evaluate_synthesis_gate, inherit_child_session_provenance, is_active_provenance,
-    is_synthesis_trigger_id, match_and_advance_subscription, normalize_defect_key,
-    post_watermark_session_deltas, synthesis_schedule_trigger_id, verify_reflection_outcomes,
+    add_unpersisted_usage_to_metrics, calibrate_telemetry, check_defect_suppression,
+    deduplicate_sessions_latest, evaluate_synthesis_gate, extract_persisted_session_usage,
+    inherit_child_session_provenance, is_active_provenance, is_synthesis_trigger_id,
+    match_and_advance_subscription, normalize_defect_key, post_watermark_session_deltas,
+    session_metrics_usage, synthesis_schedule_trigger_id, unpersisted_usage_baseline_from_snapshot,
+    verify_reflection_outcomes,
 };
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, CoreError, CoreResult, DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO,
-    DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE, DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE,
+    DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE, DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE, SessionTree,
     build_synthesis_digest, extract_session_metrics_with_context, normalize_posix_path,
     should_reflect, validate_project_slug,
 };
@@ -34,7 +36,7 @@ use epsilon_proto::{
     DEFAULT_TELEMETRY_QUERY_LIMIT, DirenvMode, MAX_TELEMETRY_QUERY_LIMIT, ModelConfig, ProjectSlug,
     ReflectionFinding, ReflectionPolicy, ReflectionRecord, ReflectionStatus, ReflectionTarget,
     RpcError, ScheduleId, ScheduleKind, SessionEntry, SessionId, SessionMeta, SessionMetrics,
-    SessionOutcome, SwarmId,
+    SessionOutcome, SwarmId, TokenUsage,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -106,6 +108,12 @@ pub(crate) struct ReflectionSessionTracker {
     provenance: CausalProvenanceRegistry,
     subscription_cursors: BTreeMap<String, SubscriptionDeliveryCursor>,
     board_lamport_ts: u64,
+    /// Latest persisted `SessionMetrics` token totals hydrated ONCE at daemon startup from
+    /// `telemetry/sessions.jsonl` for sessions not yet loaded into a turn in this process.
+    hydrated_latest_usage: BTreeMap<SessionId, TokenUsage>,
+    /// Cumulative unpersisted failed/retried model-attempt token usage per session (hydrated
+    /// baseline delta + in-process failed/retried attempts).
+    unpersisted_usage: BTreeMap<SessionId, TokenUsage>,
 }
 
 impl ReflectionSessionTracker {
@@ -352,6 +360,60 @@ impl ReflectionSessionTracker {
     pub(crate) fn next_board_lamport_ts(&mut self) -> u64 {
         self.board_lamport_ts = self.board_lamport_ts.saturating_add(1);
         self.board_lamport_ts
+    }
+
+    /// Hydrate per-session latest persisted telemetry token totals ONCE at daemon startup from
+    /// `sessions.jsonl` so reloaded sessions preserve prior unpersisted failed-turn usage across
+    /// restarts without O(history) per-turn scans (`[D79]`).
+    pub(crate) fn hydrate_session_usage_baselines(&mut self, sessions: &[SessionMetrics]) {
+        for latest in deduplicate_sessions_latest(sessions) {
+            let usage = session_metrics_usage(&latest);
+            if usage != TokenUsage::default() {
+                self.hydrated_latest_usage.insert(latest.session_id, usage);
+            }
+        }
+    }
+
+    pub(crate) fn has_pending_usage_baseline(&self, session_id: &SessionId) -> bool {
+        self.hydrated_latest_usage.contains_key(session_id)
+    }
+
+    /// Resolve a session's hydrated baseline delta ONCE against its persisted transcript usage
+    /// before the first turn mutates `session.jsonl`.
+    pub(crate) fn resolve_unpersisted_usage_baseline(
+        &mut self,
+        session_id: &SessionId,
+        persisted_usage: TokenUsage,
+    ) {
+        let Some(latest_snapshot_usage) = self.hydrated_latest_usage.remove(session_id) else {
+            return;
+        };
+        let baseline =
+            unpersisted_usage_baseline_from_snapshot(latest_snapshot_usage, persisted_usage);
+        self.add_unpersisted_usage(session_id, baseline);
+    }
+
+    pub(crate) fn add_unpersisted_usage(&mut self, session_id: &SessionId, delta: TokenUsage) {
+        if delta == TokenUsage::default()
+            || self
+                .provenance
+                .get(session_id)
+                .is_some_and(|p| p.no_recurse_inherited)
+        {
+            return;
+        }
+        let current = self
+            .unpersisted_usage
+            .entry(session_id.clone())
+            .or_default();
+        *current = current.saturating_add(delta);
+    }
+
+    pub(crate) fn unpersisted_usage_for(&self, session_id: &SessionId) -> TokenUsage {
+        self.unpersisted_usage
+            .get(session_id)
+            .copied()
+            .unwrap_or_default()
     }
 }
 
@@ -607,8 +669,27 @@ impl DaemonState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .hydrate_runtime_state(provenance, cursors, max_lamport_ts);
 
-        // 2. Hydrate per-session reflection watermarks from `reflections.jsonl` + `sessions.jsonl`
+        // 2. Read `sessions.jsonl` ONCE at daemon startup to hydrate per-session unpersisted
+        //    failed-turn usage baselines (O(1) per turn thereafter) AND reflection watermarks
         //    (PR-02 lossless compatibility with pre-ADR-0021 telemetry).
+        let sessions_path = self.telemetry_sessions_path();
+        let sessions = match read_private_jsonl_lines::<SessionMetrics>(&dir, &sessions_path) {
+            Ok(rows) => rows,
+            Err(err) => {
+                warn!(
+                    "failed to read session telemetry '{}' during reflection hydration (continuing with empty session baselines): {err}",
+                    sessions_path.display()
+                );
+                Vec::new()
+            }
+        };
+        if !sessions.is_empty() {
+            self.reflection_tracker()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .hydrate_session_usage_baselines(&sessions);
+        }
+
         let reflections_path = self.telemetry_reflections_path();
         let reflections = match read_private_jsonl_lines::<ReflectionRecord>(
             &dir,
@@ -627,18 +708,6 @@ impl DaemonState {
             return;
         }
 
-        let sessions_path = self.telemetry_sessions_path();
-        let sessions = match read_private_jsonl_lines::<SessionMetrics>(&dir, &sessions_path) {
-            Ok(rows) => rows,
-            Err(err) => {
-                warn!(
-                    "failed to read session telemetry '{}' during reflection hydration (hydrating spawn counts only): {err}",
-                    sessions_path.display()
-                );
-                Vec::new()
-            }
-        };
-
         let hydrated = self.hydrate_reflection_tracker_entries(&reflections, &sessions);
         if hydrated > 0 {
             info!(
@@ -646,6 +715,59 @@ impl DaemonState {
                 reflections_path.display()
             );
         }
+    }
+
+    /// Lazily resolve a reloaded session's hydrated pre-restart unpersisted usage baseline ONCE
+    /// before its first turn mutates `tree` (`[D79]`).
+    ///
+    /// Fast path (`!has_pending_usage_baseline`): O(log N) leaf-lock check with zero tree scan and
+    /// zero disk I/O.
+    pub(crate) fn ensure_session_unpersisted_usage_baseline(
+        &self,
+        session_id: &SessionId,
+        tree: &SessionTree,
+    ) {
+        let has_pending = self
+            .reflection_tracker()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .has_pending_usage_baseline(session_id);
+        if !has_pending {
+            return;
+        }
+        let entries: Vec<SessionEntry> = tree
+            .entry_ids()
+            .iter()
+            .filter_map(|id| tree.get(id).cloned())
+            .collect();
+        let persisted_usage = extract_persisted_session_usage(&entries);
+        self.reflection_tracker()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .resolve_unpersisted_usage_baseline(session_id, persisted_usage);
+    }
+
+    /// Accumulate unpersisted failed/retried model-attempt token usage for `session_id` (`[D79]`).
+    pub(crate) fn record_session_unpersisted_usage(
+        &self,
+        session_id: &SessionId,
+        delta: TokenUsage,
+    ) {
+        if delta == TokenUsage::default() {
+            return;
+        }
+        self.reflection_tracker()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .add_unpersisted_usage(session_id, delta);
+    }
+
+    /// Snapshot cumulative unpersisted failed/retried token usage for `session_id` (`[D79]`).
+    pub(crate) fn session_unpersisted_usage(&self, session_id: &SessionId) -> TokenUsage {
+        self.reflection_tracker()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unpersisted_usage_for(session_id)
     }
 
     /// Resolve daemon-enforced [`CausalProvenance`] for a session from the server-side registry
@@ -900,6 +1022,7 @@ impl DaemonState {
         self: &Arc<Self>,
         meta: SessionMeta,
         entries: Vec<SessionEntry>,
+        unpersisted_usage: TokenUsage,
         source_session_path: String,
         outcome: SessionOutcome,
         recorded_at_ms: u64,
@@ -917,7 +1040,7 @@ impl DaemonState {
         }
 
         let (project_slug, policy) = self.resolve_session_project_and_policy(&meta).await;
-        let metrics = extract_session_metrics_with_context(
+        let transcript_metrics = extract_session_metrics_with_context(
             &meta,
             &entries,
             project_slug.clone(),
@@ -925,6 +1048,7 @@ impl DaemonState {
             recorded_at_ms,
             wall_ms,
         );
+        let metrics = add_unpersisted_usage_to_metrics(transcript_metrics, unpersisted_usage);
 
         // Append zero-token SessionMetrics to `<home>/telemetry/sessions.jsonl` (PR-02 preserved;
         // never fail user turn).
@@ -4051,5 +4175,79 @@ mod tests {
         assert!(merged.no_recurse_inherited);
         assert_eq!(merged.structural_chain, vec![hop_a, hop_b, hop_c]);
         assert_eq!(merged.bubble_hops, 5);
+    }
+
+    #[test]
+    fn tracker_hydrates_and_resolves_unpersisted_usage_baseline_once() {
+        let sid = SessionId::from("sess-p14-hydrate");
+        let legacy_sid = SessionId::from("sess-p14-legacy");
+        let mut s1 = sample_metrics("sess-p14-hydrate", 0, 0, SessionOutcome::Completed);
+        s1.recorded_at_ms = 1000;
+        s1.prompt_tokens = 15;
+        s1.cached_tokens = 5;
+        s1.output_tokens = 5;
+        s1.total_tokens = 20;
+        let mut s2 = sample_metrics("sess-p14-hydrate", 0, 0, SessionOutcome::Error);
+        s2.recorded_at_ms = 2000;
+        s2.prompt_tokens = 36;
+        s2.cached_tokens = 12;
+        s2.output_tokens = 5;
+        s2.total_tokens = 41;
+        let mut s_legacy = sample_metrics("sess-p14-legacy", 0, 0, SessionOutcome::Completed);
+        s_legacy.recorded_at_ms = 1500;
+        s_legacy.prompt_tokens = 10;
+        s_legacy.cached_tokens = 0;
+        s_legacy.output_tokens = 5;
+        s_legacy.total_tokens = 15;
+
+        let mut tracker = ReflectionSessionTracker::default();
+        tracker.hydrate_session_usage_baselines(&[s1, s2, s_legacy]);
+        assert!(tracker.has_pending_usage_baseline(&sid));
+        assert!(tracker.has_pending_usage_baseline(&legacy_sid));
+
+        // Resolve once against persisted transcript (20 tokens): yields exact 21-token baseline
+        // and clears pending flag so subsequent turns are O(1) no-ops.
+        tracker.resolve_unpersisted_usage_baseline(
+            &sid,
+            TokenUsage {
+                prompt_tokens: 15,
+                cached_tokens: 5,
+                thought_tokens: 0,
+                output_tokens: 5,
+                total_tokens: 20,
+            },
+        );
+        assert!(!tracker.has_pending_usage_baseline(&sid));
+        assert_eq!(
+            tracker.unpersisted_usage_for(&sid),
+            TokenUsage {
+                prompt_tokens: 21,
+                cached_tokens: 7,
+                thought_tokens: 0,
+                output_tokens: 0,
+                total_tokens: 21,
+            }
+        );
+
+        // Second resolve call is a strict no-op (never double-counts baseline).
+        tracker.resolve_unpersisted_usage_baseline(&sid, TokenUsage::default());
+        assert_eq!(tracker.unpersisted_usage_for(&sid).total_tokens, 21);
+
+        // Legacy session whose transcript matches/exceeds snapshot resolves cleanly to 0 without underflow.
+        tracker.resolve_unpersisted_usage_baseline(
+            &legacy_sid,
+            TokenUsage {
+                prompt_tokens: 20,
+                cached_tokens: 0,
+                thought_tokens: 0,
+                output_tokens: 10,
+                total_tokens: 30,
+            },
+        );
+        assert!(!tracker.has_pending_usage_baseline(&legacy_sid));
+        assert_eq!(
+            tracker.unpersisted_usage_for(&legacy_sid),
+            TokenUsage::default()
+        );
     }
 }

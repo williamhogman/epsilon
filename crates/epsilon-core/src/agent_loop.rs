@@ -380,6 +380,15 @@ impl AgentControlHandle {
     }
 }
 
+/// Normalize a single model attempt's `TokenUsage` so `total_tokens` applies the same effective
+/// `total_tokens.max(prompt_tokens + output_tokens)` fallback used by persisted session metrics.
+fn normalize_attempt_usage_total(mut u: TokenUsage) -> TokenUsage {
+    u.total_tokens = u
+        .total_tokens
+        .max(u.prompt_tokens.saturating_add(u.output_tokens));
+    u
+}
+
 /// Summary returned after an `AgentLoop` run cycle settles.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnRunSummary {
@@ -388,6 +397,11 @@ pub struct TurnRunSummary {
     pub tool_calls_skipped: usize,
     pub cancelled: bool,
     pub total_usage: TokenUsage,
+    /// Cumulative token usage from model attempts in this run that did NOT persist an
+    /// `EntryKind::AssistantTurn` to `session.jsonl` (e.g., stream errors, blocked/malformed
+    /// terminal outcomes, or failed attempts prior to a transient retry). Strictly excludes
+    /// persisted `AssistantTurn` attempts so telemetry never double-counts them.
+    pub unpersisted_usage: TokenUsage,
     pub final_state: SessionState,
     /// Set when the turn was interrupted by `DrainController` Phase-1 early eviction or Phase-2
     /// interrupt (`#7 §4.2`, `F2-C8` Trace D) without appending `EntryKind::Cancelled`.
@@ -1169,6 +1183,9 @@ impl AgentLoop {
                     Err(err) => {
                         if let Some(u) = usage {
                             summary.total_usage = summary.total_usage.saturating_add(u);
+                            summary.unpersisted_usage = summary
+                                .unpersisted_usage
+                                .saturating_add(normalize_attempt_usage_total(u));
                         }
                         return Err(err);
                     }
@@ -1238,18 +1255,33 @@ impl AgentLoop {
             // non-empty Text or ToolCall part was received (preventing empty or thought-only
             // partial turns from corrupting the JSONL session tree).
             if has_visible_output || !steered_mid_stream {
-                let turn_entry = self
+                let turn_entry = match self
                     .append_entry(EntryKind::AssistantTurn {
                         parts,
                         usage,
                         finish_reason,
                     })
-                    .await?;
+                    .await
+                {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        if let Some(u) = usage {
+                            summary.unpersisted_usage = summary
+                                .unpersisted_usage
+                                .saturating_add(normalize_attempt_usage_total(u));
+                        }
+                        return Err(err);
+                    }
+                };
                 self.emit(DaemonEvent::TurnCompleted {
                     session_id: self.session_id.clone(),
                     entry_id: turn_entry.id,
                     usage,
                 });
+            } else if let Some(u) = usage {
+                summary.unpersisted_usage = summary
+                    .unpersisted_usage
+                    .saturating_add(normalize_attempt_usage_total(u));
             }
 
             // 2. Tool execution phase (if any tool calls were emitted).
@@ -4637,6 +4669,11 @@ mod tests {
         assert_eq!(summary.model_turns, 1);
         assert_eq!(summary.tool_calls_executed, 1);
         assert_eq!(summary.total_usage, u1.saturating_add(u_partial));
+        assert_eq!(
+            summary.unpersisted_usage,
+            normalize_attempt_usage_total(u_partial),
+            "only the failed unpersisted attempt's usage may be counted in unpersisted_usage"
+        );
         assert_eq!(summary.final_state, SessionState::Idle);
         assert_eq!(run_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
@@ -4648,6 +4685,11 @@ mod tests {
         assert_eq!(
             summary.total_usage,
             u1.saturating_add(u_partial).saturating_add(u2)
+        );
+        assert_eq!(
+            summary.unpersisted_usage,
+            normalize_attempt_usage_total(u_partial),
+            "persisted retry attempt u2 must NOT be added to unpersisted_usage"
         );
         assert_eq!(summary.final_state, SessionState::Idle);
         assert_eq!(
