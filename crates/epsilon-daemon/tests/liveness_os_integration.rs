@@ -169,15 +169,28 @@ mod linux_os_tests {
         );
     }
 
+    // A runner can lower RLIMIT_NOFILE after opening sockets. Cover both the
+    // current limit and any higher inherited descriptors. Scan before forking.
+    fn wait_fixture_fd_limit() -> Option<i32> {
+        // SAFETY: sysconf only queries the process's current descriptor limit.
+        let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+        let mut limit = i32::try_from(open_max).ok().filter(|n| *n >= 3)?;
+        for entry in std::fs::read_dir("/proc/self/fd").ok()? {
+            let fd = entry.ok()?.file_name().to_str()?.parse::<i32>().ok()?;
+            limit = limit.max(fd.checked_add(1)?);
+        }
+        Some(limit)
+    }
+
     // Runner sockets must not become evidence of an external wait. Mark inherited
     // descriptors close-on-exec so Rust's spawn error channel works until exec and
     // the sampler can never observe an intermediate wrapper with the wrong sockets.
     fn isolated_wait_command(program: &str) -> Command {
         let mut command = Command::new(program);
+        let fallback_limit = wait_fixture_fd_limit();
         // SAFETY: the post-fork callback only makes direct syscalls and captures
         // errno. It allocates nothing and changes only the child's descriptor table.
         unsafe {
-            let open_max = libc::sysconf(libc::_SC_OPEN_MAX);
             command.pre_exec(move || {
                 if libc::syscall(
                     libc::SYS_close_range,
@@ -189,11 +202,8 @@ mod linux_os_tests {
                     return Ok(());
                 }
                 // Older kernels or sandbox policies may not support close_range.
-                // Fail spawn on any error except an unused descriptor slot.
-                let limit = i32::try_from(open_max)
-                    .ok()
-                    .filter(|n| *n >= 3)
-                    .ok_or_else(std::io::Error::last_os_error)?;
+                // Propagate its error if we could not bound the fallback scan.
+                let limit = fallback_limit.ok_or_else(std::io::Error::last_os_error)?;
                 for fd in 3..limit {
                     if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
                         let error = std::io::Error::last_os_error();
@@ -784,7 +794,7 @@ mod linux_os_tests {
         assert_eq!(leader.state_char, 'Z', "OS-LIN-11: surviving leader");
         // Use the same reaping budget as OS-LIN-13.
         let reaped = wait_until(Duration::from_secs(2), || {
-            let mut zombies = false;
+            let mut pending_reap = false;
             for entry in std::fs::read_dir("/proc").expect("enumerate processes") {
                 let name = entry.expect("process entry").file_name();
                 let Ok(member) = name.to_string_lossy().parse::<i32>() else {
@@ -804,8 +814,12 @@ mod linux_os_tests {
                 } else if group == pgid {
                     match read_proc_stat(member as u32) {
                         Ok(stat) if stat.pgrp == pgid => {
-                            assert_eq!(stat.state_char, 'Z', "OS-LIN-11: survivor {stat:?}");
-                            zombies = true;
+                            // EXIT_DEAD (X) can briefly remain visible after Z.
+                            assert!(
+                                matches!(stat.state_char, 'Z' | 'X'),
+                                "OS-LIN-11: survivor {stat:?}"
+                            );
+                            pending_reap = true;
                         }
                         Ok(_) => {} // PID reused outside this pinned group.
                         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
@@ -813,7 +827,7 @@ mod linux_os_tests {
                     }
                 }
             }
-            !zombies
+            !pending_reap
         });
         child.wait().expect("reap group leader");
         assert!(reaped, "OS-LIN-11: adopted zombies were not reaped");
