@@ -8,6 +8,7 @@ use std::path::Path;
 use epsilon_daemon::{RpcClient, RpcClientError};
 use epsilon_proto::{
     McpCallResult, McpServerInfo, McpToolInfo, ModelConfig, ScheduleInfo, ScheduleKind, TaskInfo,
+    TaskState,
 };
 use serde_json::{Value, json};
 
@@ -238,7 +239,35 @@ pub(super) async fn run_task_command(
             if json_out {
                 print_json(&val)?;
             } else {
-                println!("killed task {id}");
+                let state = val
+                    .get("state")
+                    .cloned()
+                    .and_then(|s| serde_json::from_value::<TaskState>(s).ok());
+                match state {
+                    Some(TaskState::Exited { exit_code }) => {
+                        println!("task {id} already exited (exit code {exit_code})");
+                    }
+                    Some(TaskState::Failed { message }) => {
+                        println!("task {id} already failed ({message})");
+                    }
+                    Some(TaskState::Killed)
+                        if val.get("already_killed").and_then(Value::as_bool) == Some(true) =>
+                    {
+                        println!("task {id} was already killed");
+                    }
+                    _ if val.get("already_exited").and_then(Value::as_bool) == Some(true) => {
+                        println!("task {id} already exited");
+                    }
+                    _ if val.get("already_failed").and_then(Value::as_bool) == Some(true) => {
+                        println!("task {id} already failed");
+                    }
+                    _ if val.get("killed").and_then(Value::as_bool) == Some(false) => {
+                        println!("task {id} was not running and was not killed");
+                    }
+                    _ => {
+                        println!("killed task {id}");
+                    }
+                }
             }
         }
     }
@@ -356,6 +385,8 @@ pub(super) async fn run_schedule_command(client: &RpcClient, args: ScheduleArgs)
                 .await?;
             if json_out {
                 print_json(&val)?;
+            } else if val.get("cancelled").and_then(Value::as_bool) == Some(false) {
+                println!("schedule {id} is already inactive");
             } else {
                 println!("cancelled schedule {id}");
             }

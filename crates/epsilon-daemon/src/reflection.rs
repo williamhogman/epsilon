@@ -1441,6 +1441,7 @@ impl DaemonState {
             PendingSessionWork::Prompt {
                 text: prompt,
                 mode: epsilon_proto::PromptMode::Normal,
+                prompt_id: None,
                 expected_epoch: None,
                 done_tx: Some(done_tx),
             },
@@ -1780,6 +1781,7 @@ impl DaemonState {
             PendingSessionWork::Prompt {
                 text: prompt,
                 mode: epsilon_proto::PromptMode::Normal,
+                prompt_id: None,
                 expected_epoch: None,
                 done_tx: Some(done_tx),
             },

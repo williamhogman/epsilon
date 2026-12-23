@@ -301,6 +301,8 @@ pub(super) struct SessionPromptParams {
     pub(super) mode: Option<PromptMode>,
     #[serde(default)]
     pub(super) wait: Option<bool>,
+    #[serde(default)]
+    pub(super) prompt_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -361,6 +363,8 @@ pub(super) struct SessionSetModelParams {
     pub(super) cached_content: Option<Option<String>>,
     #[serde(default)]
     pub(super) persistent_mode: Option<bool>,
+    #[serde(default)]
+    pub(super) direnv_mode: Option<DirenvMode>,
 }
 
 #[derive(Debug, Deserialize)]

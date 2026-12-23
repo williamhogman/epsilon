@@ -1,13 +1,14 @@
 //! Project registry, user-agent lifecycle JSON-RPC handlers, and per-project token budget tracking.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use async_trait::async_trait;
 use epsilon_bus::Ed25519Verifier;
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, CoreError, CoreResult, CreateProjectRequest, DEFAULT_MESH_SCOPE_ID,
-    EffectiveProjectConfig, SwarmManager, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID,
-    UpdateProjectRequest, build_user_agent_system_prompt_with_projects,
+    EffectiveProjectConfig, SwarmManager, TokenBudgetHook, USER_AGENT_AGENT_ID,
+    USER_AGENT_SCOPE_ID, UpdateProjectRequest, build_user_agent_system_prompt_with_projects,
     canonicalize_or_validate_git_remote, chief_of_staff_boot_snapshot, constant_time_eq,
     is_ed25519_peer_id_hex, load_effective_project_config, normalize_posix_path,
     resolve_cross_node_project_slug, sign_backup_snapshot, sign_epoch_fence,
@@ -979,6 +980,7 @@ impl DaemonState {
             PendingSessionWork::Prompt {
                 text: params.prompt,
                 mode,
+                prompt_id: None,
                 expected_epoch: params.expected_epoch,
                 done_tx,
             },
@@ -1101,13 +1103,21 @@ impl DaemonState {
         swarm.roster().project.clone()
     }
 
-    pub(super) async fn check_session_project_budget(
-        &self,
+    pub(super) fn make_session_budget_hook(
+        self: &Arc<Self>,
         record: &SessionRecord,
+    ) -> Option<Arc<dyn TokenBudgetHook>> {
+        let swarm_id = record.swarm_id.clone()?;
+        Some(Arc::new(DaemonProjectBudgetHook {
+            state: Arc::downgrade(self),
+            swarm_id,
+        }))
+    }
+
+    pub(super) async fn check_swarm_project_budget(
+        &self,
+        swarm_id: &SwarmId,
     ) -> CoreResult<Option<ProjectSlug>> {
-        let Some(ref swarm_id) = record.swarm_id else {
-            return Ok(None);
-        };
         let Some(project_slug) = self.swarm_project_slug(swarm_id).await else {
             return Ok(None);
         };
@@ -1119,16 +1129,13 @@ impl DaemonState {
         Ok(Some(project_slug))
     }
 
-    pub(super) async fn record_session_project_usage(
+    pub(super) async fn record_swarm_project_usage(
         &self,
-        record: &SessionRecord,
+        swarm_id: &SwarmId,
         usage: TokenUsage,
-    ) {
-        let Some(ref swarm_id) = record.swarm_id else {
-            return;
-        };
+    ) -> CoreResult<()> {
         let Some(project_slug) = self.swarm_project_slug(swarm_id).await else {
-            return;
+            return Ok(());
         };
         if let Err(err) = self
             .project_store
@@ -1141,6 +1148,49 @@ impl DaemonState {
                 "failed to record token usage for project '{}' (swarm '{}'): {err}",
                 project_slug, swarm_id
             );
+            return Err(err);
         }
+        Ok(())
+    }
+
+    pub(super) async fn check_session_project_budget(
+        &self,
+        record: &SessionRecord,
+    ) -> CoreResult<Option<ProjectSlug>> {
+        let Some(ref swarm_id) = record.swarm_id else {
+            return Ok(None);
+        };
+        self.check_swarm_project_budget(swarm_id).await
+    }
+}
+
+struct DaemonProjectBudgetHook {
+    state: Weak<DaemonState>,
+    swarm_id: SwarmId,
+}
+
+#[async_trait]
+impl TokenBudgetHook for DaemonProjectBudgetHook {
+    async fn check_budget(&self) -> CoreResult<()> {
+        let Some(state) = self.state.upgrade() else {
+            return Err(CoreError::InvalidState(
+                "daemon state dropped before project token budget could be checked".to_owned(),
+            ));
+        };
+        state
+            .check_swarm_project_budget(&self.swarm_id)
+            .await
+            .map(|_| ())
+    }
+
+    async fn record_usage(&self, usage: TokenUsage) -> CoreResult<()> {
+        let Some(state) = self.state.upgrade() else {
+            return Err(CoreError::InvalidState(
+                "daemon state dropped before project token usage could be recorded".to_owned(),
+            ));
+        };
+        state
+            .record_swarm_project_usage(&self.swarm_id, usage)
+            .await
     }
 }

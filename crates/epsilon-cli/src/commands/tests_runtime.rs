@@ -462,6 +462,16 @@ async fn hydrate_tui_state_forwards_persistent_mode_only_when_enabled() {
         .map(|(_, p)| p)
         .expect("session.set_tools call");
     assert_eq!(tools_params["persistent_mode"], json!(true));
+
+    // Resumed session with explicit direnv_mode forwards `"direnv_mode"` on `session.set_tools`.
+    let calls_resume_direnv =
+        capture_calls(Some("sess-existing"), false, Some(DirenvMode::Auto)).await;
+    let direnv_params = calls_resume_direnv
+        .iter()
+        .find(|(m, _)| m == "session.set_tools")
+        .map(|(_, p)| p)
+        .expect("session.set_tools call for direnv");
+    assert_eq!(direnv_params["direnv_mode"], json!("auto"));
 }
 #[test]
 fn daemon_tracing_disables_ansi_when_stderr_is_not_a_tty() {

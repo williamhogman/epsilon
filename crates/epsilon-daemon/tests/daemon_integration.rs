@@ -4356,13 +4356,16 @@ async fn external_task_cancellation_wakes_before_barrier_while_self_stop_and_rek
     })
     .await;
 
-    // Idempotent kill on an already-naturally-exited task MUST NOT emit duplicate notice or wake.
+    // Idempotent kill on an already-naturally-exited task MUST report already_exited (killed=false)
+    // and MUST NOT emit duplicate notice or wake (`TASK-01`).
     let reqs_after_normal = model.requests().len();
     let rekill_exited = client
         .call("task.kill", json!({ "task_id": normal_tid }))
         .await
         .expect("kill already exited task");
-    assert_eq!(rekill_exited["killed"], json!(true));
+    assert_eq!(rekill_exited["killed"], json!(false));
+    assert_eq!(rekill_exited["already_exited"], json!(true));
+    assert_eq!(rekill_exited["transitioned"], json!(false));
     assert!(
         tokio::time::timeout(Duration::from_millis(200), events.recv())
             .await

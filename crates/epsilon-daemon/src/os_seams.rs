@@ -875,16 +875,7 @@ impl OutputCapture {
         if self.log_file.is_some() {
             return true;
         }
-        if ensure_parent_dir(Path::new(path)).await.is_err() {
-            return false;
-        }
-        let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .await
-        else {
+        let Ok((mut file, actual_path)) = create_unique_log_file(path).await else {
             return false;
         };
         if !self.tail_buf.is_empty()
@@ -893,6 +884,7 @@ impl OutputCapture {
         {
             return false;
         }
+        self.log_path = Some(actual_path);
         self.log_file = Some(file);
         self.spilled = true;
         true
@@ -2037,16 +2029,8 @@ impl OsProcessRunner {
 
         let started_at_ms = self.clock.now_ms();
         let task_id = TaskId::from(self.rng.next_id("task"));
-        let log_path = self.log_path_for(task_id.as_str());
-        ensure_parent_dir(Path::new(&log_path)).await?;
-
-        let log_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&log_path)
-            .await
-            .map_err(|err| CoreError::Io(format!("open task log '{log_path}': {err}")))?;
+        let base_log_path = self.log_path_for(task_id.as_str());
+        let (log_file, log_path) = create_unique_log_file(&base_log_path).await?;
 
         let spawned = self
             .spawn_bash_child(&req, effective_mode, direnv_delta.as_ref())
@@ -2450,6 +2434,110 @@ fn notify_exit_subscribers(
     delivered
 }
 
+fn disambiguated_log_path(base_path: &str, attempt: u32) -> String {
+    if attempt == 0 {
+        return base_path.to_owned();
+    }
+    if let Some(stem) = base_path.strip_suffix(".log") {
+        format!("{stem}-{attempt}.log")
+    } else {
+        format!("{base_path}-{attempt}")
+    }
+}
+
+/// Create a brand-new spill/task log file using `O_CREAT | O_EXCL` (`create_new(true)`) so an
+/// execution can NEVER silently clobber an earlier spill log even if `call_id` or an RNG sequence
+/// repeats (`OUT-02`).
+async fn create_unique_log_file(base_path: &str) -> CoreResult<(File, String)> {
+    ensure_parent_dir(Path::new(base_path)).await?;
+    for attempt in 0..=10_000u32 {
+        let candidate = disambiguated_log_path(base_path, attempt);
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(CoreError::Io(format!("open log file '{candidate}': {err}")));
+            }
+        }
+    }
+    Err(CoreError::Io(format!(
+        "exhausted unique log file suffixes for '{base_path}'"
+    )))
+}
+
+/// Incremental streaming UTF-8 decoder that buffers incomplete trailing multi-byte sequences
+/// (1..=3 bytes) across arbitrary `AsyncRead::read` chunk boundaries so valid UTF-8 code points
+/// are never corrupted into `\u{FFFD}` replacement characters (`OUT-01`).
+#[derive(Debug, Default)]
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        if self.pending.is_empty()
+            && let Ok(valid) = std::str::from_utf8(bytes)
+        {
+            return valid.to_owned();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::with_capacity(self.pending.len());
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&self.pending[..valid_up_to])
+                            .expect("valid_up_to slice must be valid UTF-8");
+                        out.push_str(valid);
+                        self.pending.drain(..valid_up_to);
+                    }
+                    match err.error_len() {
+                        Some(bad_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..bad_len);
+                        }
+                        None => {
+                            // Incomplete trailing multi-byte UTF-8 sequence (1..=3 bytes); retain
+                            // until the next read chunk or EOF `finish()`.
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let remainder = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        remainder
+    }
+}
+
 fn spawn_stream_reader<R>(
     mut reader: R,
     channel: StreamChannel,
@@ -2461,11 +2549,36 @@ where
 {
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
+        let mut decoder = Utf8StreamDecoder::new();
         loop {
             match reader.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => {
+                    let tail = decoder.finish();
+                    if !tail.is_empty() {
+                        {
+                            let mut cap = capture.lock().await;
+                            cap.append_chunk(&tail).await;
+                        }
+                        let tx_opt = {
+                            let guard = live_tx
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.clone()
+                        };
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.unbounded_send(BashOutputEvent {
+                                channel,
+                                chunk: tail,
+                            });
+                        }
+                    }
+                    break;
+                }
                 Ok(n) => {
-                    let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let chunk = decoder.push(&buf[..n]);
+                    if chunk.is_empty() {
+                        continue;
+                    }
                     {
                         let mut cap = capture.lock().await;
                         cap.append_chunk(&chunk).await;
@@ -2876,7 +2989,13 @@ impl ProcessRunner for OsProcessRunner {
         }
 
         let started_at_ms = self.clock.now_ms();
-        let spill_id = format!("{}-{}", req.session_id.as_str(), req.call_id);
+        let spill_nonce = self.rng.next_id("spill");
+        let spill_id = format!(
+            "{}-{}-{}",
+            req.session_id.as_str(),
+            req.call_id,
+            spill_nonce
+        );
         let spill_log_path = self.log_path_for(&spill_id);
 
         let spawned = match self
@@ -3265,7 +3384,7 @@ impl ProcessRunner for OsProcessRunner {
                         cap.log_path = Some(bg_log_path.clone());
                         cap.spill_failed = false;
                         if cap.activate_log_file(&bg_log_path).await {
-                            Some(bg_log_path.clone())
+                            cap.log_path.clone()
                         } else {
                             cap.spill_failed = true;
                             cap.truncated = true;
@@ -4998,5 +5117,186 @@ mod tests {
         // Clean up our test's detached helper cleanly so zero test processes leak.
         let _ = detached_child.kill();
         let _ = detached_child.wait();
+    }
+
+    #[test]
+    fn out01_utf8_stream_decoder_handles_multibyte_splits_invalid_interior_and_eof_truncation() {
+        // 1. 2-byte, 3-byte, and 4-byte UTF-8 sequences split at every possible chunk offset.
+        for sample in ["café", "100€!", "hi 😀 bye"] {
+            let bytes = sample.as_bytes();
+            for split in 1..bytes.len() {
+                let mut dec = Utf8StreamDecoder::new();
+                let mut out = String::new();
+                out.push_str(&dec.push(&bytes[..split]));
+                out.push_str(&dec.push(&bytes[split..]));
+                out.push_str(&dec.finish());
+                assert_eq!(out, sample, "split={split} sample={sample:?}");
+            }
+            // Byte-by-byte streaming.
+            let mut dec = Utf8StreamDecoder::new();
+            let mut out = String::new();
+            for b in bytes {
+                out.push_str(&dec.push(&[*b]));
+            }
+            out.push_str(&dec.finish());
+            assert_eq!(out, sample, "byte-by-byte sample={sample:?}");
+        }
+
+        // 2. Truly invalid interior UTF-8 bytes emit U+FFFD without dropping valid neighbors.
+        let mut dec = Utf8StreamDecoder::new();
+        let mut out = String::new();
+        out.push_str(&dec.push(&[b'A', 0xFF, b'B', 0xE2, 0x28, 0xA1, b'C']));
+        out.push_str(&dec.finish());
+        assert_eq!(out, "A\u{FFFD}B\u{FFFD}(\u{FFFD}C");
+
+        // 3. Truncated multi-byte sequence at EOF is flushed lossily on finish().
+        let mut dec = Utf8StreamDecoder::new();
+        assert_eq!(dec.push(&[b'x', 0xE2, 0x82]), "x");
+        assert_eq!(dec.finish(), "\u{FFFD}");
+    }
+
+    #[tokio::test]
+    async fn out01_run_bash_preserves_multibyte_utf8_across_4096_byte_read_boundary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_dir = dir.path().join("logs");
+        let runner = OsProcessRunner::new(&log_dir, Arc::new(SystemClock), Arc::new(SystemRng))
+            .with_direnv_mode(DirenvMode::Off)
+            .with_tail_max_bytes(128);
+
+        let (live_tx, mut live_rx) = futures::channel::mpsc::unbounded();
+        let res = runner
+            .run_bash(
+                BashRunRequest {
+                    session_id: SessionId::from("sess-out01"),
+                    call_id: "call-utf8-boundary".to_owned(),
+                    command: "printf '%4095s€' ''".to_owned(),
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    env: BTreeMap::new(),
+                    wait_ms: Some(15_000),
+                    background: false,
+                    direnv_mode: Some(DirenvMode::Off),
+                    stdin_open: None,
+                },
+                Some(live_tx),
+            )
+            .await
+            .expect("run_bash");
+
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.truncated);
+        let spill_path = res
+            .spilled_log_path
+            .as_deref()
+            .expect("output > 128 bytes must spill");
+
+        let mut live_combined = String::new();
+        while let Ok(ev) = live_rx.try_recv() {
+            live_combined.push_str(&ev.chunk);
+        }
+        assert!(
+            !live_combined.contains('\u{FFFD}'),
+            "live output must not corrupt UTF-8 across 4096-byte boundary"
+        );
+        assert!(live_combined.ends_with('€'));
+        assert_eq!(live_combined.len(), 4098);
+
+        let spill_bytes = std::fs::read(spill_path).expect("read spill log");
+        assert_eq!(
+            spill_bytes.len(),
+            4098,
+            "spill file must be 4095 spaces + 3-byte euro sign = 4098 bytes"
+        );
+        let spill_text = String::from_utf8(spill_bytes).expect("spill log must be valid UTF-8");
+        assert!(!spill_text.contains('\u{FFFD}'));
+        assert!(spill_text.ends_with('€'));
+    }
+
+    struct CollidingRng;
+
+    impl RngSource for CollidingRng {
+        fn next_u64(&self) -> u64 {
+            42
+        }
+
+        fn next_id(&self, prefix: &str) -> String {
+            format!("{prefix}-fixed")
+        }
+    }
+
+    #[tokio::test]
+    async fn out02_reused_call_id_spill_logs_never_overwrite_earlier_output() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_dir = dir.path().join("logs");
+
+        // Part A: Normal SystemRng with identical session_id and call_id = "__epsilon_synth_call_0".
+        let runner = OsProcessRunner::new(&log_dir, Arc::new(SystemClock), Arc::new(SystemRng))
+            .with_direnv_mode(DirenvMode::Off)
+            .with_tail_max_bytes(64);
+
+        let req_for = |marker: &str| BashRunRequest {
+            session_id: SessionId::from("sess-out02"),
+            call_id: "__epsilon_synth_call_0".to_owned(),
+            command: format!("printf '{marker}_%0160d\\n' 1"),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+            wait_ms: Some(15_000),
+            background: false,
+            direnv_mode: Some(DirenvMode::Off),
+            stdin_open: None,
+        };
+
+        let first = runner
+            .run_bash(req_for("FIRST_EXEC"), None)
+            .await
+            .expect("first run");
+        let second = runner
+            .run_bash(req_for("SECOND_EXEC"), None)
+            .await
+            .expect("second run");
+
+        let path1 = first.spilled_log_path.expect("first spill path");
+        let path2 = second.spilled_log_path.expect("second spill path");
+        assert_ne!(
+            path1, path2,
+            "reused call_id MUST get distinct spill log paths"
+        );
+
+        let content1 = std::fs::read_to_string(&path1).expect("read spill 1");
+        let content2 = std::fs::read_to_string(&path2).expect("read spill 2");
+        assert!(content1.contains("FIRST_EXEC_") && !content1.contains("SECOND_EXEC_"));
+        assert!(content2.contains("SECOND_EXEC_") && !content2.contains("FIRST_EXEC_"));
+
+        // Part B: Even under a colliding RNG that yields identical spill IDs across runs,
+        // `create_unique_log_file` (`O_CREAT | O_EXCL`) MUST disambiguate instead of clobbering.
+        let colliding_runner =
+            OsProcessRunner::new(&log_dir, Arc::new(SystemClock), Arc::new(CollidingRng))
+                .with_direnv_mode(DirenvMode::Off)
+                .with_tail_max_bytes(64);
+
+        let c1 = colliding_runner
+            .run_bash(req_for("COLLIDE_ONE"), None)
+            .await
+            .expect("colliding run 1");
+        let c2 = colliding_runner
+            .run_bash(req_for("COLLIDE_TWO"), None)
+            .await
+            .expect("colliding run 2");
+
+        let cp1 = c1.spilled_log_path.expect("colliding spill 1");
+        let cp2 = c2.spilled_log_path.expect("colliding spill 2");
+        assert_ne!(
+            cp1, cp2,
+            "O_EXCL disambiguation must yield unique spill paths"
+        );
+        assert!(
+            std::fs::read_to_string(&cp1)
+                .unwrap()
+                .contains("COLLIDE_ONE_")
+        );
+        assert!(
+            std::fs::read_to_string(&cp2)
+                .unwrap()
+                .contains("COLLIDE_TWO_")
+        );
     }
 }

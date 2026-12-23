@@ -818,6 +818,14 @@ impl DaemonState {
                 "prompt text must not be empty",
             ));
         }
+        if let Some(ref pid) = params.prompt_id
+            && (pid.trim().is_empty() || pid.len() > 128)
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "prompt_id must be a non-empty string of at most 128 bytes",
+            ));
+        }
         if self.is_session_killed(&params.session_id) {
             return Err(RpcError::new(
                 error_codes::INVALID_STATE,
@@ -866,6 +874,7 @@ impl DaemonState {
             PendingSessionWork::Prompt {
                 text: params.text,
                 mode,
+                prompt_id: params.prompt_id,
                 expected_epoch: None,
                 done_tx,
             },
@@ -1253,6 +1262,10 @@ impl DaemonState {
             };
 
             if explicit_summary.is_none() && keep_recent_opt.is_none() {
+                self.check_session_project_budget(&record)
+                    .await
+                    .map_err(map_core_err)?;
+                agent.set_token_budget_hook(self.make_session_budget_hook(&record));
                 let entry = agent
                     .compact(focus.as_deref())
                     .await
@@ -1776,16 +1789,16 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let params: SessionSetModelParams = parse_params(params)?;
         validate_id_slug("session_id", params.session_id.as_str())?;
-        if params.model.is_none()
-            && params.google_search.is_none()
-            && params.url_context.is_none()
-            && params.code_execution.is_none()
-            && params.cached_content.is_none()
-            && params.persistent_mode.is_none()
-        {
+        let has_model_or_tool_update = params.model.is_some()
+            || params.google_search.is_some()
+            || params.url_context.is_some()
+            || params.code_execution.is_some()
+            || params.cached_content.is_some()
+            || params.persistent_mode.is_some();
+        if !has_model_or_tool_update && params.direnv_mode.is_none() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
-                "session.set_model requires 'model' or at least one tool / cached_content / persistent_mode field",
+                "session.set_model requires 'model' or at least one tool / cached_content / persistent_mode / direnv_mode field",
             ));
         }
 
@@ -1795,38 +1808,59 @@ impl DaemonState {
             .map_err(map_core_err)?;
 
         let mut agent = self.try_acquire_idle_agent(&record, "update model")?;
-        let model = resolve_updated_model_config(
-            agent.model_config(),
-            params.model,
-            params.google_search,
-            params.url_context,
-            params.code_execution,
-            params.cached_content,
-            params.persistent_mode,
-        )?;
-        self.validate_ephemeral_persistent_exclusion(&record, &model)
-            .await?;
-        let is_user_agent = self
-            .assert_user_agent_model_writable_locked(&params.session_id)
-            .await?;
-        let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
-        self.flush_session_events(&record).await;
+        if let Some(mode) = params.direnv_mode {
+            agent.validate_direnv_mode(mode).map_err(map_core_err)?;
+        }
+
+        let (model, entry) = if has_model_or_tool_update {
+            let model = resolve_updated_model_config(
+                agent.model_config(),
+                params.model,
+                params.google_search,
+                params.url_context,
+                params.code_execution,
+                params.cached_content,
+                params.persistent_mode,
+            )?;
+            self.validate_ephemeral_persistent_exclusion(&record, &model)
+                .await?;
+            let is_user_agent = self
+                .assert_user_agent_model_writable_locked(&params.session_id)
+                .await?;
+            let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
+            self.flush_session_events(&record).await;
+            if is_user_agent {
+                self.sync_user_agent_model_locked(&params.session_id, &model)
+                    .await?;
+            }
+            (model, Some(entry))
+        } else {
+            (agent.model_config().clone(), None)
+        };
+
+        if let Some(mode) = params.direnv_mode {
+            agent.set_direnv_mode(mode).map_err(map_core_err)?;
+        }
+        let direnv_mode = agent.config().direnv_mode;
+
         {
             let mut snap = record
                 .snapshot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            snap.summary.model = model.clone();
-        }
-        if is_user_agent {
-            self.sync_user_agent_model_locked(&params.session_id, &model)
-                .await?;
+            if has_model_or_tool_update {
+                snap.summary.model = model.clone();
+            }
+            if let Some(mode) = params.direnv_mode {
+                snap.summary.direnv_mode = Some(mode);
+            }
         }
         drop(agent);
 
         Ok(json!({
             "session_id": params.session_id,
             "model": model,
+            "direnv_mode": direnv_mode,
             "entry": entry,
         }))
     }
@@ -2030,10 +2064,12 @@ impl DaemonState {
                 });
                 (Some(updated), transitioned, guard)
             } else {
-                self.process
-                    .kill_task(&params.task_id)
-                    .await
-                    .map_err(map_core_err)?;
+                if before.state == TaskState::Running {
+                    self.process
+                        .kill_task(&params.task_id)
+                        .await
+                        .map_err(map_core_err)?;
+                }
                 let updated_opt = self.process.task_status(&params.task_id).await.ok();
                 let transitioned = if let Some(ref updated) = updated_opt
                     && before.state == TaskState::Running
@@ -2048,6 +2084,15 @@ impl DaemonState {
                 };
                 (updated_opt, transitioned, None)
             };
+
+        let final_state = updated_opt
+            .as_ref()
+            .map(|t| t.state.clone())
+            .unwrap_or_else(|| before.state.clone());
+        let already_exited = matches!(final_state, TaskState::Exited { .. });
+        let already_failed = matches!(final_state, TaskState::Failed { .. });
+        let killed = transitioned_to_killed || matches!(final_state, TaskState::Killed);
+        let already_killed = !transitioned_to_killed && matches!(final_state, TaskState::Killed);
 
         if transitioned_to_killed && !is_self_stop {
             if let Some(updated) = updated_opt {
@@ -2078,13 +2123,26 @@ impl DaemonState {
 
         Ok(json!({
             "task_id": params.task_id,
-            "killed": true,
+            "killed": killed,
+            "transitioned": transitioned_to_killed,
+            "already_exited": already_exited,
+            "already_failed": already_failed,
+            "already_killed": already_killed,
+            "state": final_state,
         }))
     }
 
-    pub(super) async fn rpc_schedule_create(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_schedule_create(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
         let params: ScheduleCreateParams = parse_params(params)?;
         validate_id_slug("session_id", params.session_id.as_str())?;
+        if !epsilon_core::reflection::is_synthesis_trigger_id(params.session_id.as_str()) {
+            self.ensure_session_loaded(&params.session_id)
+                .await
+                .map_err(map_core_err)?;
+        }
         let info = {
             let mut sched = self.scheduler.lock().await;
             let info = match params.kind.as_str() {
@@ -2158,17 +2216,25 @@ impl DaemonState {
 
     pub(super) async fn rpc_schedule_cancel(&self, params: Value) -> Result<Value, RpcError> {
         let params: ScheduleCancelParams = parse_params(params)?;
-        let info = {
+        let (info, was_active) = {
             let mut sched = self.scheduler.lock().await;
-            let info = sched.cancel(&params.schedule_id).map_err(map_core_err)?;
-            let path = self.config.scheduler_path.to_string_lossy().into_owned();
-            sched
-                .save(self.fs.as_ref(), &path)
-                .await
+            let (info, was_active) = sched
+                .cancel_with_status(&params.schedule_id)
                 .map_err(map_core_err)?;
-            info
+            if was_active {
+                let path = self.config.scheduler_path.to_string_lossy().into_owned();
+                sched
+                    .save(self.fs.as_ref(), &path)
+                    .await
+                    .map_err(map_core_err)?;
+            }
+            (info, was_active)
         };
-        Ok(json!({ "schedule": info }))
+        Ok(json!({
+            "schedule": info,
+            "cancelled": was_active,
+            "already_inactive": !was_active,
+        }))
     }
 
     pub(super) async fn build_session_system_prompt(

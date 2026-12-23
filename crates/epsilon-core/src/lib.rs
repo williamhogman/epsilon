@@ -41,7 +41,7 @@ pub use agent_loop::{
     AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, CancelFuture,
     DEFAULT_BASH_TAIL_MAX_BYTES, DEFAULT_COMMAND_SUMMARY_MAX_CHARS, DEFAULT_MAX_TURN_ITERATIONS,
     DEFAULT_VIEW_IMAGE_MAX_BYTES, ENV_EPSILON_NODE, JsonlLoadReport, QueuedSystemNotice,
-    TurnRunSummary, detect_image_mime, enforce_active_writer_lease,
+    TokenBudgetHook, TurnRunSummary, detect_image_mime, enforce_active_writer_lease,
     parse_jsonl_bytes_with_tail_quarantine, parse_jsonl_with_tail_quarantine,
     repair_unmatched_tool_calls, truncate_command_summary, truncate_head_tail_utf8,
     truncate_tail_utf8,

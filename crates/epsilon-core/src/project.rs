@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use epsilon_proto::{
     CosBoundaryPolicy, CrossNodeBudgetSummary, DirenvMode, MAX_PROJECT_SLUG_LEN, ModelConfig,
@@ -688,6 +688,10 @@ pub struct ProjectStore<F: WorkspaceFs + ?Sized> {
     home_dir: String,
     fs: Arc<F>,
     clock: Arc<dyn Clock>,
+    /// Unpersisted token usage retained in memory whenever `project.json` accounting persistence
+    /// fails so subsequent `check_budget` calls fail closed instead of admitting turns on stale
+    /// totals (`CAP-03`, `[D62]`, `PR-08`).
+    pending_unpersisted: Arc<Mutex<BTreeMap<String, TokenUsage>>>,
 }
 
 impl<F: WorkspaceFs + ?Sized> Clone for ProjectStore<F> {
@@ -696,6 +700,7 @@ impl<F: WorkspaceFs + ?Sized> Clone for ProjectStore<F> {
             home_dir: self.home_dir.clone(),
             fs: Arc::clone(&self.fs),
             clock: Arc::clone(&self.clock),
+            pending_unpersisted: Arc::clone(&self.pending_unpersisted),
         }
     }
 }
@@ -706,6 +711,7 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
             home_dir: normalize_posix_path(&home_dir.into()),
             fs,
             clock,
+            pending_unpersisted: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -988,9 +994,26 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
             record.inherit_global_mcp,
             record.cos.as_ref(),
         )?;
+        let pending_usage = self
+            .pending_unpersisted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(slug)
+            .copied();
+        if let (Some(budget), Some(pending)) = (&mut record.token_budget, pending_usage)
+            && pending != TokenUsage::default()
+        {
+            budget.saturating_record(pending);
+        }
         record.updated_at_ms = self.clock.now_ms();
         let path = self.project_file(slug)?;
         self.write_record(&path, &record).await?;
+        if pending_usage.is_some() {
+            self.pending_unpersisted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(slug);
+        }
         Ok(record)
     }
 
@@ -999,12 +1022,33 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
         let record = self.get(slug).await?;
         let path = self.project_file(slug)?;
         self.fs.remove_file(&path).await?;
+        self.pending_unpersisted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(slug);
         Ok(record)
     }
 
-    /// Verify a project's token budget has not been exhausted; fails closed if exceeded (`[D62]`).
+    /// Verify a project's token budget has not been exhausted; fails closed if exceeded or if prior
+    /// token usage accounting failed to persist (`[D62]`, `CAP-03`).
     pub async fn check_budget(&self, slug: &str) -> CoreResult<Option<TokenBudget>> {
-        let record = self.get(slug).await?;
+        validate_project_slug(slug)?;
+        let has_pending = self
+            .pending_unpersisted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(slug);
+        let record = if has_pending {
+            self.record_usage(slug, TokenUsage::default())
+                .await
+                .map_err(|err| {
+                    CoreError::InvalidState(format!(
+                        "project '{slug}' has unpersisted token budget usage and cannot admit further work: {err}"
+                    ))
+                })?
+        } else {
+            self.get(slug).await?
+        };
         if let Some(ref budget) = record.token_budget
             && let Some(reason) = budget.exceeded()
         {
@@ -1015,17 +1059,55 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
         Ok(record.token_budget)
     }
 
-    /// Record turn token usage atomically into a project's `TokenBudget` (`[D62]`).
+    /// Record turn token usage atomically into a project's `TokenBudget` (`[D62]`, `CAP-03`).
     ///
-    /// Persists the updated spend first so tokens already consumed are never lost; callers should
-    /// pair this with [`Self::check_budget`] before starting new turns.
+    /// Persists the updated spend first so tokens already consumed are never lost. If persistence
+    /// fails, retains the unpersisted usage in memory so [`Self::check_budget`] refuses to admit
+    /// further work on stale totals until accounting succeeds, and surfaces the write error.
     pub async fn record_usage(&self, slug: &str, usage: TokenUsage) -> CoreResult<ProjectRecord> {
-        let mut record = self.get(slug).await?;
-        if let Some(ref mut budget) = record.token_budget {
-            budget.saturating_record(usage);
+        validate_project_slug(slug)?;
+        let prior_pending = self
+            .pending_unpersisted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(slug)
+            .copied();
+        let combined_usage = prior_pending.unwrap_or_default().saturating_add(usage);
+        let mut record = match self.get(slug).await {
+            Ok(rec) => rec,
+            Err(err) => {
+                if combined_usage != TokenUsage::default() {
+                    let mut guard = self
+                        .pending_unpersisted
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let entry = guard.entry(slug.to_owned()).or_default();
+                    *entry = entry.saturating_add(usage);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(ref mut budget) = record.token_budget
+            && combined_usage != TokenUsage::default()
+        {
+            budget.saturating_record(combined_usage);
             record.updated_at_ms = self.clock.now_ms();
             let path = self.project_file(slug)?;
-            self.write_record(&path, &record).await?;
+            if let Err(err) = self.write_record(&path, &record).await {
+                let mut guard = self
+                    .pending_unpersisted
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let entry = guard.entry(slug.to_owned()).or_default();
+                *entry = entry.saturating_add(usage);
+                return Err(err);
+            }
+        }
+        if prior_pending.is_some() {
+            self.pending_unpersisted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(slug);
         }
         Ok(record)
     }
@@ -1607,6 +1689,154 @@ mod tests {
                     &conflict_peers,
                 )
                 .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn cap03_accounting_write_failure_retains_unpersisted_usage_and_blocks_further_admission() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FixedClock(u64);
+        impl Clock for FixedClock {
+            fn now_ms(&self) -> u64 {
+                self.0
+            }
+        }
+
+        #[derive(Default)]
+        struct ToggleWriteFailFs {
+            files: Mutex<BTreeMap<String, Vec<u8>>>,
+            fail_writes: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkspaceFs for ToggleWriteFailFs {
+            async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| CoreError::NotFound(path.to_owned()))
+            }
+            async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+                let bytes = self.read_bytes(path).await?;
+                String::from_utf8(bytes).map_err(|e| CoreError::InvalidEntry(e.to_string()))
+            }
+            async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    return Err(CoreError::Io(format!(
+                        "simulated read-only failure writing '{path}'"
+                    )));
+                }
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(path.to_owned(), data.to_vec());
+                Ok(())
+            }
+            async fn append_line(&self, _path: &str, _line: &str) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn exists(&self, path: &str) -> CoreResult<bool> {
+                Ok(self.files.lock().unwrap().contains_key(path))
+            }
+            async fn list_dir(&self, _path: &str) -> CoreResult<Vec<String>> {
+                Ok(Vec::new())
+            }
+            async fn create_dir_all(&self, _path: &str) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn remove_file(&self, path: &str) -> CoreResult<()> {
+                self.files.lock().unwrap().remove(path);
+                Ok(())
+            }
+        }
+
+        let fs = Arc::new(ToggleWriteFailFs::default());
+        let store = ProjectStore::new("/home/u/.epsilon", fs.clone(), Arc::new(FixedClock(1_000)));
+
+        futures::executor::block_on(async {
+            store
+                .create(CreateProjectRequest {
+                    slug: ProjectSlug::parse("test").unwrap(),
+                    title: "Test".to_owned(),
+                    repo_path: "/ws".to_owned(),
+                    kind: ProjectKind::Repo,
+                    area_uuid: None,
+                    canonical_git_remote: None,
+                    default_model: None,
+                    token_budget: Some(TokenBudget {
+                        max_total_tokens: Some(100),
+                        ..TokenBudget::default()
+                    }),
+                    mcp_config_path: None,
+                    skills_paths: Vec::new(),
+                    reflection_policy: None,
+                    inherit_global_mcp: None,
+                    direnv_mode: None,
+                    cos: None,
+                })
+                .await
+                .expect("create project");
+
+            // Flip writes to read-only failure.
+            fs.fail_writes.store(true, Ordering::SeqCst);
+
+            let err = store
+                .record_usage(
+                    "test",
+                    TokenUsage {
+                        prompt_tokens: 60,
+                        output_tokens: 40,
+                        total_tokens: 100,
+                        ..TokenUsage::default()
+                    },
+                )
+                .await
+                .expect_err("write failure must surface from record_usage");
+            assert!(matches!(err, CoreError::Io(_)), "unexpected err: {err:?}");
+
+            // Stored on-disk spend stayed 0, yet check_budget MUST fail closed!
+            assert_eq!(
+                store
+                    .get("test")
+                    .await
+                    .unwrap()
+                    .token_budget
+                    .unwrap()
+                    .spent_total_tokens,
+                0
+            );
+            let check_err = store
+                .check_budget("test")
+                .await
+                .expect_err("check_budget must fail closed while usage is unpersisted");
+            assert!(
+                matches!(check_err, CoreError::InvalidState(ref msg) if msg.contains("unpersisted")),
+                "unexpected check_budget err: {check_err:?}"
+            );
+
+            // Once writes recover, check_budget flushes the retained 100 tokens and rejects at cap.
+            fs.fail_writes.store(false, Ordering::SeqCst);
+            let cap_err = store
+                .check_budget("test")
+                .await
+                .expect_err("flushed 100/100 tokens must hit cap");
+            assert!(
+                matches!(cap_err, CoreError::InvalidState(ref msg) if msg.contains("total token budget exceeded")),
+                "unexpected post-recovery err: {cap_err:?}"
+            );
+            assert_eq!(
+                store
+                    .get("test")
+                    .await
+                    .unwrap()
+                    .token_budget
+                    .unwrap()
+                    .spent_total_tokens,
+                100
             );
         });
     }
