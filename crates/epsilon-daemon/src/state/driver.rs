@@ -23,6 +23,7 @@ use super::compaction::last_assistant_prompt_tokens;
 use super::rpc_session::{
     collect_tree_entries, is_background_system_session, is_background_system_session_parts,
 };
+use super::rpc_swarm::WakeupGuard;
 use super::{
     DaemonState, MAX_TRANSIENT_TURN_RETRIES, PendingSessionWork, SessionRecord, SettledTurnOutcome,
     TurnWaitOutcome, clone_core_error,
@@ -347,6 +348,20 @@ impl DaemonState {
         work: PendingSessionWork,
         urgent: bool,
     ) -> bool {
+        self.enqueue_session_work_with_wakeup(record, work, urgent, None)
+    }
+
+    /// Enqueue work onto a session's deterministic runner, atomically releasing an optional
+    /// [`WakeupGuard`] under `record.dispatch` lock strictly AFTER placing work (or calling
+    /// `dispatch.begin_driver()`) and strictly BEFORE releasing `record.dispatch` or spawning the
+    /// session driver. Lock order is strictly `record.dispatch -> waking_sessions`.
+    pub(crate) fn enqueue_session_work_with_wakeup(
+        self: &Arc<Self>,
+        record: Arc<SessionRecord>,
+        work: PendingSessionWork,
+        urgent: bool,
+        wakeup_guard: Option<WakeupGuard>,
+    ) -> bool {
         // T12 / F2-H2: Human `PromptMode::Steer` interrupts a session holding armed one-shot
         // barriers -> transition armed barriers to `BarrierStatus::SuspendedBySteer` so the agent
         // never silently re-sleeps on stale barrier state.
@@ -382,6 +397,7 @@ impl DaemonState {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if dispatch.killed || self.is_session_killed(&record.session_id) {
                 dispatch.killed = true;
+                drop(wakeup_guard);
                 fail_pending_work(
                     work,
                     CoreError::InvalidState(format!(
@@ -500,6 +516,7 @@ impl DaemonState {
                     PendingSessionWork::RunExistingHead { .. }
                     | PendingSessionWork::ConsumeCancel => {}
                 }
+                drop(wakeup_guard);
                 return true;
             } else if dispatch.terminating || draining {
                 // Hold work cleanly in `dispatch.inbox` without starting new LLM turns while
@@ -509,6 +526,7 @@ impl DaemonState {
                 } else {
                     dispatch.inbox.push_back(work);
                 }
+                drop(wakeup_guard);
                 return false;
             } else {
                 dispatch.begin_driver();
@@ -517,6 +535,7 @@ impl DaemonState {
                 } else {
                     dispatch.inbox.push_back(work);
                 }
+                drop(wakeup_guard);
                 true
             }
         };
@@ -1764,14 +1783,13 @@ impl DaemonState {
         match post_outcome {
             Ok((parent_target, msg, wakes, meta, guards)) => {
                 if let Err(err) = self
-                    .deliver_board_wakeups(swarm_id, member_name, msg.seq, &wakes, &meta)
+                    .deliver_board_wakeups(swarm_id, member_name, msg.seq, &wakes, &meta, guards)
                     .await
                 {
                     warn!(
                         "failed to wake parent '{parent_target}' for worker '{member_name}' turn error in swarm '{swarm_id}': {err}"
                     );
                 }
-                drop(guards);
                 self.flush_swarm_events(swarm_id).await;
                 self.notify_swarm_activity(swarm_id).await;
                 self.sync_swarm_stall_status(swarm_id).await;
@@ -1899,6 +1917,7 @@ impl DaemonState {
                         msg.seq,
                         &wakes,
                         &meta,
+                        guards,
                     )
                     .await
                 {
@@ -1906,7 +1925,6 @@ impl DaemonState {
                         "failed to wake parent '{parent_target}' for worker '{member_name}' completion in swarm '{swarm_id}': {err}"
                     );
                 }
-                drop(guards);
                 self.flush_swarm_events(swarm_id).await;
                 self.notify_swarm_activity(swarm_id).await;
                 self.sync_swarm_stall_status(swarm_id).await;
@@ -2078,11 +2096,12 @@ impl DaemonState {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     dispatch.terminating = false;
-                    if !dispatch.running
-                        && !dispatch.inbox.is_empty()
-                        && !dispatch.killed
-                        && !self.is_draining()
-                    {
+                    let ctrl = record.control();
+                    let has_pending = !dispatch.inbox.is_empty()
+                        || ctrl.has_pending_steer()
+                        || ctrl.has_pending_follow_up()
+                        || ctrl.is_cancel_requested();
+                    if !dispatch.running && has_pending && !dispatch.killed && !self.is_draining() {
                         dispatch.begin_driver();
                         true
                     } else {
@@ -2102,11 +2121,12 @@ impl DaemonState {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     dispatch.terminating = false;
-                    if !dispatch.running
-                        && !dispatch.inbox.is_empty()
-                        && !dispatch.killed
-                        && !self.is_draining()
-                    {
+                    let ctrl = record.control();
+                    let has_pending = !dispatch.inbox.is_empty()
+                        || ctrl.has_pending_steer()
+                        || ctrl.has_pending_follow_up()
+                        || ctrl.is_cancel_requested();
+                    if !dispatch.running && has_pending && !dispatch.killed && !self.is_draining() {
                         dispatch.begin_driver();
                         true
                     } else {

@@ -37,6 +37,219 @@ use super::{
     sanitize_id_component,
 };
 
+/// Headroom reserved below `MAX_FRAME_BYTES` for JSON-RPC/event framing envelopes and metadata.
+pub(super) const SESSION_OPEN_FRAME_HEADROOM_BYTES: usize = 512 * 1024;
+/// Absolute hard ceiling for a single `session.open` or `SnapshotCatchUp` payload (15.5 MiB).
+pub(super) const MAX_SESSION_OPEN_RESPONSE_BYTES: usize =
+    crate::server::MAX_FRAME_BYTES - SESSION_OPEN_FRAME_HEADROOM_BYTES;
+/// Default serialized byte budget for `session.open` responses (4 MiB).
+pub(super) const DEFAULT_SESSION_OPEN_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Default serialized byte budget for `SnapshotCatchUp` session payloads (4 MiB).
+pub(super) const DEFAULT_SESSION_CATCHUP_MAX_BYTES: usize = DEFAULT_SESSION_OPEN_MAX_BYTES;
+
+#[derive(Default)]
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_len_core<T: serde::Serialize + ?Sized>(v: &T) -> CoreResult<usize> {
+    let mut counter = ByteCounter::default();
+    serde_json::to_writer(&mut counter, v)
+        .map_err(|err| CoreError::InvalidState(format!("JSON serialization failed: {err}")))?;
+    Ok(counter.0)
+}
+
+pub(super) fn serialized_json_len<T: serde::Serialize + ?Sized>(v: &T) -> Result<usize, RpcError> {
+    let mut counter = ByteCounter::default();
+    serde_json::to_writer(&mut counter, v).map_err(map_serde_err)?;
+    Ok(counter.0)
+}
+
+/// Build a byte-bounded `SnapshotCatchUp` payload for `EventScope::Session` (`PR-05`, `EPS-TRIAGE-005`).
+///
+/// Full sessions fitting within `DEFAULT_SESSION_CATCHUP_MAX_BYTES` (4 MiB) are emitted intact
+/// for 100% backward compatibility. Larger sessions are clamped to the newest chronological
+/// active-branch tail entries fitting within the budget while always including root `meta`,
+/// `total_entries`, `returned_entries`, `has_more`, `next_before_id`, `truncated_by_bytes`,
+/// and `latest_seq` — guaranteeing a catch-up frame NEVER exceeds `MAX_FRAME_BYTES`.
+pub(super) fn build_session_catchup_snapshot(
+    summary: SessionSummary,
+    tree: &SessionTree,
+    latest_seq: u64,
+) -> Value {
+    let soft_budget = DEFAULT_SESSION_CATCHUP_MAX_BYTES;
+    let hard_budget = MAX_SESSION_OPEN_RESPONSE_BYTES;
+    let total_entries = tree.len();
+    let meta = tree.root_meta();
+
+    let mut payload = serde_json::Map::with_capacity(12);
+    payload.insert("found".to_owned(), json!(true));
+    payload.insert(
+        "session".to_owned(),
+        serde_json::to_value(&summary).unwrap_or(Value::Null),
+    );
+    payload.insert(
+        "meta".to_owned(),
+        serde_json::to_value(meta).unwrap_or(Value::Null),
+    );
+    payload.insert("entries".to_owned(), json!([]));
+    payload.insert("active_branch_ids".to_owned(), json!([]));
+    payload.insert("total_entries".to_owned(), json!(total_entries));
+    payload.insert("returned_entries".to_owned(), json!(0usize));
+    payload.insert("has_more".to_owned(), json!(false));
+    payload.insert("truncated_by_bytes".to_owned(), json!(false));
+    payload.insert("latest_seq".to_owned(), json!(latest_seq));
+
+    let base_bytes = serialized_json_len_core(&payload)
+        .unwrap_or(0)
+        .saturating_add(1024);
+
+    // Fast path: measure full session (all entries + active_branch_ids) and emit intact when <= 4 MiB.
+    let active_branch = tree.active_branch().unwrap_or_default();
+    let mut full_bytes = base_bytes;
+    let mut fits_full = true;
+    for id in tree.entry_ids() {
+        if let Some(entry) = tree.get(id) {
+            let cost = serialized_json_len_core(entry)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            full_bytes = full_bytes.saturating_add(cost);
+            if full_bytes > soft_budget {
+                fits_full = false;
+                break;
+            }
+        }
+    }
+    if fits_full {
+        for entry in &active_branch {
+            let id_cost = serialized_json_len_core(&entry.id)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            full_bytes = full_bytes.saturating_add(id_cost);
+            if full_bytes > soft_budget {
+                fits_full = false;
+                break;
+            }
+        }
+    }
+
+    if fits_full {
+        let entries: Vec<&SessionEntry> = tree
+            .entry_ids()
+            .iter()
+            .filter_map(|id| tree.get(id))
+            .collect();
+        let active_branch_ids: Vec<&EntryId> = active_branch.iter().map(|e| &e.id).collect();
+        let returned_entries = entries.len();
+        payload.insert(
+            "entries".to_owned(),
+            serde_json::to_value(&entries).unwrap_or_else(|_| json!([])),
+        );
+        payload.insert(
+            "active_branch_ids".to_owned(),
+            serde_json::to_value(&active_branch_ids).unwrap_or_else(|_| json!([])),
+        );
+        payload.insert("returned_entries".to_owned(), json!(returned_entries));
+        payload.insert("has_more".to_owned(), json!(false));
+        payload.insert("truncated_by_bytes".to_owned(), json!(false));
+    } else {
+        let mut used_bytes = base_bytes;
+        let mut truncated_by_bytes = false;
+        let mut oversized_entry_id: Option<EntryId> = None;
+
+        let tail_res = tree.active_branch_tail_while(None, None, |entry, page_len| {
+            let entry_bytes = serialized_json_len_core(entry)?.saturating_add(1);
+            let id_bytes = serialized_json_len_core(&entry.id)?.saturating_add(1);
+            let cost = entry_bytes.saturating_add(id_bytes);
+            if used_bytes.saturating_add(cost) > soft_budget {
+                if page_len == 0 {
+                    if base_bytes.saturating_add(cost) <= hard_budget {
+                        used_bytes = base_bytes.saturating_add(cost);
+                        if entry.parent_id.is_some() {
+                            truncated_by_bytes = true;
+                        }
+                        Ok(true)
+                    } else {
+                        oversized_entry_id = Some(entry.id.clone());
+                        truncated_by_bytes = true;
+                        Ok(false)
+                    }
+                } else {
+                    truncated_by_bytes = true;
+                    Ok(false)
+                }
+            } else {
+                used_bytes = used_bytes.saturating_add(cost);
+                Ok(true)
+            }
+        });
+
+        match tail_res {
+            Ok(tail) => {
+                let returned_entries = tail.entries.len();
+                let active_branch_ids: Vec<&EntryId> = tail.entries.iter().map(|e| &e.id).collect();
+                payload.insert(
+                    "entries".to_owned(),
+                    serde_json::to_value(&tail.entries).unwrap_or_else(|_| json!([])),
+                );
+                payload.insert(
+                    "active_branch_ids".to_owned(),
+                    serde_json::to_value(&active_branch_ids).unwrap_or_else(|_| json!([])),
+                );
+                payload.insert("returned_entries".to_owned(), json!(returned_entries));
+                payload.insert("has_more".to_owned(), json!(tail.has_more));
+                payload.insert("truncated_by_bytes".to_owned(), json!(truncated_by_bytes));
+                if let Some(next_before) = tail.next_before_id {
+                    payload.insert("next_before_id".to_owned(), json!(next_before));
+                } else if let Some(ref oversized_id) = oversized_entry_id
+                    && tree
+                        .get(oversized_id)
+                        .and_then(|e| e.parent_id.as_ref())
+                        .is_some()
+                {
+                    payload.insert("next_before_id".to_owned(), json!(oversized_id));
+                }
+                if let Some(oversized_id) = oversized_entry_id {
+                    payload.insert("oversized_entry_id".to_owned(), json!(oversized_id));
+                }
+            }
+            Err(_) => {
+                payload.insert("has_more".to_owned(), json!(total_entries > 0));
+                payload.insert("truncated_by_bytes".to_owned(), json!(true));
+            }
+        }
+    }
+
+    // Final defense-in-depth: NEVER emit a SnapshotCatchUp frame exceeding MAX_FRAME_BYTES.
+    let final_val = Value::Object(payload);
+    let final_bytes = serialized_json_len_core(&final_val).unwrap_or(usize::MAX);
+    if final_bytes.saturating_add(512) <= crate::server::MAX_FRAME_BYTES {
+        return final_val;
+    }
+
+    json!({
+        "found": true,
+        "session": summary,
+        "meta": meta,
+        "entries": [],
+        "active_branch_ids": [],
+        "total_entries": total_entries,
+        "returned_entries": 0,
+        "has_more": total_entries > 0,
+        "truncated_by_bytes": true,
+        "latest_seq": latest_seq,
+    })
+}
+
 impl DaemonState {
     pub(crate) async fn rpc_session_create(
         self: &Arc<Self>,
@@ -399,6 +612,12 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let params: SessionOpenParams = parse_params(params)?;
         validate_id_slug("session_id", params.session_id.as_str())?;
+        if params.max_bytes == Some(0) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "max_bytes must be at least 1",
+            ));
+        }
         let record = self
             .ensure_session_loaded(&params.session_id)
             .await
@@ -407,6 +626,11 @@ impl DaemonState {
         let include_active_branch = params.include_active_branch.unwrap_or(true);
         let tail_limit = params.tail_limit;
         let before_entry_id = params.before_entry_id.as_ref();
+        let soft_budget = params
+            .max_bytes
+            .map(|b| b.min(MAX_SESSION_OPEN_RESPONSE_BYTES))
+            .unwrap_or(DEFAULT_SESSION_OPEN_MAX_BYTES);
+        let hard_budget = MAX_SESSION_OPEN_RESPONSE_BYTES;
 
         let build_open_payload = |summary: SessionSummary,
                                   tree: &SessionTree,
@@ -414,7 +638,7 @@ impl DaemonState {
          -> Result<Value, RpcError> {
             let total_entries = tree.len();
             let meta = tree.root_meta();
-            let mut payload = serde_json::Map::with_capacity(8);
+            let mut payload = serde_json::Map::with_capacity(11);
             payload.insert(
                 "session".to_owned(),
                 serde_json::to_value(summary).map_err(map_serde_err)?,
@@ -423,43 +647,135 @@ impl DaemonState {
                 "meta".to_owned(),
                 serde_json::to_value(meta).map_err(map_serde_err)?,
             );
-            if let Some(limit) = tail_limit {
-                let tail = tree
-                    .active_branch_tail(before_entry_id, limit)
-                    .map_err(map_core_err)?;
-                // Serialize directly from `&SessionEntry` references without deep cloning.
-                let entries_val = serde_json::to_value(&tail.entries).map_err(map_serde_err)?;
-                if include_active_branch {
-                    payload.insert("active_branch".to_owned(), entries_val.clone());
+            payload.insert("entries".to_owned(), json!([]));
+            if include_active_branch {
+                payload.insert("active_branch".to_owned(), json!([]));
+            }
+            payload.insert("total_entries".to_owned(), json!(total_entries));
+            payload.insert("returned_entries".to_owned(), json!(0usize));
+            payload.insert("has_more".to_owned(), json!(false));
+            payload.insert("truncated_by_bytes".to_owned(), json!(false));
+            payload.insert("latest_seq".to_owned(), json!(latest_seq));
+
+            let base_bytes = serialized_json_len(&payload)?.saturating_add(512);
+
+            let mut use_full_tree = tail_limit.is_none() && before_entry_id.is_none();
+            let mut cached_branch: Option<Vec<&SessionEntry>> = None;
+            if use_full_tree {
+                let mut full_bytes = base_bytes;
+                for id in tree.entry_ids() {
+                    if let Some(entry) = tree.get(id) {
+                        full_bytes = full_bytes
+                            .saturating_add(serialized_json_len(entry)?.saturating_add(1));
+                        if full_bytes > soft_budget {
+                            use_full_tree = false;
+                            break;
+                        }
+                    }
                 }
-                payload.insert("entries".to_owned(), entries_val);
-                payload.insert("total_entries".to_owned(), json!(total_entries));
-                payload.insert("has_more".to_owned(), json!(tail.has_more));
-                if let Some(next_before) = tail.next_before_id {
-                    payload.insert("next_before_id".to_owned(), json!(next_before));
+                if use_full_tree && include_active_branch {
+                    let branch = tree.active_branch().map_err(map_core_err)?;
+                    for entry in &branch {
+                        full_bytes = full_bytes
+                            .saturating_add(serialized_json_len(entry)?.saturating_add(1));
+                        if full_bytes > soft_budget {
+                            use_full_tree = false;
+                            break;
+                        }
+                    }
+                    if use_full_tree {
+                        cached_branch = Some(branch);
+                    }
                 }
-            } else {
+            }
+
+            if use_full_tree {
                 let entries: Vec<&SessionEntry> = tree
                     .entry_ids()
                     .iter()
                     .filter_map(|id| tree.get(id))
                     .collect();
+                let returned_entries = entries.len();
                 payload.insert(
                     "entries".to_owned(),
                     serde_json::to_value(&entries).map_err(map_serde_err)?,
                 );
                 if include_active_branch {
-                    let branch = tree.active_branch().map_err(map_core_err)?;
+                    let branch = match cached_branch {
+                        Some(b) => b,
+                        None => tree.active_branch().map_err(map_core_err)?,
+                    };
                     payload.insert(
                         "active_branch".to_owned(),
                         serde_json::to_value(&branch).map_err(map_serde_err)?,
                     );
                 }
-                payload.insert("total_entries".to_owned(), json!(total_entries));
+                payload.insert("returned_entries".to_owned(), json!(returned_entries));
                 payload.insert("has_more".to_owned(), json!(false));
+                payload.insert("truncated_by_bytes".to_owned(), json!(false));
+            } else {
+                let multiplier = if include_active_branch {
+                    2usize
+                } else {
+                    1usize
+                };
+                let mut used_bytes = base_bytes;
+                let mut truncated_by_bytes = false;
+                let tail = tree
+                    .active_branch_tail_while(before_entry_id, tail_limit, |entry, page_len| {
+                        let entry_bytes = serialized_json_len_core(entry)?.saturating_add(1);
+                        let cost = entry_bytes.saturating_mul(multiplier);
+                        if used_bytes.saturating_add(cost) > soft_budget {
+                            if page_len == 0 {
+                                if base_bytes.saturating_add(cost) <= hard_budget {
+                                    used_bytes = base_bytes.saturating_add(cost);
+                                    if entry.parent_id.is_some() {
+                                        truncated_by_bytes = true;
+                                    }
+                                    Ok(true)
+                                } else {
+                                    Err(CoreError::InvalidState(format!(
+                                        "session entry '{}' serialized size ({} bytes, include_active_branch={}) exceeds RPC frame limit ({} bytes); retry with include_active_branch=false or read session.jsonl directly",
+                                        entry.id,
+                                        entry_bytes,
+                                        include_active_branch,
+                                        crate::server::MAX_FRAME_BYTES
+                                    )))
+                                }
+                            } else {
+                                truncated_by_bytes = true;
+                                Ok(false)
+                            }
+                        } else {
+                            used_bytes = used_bytes.saturating_add(cost);
+                            Ok(true)
+                        }
+                    })
+                    .map_err(map_core_err)?;
+                // Serialize directly from `&SessionEntry` references without deep cloning.
+                let returned_entries = tail.entries.len();
+                let entries_val = serde_json::to_value(&tail.entries).map_err(map_serde_err)?;
+                if include_active_branch {
+                    payload.insert("active_branch".to_owned(), entries_val.clone());
+                }
+                payload.insert("entries".to_owned(), entries_val);
+                payload.insert("returned_entries".to_owned(), json!(returned_entries));
+                payload.insert("has_more".to_owned(), json!(tail.has_more));
+                payload.insert("truncated_by_bytes".to_owned(), json!(truncated_by_bytes));
+                if let Some(next_before) = tail.next_before_id {
+                    payload.insert("next_before_id".to_owned(), json!(next_before));
+                }
             }
-            payload.insert("latest_seq".to_owned(), json!(latest_seq));
-            Ok(Value::Object(payload))
+
+            let final_val = Value::Object(payload);
+            let final_bytes = serialized_json_len(&final_val)?;
+            if final_bytes.saturating_add(256) > crate::server::MAX_FRAME_BYTES {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "session.open response ({final_bytes} bytes) exceeds RPC frame limit ({} bytes)",
+                    crate::server::MAX_FRAME_BYTES
+                ))));
+            }
+            Ok(final_val)
         };
 
         // Never stall chat switches behind an active LLM/tool turn holding `record.agent` (`BE-1`).
@@ -1735,9 +2051,11 @@ impl DaemonState {
 
         if transitioned_to_killed && !is_self_stop {
             if let Some(updated) = updated_opt {
-                self.handle_task_exited(updated).await;
+                self.handle_task_exited_with_wakeup(updated, wakeup_guard)
+                    .await;
+            } else {
+                drop(wakeup_guard);
             }
-            drop(wakeup_guard);
             drop(ack_guard);
         } else {
             drop(wakeup_guard);

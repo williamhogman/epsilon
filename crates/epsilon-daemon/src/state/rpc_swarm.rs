@@ -16,7 +16,7 @@ use epsilon_core::{
 use epsilon_proto::{
     AgentDisposition, ApprovalDecisionKind, ApprovalStatus, BoardResolution, BoardResolutionStatus,
     CardKind, CardLifecycleState, DaemonEvent, EventScope, MemberState, RpcError, ScheduleId,
-    ScopeId, SessionId, SwarmId, SystemNoticeKind, TaskState, WorkspaceMode,
+    ScopeId, SessionId, SwarmId, SystemNoticeKind, TaskId, TaskState, WorkspaceMode,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -859,7 +859,7 @@ impl DaemonState {
         }
         .await;
 
-        let (spawned, session_paths, wakeup_guards) = match add_result {
+        let (spawned, session_paths, mut wakeup_guards) = match add_result {
             Ok(ok) => ok,
             Err(err) => {
                 for (_, prev) in pre_provisioned {
@@ -895,12 +895,17 @@ impl DaemonState {
                 scopes.set_agent_provenance(format!("{}/{}", params.swarm_id, name), prov.clone());
             }
             if start && !brief.trim().is_empty() {
-                self.enqueue_session_work(
+                let guard = wakeup_guards
+                    .iter()
+                    .position(|g| g.session_id == record.session_id)
+                    .map(|idx| wakeup_guards.remove(idx));
+                self.enqueue_session_work_with_wakeup(
                     record,
                     PendingSessionWork::RunExistingHead {
                         expected_head_id: None,
                     },
                     false,
+                    guard,
                 );
             }
         }
@@ -1483,19 +1488,44 @@ impl DaemonState {
 
         // 4. Execute `SwarmManager::kill_worker` (re-checking `is_dirty` unless `effective_force`
         //    and removing the worktree safely now that no process in this worker is running and
-        //    any requested salvage has completed).
-        let kill_result = {
+        //    any requested salvage has completed). Pre-suppress any requester `swarm wait` tasks
+        //    obsoleted by this kill BEFORE `MemberStateChanged(Killed)` is emitted so no stale
+        //    `TaskCompleted` wakeup can race in.
+        let killed_set: BTreeSet<String> = [params.member.clone()].into_iter().collect();
+        let (kill_result, requester_session_id, pre_suppressed, post_kill_states) = {
             let mut swarm = swarm_arc.lock().await;
-            swarm
+            let req_sid = swarm.member(&requester).map(|m| m.session_id.clone());
+            let predicted_states = Self::predicted_post_kill_roster_states(&swarm, &killed_set);
+            let pre_suppressed = match req_sid.as_ref() {
+                Some(sid) => {
+                    self.pre_suppress_obsoleted_swarm_wait_tasks(
+                        &params.swarm_id,
+                        sid,
+                        &killed_set,
+                        &predicted_states,
+                    )
+                    .await
+                }
+                None => Vec::new(),
+            };
+            let res = swarm
                 .kill_worker(&requester, &params.member, effective_force)
-                .await
+                .await;
+            let actual_states = if res.is_ok() {
+                Self::roster_member_states(&swarm)
+            } else {
+                BTreeMap::new()
+            };
+            (res, req_sid, pre_suppressed, actual_states)
         };
 
         let killed = match kill_result {
             Ok(killed) => killed,
             Err(err) => {
                 // Kill was refused (e.g. worker dirtied the worktree right before stopping):
-                // restore session dispatch cleanly so the worker is NOT marked permanently dead.
+                // rollback pre-suppressed wait tasks and restore session dispatch cleanly so the
+                // worker is NOT marked permanently dead.
+                self.rollback_suppressed_swarm_wait_tasks(&pre_suppressed);
                 let resume = existing_record
                     .as_ref()
                     .and_then(|r| Self::prepare_rollback_single_record(r, self.is_draining()));
@@ -1532,6 +1562,17 @@ impl DaemonState {
         }
         drop(agent_guard);
         self.cleanup_session_tmp(&killed.session_id);
+
+        if let Some(req_sid) = requester_session_id.as_ref() {
+            self.finalize_obsoleted_swarm_wait_tasks(
+                &params.swarm_id,
+                req_sid,
+                &killed_set,
+                &post_kill_states,
+                &pre_suppressed,
+            )
+            .await;
+        }
 
         self.finalize_killed_members_teardown(
             &params.swarm_id,
@@ -2158,10 +2199,31 @@ impl DaemonState {
                 }
             }
 
-            // Step 4: Irreversible post-order teardown.
+            // Step 4: Irreversible post-order teardown. Pre-suppress obsoleted requester
+            //         `swarm wait` tasks BEFORE `MemberStateChanged(Killed)` is emitted.
+            let killed_set: BTreeSet<String> = targets.iter().map(|(n, _, _)| n.clone()).collect();
+            let requester_session_id = swarm.member(requester).map(|m| m.session_id.clone());
+            let predicted_states = Self::predicted_post_kill_roster_states(&swarm, &killed_set);
+            let pre_suppressed = match requester_session_id.as_ref() {
+                Some(sid) => {
+                    self.pre_suppress_obsoleted_swarm_wait_tasks(
+                        swarm_id,
+                        sid,
+                        &killed_set,
+                        &predicted_states,
+                    )
+                    .await
+                }
+                None => Vec::new(),
+            };
             let kill_result = swarm
                 .kill_worker_subtree(requester, root_member, effective_force)
                 .await;
+            let post_kill_states = if kill_result.is_ok() {
+                Self::roster_member_states(&swarm)
+            } else {
+                BTreeMap::new()
+            };
             drop(swarm);
 
             match kill_result {
@@ -2202,9 +2264,22 @@ impl DaemonState {
                         }
                     }
                     drop(agent_guards);
+                    if let Some(req_sid) = requester_session_id.as_ref() {
+                        let actual_killed: BTreeSet<String> =
+                            list.iter().map(|m| m.name.clone()).collect();
+                        self.finalize_obsoleted_swarm_wait_tasks(
+                            swarm_id,
+                            req_sid,
+                            &actual_killed,
+                            &post_kill_states,
+                            &pre_suppressed,
+                        )
+                        .await;
+                    }
                     list
                 }
                 Err(err) => {
+                    self.rollback_suppressed_swarm_wait_tasks(&pre_suppressed);
                     let to_resume =
                         Self::prepare_rollback_paused_records(&frozen_records, self.is_draining());
                     drop(agent_guards);
@@ -2399,9 +2474,30 @@ impl DaemonState {
                     }
                 }
 
+                let killed_set: BTreeSet<String> =
+                    targets.iter().map(|(n, _, _)| n.clone()).collect();
+                let requester_session_id = swarm.member(requester).map(|m| m.session_id.clone());
+                let predicted_states = Self::predicted_post_kill_roster_states(&swarm, &killed_set);
+                let pre_suppressed = match requester_session_id.as_ref() {
+                    Some(sid) => {
+                        self.pre_suppress_obsoleted_swarm_wait_tasks(
+                            swarm_id,
+                            sid,
+                            &killed_set,
+                            &predicted_states,
+                        )
+                        .await
+                    }
+                    None => Vec::new(),
+                };
                 let kill_result = swarm
                     .kill_worker_subtree(requester, root_member, true)
                     .await;
+                let post_kill_states = if kill_result.is_ok() {
+                    Self::roster_member_states(&swarm)
+                } else {
+                    BTreeMap::new()
+                };
                 drop(swarm);
 
                 match kill_result {
@@ -2457,6 +2553,18 @@ impl DaemonState {
                             Self::prepare_rollback_paused_records(&leftover, self.is_draining())
                         };
                         drop(agent_guards);
+                        if let Some(req_sid) = requester_session_id.as_ref() {
+                            let actual_killed: BTreeSet<String> =
+                                list.iter().map(|m| m.name.clone()).collect();
+                            self.finalize_obsoleted_swarm_wait_tasks(
+                                swarm_id,
+                                req_sid,
+                                &actual_killed,
+                                &post_kill_states,
+                                &pre_suppressed,
+                            )
+                            .await;
+                        }
                         for record in leftover_to_resume {
                             self.spawn_session_driver(record);
                         }
@@ -2464,6 +2572,7 @@ impl DaemonState {
                         break;
                     }
                     Err(err) => {
+                        self.rollback_suppressed_swarm_wait_tasks(&pre_suppressed);
                         let to_resume = Self::prepare_rollback_paused_records(
                             &paused_records,
                             self.is_draining(),
@@ -2704,10 +2813,10 @@ impl DaemonState {
             message.seq,
             &wake_ups,
             &member_meta,
+            wakeup_guards,
         )
         .await
         .map_err(map_core_err)?;
-        drop(wakeup_guards);
 
         self.flush_swarm_events(&swarm_id).await;
         self.notify_swarm_activity(&swarm_id).await;
@@ -2879,6 +2988,7 @@ impl DaemonState {
         message_seq: u64,
         wake_ups: &[WakeUpDelivery],
         member_meta: &BTreeMap<String, (String, String)>,
+        mut wakeup_guards: Vec<WakeupGuard>,
     ) -> CoreResult<()> {
         let board_entry = if let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() {
             let swarm = swarm_arc.lock().await;
@@ -2891,7 +3001,12 @@ impl DaemonState {
         };
 
         for delivery in wake_ups {
+            let wakeup_guard = wakeup_guards
+                .iter()
+                .position(|g| g.session_id == delivery.session_id)
+                .map(|idx| wakeup_guards.remove(idx));
             if self.is_session_killed(&delivery.session_id) {
+                drop(wakeup_guard);
                 continue;
             }
             {
@@ -2924,12 +3039,13 @@ impl DaemonState {
                         )
                         .await?
                     } else {
+                        drop(wakeup_guard);
                         continue;
                     }
                 }
             };
 
-            self.enqueue_session_work(
+            self.enqueue_session_work_with_wakeup(
                 record,
                 PendingSessionWork::SwarmMention {
                     swarm_id: swarm_id.clone(),
@@ -2938,9 +3054,237 @@ impl DaemonState {
                     unread_messages: delivery.unread_messages.clone(),
                 },
                 delivery.delivery_mode == WakeUpMode::QueueSteer,
+                wakeup_guard,
             );
         }
         Ok(())
+    }
+
+    fn roster_member_states(swarm: &SwarmManager) -> BTreeMap<String, MemberState> {
+        swarm
+            .roster()
+            .members
+            .iter()
+            .map(|(name, member)| (name.clone(), member.state))
+            .collect()
+    }
+
+    fn predicted_post_kill_roster_states(
+        swarm: &SwarmManager,
+        killed_members: &BTreeSet<String>,
+    ) -> BTreeMap<String, MemberState> {
+        swarm
+            .roster()
+            .members
+            .iter()
+            .map(|(name, member)| {
+                let state = if killed_members.contains(name) {
+                    MemberState::Killed
+                } else {
+                    member.state
+                };
+                (name.clone(), state)
+            })
+            .collect()
+    }
+
+    async fn pre_suppress_obsoleted_swarm_wait_tasks(
+        &self,
+        swarm_id: &SwarmId,
+        requester_session_id: &SessionId,
+        killed_members: &BTreeSet<String>,
+        post_kill_roster_states: &BTreeMap<String, MemberState>,
+    ) -> Vec<TaskId> {
+        let tasks = self.list_all_tasks(Some(requester_session_id)).await;
+        let candidate_ids: Vec<TaskId> = tasks
+            .into_iter()
+            .filter(|task| task.state == TaskState::Running)
+            .filter(|task| {
+                parse_swarm_wait_task_target(&task.command, swarm_id).is_some_and(|target| {
+                    is_swarm_wait_task_obsoleted(
+                        &target,
+                        swarm_id,
+                        killed_members,
+                        post_kill_roster_states,
+                    )
+                })
+            })
+            .map(|task| task.id)
+            .collect();
+        if candidate_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut suppressed = self
+            .suppressed_task_wakeups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inserted = Vec::with_capacity(candidate_ids.len());
+        for tid in candidate_ids {
+            if suppressed.insert(tid.clone()) {
+                inserted.push(tid);
+            }
+        }
+        inserted
+    }
+
+    fn rollback_suppressed_swarm_wait_tasks(&self, task_ids: &[TaskId]) {
+        if task_ids.is_empty() {
+            return;
+        }
+        let mut suppressed = self
+            .suppressed_task_wakeups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for tid in task_ids {
+            suppressed.remove(tid);
+        }
+    }
+
+    async fn finalize_obsoleted_swarm_wait_tasks(
+        &self,
+        swarm_id: &SwarmId,
+        requester_session_id: &SessionId,
+        killed_members: &BTreeSet<String>,
+        post_kill_roster_states: &BTreeMap<String, MemberState>,
+        pre_suppressed: &[TaskId],
+    ) {
+        // 1. Collect all running obsoleted `swarm wait` tasks (union of pre_suppressed + fresh scan).
+        let mut target_ids: BTreeSet<TaskId> = pre_suppressed.iter().cloned().collect();
+        let current_tasks = self.list_all_tasks(Some(requester_session_id)).await;
+        for task in current_tasks {
+            if task.state == TaskState::Running
+                && parse_swarm_wait_task_target(&task.command, swarm_id).is_some_and(|target| {
+                    is_swarm_wait_task_obsoleted(
+                        &target,
+                        swarm_id,
+                        killed_members,
+                        post_kill_roster_states,
+                    )
+                })
+            {
+                self.suppressed_task_wakeups
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(task.id.clone());
+                target_ids.insert(task.id);
+            }
+        }
+
+        // 2. Silently tear down running obsoleted `swarm wait` tasks while publishing honest
+        //    `TaskExited` observability.
+        for tid in &target_ids {
+            if let Some(os_runner) = &self.os_process {
+                if let Ok((updated, transitioned, _)) =
+                    os_runner.kill_task_with_outcome(tid, false).await
+                    && transitioned
+                {
+                    self.suppressed_task_wakeups
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(tid);
+                    self.record_task(updated.clone());
+                    self.events.publish(
+                        EventScope::Session(requester_session_id.clone()),
+                        DaemonEvent::TaskExited { task: updated },
+                    );
+                }
+            } else {
+                let before = self.process.task_status(tid).await.ok();
+                let _ = self.process.kill_task(tid).await;
+                if let Ok(updated) = self.process.task_status(tid).await {
+                    self.record_task(updated.clone());
+                    if before
+                        .as_ref()
+                        .is_some_and(|b| b.state == TaskState::Running)
+                        && updated.state == TaskState::Killed
+                    {
+                        self.suppressed_task_wakeups
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(tid);
+                        self.events.publish(
+                            EventScope::Session(requester_session_id.clone()),
+                            DaemonEvent::TaskExited { task: updated },
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Prune already-queued stale `TaskCompleted` / `TaskCompletedBatch` entries for
+        //    obsoleted `swarm wait` tasks from the requester's `dispatch.inbox` (Timeline B).
+        let requester_record = self
+            .sessions
+            .lock()
+            .await
+            .get(requester_session_id)
+            .cloned();
+        if let Some(record) = requester_record {
+            let mut pruned_tasks = Vec::new();
+            {
+                let mut dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let old_inbox = std::mem::take(&mut dispatch.inbox);
+                for item in old_inbox {
+                    match item {
+                        PendingSessionWork::TaskCompleted(task) => {
+                            let obsolete = parse_swarm_wait_task_target(&task.command, swarm_id)
+                                .is_some_and(|target| {
+                                    is_swarm_wait_task_obsoleted(
+                                        &target,
+                                        swarm_id,
+                                        killed_members,
+                                        post_kill_roster_states,
+                                    )
+                                });
+                            if obsolete {
+                                pruned_tasks.push(task);
+                            } else {
+                                dispatch
+                                    .inbox
+                                    .push_back(PendingSessionWork::TaskCompleted(task));
+                            }
+                        }
+                        PendingSessionWork::TaskCompletedBatch(tasks) => {
+                            let mut kept = Vec::with_capacity(tasks.len());
+                            for task in tasks {
+                                let obsolete =
+                                    parse_swarm_wait_task_target(&task.command, swarm_id)
+                                        .is_some_and(|target| {
+                                            is_swarm_wait_task_obsoleted(
+                                                &target,
+                                                swarm_id,
+                                                killed_members,
+                                                post_kill_roster_states,
+                                            )
+                                        });
+                                if obsolete {
+                                    pruned_tasks.push(task);
+                                } else {
+                                    kept.push(task);
+                                }
+                            }
+                            if !kept.is_empty() {
+                                dispatch
+                                    .inbox
+                                    .push_back(PendingSessionWork::TaskCompletedBatch(kept));
+                            }
+                        }
+                        other => dispatch.inbox.push_back(other),
+                    }
+                }
+            }
+            for task in pruned_tasks {
+                self.events.publish(
+                    EventScope::Session(requester_session_id.clone()),
+                    DaemonEvent::TaskExited { task },
+                );
+            }
+        }
+
+        self.drain_notify.notify_waiters();
     }
 
     pub(crate) async fn notify_swarm_activity(&self, swarm_id: &SwarmId) {
@@ -3152,5 +3496,432 @@ impl WorkspaceBackend for InheritOverrideWorkspaceBackend {
 
     async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport> {
         self.inner.salvage(handle).await
+    }
+}
+
+/// Parsed target of a background `epsilon swarm wait` task command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SwarmWaitTaskTarget {
+    pub(super) swarm_id: SwarmId,
+    pub(super) members: BTreeSet<String>,
+    pub(super) any: bool,
+}
+
+fn tokenize_simple_shell_command(command: &str) -> Option<Vec<String>> {
+    // Fail closed on any shell chaining, subshell, pipeline, redirection, backgrounding, or newline.
+    if command.trim().is_empty()
+        || command.contains("&&")
+        || command.contains("||")
+        || command.contains("$(")
+        || command.contains([';', '|', '`', '\n', '\r', '>', '<', '&'])
+    {
+        return None;
+    }
+
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut saw_token_char = false;
+
+    for ch in command.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            saw_token_char = true;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            saw_token_char = true;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => escaped = true,
+                _ => current.push(ch),
+            }
+            saw_token_char = true;
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                saw_token_char = true;
+            }
+            '"' => {
+                in_double = true;
+                saw_token_char = true;
+            }
+            '\\' => {
+                escaped = true;
+                saw_token_char = true;
+            }
+            c if c.is_whitespace() => {
+                if saw_token_char {
+                    tokens.push(std::mem::take(&mut current));
+                    saw_token_char = false;
+                }
+            }
+            c => {
+                current.push(c);
+                saw_token_char = true;
+            }
+        }
+    }
+
+    if in_single || in_double || escaped {
+        return None;
+    }
+    if saw_token_char {
+        tokens.push(current);
+    }
+    Some(tokens)
+}
+
+fn parse_env_assignment(tok: &str) -> Option<(&str, &str)> {
+    let (key, val) = tok.split_once('=')?;
+    let mut chars = key.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((key, val))
+}
+
+/// Conservatively parse a simple single-command `epsilon ... swarm wait ...` invocation.
+///
+/// Fails closed (`None`) on any compound shell script, pipeline, subshell, redirection,
+/// non-`epsilon` binary, or unrecognized flag so unrelated background tasks are NEVER suppressed.
+pub(super) fn parse_swarm_wait_task_target(
+    command: &str,
+    default_swarm_id: &SwarmId,
+) -> Option<SwarmWaitTaskTarget> {
+    let tokens = tokenize_simple_shell_command(command)?;
+    let mut idx = 0usize;
+    let mut effective_default_swarm = default_swarm_id.clone();
+
+    // Skip optional leading simple `KEY=VAL` environment assignments (respecting `EPSILON_SWARM`).
+    while idx < tokens.len() {
+        if let Some((key, val)) = parse_env_assignment(&tokens[idx]) {
+            if key == "EPSILON_SWARM" && !val.trim().is_empty() {
+                effective_default_swarm = SwarmId::from(val.trim());
+            }
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    let bin = tokens.get(idx)?.as_str();
+    if bin != "epsilon" && !bin.ends_with("/epsilon") {
+        return None;
+    }
+    idx += 1;
+
+    // Skip optional global flags before `swarm`.
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "swarm" {
+            break;
+        }
+        match tok {
+            "--no-autostart" | "--json" => {
+                idx += 1;
+            }
+            "--socket" | "--home" | "--config" => {
+                idx += 2;
+                if idx > tokens.len() {
+                    return None;
+                }
+            }
+            t if t.starts_with("--socket=")
+                || t.starts_with("--home=")
+                || t.starts_with("--config=") =>
+            {
+                idx += 1;
+            }
+            _ => return None,
+        }
+    }
+
+    if tokens.get(idx).map(String::as_str) != Some("swarm") {
+        return None;
+    }
+    idx += 1;
+    if tokens.get(idx).map(String::as_str) != Some("wait") {
+        return None;
+    }
+    idx += 1;
+
+    let mut explicit_swarm: Option<SwarmId> = None;
+    let mut members: BTreeSet<String> = BTreeSet::new();
+    let mut any = false;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        match tok {
+            "--any" => {
+                any = true;
+                idx += 1;
+            }
+            "--json" | "--no-autostart" => {
+                idx += 1;
+            }
+            "--swarm" | "-s" => {
+                let val = tokens.get(idx + 1)?.trim();
+                if val.is_empty() {
+                    return None;
+                }
+                explicit_swarm = Some(SwarmId::from(val));
+                idx += 2;
+            }
+            t if t.starts_with("--swarm=") => {
+                let val = t.strip_prefix("--swarm=")?.trim();
+                if val.is_empty() {
+                    return None;
+                }
+                explicit_swarm = Some(SwarmId::from(val));
+                idx += 1;
+            }
+            "--members" | "-m" => {
+                let val = tokens.get(idx + 1)?;
+                for part in val.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        members.insert(trimmed.to_owned());
+                    }
+                }
+                idx += 2;
+            }
+            t if t.starts_with("--members=") => {
+                let val = t.strip_prefix("--members=")?;
+                for part in val.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        members.insert(trimmed.to_owned());
+                    }
+                }
+                idx += 1;
+            }
+            "--timeout-ms" | "--socket" | "--home" | "--config" => {
+                idx += 2;
+                if idx > tokens.len() {
+                    return None;
+                }
+            }
+            t if t.starts_with("--timeout-ms=")
+                || t.starts_with("--socket=")
+                || t.starts_with("--home=")
+                || t.starts_with("--config=") =>
+            {
+                idx += 1;
+            }
+            _ => return None,
+        }
+    }
+
+    Some(SwarmWaitTaskTarget {
+        swarm_id: explicit_swarm.unwrap_or(effective_default_swarm),
+        members,
+        any,
+    })
+}
+
+/// Determine whether a parsed `epsilon swarm wait` task is obsoleted by killing `killed_members`
+/// in `swarm_id`, given the post-kill roster member states.
+pub(super) fn is_swarm_wait_task_obsoleted(
+    target: &SwarmWaitTaskTarget,
+    swarm_id: &SwarmId,
+    killed_members: &BTreeSet<String>,
+    post_kill_roster_states: &BTreeMap<String, MemberState>,
+) -> bool {
+    if &target.swarm_id != swarm_id || killed_members.is_empty() {
+        return false;
+    }
+    if !target.members.is_empty() {
+        let intersects_killed = target.members.iter().any(|m| killed_members.contains(m));
+        if !intersects_killed {
+            return false;
+        }
+        if !target.any {
+            target
+                .members
+                .iter()
+                .all(|m| post_kill_roster_states.get(m) == Some(&MemberState::Killed))
+        } else {
+            let has_clean_settlement = target.members.iter().any(|m| {
+                matches!(
+                    post_kill_roster_states.get(m),
+                    Some(MemberState::Waiting | MemberState::Stopped)
+                )
+            });
+            !has_clean_settlement
+        }
+    } else {
+        // Watching all non-coordinator workers: obsoleted iff zero live non-coordinator workers remain.
+        !post_kill_roster_states.iter().any(|(name, state)| {
+            name != epsilon_core::COORDINATOR_NAME && *state != MemberState::Killed
+        })
+    }
+}
+
+#[cfg(test)]
+mod swarm_wait_suppression_tests {
+    use super::*;
+
+    #[test]
+    fn parse_swarm_wait_task_target_accepts_valid_and_rejects_compound_or_unrelated() {
+        let default_sw = SwarmId::from("sw-default");
+
+        let parsed = parse_swarm_wait_task_target(
+            "/usr/local/bin/epsilon --no-autostart --socket /tmp/d.sock swarm wait --members w1,w2 --timeout-ms 5000 --json",
+            &default_sw,
+        )
+        .expect("valid swarm wait");
+        assert_eq!(parsed.swarm_id, default_sw);
+        assert_eq!(
+            parsed.members,
+            BTreeSet::from(["w1".to_owned(), "w2".to_owned()])
+        );
+        assert!(!parsed.any);
+
+        let parsed_explicit = parse_swarm_wait_task_target(
+            "epsilon swarm wait -s sw-other -m w1 --members=w3 --any",
+            &default_sw,
+        )
+        .expect("explicit swarm and repeatable members");
+        assert_eq!(parsed_explicit.swarm_id, SwarmId::from("sw-other"));
+        assert_eq!(
+            parsed_explicit.members,
+            BTreeSet::from(["w1".to_owned(), "w3".to_owned()])
+        );
+        assert!(parsed_explicit.any);
+
+        // Compound scripts, pipelines, redirections, and other subcommands MUST fail closed.
+        assert_eq!(
+            parse_swarm_wait_task_target(
+                "epsilon swarm wait --members w1 && echo done",
+                &default_sw
+            ),
+            None
+        );
+        assert_eq!(
+            parse_swarm_wait_task_target("epsilon swarm wait --members w1; echo done", &default_sw),
+            None
+        );
+        assert_eq!(
+            parse_swarm_wait_task_target("epsilon swarm wait --members w1 | cat", &default_sw),
+            None
+        );
+        assert_eq!(
+            parse_swarm_wait_task_target("epsilon swarm wait --members w1 > out.json", &default_sw),
+            None
+        );
+        assert_eq!(
+            parse_swarm_wait_task_target("epsilon swarm status", &default_sw),
+            None
+        );
+        assert_eq!(parse_swarm_wait_task_target("sleep 10", &default_sw), None);
+    }
+
+    #[test]
+    fn is_swarm_wait_task_obsoleted_respects_partial_kills_any_and_all_workers() {
+        let sw = SwarmId::from("sw-1");
+        let other_sw = SwarmId::from("sw-2");
+
+        // Partial kill on `--members w1,w2` while w2 is still Working -> NOT obsoleted.
+        let target_all = SwarmWaitTaskTarget {
+            swarm_id: sw.clone(),
+            members: BTreeSet::from(["w1".to_owned(), "w2".to_owned()]),
+            any: false,
+        };
+        let killed_w1 = BTreeSet::from(["w1".to_owned()]);
+        let states_partial = BTreeMap::from([
+            ("coordinator".to_owned(), MemberState::Working),
+            ("w1".to_owned(), MemberState::Killed),
+            ("w2".to_owned(), MemberState::Working),
+        ]);
+        assert!(!is_swarm_wait_task_obsoleted(
+            &target_all,
+            &sw,
+            &killed_w1,
+            &states_partial
+        ));
+
+        // Killing w2 when w1 is already Killed -> obsoleted!
+        let killed_w2 = BTreeSet::from(["w2".to_owned()]);
+        let states_both_killed = BTreeMap::from([
+            ("coordinator".to_owned(), MemberState::Working),
+            ("w1".to_owned(), MemberState::Killed),
+            ("w2".to_owned(), MemberState::Killed),
+        ]);
+        assert!(is_swarm_wait_task_obsoleted(
+            &target_all,
+            &sw,
+            &killed_w2,
+            &states_both_killed
+        ));
+
+        // Wrong swarm -> never obsoleted.
+        assert!(!is_swarm_wait_task_obsoleted(
+            &target_all,
+            &other_sw,
+            &killed_w2,
+            &states_both_killed
+        ));
+
+        // `--any` with w1 Killed and w2 Waiting -> NOT obsoleted (w2 cleanly settled).
+        let target_any = SwarmWaitTaskTarget {
+            swarm_id: sw.clone(),
+            members: BTreeSet::from(["w1".to_owned(), "w2".to_owned()]),
+            any: true,
+        };
+        let states_w2_waiting = BTreeMap::from([
+            ("coordinator".to_owned(), MemberState::Working),
+            ("w1".to_owned(), MemberState::Killed),
+            ("w2".to_owned(), MemberState::Waiting),
+        ]);
+        assert!(!is_swarm_wait_task_obsoleted(
+            &target_any,
+            &sw,
+            &killed_w1,
+            &states_w2_waiting
+        ));
+        // `--any` with w1 Killed and w2 still Working -> obsoleted (no clean settlement).
+        assert!(is_swarm_wait_task_obsoleted(
+            &target_any,
+            &sw,
+            &killed_w1,
+            &states_partial
+        ));
+
+        // Empty `--members` (all workers): only obsoleted when zero live workers remain.
+        let target_empty = SwarmWaitTaskTarget {
+            swarm_id: sw.clone(),
+            members: BTreeSet::new(),
+            any: false,
+        };
+        assert!(!is_swarm_wait_task_obsoleted(
+            &target_empty,
+            &sw,
+            &killed_w1,
+            &states_partial
+        ));
+        assert!(is_swarm_wait_task_obsoleted(
+            &target_empty,
+            &sw,
+            &killed_w2,
+            &states_both_killed
+        ));
     }
 }

@@ -273,25 +273,21 @@ impl SessionTree {
         Ok(Some(active))
     }
 
-    /// Walk backwards from `head_id` (or strictly before `before_entry_id`) collecting up to
-    /// `limit` entries on the active branch in chronological order (`O(limit)`).
-    pub fn active_branch_tail(
+    /// Walk backwards from `head_id` (or strictly before `before_entry_id`) on the active branch,
+    /// collecting entries while `accept(entry, page_len)` returns `Ok(true)` and (if `limit` is
+    /// `Some(max)`) fewer than `max` entries have been collected.
+    ///
+    /// Returns entries in strictly chronological order (oldest -> newest) along with `has_more`
+    /// and `next_before_id`. Validates `before_entry_id` fail-closed even when `limit == Some(0)`.
+    pub fn active_branch_tail_while<F>(
         &self,
         before_entry_id: Option<&EntryId>,
-        limit: usize,
-    ) -> CoreResult<ActiveBranchTail<'_>> {
-        if limit == 0 {
-            return Ok(ActiveBranchTail {
-                entries: Vec::new(),
-                has_more: before_entry_id
-                    .and_then(|id| self.entries.get(id))
-                    .and_then(|e| e.parent_id.as_ref())
-                    .is_some()
-                    || (before_entry_id.is_none() && self.head_id.is_some()),
-                next_before_id: before_entry_id.cloned(),
-            });
-        }
-
+        limit: Option<usize>,
+        mut accept: F,
+    ) -> CoreResult<ActiveBranchTail<'_>>
+    where
+        F: FnMut(&SessionEntry, usize) -> CoreResult<bool>,
+    {
         let start_cursor = match before_entry_id {
             Some(before_id) => {
                 let anchor = self
@@ -303,6 +299,19 @@ impl SessionTree {
             None => self.head_id.as_ref(),
         };
 
+        if limit == Some(0) {
+            let has_more = start_cursor.is_some();
+            return Ok(ActiveBranchTail {
+                entries: Vec::new(),
+                has_more,
+                next_before_id: if has_more {
+                    before_entry_id.cloned()
+                } else {
+                    None
+                },
+            });
+        }
+
         let Some(mut cursor) = start_cursor else {
             return Ok(ActiveBranchTail {
                 entries: Vec::new(),
@@ -311,10 +320,12 @@ impl SessionTree {
             });
         };
 
-        let mut page = Vec::with_capacity(limit.min(self.order.len()));
+        let initial_cap = limit
+            .map(|max| max.min(self.order.len()))
+            .unwrap_or_else(|| self.order.len().min(64));
+        let mut page = Vec::with_capacity(initial_cap);
         let mut visited = BTreeSet::new();
-        let mut has_more = false;
-        while page.len() < limit {
+        let has_more = loop {
             if !visited.insert(cursor) {
                 return Err(CoreError::InvalidState(format!(
                     "cycle detected in session tree at entry '{cursor}'"
@@ -324,21 +335,25 @@ impl SessionTree {
                 .entries
                 .get(cursor)
                 .ok_or_else(|| CoreError::EntryNotFound(cursor.clone()))?;
+            if !accept(entry, page.len())? {
+                break true;
+            }
             page.push(entry);
             match entry.parent_id.as_ref() {
                 Some(parent) => {
-                    if page.len() == limit {
-                        has_more = true;
-                        break;
+                    if limit.is_some_and(|max| page.len() >= max) {
+                        break true;
                     }
                     cursor = parent;
                 }
-                None => break,
+                None => break false,
             }
-        }
+        };
         page.reverse();
         let next_before_id = if has_more {
-            page.first().map(|e| e.id.clone())
+            page.first()
+                .map(|e| e.id.clone())
+                .or_else(|| before_entry_id.cloned())
         } else {
             None
         };
@@ -347,6 +362,16 @@ impl SessionTree {
             has_more,
             next_before_id,
         })
+    }
+
+    /// Walk backwards from `head_id` (or strictly before `before_entry_id`) collecting up to
+    /// `limit` entries on the active branch in chronological order (`O(limit)`).
+    pub fn active_branch_tail(
+        &self,
+        before_entry_id: Option<&EntryId>,
+        limit: usize,
+    ) -> CoreResult<ActiveBranchTail<'_>> {
+        self.active_branch_tail_while(before_entry_id, Some(limit), |_, _| Ok(true))
     }
 
     /// Project the active context window for model execution (ADR 0004, PR-02).
@@ -449,5 +474,129 @@ mod tail_tests {
         assert_eq!(ids3, vec!["e1", "e2"]);
         assert!(!page3.has_more);
         assert_eq!(page3.next_before_id, None);
+    }
+
+    #[test]
+    fn active_branch_tail_while_budget_paginates_with_zero_gaps_or_duplicates() {
+        let mut tree = SessionTree::new();
+        let mut prev: Option<EntryId> = None;
+        for i in 1..=9 {
+            let id = EntryId::from(format!("e{i}"));
+            tree.append(SessionEntry {
+                id: id.clone(),
+                parent_id: prev.clone(),
+                ts_ms: i,
+                kind: EntryKind::UserMessage {
+                    text: "x".repeat(i as usize * 10),
+                    mode: PromptMode::Normal,
+                },
+                idempotency_key: None,
+            })
+            .expect("append");
+            prev = Some(id);
+        }
+
+        // Paginate with a synthetic budget of 120 chars per page (always accepting page_len == 0).
+        let mut cursor: Option<EntryId> = None;
+        let mut pages_rev: Vec<Vec<String>> = Vec::new();
+        loop {
+            let mut used = 0usize;
+            let tail = tree
+                .active_branch_tail_while(cursor.as_ref(), None, |entry, page_len| {
+                    let cost = match &entry.kind {
+                        EntryKind::UserMessage { text, .. } => text.len(),
+                        _ => 0,
+                    };
+                    if used + cost > 120 && page_len > 0 {
+                        Ok(false)
+                    } else {
+                        used += cost;
+                        Ok(true)
+                    }
+                })
+                .expect("tail_while");
+            assert!(!tail.entries.is_empty());
+            pages_rev.push(
+                tail.entries
+                    .iter()
+                    .map(|e| e.id.as_str().to_owned())
+                    .collect(),
+            );
+            if !tail.has_more {
+                assert_eq!(tail.next_before_id, None);
+                break;
+            }
+            let next = tail.next_before_id.expect("next_before_id when has_more");
+            assert_eq!(next.as_str(), tail.entries[0].id.as_str());
+            cursor = Some(next);
+        }
+
+        let assembled: Vec<String> = pages_rev.into_iter().rev().flatten().collect();
+        let expected: Vec<String> = (1..=9).map(|i| format!("e{i}")).collect();
+        assert_eq!(assembled, expected);
+    }
+
+    #[test]
+    fn active_branch_tail_while_limit_zero_and_root_and_unknown_anchor_fail_closed() {
+        let mut tree = SessionTree::new();
+        tree.append(SessionEntry {
+            id: EntryId::from("e1"),
+            parent_id: None,
+            ts_ms: 1,
+            kind: EntryKind::UserMessage {
+                text: "root".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            idempotency_key: None,
+        })
+        .expect("append e1");
+        tree.append(SessionEntry {
+            id: EntryId::from("e2"),
+            parent_id: Some(EntryId::from("e1")),
+            ts_ms: 2,
+            kind: EntryKind::UserMessage {
+                text: "child".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            idempotency_key: None,
+        })
+        .expect("append e2");
+
+        // Unknown before_entry_id fails closed EVEN when limit == Some(0).
+        let err = tree
+            .active_branch_tail_while(Some(&EntryId::from("missing")), Some(0), |_, _| Ok(true))
+            .expect_err("unknown before_entry_id must fail closed");
+        assert!(matches!(err, CoreError::EntryNotFound(id) if id.as_str() == "missing"));
+
+        // limit == Some(0) with None reports has_more == true and empty entries.
+        let zero_head = tree
+            .active_branch_tail_while(None, Some(0), |_, _| Ok(true))
+            .expect("limit 0");
+        assert!(zero_head.entries.is_empty());
+        assert!(zero_head.has_more);
+        assert_eq!(zero_head.next_before_id, None);
+
+        // limit == Some(0) at e2 reports has_more == true with next_before_id == Some("e2").
+        let zero_e2 = tree
+            .active_branch_tail_while(Some(&EntryId::from("e2")), Some(0), |_, _| Ok(true))
+            .expect("limit 0 at e2");
+        assert!(zero_e2.entries.is_empty());
+        assert!(zero_e2.has_more);
+        assert_eq!(zero_e2.next_before_id, Some(EntryId::from("e2")));
+
+        // before_entry_id at root returns empty with has_more == false, next_before_id == None.
+        let at_root = tree
+            .active_branch_tail_while(Some(&EntryId::from("e1")), None, |_, _| Ok(true))
+            .expect("before root");
+        assert!(at_root.entries.is_empty());
+        assert!(!at_root.has_more);
+        assert_eq!(at_root.next_before_id, None);
+
+        let at_root_zero = tree
+            .active_branch_tail_while(Some(&EntryId::from("e1")), Some(0), |_, _| Ok(true))
+            .expect("limit 0 before root");
+        assert!(at_root_zero.entries.is_empty());
+        assert!(!at_root_zero.has_more);
+        assert_eq!(at_root_zero.next_before_id, None);
     }
 }

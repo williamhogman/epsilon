@@ -2866,17 +2866,18 @@ impl DaemonState {
 
         let mut dispatched = false;
         if let Some(head_id) = run_head_cas {
-            self.enqueue_session_work(
+            self.enqueue_session_work_with_wakeup(
                 Arc::clone(&record),
                 PendingSessionWork::RunExistingHead {
                     expected_head_id: Some(head_id),
                 },
                 urgent_run,
+                wakeup_guard.take(),
             );
             dispatched = true;
         }
         for (summary, keep_recent, focus) in pending_compacts {
-            self.enqueue_session_work(
+            self.enqueue_session_work_with_wakeup(
                 Arc::clone(&record),
                 PendingSessionWork::Compact {
                     summary,
@@ -2884,6 +2885,7 @@ impl DaemonState {
                     focus,
                 },
                 false,
+                wakeup_guard.take(),
             );
             dispatched = true;
         }

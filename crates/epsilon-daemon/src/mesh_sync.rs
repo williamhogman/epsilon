@@ -910,9 +910,9 @@ impl DaemonState {
                 batch.msg_seq,
                 &batch.wake_ups,
                 &batch.member_meta,
+                batch.guards,
             )
             .await?;
-            drop(batch.guards);
         }
 
         if applied_count > 0 {
@@ -1098,9 +1098,9 @@ impl DaemonState {
                 batch.msg_seq,
                 &batch.wake_ups,
                 &batch.member_meta,
+                batch.guards,
             )
             .await?;
-            drop(batch.guards);
         }
 
         if applied_count > 0 {
