@@ -31,8 +31,9 @@ use url::Url;
 use crate::auth::{OpenAiAuth, redact_secret, sanitize_url_for_log, validate_response_id};
 use crate::sse::{SseFrame, SseParser};
 use crate::wire::{
-    OpenAiResponseObject, RequestMode, ResponseStatus, ResponsesRequest, ResponsesStreamConverter,
-    WireApiErrorEnvelope, collect_request_call_ids, response_object_to_events,
+    OpenAiResponseObject, PromptCacheRetention, RequestMode, ResponseStatus, ResponsesRequest,
+    ResponsesStreamConverter, WireApiErrorEnvelope, collect_request_call_ids,
+    response_object_to_events,
 };
 
 /// Maximum number of bytes read from an HTTP error body for diagnostic reporting.
@@ -417,6 +418,8 @@ pub struct OpenAiClient {
     background_observer: Option<Arc<dyn BackgroundResponseObserver>>,
     in_flight_background: Arc<StdMutex<BTreeMap<String, PendingBackgroundResponse>>>,
     cancel_background_on_drop: bool,
+    prompt_cache_retention: Option<PromptCacheRetention>,
+    prompt_cache_key_salt: Option<String>,
 }
 
 impl fmt::Debug for OpenAiClient {
@@ -434,6 +437,8 @@ impl fmt::Debug for OpenAiClient {
                 &self.background_observer.is_some(),
             )
             .field("cancel_background_on_drop", &self.cancel_background_on_drop)
+            .field("prompt_cache_retention", &self.prompt_cache_retention)
+            .field("prompt_cache_key_salt", &self.prompt_cache_key_salt)
             .finish()
     }
 }
@@ -465,6 +470,8 @@ impl OpenAiClient {
             background_observer: None,
             in_flight_background: Arc::new(StdMutex::new(BTreeMap::new())),
             cancel_background_on_drop: true,
+            prompt_cache_retention: None,
+            prompt_cache_key_salt: None,
         })
     }
 
@@ -489,6 +496,8 @@ impl OpenAiClient {
             background_observer: None,
             in_flight_background: Arc::new(StdMutex::new(BTreeMap::new())),
             cancel_background_on_drop: true,
+            prompt_cache_retention: None,
+            prompt_cache_key_salt: None,
         }
     }
 
@@ -555,6 +564,39 @@ impl OpenAiClient {
     pub fn with_cancel_background_on_drop(mut self, enabled: bool) -> Self {
         self.cancel_background_on_drop = enabled;
         self
+    }
+
+    /// Opt in to an explicit OpenAI `prompt_cache_retention` policy (`"in_memory"` or `"24h"`).
+    ///
+    /// Defaults to `None` (omitted on the wire) so models that do not accept `"24h"` continue to
+    /// work cleanly. Strictly ignored when `ModelConfig::disable_implicit_cache` is `true`.
+    pub fn with_prompt_cache_retention(mut self, retention: Option<PromptCacheRetention>) -> Self {
+        self.prompt_cache_retention = retention;
+        self
+    }
+
+    /// Mix an optional scope or session salt into deterministic `prompt_cache_key` derivation.
+    ///
+    /// Leading/trailing whitespace is trimmed; an empty or whitespace-only salt clears the salt.
+    pub fn with_prompt_cache_key_salt(mut self, salt: impl Into<String>) -> Self {
+        let raw = salt.into();
+        let trimmed = raw.trim();
+        self.prompt_cache_key_salt = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+        self
+    }
+
+    /// Access the configured OpenAI `prompt_cache_retention` policy.
+    pub fn prompt_cache_retention(&self) -> Option<PromptCacheRetention> {
+        self.prompt_cache_retention
+    }
+
+    /// Access the configured optional `prompt_cache_key` scope/session salt.
+    pub fn prompt_cache_key_salt(&self) -> Option<&str> {
+        self.prompt_cache_key_salt.as_deref()
     }
 
     /// Return a deterministic snapshot of all currently tracked in-flight `background: true`
@@ -678,7 +720,12 @@ impl OpenAiClient {
         &self,
         req: &ModelRequest,
     ) -> CoreResult<OpenAiResponseObject> {
-        let wire_request = ResponsesRequest::for_background(req)?;
+        let wire_request = ResponsesRequest::from_model_request_with_cache(
+            req,
+            RequestMode::Background,
+            self.prompt_cache_retention,
+            self.prompt_cache_key_salt.as_deref(),
+        )?;
         let url = self.auth.responses_url(self.base_url_override.as_deref())?;
         let payload = serde_json::to_vec(&wire_request).map_err(|err| {
             CoreError::Model(format!("failed to serialize OpenAI request body: {err}"))
@@ -1000,8 +1047,12 @@ impl ModelClient for OpenAiClient {
 
         let est_prompt_tokens = estimate_prompt_tokens(&req);
         let thinking_level = req.model.thinking_level;
-        let wire_request =
-            ResponsesRequest::from_model_request_with_mode(&req, RequestMode::Streaming)?;
+        let wire_request = ResponsesRequest::from_model_request_with_cache(
+            &req,
+            RequestMode::Streaming,
+            self.prompt_cache_retention,
+            self.prompt_cache_key_salt.as_deref(),
+        )?;
         let url = self.auth.responses_url(self.base_url_override.as_deref())?;
         let payload = serde_json::to_vec(&wire_request).map_err(|err| {
             CoreError::Model(format!("failed to serialize OpenAI request body: {err}"))

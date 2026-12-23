@@ -8,9 +8,10 @@ use epsilon_core::{
     ModelStreamEvent, ToolRegistry,
 };
 use epsilon_openai::{
-    DEFAULT_OPENAI_BASE_URL, ENV_OPENAI_API_KEY, ENV_OPENAI_BASE_URL, OpenAiAuth, OpenAiClient,
-    ResponseStatus, ResponsesRequest, RetryPolicy, SseFrame, SseParser, WireReasoningEffort,
-    WireTool, is_retryable_status, parse_retry_after, validate_response_id,
+    DEFAULT_OPENAI_BASE_URL, ENV_OPENAI_API_KEY, ENV_OPENAI_BASE_URL, MAX_PROMPT_CACHE_KEY_LEN,
+    OpenAiAuth, OpenAiClient, PROMPT_CACHE_KEY_PREFIX, PromptCacheRetention, ResponseStatus,
+    ResponsesRequest, RetryPolicy, SseFrame, SseParser, WireReasoningEffort, WireTool,
+    derive_prompt_cache_key, is_retryable_status, parse_retry_after, validate_response_id,
 };
 use epsilon_proto::{
     CoreTool, ImageAttachment, ModelConfig, TaskId, ThinkingLevel, TokenUsage, ToolCall,
@@ -2371,4 +2372,335 @@ async fn openai_buffered_50kib_tool_args_and_sse_comments_emit_stream_progress()
         max_wire_bytes >= 50 * 1024,
         "expected >= 50 KiB wire bytes tracked, got {max_wire_bytes}"
     );
+}
+
+#[test]
+fn prompt_cache_key_is_stable_across_growing_multiturn_input_and_sensitive_to_prefix_fields() {
+    let mut turn1 = sample_request(ModelConfig::new("gpt-5.4"));
+    turn1.system_instruction = Some("You are epsilon. Follow AGENTS.md.".to_owned());
+
+    let mut turn2 = turn1.clone();
+    turn2.contents.push(ModelMessage {
+        role: ModelMessageRole::Model,
+        parts: vec![ModelPart::Text {
+            text: "Running tests now.".to_owned(),
+            thought_signature: None,
+        }],
+    });
+    turn2.contents.push(ModelMessage {
+        role: ModelMessageRole::User,
+        parts: vec![ModelPart::Text {
+            text: "Now inspect the image.".to_owned(),
+            thought_signature: None,
+        }],
+    });
+
+    let mut turn3 = turn2.clone();
+    turn3.contents.push(ModelMessage {
+        role: ModelMessageRole::Model,
+        parts: vec![ModelPart::FunctionCall(ToolCall {
+            id: "call_1".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "ls" }),
+            thought_signature: None,
+        })],
+    });
+    turn3.contents.push(ModelMessage {
+        role: ModelMessageRole::Tool,
+        parts: vec![ModelPart::FunctionResponse(ToolResult {
+            call_id: "call_1".to_owned(),
+            tool: CoreTool::Bash,
+            output: "Cargo.toml\n".to_owned(),
+            is_error: false,
+            skipped: false,
+            exit_code: Some(0),
+            spilled_log_path: None,
+            task_id: None,
+            image: None,
+        })],
+    });
+
+    let wire1 = ResponsesRequest::from_model_request(&turn1).expect("turn1 wire");
+    let wire2 = ResponsesRequest::from_model_request(&turn2).expect("turn2 wire");
+    let wire3 = ResponsesRequest::from_model_request(&turn3).expect("turn3 wire");
+
+    let key1 = wire1
+        .prompt_cache_key
+        .as_deref()
+        .expect("turn1 prompt_cache_key");
+    assert!(key1.starts_with(PROMPT_CACHE_KEY_PREFIX));
+    assert!(key1.is_ascii());
+    assert!(key1.len() <= MAX_PROMPT_CACHE_KEY_LEN);
+    assert_eq!(wire1.prompt_cache_key, wire2.prompt_cache_key);
+    assert_eq!(wire2.prompt_cache_key, wire3.prompt_cache_key);
+    assert_eq!(wire1.prompt_cache_retention, None);
+
+    // Model change rotates key.
+    let mut diff_model = turn1.clone();
+    diff_model.model.model = "gpt-5.4-mini".to_owned();
+    let wire_model = ResponsesRequest::from_model_request(&diff_model).expect("diff model wire");
+    assert_ne!(wire1.prompt_cache_key, wire_model.prompt_cache_key);
+
+    // System instruction change rotates key.
+    let mut diff_instr = turn1.clone();
+    diff_instr.system_instruction = Some("Different instructions.".to_owned());
+    let wire_instr = ResponsesRequest::from_model_request(&diff_instr).expect("diff instr wire");
+    assert_ne!(wire1.prompt_cache_key, wire_instr.prompt_cache_key);
+
+    // Tool set change (e.g. enabling web_search or omitting a tool) rotates key.
+    let mut diff_tools = turn1.clone();
+    diff_tools.model.google_search = true;
+    let wire_tools = ResponsesRequest::from_model_request(&diff_tools).expect("diff tools wire");
+    assert_ne!(wire1.prompt_cache_key, wire_tools.prompt_cache_key);
+
+    // Salt change rotates key and matches derive_prompt_cache_key directly.
+    let direct = derive_prompt_cache_key(
+        &wire1.model,
+        wire1.instructions.as_deref(),
+        &wire1.tools,
+        Some("session-42"),
+    );
+    assert_ne!(direct, key1);
+    assert!(direct.is_ascii());
+    assert!(direct.len() <= MAX_PROMPT_CACHE_KEY_LEN);
+
+    // disable_implicit_cache omits BOTH key and retention.
+    let mut disabled = turn1;
+    disabled.model.disable_implicit_cache = true;
+    let wire_disabled = ResponsesRequest::from_model_request_with_cache(
+        &disabled,
+        epsilon_openai::RequestMode::Streaming,
+        Some(PromptCacheRetention::TwentyFourHours),
+        Some("session-42"),
+    )
+    .expect("disabled wire");
+    assert!(wire_disabled.prompt_cache_key.is_none());
+    assert!(wire_disabled.prompt_cache_retention.is_none());
+    let serialized = serde_json::to_value(&wire_disabled).expect("serialize disabled");
+    assert!(serialized.get("prompt_cache_key").is_none());
+    assert!(serialized.get("prompt_cache_retention").is_none());
+}
+
+#[tokio::test]
+async fn loopback_streaming_and_background_prompt_cache_key_retention_salt_and_disable_implicit_cache()
+ {
+    let completed_sse = || {
+        MockHttpResponse::sse(sse_frame(
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_cache_stream",
+                    "status": "completed",
+                    "model": "gpt-5.4",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": "ok" }]
+                        }
+                    ]
+                }
+            }),
+        ))
+    };
+
+    let bg_completed = |id: &str| {
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": id,
+                "status": "completed",
+                "model": "gpt-5.4",
+                "background": true,
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_bg",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "done" }]
+                    }
+                ]
+            }),
+        )
+    };
+
+    // 7 wire POSTs:
+    // 0: streaming default (retention omitted, key present)
+    // 1: streaming turn 2 with grown input (same key!)
+    // 2: streaming with InMemory retention + salt
+    // 3: streaming with TwentyFourHours retention + same salt (same key as #2, retention = "24h")
+    // 4: streaming with disable_implicit_cache = true despite TwentyFourHours retention + salt -> BOTH omitted
+    // 5: background/persistent mode with TwentyFourHours retention + salt -> BOTH sent
+    // 6: background/persistent mode with disable_implicit_cache = true despite retention + salt -> BOTH omitted
+    let (base_url, _count, server_handle) = spawn_mock_server(vec![
+        completed_sse(),
+        completed_sse(),
+        completed_sse(),
+        completed_sse(),
+        completed_sse(),
+        bg_completed("resp_bg_cached"),
+        bg_completed("resp_bg_disabled"),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::new("sk-cache-test-secret").expect("auth");
+    let base_client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_base_url_override(&base_url)
+        .with_retry_policy(RetryPolicy::no_retries())
+        .with_poll_config(Duration::from_millis(1), 5);
+    assert_eq!(base_client.prompt_cache_retention(), None);
+    assert_eq!(base_client.prompt_cache_key_salt(), None);
+
+    // Whitespace-only salt is ignored.
+    let blank_salt_client = base_client.clone().with_prompt_cache_key_salt("   \t ");
+    assert_eq!(blank_salt_client.prompt_cache_key_salt(), None);
+
+    let turn1 = sample_request(ModelConfig::new("gpt-5.4"));
+    let mut turn2 = turn1.clone();
+    turn2.contents.push(ModelMessage {
+        role: ModelMessageRole::Model,
+        parts: vec![ModelPart::Text {
+            text: "ok".to_owned(),
+            thought_signature: None,
+        }],
+    });
+    turn2.contents.push(ModelMessage {
+        role: ModelMessageRole::User,
+        parts: vec![ModelPart::Text {
+            text: "next question".to_owned(),
+            thought_signature: None,
+        }],
+    });
+
+    // 0 & 1: Default streaming multi-turn
+    let events0: Vec<_> = base_client
+        .stream_turn(turn1.clone())
+        .await
+        .expect("turn1 stream")
+        .collect()
+        .await;
+    assert!(events0.iter().all(Result::is_ok));
+
+    let events1: Vec<_> = base_client
+        .stream_turn(turn2)
+        .await
+        .expect("turn2 stream")
+        .collect()
+        .await;
+    assert!(events1.iter().all(Result::is_ok));
+
+    // 2: Streaming with InMemory retention + trimmed salt
+    let in_memory_client = base_client
+        .clone()
+        .with_prompt_cache_retention(Some(PromptCacheRetention::InMemory))
+        .with_prompt_cache_key_salt("  scope-workspace-a  ");
+    assert_eq!(
+        in_memory_client.prompt_cache_retention(),
+        Some(PromptCacheRetention::InMemory)
+    );
+    assert_eq!(
+        in_memory_client.prompt_cache_key_salt(),
+        Some("scope-workspace-a")
+    );
+    let events2: Vec<_> = in_memory_client
+        .stream_turn(turn1.clone())
+        .await
+        .expect("in_memory stream")
+        .collect()
+        .await;
+    assert!(events2.iter().all(Result::is_ok));
+
+    // 3: Streaming with 24h retention + same salt
+    let retention_24h_client = base_client
+        .clone()
+        .with_prompt_cache_retention(Some(PromptCacheRetention::TwentyFourHours))
+        .with_prompt_cache_key_salt("scope-workspace-a");
+    let events3: Vec<_> = retention_24h_client
+        .stream_turn(turn1.clone())
+        .await
+        .expect("24h stream")
+        .collect()
+        .await;
+    assert!(events3.iter().all(Result::is_ok));
+
+    // 4: Streaming with disable_implicit_cache = true overrides client retention & salt
+    let mut disabled_stream_req = turn1.clone();
+    disabled_stream_req.model.disable_implicit_cache = true;
+    let events4: Vec<_> = retention_24h_client
+        .stream_turn(disabled_stream_req)
+        .await
+        .expect("disabled stream")
+        .collect()
+        .await;
+    assert!(events4.iter().all(Result::is_ok));
+
+    // 5: Persistent / background mode with 24h retention + salt
+    let mut bg_req = turn1.clone();
+    bg_req.model.persistent_mode = true;
+    let handle = retention_24h_client
+        .create_background_response(&bg_req)
+        .await
+        .expect("create bg cached");
+    assert_eq!(handle.response_id, "resp_bg_cached");
+
+    // 6: Persistent / background mode with disable_implicit_cache = true via stream_turn
+    let mut bg_disabled_req = bg_req;
+    bg_disabled_req.model.disable_implicit_cache = true;
+    let events6: Vec<_> = retention_24h_client
+        .stream_turn(bg_disabled_req)
+        .await
+        .expect("bg disabled stream")
+        .collect()
+        .await;
+    assert!(events6.iter().all(Result::is_ok));
+
+    let captured = server_handle.await.expect("server join");
+    assert_eq!(captured.len(), 7);
+    let bodies: Vec<Value> = captured
+        .iter()
+        .map(|req| serde_json::from_str::<Value>(&req.body).expect("parse captured json"))
+        .collect();
+
+    // Verify 0 & 1: identical prompt_cache_key across turns, no prompt_cache_retention
+    let key0 = bodies[0]["prompt_cache_key"]
+        .as_str()
+        .expect("body 0 prompt_cache_key");
+    let key1 = bodies[1]["prompt_cache_key"]
+        .as_str()
+        .expect("body 1 prompt_cache_key");
+    assert_eq!(key0, key1);
+    assert!(key0.is_ascii());
+    assert!(key0.len() <= MAX_PROMPT_CACHE_KEY_LEN);
+    assert!(bodies[0].get("prompt_cache_retention").is_none());
+    assert!(bodies[1].get("prompt_cache_retention").is_none());
+
+    // Verify 2 & 3: salted key differs from unsalted, matches each other, and retentions serialize
+    let key2 = bodies[2]["prompt_cache_key"]
+        .as_str()
+        .expect("body 2 prompt_cache_key");
+    let key3 = bodies[3]["prompt_cache_key"]
+        .as_str()
+        .expect("body 3 prompt_cache_key");
+    assert_ne!(key2, key0);
+    assert_eq!(key2, key3);
+    assert_eq!(bodies[2]["prompt_cache_retention"], json!("in_memory"));
+    assert_eq!(bodies[3]["prompt_cache_retention"], json!("24h"));
+
+    // Verify 4: streaming disable_implicit_cache omits BOTH fields
+    assert!(bodies[4].get("prompt_cache_key").is_none());
+    assert!(bodies[4].get("prompt_cache_retention").is_none());
+
+    // Verify 5: background mode sends identical salted key + 24h retention + background:true/store:true
+    assert_eq!(bodies[5]["background"], json!(true));
+    assert_eq!(bodies[5]["store"], json!(true));
+    assert_eq!(bodies[5]["prompt_cache_key"], json!(key3));
+    assert_eq!(bodies[5]["prompt_cache_retention"], json!("24h"));
+
+    // Verify 6: background mode with disable_implicit_cache omits BOTH fields
+    assert_eq!(bodies[6]["background"], json!(true));
+    assert!(bodies[6].get("prompt_cache_key").is_none());
+    assert!(bodies[6].get("prompt_cache_retention").is_none());
 }

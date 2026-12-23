@@ -2,6 +2,7 @@
 //! mapping for the native OpenAI Responses API (`/v1/responses`, `[D46]`, `[D48]`, `[D51]`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use epsilon_core::{
     CoreError, CoreResult, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
@@ -12,12 +13,21 @@ use epsilon_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tracing::debug;
 
 use crate::auth::{redact_secret, validate_response_id};
 
 /// Prefix for synthetic tool call IDs generated when a provider omits `call_id`.
 pub const SYNTHETIC_CALL_ID_PREFIX: &str = "openai-call-";
+
+/// Maximum character length enforced for OpenAI `prompt_cache_key` values.
+pub const MAX_PROMPT_CACHE_KEY_LEN: usize = 64;
+
+/// Versioned ASCII prefix for deterministic OpenAI `prompt_cache_key` values (`"eps-v1-<48-hex>"` = 55 chars).
+pub const PROMPT_CACHE_KEY_PREFIX: &str = "eps-v1-";
+
+const PROMPT_CACHE_KEY_DOMAIN: &[u8] = b"epsilon.openai.prompt_cache_key.v1";
 
 /// Execution mode for an OpenAI `/v1/responses` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +36,117 @@ pub enum RequestMode {
     Streaming,
     /// Persistent / background mode (`background: true`, `store: true`, omits `reasoning.effort`, `[D48]`).
     Background,
+}
+
+/// Native OpenAI Responses API `prompt_cache_retention` policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PromptCacheRetention {
+    /// Default in-memory prompt cache (`"in_memory"`).
+    #[serde(rename = "in_memory")]
+    InMemory,
+    /// Extended 24-hour prompt cache (`"24h"`).
+    #[serde(rename = "24h")]
+    TwentyFourHours,
+}
+
+impl PromptCacheRetention {
+    /// Canonical OpenAI wire string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InMemory => "in_memory",
+            Self::TwentyFourHours => "24h",
+        }
+    }
+}
+
+fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn update_opt_len_prefixed(hasher: &mut Sha256, opt: Option<&str>) {
+    match opt {
+        Some(text) => {
+            hasher.update([1u8]);
+            update_len_prefixed(hasher, text.as_bytes());
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    }
+}
+
+fn write_canonical_json(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Object(map) => {
+            out.push(b'{');
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            for (idx, (k, v)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                if let Ok(encoded_key) = serde_json::to_vec(k) {
+                    out.extend_from_slice(&encoded_key);
+                }
+                out.push(b':');
+                write_canonical_json(v, out);
+            }
+            out.push(b'}');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(b']');
+        }
+        other => {
+            if let Ok(encoded) = serde_json::to_vec(other) {
+                out.extend_from_slice(&encoded);
+            }
+        }
+    }
+}
+
+/// Derive a deterministic, compact, ASCII-safe OpenAI `prompt_cache_key` (`<= 64` chars)
+/// from `(model, instructions, canonical tools JSON, optional scope_salt)` using domain-separated,
+/// length-prefixed SHA-256 framing.
+///
+/// The derived key depends exclusively on the stable prompt prefix (`model`, `instructions`,
+/// `tools`, and optional `scope_salt`) and intentionally excludes growing conversation `input`,
+/// so multi-turn conversations route consistently to the same prompt-cache shard.
+pub fn derive_prompt_cache_key(
+    model: &str,
+    instructions: Option<&str>,
+    tools: &[WireTool],
+    scope_salt: Option<&str>,
+) -> String {
+    let mut hasher = Sha256::new();
+    update_len_prefixed(&mut hasher, PROMPT_CACHE_KEY_DOMAIN);
+    update_len_prefixed(&mut hasher, model.trim().as_bytes());
+    update_opt_len_prefixed(&mut hasher, instructions);
+
+    let tools_value = serde_json::to_value(tools).unwrap_or(Value::Array(Vec::new()));
+    let mut canonical_tools = Vec::new();
+    write_canonical_json(&tools_value, &mut canonical_tools);
+    update_len_prefixed(&mut hasher, &canonical_tools);
+
+    let normalized_salt = scope_salt.map(str::trim).filter(|s| !s.is_empty());
+    update_opt_len_prefixed(&mut hasher, normalized_salt);
+
+    let digest = hasher.finalize();
+    // 7-char prefix + 48 lowercase hex chars (192 bits of SHA-256) = 55 ASCII chars <= 64.
+    let mut key = String::with_capacity(PROMPT_CACHE_KEY_PREFIX.len() + 48);
+    key.push_str(PROMPT_CACHE_KEY_PREFIX);
+    for byte in &digest[..24] {
+        let _ = write!(&mut key, "{byte:02x}");
+    }
+    debug_assert!(key.len() <= MAX_PROMPT_CACHE_KEY_LEN);
+    debug_assert!(key.is_ascii());
+    key
 }
 
 /// Native OpenAI Responses API reasoning effort enum (`[D46]`, `[D48]`).
@@ -179,6 +300,10 @@ pub struct ResponsesRequest {
     pub background: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_retention: Option<PromptCacheRetention>,
 }
 
 impl ResponsesRequest {
@@ -202,6 +327,20 @@ impl ResponsesRequest {
 
     /// Convert an `epsilon_core::ModelRequest` with an explicit [`RequestMode`].
     pub fn from_model_request_with_mode(req: &ModelRequest, mode: RequestMode) -> CoreResult<Self> {
+        Self::from_model_request_with_cache(req, mode, None, None)
+    }
+
+    /// Convert an `epsilon_core::ModelRequest` with an explicit [`RequestMode`] and optional
+    /// prompt-cache routing settings (`retention` and `scope_salt`).
+    ///
+    /// When `req.model.disable_implicit_cache` is `true`, BOTH `prompt_cache_key` and
+    /// `prompt_cache_retention` are strictly omitted on the wire regardless of `retention`/`scope_salt`.
+    pub fn from_model_request_with_cache(
+        req: &ModelRequest,
+        mode: RequestMode,
+        retention: Option<PromptCacheRetention>,
+        scope_salt: Option<&str>,
+    ) -> CoreResult<Self> {
         let model = req.model.model.trim();
         if model.is_empty() {
             return Err(CoreError::Model(
@@ -236,6 +375,20 @@ impl ResponsesRequest {
             RequestMode::Background => (None, Some(true), Some(true)),
         };
 
+        let (prompt_cache_key, prompt_cache_retention) = if req.model.disable_implicit_cache {
+            (None, None)
+        } else {
+            (
+                Some(derive_prompt_cache_key(
+                    model,
+                    instructions.as_deref(),
+                    &tools,
+                    scope_salt,
+                )),
+                retention,
+            )
+        };
+
         Ok(Self {
             model: model.to_owned(),
             instructions,
@@ -247,6 +400,8 @@ impl ResponsesRequest {
             stream,
             background,
             store,
+            prompt_cache_key,
+            prompt_cache_retention,
         })
     }
 }
@@ -1798,5 +1953,175 @@ mod tests {
             decode_reasoning_signature(&only_enc),
             Some((None, Some("gAAAA_enc".to_owned())))
         );
+    }
+
+    #[test]
+    fn derive_prompt_cache_key_is_deterministic_bounded_ascii_and_sensitive_to_prefix() {
+        let bash_tool = WireTool::Function {
+            name: "bash".to_owned(),
+            description: "run bash".to_owned(),
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string" }
+                }
+            })),
+            strict: Some(false),
+        };
+        let image_tool = WireTool::Function {
+            name: "view_image".to_owned(),
+            description: "view image".to_owned(),
+            parameters: Some(json!({ "type": "object" })),
+            strict: Some(false),
+        };
+
+        let key1 = derive_prompt_cache_key(
+            "gpt-5.4",
+            Some("You are epsilon."),
+            &[bash_tool.clone(), image_tool.clone()],
+            None,
+        );
+        let key1_repeat = derive_prompt_cache_key(
+            "gpt-5.4",
+            Some("You are epsilon."),
+            &[bash_tool.clone(), image_tool.clone()],
+            Some("   "),
+        );
+        assert_eq!(key1, key1_repeat);
+        assert!(key1.starts_with(PROMPT_CACHE_KEY_PREFIX));
+        assert!(key1.is_ascii());
+        assert!(key1.len() <= MAX_PROMPT_CACHE_KEY_LEN);
+        assert_eq!(key1.len(), 55);
+
+        // Changing model changes key.
+        let key_model = derive_prompt_cache_key(
+            "gpt-5.4-mini",
+            Some("You are epsilon."),
+            &[bash_tool.clone(), image_tool.clone()],
+            None,
+        );
+        assert_ne!(key1, key_model);
+
+        // Changing instructions changes key (and None vs Some("") are distinct).
+        let key_instr = derive_prompt_cache_key(
+            "gpt-5.4",
+            Some("You are epsilon v2."),
+            &[bash_tool.clone(), image_tool.clone()],
+            None,
+        );
+        let key_none_instr = derive_prompt_cache_key(
+            "gpt-5.4",
+            None,
+            &[bash_tool.clone(), image_tool.clone()],
+            None,
+        );
+        let key_empty_instr = derive_prompt_cache_key(
+            "gpt-5.4",
+            Some(""),
+            &[bash_tool.clone(), image_tool.clone()],
+            None,
+        );
+        assert_ne!(key1, key_instr);
+        assert_ne!(key_none_instr, key_empty_instr);
+
+        // Changing tool list or tool order changes key.
+        let key_reordered = derive_prompt_cache_key(
+            "gpt-5.4",
+            Some("You are epsilon."),
+            &[image_tool.clone(), bash_tool.clone()],
+            None,
+        );
+        let key_fewer_tools = derive_prompt_cache_key(
+            "gpt-5.4",
+            Some("You are epsilon."),
+            std::slice::from_ref(&bash_tool),
+            None,
+        );
+        assert_ne!(key1, key_reordered);
+        assert_ne!(key1, key_fewer_tools);
+
+        // Changing scope salt changes key, and trimming is normalized.
+        let key_salt = derive_prompt_cache_key(
+            "gpt-5.4",
+            Some("You are epsilon."),
+            &[bash_tool.clone(), image_tool.clone()],
+            Some("scope-alpha"),
+        );
+        let key_salt_trimmed = derive_prompt_cache_key(
+            "gpt-5.4",
+            Some("You are epsilon."),
+            &[bash_tool, image_tool],
+            Some("  scope-alpha \n"),
+        );
+        assert_ne!(key1, key_salt);
+        assert_eq!(key_salt, key_salt_trimmed);
+    }
+
+    #[test]
+    fn prompt_cache_retention_serializes_canonical_wire_strings_and_honors_disable_implicit_cache()
+    {
+        assert_eq!(
+            serde_json::to_value(PromptCacheRetention::InMemory).unwrap(),
+            json!("in_memory")
+        );
+        assert_eq!(
+            serde_json::to_value(PromptCacheRetention::TwentyFourHours).unwrap(),
+            json!("24h")
+        );
+        assert_eq!(
+            serde_json::from_value::<PromptCacheRetention>(json!("in_memory")).unwrap(),
+            PromptCacheRetention::InMemory
+        );
+        assert_eq!(
+            serde_json::from_value::<PromptCacheRetention>(json!("24h")).unwrap(),
+            PromptCacheRetention::TwentyFourHours
+        );
+        assert_eq!(PromptCacheRetention::InMemory.as_str(), "in_memory");
+        assert_eq!(PromptCacheRetention::TwentyFourHours.as_str(), "24h");
+
+        let req = ModelRequest {
+            model: epsilon_proto::ModelConfig::new("gpt-5.4"),
+            system_instruction: Some("stable prompt".to_owned()),
+            contents: vec![],
+            tools: ToolRegistry::tool_definitions(),
+        };
+
+        let wire_default = ResponsesRequest::from_model_request(&req).expect("default wire");
+        let json_default = serde_json::to_value(&wire_default).unwrap();
+        assert!(
+            json_default
+                .get("prompt_cache_key")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+        assert!(json_default.get("prompt_cache_retention").is_none());
+
+        let wire_24h = ResponsesRequest::from_model_request_with_cache(
+            &req,
+            RequestMode::Streaming,
+            Some(PromptCacheRetention::TwentyFourHours),
+            Some("sess-1"),
+        )
+        .expect("24h wire");
+        let json_24h = serde_json::to_value(&wire_24h).unwrap();
+        assert_eq!(json_24h["prompt_cache_retention"], json!("24h"));
+        assert_ne!(
+            json_24h["prompt_cache_key"],
+            json_default["prompt_cache_key"]
+        );
+
+        let mut disabled_req = req;
+        disabled_req.model.disable_implicit_cache = true;
+        let wire_disabled = ResponsesRequest::from_model_request_with_cache(
+            &disabled_req,
+            RequestMode::Background,
+            Some(PromptCacheRetention::TwentyFourHours),
+            Some("sess-1"),
+        )
+        .expect("disabled wire");
+        let json_disabled = serde_json::to_value(&wire_disabled).unwrap();
+        assert!(json_disabled.get("prompt_cache_key").is_none());
+        assert!(json_disabled.get("prompt_cache_retention").is_none());
     }
 }

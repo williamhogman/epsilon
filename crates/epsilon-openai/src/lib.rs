@@ -18,10 +18,11 @@ pub use client::{
 };
 pub use sse::{MAX_SSE_EVENT_BYTES, SseFrame, SseParser};
 pub use wire::{
-    OpenAiResponseObject, RequestMode, ResponseStatus, ResponsesRequest, ResponsesStreamConverter,
+    MAX_PROMPT_CACHE_KEY_LEN, OpenAiResponseObject, PROMPT_CACHE_KEY_PREFIX, PromptCacheRetention,
+    RequestMode, ResponseStatus, ResponsesRequest, ResponsesStreamConverter,
     SYNTHETIC_CALL_ID_PREFIX, WireAnnotation, WireApiError, WireApiErrorEnvelope,
     WireIncompleteDetails, WireInputContentPart, WireInputItem, WireMessageContentPart,
     WireOutputItem, WireReasoningConfig, WireReasoningEffort, WireReasoningSummaryPart,
     WireResponseError, WireResponseUsage, WireTool, WireUsageInputDetails, WireUsageOutputDetails,
-    collect_request_call_ids, response_object_to_events,
+    collect_request_call_ids, derive_prompt_cache_key, response_object_to_events,
 };
