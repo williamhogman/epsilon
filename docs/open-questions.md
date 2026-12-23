@@ -23,13 +23,29 @@ cited as `[D#]`.
 
 ## Needs the owner
 
-None currently escalated from blocked work. All Milestone 1 architectural
+One bounded-effort escalation (`[Q-REFLECTION-EXIT1-PROVENANCE]`, ADR 0015) is
+currently awaiting an owner decision below. All Milestone 1 architectural
 design questions closed in the 2026-12-11 design interview (ADRs 0003 through
 0010), `[Q-COMPUTE-PROVIDER]` closed in `[D60]` `[D62]`, and operational
 questions `[Q-GATE-ENFORCEMENT]` and `[Q-VERDICT-VALIDITY]` closed via Accepted
 ADRs 0022 and 0023. Production rollout approval (`[Q-ROLLOUT-SCOPE]`, including
 the `[D59]` pre-public-release scrub checklist and remote GitHub branch
 protection `[D3]`) remains tracked under `## Open`.
+
+### [Q-REFLECTION-EXIT1-PROVENANCE] Benign `exit 1` bash telemetry classification vs `PATH`-resolution provenance
+
+- **Context / Root cause**: Conservative Layer-2 (`PR-01`) reflection heuristics over persisted `(raw_cmd, exit_code, merged_output)` cannot authenticate which executable actually ran for bare binary names (`grep`, `rg`, `fgrep`, `egrep`, `diff`, `cmp`, `test`, `[`). When Layer-3 `OsSeams` prepends `exe_dir` or `PATH` resolves a bare name to a shadowed wrapper that exits `1` silently, the persisted `ToolResult` (`exit_code=Some(1), is_error=true, output=""`) is bit-for-bit indistinguishable from a genuine system `grep` non-match.
+- **Bounded-effort evidence & disposition (ADR 0015)**:
+  - Unintegrated maker commit `295416798b7f5bb9ecace11cbdb09c310603a97d` (branch `epsilon/maker-reflection-exit1`, tree `b8f25804a4485d409536d5b624481950414b459d`, `crates/epsilon-core/src/reflection.rs` blob `728c20f3bb13b32cbc3559937c86bcad65933c44`) resolved prior `call_id`-reuse, command-executing flag, stderr, spilled-log, and length-cap findings (`tools/verify full` PASS, 1,737 tests).
+  - Independent source-isolated real-daemon contrastive rerating (`trial_id: reflection-resolution-preserve`, 60 cases, 229 matched scripted requests/arm) returned `keep_base` (`EXIT_CODE=1`, 51/52 mandatory controls) solely on mandatory control `resolution-silent` (bare `grep -q fixture SAMPLE` resolved to a shadowed silent-exit-1 wrapper and counted `0` `tool_errors` despite `is_error=true`).
+  - Independent fresh-context reviewer (`reviewer-reflection`) confirmed the Layer-2 (`PR-01`) information-theoretic boundary and gated promotion on independent rerating / owner `[D3]` decision.
+  - Per ADR 0015 bounded effort (1 fix round spent; no second fix round), `29541679` remains preserved **unintegrated** on `epsilon/maker-reflection-exit1` and excluded from `epsilon/harness2-ready`.
+- **Owner options (`[D3]` `[D4]`)**:
+  1. Keep baseline `7516c7a` behavior (count all `exit=1` bash `ToolResult` entries as `tool_errors`).
+  2. Add Layer-3 resolved-executable provenance in `OsSeams` / `ToolResult` under a dedicated architectural ADR before enabling benign-exit-1 telemetry classification.
+  3. Explicitly accept the documented bare-command `PATH`-resolution boundary under an opt-in or verified-system-path-only policy.
+- **Proposed default**: Option 1: keep baseline `7516c7a` behavior and leave `29541679` unintegrated until the owner decides (proposed).
+- **Closes by**: owner design decision `[D3]` in a new interview entry.
 
 ## Open
 
