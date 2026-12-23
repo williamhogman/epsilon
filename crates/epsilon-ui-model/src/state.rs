@@ -1060,12 +1060,37 @@ pub fn finalize_visible_tree_topology(rows: &mut [SwarmTreeRow]) {
     }
 }
 
-/// A Card brief is a prefill for the initialized Chief of Staff, never a queued prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CosHandoff {
+enum CosInitPurpose {
+    Launch,
+    OpenPinned,
+    // A Card brief is an unsent prefill, separate from explicitly submitted prompts.
+    Handoff(String),
+}
+
+/// Only switch to Chief of Staff if the user hasn't navigated away since requesting it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CosInit {
     source: Option<SessionId>,
     req_seq: u64,
-    brief: String,
+    view: WebView,
+    purpose: CosInitPurpose,
+}
+
+impl CosInit {
+    fn same_session(&self, state: &WebUiState) -> bool {
+        self.req_seq == state.session_open_seq && self.source == state.active_session_id
+    }
+
+    fn is_current(&self, state: &WebUiState) -> bool {
+        self.same_session(state) && self.view == state.active_view && !state.is_viewing_remote()
+    }
+
+    fn owns_loading(&self, state: &WebUiState) -> bool {
+        self.purpose == CosInitPurpose::OpenPinned
+            && self.same_session(state)
+            && state.session_loading
+    }
 }
 
 /// Pending RPC request category so responses automatically hydrate state.
@@ -1097,7 +1122,8 @@ enum PendingRequest {
     },
     ProjectList,
     UserAgentStatus,
-    UserAgentInit(Option<CosHandoff>),
+    // None marks the redundant reply after a racing status request satisfied the init.
+    UserAgentInit(Option<CosInit>),
     ModelsList,
     TaskList,
     TaskKill(TaskId),
@@ -1417,6 +1443,8 @@ pub struct WebUiState {
     global_subscribed: bool,
     /// True after a disconnect/reconnect drop until `Connected` completes `resubscribe_after_reconnect`.
     needs_resubscribe: bool,
+    /// Recheck a lost bootstrap on the new connection without replaying submissions.
+    needs_cos_status: bool,
     /// Active subscribed scopes on the current WS connection (`WUI-P0-15`).
     subscribed_scopes: BTreeSet<EventScope>,
     /// Sidebar toggle showing collapsed `self-reflect` background sessions (`WUI-P0-08`).
@@ -1590,6 +1618,7 @@ impl WebUiState {
             last_swarm_session: BTreeMap::new(),
             global_subscribed: false,
             needs_resubscribe: false,
+            needs_cos_status: false,
             subscribed_scopes: BTreeSet::new(),
             show_reflections: false,
             agents_show_retired: false,
@@ -2405,10 +2434,12 @@ impl WebUiState {
         ) {
             let mut cancelled = false;
             self.pending_requests.retain(|_, pending| {
-                if matches!(pending, PendingRequest::UserAgentInit(Some(_))) {
+                if let PendingRequest::UserAgentInit(Some(init)) = pending
+                    && matches!(init.purpose, CosInitPurpose::Handoff(_))
+                {
+                    init.purpose = CosInitPurpose::Launch;
                     cancelled = true;
                     // An explicit Day-1 submission may share this initialization.
-                    *pending = PendingRequest::UserAgentInit(None);
                     return !self.pending_cos_prompts.is_empty();
                 }
                 true
@@ -2678,11 +2709,10 @@ impl WebUiState {
                     self.begin_local_session_switch();
                     self.pending_session_title = Some("Chief of Staff".to_owned());
                     self.session_loading = true;
-                    let _ = self.dispatch_action(
-                        WebAction::UserAgentInit {
-                            server_id: "local".to_owned(),
-                            model: Some(self.model_config.clone()),
-                        },
+                    let _ = self.request_user_agent_init(
+                        "local".to_owned(),
+                        Some(self.model_config.clone()),
+                        CosInitPurpose::OpenPinned,
                         transport,
                     );
                 }
@@ -2991,6 +3021,16 @@ impl WebUiState {
             UiEvent::SubmitPrompt { text, mode } => {
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
+                    return;
+                }
+                // An unbound pinned row can still have the previous session behind its
+                // loading skeleton. Restore the host-cleared draft until the recipient is known.
+                if self.active_session_id.is_some() && self.pinned_session_loading() {
+                    self.composer_text = text;
+                    self.bump_composer_text_version();
+                    self.set_info_banner(
+                        "Chief of Staff is still opening. Your draft was not sent.",
+                    );
                     return;
                 }
                 if trimmed.starts_with('/') {
@@ -4127,6 +4167,9 @@ impl WebUiState {
                     self.set_info_banner(format!("Inbox item '{card_id}' not found."));
                     return;
                 };
+                if self.pinned_session_loading() {
+                    self.clear_pinned_loading();
+                }
                 self.save_active_session_to_cache();
                 self.session_open_seq = self.session_open_seq.wrapping_add(1);
                 self.remote_session_view = None;
@@ -4147,16 +4190,11 @@ impl WebUiState {
                 } else {
                     // Keep the Inbox visible and the source composer untouched.
                     self.active_view = WebView::Inbox;
-                    let handoff = CosHandoff {
-                        source: self.active_session_id.clone(),
-                        req_seq: self.session_open_seq,
-                        brief,
-                    };
                     self.set_info_banner(OPENING_COS_HANDOFF);
                     let _ = self.request_user_agent_init(
                         "local".to_owned(),
                         Some(self.model_config.clone()),
-                        Some(handoff),
+                        CosInitPurpose::Handoff(brief),
                         transport,
                     );
                 }
@@ -4294,8 +4332,6 @@ impl WebUiState {
                     self.global_subscribed = false;
                     self.needs_resubscribe = true;
                     self.subscribed_scopes.clear();
-                }
-                if matches!(status, ConnectionStatus::Disconnected { .. }) {
                     self.on_local_disconnect();
                 }
                 if matches!(status, ConnectionStatus::Connected)
@@ -4531,7 +4567,7 @@ impl WebUiState {
                 transport.enqueue_request(req)?;
             }
             WebAction::UserAgentInit { server_id, model } => {
-                self.request_user_agent_init(server_id, model, None, transport)?;
+                self.request_user_agent_init(server_id, model, CosInitPurpose::Launch, transport)?;
             }
             WebAction::ListSwarms => {
                 let req = self.alloc_request("swarm.list", json!({}), PendingRequest::SwarmList);
@@ -4985,6 +5021,9 @@ impl WebUiState {
     /// When reconnecting while a session was busy, also refresh `session.open` so a turn that
     /// completed during the disconnect never leaves a stuck spinner (#242).
     pub fn resubscribe_after_reconnect<T: WebTransport>(&mut self, transport: &mut T) {
+        if std::mem::take(&mut self.needs_cos_status) {
+            let _ = self.dispatch_action(WebAction::UserAgentStatus, transport);
+        }
         if self.remote_session_view.is_none() {
             if let Some(session_id) = self.active_session_id.clone() {
                 let scope = EventScope::Session(session_id.clone());
@@ -6593,6 +6632,11 @@ impl WebUiState {
 
     fn apply_rpc_response(&mut self, resp: RpcResponse) {
         let pending = self.pending_requests.remove(&resp.id);
+        if matches!(pending, Some(PendingRequest::UserAgentInit(None))) {
+            // Status already supplied the initial session. A late init (including
+            // "already initialized") must not reset a turn or clear a newer banner.
+            return;
+        }
         match resp.outcome {
             RpcOutcome::Err(err) => {
                 let source = pending
@@ -6677,11 +6721,23 @@ impl WebUiState {
                             err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
                         }
                     }
-                    Some(PendingRequest::UserAgentInit(handoff)) => {
+                    Some(PendingRequest::UserAgentInit(Some(init))) => {
+                        // init_pinned_cos rejects an existing CoS. If its status is
+                        // still pending, let that reply complete this same request.
+                        if !matches!(init.purpose, CosInitPurpose::Handoff(_))
+                            && err.code == -32010
+                            && err.message.contains("is already initialized")
+                            && let Some(status) = self
+                                .pending_requests
+                                .values_mut()
+                                .find(|r| matches!(r, PendingRequest::UserAgentStatus))
+                        {
+                            *status = PendingRequest::UserAgentInit(Some(init.clone()));
+                            return;
+                        }
                         self.pending_cos_prompts.clear();
-                        if handoff.is_none() {
-                            self.session_loading = false;
-                            self.pending_session_title = None;
+                        if init.owns_loading(self) {
+                            self.clear_pinned_loading();
                         }
                         err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
                     }
@@ -6961,34 +7017,10 @@ impl WebUiState {
                         self.dirty_mask |= DIRTY_SIDEBAR;
                     }
                     Some(PendingRequest::UserAgentStatus) => {
-                        self.apply_user_agent_payload(&val, false);
-                        self.dirty_mask |= DIRTY_SIDEBAR;
+                        self.apply_user_agent_payload(&val, None);
                     }
-                    Some(PendingRequest::UserAgentInit(handoff)) => {
-                        let current = handoff.as_ref().is_none_or(|h| {
-                            h.req_seq == self.session_open_seq
-                                && h.source == self.active_session_id
-                                && self.active_view == WebView::Inbox
-                        });
-                        self.apply_user_agent_payload(&val, current);
-                        if let Some(handoff) = handoff
-                            && current
-                        {
-                            if self
-                                .active_session_id
-                                .as_ref()
-                                .is_some_and(|id| self.is_user_agent_session(id))
-                            {
-                                self.composer_text = handoff.brief;
-                                self.bump_composer_text_version();
-                                self.dirty_mask |= DIRTY_COMPOSER;
-                            } else {
-                                self.set_error_banner(
-                                    "Chief of Staff initialization returned no session.",
-                                );
-                            }
-                        }
-                        self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER;
+                    Some(PendingRequest::UserAgentInit(init)) => {
+                        self.apply_user_agent_payload(&val, init);
                     }
                     Some(PendingRequest::ModelsList) => {
                         self.apply_models_list_payload(&val);
@@ -7792,7 +7824,7 @@ impl WebUiState {
         self.projects = merged;
     }
 
-    fn apply_user_agent_payload(&mut self, val: &Value, focus_session: bool) {
+    fn apply_user_agent_payload(&mut self, val: &Value, mut init: Option<CosInit>) {
         let rec = val
             .get("user_agent")
             .and_then(|v| {
@@ -7806,38 +7838,90 @@ impl WebUiState {
         if let Some(div) = parse_divergent_branch_notice(val) {
             self.divergent_branch = Some(div);
         }
-        if rec.is_none() {
+        self.dirty_mask |= DIRTY_SIDEBAR;
+        let Some(ua) = rec else {
+            // Bootstrap can observe an empty store while init is creating it.
+            if init.is_none() && self.has_in_flight_user_agent_init() {
+                return;
+            }
             self.pending_cos_prompts.clear();
-        }
-        let should_focus = focus_session || !self.pending_cos_prompts.is_empty();
-        if should_focus && let Some(ref ua) = rec {
-            let meta = SessionMeta {
-                session_id: ua.session_id.clone(),
-                project_key: "user-agent".to_owned(),
-                workspace_path: ua.home_dir.clone(),
-                title: Some("User Agent".to_owned()),
-                model: ua.model.clone(),
-                created_at_ms: ua.created_at_ms,
-                head_id: None,
-                swarm_id: None,
-                agent_name: Some("user-agent".to_owned()),
-                is_reflector: false,
-                direnv_mode: None,
-            };
-            self.hydrate_session(meta, SessionState::Idle, Vec::new(), 0);
-            self.active_view = WebView::Transcript;
-            self.pending_followups.push(WebAction::OpenSession {
-                session_id: ua.session_id.clone(),
+            self.user_agent = None;
+            if let Some(init) = init {
+                if init.owns_loading(self) {
+                    self.clear_pinned_loading();
+                }
+                if init.is_current(self) {
+                    self.set_error_banner("Chief of Staff initialization returned no session.");
+                    self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                }
+            }
+            return;
+        };
+
+        // Either request can establish the pinned identity. Satisfy the original
+        // navigation once and retire the other reply, including a stale null status.
+        if init.is_some() {
+            self.pending_requests
+                .retain(|_, pending| !matches!(pending, PendingRequest::UserAgentStatus));
+        } else {
+            init = self.pending_requests.values_mut().find_map(|pending| {
+                if let PendingRequest::UserAgentInit(request) = pending
+                    && request
+                        .as_ref()
+                        .is_some_and(|init| !matches!(init.purpose, CosInitPurpose::Handoff(_)))
+                {
+                    request.take()
+                } else {
+                    None
+                }
             });
-            while let Some((text, mode)) = self.pending_cos_prompts.pop_front() {
-                self.pending_followups.push(WebAction::SendPrompt {
+        }
+        // The Inbox changes the view without switching sessions. Retire this
+        // request's skeleton there too, but never a newer chat's session.open.
+        if init.as_ref().is_some_and(|init| init.owns_loading(self)) {
+            self.clear_pinned_loading();
+        }
+        if let Some(init) = init
+            && init.is_current(self)
+        {
+            if self.active_session_id.as_ref() != Some(&ua.session_id) {
+                let meta = SessionMeta {
                     session_id: ua.session_id.clone(),
-                    text,
-                    mode,
+                    project_key: "user-agent".to_owned(),
+                    workspace_path: ua.home_dir.clone(),
+                    title: Some("User Agent".to_owned()),
+                    model: ua.model.clone(),
+                    created_at_ms: ua.created_at_ms,
+                    head_id: None,
+                    swarm_id: None,
+                    agent_name: Some("user-agent".to_owned()),
+                    is_reflector: false,
+                    direnv_mode: None,
+                };
+                self.hydrate_session(meta, SessionState::Idle, Vec::new(), 0);
+                self.pending_followups.push(WebAction::OpenSession {
+                    session_id: ua.session_id.clone(),
                 });
             }
+            self.active_view = WebView::Transcript;
+            if let CosInitPurpose::Handoff(brief) = init.purpose {
+                self.composer_text = brief;
+                self.bump_composer_text_version();
+                if self.status_banner.as_deref() == Some(OPENING_COS_HANDOFF) {
+                    self.clear_banner();
+                }
+            }
+            self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER | DIRTY_COMPOSER;
         }
-        self.user_agent = rec;
+        // A later navigation changes focus, never the recipient of an explicit send.
+        while let Some((text, mode)) = self.pending_cos_prompts.pop_front() {
+            self.pending_followups.push(WebAction::SendPrompt {
+                session_id: ua.session_id.clone(),
+                text,
+                mode,
+            });
+        }
+        self.user_agent = Some(ua);
     }
 
     pub(crate) fn enqueue_pending_cos_prompt(&mut self, text: String, mode: PromptMode) -> bool {
@@ -7855,15 +7939,21 @@ impl WebUiState {
         &mut self,
         server_id: String,
         model: Option<ModelConfig>,
-        handoff: Option<CosHandoff>,
+        purpose: CosInitPurpose,
         transport: &mut T,
     ) -> Result<(), crate::transport::TransportError> {
-        if let Some(PendingRequest::UserAgentInit(previous)) = self
+        let init = CosInit {
+            source: self.active_session_id.clone(),
+            req_seq: self.session_open_seq,
+            view: self.active_view,
+            purpose,
+        };
+        if let Some(PendingRequest::UserAgentInit(Some(previous))) = self
             .pending_requests
             .values_mut()
-            .find(|req| matches!(req, PendingRequest::UserAgentInit(_)))
+            .find(|req| matches!(req, PendingRequest::UserAgentInit(Some(_))))
         {
-            *previous = handoff;
+            *previous = init;
             return Ok(());
         }
         let mut params = json!({ "server_id": server_id });
@@ -7875,7 +7965,7 @@ impl WebUiState {
         let req = self.alloc_request(
             "user_agent.init",
             params,
-            PendingRequest::UserAgentInit(handoff),
+            PendingRequest::UserAgentInit(Some(init)),
         );
         transport.enqueue_request(req)
     }
@@ -7883,16 +7973,40 @@ impl WebUiState {
     pub(crate) fn has_in_flight_user_agent_init(&self) -> bool {
         self.pending_requests
             .values()
-            .any(|req| matches!(req, PendingRequest::UserAgentInit(_)))
+            .any(|req| matches!(req, PendingRequest::UserAgentInit(Some(_))))
+    }
+
+    fn pinned_session_loading(&self) -> bool {
+        self.pending_requests.values().any(|req| {
+            matches!(req, PendingRequest::UserAgentInit(Some(init)) if init.owns_loading(self))
+        })
+    }
+
+    fn clear_pinned_loading(&mut self) {
+        self.pending_session_title = None;
+        self.session_loading = false;
+        self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
     }
 
     pub(crate) fn on_local_disconnect(&mut self) {
+        if self.pinned_session_loading() {
+            self.clear_pinned_loading();
+        }
         if self.status_banner.as_deref() == Some(OPENING_COS_HANDOFF) {
             self.clear_banner();
         }
         self.pending_cos_prompts.clear();
-        self.pending_requests
-            .retain(|_, req| !matches!(req, PendingRequest::UserAgentInit(_)));
+        // An old status must never satisfy a new connection's pending submission.
+        self.pending_requests.retain(|_, req| {
+            if matches!(
+                req,
+                PendingRequest::UserAgentInit(_) | PendingRequest::UserAgentStatus
+            ) {
+                self.needs_cos_status |= self.user_agent.is_none();
+                return false;
+            }
+            true
+        });
     }
 
     fn apply_models_list_payload(&mut self, val: &Value) {
@@ -13289,5 +13403,328 @@ mod state_engine_tests {
             "stale file.read response must not overwrite newer drawer request"
         );
         assert_eq!(state.artifact_drawer.drift_status, None);
+    }
+
+    fn pending_cos_bootstrap() -> (WebUiState, QueueTransport, RpcId, RpcId) {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.bootstrap(&mut transport);
+        let status = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "user_agent.status")
+            .unwrap()
+            .id;
+        for (text, mode) in [("First", PromptMode::Normal), ("Second", PromptMode::Steer)] {
+            state.handle_ui_event(
+                UiEvent::SubmitPrompt {
+                    text: text.to_owned(),
+                    mode,
+                },
+                &mut transport,
+            );
+        }
+        let requests = transport.drain_outgoing_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "user_agent.init");
+        assert_eq!(state.pending_cos_prompts.len(), 2);
+        state.take_dirty_mask();
+        (state, transport, status, requests[0].id.clone())
+    }
+
+    fn cos_record() -> Value {
+        json!({"user_agent": UserAgentRecord {
+            session_id: SessionId::from("cos-live"),
+            placement: epsilon_proto::UserAgentPlacement::Pinned {server_id: "local".to_owned()},
+            epoch: 1,
+            home_dir: "/work/cos".to_owned(),
+            model: ModelConfig::new(DEFAULT_MODEL_NAME),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }})
+    }
+
+    fn cos_already_initialized(id: RpcId) -> RpcResponse {
+        RpcResponse::err(
+            id,
+            RpcError::new(
+                -32010,
+                "CoS 'mesh' is already initialized; use migrate to change home server",
+            ),
+        )
+    }
+
+    fn assert_queued_cos_sends(requests: &[RpcRequest]) {
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        for (req, (text, mode)) in requests
+            .iter()
+            .zip([("First", "normal"), ("Second", "steer")])
+        {
+            assert_eq!(req.method, "session.prompt");
+            assert_eq!(req.params["session_id"], "cos-live");
+            assert_eq!(req.params["mode"], mode);
+            assert_eq!(req.params["text"], text);
+        }
+    }
+
+    #[test]
+    fn cos_bootstrap_routes_prompts_once_in_either_reply_order() {
+        let (initial, _, status, init) = pending_cos_bootstrap();
+        let null = RpcResponse::ok(status.clone(), json!({"user_agent": null}));
+        let existing = RpcResponse::ok(status.clone(), cos_record());
+        let created = RpcResponse::ok(init.clone(), cos_record());
+        let conflict = cos_already_initialized(init);
+        for (early, binding, late) in [
+            (Some(null.clone()), created.clone(), None),
+            (Some(conflict.clone()), existing.clone(), None),
+            (None, existing.clone(), Some(created.clone())),
+            (None, existing.clone(), Some(conflict)),
+            (None, created.clone(), Some(null)),
+            (None, created, Some(existing)),
+        ] {
+            let mut state = initial.clone();
+            let mut transport = QueueTransport::default();
+            if let Some(reply) = early {
+                state.apply_rpc_response(reply);
+                state.flush_followups(&mut transport);
+                assert!(transport.drain_outgoing_requests().is_empty());
+                assert_eq!(state.pending_cos_prompts.len(), 2);
+                state.take_dirty_mask();
+            }
+            state.apply_rpc_response(binding);
+            state.flush_followups(&mut transport);
+            let outgoing = transport.drain_outgoing_requests();
+            assert_eq!(outgoing.len(), 4, "{outgoing:?}");
+            assert_eq!(outgoing[0].method, "session.open");
+            assert_eq!(outgoing[0].params["session_id"], "cos-live");
+            assert_eq!(outgoing[1].method, "events.subscribe");
+            assert_queued_cos_sends(&outgoing[2..]);
+            assert!(state.pending_cos_prompts.is_empty());
+            let mask = state.take_dirty_mask();
+            for region in [DIRTY_SIDEBAR, DIRTY_WORKSPACE, DIRTY_HEADER, DIRTY_COMPOSER] {
+                assert_ne!(mask & region, 0);
+            }
+
+            let sid = SessionId::from("cos-live");
+            for (seq, event) in [
+                (
+                    1,
+                    DaemonEvent::TurnStarted {
+                        session_id: sid.clone(),
+                        turn_entry_id: None,
+                    },
+                ),
+                (
+                    2,
+                    DaemonEvent::TurnTextDelta {
+                        session_id: sid.clone(),
+                        delta: "Live reply".to_owned(),
+                    },
+                ),
+            ] {
+                state.apply_event_envelope(EventEnvelope {
+                    seq,
+                    scope: EventScope::Session(sid.clone()),
+                    event,
+                });
+            }
+            assert_eq!(state.session_state, SessionState::Streaming);
+            let live = state.transcript.clone();
+            assert_eq!(live.len(), 1);
+            if let Some(reply) = late {
+                state.apply_rpc_response(reply);
+                state.flush_followups(&mut transport);
+                assert!(transport.drain_outgoing_requests().is_empty());
+            }
+            assert!(state.is_user_agent_session(&sid));
+            assert_eq!(state.active_session_id.as_ref(), Some(&sid));
+            assert_eq!(state.session_state, SessionState::Streaming);
+            assert_eq!(state.transcript, live);
+            assert!(state.status_banner.is_none());
+            for text in ["Third", "Fourth"] {
+                state.handle_ui_event(
+                    UiEvent::SubmitPrompt {
+                        text: text.to_owned(),
+                        mode: PromptMode::Normal,
+                    },
+                    &mut transport,
+                );
+                let sent = transport.drain_outgoing_requests();
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].method, "session.prompt");
+                assert_eq!(sent[0].params["session_id"], "cos-live");
+                assert_eq!(sent[0].params["text"], text);
+                assert_eq!(sent[0].params["mode"], "follow_up");
+            }
+        }
+    }
+
+    #[test]
+    fn cos_bootstrap_old_connection_cannot_claim_a_new_prompt() {
+        for close in [
+            ConnectionStatus::Reconnecting { attempt: 1 },
+            ConnectionStatus::Disconnected {
+                reason: "closed".to_owned(),
+            },
+        ] {
+            let (mut state, mut transport, status, init) = pending_cos_bootstrap();
+            state.handle_ui_event(UiEvent::ConnectionChanged { status: close }, &mut transport);
+            assert!(state.pending_cos_prompts.is_empty());
+            assert!(!state.has_in_flight_user_agent_init());
+            state.handle_ui_event(
+                UiEvent::ConnectionChanged {
+                    status: ConnectionStatus::Connected,
+                },
+                &mut transport,
+            );
+            let reconnect = transport.drain_outgoing_requests();
+            assert!(
+                !reconnect
+                    .iter()
+                    .any(|r| matches!(r.method.as_str(), "session.prompt" | "user_agent.init"))
+            );
+            let lookup = reconnect
+                .iter()
+                .find(|r| r.method == "user_agent.status")
+                .unwrap();
+            assert_ne!(lookup.id, status);
+            state.handle_ui_event(
+                UiEvent::SubmitPrompt {
+                    text: "After reconnect".to_owned(),
+                    mode: PromptMode::Normal,
+                },
+                &mut transport,
+            );
+            let fresh = transport.drain_outgoing_requests();
+            assert_eq!(fresh.len(), 1);
+            assert_eq!(fresh[0].method, "user_agent.init");
+            for old in [status, init] {
+                state.apply_rpc_response(RpcResponse::ok(old, cos_record()));
+                state.flush_followups(&mut transport);
+                assert!(transport.drain_outgoing_requests().is_empty());
+                assert!(state.user_agent.is_none());
+                assert_eq!(state.pending_cos_prompts.len(), 1);
+            }
+            let mut current = cos_record();
+            current["user_agent"]["session_id"] = json!("fresh");
+            let existing = RpcResponse::ok(lookup.id.clone(), current.clone());
+            let conflict = cos_already_initialized(fresh[0].id.clone());
+            for replies in [
+                [conflict.clone(), existing.clone()],
+                [existing, conflict],
+                [
+                    RpcResponse::ok(lookup.id.clone(), json!({"user_agent":null})),
+                    RpcResponse::ok(fresh[0].id.clone(), current),
+                ],
+            ] {
+                let mut connected = state.clone();
+                for response in replies {
+                    connected.apply_rpc_response(response);
+                    connected.flush_followups(&mut transport);
+                }
+                let sent = transport.drain_outgoing_requests();
+                assert_eq!(sent.len(), 3);
+                assert_eq!(sent[0].method, "session.open");
+                assert_eq!(sent[1].method, "events.subscribe");
+                assert_eq!(sent[2].method, "session.prompt");
+                assert_eq!(sent[2].params["session_id"], "fresh");
+                assert_eq!(sent[2].params["text"], "After reconnect");
+                assert!(connected.pending_cos_prompts.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn cos_bootstrap_pinned_loading_never_clears_a_newer_chat_or_survives_disconnect() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.hydrate_session(test_meta("a", None), SessionState::Idle, vec![], 0);
+        state.handle_ui_event(UiEvent::OpenUserAgent, &mut transport);
+        let init = transport.drain_outgoing_requests().remove(0);
+        assert!(state.pinned_session_loading());
+        let mut disconnected = state.clone();
+        disconnected.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Reconnecting { attempt: 1 },
+            },
+            &mut transport,
+        );
+        assert!(!disconnected.session_loading);
+        assert!(disconnected.pending_session_title.is_none());
+        assert_eq!(disconnected.active_session_id, Some(SessionId::from("a")));
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "b".to_owned(),
+            },
+            &mut transport,
+        );
+        transport.drain_outgoing_requests();
+        assert!(state.session_loading);
+        assert!(!state.pinned_session_loading());
+        let title = state.pending_session_title.clone();
+        for response in [
+            RpcResponse::ok(init.id.clone(), cos_record()),
+            RpcResponse::ok(init.id.clone(), json!({"user_agent":null})),
+            RpcResponse::err(
+                init.id.clone(),
+                RpcError::new(RpcError::INTERNAL_ERROR, "failed"),
+            ),
+        ] {
+            let mut selected = state.clone();
+            selected.apply_rpc_response(response);
+            selected.flush_followups(&mut transport);
+            assert!(transport.drain_outgoing_requests().is_empty());
+            assert_eq!(selected.active_session_id, Some(SessionId::from("b")));
+            assert!(selected.session_loading);
+            assert_eq!(selected.pending_session_title, title);
+        }
+    }
+
+    #[test]
+    fn cos_bootstrap_preserves_explicit_navigation_before_or_between_replies() {
+        let (initial, _, status, init) = pending_cos_bootstrap();
+        for first in [status.clone(), init.clone()] {
+            let second = if first == status {
+                init.clone()
+            } else {
+                status.clone()
+            };
+            for navigate_before_binding in [true, false] {
+                for nav in [
+                    UiEvent::OpenSession {
+                        session_id: "other".to_owned(),
+                    },
+                    UiEvent::OpenInbox,
+                ] {
+                    let mut state = initial.clone();
+                    let mut transport = QueueTransport::default();
+                    let respond = |s: &mut WebUiState, t: &mut QueueTransport, id: &RpcId| {
+                        s.apply_rpc_response(RpcResponse::ok(id.clone(), cos_record()));
+                        s.flush_followups(t);
+                        t.drain_outgoing_requests()
+                    };
+                    if !navigate_before_binding {
+                        let sent = respond(&mut state, &mut transport, &first);
+                        assert_queued_cos_sends(&sent[2..]);
+                    }
+                    state.handle_ui_event(nav, &mut transport);
+                    transport.drain_outgoing_requests();
+                    state.composer_text = "A different draft".to_owned();
+                    let selected = state.active_session_id.clone();
+                    let view = state.active_view;
+                    let loading = state.session_loading;
+                    if navigate_before_binding {
+                        let sent = respond(&mut state, &mut transport, &first);
+                        assert_queued_cos_sends(&sent);
+                    }
+                    assert!(respond(&mut state, &mut transport, &second).is_empty());
+                    assert!(state.is_user_agent_session(&SessionId::from("cos-live")));
+                    assert_eq!(state.active_session_id, selected);
+                    assert_eq!(state.active_view, view);
+                    assert_eq!(state.session_loading, loading);
+                    assert_eq!(state.composer_text, "A different draft");
+                }
+            }
+        }
     }
 }
