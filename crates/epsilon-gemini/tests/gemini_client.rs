@@ -1363,78 +1363,267 @@ async fn loopback_truncated_eof_without_finish_reason_fails_closed() {
 #[cfg(unix)]
 #[tokio::test]
 async fn gcloud_adc_token_provider_kills_hung_command_on_timeout_and_drop() {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::Poll;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    async fn wait_for_pid_file(path: &std::path::Path) -> String {
-        for _ in 0..100 {
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                let trimmed = raw.trim().to_owned();
-                if !trimmed.is_empty() {
-                    return trimmed;
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn create_exclusive() -> Self {
+            let temp_root = std::env::temp_dir();
+            let pid = std::process::id();
+            for _ in 0..64 {
+                let candidate = temp_root.join(format!(
+                    "epsilon-gcloud-test-{pid}-{}",
+                    COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                    Ok(()) => return Self(candidate),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!(
+                        "failed to exclusively create temp test dir {}: {err}",
+                        candidate.display()
+                    ),
                 }
+            }
+            panic!(
+                "exhausted exclusive temp test dir attempts under {}",
+                temp_root.display()
+            );
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+    impl<T> AbortOnDrop<T> {
+        fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+            Self(Some(handle))
+        }
+
+        async fn abort_and_wait(mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ChildStatus {
+        /// Verified gone via `kill -0`, dead zombie (`Z`), or proven owned by another parent.
+        Terminated,
+        /// Confirmed live child owned by this test process (`kill -0` ok, `ppid == self`, not `Z`).
+        AliveOurs,
+        /// `kill -0` succeeded, but `ps` failed or returned unparseable output: fail closed and
+        /// never send fallback signals to an uncertain identity.
+        Uncertain(String),
+    }
+
+    async fn wait_for_pid_file(path: &Path) -> u32 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::read_to_string(path) {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    let pid = trimmed.parse::<u32>().unwrap_or_else(|err| {
+                        panic!("invalid child pid '{trimmed}' in {}: {err}", path.display())
+                    });
+                    assert!(
+                        pid > 1,
+                        "expected child pid > 1 in {}, got {pid}",
+                        path.display()
+                    );
+                    return pid;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    panic!("failed to read child pid file {}: {err}", path.display());
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for child pid file {}", path.display());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("timed out waiting for child pid file {}", path.display());
     }
 
-    async fn assert_pid_terminated(pid: &str) {
-        for _ in 0..100 {
-            let alive = std::process::Command::new("kill")
-                .args(["-0", pid])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !alive {
+    async fn pid_exists(pid: u32) -> bool {
+        tokio::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .expect("run kill -0 to probe child process")
+            .success()
+    }
+
+    async fn inspect_child(pid: u32) -> ChildStatus {
+        assert!(pid > 1, "refusing to inspect unsafe pid {pid}");
+        if !pid_exists(pid).await {
+            return ChildStatus::Terminated;
+        }
+        let output = match tokio::process::Command::new("ps")
+            .args(["-o", "ppid=,stat=", "-p", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .await
+        {
+            Ok(output) => output,
+            Err(err) => return ChildStatus::Uncertain(format!("failed to run ps: {err}")),
+        };
+        if !output.status.success() {
+            return if !pid_exists(pid).await {
+                ChildStatus::Terminated
+            } else {
+                ChildStatus::Uncertain(format!("ps exited with {}", output.status))
+            };
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let Some(line) = stdout
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        else {
+            return if !pid_exists(pid).await {
+                ChildStatus::Terminated
+            } else {
+                ChildStatus::Uncertain(
+                    "ps returned empty stdout while kill -0 succeeded".to_owned(),
+                )
+            };
+        };
+        let mut fields = line.split_whitespace();
+        let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+            return ChildStatus::Uncertain(format!("malformed ps ppid in '{line}'"));
+        };
+        let Some(stat) = fields.next() else {
+            return ChildStatus::Uncertain(format!("missing ps stat in '{line}'"));
+        };
+        if ppid != std::process::id() || stat.starts_with('Z') {
+            return ChildStatus::Terminated;
+        }
+        ChildStatus::AliveOurs
+    }
+
+    async fn assert_pid_terminated(pid: u32) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut last_status;
+        loop {
+            last_status = inspect_child(pid).await;
+            if last_status == ChildStatus::Terminated {
                 return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let _ = std::process::Command::new("kill")
-            .args(["-9", pid])
-            .status();
-        panic!("hung child pid {pid} survived kill_on_drop/timeout");
+        match last_status {
+            ChildStatus::Terminated => {}
+            ChildStatus::AliveOurs => {
+                let _ = tokio::process::Command::new("kill")
+                    .args(["-9", &pid.to_string()])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await;
+                panic!("hung child pid {pid} survived kill_on_drop/timeout");
+            }
+            ChildStatus::Uncertain(reason) => {
+                panic!(
+                    "could not verify termination of child pid {pid} (no fallback signal sent): {reason}"
+                );
+            }
+        }
     }
 
-    let base_dir = std::env::temp_dir().join(format!(
-        "epsilon-gcloud-test-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&base_dir).expect("create temp test dir");
+    let temp_dir = TempDirGuard::create_exclusive();
+    let base_dir = temp_dir.path();
+
+    let shell_script = r#"printf '%s\n' "$$" > "$1" && mv "$1" "$2" && exec sleep 60"#;
 
     // 1. Timeout path: hung command must time out and be killed via kill_on_drop(true).
+    // Pin and poll once to spawn `/bin/sh` without dropping the future, then observe the live
+    // child PID before driving the exact same future to its real 200ms timeout.
+    let timeout_pid_tmp = base_dir.join("timeout.pid.tmp");
     let timeout_pid_file = base_dir.join("timeout.pid");
-    let timeout_cmd = format!("echo $$ > '{}'; exec sleep 60", timeout_pid_file.display());
-    let timeout_provider = GcloudAdcTokenProvider::with_command("/bin/sh", ["-c", &timeout_cmd])
-        .with_timeout(Duration::from_millis(200));
+    let timeout_provider = GcloudAdcTokenProvider::with_command(
+        "/bin/sh",
+        [
+            "-c",
+            shell_script,
+            "epsilon-adc-test",
+            timeout_pid_tmp
+                .to_str()
+                .expect("utf-8 temp timeout pid path"),
+            timeout_pid_file.to_str().expect("utf-8 timeout pid path"),
+        ],
+    )
+    .with_timeout(Duration::from_millis(200));
 
-    let err = timeout_provider
-        .access_token()
+    let mut timeout_fut = Box::pin(timeout_provider.access_token());
+    assert!(
+        matches!(futures::poll!(timeout_fut.as_mut()), Poll::Pending),
+        "timeout_provider.access_token() should be pending immediately after spawning hung child"
+    );
+    let timeout_pid = wait_for_pid_file(&timeout_pid_file).await;
+    assert_eq!(
+        inspect_child(timeout_pid).await,
+        ChildStatus::AliveOurs,
+        "expected live child pid {timeout_pid} before awaiting timeout"
+    );
+    let err = timeout_fut
         .await
         .expect_err("hung gcloud command must fail with timeout");
     assert!(
         matches!(err, CoreError::Model(ref msg) if msg.contains("timed out")),
         "expected timeout error, got {err:?}"
     );
-    let timeout_pid = wait_for_pid_file(&timeout_pid_file).await;
-    assert_pid_terminated(&timeout_pid).await;
+    assert_pid_terminated(timeout_pid).await;
 
     // 2. Drop/cancellation path: dropping the in-flight future must kill the child immediately.
+    let drop_pid_tmp = base_dir.join("drop.pid.tmp");
     let drop_pid_file = base_dir.join("drop.pid");
-    let drop_cmd = format!("echo $$ > '{}'; exec sleep 60", drop_pid_file.display());
-    let drop_provider = GcloudAdcTokenProvider::with_command("/bin/sh", ["-c", &drop_cmd])
-        .with_timeout(Duration::from_secs(30));
+    let drop_provider = GcloudAdcTokenProvider::with_command(
+        "/bin/sh",
+        [
+            "-c",
+            shell_script,
+            "epsilon-adc-test",
+            drop_pid_tmp.to_str().expect("utf-8 temp drop pid path"),
+            drop_pid_file.to_str().expect("utf-8 drop pid path"),
+        ],
+    )
+    .with_timeout(Duration::from_secs(30));
 
-    let task = tokio::spawn(async move { drop_provider.access_token().await });
+    let drop_task = AbortOnDrop::new(tokio::spawn(
+        async move { drop_provider.access_token().await },
+    ));
     let drop_pid = wait_for_pid_file(&drop_pid_file).await;
-    task.abort();
-    let _ = task.await;
-    assert_pid_terminated(&drop_pid).await;
-
-    let _ = std::fs::remove_dir_all(&base_dir);
+    assert_eq!(
+        inspect_child(drop_pid).await,
+        ChildStatus::AliveOurs,
+        "expected live child pid {drop_pid} before aborting task"
+    );
+    drop_task.abort_and_wait().await;
+    assert_pid_terminated(drop_pid).await;
 }
 
 // ---------------------------------------------------------------------------
