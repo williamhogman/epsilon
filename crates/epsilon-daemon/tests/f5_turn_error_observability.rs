@@ -1258,360 +1258,437 @@ async fn control_5_drain_aborted_and_killed_worker_suppress_fault_alert() {
 /// - Never hangs or corrupts unrelated waiters.
 #[tokio::test]
 async fn control_6_unrelated_control_waiter_and_a_fail_b_steer_fail() {
-    let home = TempDir::new().expect("home tempdir");
-    let repo = TempDir::new().expect("repo tempdir");
-    init_git_repo(repo.path());
+    // Sub-case A (isolated daemon): A-fail + B-steer-fail with distinct errors (both wait=true)
+    // -> 2 TurnError events (one per failed turn), strictly 1 board fault alert.
+    {
+        let home = TempDir::new().expect("home tempdir");
+        let repo = TempDir::new().expect("repo tempdir");
+        init_git_repo(repo.path());
 
-    let model = Arc::new(BarrierModelClient::new());
-    // Sub-case A: distinct errors A-fail + B-steer-fail (both wait=true).
-    let gate_a1 = model.add_gate("both-fail-distinct-a");
-    model.push_script(
-        "both-fail-distinct-a",
-        Err(CoreError::Model(
-            "Gemini API error (HTTP 400): distinct-a-fault".to_owned(),
-        )),
-    );
-    model.push_script(
-        "both-fail-distinct-b",
-        Err(CoreError::Model(
-            "Gemini API error (HTTP 403): distinct-b-fault".to_owned(),
-        )),
-    );
+        let model = Arc::new(BarrierModelClient::new());
+        let gate_a1 = model.add_gate("both-fail-distinct-a");
+        model.push_script(
+            "both-fail-distinct-a",
+            Err(CoreError::Model(
+                "Gemini API error (HTTP 400): distinct-a-fault".to_owned(),
+            )),
+        );
+        model.push_script(
+            "both-fail-distinct-b",
+            Err(CoreError::Model(
+                "Gemini API error (HTTP 403): distinct-b-fault".to_owned(),
+            )),
+        );
+        model.push_script("daemon fault alert", Ok(ok_text_events("coord-ack")));
 
-    // Sub-case B: identical error A-fail + B-steer-fail (both wait=true).
-    let gate_a2 = model.add_gate("both-fail-same-a");
-    model.push_script(
-        "both-fail-same-a",
-        Err(CoreError::Model(
-            "Gemini API error (HTTP 400): identical-shared-fault".to_owned(),
-        )),
-    );
-    model.push_script(
-        "both-fail-same-b",
-        Err(CoreError::Model(
-            "Gemini API error (HTTP 400): identical-shared-fault".to_owned(),
-        )),
-    );
+        let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model.clone());
+        let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+        let state = running.state();
+        let client = RpcClient::connect_unix(running.socket_path())
+            .await
+            .expect("connect");
 
-    // Sub-case C: A-fail + unrelated queued FollowUp prompt C succeeding cleanly.
-    let gate_a3 = model.add_gate("queued-followup-a");
-    model.push_script(
-        "queued-followup-a",
-        Err(CoreError::Model(
-            "Gemini API error (HTTP 400): a-failed-before-followup".to_owned(),
-        )),
-    );
-    model.push_script(
-        "queued-followup-c",
-        Ok(ok_text_events("followup-c-succeeded")),
-    );
-    model.push_script("daemon fault alert", Ok(ok_text_events("coord-ack")));
-
-    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model.clone());
-    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
-    let state = running.state();
-    let client = RpcClient::connect_unix(running.socket_path())
-        .await
-        .expect("connect");
-
-    client
-        .call(
-            "swarm.create",
-            json!({
-                "title": "F5 Control 6",
-                "swarm_id": "f5-ctrl-6",
-                "base_repo_path": repo.path().to_string_lossy(),
-            }),
-        )
-        .await
-        .expect("swarm.create");
-
-    let add_worker = |name: &str| {
-        let c = &client;
-        let n = name.to_owned();
-        async move {
-            let r = c
-                .call(
-                    "swarm.add",
-                    json!({
-                        "swarm_id": "f5-ctrl-6",
-                        "name": n,
-                        "workspace_mode": "inherit",
-                        "start": false,
-                    }),
-                )
-                .await
-                .expect("swarm.add");
-            r["members"][0]["session_id"]
-                .as_str()
-                .expect("sid")
-                .to_owned()
-        }
-    };
-
-    // Sub-case A: A-fail + B-steer-fail (distinct errors, both waiting).
-    let w1_sid = add_worker("checker-distinct").await;
-    let entered_a1 = gate_a1.entered.notified();
-    tokio::pin!(entered_a1);
-    entered_a1.as_mut().enable();
-
-    let sock = running.socket_path().to_path_buf();
-    let w1_a = w1_sid.clone();
-    let waiter_a1 = tokio::spawn(async move {
-        let c = RpcClient::connect_unix(&sock).await.expect("connect");
-        c.call(
-            "session.prompt",
-            json!({ "session_id": w1_a, "text": "both-fail-distinct-a", "wait": true }),
-        )
-        .await
-    });
-    tokio::time::timeout(Duration::from_secs(10), entered_a1)
-        .await
-        .expect("A1 entered");
-
-    let state_b1 = Arc::clone(&state);
-    let w1_b_id = w1_sid.clone();
-    let (b1_enqueued_tx, b1_enqueued_rx) = tokio::sync::oneshot::channel();
-    let waiter_b1 = tokio::spawn(async move {
-        let fut = state_b1.handle_request(epsilon_proto::RpcRequest::new(
-            101u64,
-            "session.prompt",
-            json!({
-                "session_id": w1_b_id,
-                "text": "both-fail-distinct-b",
-                "mode": "steer",
-                "wait": true,
-            }),
-        ));
-        tokio::pin!(fut);
-        // Poll once: `rpc_session_prompt` runs synchronously up to `done_rx.await`, which means
-        // `enqueue_session_work` has ALREADY pushed Steer B1 and its `control_waiter`!
-        let mut tx = Some(b1_enqueued_tx);
-        std::future::poll_fn(|cx| {
-            let poll = fut.as_mut().poll(cx);
-            if let Some(sender) = tx.take() {
-                let _ = sender.send(());
-            }
-            poll
-        })
-        .await
-    });
-    tokio::time::timeout(Duration::from_secs(10), b1_enqueued_rx)
-        .await
-        .expect("B1 enqueued")
-        .expect("b1_enqueued_tx");
-
-    gate_a1.release.notify_waiters();
-
-    let res_a1 = tokio::time::timeout(Duration::from_secs(10), waiter_a1)
-        .await
-        .expect("A1 finished")
-        .expect("A1 join");
-    let res_b1 = tokio::time::timeout(Duration::from_secs(10), waiter_b1)
-        .await
-        .expect("B1 finished")
-        .expect("B1 join");
-    assert!(res_a1.is_err(), "A1 must fail cleanly");
-    assert!(res_b1.error().is_some(), "B1 waiter must fail cleanly");
-
-    let errs_w1 = replay_turn_errors(&state, &w1_sid);
-    assert!(
-        errs_w1.iter().any(|e| e.contains("distinct-a-fault")),
-        "A1's error must be preserved in TurnError events: {errs_w1:?}"
-    );
-    assert!(
-        errs_w1.iter().any(|e| e.contains("distinct-b-fault")),
-        "B1's distinct error must also be observed in TurnError events: {errs_w1:?}"
-    );
-    assert_eq!(
-        errs_w1.len(),
-        2,
-        "no duplicate TurnError events: {errs_w1:?}"
-    );
-
-    let alerts_w1: Vec<_> = board_fault_alerts(&client, "f5-ctrl-6")
-        .await
-        .into_iter()
-        .filter(|m| m["from"].as_str() == Some("checker-distinct"))
-        .collect();
-    assert_eq!(
-        alerts_w1.len(),
-        1,
-        "A-fail -> B-fail must post strictly 1 board fault alert (no alert storm), got: {alerts_w1:?}"
-    );
-    assert!(
-        alerts_w1[0]["body"]
+        client
+            .call(
+                "swarm.create",
+                json!({
+                    "title": "F5 Control 6A",
+                    "swarm_id": "f5-ctrl-6a",
+                    "base_repo_path": repo.path().to_string_lossy(),
+                }),
+            )
+            .await
+            .expect("swarm.create");
+        let add_resp = client
+            .call(
+                "swarm.add",
+                json!({
+                    "swarm_id": "f5-ctrl-6a",
+                    "name": "checker-distinct",
+                    "workspace_mode": "inherit",
+                    "start": false,
+                }),
+            )
+            .await
+            .expect("swarm.add");
+        let w1_sid = add_resp["members"][0]["session_id"]
             .as_str()
-            .unwrap()
-            .contains("distinct-a-fault"),
-        "board alert must preserve A's fault: {:?}",
-        alerts_w1[0]["body"]
-    );
+            .expect("sid")
+            .to_owned();
 
-    // Sub-case B: A-fail + B-steer-fail with IDENTICAL error -> 1 TurnError, 1 board alert.
-    let w2_sid = add_worker("checker-same").await;
-    let entered_a2 = gate_a2.entered.notified();
-    tokio::pin!(entered_a2);
-    entered_a2.as_mut().enable();
+        let entered_a1 = gate_a1.entered.notified();
+        tokio::pin!(entered_a1);
+        entered_a1.as_mut().enable();
 
-    let sock = running.socket_path().to_path_buf();
-    let w2_a = w2_sid.clone();
-    let waiter_a2 = tokio::spawn(async move {
-        let c = RpcClient::connect_unix(&sock).await.expect("connect");
-        c.call(
-            "session.prompt",
-            json!({ "session_id": w2_a, "text": "both-fail-same-a", "wait": true }),
-        )
-        .await
-    });
-    tokio::time::timeout(Duration::from_secs(10), entered_a2)
-        .await
-        .expect("A2 entered");
+        let sock = running.socket_path().to_path_buf();
+        let w1_a = w1_sid.clone();
+        let waiter_a1 = tokio::spawn(async move {
+            let c = RpcClient::connect_unix(&sock).await.expect("connect");
+            c.call(
+                "session.prompt",
+                json!({ "session_id": w1_a, "text": "both-fail-distinct-a", "wait": true }),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered_a1)
+            .await
+            .expect("A1 entered");
 
-    let state_b2 = Arc::clone(&state);
-    let w2_b_id = w2_sid.clone();
-    let (b2_enqueued_tx, b2_enqueued_rx) = tokio::sync::oneshot::channel();
-    let waiter_b2 = tokio::spawn(async move {
-        let fut = state_b2.handle_request(epsilon_proto::RpcRequest::new(
-            102u64,
-            "session.prompt",
-            json!({
-                "session_id": w2_b_id,
-                "text": "both-fail-same-b",
-                "mode": "steer",
-                "wait": true,
-            }),
-        ));
-        tokio::pin!(fut);
-        let mut tx = Some(b2_enqueued_tx);
-        std::future::poll_fn(|cx| {
-            let poll = fut.as_mut().poll(cx);
-            if let Some(sender) = tx.take() {
-                let _ = sender.send(());
-            }
-            poll
-        })
-        .await
-    });
-    tokio::time::timeout(Duration::from_secs(10), b2_enqueued_rx)
-        .await
-        .expect("B2 enqueued")
-        .expect("b2_enqueued_tx");
+        let state_b1 = Arc::clone(&state);
+        let w1_b_id = w1_sid.clone();
+        let (b1_enqueued_tx, b1_enqueued_rx) = tokio::sync::oneshot::channel();
+        let waiter_b1 = tokio::spawn(async move {
+            let fut = state_b1.handle_request(epsilon_proto::RpcRequest::new(
+                101u64,
+                "session.prompt",
+                json!({
+                    "session_id": w1_b_id,
+                    "text": "both-fail-distinct-b",
+                    "mode": "steer",
+                    "wait": true,
+                }),
+            ));
+            tokio::pin!(fut);
+            // Poll once on an isolated daemon with zero concurrent coordinator contention:
+            // `rpc_session_prompt` runs synchronously up to `done_rx.await`, which means
+            // `enqueue_session_work` has ALREADY pushed Steer B1 and its `control_waiter`.
+            let mut tx = Some(b1_enqueued_tx);
+            std::future::poll_fn(|cx| {
+                let poll = fut.as_mut().poll(cx);
+                if let Some(sender) = tx.take() {
+                    let _ = sender.send(());
+                }
+                poll
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), b1_enqueued_rx)
+            .await
+            .expect("B1 enqueued")
+            .expect("b1_enqueued_tx");
 
-    gate_a2.release.notify_waiters();
+        gate_a1.release.notify_waiters();
 
-    let res_a2 = tokio::time::timeout(Duration::from_secs(10), waiter_a2)
-        .await
-        .expect("A2 finished")
-        .expect("A2 join");
-    let res_b2 = tokio::time::timeout(Duration::from_secs(10), waiter_b2)
-        .await
-        .expect("B2 finished")
-        .expect("B2 join");
-    assert!(res_a2.is_err());
-    assert!(res_b2.error().is_some());
+        let res_a1 = tokio::time::timeout(Duration::from_secs(10), waiter_a1)
+            .await
+            .expect("A1 finished")
+            .expect("A1 join");
+        let res_b1 = tokio::time::timeout(Duration::from_secs(10), waiter_b1)
+            .await
+            .expect("B1 finished")
+            .expect("B1 join");
+        assert!(res_a1.is_err(), "A1 must fail cleanly");
+        assert!(res_b1.error().is_some(), "B1 waiter must fail cleanly");
 
-    let errs_w2 = replay_turn_errors(&state, &w2_sid);
-    assert_eq!(
-        errs_w2.len(),
-        1,
-        "identical A-fail -> B-fail error must deduplicate to 1 TurnError, got: {errs_w2:?}"
-    );
-    let alerts_w2: Vec<_> = board_fault_alerts(&client, "f5-ctrl-6")
-        .await
-        .into_iter()
-        .filter(|m| m["from"].as_str() == Some("checker-same"))
-        .collect();
-    assert_eq!(
-        alerts_w2.len(),
-        1,
-        "identical A-fail -> B-fail must post strictly 1 board fault alert, got: {alerts_w2:?}"
-    );
+        let errs_w1 = replay_turn_errors(&state, &w1_sid);
+        assert!(
+            errs_w1.iter().any(|e| e.contains("distinct-a-fault")),
+            "A1's error must be preserved in TurnError events: {errs_w1:?}"
+        );
+        assert!(
+            errs_w1.iter().any(|e| e.contains("distinct-b-fault")),
+            "B1's distinct error must also be observed in TurnError events: {errs_w1:?}"
+        );
+        assert_eq!(
+            errs_w1.len(),
+            2,
+            "two distinct failed turns must emit 2 TurnError events: {errs_w1:?}"
+        );
 
-    // Sub-case C: A-fail + unrelated queued FollowUp waiter C succeeding in next driver iteration.
-    let w3_sid = add_worker("checker-followup").await;
-    let entered_a3 = gate_a3.entered.notified();
-    tokio::pin!(entered_a3);
-    entered_a3.as_mut().enable();
+        let alerts_w1 = board_fault_alerts(&client, "f5-ctrl-6a").await;
+        assert_eq!(
+            alerts_w1.len(),
+            1,
+            "A-fail -> B-fail must post strictly 1 board fault alert (no alert storm), got: {alerts_w1:?}"
+        );
+        assert!(
+            alerts_w1[0]["body"]
+                .as_str()
+                .unwrap()
+                .contains("distinct-a-fault"),
+            "board alert must preserve A's fault: {:?}",
+            alerts_w1[0]["body"]
+        );
 
-    let sock = running.socket_path().to_path_buf();
-    let w3_a = w3_sid.clone();
-    let waiter_a3 = tokio::spawn(async move {
-        let c = RpcClient::connect_unix(&sock).await.expect("connect");
-        c.call(
-            "session.prompt",
-            json!({ "session_id": w3_a, "text": "queued-followup-a", "wait": true }),
-        )
-        .await
-    });
-    tokio::time::timeout(Duration::from_secs(10), entered_a3)
-        .await
-        .expect("A3 entered");
+        drop(client);
+        running.shutdown().await.expect("shutdown 6A");
+    }
 
-    let state_c = Arc::clone(&state);
-    let w3_c_id = w3_sid.clone();
-    let (c_enqueued_tx, c_enqueued_rx) = tokio::sync::oneshot::channel();
-    let waiter_c = tokio::spawn(async move {
-        let fut = state_c.handle_request(epsilon_proto::RpcRequest::new(
-            103u64,
-            "session.prompt",
-            json!({
-                "session_id": w3_c_id,
-                "text": "queued-followup-c",
-                "mode": "follow_up",
-                "wait": true,
-            }),
-        ));
-        tokio::pin!(fut);
-        let mut tx = Some(c_enqueued_tx);
-        std::future::poll_fn(|cx| {
-            let poll = fut.as_mut().poll(cx);
-            if let Some(sender) = tx.take() {
-                let _ = sender.send(());
-            }
-            poll
-        })
-        .await
-    });
-    tokio::time::timeout(Duration::from_secs(10), c_enqueued_rx)
-        .await
-        .expect("FollowUp C enqueued")
-        .expect("c_enqueued_tx");
+    // Sub-case B (isolated daemon): A-fail + B-steer-fail with IDENTICAL HTTP 400 error text
+    // -> 2 TurnError events (1 per distinct failed turn), strictly 1 board fault alert.
+    {
+        let home = TempDir::new().expect("home tempdir");
+        let repo = TempDir::new().expect("repo tempdir");
+        init_git_repo(repo.path());
 
-    gate_a3.release.notify_waiters();
+        let model = Arc::new(BarrierModelClient::new());
+        let gate_a2 = model.add_gate("both-fail-same-a");
+        model.push_script(
+            "both-fail-same-a",
+            Err(CoreError::Model(
+                "Gemini API error (HTTP 400): identical-shared-fault".to_owned(),
+            )),
+        );
+        model.push_script(
+            "both-fail-same-b",
+            Err(CoreError::Model(
+                "Gemini API error (HTTP 400): identical-shared-fault".to_owned(),
+            )),
+        );
+        model.push_script("daemon fault alert", Ok(ok_text_events("coord-ack")));
 
-    let res_a3 = tokio::time::timeout(Duration::from_secs(10), waiter_a3)
-        .await
-        .expect("A3 finished")
-        .expect("A3 join");
-    let res_c = tokio::time::timeout(Duration::from_secs(10), waiter_c)
-        .await
-        .expect("FollowUp C finished")
-        .expect("FollowUp C join");
-    assert!(res_a3.is_err(), "A3 must fail cleanly");
-    assert!(
-        res_c.error().is_none(),
-        "unrelated queued FollowUp C waiter must succeed cleanly: {:?}",
-        res_c.error()
-    );
+        let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model.clone());
+        let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+        let state = running.state();
+        let client = RpcClient::connect_unix(running.socket_path())
+            .await
+            .expect("connect");
 
-    let errs_w3 = replay_turn_errors(&state, &w3_sid);
-    assert_eq!(
-        errs_w3.len(),
-        1,
-        "FollowUp C succeeding must NOT emit extra TurnError: {errs_w3:?}"
-    );
-    let alerts_w3: Vec<_> = board_fault_alerts(&client, "f5-ctrl-6")
-        .await
-        .into_iter()
-        .filter(|m| m["from"].as_str() == Some("checker-followup"))
-        .collect();
-    assert_eq!(
-        alerts_w3.len(),
-        1,
-        "FollowUp C succeeding must NOT emit extra board alert: {alerts_w3:?}"
-    );
+        client
+            .call(
+                "swarm.create",
+                json!({
+                    "title": "F5 Control 6B",
+                    "swarm_id": "f5-ctrl-6b",
+                    "base_repo_path": repo.path().to_string_lossy(),
+                }),
+            )
+            .await
+            .expect("swarm.create");
+        let add_resp = client
+            .call(
+                "swarm.add",
+                json!({
+                    "swarm_id": "f5-ctrl-6b",
+                    "name": "checker-same",
+                    "workspace_mode": "inherit",
+                    "start": false,
+                }),
+            )
+            .await
+            .expect("swarm.add");
+        let w2_sid = add_resp["members"][0]["session_id"]
+            .as_str()
+            .expect("sid")
+            .to_owned();
 
-    drop(client);
-    running.shutdown().await.expect("shutdown");
+        let entered_a2 = gate_a2.entered.notified();
+        tokio::pin!(entered_a2);
+        entered_a2.as_mut().enable();
+
+        let sock = running.socket_path().to_path_buf();
+        let w2_a = w2_sid.clone();
+        let waiter_a2 = tokio::spawn(async move {
+            let c = RpcClient::connect_unix(&sock).await.expect("connect");
+            c.call(
+                "session.prompt",
+                json!({ "session_id": w2_a, "text": "both-fail-same-a", "wait": true }),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered_a2)
+            .await
+            .expect("A2 entered");
+
+        let state_b2 = Arc::clone(&state);
+        let w2_b_id = w2_sid.clone();
+        let (b2_enqueued_tx, b2_enqueued_rx) = tokio::sync::oneshot::channel();
+        let waiter_b2 = tokio::spawn(async move {
+            let fut = state_b2.handle_request(epsilon_proto::RpcRequest::new(
+                102u64,
+                "session.prompt",
+                json!({
+                    "session_id": w2_b_id,
+                    "text": "both-fail-same-b",
+                    "mode": "steer",
+                    "wait": true,
+                }),
+            ));
+            tokio::pin!(fut);
+            let mut tx = Some(b2_enqueued_tx);
+            std::future::poll_fn(|cx| {
+                let poll = fut.as_mut().poll(cx);
+                if let Some(sender) = tx.take() {
+                    let _ = sender.send(());
+                }
+                poll
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), b2_enqueued_rx)
+            .await
+            .expect("B2 enqueued")
+            .expect("b2_enqueued_tx");
+
+        gate_a2.release.notify_waiters();
+
+        let res_a2 = tokio::time::timeout(Duration::from_secs(10), waiter_a2)
+            .await
+            .expect("A2 finished")
+            .expect("A2 join");
+        let res_b2 = tokio::time::timeout(Duration::from_secs(10), waiter_b2)
+            .await
+            .expect("B2 finished")
+            .expect("B2 join");
+        assert!(res_a2.is_err());
+        assert!(res_b2.error().is_some());
+
+        let errs_w2 = replay_turn_errors(&state, &w2_sid);
+        assert_eq!(
+            errs_w2.len(),
+            2,
+            "two distinct failed turns (A and overlapping steer B) with identical error text must each emit TurnError, got: {errs_w2:?}"
+        );
+        assert!(
+            errs_w2.iter().all(|e| e.contains("identical-shared-fault")),
+            "both TurnError events must carry the shared error text: {errs_w2:?}"
+        );
+        let alerts_w2 = board_fault_alerts(&client, "f5-ctrl-6b").await;
+        assert_eq!(
+            alerts_w2.len(),
+            1,
+            "identical A-fail -> B-fail must still post strictly 1 board fault alert, got: {alerts_w2:?}"
+        );
+
+        drop(client);
+        running.shutdown().await.expect("shutdown 6B");
+    }
+
+    // Sub-case C (isolated daemon): A-fail + unrelated queued FollowUp waiter C succeeding in
+    // next driver iteration -> 1 TurnError (for A), 1 board alert, FollowUp C succeeds cleanly.
+    {
+        let home = TempDir::new().expect("home tempdir");
+        let repo = TempDir::new().expect("repo tempdir");
+        init_git_repo(repo.path());
+
+        let model = Arc::new(BarrierModelClient::new());
+        let gate_a3 = model.add_gate("queued-followup-a");
+        model.push_script(
+            "queued-followup-a",
+            Err(CoreError::Model(
+                "Gemini API error (HTTP 400): a-failed-before-followup".to_owned(),
+            )),
+        );
+        model.push_script(
+            "queued-followup-c",
+            Ok(ok_text_events("followup-c-succeeded")),
+        );
+        model.push_script("daemon fault alert", Ok(ok_text_events("coord-ack")));
+
+        let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model.clone());
+        let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+        let state = running.state();
+        let client = RpcClient::connect_unix(running.socket_path())
+            .await
+            .expect("connect");
+
+        client
+            .call(
+                "swarm.create",
+                json!({
+                    "title": "F5 Control 6C",
+                    "swarm_id": "f5-ctrl-6c",
+                    "base_repo_path": repo.path().to_string_lossy(),
+                }),
+            )
+            .await
+            .expect("swarm.create");
+        let add_resp = client
+            .call(
+                "swarm.add",
+                json!({
+                    "swarm_id": "f5-ctrl-6c",
+                    "name": "checker-followup",
+                    "workspace_mode": "inherit",
+                    "start": false,
+                }),
+            )
+            .await
+            .expect("swarm.add");
+        let w3_sid = add_resp["members"][0]["session_id"]
+            .as_str()
+            .expect("sid")
+            .to_owned();
+
+        let entered_a3 = gate_a3.entered.notified();
+        tokio::pin!(entered_a3);
+        entered_a3.as_mut().enable();
+
+        let sock = running.socket_path().to_path_buf();
+        let w3_a = w3_sid.clone();
+        let waiter_a3 = tokio::spawn(async move {
+            let c = RpcClient::connect_unix(&sock).await.expect("connect");
+            c.call(
+                "session.prompt",
+                json!({ "session_id": w3_a, "text": "queued-followup-a", "wait": true }),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered_a3)
+            .await
+            .expect("A3 entered");
+
+        let state_c = Arc::clone(&state);
+        let w3_c_id = w3_sid.clone();
+        let (c_enqueued_tx, c_enqueued_rx) = tokio::sync::oneshot::channel();
+        let waiter_c = tokio::spawn(async move {
+            let fut = state_c.handle_request(epsilon_proto::RpcRequest::new(
+                103u64,
+                "session.prompt",
+                json!({
+                    "session_id": w3_c_id,
+                    "text": "queued-followup-c",
+                    "mode": "follow_up",
+                    "wait": true,
+                }),
+            ));
+            tokio::pin!(fut);
+            let mut tx = Some(c_enqueued_tx);
+            std::future::poll_fn(|cx| {
+                let poll = fut.as_mut().poll(cx);
+                if let Some(sender) = tx.take() {
+                    let _ = sender.send(());
+                }
+                poll
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), c_enqueued_rx)
+            .await
+            .expect("FollowUp C enqueued")
+            .expect("c_enqueued_tx");
+
+        gate_a3.release.notify_waiters();
+
+        let res_a3 = tokio::time::timeout(Duration::from_secs(10), waiter_a3)
+            .await
+            .expect("A3 finished")
+            .expect("A3 join");
+        let res_c = tokio::time::timeout(Duration::from_secs(10), waiter_c)
+            .await
+            .expect("FollowUp C finished")
+            .expect("FollowUp C join");
+        assert!(res_a3.is_err(), "A3 must fail cleanly");
+        assert!(
+            res_c.error().is_none(),
+            "unrelated queued FollowUp C waiter must succeed cleanly: {:?}",
+            res_c.error()
+        );
+
+        let errs_w3 = replay_turn_errors(&state, &w3_sid);
+        assert_eq!(
+            errs_w3.len(),
+            1,
+            "FollowUp C succeeding must NOT emit extra TurnError: {errs_w3:?}"
+        );
+        let alerts_w3 = board_fault_alerts(&client, "f5-ctrl-6c").await;
+        assert_eq!(
+            alerts_w3.len(),
+            1,
+            "FollowUp C succeeding must NOT emit extra board alert: {alerts_w3:?}"
+        );
+
+        drop(client);
+        running.shutdown().await.expect("shutdown 6C");
+    }
 }

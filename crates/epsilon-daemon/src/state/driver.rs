@@ -1074,9 +1074,7 @@ impl DaemonState {
             if let Some((ref primary_msg, _)) = primary_turn_error {
                 turn_error_events.push(primary_msg.clone());
             }
-            if let Some((ref control_msg, _)) = control_turn_error
-                && turn_error_events.last().map(String::as_str) != Some(control_msg.as_str())
-            {
+            if let Some((ref control_msg, _)) = control_turn_error {
                 turn_error_events.push(control_msg.clone());
             }
             let had_turn_error = !turn_error_events.is_empty();
