@@ -17,6 +17,7 @@ struct ChiefOfStaffView: View {
 
     @State private var isTargetSwitcherPresented = false
     @State private var isTraceSheetPresented = false
+    @State private var selectedCommittedTrace: [LiveTraceStep]? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var target: ChatTarget {
@@ -83,14 +84,39 @@ struct ChiefOfStaffView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
-            .sheet(isPresented: $isTraceSheetPresented) {
+            .sheet(isPresented: $isTraceSheetPresented, onDismiss: {
+                selectedCommittedTrace = nil
+            }) {
                 ExecutionTraceSheet(
                     targetTitle: target.displayTitle,
                     liveTrace: thread.streaming.liveTrace,
-                    committedMessages: thread.committedMessages
+                    committedMessages: thread.committedMessages,
+                    selectedCommittedTrace: selectedCommittedTrace
                 )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+            }
+            .sheet(
+                isPresented: Binding(
+                    get: { store.fileDrawer?.open == true },
+                    set: { isPresented in
+                        if !isPresented {
+                            store.closeFilePreview()
+                        }
+                    }
+                )
+            ) {
+                if let drawer = store.fileDrawer {
+                    FilePreviewSheet(
+                        drawer: drawer,
+                        fallbackPath: store.activeFilePreviewPath,
+                        lineAnchor: store.activeFilePreviewLine
+                    ) {
+                        store.closeFilePreview()
+                    }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                }
             }
         }
     }
@@ -172,18 +198,24 @@ struct ChiefOfStaffView: View {
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                        let targetStreamingIuiBlocks = store.streamingIuiBlocks(for: target)
                         if thread.committedMessages.isEmpty
                             && thread.offlineNotes.isEmpty
                             && !thread.streaming.hasVisibleContent
-                            && store.streamingIuiBlocks.isEmpty
+                            && targetStreamingIuiBlocks.isEmpty
                         {
                             emptyConversationState
                         } else {
                             ForEach(thread.committedMessages) { message in
                                 CommittedMessageBubble(
                                     message: message,
-                                    iuiBlocks: store.iuiBlocks(forMessageId: message.id),
-                                    iuiCallbacks: store.iuiInteractionCallbacks
+                                    iuiBlocks: store.iuiBlocks(forMessageId: message.id, target: target),
+                                    iuiCallbacks: store.iuiInteractionCallbacks,
+                                    onTapTrace: { steps in
+                                        store.triggerSelectionHaptic()
+                                        selectedCommittedTrace = steps
+                                        isTraceSheetPresented = true
+                                    }
                                 )
                                 .id(message.id)
                             }
@@ -196,12 +228,13 @@ struct ChiefOfStaffView: View {
                             StreamingBubbleView(
                                 streaming: thread.streaming,
                                 senderLabel: target.displayTitle,
-                                streamingIuiBlocks: store.streamingIuiBlocks,
+                                streamingIuiBlocks: targetStreamingIuiBlocks,
                                 iuiCallbacks: store.iuiInteractionCallbacks
                             )
                             .id("streaming-active-bubble")
 
                             LiveActivityPillView(streaming: thread.streaming) {
+                                selectedCommittedTrace = nil
                                 isTraceSheetPresented = true
                             }
                             .id("live-activity-pill")
@@ -353,13 +386,20 @@ struct ChiefOfStaffView: View {
 
 // MARK: - Committed Message Bubble (Zero Inline Markdown Parsing in `body`)
 
-private struct CommittedMessageBubble: View {
+struct CommittedMessageBubble: View {
     let message: ChatMessage
     var iuiBlocks: [IuiBlockViewDTO] = []
     var iuiCallbacks: IuiInteractionCallbacks = .noop
+    var onTapTrace: (([LiveTraceStep]) -> Void)? = nil
 
     private var isUser: Bool {
         message.role == .user
+    }
+
+    static func tracePillLabel(for message: ChatMessage) -> String? {
+        guard message.role != .user, message.hasInspectableTrace else { return nil }
+        let count = message.traceStepCount
+        return count == 1 ? "Show trace · 1 step" : "Show trace · \(count) steps"
     }
 
     var body: some View {
@@ -374,25 +414,29 @@ private struct CommittedMessageBubble: View {
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(Theme.accent)
                     }
-                    Text(CalmFormat.relativeTime(fromMs: message.tsMs))
-                        .font(.caption2)
-                        .foregroundStyle(Theme.textMuted)
+                    if let formattedTime = CalmFormat.optionalRelativeTime(fromMs: message.tsMs) {
+                        Text(formattedTime)
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textMuted)
+                    }
                 }
             }
 
             if iuiBlocks.isEmpty || isUser {
-                Text(message.renderedMarkdown)
-                    .font(.body)
-                    .foregroundStyle(isUser ? Theme.accentText : Theme.textPrimary)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, Theme.Spacing.md)
-                    .padding(.vertical, 10)
-                    .background(isUser ? Theme.accentSolid : Theme.bgSurface)
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                            .strokeBorder(isUser ? Color.clear : Theme.borderSubtle, lineWidth: 0.5)
-                    )
+                if isUser || !message.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(message.renderedMarkdown)
+                        .font(.body)
+                        .foregroundStyle(isUser ? Theme.accentText : Theme.textPrimary)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, Theme.Spacing.md)
+                        .padding(.vertical, 10)
+                        .background(isUser ? Theme.accentSolid : Theme.bgSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+                                .strokeBorder(isUser ? Color.clear : Theme.borderSubtle, lineWidth: 0.5)
+                        )
+                }
             } else {
                 let prose = IuiProseDeduplicator.stripIuiFences(from: message.rawText)
                 if !prose.isEmpty {
@@ -412,6 +456,26 @@ private struct CommittedMessageBubble: View {
                 ForEach(iuiBlocks) { block in
                     EpsilonIuiView(block: block, callbacks: iuiCallbacks)
                 }
+            }
+
+            if let traceLabel = Self.tracePillLabel(for: message), let onTapTrace {
+                Button {
+                    onTapTrace(message.trace)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "list.bullet.rectangle")
+                            .font(.caption2.weight(.semibold))
+                        Text(traceLabel)
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, Theme.Spacing.sm)
+                    .padding(.vertical, 5)
+                    .frame(minHeight: 28)
+                    .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(traceLabel). Double tap to inspect execution trace.")
             }
         }
         .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
@@ -778,15 +842,30 @@ struct ExecutionTraceSheet: View {
     let targetTitle: String
     let liveTrace: [LiveTraceStep]
     let committedMessages: [ChatMessage]
+    var selectedCommittedTrace: [LiveTraceStep]? = nil
 
     @Environment(\.dismiss) private var dismiss
 
-    private var recentCommittedTrace: [LiveTraceStep] {
-        committedMessages.reversed().first(where: { !$0.trace.isEmpty })?.trace ?? []
+    static func resolvedSteps(
+        liveTrace: [LiveTraceStep],
+        selectedTrace: [LiveTraceStep]?,
+        committedMessages: [ChatMessage]
+    ) -> [LiveTraceStep] {
+        if let selectedTrace, !selectedTrace.isEmpty {
+            return selectedTrace
+        }
+        if !liveTrace.isEmpty {
+            return liveTrace
+        }
+        return committedMessages.reversed().first(where: { !$0.trace.isEmpty })?.trace ?? []
     }
 
     private var displayedSteps: [LiveTraceStep] {
-        liveTrace.isEmpty ? recentCommittedTrace : liveTrace
+        Self.resolvedSteps(
+            liveTrace: liveTrace,
+            selectedTrace: selectedCommittedTrace,
+            committedMessages: committedMessages
+        )
     }
 
     var body: some View {
@@ -806,9 +885,11 @@ struct ExecutionTraceSheet: View {
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(step.isError ? Theme.statusError : Theme.accent)
                                     Spacer()
-                                    Text(CalmFormat.relativeTime(fromMs: step.tsMs))
-                                        .font(.caption2)
-                                        .foregroundStyle(Theme.textMuted)
+                                    if let formattedTime = CalmFormat.optionalRelativeTime(fromMs: step.tsMs) {
+                                        Text(formattedTime)
+                                            .font(.caption2)
+                                            .foregroundStyle(Theme.textMuted)
+                                    }
                                 }
                                 if !step.summary.isEmpty {
                                     Text(step.summary)
@@ -832,6 +913,126 @@ struct ExecutionTraceSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
+                        .frame(minWidth: Theme.minTapTarget, minHeight: Theme.minTapTarget)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Workspace File Preview Sheet (IOS-18)
+
+struct FilePreviewSheet: View {
+    let drawer: FileDrawerViewDTO
+    let fallbackPath: String?
+    let lineAnchor: Int?
+    let onClose: () -> Void
+
+    private var displayPath: String {
+        if let fallbackPath, !fallbackPath.isEmpty {
+            return fallbackPath
+        }
+        if let uri = drawer.uri, !uri.isEmpty {
+            let stripped = uri.replacingOccurrences(of: "epsilon://ws/", with: "")
+            return stripped.components(separatedBy: "#").first ?? stripped
+        }
+        if !drawer.title.isEmpty {
+            return drawer.title
+        }
+        return "File Preview"
+    }
+
+    private var displayTitle: String {
+        let filename = (displayPath as NSString).lastPathComponent
+        return filename.isEmpty ? displayPath : filename
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: Theme.Spacing.sm) {
+                    Text(displayPath)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: Theme.Spacing.xs)
+
+                    if let lineAnchor, lineAnchor > 0 {
+                        Text("L\(lineAnchor)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, Theme.Spacing.sm)
+                            .padding(.vertical, 3)
+                            .companionCapsule(fill: Theme.accentSoft, borderColor: Theme.borderSubtle)
+                    }
+
+                    if drawer.truncated {
+                        Text("Truncated")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.statusWarn)
+                            .padding(.horizontal, Theme.Spacing.sm)
+                            .padding(.vertical, 3)
+                            .companionCapsule(fill: Theme.statusWarnSoft, borderColor: Theme.borderSubtle)
+                    }
+                }
+                .padding(.horizontal, Theme.Spacing.lg)
+                .padding(.vertical, Theme.Spacing.sm)
+                .background(Theme.bgSubtle)
+
+                HairlineDivider()
+
+                if drawer.loading {
+                    VStack(spacing: Theme.Spacing.md) {
+                        ProgressView()
+                        Text("Loading file preview…")
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let error = drawer.error, !error.isEmpty {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                        Label("Preview unavailable", systemImage: "exclamationmark.triangle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.statusError)
+                        Text(error)
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(Theme.Spacing.lg)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .companionSurface(
+                        fill: Theme.statusErrorSoft,
+                        cornerRadius: Theme.Radius.card,
+                        borderColor: Theme.borderSubtle
+                    )
+                    .padding(Theme.Spacing.lg)
+                    Spacer(minLength: 0)
+                } else if let text = drawer.contentText {
+                    ScrollView([.vertical, .horizontal]) {
+                        Text(text)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(Theme.textPrimary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(Theme.Spacing.lg)
+                    }
+                } else {
+                    Text("No preview content available.")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(Theme.Spacing.lg)
+                    Spacer(minLength: 0)
+                }
+            }
+            .background(Theme.bgCanvas.ignoresSafeArea())
+            .navigationTitle(displayTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { onClose() }
                         .frame(minWidth: Theme.minTapTarget, minHeight: Theme.minTapTarget)
                 }
             }

@@ -1332,6 +1332,7 @@ impl DaemonState {
                 swarm_id,
                 action,
                 body,
+                selected_choices,
             } => {
                 let resolved_swarm = match swarm_id {
                     Some(sw) => sw,
@@ -1344,35 +1345,24 @@ impl DaemonState {
                 };
                 (
                     "card.respond",
-                    json!({
-                        "swarm_id": resolved_swarm,
-                        "card_id": card_id,
-                        "from": "user",
-                        "action": action,
-                        "text": body,
-                    }),
+                    build_card_respond_intent_params(
+                        &resolved_swarm,
+                        &card_id,
+                        &action,
+                        body.as_deref(),
+                        &selected_choices,
+                    ),
                 )
             }
             PendingIntentKind::BoardPost {
                 swarm_id,
                 mentions,
                 body,
-            } => {
-                let to = if mentions.is_empty() {
-                    Value::Null
-                } else {
-                    json!(mentions)
-                };
-                (
-                    "board.post",
-                    json!({
-                        "swarm_id": swarm_id,
-                        "from": "user",
-                        "body": body,
-                        "to": to,
-                    }),
-                )
-            }
+                urgent,
+            } => (
+                "board.post",
+                build_board_post_intent_params(&swarm_id, &mentions, &body, urgent),
+            ),
         };
 
         let resp = self
@@ -1700,6 +1690,43 @@ impl DaemonState {
     }
 }
 
+fn build_card_respond_intent_params(
+    swarm_id: &SwarmId,
+    card_id: &str,
+    action: &str,
+    body: Option<&str>,
+    selected_choices: &[String],
+) -> Value {
+    json!({
+        "swarm_id": swarm_id,
+        "card_id": card_id,
+        "from": "user",
+        "action": action,
+        "text": body,
+        "selected_choices": selected_choices,
+    })
+}
+
+fn build_board_post_intent_params(
+    swarm_id: &SwarmId,
+    mentions: &[String],
+    body: &str,
+    urgent: bool,
+) -> Value {
+    let to = if mentions.is_empty() {
+        Value::Null
+    } else {
+        json!(mentions)
+    };
+    json!({
+        "swarm_id": swarm_id,
+        "from": "user",
+        "body": body,
+        "to": to,
+        "urgent": urgent,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1946,6 +1973,50 @@ mod tests {
         );
         assert_eq!(cursor.processed_notes.len(), 1);
         assert!(cursor.contains_note_id("post-expiry-note"));
+    }
+
+    #[test]
+    fn pending_intent_rpc_builders_forward_selected_choices_and_urgent() {
+        let swarm_id = SwarmId::from("swarm-1");
+        let card_params = build_card_respond_intent_params(
+            &swarm_id,
+            "card-q1",
+            "reply",
+            Some("comment"),
+            &["opt_a".to_owned(), "opt_b".to_owned()],
+        );
+        assert_eq!(card_params["swarm_id"], json!("swarm-1"));
+        assert_eq!(card_params["card_id"], json!("card-q1"));
+        assert_eq!(card_params["from"], json!("user"));
+        assert_eq!(card_params["action"], json!("reply"));
+        assert_eq!(card_params["text"], json!("comment"));
+        assert_eq!(card_params["selected_choices"], json!(["opt_a", "opt_b"]));
+
+        let choice_only = build_card_respond_intent_params(
+            &swarm_id,
+            "card-q2",
+            "reply",
+            None,
+            &["opt_a".to_owned()],
+        );
+        assert!(choice_only["text"].is_null());
+        assert_eq!(choice_only["selected_choices"], json!(["opt_a"]));
+
+        let urgent_board = build_board_post_intent_params(
+            &swarm_id,
+            &["coordinator".to_owned()],
+            "urgent update",
+            true,
+        );
+        assert_eq!(urgent_board["swarm_id"], json!("swarm-1"));
+        assert_eq!(urgent_board["from"], json!("user"));
+        assert_eq!(urgent_board["body"], json!("urgent update"));
+        assert_eq!(urgent_board["to"], json!(["coordinator"]));
+        assert_eq!(urgent_board["urgent"], json!(true));
+
+        let normal_board = build_board_post_intent_params(&swarm_id, &[], "regular update", false);
+        assert!(normal_board["to"].is_null());
+        assert_eq!(normal_board["urgent"], json!(false));
     }
 
     #[test]

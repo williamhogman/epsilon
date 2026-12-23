@@ -107,6 +107,7 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     let mentions: [String]
     let stepCount: Int
     let trace: [LiveTraceStep]
+    let isOptimisticLocal: Bool
 
     init(
         id: String,
@@ -116,7 +117,8 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         tsMs: UInt64,
         mentions: [String] = [],
         stepCount: Int = 0,
-        trace: [LiveTraceStep] = []
+        trace: [LiveTraceStep] = [],
+        isOptimisticLocal: Bool = false
     ) {
         self.id = id
         self.role = role
@@ -127,6 +129,15 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         self.mentions = mentions
         self.stepCount = stepCount
         self.trace = trace
+        self.isOptimisticLocal = isOptimisticLocal
+    }
+
+    var traceStepCount: Int {
+        max(stepCount, trace.count)
+    }
+
+    var hasInspectableTrace: Bool {
+        !trace.isEmpty
     }
 
     static func parseMarkdownOnce(_ source: String) -> AttributedString {
@@ -552,10 +563,25 @@ final class ChatThreadState {
     func appendCommittedMessage(_ message: ChatMessage) {
         if let existingIdx = committedMessages.firstIndex(where: { $0.id == message.id }) {
             committedMessages[existingIdx] = message
-        } else {
-            committedMessages.append(message)
+            reconcileOfflineNotes(against: message)
+            return
         }
-        reconcileOfflineNotes(againstText: message.rawText)
+
+        let normalizedIncoming = message.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !message.isOptimisticLocal && message.role == .user && !normalizedIncoming.isEmpty,
+           let optimisticIdx = committedMessages.firstIndex(where: { existing in
+               existing.isOptimisticLocal
+                   && existing.role == .user
+                   && existing.rawText.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedIncoming
+           })
+        {
+            committedMessages[optimisticIdx] = message
+            reconcileOfflineNotes(against: message)
+            return
+        }
+
+        committedMessages.append(message)
+        reconcileOfflineNotes(against: message)
     }
 
     func upsertOfflineNote(_ note: OfflineNoteBubble) {
@@ -568,20 +594,44 @@ final class ChatThreadState {
         }
     }
 
-    /// Reconciles pending offline-note bubbles once the node wakes and emits the committed
-    /// `session_entry_appended` or `board_posted` event.
-    func reconcileOfflineNotes(againstText committedText: String) {
-        let normalized = committedText.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Reconciles pending offline-note bubbles once the node wakes and emits a committed user
+    /// `session_entry_appended` or `board_posted` message matching the queued note.
+    func reconcileOfflineNotes(against message: ChatMessage) {
+        guard message.role == .user, !message.isOptimisticLocal else { return }
+        let normalized = message.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return }
         offlineNotes.removeAll { note in
+            guard note.state == .waitingForNode || note.state == .delivered else {
+                return false
+            }
             let noteText = note.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return noteText == normalized || normalized.contains(noteText)
+            guard noteText == normalized else {
+                return false
+            }
+            if note.state == .delivered {
+                return true
+            }
+            return message.tsMs > 0 && message.tsMs >= note.createdAtMs
         }
     }
 
+    /// True when the user can inspect either live streaming trace steps or a committed turn's saved trace.
+    var hasInspectableTrace: Bool {
+        !streaming.liveTrace.isEmpty || committedMessages.contains(where: { !$0.trace.isEmpty })
+    }
+
+    /// Returns the saved execution trace steps associated with a committed message.
+    func inspectableTraceSteps(for message: ChatMessage) -> [LiveTraceStep] {
+        message.trace
+    }
+
     /// Project Rust `UiModel`'s canonical `TranscriptSnapshotDTO` into committed thread messages,
-    /// preserving all user turns, assistant turns, bash tool cards, and system notices (Bug #1 fix).
-    func applyTranscriptSnapshot(_ snapshot: TranscriptSnapshotDTO, senderLabel: String) {
+    /// preserving all user turns, assistant turns, bash tool cards, system notices, and entry timestamps.
+    func applyTranscriptSnapshot(
+        _ snapshot: TranscriptSnapshotDTO,
+        senderLabel: String,
+        timestampsByEntryId: [String: UInt64] = [:]
+    ) {
         var projected: [ChatMessage] = []
         projected.reserveCapacity(snapshot.items.count)
         var pendingTrace: [LiveTraceStep] = []
@@ -597,12 +647,19 @@ final class ChatThreadState {
                         role: .user,
                         senderLabel: nil,
                         rawText: text,
-                        tsMs: 0
+                        tsMs: id.flatMap { timestampsByEntryId[$0] } ?? 0
                     )
                 )
 
             case .bashBlock(let block):
-                let summary = block.outputSummary ?? block.command
+                let summary: String
+                if let out = block.outputSummary, !out.isEmpty {
+                    summary = block.command.isEmpty || out == block.command
+                        ? out
+                        : "$ \(block.command)\n\(out)"
+                } else {
+                    summary = block.command
+                }
                 pendingTrace.append(
                     LiveTraceStep(
                         id: block.callId,
@@ -610,7 +667,7 @@ final class ChatThreadState {
                         kind: block.isError ? .error : .toolCall,
                         label: "bash",
                         summary: summary,
-                        tsMs: 0,
+                        tsMs: timestampsByEntryId[block.callId] ?? 0,
                         isError: block.isError
                     )
                 )
@@ -634,7 +691,7 @@ final class ChatThreadState {
                         role: .assistant,
                         senderLabel: senderLabel,
                         rawText: turn.text,
-                        tsMs: 0,
+                        tsMs: turn.id.flatMap { timestampsByEntryId[$0] } ?? 0,
                         stepCount: traceForTurn.count,
                         trace: traceForTurn
                     )
@@ -642,13 +699,14 @@ final class ChatThreadState {
 
             case .systemNotice(let id, _, let source, let body):
                 guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                let trimmedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
                 projected.append(
                     ChatMessage(
                         id: id ?? "notice-\(idx)",
                         role: .system,
-                        senderLabel: source.isEmpty ? nil : source,
+                        senderLabel: trimmedSource.isEmpty ? "System" : trimmedSource,
                         rawText: body,
-                        tsMs: 0
+                        tsMs: id.flatMap { timestampsByEntryId[$0] } ?? 0
                     )
                 )
 
@@ -660,7 +718,7 @@ final class ChatThreadState {
                         role: .system,
                         senderLabel: "Compaction",
                         rawText: summary,
-                        tsMs: 0
+                        tsMs: id.flatMap { timestampsByEntryId[$0] } ?? 0
                     )
                 )
 
@@ -671,7 +729,7 @@ final class ChatThreadState {
                         role: .system,
                         senderLabel: "Cancelled",
                         rawText: reason ?? "Turn cancelled",
-                        tsMs: 0
+                        tsMs: id.flatMap { timestampsByEntryId[$0] } ?? 0
                     )
                 )
 
@@ -691,10 +749,41 @@ final class ChatThreadState {
             }
         }
 
+        if !pendingTrace.isEmpty {
+            if let lastIdx = projected.indices.last, projected[lastIdx].role == .assistant {
+                let existing = projected[lastIdx]
+                let mergedTrace = existing.trace + pendingTrace
+                projected[lastIdx] = ChatMessage(
+                    id: existing.id,
+                    role: existing.role,
+                    senderLabel: existing.senderLabel,
+                    rawText: existing.rawText,
+                    tsMs: existing.tsMs,
+                    mentions: existing.mentions,
+                    stepCount: max(existing.stepCount, mergedTrace.count),
+                    trace: mergedTrace,
+                    isOptimisticLocal: existing.isOptimisticLocal
+                )
+            } else {
+                projected.append(
+                    ChatMessage(
+                        id: "trace-\(pendingTrace.first?.id ?? "tail")",
+                        role: .assistant,
+                        senderLabel: senderLabel,
+                        rawText: "",
+                        tsMs: pendingTrace.first?.tsMs ?? 0,
+                        stepCount: pendingTrace.count,
+                        trace: pendingTrace
+                    )
+                )
+            }
+            pendingTrace.removeAll()
+        }
+
         if !projected.isEmpty {
             committedMessages = projected
             for msg in projected {
-                reconcileOfflineNotes(againstText: msg.rawText)
+                reconcileOfflineNotes(against: msg)
             }
         }
         hasLoadedHistory = true
@@ -835,14 +924,39 @@ final class ChatThreadStore {
                 thread.streaming.applySessionState(state)
             }
 
-        case .sessionEntryAppended(let sessionId, let entryId, let role, let text, let tsMs):
+        case .sessionEntryAppended(let sessionId, let entryId, let role, let text, let tsMs, let source):
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             if let thread = resolveSessionThread(peerId: peerId, sessionId: sessionId, activeTarget: activeTarget) {
-                let mappedRole: ChatMessageRole = role.lowercased() == "user" ? .user : .assistant
+                let normalizedRole = role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let mappedRole: ChatMessageRole
+                switch normalizedRole {
+                case "user":
+                    mappedRole = .user
+                case "system", "system_notice", "compaction", "branch_summary", "cancelled", "error":
+                    mappedRole = .system
+                default:
+                    mappedRole = .assistant
+                }
                 let sender: String? = {
-                    if mappedRole == .user { return nil }
-                    if case .agentSession(_, _, let name, _) = thread.target { return name }
-                    return "Chief of Staff"
+                    switch mappedRole {
+                    case .user:
+                        return nil
+                    case .system:
+                        if let trimmedSource = source?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !trimmedSource.isEmpty
+                        {
+                            return trimmedSource
+                        }
+                        switch normalizedRole {
+                        case "compaction": return "Compaction"
+                        case "cancelled": return "Cancelled"
+                        case "error": return "Error"
+                        default: return "System"
+                        }
+                    case .assistant, .board:
+                        if case .agentSession(_, _, let name, _) = thread.target { return name }
+                        return "Chief of Staff"
+                    }
                 }()
                 let message = ChatMessage(
                     id: entryId,

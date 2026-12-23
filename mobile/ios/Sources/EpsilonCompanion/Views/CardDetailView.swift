@@ -42,26 +42,112 @@ struct CardDetailView: View {
         store.connectionManager.status(for: item.peerId ?? store.effectiveActiveNodePeerId)
     }
 
+    /// Inline error banner surfaced directly on the Card detail screen (IOS-16).
+    var visibleErrorBanner: String? {
+        store.errorBanner
+    }
+
+    /// Inline status notice banner surfaced directly on the Card detail screen.
+    var visibleStatusNotice: String? {
+        store.statusNotice
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-                headerSection
-                bodySection
-                contextBlock
-
-                if isActionable {
-                    actionSurface
-                    triageSnoozeControl
-                }
-
-                cosHandoffButton
+        VStack(spacing: 0) {
+            if let error = visibleErrorBanner {
+                errorStrip(error)
+            } else if let notice = visibleStatusNotice {
+                noticeStrip(notice)
             }
-            .padding(.horizontal, Theme.Spacing.lg)
-            .padding(.vertical, Theme.Spacing.md)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+                    headerSection
+                    bodySection
+                    contextBlock
+
+                    if isActionable {
+                        actionSurface
+                        triageSnoozeControl
+                    }
+
+                    cosHandoffButton
+                }
+                .padding(.horizontal, Theme.Spacing.lg)
+                .padding(.vertical, Theme.Spacing.md)
+            }
         }
         .background(Theme.bgCanvas.ignoresSafeArea())
         .navigationTitle(CalmFormat.displayKindLabel(item.itemKind))
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: - Inline Feedback Banners (IOS-16)
+
+    private func errorStrip(_ message: String) -> some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            Image(systemName: "exclamationmark.circle")
+                .foregroundStyle(Theme.statusError)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(Theme.textPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                store.clearError()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(minWidth: Theme.minTapTarget, minHeight: Theme.minTapTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss error")
+        }
+        .padding(.leading, Theme.Spacing.md)
+        .padding(.trailing, Theme.Spacing.xs)
+        .companionSurface(
+            fill: Theme.statusErrorSoft,
+            cornerRadius: Theme.Radius.row,
+            borderColor: Theme.borderSubtle
+        )
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.top, Theme.Spacing.sm)
+        .padding(.bottom, Theme.Spacing.xs)
+    }
+
+    private func noticeStrip(_ message: String) -> some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            Image(systemName: "paperplane.fill")
+                .foregroundStyle(Theme.statusWarn)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(Theme.textPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                store.clearStatusNotice()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(minWidth: Theme.minTapTarget, minHeight: Theme.minTapTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss notice")
+        }
+        .padding(.leading, Theme.Spacing.md)
+        .padding(.trailing, Theme.Spacing.xs)
+        .companionSurface(
+            fill: Theme.statusWarnSoft,
+            cornerRadius: Theme.Radius.row,
+            borderColor: Theme.borderSubtle
+        )
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.top, Theme.Spacing.sm)
+        .padding(.bottom, Theme.Spacing.xs)
     }
 
     // MARK: - Header

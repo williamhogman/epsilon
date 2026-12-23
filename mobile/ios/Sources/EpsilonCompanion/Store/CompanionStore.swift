@@ -36,7 +36,13 @@ final class CompanionStore {
     private(set) var composerView: ComposerViewDTO?
     private(set) var diagnosticsView: DiagnosticsViewDTO?
     private(set) var voiceBar: VoiceBarViewDTO?
+    private(set) var fileDrawer: FileDrawerViewDTO?
     private(set) var iuiView: IuiViewDTO?
+    /// Node peer ID that last produced `iuiView`, preventing identical session IDs from leaking across nodes.
+    private(set) var iuiViewPeerId: String?
+    /// Path and optional line anchor of the active file preview request (retained while loading).
+    private(set) var activeFilePreviewPath: String?
+    private(set) var activeFilePreviewLine: Int?
     private(set) var onboardingView: OnboardingViewDTO?
     var pendingDeepLinkPairingURI: String?
     private(set) var lastPairingSasCode: String?
@@ -45,6 +51,8 @@ final class CompanionStore {
 
     private(set) var inbox: MobileInboxProjection = .empty
     private(set) var pulse: SwarmPulseProjection = .empty
+    /// Peer ID of the node whose snapshot last projected `pulse` (attributes local swarms with nil `nodePeerId`).
+    private(set) var pulseSourcePeerId: String?
     /// Cached `swarm.tree` roots keyed by `"\(nodePeerId)::\(swarmId)"`.
     private(set) var swarmTreesByKey: [String: [SwarmTreeNode]] = [:]
 
@@ -69,6 +77,9 @@ final class CompanionStore {
 
     private let isPreviewMode: Bool
     private var hasStarted: Bool = false
+    private var lastAppliedComposerTextVersion: UInt64 = 0
+    private var filePreviewRequestSeq: UInt64 = 0
+    private var lastUiEffectTask: Task<Void, Never>?
 
     // MARK: - Computed Properties
 
@@ -265,6 +276,9 @@ final class CompanionStore {
         bindConnectionCallbacks()
         syncPairedPeersToUiModel(connectionManager.knownPeers, clearGatewayNodesWhenEmpty: true)
         syncAggregateConnectionToUiModel()
+        self.composerView = try? self.uiModel?.readComposer()
+        self.lastAppliedComposerTextVersion = self.composerView?.textVersion ?? 0
+        self.fileDrawer = try? self.uiModel?.readFileDrawer()
         self.iuiView = try? self.uiModel?.readIui()
     }
 
@@ -322,18 +336,25 @@ final class CompanionStore {
         }
     }
 
-    private func targetMatchesSession(_ target: ChatTarget, sessionId: String) -> Bool {
+    func sessionId(for target: ChatTarget) -> String? {
         switch target {
-        case .agentSession(_, _, _, let sid):
-            return sid == sessionId
-        case .chiefOfStaff(let peerId):
-            return chatThreads.chiefOfStaffSessionId(for: peerId) == sessionId
         case .swarmBoard:
-            return false
+            return nil
+        case .agentSession(_, _, _, let sid):
+            return sid.isEmpty ? nil : sid
+        case .chiefOfStaff(let peerId):
+            guard let sid = chatThreads.chiefOfStaffSessionId(for: peerId), !sid.isEmpty else {
+                return nil
+            }
+            return sid
         }
     }
 
-    private func pullUiModelSections(_ dirty: DirtySections) {
+    private func targetMatchesSession(_ target: ChatTarget, sessionId: String) -> Bool {
+        self.sessionId(for: target) == sessionId
+    }
+
+    private func pullUiModelSections(_ dirty: DirtySections, sourcePeerId: String? = nil) {
         guard let uiModel, !dirty.isEmpty else { return }
         if dirty.contains(.shellChrome), let v = try? uiModel.readShellChrome() {
             shellChrome = v
@@ -349,6 +370,10 @@ final class CompanionStore {
         }
         if dirty.contains(.composer), let v = try? uiModel.readComposer() {
             composerView = v
+            if v.textVersion > lastAppliedComposerTextVersion {
+                lastAppliedComposerTextVersion = v.textVersion
+                chatThreads.thread(for: effectiveChatTarget).draftText = v.text
+            }
         }
         if dirty.contains(.diagnostics), let v = try? uiModel.readDiagnostics() {
             diagnosticsView = v
@@ -356,8 +381,22 @@ final class CompanionStore {
         if dirty.contains(.voiceBar), let v = try? uiModel.readVoiceBar() {
             voiceBar = v
         }
+        if dirty.contains(.fileDrawer), let v = try? uiModel.readFileDrawer() {
+            fileDrawer = v
+        }
         if dirty.contains(.iui), let v = try? uiModel.readIui() {
             iuiView = v
+            if let sourcePeerId, !sourcePeerId.isEmpty {
+                iuiViewPeerId = sourcePeerId
+            } else if let headerPeer = conversationHeader?.targetNode.peerId,
+                      !headerPeer.isEmpty,
+                      headerPeer != "local" {
+                iuiViewPeerId = headerPeer
+            } else if v.sessionId == nil {
+                iuiViewPeerId = nil
+            } else if iuiViewPeerId == nil {
+                iuiViewPeerId = effectiveActiveNodePeerId
+            }
         }
         if dirty.contains(.onboarding), let v = try? uiModel.readOnboarding() {
             onboardingView = v
@@ -370,19 +409,52 @@ final class CompanionStore {
 
     // MARK: - Thin IUI & Onboarding Helpers (ADR 0025, ADR 0026)
 
-    func iuiBlocks(forMessageId messageId: String) -> [IuiBlockViewDTO] {
-        guard let view = iuiView else { return [] }
+    private func iuiViewMatches(target: ChatTarget) -> Bool {
+        guard let view = iuiView,
+              let viewSessionId = view.sessionId,
+              !viewSessionId.isEmpty,
+              let expectedSessionId = sessionId(for: target),
+              !expectedSessionId.isEmpty,
+              viewSessionId == expectedSessionId
+        else {
+            return false
+        }
+        if let peerId = iuiViewPeerId, !peerId.isEmpty, peerId != target.nodePeerId {
+            return false
+        }
+        if let headerPeer = conversationHeader?.targetNode.peerId,
+           !headerPeer.isEmpty,
+           headerPeer != "local",
+           headerPeer != target.nodePeerId {
+            return false
+        }
+        return true
+    }
+
+    func iuiBlocks(forMessageId messageId: String, target: ChatTarget) -> [IuiBlockViewDTO] {
+        guard iuiViewMatches(target: target), let view = iuiView else { return [] }
         return view.blocks.filter { !$0.streaming && $0.messageId == messageId }
     }
 
-    var streamingIuiBlocks: [IuiBlockViewDTO] {
-        guard let view = iuiView else { return [] }
+    func iuiBlocks(forMessageId messageId: String) -> [IuiBlockViewDTO] {
+        iuiBlocks(forMessageId: messageId, target: effectiveChatTarget)
+    }
+
+    func streamingIuiBlocks(for target: ChatTarget) -> [IuiBlockViewDTO] {
+        guard iuiViewMatches(target: target), let view = iuiView else { return [] }
         return view.blocks.filter(\.streaming)
+    }
+
+    var streamingIuiBlocks: [IuiBlockViewDTO] {
+        streamingIuiBlocks(for: effectiveChatTarget)
     }
 
     func iuiBlocksForSwarm(_ swarm: PulseSwarmView) -> [IuiBlockViewDTO] {
         guard let view = iuiView, !view.blocks.isEmpty else { return [] }
         let nodeId = swarm.nodePeerId ?? effectiveActiveNodePeerId ?? "local"
+        if let peerId = iuiViewPeerId, !peerId.isEmpty, nodeId != "local", peerId != nodeId {
+            return []
+        }
         let sessionIds = Set(
             swarmTree(nodePeerId: nodeId, swarmId: swarm.swarmId)
                 .flatMap { $0.flattened() }
@@ -392,6 +464,44 @@ final class CompanionStore {
             return view.blocks
         }
         return []
+    }
+
+    func closeFilePreview() {
+        filePreviewRequestSeq &+= 1
+        activeFilePreviewPath = nil
+        activeFilePreviewLine = nil
+        dispatchUiModelIntent(.object([
+            "intent": .string("close_file_drawer"),
+        ]))
+    }
+
+    /// Deterministic async helper for opening a workspace file preview through Rust `UiModel`
+    /// and awaiting the `file.read` RPC roundtrip cleanly (no sleeps required in tests).
+    func openFilePreview(path: String, line: Int? = nil) async {
+        var source: [String: JSONValue] = [
+            "kind": .string("workspace_file"),
+            "path": .string(path),
+        ]
+        if let line, line > 0 { source["line_anchor"] = .uint(UInt64(line)) }
+        guard let uiModel,
+              let upd = try? uiModel.dispatchIntent(.object([
+                  "intent": .string("open_artifact_source"),
+                  "source": .object(source),
+              ]))
+        else {
+            return
+        }
+        pullUiModelSections(upd.dirty)
+        let asyncEffects = applyImmediateUiEffects(upd.effects)
+        if !asyncEffects.isEmpty {
+            await executeUiEffects(asyncEffects, depth: 0)
+        }
+    }
+
+    /// Awaits any in-flight asynchronous `UiEffect` task dispatched by `dispatchUiModelIntent` /
+    /// `dispatchUiModelEvent` (such as `FileChip` `onOpenFile` -> `request_file_preview`).
+    func waitForPendingUiEffects() async {
+        await lastUiEffectTask?.value
     }
 
     var iuiInteractionCallbacks: IuiInteractionCallbacks {
@@ -551,10 +661,13 @@ final class CompanionStore {
     func sidebarSwarmNode(swarmId: String, hostPeer: String?) -> SidebarSwarmNodeDTO? {
         guard let tree = sidebarTree else { return nil }
         let allNodes = tree.projects.flatMap(\.swarms) + tree.standaloneSwarms
-        if let exact = allNodes.first(where: { $0.swarmId == swarmId && $0.hostPeer == hostPeer }) {
-            return exact
+        let fallbackPeer = pulseSourcePeerId ?? effectiveActiveNodePeerId
+        let targetPeer = (hostPeer?.isEmpty == false && hostPeer != "local") ? hostPeer : fallbackPeer
+        return allNodes.first { node in
+            guard node.swarmId == swarmId else { return false }
+            let nodePeer = (node.hostPeer?.isEmpty == false && node.hostPeer != "local") ? node.hostPeer : fallbackPeer
+            return nodePeer == targetPeer
         }
-        return allNodes.first(where: { $0.swarmId == swarmId })
     }
 
     private func dispatchUiModelEvent(_ event: JSONValue) {
@@ -562,7 +675,7 @@ final class CompanionStore {
         pullUiModelSections(upd.dirty)
         let asyncEffects = applyImmediateUiEffects(upd.effects)
         if !asyncEffects.isEmpty {
-            Task { @MainActor [weak self] in
+            lastUiEffectTask = Task { @MainActor [weak self] in
                 await self?.executeUiEffects(asyncEffects, depth: 0)
             }
         }
@@ -573,14 +686,14 @@ final class CompanionStore {
         pullUiModelSections(upd.dirty)
         let asyncEffects = applyImmediateUiEffects(upd.effects)
         if !asyncEffects.isEmpty {
-            Task { @MainActor [weak self] in
+            lastUiEffectTask = Task { @MainActor [weak self] in
                 await self?.executeUiEffects(asyncEffects, depth: 0)
             }
         }
     }
 
     /// Handles synchronous platform effects immediately (clipboard copy, haptics) and returns
-    /// remaining async effects (such as `rpc_call`) for background execution.
+    /// remaining async effects (such as `rpc_call` and `request_file_preview`) for background execution.
     private func applyImmediateUiEffects(_ effects: [UiEffectDTO]) -> [UiEffectDTO] {
         var remaining: [UiEffectDTO] = []
         for effect in effects {
@@ -593,7 +706,7 @@ final class CompanionStore {
                 }
             case "haptic_feedback":
                 selectionTick += 1
-            case "rpc_call":
+            case "rpc_call", "request_file_preview":
                 remaining.append(effect)
             default:
                 break
@@ -614,6 +727,8 @@ final class CompanionStore {
                 }
             case "haptic_feedback":
                 selectionTick += 1
+            case "request_file_preview":
+                await handleRequestFilePreview(effect)
             case "rpc_call":
                 guard !isPreviewMode,
                       let reqId = effect.id,
@@ -670,6 +785,245 @@ final class CompanionStore {
             default:
                 break
             }
+        }
+    }
+
+    // MARK: - File Preview Executor (`UiEffect::RequestFilePreview`, IOS-18)
+
+    private func feedFilePreviewLoaded(uri: String, content: JSONValue) {
+        guard let uiModel,
+              let upd = try? uiModel.applyWire(.object([
+                  "input": .string("file_preview_loaded"),
+                  "uri": .string(uri),
+                  "content": content,
+              ]))
+        else {
+            return
+        }
+        pullUiModelSections(upd.dirty.union(.fileDrawer))
+    }
+
+    private func feedFilePreviewError(uri: String, message: String) {
+        feedFilePreviewLoaded(
+            uri: uri,
+            content: .object([
+                "kind": .string("error"),
+                "message": .string(message),
+            ])
+        )
+    }
+
+    private func resolveFileRootRef(projectHint: String?) -> JSONValue? {
+        if let sid = sessionId(for: effectiveChatTarget), !sid.isEmpty {
+            return .object([
+                "root_kind": .string("session_workspace"),
+                "session_id": .string(sid),
+            ])
+        }
+        if let slug = projectHint?.trimmingCharacters(in: .whitespacesAndNewlines), !slug.isEmpty {
+            return .object([
+                "root_kind": .string("project"),
+                "slug": .string(slug),
+            ])
+        }
+        if case .swarmBoard(let boardPeerId, let swarmId, _) = effectiveChatTarget {
+            if let slug = pulse.swarms.first(where: { $0.swarmId == swarmId })?.projectSlug,
+               !slug.isEmpty {
+                return .object([
+                    "root_kind": .string("project"),
+                    "slug": .string(slug),
+                ])
+            }
+            if let slug = sidebarSwarmNode(swarmId: swarmId, hostPeer: boardPeerId)?.project,
+               !slug.isEmpty {
+                return .object([
+                    "root_kind": .string("project"),
+                    "slug": .string(slug),
+                ])
+            }
+            let members = swarmTree(nodePeerId: boardPeerId, swarmId: swarmId).flatMap { $0.flattened() }
+            if let member = members.first(where: { $0.depth == 0 || $0.name.lowercased() == "coordinator" }) ?? members.first {
+                return .object([
+                    "root_kind": .string("swarm_worktree"),
+                    "swarm_id": .string(swarmId),
+                    "member": .string(member.name),
+                ])
+            }
+        }
+        if let activeSid = conversationHeader?.sessionId, !activeSid.isEmpty {
+            return .object([
+                "root_kind": .string("session_workspace"),
+                "session_id": .string(activeSid),
+            ])
+        }
+        return nil
+    }
+
+    private static func inferLanguageHint(from path: String) -> String {
+        let ext = (path as NSString).pathExtension.lowercased()
+        switch ext {
+        case "rs": return "rust"
+        case "swift": return "swift"
+        case "ts", "tsx": return "typescript"
+        case "js", "jsx": return "javascript"
+        case "py": return "python"
+        case "go": return "go"
+        case "md", "markdown": return "markdown"
+        case "json": return "json"
+        case "toml": return "toml"
+        case "yaml", "yml": return "yaml"
+        case "sh", "bash", "zsh": return "bash"
+        default: return ext.isEmpty ? "text" : ext
+        }
+    }
+
+    private func handleRequestFilePreview(_ effect: UiEffectDTO) async {
+        filePreviewRequestSeq &+= 1
+        let reqSeq = filePreviewRequestSeq
+
+        guard let sourceObj = effect.source?.objectValue,
+              let kind = sourceObj["kind"]?.stringValue
+        else {
+            feedFilePreviewError(uri: "epsilon://ws/", message: "Invalid file preview source.")
+            return
+        }
+
+        guard kind == "workspace_file" else {
+            let fallbackUri = sourceObj["uri"]?.stringValue
+                ?? sourceObj["path"]?.stringValue.map { "epsilon://ws/\($0)" }
+                ?? "epsilon://artifact"
+            feedFilePreviewError(
+                uri: fallbackUri,
+                message: "Preview for this source type is not yet available on iOS."
+            )
+            return
+        }
+
+        let rawPath = (sourceObj["path"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let projectHint = sourceObj["project"]?.stringValue
+        let lineAnchorU64: UInt64? = sourceObj["line_anchor"]?.uint64Value
+            ?? sourceObj["line_anchor"]?.intValue.flatMap { $0 > 0 ? UInt64($0) : nil }
+        let uri: String
+        if let line = lineAnchorU64, line > 0 {
+            uri = "epsilon://ws/\(rawPath)#L\(line)"
+        } else {
+            uri = "epsilon://ws/\(rawPath)"
+        }
+        activeFilePreviewPath = rawPath.isEmpty ? nil : rawPath
+        activeFilePreviewLine = lineAnchorU64.flatMap { $0 > 0 ? Int($0) : nil }
+
+        guard !rawPath.isEmpty else {
+            feedFilePreviewError(uri: uri, message: "File path is empty.")
+            return
+        }
+
+        if isPreviewMode {
+            feedFilePreviewError(uri: uri, message: "File preview is unavailable in preview mode.")
+            return
+        }
+
+        let candidatePeerId = effect.targetPeer ?? effectiveChatTarget.nodePeerId
+        let peerId = (candidatePeerId.isEmpty || candidatePeerId == "local")
+            ? (effectiveActiveNodePeerId ?? "")
+            : candidatePeerId
+
+        guard !peerId.isEmpty, connectionManager.status(for: peerId).isLiveQuic else {
+            feedFilePreviewError(uri: uri, message: "Node is offline; file preview unavailable.")
+            return
+        }
+
+        guard let rootRef = resolveFileRootRef(projectHint: projectHint) else {
+            feedFilePreviewError(uri: uri, message: "No active workspace available for file preview.")
+            return
+        }
+
+        var fileObj: [String: JSONValue] = [
+            "root": rootRef,
+            "rel_path": .string(rawPath),
+        ]
+        if let line = lineAnchorU64, line > 0 {
+            fileObj["anchor"] = .object([
+                "anchor_kind": .string("line_range"),
+                "start_line": .uint(line),
+                "end_line": .uint(line),
+            ])
+        }
+        let params: JSONValue = .object([
+            "file": .object(fileObj),
+            "slice": .object([
+                "slice_kind": .string("bytes"),
+                "offset": .uint(0),
+                "max_bytes": .uint(256 * 1024),
+            ]),
+            "allow_git_fallback": .bool(false),
+        ])
+
+        do {
+            let result = try await connectionManager.rpcCall(
+                peerId: peerId,
+                method: "file.read",
+                params: params,
+                timeoutMs: 15_000
+            )
+            guard reqSeq == filePreviewRequestSeq else { return }
+
+            guard let obj = result.objectValue else {
+                feedFilePreviewError(uri: uri, message: "Malformed file.read response for \(rawPath).")
+                return
+            }
+
+            let statusTag = obj["status"]?.objectValue?["status"]?.stringValue
+                ?? obj["status"]?.stringValue
+                ?? "fresh"
+            let readableStatuses: Set<String> = ["fresh", "drifted", "historical_git", "snapshot_fallback", "ok"]
+            guard readableStatuses.contains(statusTag.lowercased()) else {
+                feedFilePreviewError(uri: uri, message: "File unavailable (\(statusTag)): \(rawPath)")
+                return
+            }
+
+            let isBinary = obj["is_binary"]?.boolValue ?? false
+            let mediaType = obj["media_type"]?.stringValue ?? "application/octet-stream"
+            let totalBytes = obj["total_bytes"]?.uint64Value ?? 0
+            let eof = obj["eof"]?.boolValue ?? true
+            let dataB64 = obj["data_b64"]?.stringValue ?? ""
+            let sha256 = obj["sha256"]?.stringValue
+
+            if isBinary {
+                var content: [String: JSONValue] = [
+                    "kind": .string("binary_meta"),
+                    "mime_type": .string(mediaType),
+                    "byte_len": .uint(totalBytes),
+                ]
+                if let sha256, !sha256.isEmpty {
+                    content["sha256_prefix"] = .string(String(sha256.prefix(12)))
+                }
+                feedFilePreviewLoaded(uri: uri, content: .object(content))
+                return
+            }
+
+            guard let rawData = Data(base64Encoded: dataB64) else {
+                feedFilePreviewError(uri: uri, message: "Malformed base64 payload for \(rawPath).")
+                return
+            }
+            let decodedText = String(decoding: rawData, as: UTF8.self)
+            feedFilePreviewLoaded(
+                uri: uri,
+                content: .object([
+                    "kind": .string("text"),
+                    "language_hint": .string(Self.inferLanguageHint(from: rawPath)),
+                    "text": .string(decodedText),
+                    "total_bytes": .uint(max(totalBytes, UInt64(rawData.count))),
+                    "truncated": .bool(!eof),
+                    "line_offset": .uint(0),
+                ])
+            )
+        } catch {
+            guard reqSeq == filePreviewRequestSeq else { return }
+            let detail = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            feedFilePreviewError(
+                uri: uri,
+                message: detail.isEmpty ? "Failed to load file preview for \(rawPath)." : detail
+            )
         }
     }
 
@@ -856,10 +1210,21 @@ final class CompanionStore {
         activeChatTarget = nil
         inbox = .empty
         pulse = .empty
+        pulseSourcePeerId = nil
         swarmTreesByKey.removeAll()
         chatThreads.resetAll()
         pendingActionItemIds.removeAll()
         iuiView = nil
+        iuiViewPeerId = nil
+        filePreviewRequestSeq &+= 1
+        activeFilePreviewPath = nil
+        activeFilePreviewLine = nil
+        if let uiModel, let upd = try? uiModel.dispatchIntent(.object(["intent": .string("close_file_drawer")])) {
+            pullUiModelSections(upd.dirty.union(.fileDrawer))
+        } else {
+            fileDrawer = nil
+        }
+        lastAppliedComposerTextVersion = (try? uiModel?.readComposer())?.textVersion ?? 0
         syncPairedPeersToUiModel([], clearGatewayNodesWhenEmpty: true)
         syncAggregateConnectionToUiModel()
         pullUiModelSections([.onboarding])
@@ -872,15 +1237,38 @@ final class CompanionStore {
 
     func selectActiveNode(_ peerId: String) {
         guard !peerId.isEmpty else { return }
+        applyActiveNodeSelection(peerId)
+        guard !isPreviewMode else { return }
+        Task { @MainActor in
+            await hydrateAfterNodeSelection(peerId)
+        }
+    }
+
+    /// Deterministic async equivalent of `selectActiveNode(_:)` so callers/tests can await
+    /// connection, snapshot hydration, event-scope subscription, and target history hydration.
+    func selectActiveNodeAndHydrate(_ peerId: String) async {
+        guard !peerId.isEmpty else { return }
+        applyActiveNodeSelection(peerId)
+        guard !isPreviewMode else { return }
+        await hydrateAfterNodeSelection(peerId)
+    }
+
+    private func applyActiveNodeSelection(_ peerId: String) {
         activeNodePeerId = peerId
         if activeChatTarget == nil || activeChatTarget?.nodePeerId != peerId {
             activeChatTarget = .chiefOfStaff(nodePeerId: peerId)
         }
         selectionTick += 1
-        guard !isPreviewMode else { return }
-        Task { @MainActor in
-            await connectAndHydrateNode(peerId)
-        }
+    }
+
+    private func hydrateAfterNodeSelection(_ peerId: String) async {
+        await connectAndHydrateNode(peerId)
+        guard activeNodePeerId == peerId else { return }
+        let target = effectiveChatTarget
+        guard target.nodePeerId == peerId else { return }
+        await subscribeToTargetScope(target)
+        guard activeNodePeerId == peerId, effectiveChatTarget == target else { return }
+        await hydrateTargetHistory(target)
     }
 
     func requestRefresh() async {
@@ -1054,7 +1442,7 @@ final class CompanionStore {
             }
         }
         if !combinedPulse.isEmpty {
-            reprojectPulse(from: .object(combinedPulse))
+            reprojectPulse(from: .object(combinedPulse), sourcePeerId: peerId)
         } else {
             await refreshPulseWithLocalNodeTelemetry()
         }
@@ -1118,7 +1506,7 @@ final class CompanionStore {
         }
     }
 
-    private func hydrateTargetHistory(_ target: ChatTarget) async {
+    func hydrateTargetHistory(_ target: ChatTarget) async {
         let thread = chatThreads.thread(for: target)
         guard connectionManager.status(for: target.nodePeerId).isLiveQuic else { return }
 
@@ -1165,9 +1553,51 @@ final class CompanionStore {
         }
     }
 
+    /// Extract entry and tool-call timestamps (`id` / `call_id` -> `ts_ms`) from a raw `session.open`
+    /// RPC payload so hydrated Rust `TranscriptSnapshotDTO` items keep their real historical dates.
+    static func extractEntryTimestamps(from rawSessionOpen: JSONValue) -> [String: UInt64] {
+        var timestamps: [String: UInt64] = [:]
+        guard let root = rawSessionOpen.objectValue else { return timestamps }
+        let entryLists: [[JSONValue]] = [
+            root["entries"]?.arrayValue,
+            root["tail_entries"]?.arrayValue,
+            root["active_branch"]?.arrayValue
+        ].compactMap { $0 }
+
+        for list in entryLists {
+            for entry in list {
+                guard let obj = entry.objectValue,
+                      let tsMs = obj["ts_ms"]?.uint64Value,
+                      tsMs > 0
+                else {
+                    continue
+                }
+                if let id = obj["id"]?.stringValue, !id.isEmpty {
+                    timestamps[id] = tsMs
+                }
+                if let kind = obj["kind"]?.objectValue {
+                    if let callId = kind["call_id"]?.stringValue, !callId.isEmpty {
+                        timestamps[callId] = timestamps[callId] ?? tsMs
+                    }
+                    if let parts = kind["parts"]?.arrayValue {
+                        for part in parts {
+                            if let partObj = part.objectValue,
+                               let callId = partObj["call_id"]?.stringValue,
+                               !callId.isEmpty
+                            {
+                                timestamps[callId] = timestamps[callId] ?? tsMs
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return timestamps
+    }
+
     /// Bug #1 (P0) fix: Hydrate session history strictly through Rust `UiModel`'s canonical
-    /// `TranscriptSnapshotDTO` (preserving all user messages, assistant turns, and tool cards!).
-    private func hydrateSessionEntries(
+    /// `TranscriptSnapshotDTO` (preserving all user messages, assistant turns, tool cards, and timestamps!).
+    func hydrateSessionEntries(
         peerId: String,
         sessionId: String,
         senderLabel: String,
@@ -1185,6 +1615,8 @@ final class CompanionStore {
             return
         }
 
+        let timestampsByEntryId = Self.extractEntryTimestamps(from: raw)
+
         if let uiModel,
            let openUpdate = try? uiModel.dispatchUiEvent(.object([
                "type": .string("open_session"),
@@ -1200,9 +1632,13 @@ final class CompanionStore {
                    "result": raw
                ])
            ])) {
-            pullUiModelSections(applied.dirty.union([.iui, .onboarding]))
+            pullUiModelSections(applied.dirty.union([.iui, .onboarding]), sourcePeerId: peerId)
             if let snapshot = try? uiModel.readTranscript() {
-                thread.applyTranscriptSnapshot(snapshot, senderLabel: senderLabel)
+                thread.applyTranscriptSnapshot(
+                    snapshot,
+                    senderLabel: senderLabel,
+                    timestampsByEntryId: timestampsByEntryId
+                )
                 return
             }
         }
@@ -1224,6 +1660,19 @@ final class CompanionStore {
                     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
                     thread.appendCommittedMessage(
                         ChatMessage(id: entry.id, role: .assistant, senderLabel: senderLabel, rawText: text, tsMs: entry.tsMs)
+                    )
+                case "system_notice":
+                    let body = entry.kind.body ?? ""
+                    guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                    let trimmedSource = (entry.kind.source ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    thread.appendCommittedMessage(
+                        ChatMessage(
+                            id: entry.id,
+                            role: .system,
+                            senderLabel: trimmedSource.isEmpty ? "System" : trimmedSource,
+                            rawText: body,
+                            tsMs: entry.tsMs
+                        )
                     )
                 default:
                     break
@@ -1273,8 +1722,12 @@ final class CompanionStore {
             composedText = trimmed
         }
 
-        let capturedMentions = Array(thread.boardMentions).sorted()
-        let capturedUrgent = thread.boardUrgent
+        let originalDraft = thread.draftText
+        let originalHandoff = thread.activeHandoffCard
+        let originalMentions = thread.boardMentions
+        let originalUrgent = thread.boardUrgent
+        let capturedMentions = Array(originalMentions).sorted()
+        let capturedUrgent = originalUrgent
         let mode: PromptModePayload = thread.streaming.turnState.isActive
             ? thread.promptModeDuringTurn
             : .normal
@@ -1331,6 +1784,18 @@ final class CompanionStore {
             } catch let err as EpsilonFFIError where err.isTransportOrOfflineError {
                 // Fall through cleanly into `/v2` OfflineNote fallback!
             } catch {
+                if thread.draftText.isEmpty {
+                    thread.draftText = originalDraft
+                }
+                if thread.activeHandoffCard == nil {
+                    thread.activeHandoffCard = originalHandoff
+                }
+                if thread.boardMentions.isEmpty {
+                    thread.boardMentions = originalMentions
+                }
+                if !thread.boardUrgent {
+                    thread.boardUrgent = originalUrgent
+                }
                 thread.threadError = error.localizedDescription
                 errorTick += 1
                 return
@@ -1342,6 +1807,7 @@ final class CompanionStore {
             target: target,
             text: composedText,
             mentions: capturedMentions,
+            urgent: capturedUrgent,
             thread: thread
         )
     }
@@ -1355,6 +1821,18 @@ final class CompanionStore {
         thread: ChatThreadState
     ) async throws {
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let preSendCommittedIds = Set(thread.committedMessages.map(\.id))
+        let normalizedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func wasPersistedDuringSend() -> Bool {
+            thread.committedMessages.contains { msg in
+                !preSendCommittedIds.contains(msg.id)
+                    && !msg.isOptimisticLocal
+                    && msg.role == .user
+                    && msg.rawText.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedText
+            }
+        }
+
         switch target {
         case .chiefOfStaff(let peerId):
             let params: JSONValue = .object([
@@ -1371,9 +1849,23 @@ final class CompanionStore {
                 chatThreads.registerChiefOfStaffSession(nodePeerId: peerId, sessionId: sid)
                 _ = try? await connectionManager.subscribeEvents(peerId: peerId, scope: .session(sid))
             }
-            thread.appendCommittedMessage(
-                ChatMessage(id: "user-\(nowMs)", role: .user, rawText: text, tsMs: nowMs)
-            )
+            let persistedEntryId = result.objectValue?["user_entry_id"]?.stringValue
+                ?? result.objectValue?["entry_id"]?.stringValue
+            if let entryId = persistedEntryId, !entryId.isEmpty {
+                thread.appendCommittedMessage(
+                    ChatMessage(id: entryId, role: .user, rawText: text, tsMs: nowMs)
+                )
+            } else if !wasPersistedDuringSend() {
+                thread.appendCommittedMessage(
+                    ChatMessage(
+                        id: "user-\(nowMs)",
+                        role: .user,
+                        rawText: text,
+                        tsMs: nowMs,
+                        isOptimisticLocal: true
+                    )
+                )
+            }
 
         case .agentSession(let peerId, _, _, let sessionId):
             let params: JSONValue = .object([
@@ -1382,14 +1874,28 @@ final class CompanionStore {
                 "mode": .string(mode.rawValue),
                 "wait": .bool(false)
             ])
-            _ = try await connectionManager.rpcCall(
+            let result = try await connectionManager.rpcCall(
                 peerId: peerId,
                 method: "session.prompt",
                 params: params
             )
-            thread.appendCommittedMessage(
-                ChatMessage(id: "user-\(nowMs)", role: .user, rawText: text, tsMs: nowMs)
-            )
+            let persistedEntryId = result.objectValue?["user_entry_id"]?.stringValue
+                ?? result.objectValue?["entry_id"]?.stringValue
+            if let entryId = persistedEntryId, !entryId.isEmpty {
+                thread.appendCommittedMessage(
+                    ChatMessage(id: entryId, role: .user, rawText: text, tsMs: nowMs)
+                )
+            } else if !wasPersistedDuringSend() {
+                thread.appendCommittedMessage(
+                    ChatMessage(
+                        id: "user-\(nowMs)",
+                        role: .user,
+                        rawText: text,
+                        tsMs: nowMs,
+                        isOptimisticLocal: true
+                    )
+                )
+            }
 
         case .swarmBoard(let peerId, let swarmId, _):
             var paramsObj: [String: JSONValue] = [
@@ -1408,16 +1914,35 @@ final class CompanionStore {
                 method: "board.post",
                 params: .object(paramsObj)
             )
-            let seq = result.objectValue?["seq"]?.uint64Value ?? nowMs
-            thread.appendCommittedMessage(
-                ChatMessage(
-                    id: "board-\(swarmId)-\(seq)",
-                    role: .user,
-                    rawText: text,
-                    tsMs: nowMs,
-                    mentions: mentions
+            let entryObj = result.objectValue?["entry"]?.objectValue
+                ?? result.objectValue?["message"]?.objectValue
+            let resolvedSeq = entryObj?["seq"]?.uint64Value
+                ?? result.objectValue?["seq"]?.uint64Value
+            let resolvedTsMs = entryObj?["ts_ms"]?.uint64Value
+                ?? result.objectValue?["ts_ms"]?.uint64Value
+                ?? nowMs
+            if let seq = resolvedSeq {
+                thread.appendCommittedMessage(
+                    ChatMessage(
+                        id: "board-\(swarmId)-\(seq)",
+                        role: .user,
+                        rawText: text,
+                        tsMs: resolvedTsMs,
+                        mentions: mentions
+                    )
                 )
-            )
+            } else if !wasPersistedDuringSend() {
+                thread.appendCommittedMessage(
+                    ChatMessage(
+                        id: "board-\(swarmId)-local-\(nowMs)",
+                        role: .user,
+                        rawText: text,
+                        tsMs: resolvedTsMs,
+                        mentions: mentions,
+                        isOptimisticLocal: true
+                    )
+                )
+            }
         }
     }
 
@@ -1425,6 +1950,7 @@ final class CompanionStore {
         target: ChatTarget,
         text: String,
         mentions: [String],
+        urgent: Bool = false,
         thread: ChatThreadState
     ) async {
         let intentId = "ios-\(UUID().uuidString.lowercased().prefix(12))"
@@ -1449,7 +1975,8 @@ final class CompanionStore {
                 intentId: intentId,
                 swarmId: swarmId,
                 mentions: mentions,
-                body: text
+                body: text,
+                urgent: urgent
             )
         case .agentSession(_, let swarmId, let agentName, let sessionId):
             if let swarmId, !swarmId.isEmpty {
@@ -1695,7 +2222,8 @@ final class CompanionStore {
                 cardId: item.card?.cardId ?? item.id,
                 swarmId: item.swarmId.isEmpty ? nil : item.swarmId,
                 cardAction: action ?? "reply",
-                body: text ?? (choiceIds.isEmpty ? nil : choiceIds.joined(separator: ", "))
+                body: text,
+                selectedChoices: choiceIds
             )
             _ = try await connectionManager.sendOfflineNote(
                 targetPeerId: peerId,
@@ -1759,7 +2287,8 @@ final class CompanionStore {
             await hydrateNodeSnapshots(peerId: peerId)
             return true
         } catch {
-            errorBanner = error.localizedDescription
+            let detail = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            errorBanner = detail.isEmpty ? "Failed to update card triage." : detail
             errorTick += 1
             return false
         }
@@ -1847,7 +2376,7 @@ final class CompanionStore {
 
             case .snapshotCatchUp(let scopeKind, _, _, let snapshot):
                 if scopeKind == "global" {
-                    reprojectFromCatchUpSnapshot(snapshot)
+                    reprojectFromCatchUpSnapshot(snapshot, sourcePeerId: peerId)
                 }
 
             case .boardPosted:
@@ -1899,14 +2428,51 @@ final class CompanionStore {
         }
     }
 
-    private func reprojectPulse(from rawValue: JSONValue) {
+    func reprojectPulse(from rawValue: JSONValue, sourcePeerId: String? = nil) {
         guard let json = try? rawValue.jsonString() else { return }
-        if let projected = try? EpsilonFFI.parseSwarmPulseSnapshot(rawJSON: json) {
+        if var projected = try? EpsilonFFI.parseSwarmPulseSnapshot(rawJSON: json) {
+            let resolvedSource = (sourcePeerId?.isEmpty == false) ? sourcePeerId : nil
+            if let resolvedSource {
+                pulseSourcePeerId = resolvedSource
+                let taggedSwarms = projected.swarms.map { swarm -> PulseSwarmView in
+                    if let existingPeer = swarm.nodePeerId, !existingPeer.isEmpty {
+                        return swarm
+                    }
+                    return PulseSwarmView(
+                        swarmId: swarm.swarmId,
+                        label: swarm.label,
+                        projectSlug: swarm.projectSlug,
+                        nodePeerId: resolvedSource,
+                        coordinatorSessionId: swarm.coordinatorSessionId,
+                        status: swarm.status,
+                        memberCount: swarm.memberCount,
+                        activeWorkers: swarm.activeWorkers,
+                        openCards: swarm.openCards,
+                        stalledCount: swarm.stalledCount
+                    )
+                }
+                projected = SwarmPulseProjection(
+                    summary: projected.summary,
+                    nodes: projected.nodes,
+                    projects: projected.projects,
+                    swarms: taggedSwarms,
+                    boardHighlights: projected.boardHighlights
+                )
+            }
             pulse = projected
         }
     }
 
-    private func reprojectFromCatchUpSnapshot(_ snapshot: JSONValue) {
+    func setTestAgentsRoster(_ roster: AgentsRosterViewDTO?) {
+        agentsRoster = roster
+    }
+
+    func setTestPulse(_ projection: SwarmPulseProjection, sourcePeerId: String? = nil) {
+        pulseSourcePeerId = (sourcePeerId?.isEmpty == false) ? sourcePeerId : nil
+        pulse = projection
+    }
+
+    private func reprojectFromCatchUpSnapshot(_ snapshot: JSONValue, sourcePeerId: String? = nil) {
         guard let obj = snapshot.objectValue else { return }
         if let inboxVal = obj["inbox"] ?? obj["projection"] {
             reprojectInbox(from: inboxVal)
@@ -1914,7 +2480,7 @@ final class CompanionStore {
             reprojectInbox(from: snapshot)
         }
         if obj["nodes"] != nil || obj["swarms"] != nil || obj["projects"] != nil {
-            reprojectPulse(from: snapshot)
+            reprojectPulse(from: snapshot, sourcePeerId: sourcePeerId)
         }
     }
 
@@ -2241,5 +2807,18 @@ final class CompanionStore {
 
         return store
     }
+}
+
+extension FileDrawerViewDTO {
+    var open: Bool { drawer.open }
+    var uri: String? { drawer.uri }
+    var title: String { drawer.title }
+    var loading: Bool { drawer.loading }
+    var error: String? { drawer.error }
+    var contentText: String? { drawer.contentText }
+    var contentDataUri: String? { drawer.contentDataUri }
+    var truncated: Bool { drawer.truncated }
+    var totalLines: UInt32? { drawer.totalLines }
+    var driftStatus: String? { drawer.driftStatus }
 }
 #endif

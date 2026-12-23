@@ -1,9 +1,98 @@
 #if os(iOS)
 import EpsilonShared
+import Observation
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
+
+/// Observable state machine backing `PairDeviceContentView`'s secret-scrubbing preview & confirm flow.
+///
+/// Guarantees:
+/// - `rawUri` is scrubbed before awaiting preview validation.
+/// - `pendingCandidateUri` is scrubbed immediately on confirm (never lingers after attempt).
+/// - On pairing failure, the obsolete `pendingPreview` is dismissed (`nil`), `pendingCandidateUri`
+///   stays `nil`, `canConfirmPendingPairing` is `false`, and `localError` prompts the user to scan
+///   or paste a fresh pairing invite URI.
+@Observable
+@MainActor
+final class PairDeviceState {
+    var rawUri: String = ""
+    private(set) var pendingCandidateUri: String?
+    private(set) var pendingPreview: MeshConnectionManager.PairingPreview?
+    var localError: String?
+    private(set) var isPreviewing: Bool = false
+    private(set) var isSubmitting: Bool = false
+
+    /// Defense-in-depth gate: Confirm & Pair is enabled ONLY when a candidate URI is still staged,
+    /// its preview is visible, and no submission is in flight.
+    var canConfirmPendingPairing: Bool {
+        guard !isSubmitting,
+              pendingPreview != nil,
+              let candidate = pendingCandidateUri,
+              !candidate.isEmpty
+        else {
+            return false
+        }
+        return true
+    }
+
+    func reset() {
+        rawUri = ""
+        pendingCandidateUri = nil
+        pendingPreview = nil
+        localError = nil
+    }
+
+    func cancelPendingPreview() {
+        pendingCandidateUri = nil
+        pendingPreview = nil
+    }
+
+    func stagePreview(for candidate: String, store: CompanionStore) async {
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        // CRITICAL: Scrub `rawUri` immediately BEFORE awaiting or updating UI (`PR-08`).
+        rawUri = ""
+        localError = nil
+        pendingPreview = nil
+        pendingCandidateUri = nil
+        guard !trimmed.isEmpty else { return }
+
+        isPreviewing = true
+        defer { isPreviewing = false }
+        do {
+            let preview = try await store.previewPairingURI(trimmed)
+            pendingCandidateUri = trimmed
+            pendingPreview = preview
+        } catch {
+            // Sanitized error only; never echoes URI or ephemeral_secret.
+            localError = error.localizedDescription
+        }
+    }
+
+    func confirmPendingPairing(store: CompanionStore) async {
+        guard let candidate = pendingCandidateUri, !candidate.isEmpty else { return }
+        // Scrub pending URI immediately on confirm.
+        pendingCandidateUri = nil
+        localError = nil
+        isSubmitting = true
+        defer { isSubmitting = false }
+
+        do {
+            _ = try await store.pair(withURI: candidate)
+            pendingPreview = nil
+        } catch {
+            // Candidate URI was intentionally scrubbed; dismiss obsolete preview and prompt for a fresh invite.
+            pendingPreview = nil
+            let detail = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            if detail.isEmpty {
+                localError = "Pairing failed. Scan or paste a fresh pairing invite URI to try again."
+            } else {
+                localError = "\(detail) Scan or paste a fresh pairing invite URI to try again."
+            }
+        }
+    }
+}
 
 /// Zero-knowledge `epsilon-pair://v3#...` (primary) and `epsilon-pair://v2#...` (offline fallback)
 /// pairing sheet and verified `owner_device` identity overview (`PR-08`, `[D70]`, `[D81]`, ADR 0024).
@@ -44,12 +133,7 @@ struct PairDeviceView: View {
 struct PairDeviceContentView: View {
     @Bindable var store: CompanionStore
 
-    @State private var rawUri: String = ""
-    @State private var pendingCandidateUri: String?
-    @State private var pendingPreview: MeshConnectionManager.PairingPreview?
-    @State private var localError: String?
-    @State private var isPreviewing = false
-    @State private var isSubmitting = false
+    @State private var pairingState = PairDeviceState()
     @State private var copiedPeerId = false
     @State private var isScannerPresented = false
     @State private var isDisconnectDialogPresented = false
@@ -71,11 +155,11 @@ struct PairDeviceContentView: View {
                 onboardingHeader
             }
 
-            if let localError {
+            if let localError = pairingState.localError {
                 sanitizedErrorBanner(localError)
             }
 
-            if let preview = pendingPreview {
+            if let preview = pairingState.pendingPreview {
                 pairingPreviewCard(preview)
             }
 
@@ -111,10 +195,7 @@ struct PairDeviceContentView: View {
             titleVisibility: .visible
         ) {
             Button("Unpair & Wipe Mesh Credentials", role: .destructive) {
-                rawUri = ""
-                pendingCandidateUri = nil
-                pendingPreview = nil
-                localError = nil
+                pairingState.reset()
                 Task {
                     await store.unpairDevice()
                 }
@@ -207,12 +288,12 @@ struct PairDeviceContentView: View {
                     confirmPendingPairing()
                 } label: {
                     HStack(spacing: 6) {
-                        if isSubmitting {
+                        if pairingState.isSubmitting {
                             ProgressView()
                                 .controlSize(.small)
                                 .tint(Theme.accentText)
                         }
-                        Text(isSubmitting ? "Pairing over QUIC…" : "Confirm & Pair")
+                        Text(pairingState.isSubmitting ? "Pairing over QUIC…" : "Confirm & Pair")
                             .font(.subheadline.weight(.semibold))
                     }
                     .foregroundStyle(Theme.accentText)
@@ -221,11 +302,10 @@ struct PairDeviceContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .disabled(isSubmitting)
+                .disabled(!pairingState.canConfirmPendingPairing)
 
                 Button {
-                    pendingCandidateUri = nil
-                    pendingPreview = nil
+                    pairingState.cancelPendingPreview()
                 } label: {
                     Text("Cancel")
                         .font(.subheadline.weight(.medium))
@@ -235,7 +315,7 @@ struct PairDeviceContentView: View {
                         .companionSurface(fill: Theme.bgSubtle, cornerRadius: Theme.Radius.row)
                 }
                 .buttonStyle(.plain)
-                .disabled(isSubmitting)
+                .disabled(pairingState.isSubmitting)
             }
         }
         .padding(Theme.Spacing.md)
@@ -300,7 +380,7 @@ struct PairDeviceContentView: View {
     private var pairingActionsSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             Button {
-                localError = nil
+                pairingState.localError = nil
                 isScannerPresented = true
             } label: {
                 Label("Scan Pairing QR Code", systemImage: "qrcode.viewfinder")
@@ -310,14 +390,14 @@ struct PairDeviceContentView: View {
                     .background(Theme.accentSolid, in: RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
             }
             .buttonStyle(.plain)
-            .disabled(isSubmitting || isPreviewing)
+            .disabled(pairingState.isSubmitting || pairingState.isPreviewing)
 
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 Text("Or paste epsilon-pair://v3# (or offline v2#) URI")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
 
-                SecureField("epsilon-pair://v3#…", text: $rawUri)
+                SecureField("epsilon-pair://v3#…", text: $pairingState.rawUri)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .focused($isURIFieldFocused)
@@ -329,14 +409,14 @@ struct PairDeviceContentView: View {
                         borderColor: Theme.borderDefault
                     )
                     .onSubmit {
-                        stagePreview(for: rawUri)
+                        stagePreview(for: pairingState.rawUri)
                     }
 
                 Button {
-                    stagePreview(for: rawUri)
+                    stagePreview(for: pairingState.rawUri)
                 } label: {
                     HStack {
-                        if isPreviewing {
+                        if pairingState.isPreviewing {
                             ProgressView()
                                 .controlSize(.small)
                         }
@@ -352,7 +432,11 @@ struct PairDeviceContentView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(rawUri.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isPreviewing || isSubmitting)
+                .disabled(
+                    pairingState.rawUri.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || pairingState.isPreviewing
+                        || pairingState.isSubmitting
+                )
             }
         }
     }
@@ -436,43 +520,14 @@ struct PairDeviceContentView: View {
     }
 
     private func stagePreview(for candidate: String) {
-        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-        // CRITICAL: Scrub `rawUri` immediately BEFORE awaiting or updating UI (`PR-08`).
-        rawUri = ""
-        localError = nil
-        pendingPreview = nil
-        pendingCandidateUri = nil
-        guard !trimmed.isEmpty else { return }
-
-        isPreviewing = true
         Task { @MainActor in
-            defer { isPreviewing = false }
-            do {
-                let preview = try await store.previewPairingURI(trimmed)
-                pendingCandidateUri = trimmed
-                pendingPreview = preview
-            } catch {
-                // Sanitized error only; never echoes URI or ephemeral_secret.
-                localError = error.localizedDescription
-            }
+            await pairingState.stagePreview(for: candidate, store: store)
         }
     }
 
     private func confirmPendingPairing() {
-        guard let candidate = pendingCandidateUri, !candidate.isEmpty else { return }
-        // Scrub pending URI immediately on confirm.
-        pendingCandidateUri = nil
-        localError = nil
-        isSubmitting = true
-
         Task { @MainActor in
-            defer { isSubmitting = false }
-            do {
-                _ = try await store.pair(withURI: candidate)
-                pendingPreview = nil
-            } catch {
-                localError = error.localizedDescription
-            }
+            await pairingState.confirmPendingPairing(store: store)
         }
     }
 

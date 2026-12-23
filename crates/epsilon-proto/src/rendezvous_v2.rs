@@ -395,12 +395,16 @@ pub enum PendingIntentKind {
         action: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        selected_choices: Vec<String>,
     },
     BoardPost {
         swarm_id: SwarmId,
         #[serde(default)]
         mentions: Vec<String>,
         body: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        urgent: bool,
     },
 }
 
@@ -428,17 +432,26 @@ impl PendingIntentKind {
                 swarm_id,
                 action,
                 body,
+                selected_choices,
             } => {
                 buf.push(3);
                 write_len_prefixed_str(buf, card_id);
                 write_opt_str(buf, swarm_id.as_ref().map(SwarmId::as_str));
                 write_len_prefixed_str(buf, action);
                 write_opt_str(buf, body.as_deref());
+                if !selected_choices.is_empty() {
+                    buf.push(1);
+                    buf.extend_from_slice(&(selected_choices.len() as u64).to_be_bytes());
+                    for choice in selected_choices {
+                        write_len_prefixed_str(buf, choice);
+                    }
+                }
             }
             Self::BoardPost {
                 swarm_id,
                 mentions,
                 body,
+                urgent,
             } => {
                 buf.push(4);
                 write_len_prefixed_str(buf, swarm_id.as_str());
@@ -447,6 +460,9 @@ impl PendingIntentKind {
                     write_len_prefixed_str(buf, mention);
                 }
                 write_len_prefixed_str(buf, body);
+                if *urgent {
+                    buf.push(1);
+                }
             }
         }
     }
@@ -476,6 +492,7 @@ impl PendingIntentKind {
                 swarm_id,
                 action,
                 body,
+                selected_choices,
             } => {
                 validate_id("card_id", card_id, MAX_ID_LEN)?;
                 if let Some(sid) = swarm_id {
@@ -495,12 +512,23 @@ impl PendingIntentKind {
                         true,
                     )?;
                 }
+                if selected_choices.len() > crate::MAX_CARD_CHOICES {
+                    return Err(format!(
+                        "too many CardRespond selected_choices: got {}, maximum allowed is {}",
+                        selected_choices.len(),
+                        crate::MAX_CARD_CHOICES
+                    ));
+                }
+                for choice in selected_choices {
+                    validate_no_ws_token("card_respond.selected_choice", choice, MAX_ID_LEN)?;
+                }
                 Ok(())
             }
             Self::BoardPost {
                 swarm_id,
                 mentions,
                 body,
+                urgent: _,
             } => {
                 validate_id("swarm_id", swarm_id.as_str(), MAX_ID_LEN)?;
                 if mentions.len() > MAX_MENTIONS {
@@ -1357,6 +1385,7 @@ mod tests {
                 swarm_id: Some(SwarmId::from("swarm-1")),
                 action: "reply".to_owned(),
                 body: Some("done".to_owned()),
+                selected_choices: Vec::new(),
             },
         }));
         intent_c.validate_structure().expect("valid card respond");
@@ -1368,6 +1397,7 @@ mod tests {
                 swarm_id: SwarmId::from("swarm-1"),
                 mentions: vec!["coordinator".to_owned()],
                 body: "hello board".to_owned(),
+                urgent: false,
             },
         }));
         intent_b.validate_structure().expect("valid board post");
@@ -1425,6 +1455,7 @@ mod tests {
                     swarm_id: None,
                     action: forbidden.to_owned(),
                     body: None,
+                    selected_choices: Vec::new(),
                 },
             }));
             assert!(
@@ -1444,6 +1475,7 @@ mod tests {
                 swarm_id: None,
                 action: "reply".to_owned(),
                 body: None,
+                selected_choices: Vec::new(),
             },
         }));
         let mut val = serde_json::to_value(&intent_c).expect("to_value");
@@ -1456,5 +1488,148 @@ mod tests {
         let mut val2 = serde_json::to_value(&intent_c).expect("to_value");
         val2["payload"] = serde_json::json!({"kind": "rpc_request", "method": "session.prompt"});
         assert!(serde_json::from_value::<OfflineNote>(val2).is_err());
+    }
+
+    #[test]
+    fn card_respond_selected_choices_roundtrip_validation_and_canonical_bytes() {
+        let with_choices =
+            sample_offline_note(OfflineNotePayload::PendingIntent(PendingIntentNote {
+                intent_id: "int-choices".to_owned(),
+                project: Some(ProjectSlug::from("epsilon")),
+                action: PendingIntentKind::CardRespond {
+                    card_id: "card-q1".to_owned(),
+                    swarm_id: Some(SwarmId::from("swarm-1")),
+                    action: "reply".to_owned(),
+                    body: Some("extra comment".to_owned()),
+                    selected_choices: vec!["opt_a".to_owned(), "opt_b".to_owned()],
+                },
+            }));
+        with_choices
+            .validate_structure()
+            .expect("valid CardRespond with selected_choices");
+
+        // JSON roundtrip preserves selected_choices and body separately.
+        let json = serde_json::to_string(&with_choices).expect("serialize");
+        assert!(json.contains("\"selected_choices\""));
+        let parsed: OfflineNote = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, with_choices);
+
+        // Legacy JSON without `selected_choices` deserializes cleanly with empty vec,
+        // and omits `selected_choices` on re-serialization.
+        let legacy_note =
+            sample_offline_note(OfflineNotePayload::PendingIntent(PendingIntentNote {
+                intent_id: "int-choices".to_owned(),
+                project: Some(ProjectSlug::from("epsilon")),
+                action: PendingIntentKind::CardRespond {
+                    card_id: "card-q1".to_owned(),
+                    swarm_id: Some(SwarmId::from("swarm-1")),
+                    action: "reply".to_owned(),
+                    body: Some("extra comment".to_owned()),
+                    selected_choices: Vec::new(),
+                },
+            }));
+        let legacy_json = serde_json::to_string(&legacy_note).expect("serialize legacy");
+        assert!(
+            !legacy_json.contains("selected_choices"),
+            "empty selected_choices should be omitted on the wire"
+        );
+        let parsed_legacy: OfflineNote =
+            serde_json::from_str(&legacy_json).expect("deserialize legacy");
+        assert_eq!(parsed_legacy, legacy_note);
+
+        // Canonical bytes distinguish empty vs non-empty and distinct choice lists.
+        let tampered_choices =
+            sample_offline_note(OfflineNotePayload::PendingIntent(PendingIntentNote {
+                intent_id: "int-choices".to_owned(),
+                project: Some(ProjectSlug::from("epsilon")),
+                action: PendingIntentKind::CardRespond {
+                    card_id: "card-q1".to_owned(),
+                    swarm_id: Some(SwarmId::from("swarm-1")),
+                    action: "reply".to_owned(),
+                    body: Some("extra comment".to_owned()),
+                    selected_choices: vec!["opt_a".to_owned(), "opt_c".to_owned()],
+                },
+            }));
+        assert_ne!(
+            legacy_note.canonical_bytes(),
+            with_choices.canonical_bytes()
+        );
+        assert_ne!(
+            with_choices.canonical_bytes(),
+            tampered_choices.canonical_bytes()
+        );
+
+        // Validation enforces MAX_CARD_CHOICES and rejects whitespace choice tokens.
+        let too_many = sample_offline_note(OfflineNotePayload::PendingIntent(PendingIntentNote {
+            intent_id: "int-many".to_owned(),
+            project: None,
+            action: PendingIntentKind::CardRespond {
+                card_id: "card-q1".to_owned(),
+                swarm_id: None,
+                action: "reply".to_owned(),
+                body: None,
+                selected_choices: (0..=crate::MAX_CARD_CHOICES)
+                    .map(|i| format!("opt_{i}"))
+                    .collect(),
+            },
+        }));
+        assert!(too_many.validate_structure().is_err());
+
+        let ws_choice = sample_offline_note(OfflineNotePayload::PendingIntent(PendingIntentNote {
+            intent_id: "int-ws".to_owned(),
+            project: None,
+            action: PendingIntentKind::CardRespond {
+                card_id: "card-q1".to_owned(),
+                swarm_id: None,
+                action: "reply".to_owned(),
+                body: None,
+                selected_choices: vec!["bad choice".to_owned()],
+            },
+        }));
+        assert!(ws_choice.validate_structure().is_err());
+    }
+
+    #[test]
+    fn board_post_urgent_roundtrip_legacy_and_canonical_bytes() {
+        let urgent_note =
+            sample_offline_note(OfflineNotePayload::PendingIntent(PendingIntentNote {
+                intent_id: "int-board-urgent".to_owned(),
+                project: Some(ProjectSlug::from("epsilon")),
+                action: PendingIntentKind::BoardPost {
+                    swarm_id: SwarmId::from("swarm-1"),
+                    mentions: vec!["coordinator".to_owned()],
+                    body: "stop everything".to_owned(),
+                    urgent: true,
+                },
+            }));
+        urgent_note
+            .validate_structure()
+            .expect("valid urgent board post");
+
+        let json = serde_json::to_string(&urgent_note).expect("serialize urgent");
+        assert!(json.contains("\"urgent\":true"));
+        let parsed: OfflineNote = serde_json::from_str(&json).expect("deserialize urgent");
+        assert_eq!(parsed, urgent_note);
+
+        // Legacy JSON without `urgent` defaults to `false` and omits `"urgent"` on serialization.
+        let normal_note =
+            sample_offline_note(OfflineNotePayload::PendingIntent(PendingIntentNote {
+                intent_id: "int-board-urgent".to_owned(),
+                project: Some(ProjectSlug::from("epsilon")),
+                action: PendingIntentKind::BoardPost {
+                    swarm_id: SwarmId::from("swarm-1"),
+                    mentions: vec!["coordinator".to_owned()],
+                    body: "stop everything".to_owned(),
+                    urgent: false,
+                },
+            }));
+        let normal_json = serde_json::to_string(&normal_note).expect("serialize normal");
+        assert!(!normal_json.contains("\"urgent\""));
+        let parsed_normal: OfflineNote =
+            serde_json::from_str(&normal_json).expect("deserialize legacy normal");
+        assert_eq!(parsed_normal, normal_note);
+
+        // Canonical bytes authenticate the urgent flag.
+        assert_ne!(normal_note.canonical_bytes(), urgent_note.canonical_bytes());
     }
 }

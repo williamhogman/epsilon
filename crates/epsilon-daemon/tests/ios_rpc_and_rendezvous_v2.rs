@@ -1179,6 +1179,7 @@ async fn rendezvous_v2_contact_card_beacons_offline_notes_isolation_and_idempote
                     swarm_id: Some(swarm_id.clone()),
                     action: "respond".to_owned(),
                     body: Some("sneak past approval".to_owned()),
+                    selected_choices: Vec::new(),
                 },
             }),
             signature_hex: String::new(),
@@ -1998,4 +1999,294 @@ async fn remote_rpc_dev_server_parameter_confusion_and_path_escape_denied() {
     }
 
     daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn offline_pending_intent_preserves_card_choices_and_board_urgent() {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let server = RendezvousServer::bind_loopback()
+        .await
+        .expect("bind loopback RendezvousServer");
+    let rdv_url = server.base_url().to_owned();
+    let mesh_key = MeshRendezvousKey::generate();
+    let mesh_key_hex = encode_hex(mesh_key.as_bytes());
+
+    let laptop = TestDaemon::start(Arc::clone(&clock), "laptop").await;
+    let init = laptop
+        .call_ok("mesh.init", json!({ "label": "laptop" }))
+        .await;
+    let laptop_peer_id = PeerId::from(init["peer_id"].as_str().unwrap().to_owned());
+    let ca_pub_hex = init["mesh_ca_public_key_hex"].as_str().unwrap().to_owned();
+
+    laptop
+        .call_ok(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "repo_path": laptop.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await;
+    let swarm_val = laptop
+        .call_ok(
+            "swarm.create",
+            json!({
+                "title": "ios-slice-b-swarm",
+                "base_repo_path": laptop.repo_dir.to_string_lossy(),
+                "project": "epsilon",
+            }),
+        )
+        .await;
+    let swarm_id = SwarmId::from(swarm_val["roster"]["swarm_id"].as_str().unwrap().to_owned());
+
+    let iphone = TestDaemon::start(Arc::clone(&clock), "iphone").await;
+    let iphone_id = iphone.call_ok("mesh.bus.id", json!({})).await["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let iphone_invite = laptop
+        .call_ok(
+            "mesh.invite",
+            json!({
+                "label": "iphone",
+                "trust_tier": "owner_device",
+                "peer_id": iphone_id,
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await;
+    iphone
+        .call_ok("mesh.join", json!({ "token": iphone_invite["token"] }))
+        .await;
+    let iphone_key =
+        Ed25519KeyPair::load_or_generate(&iphone.home_dir.join("bus.key")).expect("iphone key");
+    let iphone_peer_id = iphone_key.peer_id();
+
+    laptop
+        .call_ok(
+            "mesh.rendezvous.configure",
+            json!({
+                "enabled": true,
+                "url": rdv_url,
+                "key_hex": mesh_key_hex,
+                "keepalive_interval_ms": 600_000,
+                "poll_interval_ms": 600_000,
+            }),
+        )
+        .await;
+
+    // 1. Choice-only Question card (`allow_freeform: false`) — IOS-03.
+    let q_choice_only = laptop
+        .call_ok(
+            "card.post",
+            json!({
+                "swarm_id": swarm_id,
+                "from": "coordinator",
+                "title": "Pick deployment lane",
+                "kind": epsilon_proto::CardKind::Question {
+                    prompt: "Choose lane".to_owned(),
+                    choices: vec![
+                        epsilon_proto::CardChoice {
+                            id: "opt_a".to_owned(),
+                            label: "Canary".to_owned(),
+                            description: None,
+                        },
+                        epsilon_proto::CardChoice {
+                            id: "opt_b".to_owned(),
+                            label: "Blue/Green".to_owned(),
+                            description: None,
+                        },
+                    ],
+                    multi_select: false,
+                    allow_freeform: false,
+                },
+            }),
+        )
+        .await;
+    let q_choice_only_id = q_choice_only["card"]["card_id"]
+        .as_str()
+        .expect("choice-only card_id")
+        .to_owned();
+
+    // 2. Choice + freeform Question card (`allow_freeform: true`) — IOS-03.
+    let q_with_comment = laptop
+        .call_ok(
+            "card.post",
+            json!({
+                "swarm_id": swarm_id,
+                "from": "coordinator",
+                "title": "Pick strategy + note",
+                "kind": epsilon_proto::CardKind::Question {
+                    prompt: "Choose strategy".to_owned(),
+                    choices: vec![epsilon_proto::CardChoice {
+                        id: "opt_a".to_owned(),
+                        label: "Fast".to_owned(),
+                        description: None,
+                    }],
+                    multi_select: false,
+                    allow_freeform: true,
+                },
+            }),
+        )
+        .await;
+    let q_with_comment_id = q_with_comment["card"]["card_id"]
+        .as_str()
+        .expect("freeform card_id")
+        .to_owned();
+
+    let rdv_client = RendezvousClient::new(&rdv_url).expect("rdv client");
+    let now_ms = clock.now_ms();
+    let ttl_ms = 60_000;
+
+    let notes = vec![
+        OfflineNote {
+            version: RENDEZVOUS_V2_VERSION,
+            note_id: "note-q-choice-only".to_owned(),
+            sender_peer: iphone_peer_id.clone(),
+            recipient_peer: laptop_peer_id.clone(),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + ttl_ms,
+            payload: OfflineNotePayload::PendingIntent(PendingIntentNote {
+                intent_id: "intent-q-choice-only".to_owned(),
+                project: Some(ProjectSlug::from("epsilon")),
+                action: PendingIntentKind::CardRespond {
+                    card_id: q_choice_only_id.clone(),
+                    swarm_id: Some(swarm_id.clone()),
+                    action: "reply".to_owned(),
+                    body: None,
+                    selected_choices: vec!["opt_a".to_owned()],
+                },
+            }),
+            signature_hex: String::new(),
+        },
+        OfflineNote {
+            version: RENDEZVOUS_V2_VERSION,
+            note_id: "note-q-choice-and-comment".to_owned(),
+            sender_peer: iphone_peer_id.clone(),
+            recipient_peer: laptop_peer_id.clone(),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + ttl_ms,
+            payload: OfflineNotePayload::PendingIntent(PendingIntentNote {
+                intent_id: "intent-q-choice-and-comment".to_owned(),
+                project: Some(ProjectSlug::from("epsilon")),
+                action: PendingIntentKind::CardRespond {
+                    card_id: q_with_comment_id.clone(),
+                    swarm_id: Some(swarm_id.clone()),
+                    action: "reply".to_owned(),
+                    body: Some("comment".to_owned()),
+                    selected_choices: vec!["opt_a".to_owned()],
+                },
+            }),
+            signature_hex: String::new(),
+        },
+        OfflineNote {
+            version: RENDEZVOUS_V2_VERSION,
+            note_id: "note-board-urgent-true".to_owned(),
+            sender_peer: iphone_peer_id.clone(),
+            recipient_peer: laptop_peer_id.clone(),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + ttl_ms,
+            payload: OfflineNotePayload::PendingIntent(PendingIntentNote {
+                intent_id: "intent-board-urgent-true".to_owned(),
+                project: Some(ProjectSlug::from("epsilon")),
+                action: PendingIntentKind::BoardPost {
+                    swarm_id: swarm_id.clone(),
+                    mentions: vec!["coordinator".to_owned()],
+                    body: "urgent offline board post".to_owned(),
+                    urgent: true,
+                },
+            }),
+            signature_hex: String::new(),
+        },
+        OfflineNote {
+            version: RENDEZVOUS_V2_VERSION,
+            note_id: "note-board-urgent-false".to_owned(),
+            sender_peer: iphone_peer_id.clone(),
+            recipient_peer: laptop_peer_id.clone(),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + ttl_ms,
+            payload: OfflineNotePayload::PendingIntent(PendingIntentNote {
+                intent_id: "intent-board-urgent-false".to_owned(),
+                project: Some(ProjectSlug::from("epsilon")),
+                action: PendingIntentKind::BoardPost {
+                    swarm_id: swarm_id.clone(),
+                    mentions: Vec::new(),
+                    body: "normal offline board post".to_owned(),
+                    urgent: false,
+                },
+            }),
+            signature_hex: String::new(),
+        },
+    ];
+
+    for note in notes {
+        let signed = sign_offline_note(note, &iphone_key).expect("sign offline note");
+        let sealed = seal_offline_note(
+            &mesh_key,
+            &ca_pub_hex,
+            &signed,
+            ttl_ms,
+            ChaCha20Poly1305Cipher::try_generate_nonce().unwrap(),
+        )
+        .expect("seal offline note");
+        rdv_client
+            .leave_offline_note(&sealed)
+            .await
+            .expect("leave offline note");
+    }
+
+    let report = laptop
+        .call_ok("mesh.rendezvous.drain_notes", json!({}))
+        .await;
+    assert_eq!(report["polled"], 4);
+    assert_eq!(
+        report["applied"], 4,
+        "all 4 offline intents must apply cleanly: {report}"
+    );
+    assert_eq!(report["rejected"], 0);
+
+    // Verify both Question cards recorded exact selected_choices + optional text.
+    let card_list = laptop
+        .call_ok("card.list", json!({ "swarm_id": swarm_id }))
+        .await;
+    let cards = card_list["cards"].as_array().expect("cards array");
+
+    let c1 = cards
+        .iter()
+        .find(|c| c["card_id"] == q_choice_only_id)
+        .expect("choice-only card present");
+    let c1_resps = c1["responses"].as_array().expect("c1 responses");
+    assert_eq!(c1_resps.len(), 1);
+    assert_eq!(c1_resps[0]["selected_choices"], json!(["opt_a"]));
+    assert!(c1_resps[0]["text"].is_null());
+
+    let c2 = cards
+        .iter()
+        .find(|c| c["card_id"] == q_with_comment_id)
+        .expect("freeform card present");
+    let c2_resps = c2["responses"].as_array().expect("c2 responses");
+    assert_eq!(c2_resps.len(), 1);
+    assert_eq!(c2_resps[0]["selected_choices"], json!(["opt_a"]));
+    assert_eq!(c2_resps[0]["text"], json!("comment"));
+
+    // Verify both BoardPost intents (urgent=true and urgent=false) executed and persisted cleanly.
+    let tail = laptop
+        .call_ok("board.tail", json!({ "swarm_id": swarm_id }))
+        .await;
+    let messages = tail["messages"].as_array().expect("board messages");
+    let urgent_msg = messages
+        .iter()
+        .find(|m| m["body"] == "urgent offline board post")
+        .expect("urgent board post present");
+    assert_eq!(urgent_msg["from"], json!("user"));
+    assert_eq!(urgent_msg["mentions"], json!(["coordinator"]));
+
+    let normal_msg = messages
+        .iter()
+        .find(|m| m["body"] == "normal offline board post")
+        .expect("normal board post present");
+    assert_eq!(normal_msg["from"], json!("user"));
+
+    iphone.shutdown().await;
+    laptop.shutdown().await;
 }

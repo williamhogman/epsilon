@@ -190,6 +190,41 @@ final class MeshConnectionManager {
     /// Invoked on `.background` before `suspend()` to flush any queued offline notes.
     var onFlushBeforeBackground: (() async -> Void)?
 
+    // MARK: - Production-Safe Test Transport Seam (always `nil` in production)
+
+    struct TestTransportHooks {
+        var dialPeer: ((String) async throws -> PeerConnectionInfo)?
+        var rpcCall: ((String, String, JSONValue, UInt64) async throws -> JSONValue)?
+        var subscribeEvents: ((String, EventScopePayload, Int64) async throws -> JSONValue)?
+        var unsubscribeEvents: ((String) async -> Void)?
+        var sendOfflineNote: ((String, JSONValue, UInt64) async throws -> SendOfflineNoteResponse)?
+        var drainOfflineNotes: ((UInt64) async throws -> DrainOfflineNotesResponse)?
+        var previewPairingURI: ((String) async throws -> PairingPreview)?
+        var pair: ((String, String?) async throws -> (summary: MeshIdentitySummary, sasCode: String?))?
+
+        init(
+            dialPeer: ((String) async throws -> PeerConnectionInfo)? = nil,
+            rpcCall: ((String, String, JSONValue, UInt64) async throws -> JSONValue)? = nil,
+            subscribeEvents: ((String, EventScopePayload, Int64) async throws -> JSONValue)? = nil,
+            unsubscribeEvents: ((String) async -> Void)? = nil,
+            sendOfflineNote: ((String, JSONValue, UInt64) async throws -> SendOfflineNoteResponse)? = nil,
+            drainOfflineNotes: ((UInt64) async throws -> DrainOfflineNotesResponse)? = nil,
+            previewPairingURI: ((String) async throws -> PairingPreview)? = nil,
+            pair: ((String, String?) async throws -> (summary: MeshIdentitySummary, sasCode: String?))? = nil
+        ) {
+            self.dialPeer = dialPeer
+            self.rpcCall = rpcCall
+            self.subscribeEvents = subscribeEvents
+            self.unsubscribeEvents = unsubscribeEvents
+            self.sendOfflineNote = sendOfflineNote
+            self.drainOfflineNotes = drainOfflineNotes
+            self.previewPairingURI = previewPairingURI
+            self.pair = pair
+        }
+    }
+
+    var testHooks: TestTransportHooks?
+
     // MARK: - Internal State
 
     private let keychain: KeychainStore
@@ -222,7 +257,7 @@ final class MeshConnectionManager {
     /// `EpsilonMeshFFI` client, applies persisted `mesh_owner_credentials_v2` if present,
     /// and starts `NWPathMonitor`.
     func bootstrap() async {
-        guard !isPreviewMode else { return }
+        guard !isPreviewMode, testHooks == nil else { return }
         guard mesh == nil else { return }
 
         do {
@@ -268,6 +303,9 @@ final class MeshConnectionManager {
 
     func previewPairingURI(_ rawURI: String) async throws -> PairingPreview {
         let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let hook = testHooks?.previewPairingURI {
+            return try await hook(trimmed)
+        }
         if trimmed.hasPrefix("epsilon-pair://v3#") {
             let preview = try await EpsilonMeshFFI.parsePairingUriV3(trimmed)
             return .v3(preview)
@@ -293,6 +331,14 @@ final class MeshConnectionManager {
         }
 
         let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let hook = testHooks?.pair {
+            let (summary, sasCode) = try await hook(trimmed, deviceLabel)
+            self.identitySummary = summary
+            self.lastError = nil
+            seedInitialNodeStatuses(for: summary.knownPeers)
+            self.isRunning = true
+            return (summary, sasCode)
+        }
         if mesh == nil {
             await bootstrap()
         }
@@ -357,7 +403,7 @@ final class MeshConnectionManager {
         lastSyncDate = nil
         lastError = nil
 
-        if !isPreviewMode {
+        if !isPreviewMode && testHooks == nil {
             try? keychain.wipePairingCredentials()
             if let client = mesh {
                 _ = try? await client.suspend()
@@ -471,14 +517,32 @@ final class MeshConnectionManager {
 
     @discardableResult
     func connectPeer(_ peerId: String) async throws -> PeerConnectionInfo {
-        guard let client = mesh else {
-            throw EpsilonFFIError.handleClosed
-        }
         if case .revoked(let reason) = nodeStatuses[peerId] {
             throw EpsilonFFIError.ffiError(
                 code: "revoked",
                 message: reason ?? "This device was revoked by \(peerId.prefix(8))."
             )
+        }
+        if let hook = testHooks?.dialPeer {
+            isRunning = true
+            nodeStatuses[peerId] = .connecting(phase: "dialing")
+            do {
+                let info = try await hook(peerId)
+                applyConnectionInfo(info)
+                lastSyncDate = Date()
+                return info
+            } catch let err as EpsilonFFIError {
+                if err.isRevokedError {
+                    nodeStatuses[peerId] = .revoked(reason: err.localizedDescription)
+                } else {
+                    let hasRendezvous = identitySummary?.rendezvousConfigured ?? false
+                    nodeStatuses[peerId] = .offlineNote(rendezvousReachable: hasRendezvous)
+                }
+                throw err
+            }
+        }
+        guard let client = mesh else {
+            throw EpsilonFFIError.handleClosed
         }
         if !isRunning {
             _ = try await client.resume()
@@ -534,16 +598,21 @@ final class MeshConnectionManager {
         params: JSONValue = .object([:]),
         timeoutMs: UInt64 = 0
     ) async throws -> JSONValue {
-        guard let client = mesh else {
-            throw EpsilonFFIError.handleClosed
-        }
         do {
-            let result = try await client.rpcCall(
-                peerId: peerId,
-                method: method,
-                params: params,
-                timeoutMs: timeoutMs
-            )
+            let result: JSONValue
+            if let hook = testHooks?.rpcCall {
+                result = try await hook(peerId, method, params, timeoutMs)
+            } else {
+                guard let client = mesh else {
+                    throw EpsilonFFIError.handleClosed
+                }
+                result = try await client.rpcCall(
+                    peerId: peerId,
+                    method: method,
+                    params: params,
+                    timeoutMs: timeoutMs
+                )
+            }
             lastSyncDate = Date()
             return result
         } catch let err as EpsilonFFIError {
@@ -563,11 +632,14 @@ final class MeshConnectionManager {
         scope: EventScopePayload,
         afterSeq: Int64? = nil
     ) async throws -> JSONValue {
+        activeScopesByPeer[peerId] = scope
+        let effectiveAfterSeq: Int64 = afterSeq ?? lastSeqByPeer[peerId].map { Int64(bitPattern: $0) } ?? -1
+        if let hook = testHooks?.subscribeEvents {
+            return try await hook(peerId, scope, effectiveAfterSeq)
+        }
         guard let client = mesh else {
             throw EpsilonFFIError.handleClosed
         }
-        activeScopesByPeer[peerId] = scope
-        let effectiveAfterSeq: Int64 = afterSeq ?? lastSeqByPeer[peerId].map { Int64(bitPattern: $0) } ?? -1
         return try await client.subscribeEvents(
             peerId: peerId,
             scope: scope,
@@ -577,6 +649,10 @@ final class MeshConnectionManager {
 
     func unsubscribeEvents(peerId: String) async {
         activeScopesByPeer.removeValue(forKey: peerId)
+        if let hook = testHooks?.unsubscribeEvents {
+            await hook(peerId)
+            return
+        }
         guard let client = mesh else { return }
         _ = try? await client.unsubscribeEvents(peerId: peerId)
     }
@@ -594,6 +670,9 @@ final class MeshConnectionManager {
         payload: JSONValue,
         ttlMs: UInt64 = RendezvousV2Defaults.pendingIntentTTLMs
     ) async throws -> SendOfflineNoteResponse {
+        if let hook = testHooks?.sendOfflineNote {
+            return try await hook(targetPeerId, payload, ttlMs)
+        }
         guard let client = mesh else {
             throw EpsilonFFIError.handleClosed
         }
@@ -605,10 +684,15 @@ final class MeshConnectionManager {
     }
 
     func drainOfflineNotes() async throws -> DrainOfflineNotesResponse {
-        guard let client = mesh else {
-            throw EpsilonFFIError.handleClosed
+        let response: DrainOfflineNotesResponse
+        if let hook = testHooks?.drainOfflineNotes {
+            response = try await hook(offlineNotesCursor)
+        } else {
+            guard let client = mesh else {
+                throw EpsilonFFIError.handleClosed
+            }
+            response = try await client.drainOfflineNotes(afterSeq: offlineNotesCursor)
         }
-        let response = try await client.drainOfflineNotes(afterSeq: offlineNotesCursor)
         if response.nextSeq > offlineNotesCursor {
             offlineNotesCursor = response.nextSeq
         }
@@ -622,7 +706,7 @@ final class MeshConnectionManager {
         return try await client.signApproval(request)
     }
 
-    // MARK: - Preview Helper
+    // MARK: - Preview & Test Configuration Helpers
 
     func seedPreview(
         owner: MeshOwnerIdentity,
@@ -634,6 +718,29 @@ final class MeshConnectionManager {
         self.nodeStatuses = statuses
         self.isRunning = true
         self.lastSyncDate = Date()
+    }
+
+    func configureForTesting(
+        owner: MeshOwnerIdentity? = nil,
+        summary: MeshIdentitySummary?,
+        statuses: [String: NodeTransportStatus] = [:],
+        telemetry: [String: PeerTelemetrySnapshot] = [:],
+        isRunning: Bool = true
+    ) {
+        self.ownerIdentity = owner
+        self.identitySummary = summary
+        self.nodeStatuses = statuses
+        self.nodeTelemetry = telemetry
+        self.lastSeqByPeer = [:]
+        self.activeScopesByPeer = [:]
+        self.offlineNotesCursor = 0
+        self.lastError = nil
+        self.isRunning = isRunning
+        self.lastSyncDate = summary != nil ? Date() : nil
+    }
+
+    func injectTestEvent(_ event: MeshCallbackEvent) {
+        handleIncomingEvent(event)
     }
 
     // MARK: - Private Event & Network Handling
@@ -784,7 +891,7 @@ final class MeshConnectionManager {
         relayUrl: String?,
         endpointEpochMs: UInt64
     ) {
-        guard !isPreviewMode else { return }
+        guard !isPreviewMode, testHooks == nil else { return }
         guard let existingJSON = try? keychain.loadMeshCredentialsV2(),
               let updatedJSON = MeshPairingV2Codec.updatingPeerEndpoints(
                   in: existingJSON,

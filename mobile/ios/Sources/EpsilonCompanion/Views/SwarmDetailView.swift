@@ -12,22 +12,44 @@ struct SwarmDetailView: View {
     @State private var fallbackShowRetired: Bool = false
     @State private var fallbackCollapsedNames: Set<String> = []
 
-    private var nodePeerId: String {
-        swarm.nodePeerId ?? store.effectiveActiveNodePeerId ?? "local"
+    var nodePeerId: String {
+        if let peer = swarm.nodePeerId, !peer.isEmpty {
+            return peer
+        }
+        return store.pulseSourcePeerId ?? store.effectiveActiveNodePeerId ?? "local"
     }
 
     private var remoteHostPeer: String? {
         nodePeerId == "local" ? nil : nodePeerId
     }
 
-    private var canonicalRoster: AgentsRosterViewDTO? {
-        if let roster = store.agentsRoster,
-           roster.swarmKey?.swarmId == swarm.swarmId,
-           (!roster.rows.isEmpty || roster.totalCount > 0)
-        {
-            return roster
+    var boardTarget: ChatTarget {
+        .swarmBoard(nodePeerId: nodePeerId, swarmId: swarm.swarmId, label: swarm.label)
+    }
+
+    func openBoard() {
+        store.triggerSelectionHaptic()
+        store.selectChatTarget(boardTarget, switchToChatTab: true)
+    }
+
+    var canonicalRoster: AgentsRosterViewDTO? {
+        guard let roster = store.agentsRoster,
+              let key = roster.swarmKey,
+              key.swarmId == swarm.swarmId,
+              (!roster.rows.isEmpty || roster.totalCount > 0)
+        else {
+            return nil
         }
-        return nil
+        let rosterPeer: String = {
+            if let host = key.hostPeer, !host.isEmpty, host != "local" {
+                return host
+            }
+            return store.pulseSourcePeerId ?? store.effectiveActiveNodePeerId ?? "local"
+        }()
+        guard rosterPeer == nodePeerId else {
+            return nil
+        }
+        return roster
     }
 
     private var sidebarSwarm: SidebarSwarmNodeDTO? {
@@ -179,11 +201,7 @@ struct SwarmDetailView: View {
 
     private var openBoardCTA: some View {
         Button {
-            store.triggerSelectionHaptic()
-            store.selectChatTarget(
-                .swarmBoard(nodePeerId: nodePeerId, swarmId: swarm.swarmId, label: swarm.label),
-                switchToChatTab: true
-            )
+            openBoard()
         } label: {
             HStack {
                 Label("Open Swarm Board", systemImage: "number")

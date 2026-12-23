@@ -26,14 +26,16 @@ struct SwarmPulseView: View {
         return fallbackFilterMode
     }
 
+    private var fallbackNodePeerId: String? {
+        store.pulseSourcePeerId ?? store.effectiveActiveNodePeerId
+    }
+
     private var filteredSwarms: [PulseSwarmView] {
-        guard let filterId = selectedNodeFilterPeerId, !filterId.isEmpty else {
-            return store.pulse.swarms
-        }
-        return store.pulse.swarms.filter { swarm in
-            guard let nodePeer = swarm.nodePeerId, !nodePeer.isEmpty else { return true }
-            return nodePeer == filterId
-        }
+        Self.filterPulseSwarms(
+            store.pulse.swarms,
+            nodeFilterPeerId: selectedNodeFilterPeerId,
+            fallbackPeerId: fallbackNodePeerId
+        )
     }
 
     private var highlights: [PulseBoardHighlightView] {
@@ -355,7 +357,7 @@ struct SwarmPulseView: View {
                     }
                 }
             }
-        } else if tree.idleProjectsCount > 0 {
+        } else if !idleProjects.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                 Button {
                     store.triggerSelectionHaptic()
@@ -367,7 +369,7 @@ struct SwarmPulseView: View {
                         Image(systemName: tree.showIdleProjects ? "chevron.down" : "chevron.right")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(Theme.textMuted)
-                        Text("Idle Projects (\(tree.idleProjectsCount))")
+                        Text("Idle Projects (\(idleProjects.count))")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Theme.textMuted)
                         Spacer()
@@ -390,12 +392,21 @@ struct SwarmPulseView: View {
 
     private func canonicalProjectCard(_ project: SidebarProjectGroupDTO, isMutedIdle: Bool) -> some View {
         let isExpanded = !project.collapsed
-        let displayedSwarms: [SidebarSwarmNodeDTO] = {
-            if project.showIdleSwarms || isMutedIdle {
-                return project.activeSwarms + project.idleSwarms
-            }
-            return project.activeSwarms
-        }()
+        let filtered = Self.displayedSwarms(
+            for: project,
+            isMutedIdle: isMutedIdle,
+            nodeFilterPeerId: selectedNodeFilterPeerId,
+            fallbackPeerId: fallbackNodePeerId
+        )
+        let displayedSwarms = filtered.displayed
+        let filteredIdleSwarms = filtered.filteredIdle
+        let hasNodeFilter = selectedNodeFilterPeerId?.isEmpty == false
+        let headerActiveAgentCount = hasNodeFilter
+            ? filtered.filteredActive.reduce(0) { $0 + $1.activeMemberCount }
+            : project.activeAgentCount
+        let headerSwarmCount = hasNodeFilter
+            ? (filtered.filteredActive.count + filtered.filteredIdle.count)
+            : project.swarms.count
 
         return VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -429,18 +440,18 @@ struct SwarmPulseView: View {
 
                     Spacer(minLength: 6)
 
-                    if project.activeAgentCount > 0 {
+                    if headerActiveAgentCount > 0 {
                         HStack(spacing: 5) {
                             LiveStateDot(state: "working", size: 6.5)
-                            Text("\(project.activeAgentCount) active")
+                            Text("\(headerActiveAgentCount) active")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(Theme.textSecondary)
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
-                    } else if !project.swarms.isEmpty {
-                        Text("\(project.swarms.count) \(project.swarms.count == 1 ? "swarm" : "swarms")")
+                    } else if headerSwarmCount > 0 {
+                        Text("\(headerSwarmCount) \(headerSwarmCount == 1 ? "swarm" : "swarms")")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(Theme.textMuted)
                     }
@@ -464,7 +475,7 @@ struct SwarmPulseView: View {
                     }
                 }
 
-                if !project.idleSwarms.isEmpty && !isMutedIdle {
+                if !filteredIdleSwarms.isEmpty && !isMutedIdle {
                     HairlineDivider()
                     Button {
                         store.triggerSelectionHaptic()
@@ -478,7 +489,7 @@ struct SwarmPulseView: View {
                             Text(
                                 project.showIdleSwarms
                                     ? "Hide completed swarms"
-                                    : "\(project.idleSwarms.count) completed \(project.idleSwarms.count == 1 ? "swarm" : "swarms")"
+                                    : "\(filteredIdleSwarms.count) completed \(filteredIdleSwarms.count == 1 ? "swarm" : "swarms")"
                             )
                             .font(.caption.weight(.medium))
                             Spacer()
@@ -599,15 +610,29 @@ struct SwarmPulseView: View {
         .buttonStyle(.plain)
     }
 
-    private func pulseView(for swarm: SidebarSwarmNodeDTO) -> PulseSwarmView {
-        if let existing = store.pulse.swarms.first(where: { $0.swarmId == swarm.swarmId }) {
+    private static func normalizedPeerId(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty, raw != "local" else { return nil }
+        return raw
+    }
+
+    static func resolvePulseView(
+        for swarm: SidebarSwarmNodeDTO,
+        in store: CompanionStore
+    ) -> PulseSwarmView {
+        let fallbackPeer = store.pulseSourcePeerId ?? store.effectiveActiveNodePeerId
+        let targetPeer = normalizedPeerId(swarm.hostPeer) ?? fallbackPeer
+        if let existing = store.pulse.swarms.first(where: { candidate in
+            guard candidate.swarmId == swarm.swarmId else { return false }
+            let candidatePeer = normalizedPeerId(candidate.nodePeerId) ?? fallbackPeer
+            return candidatePeer == targetPeer
+        }) {
             return existing
         }
         return PulseSwarmView(
             swarmId: swarm.swarmId,
             label: swarm.title.isEmpty ? swarm.swarmId : swarm.title,
             projectSlug: swarm.project,
-            nodePeerId: swarm.hostPeer ?? store.effectiveActiveNodePeerId,
+            nodePeerId: targetPeer,
             coordinatorSessionId: swarm.visibleRows.first(where: { $0.depth == 0 })?.sessionId,
             status: swarm.isActive ? "working" : "idle",
             memberCount: swarm.totalMemberCount,
@@ -617,16 +642,97 @@ struct SwarmPulseView: View {
         )
     }
 
-    private func filterProjectsByNode(_ projects: [SidebarProjectGroupDTO]) -> [SidebarProjectGroupDTO] {
-        guard let filterId = selectedNodeFilterPeerId, !filterId.isEmpty else { return projects }
-        return projects.filter { project in
-            project.swarms.isEmpty || project.swarms.contains(where: { ($0.hostPeer ?? store.effectiveActiveNodePeerId) == filterId })
+    func pulseView(for swarm: SidebarSwarmNodeDTO) -> PulseSwarmView {
+        Self.resolvePulseView(for: swarm, in: store)
+    }
+
+    static func filterPulseSwarms(
+        _ swarms: [PulseSwarmView],
+        nodeFilterPeerId: String?,
+        fallbackPeerId: String?
+    ) -> [PulseSwarmView] {
+        guard let filterId = nodeFilterPeerId, !filterId.isEmpty else {
+            return swarms
+        }
+        return swarms.filter { swarm in
+            let resolvedPeer = normalizedPeerId(swarm.nodePeerId) ?? fallbackPeerId
+            guard let resolvedPeer, !resolvedPeer.isEmpty else { return false }
+            return resolvedPeer == filterId
         }
     }
 
+    static func filterProjects(
+        _ projects: [SidebarProjectGroupDTO],
+        nodeFilterPeerId: String?,
+        fallbackPeerId: String?,
+        nodeLabelForPeer: (String) -> String
+    ) -> [SidebarProjectGroupDTO] {
+        guard let filterId = nodeFilterPeerId, !filterId.isEmpty else { return projects }
+        return projects.filter { project in
+            let allSwarms = project.swarms.isEmpty
+                ? (project.activeSwarms + project.idleSwarms)
+                : project.swarms
+            if !allSwarms.isEmpty {
+                return allSwarms.contains(where: { (normalizedPeerId($0.hostPeer) ?? fallbackPeerId) == filterId })
+            }
+            if !project.sessions.isEmpty {
+                return project.sessions.contains(where: { (normalizedPeerId($0.hostPeer) ?? fallbackPeerId) == filterId })
+            }
+            if project.isRemoteOnly {
+                guard let hostLabel = project.hostLabel, !hostLabel.isEmpty else { return false }
+                let targetLabel = nodeLabelForPeer(filterId)
+                return hostLabel == filterId || hostLabel.caseInsensitiveCompare(targetLabel) == .orderedSame
+            }
+            return fallbackPeerId == filterId
+        }
+    }
+
+    static func filterSwarms(
+        _ swarms: [SidebarSwarmNodeDTO],
+        nodeFilterPeerId: String?,
+        fallbackPeerId: String?
+    ) -> [SidebarSwarmNodeDTO] {
+        guard let filterId = nodeFilterPeerId, !filterId.isEmpty else { return swarms }
+        return swarms.filter { (normalizedPeerId($0.hostPeer) ?? fallbackPeerId) == filterId }
+    }
+
+    static func displayedSwarms(
+        for project: SidebarProjectGroupDTO,
+        isMutedIdle: Bool,
+        nodeFilterPeerId: String?,
+        fallbackPeerId: String?
+    ) -> (displayed: [SidebarSwarmNodeDTO], filteredActive: [SidebarSwarmNodeDTO], filteredIdle: [SidebarSwarmNodeDTO]) {
+        let filteredActive = filterSwarms(
+            project.activeSwarms,
+            nodeFilterPeerId: nodeFilterPeerId,
+            fallbackPeerId: fallbackPeerId
+        )
+        let filteredIdle = filterSwarms(
+            project.idleSwarms,
+            nodeFilterPeerId: nodeFilterPeerId,
+            fallbackPeerId: fallbackPeerId
+        )
+        let displayed = (project.showIdleSwarms || isMutedIdle)
+            ? (filteredActive + filteredIdle)
+            : filteredActive
+        return (displayed: displayed, filteredActive: filteredActive, filteredIdle: filteredIdle)
+    }
+
+    private func filterProjectsByNode(_ projects: [SidebarProjectGroupDTO]) -> [SidebarProjectGroupDTO] {
+        Self.filterProjects(
+            projects,
+            nodeFilterPeerId: selectedNodeFilterPeerId,
+            fallbackPeerId: fallbackNodePeerId,
+            nodeLabelForPeer: { store.nodeLabel(for: $0) }
+        )
+    }
+
     private func filterSwarmsByNode(_ swarms: [SidebarSwarmNodeDTO]) -> [SidebarSwarmNodeDTO] {
-        guard let filterId = selectedNodeFilterPeerId, !filterId.isEmpty else { return swarms }
-        return swarms.filter { ($0.hostPeer ?? store.effectiveActiveNodePeerId) == filterId }
+        Self.filterSwarms(
+            swarms,
+            nodeFilterPeerId: selectedNodeFilterPeerId,
+            fallbackPeerId: fallbackNodePeerId
+        )
     }
 
     // MARK: Fallback Grouping by `projectSlug` from `store.pulse`
@@ -892,8 +998,12 @@ struct SwarmPulseView: View {
                         HairlineDivider()
                     }
                     Button {
-                        let matchingSwarm = store.pulse.swarms.first(where: { $0.swarmId == item.swarmId })
-                        let nodeId = matchingSwarm?.nodePeerId ?? store.effectiveActiveNodePeerId ?? "local"
+                        let preferredPeer = selectedNodeFilterPeerId ?? fallbackNodePeerId
+                        let matchingSwarm = store.pulse.swarms.first(where: {
+                            $0.swarmId == item.swarmId
+                                && (Self.normalizedPeerId($0.nodePeerId) ?? fallbackNodePeerId) == preferredPeer
+                        }) ?? store.pulse.swarms.first(where: { $0.swarmId == item.swarmId })
+                        let nodeId = Self.normalizedPeerId(matchingSwarm?.nodePeerId) ?? preferredPeer ?? "local"
                         store.selectChatTarget(
                             .swarmBoard(
                                 nodePeerId: nodeId,
