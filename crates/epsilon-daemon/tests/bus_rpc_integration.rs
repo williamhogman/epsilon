@@ -19,7 +19,6 @@ use epsilon_daemon::{
     DaemonConfig, DaemonServer, MAX_JOIN_CERT_TTL_MS, RpcClient, RpcClientError, error_codes,
 };
 use epsilon_proto::{RpcError, SignedJoinCert, SwarmId};
-use futures::future::try_join_all;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -142,14 +141,22 @@ async fn bus_id_creates_0600_key_idempotently_concurrently_without_secret_leakag
 
     // Fire 8 concurrent `bus.id` calls on a brand-new home_dir to verify serialization
     // prevents any TOCTOU key-overwrite race.
-    let futs = (0..8).map(|_| {
-        let sock = daemon.socket_path.clone();
-        async move {
-            let client = RpcClient::connect_unix(&sock).await?;
-            client.call("bus.id", json!({})).await
-        }
-    });
-    let results = try_join_all(futs).await.expect("concurrent bus.id calls");
+    let call = || async {
+        let client = RpcClient::connect_unix(&daemon.socket_path).await?;
+        client.call("bus.id", json!({})).await
+    };
+    let (a, b, c, d, e, f, g, h) = tokio::try_join!(
+        call(),
+        call(),
+        call(),
+        call(),
+        call(),
+        call(),
+        call(),
+        call()
+    )
+    .expect("concurrent bus.id calls");
+    let results = [a, b, c, d, e, f, g, h];
     assert_eq!(results.len(), 8);
 
     let first = &results[0];

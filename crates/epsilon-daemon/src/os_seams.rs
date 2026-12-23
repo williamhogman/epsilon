@@ -1117,6 +1117,21 @@ struct SpawnedBashChild {
     spilled_script: Option<SpilledScriptGuard>,
 }
 
+// The caller owns both shutdown phases. Cancellation must drop signalers synchronously
+// so no detached task can later target a recycled process group ID.
+async fn run_shutdown_batch<F: Future<Output = ()>>(jobs: impl Iterator<Item = F>) {
+    let mut pending: Vec<_> = jobs.map(Box::pin).collect();
+    std::future::poll_fn(move |cx| {
+        pending.retain_mut(|job| job.as_mut().poll(cx).is_pending());
+        if pending.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
 impl OsProcessRunner {
     pub fn new(
         log_dir: impl Into<PathBuf>,
@@ -1550,13 +1565,10 @@ impl OsProcessRunner {
             exit_waiters.push(bg.exited_rx.clone());
         }
         if !exit_waiters.is_empty() {
-            let _ = tokio::time::timeout(
-                reap_wait,
-                futures::future::join_all(exit_waiters.into_iter().map(|mut rx| async move {
-                    let _ = rx.wait_for(|done| *done).await;
-                })),
-            )
-            .await;
+            let waiters = exit_waiters.into_iter().map(|mut rx| async move {
+                let _ = rx.wait_for(|done| *done).await;
+            });
+            let _ = tokio::time::timeout(reap_wait, run_shutdown_batch(waiters)).await;
         }
 
         // Fallback sweep for any `active_pgids` whose owning task was dropped or did not complete
@@ -1571,11 +1583,11 @@ impl OsProcessRunner {
                 .collect()
         };
         if !remaining_pgids.is_empty() {
-            let futs = remaining_pgids
+            let signalers = remaining_pgids
                 .iter()
                 .copied()
                 .map(|pgid| terminate_process_group(pgid, grace_ms));
-            futures::future::join_all(futs).await;
+            run_shutdown_batch(signalers).await;
         }
 
         let finished_at = self.clock.now_ms();
