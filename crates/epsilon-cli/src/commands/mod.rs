@@ -71,6 +71,10 @@ pub enum CliError {
     #[error("{0}")]
     ReportedJson(String),
 
+    /// A headless prompt was explicitly cancelled before completing (`CLI-02`).
+    #[error("{0}")]
+    Cancelled(String),
+
     #[error("{0}")]
     Mesh(String),
 

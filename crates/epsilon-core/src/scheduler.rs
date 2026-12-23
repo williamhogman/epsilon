@@ -571,15 +571,34 @@ impl Scheduler {
             .collect()
     }
 
-    /// Cancel an existing schedule by ID.
-    pub fn cancel(&mut self, id: &ScheduleId) -> CoreResult<ScheduleInfo> {
+    /// Cancel an existing schedule by ID, returning `(updated_info, was_active)` where
+    /// `was_active` is `true` iff this call transitioned the schedule from active to inactive
+    /// (`SCHED-02`).
+    pub fn cancel_with_status(&mut self, id: &ScheduleId) -> CoreResult<(ScheduleInfo, bool)> {
         let entry = self
             .schedules
             .get_mut(id)
             .ok_or_else(|| CoreError::NotFound(format!("schedule '{id}'")))?;
+        let was_active = entry.info.active;
         entry.info.active = false;
         entry.info.next_fire_at_ms = None;
-        Ok(entry.info.clone())
+        Ok((entry.info.clone(), was_active))
+    }
+
+    /// Cancel an existing schedule by ID.
+    pub fn cancel(&mut self, id: &ScheduleId) -> CoreResult<ScheduleInfo> {
+        self.cancel_with_status(id).map(|(info, _)| info)
+    }
+
+    /// Roll back a single counted run when firing delivery failed because the target session
+    /// could not be loaded (`SCHED-01`).
+    pub fn rollback_undelivered_run(&mut self, id: &ScheduleId) -> bool {
+        if let Some(entry) = self.schedules.get_mut(id) {
+            entry.info.runs = entry.info.runs.saturating_sub(1);
+            true
+        } else {
+            false
+        }
     }
 
     /// Notify the scheduler that a message from `sender` arrived for `session_id`, cancelling any
@@ -1050,5 +1069,51 @@ mod tests {
         };
         let c3 = sched.notify_board_entry(&sid, &msg_entry);
         assert_eq!(c3, vec![s_sender.id]);
+    }
+
+    #[test]
+    fn sched01_and_sched02_cancel_status_and_undelivered_run_rollback() {
+        let clock = Arc::new(TestClock(AtomicU64::new(10_000)));
+        let rng = Arc::new(TestRng(AtomicU64::new(1)));
+        let mut sched = Scheduler::new(clock.clone(), rng);
+        let sid = SessionId::from("sess-1");
+
+        // Active schedule: first cancel transitions active -> inactive (was_active == true),
+        // second cancel reports already inactive (was_active == false).
+        let active_info = sched
+            .schedule_once(sid.clone(), 5_000, "active probe", None)
+            .expect("schedule active");
+        let (cancelled_info, was_active) = sched
+            .cancel_with_status(&active_info.id)
+            .expect("cancel active");
+        assert!(was_active);
+        assert!(!cancelled_info.active);
+        let (again_info, was_active_again) = sched
+            .cancel_with_status(&active_info.id)
+            .expect("cancel already inactive");
+        assert!(!was_active_again);
+        assert!(!again_info.active);
+
+        // Already-fired one-shot: cancel_with_status returns was_active == false.
+        let once_info = sched
+            .schedule_once(sid.clone(), 1_000, "once probe", None)
+            .expect("schedule once");
+        clock.0.store(12_000, Ordering::SeqCst);
+        let fired = sched.tick();
+        assert_eq!(fired.len(), 1);
+        assert_eq!(sched.get(&once_info.id).unwrap().runs, 1);
+        assert!(!sched.get(&once_info.id).unwrap().active);
+
+        let (post_fire_cancel, post_fire_was_active) = sched
+            .cancel_with_status(&once_info.id)
+            .expect("cancel already fired");
+        assert!(!post_fire_was_active);
+        assert!(!post_fire_cancel.active);
+
+        // Rolling back an undelivered run decrements `runs` without reactivating the schedule.
+        assert!(sched.rollback_undelivered_run(&once_info.id));
+        let rolled = sched.get(&once_info.id).unwrap();
+        assert_eq!(rolled.runs, 0);
+        assert!(!rolled.active);
     }
 }

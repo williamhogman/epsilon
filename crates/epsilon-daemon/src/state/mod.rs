@@ -298,6 +298,7 @@ pub(crate) enum PendingSessionWork {
     Prompt {
         text: String,
         mode: PromptMode,
+        prompt_id: Option<String>,
         expected_epoch: Option<u64>,
         done_tx: Option<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
     },
@@ -2055,6 +2056,22 @@ impl DaemonState {
         &self.events
     }
 
+    /// Return the current number of queued work items waiting in `session_id`'s driver inbox.
+    pub async fn session_pending_inbox_len(&self, session_id: &SessionId) -> usize {
+        let record = {
+            let guard = self.sessions.lock().await;
+            guard.get(session_id).cloned()
+        };
+        let Some(record) = record else {
+            return 0;
+        };
+        let dispatch = record
+            .dispatch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        dispatch.inbox.len()
+    }
+
     /// Return a cloned snapshot of the hot-reloadable provider & default-model runtime.
     pub fn provider_runtime_snapshot(&self) -> ProviderRuntimeState {
         self.provider_runtime
@@ -2222,24 +2239,55 @@ impl DaemonState {
                         self.emit_swarm_board_event(&swarm_id, ev_kind, summary, details)
                             .await;
                     }
-                    if let Ok(record) = self.ensure_session_loaded(session_id).await {
-                        let mut metadata = BTreeMap::new();
-                        metadata.insert("schedule_id".to_owned(), schedule_id.as_str().to_owned());
-                        metadata.insert("fired_at_ms".to_owned(), fired_at_ms.to_string());
-                        let notice = QueuedSystemNotice {
-                            kind: SystemNoticeKind::ScheduleTriggered,
-                            source: format!("schedule:{schedule_id}"),
-                            body: prompt.clone(),
-                            metadata,
-                        };
-                        self.enqueue_session_work(
-                            record,
-                            PendingSessionWork::Notice {
-                                notice,
-                                done_tx: None,
-                            },
-                            false,
-                        );
+                    match self.ensure_session_loaded(session_id).await {
+                        Ok(record) => {
+                            let mut metadata = BTreeMap::new();
+                            metadata
+                                .insert("schedule_id".to_owned(), schedule_id.as_str().to_owned());
+                            metadata.insert("fired_at_ms".to_owned(), fired_at_ms.to_string());
+                            let notice = QueuedSystemNotice {
+                                kind: SystemNoticeKind::ScheduleTriggered,
+                                source: format!("schedule:{schedule_id}"),
+                                body: prompt.clone(),
+                                metadata,
+                            };
+                            self.enqueue_session_work(
+                                record,
+                                PendingSessionWork::Notice {
+                                    notice,
+                                    done_tx: None,
+                                },
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                "failed to deliver scheduled trigger '{}' to session '{}': {err}",
+                                schedule_id, session_id
+                            );
+                            {
+                                let mut sched = self.scheduler.lock().await;
+                                if sched.rollback_undelivered_run(schedule_id) {
+                                    let path =
+                                        self.config.scheduler_path.to_string_lossy().into_owned();
+                                    if let Err(save_err) = sched.save(self.fs.as_ref(), &path).await
+                                    {
+                                        warn!(
+                                            "failed to persist scheduler state after undelivered run rollback: {save_err}"
+                                        );
+                                    }
+                                }
+                            }
+                            self.events.publish(
+                                EventScope::Session(session_id.clone()),
+                                DaemonEvent::TurnError {
+                                    session_id: session_id.clone(),
+                                    message: format!(
+                                        "failed to deliver schedule '{schedule_id}' to session '{session_id}': {err}"
+                                    ),
+                                },
+                            );
+                        }
                     }
                 }
                 SchedulerTrigger::SwarmStallCheck {

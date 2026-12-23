@@ -412,11 +412,12 @@ impl DaemonState {
                     PendingSessionWork::Prompt {
                         text,
                         mode: PromptMode::Steer,
+                        prompt_id,
                         expected_epoch,
                         done_tx,
                     } => {
                         if !draining && dispatch.in_turn && expected_epoch.is_none() {
-                            record.control().enqueue_steer(text);
+                            record.control().enqueue_steer_with_key(text, prompt_id);
                             if let Some(tx) = done_tx {
                                 dispatch.control_waiters.push(tx);
                             }
@@ -424,6 +425,7 @@ impl DaemonState {
                             dispatch.inbox.push_front(PendingSessionWork::Prompt {
                                 text,
                                 mode: PromptMode::Steer,
+                                prompt_id,
                                 expected_epoch,
                                 done_tx,
                             });
@@ -432,6 +434,7 @@ impl DaemonState {
                     PendingSessionWork::Prompt {
                         text,
                         mode,
+                        prompt_id,
                         expected_epoch,
                         done_tx,
                     } => {
@@ -441,6 +444,7 @@ impl DaemonState {
                         dispatch.inbox.push_back(PendingSessionWork::Prompt {
                             text,
                             mode,
+                            prompt_id,
                             expected_epoch,
                             done_tx,
                         });
@@ -607,6 +611,7 @@ impl DaemonState {
             };
 
             let mut agent = record.agent.lock().await;
+            agent.set_token_budget_hook(self.make_session_budget_hook(&record));
 
             {
                 let mut dispatch = record
@@ -800,12 +805,15 @@ impl DaemonState {
                     PendingSessionWork::Prompt {
                         text,
                         mode,
+                        prompt_id,
                         expected_epoch: _,
                         done_tx,
                     } => {
                         driver_guard.set_active_done_tx(done_tx);
                         let mut summary = TurnRunSummary::default();
-                        let initial = agent.submit_prompt_into(text, mode, &mut summary).await;
+                        let initial = agent
+                            .submit_prompt_with_key_into(text, mode, prompt_id, &mut summary)
+                            .await;
                         let (res, aborted_by_drain) = self
                             .finish_or_retry_transient_turn(&record, &mut agent, summary, initial)
                             .await;
@@ -978,15 +986,8 @@ impl DaemonState {
                 .map(|err| (err.to_string(), retry_aborted_by_drain));
             let mut control_turn_error: Option<(String, bool)> = None;
 
-            // Record turn 1's token usage IMMEDIATELY before entering the steer/follow-up drain
-            // loop so subsequent `check_session_project_budget` checks observe turn 1's spend AND
-            // turn 1's usage is never lost if a follow-up hits the budget cap or errors (`[D62]`).
-            if let Ok(ref summary) = primary_result
-                && summary.total_usage != TokenUsage::default()
-            {
-                self.record_session_project_usage(&record, summary.total_usage)
-                    .await;
-            }
+            // Per-turn token usage is persisted immediately inside `AgentLoop` via the attached
+            // `TokenBudgetHook` (`CAP-01`, `CAP-03`, `[D62]`) before returning to this loop.
 
             // Attribute caller A's own reply and end_entry_id (plus any in-loop steer/notice
             // drained inside `agent_loop.rs` after A completed) IMMEDIATELY BEFORE entering the
@@ -1076,10 +1077,6 @@ impl DaemonState {
                         .await;
                     match extra_res {
                         Ok(extra) => {
-                            if extra.total_usage != TokenUsage::default() {
-                                self.record_session_project_usage(&record, extra.total_usage)
-                                    .await;
-                            }
                             let ctrl_out = build_latest_turn_wait_outcome(
                                 agent.tree(),
                                 ctrl_start_head.as_ref(),
@@ -1582,6 +1579,10 @@ impl DaemonState {
                 backoff_ms,
                 err
             );
+            // Flush session events from the failed attempt BEFORE publishing `TurnRetryScheduled`
+            // so `clear_partial_draft: true` is strictly ordered after any partial `TurnTextDelta`
+            // frames emitted before the transient error (`CLI-01`).
+            self.flush_session_events(record).await;
             self.events.publish(
                 EventScope::Session(record.session_id.clone()),
                 DaemonEvent::TurnRetryScheduled {
@@ -1639,10 +1640,6 @@ impl DaemonState {
                 }
             }
             if let Err(budget_err) = self.check_session_project_budget(record).await {
-                if summary.total_usage != TokenUsage::default() {
-                    self.record_session_project_usage(record, summary.total_usage)
-                        .await;
-                }
                 self.record_session_unpersisted_usage(
                     &record.session_id,
                     summary.unpersisted_usage,
@@ -1658,13 +1655,7 @@ impl DaemonState {
         self.record_session_unpersisted_usage(&record.session_id, summary.unpersisted_usage);
         match result {
             Ok(()) => (Ok(summary), aborted_by_drain),
-            Err(err) => {
-                if summary.total_usage != TokenUsage::default() {
-                    self.record_session_project_usage(record, summary.total_usage)
-                        .await;
-                }
-                (Err(err), aborted_by_drain)
-            }
+            Err(err) => (Err(err), aborted_by_drain),
         }
     }
 

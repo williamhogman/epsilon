@@ -5,9 +5,14 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use epsilon_daemon::RpcClient;
-use epsilon_proto::{DaemonEvent, DirenvMode, EventScope, PromptMode, SessionId, StreamChannel};
+use epsilon_proto::{
+    DaemonEvent, DirenvMode, EntryKind, EventEnvelope, EventScope, PromptMode, SessionId,
+    SessionState, StreamChannel, SystemNoticeKind,
+};
 use epsilon_tui::{AppState, ConnectionTarget, SessionSnapshot, TuiTransport, run_tui};
 use epsilon_web::{WASM_MAGIC, WasmAssetSource, WebServer, WebServerConfig};
 use serde_json::{Value, json};
@@ -366,12 +371,15 @@ pub(super) async fn hydrate_tui_state<T: TuiTransport>(
         )
     };
 
-    if !created_fresh && (gemini_tools.any_set() || persistent) {
+    if !created_fresh && (gemini_tools.any_set() || persistent || direnv_mode.is_some()) {
         let mut tool_params = json!({ "session_id": chosen_session_id });
         if let Some(obj) = tool_params.as_object_mut() {
             gemini_tools.insert_enabled_into(obj, true);
             if persistent {
                 obj.insert("persistent_mode".to_owned(), json!(true));
+            }
+            if let Some(mode) = direnv_mode {
+                obj.insert("direnv_mode".to_owned(), json!(mode));
             }
         }
         let _ = transport.call("session.set_tools", tool_params).await?;
@@ -475,7 +483,11 @@ pub(super) async fn run_prompt_command(
     {
         Some(sid) => {
             let sid = SessionId::from(sid);
-            if args.model.is_some() || args.gemini_tools.any_set() || args.persistent {
+            if args.model.is_some()
+                || args.gemini_tools.any_set()
+                || args.persistent
+                || args.direnv.is_some()
+            {
                 let mut update_params = json!({ "session_id": sid });
                 if let Some(obj) = update_params.as_object_mut() {
                     if let Some(ref model) = args.model {
@@ -484,6 +496,9 @@ pub(super) async fn run_prompt_command(
                     args.gemini_tools.insert_enabled_into(obj, true);
                     if args.persistent {
                         obj.insert("persistent_mode".to_owned(), json!(true));
+                    }
+                    if let Some(mode) = args.direnv {
+                        obj.insert("direnv_mode".to_owned(), json!(mode));
                     }
                 }
                 client.call("session.set_model", update_params).await?;
@@ -536,6 +551,7 @@ pub(super) async fn run_prompt_command(
     let (_ack, mut event_rx) = client.subscribe(scope, None).await?;
 
     let mode: PromptMode = args.mode.into();
+    let prompt_id = generate_run_prompt_id();
     let prompt_fut = client.call(
         "session.prompt",
         json!({
@@ -543,19 +559,19 @@ pub(super) async fn run_prompt_command(
             "text": args.prompt,
             "mode": mode,
             "wait": true,
+            "prompt_id": prompt_id,
         }),
     );
     tokio::pin!(prompt_fut);
 
-    let mut printed_text = false;
-    let mut ends_with_newline = true;
+    let mut renderer = RunEventRenderer::new(args.json, prompt_id);
 
     let response = loop {
         tokio::select! {
             res = &mut prompt_fut => break res,
             maybe_env = event_rx.recv() => {
                 if let Some(env) = maybe_env {
-                    render_run_event(&env, args.json, &mut printed_text, &mut ends_with_newline);
+                    renderer.handle_event_stdio(&env);
                 }
             }
         }
@@ -563,56 +579,247 @@ pub(super) async fn run_prompt_command(
 
     // Drain any buffered events already queued before the prompt response frame arrived.
     while let Ok(env) = event_rx.try_recv() {
-        render_run_event(&env, args.json, &mut printed_text, &mut ends_with_newline);
+        renderer.handle_event_stdio(&env);
     }
 
     let result = response?;
+    let cancelled = result
+        .get("summary")
+        .and_then(|s| s.get("cancelled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let expected_turns = result
+        .get("summary")
+        .and_then(|s| s.get("model_turns"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let was_running = result
+        .get("was_running")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_mid_turn_steer = mode == PromptMode::Steer && was_running;
+
+    // The server's `events.subscribe` forwarder runs concurrently with the `session.prompt` RPC
+    // response writer on the same connection. Because the daemon flushes all session events into
+    // `EventHub` before resolving `session.prompt`, wait briefly for our final `TurnCompleted`
+    // frame if it is still in flight on the socket so committed turn output is never dropped.
+    if !cancelled && !renderer.drain_complete(expected_turns, is_mid_turn_steer) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !renderer.drain_complete(expected_turns, is_mid_turn_steer) {
+            match tokio::time::timeout_at(deadline, event_rx.recv()).await {
+                Ok(Some(env)) => renderer.handle_event_stdio(&env),
+                Ok(None) | Err(_) => break,
+            }
+        }
+        while let Ok(env) = event_rx.try_recv() {
+            renderer.handle_event_stdio(&env);
+        }
+    }
+
     if args.json {
         println!("{}", serde_json::to_string(&result)?);
-    } else if printed_text && !ends_with_newline {
+    } else if renderer.printed_text && !renderer.ends_with_newline {
         println!();
     }
     let _ = io::stdout().flush();
+
+    if cancelled {
+        let msg = "prompt cancelled".to_owned();
+        return Err(if args.json {
+            CliError::ReportedJson(msg)
+        } else {
+            CliError::Cancelled(msg)
+        });
+    }
     Ok(())
 }
 
-fn render_run_event(
-    env: &epsilon_proto::EventEnvelope,
+static NEXT_RUN_PROMPT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn generate_run_prompt_id() -> String {
+    let pid = std::process::id();
+    let seq = NEXT_RUN_PROMPT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("run-{pid}-{nanos}-{seq}")
+}
+
+/// Stateful event renderer for headless `epsilon run` (`CLI-01`, `CLI-02`, `CLI-04`).
+///
+/// - Tracks active prompt ownership via `SessionEntry.idempotency_key` on `UserMessage` entries
+///   so concurrent follow-up / steer callers never print another caller's turn output (`CLI-04`).
+/// - Buffers `TurnTextDelta` per attempt and flushes strictly on `TurnCompleted`, clearing the
+///   ephemeral draft on `TurnRetryScheduled { clear_partial_draft: true }`, `TurnStarted`,
+///   `TurnError`, or ownership handoff so discarded retry drafts never reach stdout (`CLI-01`).
+pub(super) struct RunEventRenderer {
     json_mode: bool,
-    printed_text: &mut bool,
-    ends_with_newline: &mut bool,
-) {
-    if json_mode {
-        if let Ok(line) = serde_json::to_string(env) {
-            println!("{line}");
-            let _ = io::stdout().flush();
+    prompt_id: String,
+    seen_my_prompt: bool,
+    active_is_mine: bool,
+    pending_draft: String,
+    pub(super) printed_text: bool,
+    pub(super) ends_with_newline: bool,
+    my_completed_turns: usize,
+    seen_idle_since_last_turn: bool,
+}
+
+impl RunEventRenderer {
+    pub(super) fn new(json_mode: bool, prompt_id: impl Into<String>) -> Self {
+        Self {
+            json_mode,
+            prompt_id: prompt_id.into(),
+            seen_my_prompt: false,
+            active_is_mine: false,
+            pending_draft: String::new(),
+            printed_text: false,
+            ends_with_newline: true,
+            my_completed_turns: 0,
+            seen_idle_since_last_turn: false,
         }
-        return;
     }
 
-    match &env.event {
-        DaemonEvent::TurnTextDelta { delta, .. } => {
-            print!("{delta}");
-            let _ = io::stdout().flush();
-            *printed_text = true;
-            *ends_with_newline = delta.ends_with('\n');
+    pub(super) fn drain_complete(&self, expected_turns: usize, is_mid_turn_steer: bool) -> bool {
+        if !self.seen_my_prompt {
+            return false;
         }
-        DaemonEvent::BashOutputChunk { channel, chunk, .. } => match channel {
-            StreamChannel::Stdout => {
-                print!("{chunk}");
-                let _ = io::stdout().flush();
-                *printed_text = true;
-                *ends_with_newline = chunk.ends_with('\n');
-            }
-            StreamChannel::Stderr => {
-                eprint!("{chunk}");
-                let _ = io::stderr().flush();
-            }
-        },
-        DaemonEvent::TurnError { message, .. } => {
-            eprintln!("turn error: {message}");
-            let _ = io::stderr().flush();
+        if !self.active_is_mine {
+            return true;
         }
-        _ => {}
+        if expected_turns == 0 {
+            return true;
+        }
+        if is_mid_turn_steer {
+            self.my_completed_turns >= 1
+                && self.seen_idle_since_last_turn
+                && self.pending_draft.is_empty()
+        } else {
+            self.my_completed_turns >= expected_turns && self.pending_draft.is_empty()
+        }
+    }
+
+    fn handle_event_stdio(&mut self, env: &EventEnvelope) {
+        let mut out = io::stdout().lock();
+        let mut err = io::stderr().lock();
+        self.handle_event(env, &mut out, &mut err);
+    }
+
+    pub(super) fn handle_event<WOut: Write, WErr: Write>(
+        &mut self,
+        env: &EventEnvelope,
+        out: &mut WOut,
+        err: &mut WErr,
+    ) {
+        if let DaemonEvent::SessionEntryAppended { entry, .. } = &env.event {
+            match &entry.kind {
+                EntryKind::UserMessage { .. } => {
+                    let is_mine = entry.idempotency_key.as_deref() == Some(self.prompt_id.as_str());
+                    if is_mine {
+                        self.seen_my_prompt = true;
+                        self.active_is_mine = true;
+                        self.pending_draft.clear();
+                        self.seen_idle_since_last_turn = false;
+                    } else {
+                        if self.active_is_mine {
+                            self.pending_draft.clear();
+                        }
+                        self.active_is_mine = false;
+                    }
+                }
+                EntryKind::SystemNotice {
+                    kind:
+                        SystemNoticeKind::ScheduleTriggered
+                        | SystemNoticeKind::SwarmMention
+                        | SystemNoticeKind::StallCheck
+                        | SystemNoticeKind::TaskCompleted
+                        | SystemNoticeKind::DrainResumed,
+                    ..
+                } => {
+                    if self.active_is_mine {
+                        self.pending_draft.clear();
+                    }
+                    self.active_is_mine = false;
+                }
+                _ => {}
+            }
+        }
+
+        if !self.active_is_mine {
+            return;
+        }
+
+        if self.json_mode {
+            match &env.event {
+                DaemonEvent::TurnStarted { .. } => {
+                    self.seen_idle_since_last_turn = false;
+                }
+                DaemonEvent::TurnCompleted { .. } => {
+                    self.my_completed_turns += 1;
+                }
+                DaemonEvent::SessionStateChanged {
+                    state: SessionState::Idle,
+                    ..
+                } if self.my_completed_turns > 0 => {
+                    self.seen_idle_since_last_turn = true;
+                }
+                _ => {}
+            }
+            if let Ok(line) = serde_json::to_string(env) {
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+            }
+            return;
+        }
+
+        match &env.event {
+            DaemonEvent::TurnStarted { .. } => {
+                self.pending_draft.clear();
+                self.seen_idle_since_last_turn = false;
+            }
+            DaemonEvent::TurnTextDelta { delta, .. } => {
+                self.pending_draft.push_str(delta);
+            }
+            DaemonEvent::TurnRetryScheduled {
+                clear_partial_draft: true,
+                ..
+            } => {
+                self.pending_draft.clear();
+            }
+            DaemonEvent::TurnCompleted { .. } => {
+                self.my_completed_turns += 1;
+                if !self.pending_draft.is_empty() {
+                    let _ = out.write_all(self.pending_draft.as_bytes());
+                    let _ = out.flush();
+                    self.printed_text = true;
+                    self.ends_with_newline = self.pending_draft.ends_with('\n');
+                    self.pending_draft.clear();
+                }
+            }
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            } if self.my_completed_turns > 0 => {
+                self.seen_idle_since_last_turn = true;
+            }
+            DaemonEvent::BashOutputChunk { channel, chunk, .. } => match channel {
+                StreamChannel::Stdout => {
+                    let _ = out.write_all(chunk.as_bytes());
+                    let _ = out.flush();
+                    self.printed_text = true;
+                    self.ends_with_newline = chunk.ends_with('\n');
+                }
+                StreamChannel::Stderr => {
+                    let _ = err.write_all(chunk.as_bytes());
+                    let _ = err.flush();
+                }
+            },
+            DaemonEvent::TurnError { message, .. } => {
+                self.pending_draft.clear();
+                let _ = writeln!(err, "turn error: {message}");
+                let _ = err.flush();
+            }
+            _ => {}
+        }
     }
 }

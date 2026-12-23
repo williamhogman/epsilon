@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
+use async_trait::async_trait;
 use epsilon_proto::{
     AssistantPart, AttachmentMode, BashArgs, CoreTool, DaemonEvent, DirenvMode,
     DrainInterruptPhase, EntryId, EntryKind, ImageAttachment, ModelConfig, PromptMode, ScopeId,
@@ -54,6 +55,20 @@ pub(crate) fn soft_budget_warning_threshold(max_turn_iterations: usize) -> Optio
         return None;
     }
     Some((max_turn_iterations / 5) * 4 + ((max_turn_iterations % 5) * 4) / 5)
+}
+
+/// Optional async project token budget enforcement and usage accounting hook attached to
+/// [`AgentLoop`] so multi-turn loops and model-backed compactions enforce caps before every
+/// model request and persist usage immediately after each completed model call (`[D62]`, `PR-08`).
+#[async_trait]
+pub trait TokenBudgetHook: Send + Sync {
+    /// Verify a new model request may start; must fail closed (`Err`) when the cap is exhausted
+    /// or prior token usage accounting failed to persist.
+    async fn check_budget(&self) -> CoreResult<()>;
+
+    /// Persist token usage emitted by a completed model request; must surface accounting failures
+    /// (`Err`) so callers never continue silently on stale totals.
+    async fn record_usage(&self, usage: TokenUsage) -> CoreResult<()>;
 }
 
 /// Shared deterministic seam dependencies injected into `AgentLoop`.
@@ -149,7 +164,11 @@ pub struct QueuedSystemNotice {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QueuedInput {
-    User { text: String, mode: PromptMode },
+    User {
+        text: String,
+        mode: PromptMode,
+        idempotency_key: Option<String>,
+    },
     Notice(QueuedSystemNotice),
 }
 
@@ -247,17 +266,33 @@ impl AgentControlHandle {
 
     /// Enqueue an urgent `steer` message (`PR-10`).
     pub fn enqueue_steer(&self, text: impl Into<String>) {
+        self.enqueue_steer_with_key(text, None);
+    }
+
+    /// Enqueue an urgent `steer` message carrying an optional correlation `idempotency_key` (`PR-10`).
+    pub fn enqueue_steer_with_key(&self, text: impl Into<String>, idempotency_key: Option<String>) {
         self.lock().steer_queue.push_back(QueuedInput::User {
             text: text.into(),
             mode: PromptMode::Steer,
+            idempotency_key,
         });
     }
 
     /// Enqueue a `follow_up` message that waits for `SessionState::Idle` (`PR-10`).
     pub fn enqueue_follow_up(&self, text: impl Into<String>) {
+        self.enqueue_follow_up_with_key(text, None);
+    }
+
+    /// Enqueue a `follow_up` message carrying an optional correlation `idempotency_key` (`PR-10`).
+    pub fn enqueue_follow_up_with_key(
+        &self,
+        text: impl Into<String>,
+        idempotency_key: Option<String>,
+    ) {
         self.lock().follow_up_queue.push_back(QueuedInput::User {
             text: text.into(),
             mode: PromptMode::FollowUp,
+            idempotency_key,
         });
     }
 
@@ -436,6 +471,7 @@ pub struct AgentLoop {
     quarantined_tail: Option<String>,
     active_writer_lease: Option<ActiveWriterLease>,
     seen_direnv_notices: BTreeSet<String>,
+    token_budget_hook: Option<Arc<dyn TokenBudgetHook>>,
 }
 
 impl AgentLoop {
@@ -481,6 +517,7 @@ impl AgentLoop {
             quarantined_tail: None,
             active_writer_lease: None,
             seen_direnv_notices: BTreeSet::new(),
+            token_budget_hook: None,
         };
 
         agent
@@ -564,6 +601,7 @@ impl AgentLoop {
             quarantined_tail: report.quarantined_tail,
             active_writer_lease: None,
             seen_direnv_notices: BTreeSet::new(),
+            token_budget_hook: None,
         };
 
         // Deterministic crash repair: close any trailing unmatched FunctionCall/ToolCall
@@ -586,6 +624,32 @@ impl AgentLoop {
     /// Attach an event sink to observe all `DaemonEvent` emissions in exact deterministic order.
     pub fn set_event_sink(&mut self, tx: Option<UnboundedSender<DaemonEvent>>) {
         self.event_tx = tx;
+    }
+
+    /// Attach or clear an optional async project token budget enforcement & usage accounting hook.
+    pub fn set_token_budget_hook(&mut self, hook: Option<Arc<dyn TokenBudgetHook>>) {
+        self.token_budget_hook = hook;
+    }
+
+    /// Clone the currently attached token budget hook, if any.
+    pub fn token_budget_hook(&self) -> Option<Arc<dyn TokenBudgetHook>> {
+        self.token_budget_hook.clone()
+    }
+
+    async fn check_token_budget(&self) -> CoreResult<()> {
+        if let Some(ref hook) = self.token_budget_hook {
+            hook.check_budget().await?;
+        }
+        Ok(())
+    }
+
+    async fn record_token_budget_usage(&self, usage: TokenUsage) -> CoreResult<()> {
+        if usage != TokenUsage::default()
+            && let Some(ref hook) = self.token_budget_hook
+        {
+            hook.record_usage(usage).await?;
+        }
+        Ok(())
     }
 
     /// Bind an explicit workspace filesystem seam (such as `RemoteWorkspaceFs` for `RemoteExec`
@@ -755,6 +819,25 @@ impl AgentLoop {
         Ok(entry)
     }
 
+    /// Validate whether `mode` is permitted on this session (reflector sessions stay `off`).
+    pub fn validate_direnv_mode(&self, mode: DirenvMode) -> CoreResult<()> {
+        let is_reflector =
+            self.config.is_reflector || self.tree.root_meta().is_some_and(|meta| meta.is_reflector);
+        if is_reflector && mode != DirenvMode::Off {
+            return Err(CoreError::InvalidState(
+                "reflector sessions must keep direnv_mode=off".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Update the effective `direnv` mode override for subsequent `bash` calls on this session.
+    pub fn set_direnv_mode(&mut self, mode: DirenvMode) -> CoreResult<()> {
+        self.validate_direnv_mode(mode)?;
+        self.config.direnv_mode = Some(mode);
+        Ok(())
+    }
+
     /// Switch the active branch pointer (`/tree`) without mutating prior history (`PR-02`).
     ///
     /// Optionally appends a `BranchSummary` entry documenting the abandoned head.
@@ -893,6 +976,8 @@ impl AgentLoop {
                 return Err(CoreError::InvalidState("compaction cancelled".to_owned()));
             }
 
+            self.check_token_budget().await?;
+
             let mut req = self.project_model_request()?;
             req.tools = Vec::new();
             let focus_clause = match focus.map(str::trim).filter(|s| !s.is_empty()) {
@@ -931,6 +1016,7 @@ impl AgentLoop {
             };
 
             let mut summary = String::new();
+            let mut usage: Option<TokenUsage> = None;
             loop {
                 let next_item = {
                     let next_fut = stream.next().fuse();
@@ -943,6 +1029,9 @@ impl AgentLoop {
                 };
                 let Some(item_opt) = next_item else {
                     drop(stream);
+                    if let Some(u) = usage {
+                        let _ = self.record_token_budget_usage(u).await;
+                    }
                     let reason = self.control.take_cancel().flatten();
                     let _ = self.cancel(reason).await?;
                     return Err(CoreError::InvalidState("compaction cancelled".to_owned()));
@@ -952,17 +1041,42 @@ impl AgentLoop {
                 };
                 if let Some(reason) = self.control.take_cancel() {
                     drop(stream);
+                    if let Some(u) = usage {
+                        let _ = self.record_token_budget_usage(u).await;
+                    }
                     let _ = self.cancel(reason).await?;
                     return Err(CoreError::InvalidState("compaction cancelled".to_owned()));
                 }
-                match item? {
+                let event = match item {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        if let Some(u) = usage {
+                            let _ = self.record_token_budget_usage(u).await;
+                        }
+                        return Err(err);
+                    }
+                };
+                match event {
                     ModelStreamEvent::TextDelta { text, .. } => summary.push_str(&text),
-                    ModelStreamEvent::Done { .. } => break,
+                    ModelStreamEvent::Usage(u) => {
+                        usage = Some(u);
+                    }
+                    ModelStreamEvent::Done {
+                        usage: done_usage, ..
+                    } => {
+                        if done_usage.is_some() {
+                            usage = done_usage;
+                        }
+                        break;
+                    }
                     ModelStreamEvent::ThoughtDelta { .. }
                     | ModelStreamEvent::ToolCall(_)
-                    | ModelStreamEvent::Usage(_)
                     | ModelStreamEvent::StreamProgress { .. } => {}
                 }
+            }
+
+            if let Some(u) = usage {
+                self.record_token_budget_usage(u).await?;
             }
 
             if summary.trim().is_empty() {
@@ -1003,10 +1117,26 @@ impl AgentLoop {
         mode: PromptMode,
         summary: &mut TurnRunSummary,
     ) -> CoreResult<()> {
-        self.append_entry(EntryKind::UserMessage {
-            text: text.into(),
-            mode,
-        })
+        self.submit_prompt_with_key_into(text, mode, None, summary)
+            .await
+    }
+
+    /// Submit a user prompt with an optional `idempotency_key` stamped onto the `UserMessage`
+    /// entry so concurrent headless CLI callers can correlate their own turn events (`CLI-04`).
+    pub async fn submit_prompt_with_key_into(
+        &mut self,
+        text: impl Into<String>,
+        mode: PromptMode,
+        idempotency_key: Option<String>,
+        summary: &mut TurnRunSummary,
+    ) -> CoreResult<()> {
+        self.append_entry_with_key(
+            EntryKind::UserMessage {
+                text: text.into(),
+                mode,
+            },
+            idempotency_key,
+        )
         .await?;
         self.run_pending_into(summary).await
     }
@@ -1072,6 +1202,10 @@ impl AgentLoop {
                     "exceeded max_turn_iterations ({max_turns})"
                 )));
             }
+
+            // Enforce project token budget before EVERY model request inside multi-turn loops
+            // (`CAP-01`, `CAP-03`, `[D62]`).
+            self.check_token_budget().await?;
 
             if !budget_warning_emitted
                 && let Some(threshold) = soft_warning_at
@@ -1152,6 +1286,9 @@ impl AgentLoop {
                     // while accounting any already-observed cumulative usage (`[D62]`, `[D79]`).
                     drop(stream);
                     record_unpersisted_stream_usage(summary, usage);
+                    if let Some(u) = usage {
+                        let _ = self.record_token_budget_usage(u).await;
+                    }
                     let (reason, is_drain) = self
                         .control
                         .take_cancel_with_kind()
@@ -1183,6 +1320,9 @@ impl AgentLoop {
                     };
                     drop(stream);
                     record_unpersisted_stream_usage(summary, observed);
+                    if let Some(u) = observed {
+                        let _ = self.record_token_budget_usage(u).await;
+                    }
                     if is_drain {
                         let phase = self.classify_pre_tool_drain_phase();
                         self.cancel_for_drain_without_entry().await;
@@ -1204,6 +1344,9 @@ impl AgentLoop {
                     Ok(ev) => ev,
                     Err(err) => {
                         record_unpersisted_stream_usage(summary, usage);
+                        if let Some(u) = usage {
+                            let _ = self.record_token_budget_usage(u).await;
+                        }
                         return Err(err);
                     }
                 };
@@ -1275,7 +1418,8 @@ impl AgentLoop {
             // Persist canonical AssistantTurn unless a mid-stream steer aborted it before any
             // non-empty Text or ToolCall part was received (preventing empty or thought-only
             // partial turns from corrupting the JSONL session tree).
-            if has_visible_output || !steered_mid_stream {
+            let persisted_assistant_turn = has_visible_output || !steered_mid_stream;
+            if persisted_assistant_turn {
                 let turn_entry = match self
                     .append_entry(EntryKind::AssistantTurn {
                         parts,
@@ -1290,6 +1434,7 @@ impl AgentLoop {
                             summary.unpersisted_usage = summary
                                 .unpersisted_usage
                                 .saturating_add(normalize_attempt_usage_total(u));
+                            let _ = self.record_token_budget_usage(u).await;
                         }
                         return Err(err);
                     }
@@ -1303,6 +1448,12 @@ impl AgentLoop {
                 summary.unpersisted_usage = summary
                     .unpersisted_usage
                     .saturating_add(normalize_attempt_usage_total(u));
+            }
+
+            // Persist model turn token usage immediately so multi-turn loops enforce project caps
+            // before the next model request and surface accounting failures (`CAP-01`, `CAP-03`).
+            if let Some(u) = usage {
+                self.record_token_budget_usage(u).await?;
             }
 
             // 2. Tool execution phase (if any tool calls were emitted).
@@ -1402,19 +1553,38 @@ impl AgentLoop {
 
             // 3. No tool calls in this turn. Check steer queue first (urgent), else settle to Idle
             // and drain follow-up queue in FIFO order (PR-10).
-            let steers = self.control.drain_steer();
-            if !steers.is_empty() {
-                for item in steers {
-                    self.append_queued_input(item).await?;
+            //
+            // If this turn already persisted its final non-tool `AssistantTurn` and the project
+            // token budget is now exhausted, leave any newly queued steer/follow-up untouched in
+            // `self.control` so the daemon driver's post-turn drain loop rejects the control input
+            // fail-closed without clobbering this completed turn's outcome (`CAP-01`,
+            // `EPS-TRIAGE-007`).
+            if self.control.has_pending_steer() {
+                if persisted_assistant_turn && self.check_token_budget().await.is_err() {
+                    self.transition_state(SessionState::Idle);
+                    summary.final_state = self.state;
+                    return Ok(());
                 }
-                continue;
+                let steers = self.control.drain_steer();
+                if !steers.is_empty() {
+                    for item in steers {
+                        self.append_queued_input(item).await?;
+                    }
+                    continue;
+                }
             }
 
             self.transition_state(SessionState::Idle);
 
-            if let Some(follow_up) = self.control.pop_follow_up() {
-                self.append_queued_input(follow_up).await?;
-                continue;
+            if self.control.has_pending_follow_up() {
+                if persisted_assistant_turn && self.check_token_budget().await.is_err() {
+                    summary.final_state = self.state;
+                    return Ok(());
+                }
+                if let Some(follow_up) = self.control.pop_follow_up() {
+                    self.append_queued_input(follow_up).await?;
+                    continue;
+                }
             }
 
             summary.final_state = self.state;
@@ -1908,8 +2078,12 @@ impl AgentLoop {
 
     async fn append_queued_input(&mut self, item: QueuedInput) -> CoreResult<SessionEntry> {
         match item {
-            QueuedInput::User { text, mode } => {
-                self.append_entry(EntryKind::UserMessage { text, mode })
+            QueuedInput::User {
+                text,
+                mode,
+                idempotency_key,
+            } => {
+                self.append_entry_with_key(EntryKind::UserMessage { text, mode }, idempotency_key)
                     .await
             }
             QueuedInput::Notice(notice) => {
@@ -1953,10 +2127,19 @@ impl AgentLoop {
     }
 
     async fn append_entry(&mut self, kind: EntryKind) -> CoreResult<SessionEntry> {
+        self.append_entry_with_key(kind, None).await
+    }
+
+    async fn append_entry_with_key(
+        &mut self,
+        kind: EntryKind,
+        idempotency_key: Option<String>,
+    ) -> CoreResult<SessionEntry> {
         let id = EntryId::from(self.deps.rng.next_id("ent"));
         let parent_id = self.tree.head_id().cloned();
         let ts_ms = self.deps.clock.now_ms();
-        self.append_entry_with_id(id, parent_id, ts_ms, kind).await
+        self.append_entry_with_id_and_key(id, parent_id, ts_ms, kind, idempotency_key)
+            .await
     }
 
     /// Append a `UserMessage` entry carrying a deterministic `idempotency_key` (`#7 §4.2`, `F2-C8`).
@@ -2092,13 +2275,25 @@ impl AgentLoop {
         ts_ms: u64,
         kind: EntryKind,
     ) -> CoreResult<SessionEntry> {
+        self.append_entry_with_id_and_key(id, parent_id, ts_ms, kind, None)
+            .await
+    }
+
+    async fn append_entry_with_id_and_key(
+        &mut self,
+        id: EntryId,
+        parent_id: Option<EntryId>,
+        ts_ms: u64,
+        kind: EntryKind,
+        idempotency_key: Option<String>,
+    ) -> CoreResult<SessionEntry> {
         self.check_attached_lease_state().await?;
         let entry = SessionEntry {
             id,
             parent_id,
             ts_ms,
             kind,
-            idempotency_key: None,
+            idempotency_key,
         };
         // Validate against the tree before writing, then persist to disk, and only commit
         // in-memory state after persistence succeeds so head_id never desyncs from disk.

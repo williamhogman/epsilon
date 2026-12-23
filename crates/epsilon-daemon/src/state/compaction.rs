@@ -100,6 +100,7 @@ impl DaemonState {
             ));
         }
         reloaded.set_event_sink(Some(record.event_tx.clone()));
+        reloaded.set_token_budget_hook(agent.token_budget_hook());
         {
             let _dispatch = record
                 .dispatch
