@@ -35,6 +35,7 @@ pub const MAX_OWNER_CONTEXT_MD_BYTES: usize = 2 * 1024;
 /// Built-in skill names that untrusted repo-local `.epsilon/skills` must never shadow (`PR-08`).
 pub const RESERVED_BUILTIN_SKILL_NAMES: &[&str] = &[
     "chief-of-staff",
+    "contrastive-probe",
     "project-cos",
     "self-reflect",
     "self-upgrade",
@@ -70,6 +71,11 @@ const BUILTIN_CHIEF_OF_STAFF_RAW: &str = include_str!("../../../skills/chief-of-
 /// `skills/project-cos/SKILL.md` (`[D83]`, ADR 0006, ADR 0021).
 const BUILTIN_PROJECT_COS_RAW: &str = include_str!("../../../skills/project-cos/SKILL.md");
 
+/// Opt-in grounded contrastive evaluation skill embedded directly from
+/// `skills/contrastive-probe/SKILL.md` (`[D4]`, `[D80]`, `PR-01`, `PR-08`).
+const BUILTIN_CONTRASTIVE_PROBE_RAW: &str =
+    include_str!("../../../skills/contrastive-probe/SKILL.md");
+
 const BUILTIN_SELF_REFLECT_PROMPT: &str = "You are the self-reflection auditor for epsilon (`builtin:self-reflect`).\n\
 \n\
 ## Operating Rules\n\
@@ -97,12 +103,17 @@ fn strip_leading_yaml_frontmatter(raw: &'static str) -> &'static str {
     trimmed.trim()
 }
 
-static BUILTIN_SKILLS: LazyLock<[BuiltinSkill; 3]> = LazyLock::new(|| {
+static BUILTIN_SKILLS: LazyLock<[BuiltinSkill; 4]> = LazyLock::new(|| {
     [
         BuiltinSkill {
             name: "chief-of-staff",
             description: "Personal Chief of Staff meta-agent that inspects cross-project and cross-node state, synthesizes concise briefings, ideates before dispatching work, and coordinates with swarm coordinators using honest delegated provenance.",
             prompt_text: strip_leading_yaml_frontmatter(BUILTIN_CHIEF_OF_STAFF_RAW),
+        },
+        BuiltinSkill {
+            name: "contrastive-probe",
+            description: "Opt-in grounded contrastive evaluation workflow comparing baseline and source-isolated candidate arms against offline primary probes and mandatory regression controls.",
+            prompt_text: strip_leading_yaml_frontmatter(BUILTIN_CONTRASTIVE_PROBE_RAW),
         },
         BuiltinSkill {
             name: "project-cos",
@@ -1639,5 +1650,25 @@ mod tests {
                 .expect("present");
             assert_eq!(loaded, "Timezone: Europe/Stockholm");
         });
+    }
+
+    #[test]
+    fn builtin_contrastive_probe_embeds_real_skill_md_and_is_reserved() {
+        let skill = get_builtin_skill("contrastive-probe").expect("builtin contrastive-probe");
+        assert!(
+            !skill.prompt_text.starts_with("---"),
+            "YAML frontmatter must be stripped from runtime prompt"
+        );
+        assert!(skill.prompt_text.contains("# Grounded Contrastive Probe"));
+        assert!(skill.prompt_text.contains("epsilon telemetry contrast"));
+        assert!(skill.prompt_text.contains("epsilon swarm add"));
+        assert!(skill.prompt_text.contains("--workspace inherit"));
+        assert!(skill.prompt_text.contains("--no-start"));
+        assert!(skill.prompt_text.contains("--kind handoff"));
+        assert!(!skill.prompt_text.contains("--workspace isolated"));
+        assert!(!skill.prompt_text.contains("--kind review"));
+        assert!(!skill.prompt_text.contains("$(epsilon"));
+        assert!(skill.prompt_text.len() <= MAX_SKILL_BODY_BYTES);
+        assert!(RESERVED_BUILTIN_SKILL_NAMES.contains(&"contrastive-probe"));
     }
 }

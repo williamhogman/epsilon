@@ -10,6 +10,7 @@ pub mod bubble;
 pub mod bus;
 pub mod circuit_breaker;
 pub mod compute;
+pub mod contrast;
 pub mod discovery;
 pub mod dispatch;
 pub mod error;
@@ -84,6 +85,12 @@ pub use compute::{
     validate_sandbox_env_key, validate_sandbox_handle, validate_sandbox_id,
     validate_sandbox_inventory, validate_sandbox_slug, validate_sandbox_spec,
     validate_sandbox_workdir, validate_sandbox_workspace_path, validate_vm_spec,
+};
+pub use contrast::{
+    ArmEvidence, ArmScoreSummary, CONTRAST_TRIAL_SCHEMA_VERSION, CandidateAssessment, CaseOutcome,
+    CaseResult, ContrastBudgets, ContrastDecision, ContrastReport, ContrastTrial, ControlSpec,
+    EvidenceKind, KeepBaseReason, MAX_CONTRAST_ID_LEN, RejectionReason, evaluate_contrast,
+    format_contrast_review_markdown, is_safe_contrast_id,
 };
 pub use discovery::{
     AgentsDoc, BuiltinSkill, DEFAULT_MAX_MEMORY_MD_BYTES, DiscoveryBundle, DiscoveryConfig,

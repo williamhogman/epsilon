@@ -3916,3 +3916,246 @@ fn parses_epsilon_coord_subcommands() {
         }))
     ));
 }
+
+#[test]
+fn telemetry_contrast_cli_parses_rejects_remote_and_evaluates_offline() {
+    use epsilon_core::contrast::{ContrastDecision, ContrastReport, KeepBaseReason};
+    use std::io::Cursor;
+
+    // 1. CLI parsing for file path, stdin `-`, `--json`, `--markdown`, `--strict-exit`.
+    let parsed_md = parse_cli_from([
+        "epsilon",
+        "telemetry",
+        "contrast",
+        "trial.json",
+        "--markdown",
+        "--strict-exit",
+    ])
+    .expect("parse telemetry contrast --markdown --strict-exit");
+    match &parsed_md.command {
+        Some(Commands::Telemetry(crate::telemetry::TelemetryArgs {
+            json,
+            command: crate::telemetry::TelemetryCommands::Contrast(c),
+        })) => {
+            assert!(!json);
+            assert_eq!(c.file, "trial.json");
+            assert!(c.markdown);
+            assert!(c.strict_exit);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let parsed_json_stdin = parse_cli_from(["epsilon", "telemetry", "contrast", "-", "--json"])
+        .expect("parse telemetry contrast - --json");
+    match &parsed_json_stdin.command {
+        Some(Commands::Telemetry(crate::telemetry::TelemetryArgs {
+            json,
+            command: crate::telemetry::TelemetryCommands::Contrast(c),
+        })) => {
+            assert!(*json);
+            assert_eq!(c.file, "-");
+            assert!(!c.markdown);
+            assert!(!c.strict_exit);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 2. Fail-closed remote rejection (`--node` and `--ssh`) before any daemon connect.
+    let ep = DaemonEndpoints::resolve_from(
+        Some(Path::new("/tmp/epsilon-contrast-test-home")),
+        None,
+        None,
+        None,
+    );
+    let ssh_cli = parse_cli_from([
+        "epsilon",
+        "--ssh",
+        "vm.example.com",
+        "telemetry",
+        "contrast",
+        "trial.json",
+    ])
+    .expect("parse with --ssh");
+    let ssh_transport =
+        DaemonTransport::resolve_from(&ssh_cli, None, ep.clone(), true).expect("resolve --ssh");
+    assert!(ssh_transport.require_local("telemetry contrast").is_err());
+
+    let node_cli = parse_cli_from([
+        "epsilon",
+        "--node",
+        "remote-node",
+        "telemetry",
+        "contrast",
+        "trial.json",
+    ])
+    .expect("parse with --node");
+    let node_failed = DaemonTransport::resolve_from(&node_cli, None, ep, true)
+        .and_then(|t| t.require_local("telemetry contrast"))
+        .is_err();
+    assert!(node_failed);
+
+    // 3. Offline evaluation of the checked-in adversarial example (`KeepBase(AllCandidatesRejected)`).
+    let example_json = include_str!("../../../../examples/contrast-trial-overlap-adversarial.json");
+    let (json_out, exit_err) = crate::telemetry::evaluate_contrast_reader(
+        Cursor::new(example_json.as_bytes()),
+        true,
+        false,
+        false,
+    )
+    .expect("evaluate example JSON");
+    assert!(
+        exit_err.is_none(),
+        "KeepBase without --strict-exit must return exit 0"
+    );
+    let report: ContrastReport = serde_json::from_str(&json_out).expect("parse ContrastReport");
+    assert_eq!(
+        report.decision,
+        ContrastDecision::KeepBase {
+            reason: KeepBaseReason::AllCandidatesRejected
+        }
+    );
+    assert_eq!(report.candidates.len(), 2);
+    assert!(!report.candidates[0].eligible);
+    assert!(!report.candidates[1].eligible);
+
+    // 4. `--markdown` + `--strict-exit` returns rendered Markdown AND exit code 1 on KeepBase.
+    let (md_out, strict_err) = crate::telemetry::evaluate_contrast_reader(
+        Cursor::new(example_json.as_bytes()),
+        false,
+        true,
+        true,
+    )
+    .expect("evaluate example markdown strict");
+    assert!(md_out.contains("`KEEP_BASE`"));
+    assert!(md_out.contains("candidate-merged"));
+    assert!(md_out.contains("late_steer_success"));
+    assert!(md_out.contains("confounded_baseline"));
+    assert!(md_out.contains("confounded_source"));
+    assert_eq!(strict_err.expect("strict KeepBase error").exit_code(), 1);
+
+    // 5. Human summary mode renders cleanly.
+    let (human_out, human_err) = crate::telemetry::evaluate_contrast_reader(
+        Cursor::new(example_json.as_bytes()),
+        false,
+        false,
+        false,
+    )
+    .expect("evaluate example human summary");
+    assert!(human_err.is_none());
+    assert!(human_out.contains("decision=keep_base reason=all_candidates_rejected"));
+    assert!(human_out.contains("reject: mandatory_control_failed: late_steer_success"));
+    assert!(human_out.contains("reject: confounded_baseline"));
+    assert!(human_out.contains("reject: confounded_source"));
+
+    // 6. `InvalidEvidence` fails closed with exit code 2 even without `--strict-exit`
+    // (covering bad schema, empty controls, and unsafe IDs never echoed raw into Markdown).
+    let invalid_trial = r#"{
+        "schema_version": 99,
+        "trial_id": "bad\n@coordinator|`inject`",
+        "baseline": {
+            "arm_id": "base",
+            "evidence_kind": "source_isolated",
+            "source_isolated": true,
+            "provenance_ref": "git:base",
+            "primary": [{"case_id": "p1", "outcome": "pass"}],
+            "controls": []
+        },
+        "candidates": []
+    }"#;
+    let (inv_out, inv_err) = crate::telemetry::evaluate_contrast_reader(
+        Cursor::new(invalid_trial.as_bytes()),
+        false,
+        true,
+        false,
+    )
+    .expect("invalid evidence still renders sanitized markdown report");
+    assert!(inv_out.contains("INVALID_EVIDENCE"));
+    assert!(!inv_out.contains("@coordinator"));
+    assert!(!inv_out.contains("inject"));
+    assert_eq!(inv_err.expect("InvalidEvidence exit 2").exit_code(), 2);
+
+    // 7. Clean `Adopt` returns exit 0 even with `--strict-exit`.
+    let adopt_trial = r#"{
+        "schema_version": 1,
+        "trial_id": "clean-adopt",
+        "baseline": {
+            "arm_id": "base",
+            "evidence_kind": "source_isolated",
+            "source_isolated": true,
+            "provenance_ref": "git:base123",
+            "requests": 2,
+            "primary": [{"case_id": "p1", "outcome": "fail"}],
+            "controls": [{"case_id": "c1", "outcome": "pass"}]
+        },
+        "candidates": [{
+            "arm_id": "cand",
+            "evidence_kind": "source_isolated",
+            "source_isolated": true,
+            "provenance_ref": "git:cand456",
+            "requests": 2,
+            "primary": [{"case_id": "p1", "outcome": "pass"}],
+            "controls": [{"case_id": "c1", "outcome": "pass"}]
+        }]
+    }"#;
+    let (adopt_out, adopt_err) = crate::telemetry::evaluate_contrast_reader(
+        Cursor::new(adopt_trial.as_bytes()),
+        true,
+        false,
+        true,
+    )
+    .expect("adopt succeeds under --strict-exit");
+    assert!(adopt_err.is_none());
+    let adopt_report: ContrastReport = serde_json::from_str(&adopt_out).expect("parse report");
+    assert_eq!(
+        adopt_report.decision,
+        ContrastDecision::Adopt {
+            winner_arm_id: "cand".to_owned(),
+            primary_gain: 1,
+            mandatory_controls_passed: 1,
+        }
+    );
+
+    // 8. Unknown JSON field typo (`max_request`) fails closed at parse time (`deny_unknown_fields`).
+    let typo_trial = r#"{
+        "schema_version": 1,
+        "trial_id": "typo",
+        "budgets": {"max_request": 2},
+        "baseline": {
+            "arm_id": "base",
+            "evidence_kind": "source_isolated",
+            "source_isolated": true,
+            "provenance_ref": "git:base123",
+            "primary": [{"case_id": "p1", "outcome": "fail"}],
+            "controls": [{"case_id": "c1", "outcome": "pass"}]
+        },
+        "candidates": []
+    }"#;
+    assert!(
+        crate::telemetry::evaluate_contrast_reader(
+            Cursor::new(typo_trial.as_bytes()),
+            true,
+            false,
+            false
+        )
+        .is_err(),
+        "unknown JSON key must fail closed at parse time"
+    );
+
+    // 9. Fail-closed on mutually exclusive flags, empty input, and malformed JSON (stdin `-` path).
+    assert!(
+        crate::telemetry::evaluate_contrast_reader(
+            Cursor::new(adopt_trial.as_bytes()),
+            true,
+            true,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        crate::telemetry::evaluate_contrast_reader(Cursor::new(b""), false, false, false).is_err()
+    );
+    assert!(
+        crate::telemetry::evaluate_contrast_reader(Cursor::new(b"{not-json"), false, false, false)
+            .is_err()
+    );
+}
