@@ -23,12 +23,12 @@ cited as `[D#]`.
 
 ## Needs the owner
 
-One bounded-effort escalation (`[Q-REFLECTION-EXIT1-PROVENANCE]`, ADR 0015) is
-currently awaiting an owner decision below. All Milestone 1 architectural
-design questions closed in the 2026-12-11 design interview (ADRs 0003 through
-0010), `[Q-COMPUTE-PROVIDER]` closed in `[D60]` `[D62]`, and operational
-questions `[Q-GATE-ENFORCEMENT]` and `[Q-VERDICT-VALIDITY]` closed via Accepted
-ADRs 0022 and 0023. Production rollout approval (`[Q-ROLLOUT-SCOPE]`, including
+The escalations below await owner decisions under ADR 0015.
+
+All Milestone 1 architectural design questions closed in the 2026-12-11
+design interview (ADRs 0003 through 0010). `[Q-COMPUTE-PROVIDER]` closed
+in `[D60]` `[D62]`. Accepted ADRs 0022 and 0023 closed `[Q-GATE-ENFORCEMENT]`
+and `[Q-VERDICT-VALIDITY]`. Production rollout approval (`[Q-ROLLOUT-SCOPE]`, including
 the `[D59]` pre-public-release scrub checklist and remote GitHub branch
 protection `[D3]`) remains tracked under `## Open`.
 
@@ -46,6 +46,56 @@ protection `[D3]`) remains tracked under `## Open`.
   3. Explicitly accept the documented bare-command `PATH`-resolution boundary under an opt-in or verified-system-path-only policy.
 - **Proposed default**: Option 1: keep baseline `7516c7a` behavior and leave `29541679` unintegrated until the owner decides (proposed).
 - **Closes by**: owner design decision `[D3]` in a new interview entry.
+
+### [Q-H12-SEALED-AUTHZ] Authorization for `CosBoundaryPolicy::Sealed`
+
+**Open** (ADR 0015). All H12 code was unpushed at the time of the
+original escalation (`d474bb1d4309e8828bc15c38ad823a1b55ca5e51`) and
+remains out of integration. The single fix round addressed three of five
+findings (Board `#127`). Independent re-review (Board `#145`, escalated
+at `#146`) found two remaining gaps for `DevServer` callers. Agent lookups
+can miss a sealed Project inferred from a session's workspace. Artifact
+lookups can miss the Card's sealed Project, exposing Card metadata or
+shared content.
+
+**Owner options** (proposed)
+
+- **A.** Authorize a targeted patch for both checks, synthetic regression
+  tests and fresh-context review before integrating H12.
+- **B.** Keep H12 out of this integration and defer the `Sealed` checks and
+  Chief of Staff return path to a separate owner-scoped slice.
+
+### [Q-P1-PROMPT-RESULTS] Replies to overlapping prompts and steers
+
+**Open** (ADR 0015). P1 `d8ccdf969896403072057642e353071eb83f6f71`
+remains off `main` after its single fix round. In a synthetic test with
+the real daemon, cancellation during the append left prompt A's reply
+in the Session tree while A's caller received an empty, cancelled result
+(`epsilon-harness-delivery` Board `#53` through `#55`,
+[offline evaluation](research/2026-12-23-harness2-evaluation.md)).
+For overlapping turns, merge `282b31d` fixed only worker fault visibility.
+If A fails, its caller can still receive the answer to a later overlapping
+steer B.
+
+Should P1 stay on hold, or should the owner authorize a separate slice
+to match each caller's result to its turn across cancellation and steering?
+
+### [Q-MF-LINUX-TEST-CLEANUP] Cleanup after interrupted Linux liveness tests
+
+**Open** (ADR 0015). MF-3 `3cbbc2d8d8a5a05f5c7f7a69c36945ea34d1063a`
+exhausted its single fix round. It and the dependent MF-2
+`124d749feee9a285c06c8ff19eebc261be31a5b0` remain off `main`.
+
+An independent read-only review of
+`crates/epsilon-daemon/tests/liveness_os_integration.rs` in Git tree
+`39db46237eef83910d483934eb62ed49300cefbb` identified two risks in the
+test code. The MF-3 synthetic controller can outlive an interrupted outer
+test, retaining inherited file descriptors above FD 3 and keeping the
+helper's liveness sentinel open. The parked MF-2 child can retain an
+inherited test runner lock if the parent's `Drop` never runs.
+
+Should both tests stay on hold, or should the owner authorize a separate
+slice to isolate inherited descriptors and clean up after interruption?
 
 ## Open
 
