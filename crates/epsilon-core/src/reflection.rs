@@ -15,7 +15,7 @@ use epsilon_proto::{
     AssistantPart, BoardEventKind, CausalClock, CausalProvenance, CoreTool, EntryKind, PeerId,
     ProjectSlug, ReflectionFinding, ReflectionPolicy, ReflectionRecord, ReflectionStatus,
     SessionEntry, SessionId, SessionMeta, SessionMetrics, SessionOutcome, SkillNamespace, SkillRef,
-    SwarmId, SynthesisDigest, ToolCall,
+    SwarmId, SynthesisDigest, TokenUsage, ToolCall,
 };
 use serde::{Deserialize, Serialize};
 
@@ -294,6 +294,105 @@ pub fn extract_session_metrics_with_context(
         wall_ms,
         outcome,
     }
+}
+
+/// Pure deterministic sum of persisted `EntryKind::AssistantTurn` token usage across `entries`
+/// (`[D79]`, `PR-01`).
+///
+/// Uses the exact same per-entry effective `total_tokens` fallback
+/// (`total_tokens.max(prompt_tokens.saturating_add(output_tokens))`) as
+/// [`extract_session_metrics_with_context`].
+pub fn extract_persisted_session_usage(entries: &[SessionEntry]) -> TokenUsage {
+    let mut acc = TokenUsage::default();
+    for entry in entries {
+        if let EntryKind::AssistantTurn { usage: Some(u), .. } = &entry.kind {
+            acc.prompt_tokens = acc.prompt_tokens.saturating_add(u.prompt_tokens);
+            acc.cached_tokens = acc.cached_tokens.saturating_add(u.cached_tokens);
+            acc.thought_tokens = acc.thought_tokens.saturating_add(u.thought_tokens);
+            acc.output_tokens = acc.output_tokens.saturating_add(u.output_tokens);
+            let eff_total = u
+                .total_tokens
+                .max(u.prompt_tokens.saturating_add(u.output_tokens));
+            acc.total_tokens = acc.total_tokens.saturating_add(eff_total);
+        }
+    }
+    acc
+}
+
+/// Pure deterministic projection of cumulative token counters stored on a [`SessionMetrics`]
+/// snapshot into a [`TokenUsage`] value (`[D79]`, `PR-01`).
+pub fn session_metrics_usage(metrics: &SessionMetrics) -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: metrics.prompt_tokens,
+        cached_tokens: metrics.cached_tokens,
+        thought_tokens: 0,
+        output_tokens: metrics.output_tokens,
+        total_tokens: metrics.total_tokens,
+    }
+}
+
+/// Pure deterministic helper deriving the unpersisted token baseline between a previously
+/// persisted [`SessionMetrics`] snapshot's token totals and the current persisted transcript
+/// usage (`PR-01`).
+///
+/// Uses saturating subtraction on every field so older or partial telemetry never underflows.
+pub fn unpersisted_usage_baseline_from_snapshot(
+    latest_snapshot_usage: TokenUsage,
+    persisted_usage: TokenUsage,
+) -> TokenUsage {
+    TokenUsage {
+        prompt_tokens: latest_snapshot_usage
+            .prompt_tokens
+            .saturating_sub(persisted_usage.prompt_tokens),
+        cached_tokens: latest_snapshot_usage
+            .cached_tokens
+            .saturating_sub(persisted_usage.cached_tokens),
+        thought_tokens: 0,
+        output_tokens: latest_snapshot_usage
+            .output_tokens
+            .saturating_sub(persisted_usage.output_tokens),
+        total_tokens: latest_snapshot_usage
+            .total_tokens
+            .saturating_sub(persisted_usage.total_tokens),
+    }
+}
+
+/// Pure deterministic helper combining extracted transcript [`SessionMetrics`] with cumulative
+/// unpersisted model-attempt [`TokenUsage`] (e.g., failed or retried turns that did not persist
+/// an `EntryKind::AssistantTurn`) (`[D79]`, `PR-01`).
+///
+/// Applies saturating arithmetic to all token counters, applies the exact same effective
+/// `total_tokens` fallback (`total_tokens.max(prompt_tokens.saturating_add(output_tokens))`) as
+/// [`extract_session_metrics_with_context`], and recomputes `cache_hit_ratio` over the combined
+/// totals.
+pub fn add_unpersisted_usage_to_metrics(
+    mut metrics: SessionMetrics,
+    unpersisted_usage: TokenUsage,
+) -> SessionMetrics {
+    if unpersisted_usage == TokenUsage::default() {
+        return metrics;
+    }
+    let eff_unpersisted_total = unpersisted_usage.total_tokens.max(
+        unpersisted_usage
+            .prompt_tokens
+            .saturating_add(unpersisted_usage.output_tokens),
+    );
+    metrics.prompt_tokens = metrics
+        .prompt_tokens
+        .saturating_add(unpersisted_usage.prompt_tokens);
+    metrics.cached_tokens = metrics
+        .cached_tokens
+        .saturating_add(unpersisted_usage.cached_tokens);
+    metrics.output_tokens = metrics
+        .output_tokens
+        .saturating_add(unpersisted_usage.output_tokens);
+    metrics.total_tokens = metrics.total_tokens.saturating_add(eff_unpersisted_total);
+    metrics.cache_hit_ratio = if metrics.prompt_tokens > 0 {
+        ((metrics.cached_tokens as f64) / (metrics.prompt_tokens as f64)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    metrics
 }
 
 /// Deterministic reflection policy gate (`[D79]`, `OPP-09`, `PR-01`, `PR-08`).
@@ -4475,5 +4574,102 @@ mod tests {
                 "MF-6: match_and_advance_subscription MUST fail closed with GapGuardExceeded, got {other:?}"
             ),
         }
+    }
+
+    #[test]
+    fn add_unpersisted_usage_combines_fields_fallback_cache_ratio_and_saturates() {
+        let meta = sample_meta("sess-unpersisted-unit", false);
+        let entries = vec![entry(
+            "e1",
+            1001,
+            EntryKind::AssistantTurn {
+                parts: vec![AssistantPart::Text {
+                    text: "ok".to_owned(),
+                    thought_signature: None,
+                }],
+                usage: Some(TokenUsage {
+                    prompt_tokens: 20,
+                    cached_tokens: 10,
+                    thought_tokens: 0,
+                    output_tokens: 5,
+                    total_tokens: 25,
+                }),
+                finish_reason: Some("STOP".to_owned()),
+            },
+        )];
+        let base = extract_session_metrics_with_context(
+            &meta,
+            &entries,
+            None,
+            Some(SessionOutcome::Completed),
+            2000,
+            1000,
+        );
+
+        // Zero unpersisted usage is a strict no-op.
+        assert_eq!(
+            add_unpersisted_usage_to_metrics(base.clone(), TokenUsage::default()),
+            base
+        );
+
+        // Persisted usage matches extracted metrics exactly.
+        let persisted = extract_persisted_session_usage(&entries);
+        assert_eq!(persisted.prompt_tokens, 20);
+        assert_eq!(persisted.cached_tokens, 10);
+        assert_eq!(persisted.output_tokens, 5);
+        assert_eq!(persisted.total_tokens, 25);
+
+        // total_tokens == 0 fallback uses prompt + output, and cache_hit_ratio recomputes cleanly.
+        let combined = add_unpersisted_usage_to_metrics(
+            base.clone(),
+            TokenUsage {
+                prompt_tokens: 20,
+                cached_tokens: 20,
+                thought_tokens: 0,
+                output_tokens: 10,
+                total_tokens: 0,
+            },
+        );
+        assert_eq!(combined.prompt_tokens, 40);
+        assert_eq!(combined.cached_tokens, 30);
+        assert_eq!(combined.output_tokens, 15);
+        assert_eq!(combined.total_tokens, 55);
+        assert!((combined.cache_hit_ratio - 0.75).abs() < 1e-9);
+
+        // Baseline delta derivation recovers exact unpersisted totals and never underflows.
+        let baseline =
+            unpersisted_usage_baseline_from_snapshot(session_metrics_usage(&combined), persisted);
+        assert_eq!(baseline.prompt_tokens, 20);
+        assert_eq!(baseline.cached_tokens, 20);
+        assert_eq!(baseline.output_tokens, 10);
+        assert_eq!(baseline.total_tokens, 30);
+        let no_underflow = unpersisted_usage_baseline_from_snapshot(
+            TokenUsage {
+                prompt_tokens: 5,
+                cached_tokens: 0,
+                thought_tokens: 0,
+                output_tokens: 1,
+                total_tokens: 6,
+            },
+            persisted,
+        );
+        assert_eq!(no_underflow, TokenUsage::default());
+
+        // Saturation near u64::MAX never overflows or exceeds 1.0 cache_hit_ratio.
+        let saturated = add_unpersisted_usage_to_metrics(
+            base,
+            TokenUsage {
+                prompt_tokens: u64::MAX - 5,
+                cached_tokens: u64::MAX,
+                thought_tokens: 0,
+                output_tokens: u64::MAX - 2,
+                total_tokens: 0,
+            },
+        );
+        assert_eq!(saturated.prompt_tokens, u64::MAX);
+        assert_eq!(saturated.cached_tokens, u64::MAX);
+        assert_eq!(saturated.output_tokens, u64::MAX);
+        assert_eq!(saturated.total_tokens, u64::MAX);
+        assert!((saturated.cache_hit_ratio - 1.0).abs() < 1e-9);
     }
 }
