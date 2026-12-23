@@ -44,6 +44,7 @@ Read in order when changing architecture or semantics: `docs/interviews/` -> `01
 | [2026-12-15-attention-inbox-and-cos.md](research/2026-12-15-attention-inbox-and-cos.md) | Survey of attention inboxes and Chief-of-Staff agents |
 | [2026-12-15-layered-orthogonality-audit.md](research/2026-12-15-layered-orthogonality-audit.md) | Five-layer orthogonality audit and simplifications |
 | [2026-12-15-persistence-and-primitives-ideation.md](research/2026-12-15-persistence-and-primitives-ideation.md) | Persistence and five-primitive ideation |
+| [2026-12-23-harness2-evaluation.md](research/2026-12-23-harness2-evaluation.md) | Static evaluation of Harness2 and Epsilon contrastive fit |
 
 ## Status labels
 
