@@ -1,0 +1,12 @@
+{"record_type":"rpc_request","payload":{"id":1,"method":"session.send","params":{"session_id":"sess_golden_01","text":"Run tests","mode":"normal"}}}
+{"record_type":"rpc_request","payload":{"id":"req-mu-2","method":"board.post","params":{"_must_understand":["delegated_by"],"delegated_by":"owner","swarm_id":"sw_golden","body":"hi"}}}
+{"record_type":"rpc_response","payload":{"id":1,"result":{"entry_id":"ent_0002","accepted":true}}}
+{"record_type":"rpc_response","payload":{"id":2,"result":null}}
+{"record_type":"rpc_response","payload":{"id":"req-err-3","error":{"code":-32601,"message":"unknown method","data":{"method":"legacy.noop"}}}}
+{"record_type":"event_envelope","payload":{"seq":1,"scope":{"kind":"session","id":"sess_golden_01"},"event":{"type":"turn_started","session_id":"sess_golden_01","turn_entry_id":"ent_0003"}}}
+{"record_type":"event_envelope","payload":{"seq":2,"scope":{"kind":"swarm","id":"sw_golden"},"event":{"type":"member_state_changed","swarm_id":"sw_golden","member":"maker-1","state":"working"}}}
+{"record_type":"event_envelope","payload":{"seq":3,"scope":{"kind":"global"},"event":{"type":"session_state_changed","session_id":"sess_golden_01","state":"streaming"}}}
+{"record_type":"server_frame","payload":{"frame":"response","id":1,"result":{"ok":true}}}
+{"record_type":"server_frame","payload":{"frame":"event","seq":4,"scope":{"kind":"session","id":"sess_golden_01"},"event":{"type":"bash_output_chunk","session_id":"sess_golden_01","call_id":"call_0001","task_id":"task_01","channel":"stdout","chunk":"all tests passed\n"}}}
+{"record_type":"daemon_event","payload":{"type":"turn_completed","session_id":"sess_golden_01","entry_id":"ent_0003","usage":{"prompt_tokens":100,"cached_tokens":50,"thought_tokens":10,"output_tokens":20,"total_tokens":180}}}
+{"record_type":"daemon_event_unknown","payload":{"type":"future_v99_event","session_id":"sess_golden_01","experimental":true}}

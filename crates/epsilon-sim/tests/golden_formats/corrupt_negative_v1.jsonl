@@ -1,0 +1,15 @@
+{"case":"truncated_session_entry_json","target_type":"session_entry","raw_json":"{\"id\":\"ent_trunc\",\"ts_ms\":1700000000000,\"kind\":{\"type\":\"user_message\""}
+{"case":"unknown_session_entry_kind","target_type":"session_entry","raw_json":"{\"id\":\"ent_bad\",\"ts_ms\":1700000000000,\"kind\":{\"type\":\"arbitrary_shell_exec\",\"cmd\":\"rm -rf /\"}}"}
+{"case":"session_tree_dangling_parent","target_type":"session_tree_jsonl","raw_json":"{\"id\":\"ent_orphan\",\"parent_id\":\"ent_missing\",\"ts_ms\":1700000000000,\"kind\":{\"type\":\"user_message\",\"text\":\"orphan\",\"mode\":\"normal\"}}\n"}
+{"case":"session_tree_duplicate_entry_id","target_type":"session_tree_jsonl","raw_json":"{\"id\":\"ent_1\",\"ts_ms\":1,\"kind\":{\"type\":\"user_message\",\"text\":\"first\",\"mode\":\"normal\"}}\n{\"id\":\"ent_1\",\"parent_id\":\"ent_1\",\"ts_ms\":2,\"kind\":{\"type\":\"user_message\",\"text\":\"dup\",\"mode\":\"normal\"}}\n"}
+{"case":"rpc_response_both_result_and_error","target_type":"rpc_response","raw_json":"{\"id\":1,\"result\":{\"ok\":true},\"error\":{\"code\":-32603,\"message\":\"both\"}}"}
+{"case":"rpc_response_neither_result_nor_error","target_type":"rpc_response","raw_json":"{\"id\":1}"}
+{"case":"tool_call_unauthorized_third_tool","target_type":"tool_call","raw_json":"{\"id\":\"call_evil\",\"tool\":\"read_file\",\"arguments\":{\"path\":\"/etc/passwd\"}}"}
+{"case":"bash_args_unknown_field_rejected","target_type":"bash_args","raw_json":"{\"command\":\"echo hi\",\"sudo\":true}"}
+{"case":"view_image_args_unknown_field_rejected","target_type":"view_image_args","raw_json":"{\"path\":\"img.png\",\"resize_width\":512}"}
+{"case":"board_entry_invalid_kind","target_type":"board_entry","raw_json":"{\"seq\":1,\"swarm_id\":\"sw\",\"from\":\"a\",\"body\":\"x\",\"ts_ms\":1,\"kind\":\"bogus_kind\"}"}
+{"case":"card_invalid_lifecycle_state","target_type":"card","raw_json":"{\"card_id\":\"c1\",\"swarm_id\":\"sw\",\"seq\":1,\"from\":\"a\",\"kind\":{\"card_kind\":\"question\",\"prompt\":\"?\"},\"state\":\"reopened\",\"created_at_ms\":1}"}
+{"case":"scope_kind_invalid_variant","target_type":"scope_kind","raw_json":"\"global\""}
+{"case":"scope_sync_op_unknown_tag","target_type":"scope_sync_op_kind","raw_json":"{\"op\":\"drop_table\",\"target\":\"all\"}"}
+{"case":"daemon_event_known_tag_missing_required_field","target_type":"daemon_event","raw_json":"{\"type\":\"turn_started\"}"}
+{"case":"workspace_mode_unknown_variant","target_type":"workspace_mode","raw_json":"\"symlink\""}
