@@ -6,15 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
-use epsilon_core::{ActiveWriterLease, CoreError, CoreResult, ScopeSyncOpKind, WorkspaceHandle};
+use epsilon_core::{
+    ActiveWriterLease, CoreError, CoreResult, ScopeSyncOpKind, USER_AGENT_AGENT_ID, WorkspaceHandle,
+};
 use epsilon_proto::{
     AgentDisposition, BlockReason, BoardMessage, DrainInterruptPhase, DrainPhase, DrainPolicy,
-    DrainSnapshot, EntryId, ForensicBundle, LivenessTier, MemberState, PeerId, PromptMode,
-    RpcError, ScopeId, SessionEntry, SessionId, SwarmId, SystemNoticeKind, TaskId, TaskInfo,
-    TaskState, WorkspaceMode,
+    DrainSnapshot, EntryId, EntryKind, ForensicBundle, LivenessTier, MemberState, PeerId,
+    PromptMode, RpcError, ScopeId, SessionEntry, SessionId, SwarmId, SystemNoticeKind, TaskId,
+    TaskInfo, TaskState, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -252,6 +254,9 @@ impl DrainControllerInner {
 pub struct DrainController {
     /// Serializes start/cancel/phase transitions (NEVER held across `.await`).
     inner: StdMutex<DrainControllerInner>,
+    /// Public drain numbers restart at 1. Keep a single boot ID across repeated
+    /// snapshots of this daemon's inbox, including the final shutdown flush.
+    prompt_boot_id: OnceLock<String>,
     /// Monotonic broadcast of drain state for RPC waiters & `SIGTERM` shutdown.
     snapshot_tx: watch::Sender<DrainSnapshot>,
     /// Owned `JoinHandle` of the single-flight drain task (NEVER inside `client_tasks`!).
@@ -275,6 +280,7 @@ impl DrainController {
         let (snapshot_tx, _rx) = watch::channel(initial);
         Self {
             inner: StdMutex::new(inner),
+            prompt_boot_id: OnceLock::new(),
             snapshot_tx,
             task_slot: AsyncMutex::new(None),
             phase2_entered_notify: Arc::new(Notify::new()),
@@ -1717,9 +1723,13 @@ impl DaemonState {
                             ..
                         } => {
                             prompts.push(text.clone());
+                            let boot_id = self
+                                .drain
+                                .prompt_boot_id
+                                .get_or_init(|| self.rng.next_id("boot"));
                             work_items.push(DrainReviveWork::Prompt {
                                 revive_op_id: format!(
-                                    "revive:{drain_id}:{}:prompt:{op_seq}",
+                                    "revive:{drain_id}-{boot_id}:{}:prompt:{op_seq}",
                                     record.session_id
                                 ),
                                 text: text.clone(),
@@ -2319,6 +2329,40 @@ impl DaemonState {
         false
     }
 
+    /// Validate a fenced revived `DrainReviveWork::Prompt` against persisted User Agent metadata
+    /// (`user_agent_store`), failing closed on missing/unreadable metadata, session mismatch, or
+    /// epoch mismatch. Caller MUST already hold `record.agent` to preserve the strict lock
+    /// hierarchy (`per_session_load_lock -> record.agent -> user_agent_store`).
+    async fn verify_revive_prompt_epoch_fence(
+        &self,
+        session_id: &SessionId,
+        expected_epoch: u64,
+    ) -> Result<(), String> {
+        match self.user_agent_store.lock().await.status().await {
+            Ok(Some(ua_rec)) => {
+                if &ua_rec.session_id != session_id {
+                    return Err(format!(
+                        "revived session '{session_id}' does not match active user agent session '{}' (current epoch {})",
+                        ua_rec.session_id, ua_rec.epoch
+                    ));
+                }
+                if ua_rec.epoch != expected_epoch {
+                    return Err(format!(
+                        "expected epoch {expected_epoch}, actual user agent epoch is {}",
+                        ua_rec.epoch
+                    ));
+                }
+                Ok(())
+            }
+            Ok(None) => Err(format!(
+                "user agent metadata is missing/uninitialized (expected epoch {expected_epoch})"
+            )),
+            Err(err) => Err(format!(
+                "user agent metadata is unreadable (expected epoch {expected_epoch}): {err}"
+            )),
+        }
+    }
+
     /// Execute Steps 3 & 4 of atomic boot revive for a single [`DrainReviveEntry`].
     /// Returns `true` iff at least one work item was dispatched (or newly committed).
     async fn apply_single_drain_revive_entry(
@@ -2407,7 +2451,7 @@ impl DaemonState {
         };
 
         // Normalize legacy `queued_prompts` or empty `pending_work` into typed `DrainReviveWork`.
-        let work_items: Vec<DrainReviveWork> = if !entry.pending_work.is_empty() {
+        let mut work_items: Vec<DrainReviveWork> = if !entry.pending_work.is_empty() {
             std::mem::take(&mut entry.pending_work)
         } else if !entry.queued_prompts.is_empty() {
             std::mem::take(&mut entry.queued_prompts)
@@ -2430,12 +2474,48 @@ impl DaemonState {
         // Step 4: Single-truth `session.jsonl` CAS (`expected_head_id`) / `idempotency_key`
         // commit + fsync BEFORE spawning the turn driver (`#7 §4.2 #4`, `F2-C8`, `INT-F2-08`).
         let mut run_head_cas: Option<EntryId> = None;
+        let mut rejected_prompt_head_ids: BTreeSet<EntryId> = BTreeSet::new();
         let mut pending_compacts: Vec<(Option<String>, usize, Option<String>)> = Vec::new();
         let mut committed_mesh_entries: Vec<SessionEntry> = Vec::new();
         let mut urgent_run = false;
 
         {
             let mut agent = record.agent.lock().await;
+            // A cold lookup can return a solo shadow, or a valid JSONL log whose
+            // root names a different session. Do not send any part of a fenced
+            // entry (including a paired RunExistingHead) to the wrong agent.
+            if work_items.iter().any(|work| {
+                matches!(
+                    work,
+                    DrainReviveWork::Prompt {
+                        expected_epoch: Some(_),
+                        ..
+                    }
+                )
+            }) {
+                let session_path = self.user_agent_store.lock().await.session_path();
+                let config = agent.config();
+                if record.session_id != entry.session_id
+                    || agent.session_id() != &entry.session_id
+                    || record.swarm_id.is_some()
+                    || record.agent_name.as_deref() != Some(USER_AGENT_AGENT_ID)
+                    || config.session_path != session_path
+                    || config.swarm_id.is_some()
+                    || config.agent_name != USER_AGENT_AGENT_ID
+                    || !agent.tree().root_meta().is_some_and(|meta| {
+                        meta.swarm_id.is_none()
+                            && meta.agent_name.as_deref() == Some(USER_AGENT_AGENT_ID)
+                    })
+                {
+                    warn!(
+                        session_id = %entry.session_id,
+                        record_session_id = %record.session_id,
+                        loaded_session_id = %agent.session_id(),
+                        "skipping fenced drain entry: loaded session does not match the User Agent log"
+                    );
+                    work_items.clear();
+                }
+            }
             for (idx, item) in work_items.into_iter().enumerate() {
                 match item {
                     DrainReviveWork::RunExistingHead {
@@ -2456,7 +2536,7 @@ impl DaemonState {
                         revive_op_id,
                         text,
                         mode,
-                        ..
+                        expected_epoch,
                     } => {
                         let key = normalize_revive_op_id(
                             revive_op_id,
@@ -2465,21 +2545,59 @@ impl DaemonState {
                             idx,
                             &text,
                         );
-                        if mode == PromptMode::Steer {
-                            urgent_run = true;
+                        // Re-verify monotonic User Agent epoch fence under `record.agent` BEFORE
+                        // setting `urgent_run`, checking pre-committed `idempotency_key` CAS
+                        // recovery, or appending to `session.jsonl`. Fail closed on mismatch or
+                        // missing/unreadable User Agent metadata (`P10`).
+                        let fence = match expected_epoch {
+                            Some(expected) => {
+                                self.verify_revive_prompt_epoch_fence(&entry.session_id, expected)
+                                    .await
+                            }
+                            None => Ok(()),
+                        };
+                        if let Err(reason) = &fence {
+                            warn!(
+                                session_id = %entry.session_id,
+                                revive_op_id = %key,
+                                ?expected_epoch,
+                                mode = ?mode,
+                                "dropping stale fenced revived Prompt: {reason}"
+                            );
                         }
                         if let Some(existing_id) =
                             agent.tree().entry_id_by_idempotency_key(&key).cloned()
                         {
+                            // Older daemons reused prompt keys across boots. A different
+                            // payload cannot establish either recovery or rejection of this
+                            // head. An identical but ambiguous stale prompt stays fenced.
+                            if !matches!(agent.tree().get(&existing_id).map(|e| &e.kind),
+                                Some(EntryKind::UserMessage { text: prior, mode: prior_mode })
+                                    if prior == &text && *prior_mode == mode
+                            ) {
+                                warn!(session_id = %entry.session_id, revive_op_id = %key,
+                                    "skipping revived Prompt with a conflicting idempotency key");
+                                continue;
+                            }
+                            if fence.is_err() {
+                                rejected_prompt_head_ids.insert(existing_id);
+                                continue;
+                            }
                             // Already committed in `session.jsonl`: zero duplicate JSONL entry!
                             // Resume ONLY if this entry is still the unanswered head (i.e. prior
                             // boot crashed after JSONL fsync before completing the model turn).
                             if agent.tree().head_id() == Some(&existing_id) {
+                                if mode == PromptMode::Steer {
+                                    urgent_run = true;
+                                }
                                 run_head_cas = Some(existing_id);
                             }
-                        } else {
+                        } else if fence.is_ok() {
                             match agent.append_idempotent_user_message(text, mode, &key).await {
                                 Ok(Some(committed)) => {
+                                    if mode == PromptMode::Steer {
+                                        urgent_run = true;
+                                    }
                                     run_head_cas = Some(committed.id.clone());
                                     committed_mesh_entries.push(committed);
                                 }
@@ -2719,6 +2837,9 @@ impl DaemonState {
             }
         }
 
+        // Apply the veto after considering every work item so neither ordering
+        // of a paired RunExistingHead can resume a rejected pre-committed prompt.
+        let run_head_cas = run_head_cas.filter(|id| !rejected_prompt_head_ids.contains(id));
         let will_dispatch = run_head_cas.is_some() || !pending_compacts.is_empty();
         let mut wakeup_guard = None;
         if will_dispatch {
