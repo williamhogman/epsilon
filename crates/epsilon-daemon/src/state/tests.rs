@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use epsilon_core::{AgentControlHandle, CoreResult, ModelClient, WorkspaceFs};
+use epsilon_core::{CoreResult, ModelClient, WorkspaceFs};
 use epsilon_gemini::GeminiAuth;
 use epsilon_proto::{
     AssistantPart, EntryId, EntryKind, ModelConfig, RpcId, RpcOutcome, RpcRequest, SessionEntry,
@@ -164,16 +164,20 @@ fn normalize_cached_content_model_vertex_ai_enforces_scope_and_numeric_project_r
 
 /// `[MUST-1]` Unit regression directly exercising the inner steer/follow-up drain loop:
 /// when turn 1 exhausts the project `TokenBudget` and a follow-up arrives on `record.control()`
-/// right before the drain loop, the drain loop MUST observe turn 1's already-recorded spend,
-/// reject the follow-up fail-closed (`[D62]`), preserve turn 1's tokens in `project.json`,
-/// and exit cleanly without spinning.
+/// right before the drain loop, turn 1's own `session.prompt(wait: true)` caller MUST preserve
+/// turn 1's completed `Ok` summary (`EPS-TRIAGE-007`), while the drain loop MUST observe turn 1's
+/// already-recorded spend, reject the control follow-up fail-closed (`[D62]`) with `TurnError`,
+/// `last_settled` fault attribution, and `INVALID_STATE` on any control waiter, preserve turn 1's
+/// tokens in `project.json`, reject subsequent prompts fail-closed, and exit cleanly without
+/// spinning.
 #[tokio::test]
 async fn drain_loop_rejects_control_followup_and_preserves_turn1_budget_spend() {
     use async_trait::async_trait;
     use epsilon_core::{ModelEventStream, ModelRequest, ModelStreamEvent};
-    use epsilon_proto::{ProjectRecord, RpcId, RpcOutcome};
+    use epsilon_proto::{DaemonEvent, EventScope, ProjectRecord, RpcId, RpcOutcome};
     use futures::stream;
     use tempfile::TempDir;
+    use tokio::sync::oneshot;
 
     struct OneTurnModel {
         calls: AtomicU64,
@@ -207,7 +211,8 @@ async fn drain_loop_rejects_control_followup_and_preserves_turn1_budget_spend() 
         inner: crate::os_seams::OsWorkspaceFs,
         armed: AtomicBool,
         injected: AtomicBool,
-        control_slot: StdMutex<Option<AgentControlHandle>>,
+        record_slot: StdMutex<Option<Arc<SessionRecord>>>,
+        control_waiter_tx: StdMutex<Option<oneshot::Sender<CoreResult<TurnWaitOutcome>>>>,
     }
 
     #[async_trait]
@@ -223,13 +228,26 @@ async fn drain_loop_rejects_control_followup_and_preserves_turn1_budget_spend() 
             if path.ends_with("project.json")
                 && self.armed.load(Ordering::SeqCst)
                 && !self.injected.swap(true, Ordering::SeqCst)
-                && let Some(ctrl) = self
-                    .control_slot
+                && let Some(record) = self
+                    .record_slot
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone()
             {
-                ctrl.enqueue_follow_up("late control follow-up");
+                record.control().enqueue_follow_up("late control follow-up");
+                if let Some(tx) = self
+                    .control_waiter_tx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                {
+                    record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .control_waiters
+                        .push(tx);
+                }
             }
             Ok(())
         }
@@ -254,11 +272,13 @@ async fn drain_loop_rejects_control_followup_and_preserves_turn1_budget_spend() 
     let model = Arc::new(OneTurnModel {
         calls: AtomicU64::new(0),
     });
+    let (ctrl_waiter_tx, ctrl_waiter_rx) = oneshot::channel();
     let fs = Arc::new(InjectControlOnProjectWriteFs {
         inner: crate::os_seams::OsWorkspaceFs::new(),
         armed: AtomicBool::new(false),
         injected: AtomicBool::new(false),
-        control_slot: StdMutex::new(None),
+        record_slot: StdMutex::new(None),
+        control_waiter_tx: StdMutex::new(Some(ctrl_waiter_tx)),
     });
     let cfg = DaemonConfig::for_home_dir(tmp.path())
         .with_model(model.clone())
@@ -300,12 +320,17 @@ async fn drain_loop_rejects_control_followup_and_preserves_turn1_budget_spend() 
             .to_owned(),
     );
 
+    let mut session_events = state
+        .events
+        .subscribe(EventScope::Session(coord_sid.clone()), None);
+
     let record = state.ensure_session_loaded(&coord_sid).await.unwrap();
-    *fs.control_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(record.control());
+    *fs.record_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(record.clone());
     fs.armed.store(true, Ordering::SeqCst);
 
     // Run turn 1: spends 100/100, writes project.json -> hook enqueues control follow-up ->
-    // inner drain loop rejects follow-up fail-closed and exits cleanly.
+    // inner drain loop rejects follow-up fail-closed while preserving turn 1's own completed
+    // outcome for caller 1 (`EPS-TRIAGE-007`).
     let prompt_resp = state
         .handle_request(RpcRequest::new(
             RpcId::from(3u64),
@@ -314,15 +339,15 @@ async fn drain_loop_rejects_control_followup_and_preserves_turn1_budget_spend() 
         ))
         .await;
     match prompt_resp.outcome {
-        RpcOutcome::Err(err) => {
-            assert_eq!(err.code, error_codes::INVALID_STATE);
-            assert!(
-                err.message.contains("total token budget exceeded"),
-                "unexpected err: {}",
-                err.message
-            );
+        RpcOutcome::Ok(val) => {
+            assert_eq!(val["accepted"], json!(true));
+            assert_eq!(val["summary"]["model_turns"], json!(1));
+            assert_eq!(val["summary"]["cancelled"], json!(false));
+            assert_eq!(val["summary"]["total_usage"]["total_tokens"], json!(100));
         }
-        RpcOutcome::Ok(val) => panic!("expected drain-loop budget failure, got: {val}"),
+        RpcOutcome::Err(err) => {
+            panic!("turn 1 completed before late control follow-up; expected Ok, got: {err:?}")
+        }
     }
 
     assert!(fs.injected.load(Ordering::SeqCst));
@@ -332,11 +357,85 @@ async fn drain_loop_rejects_control_followup_and_preserves_turn1_budget_spend() 
         "control follow-up must not invoke ModelClient after turn 1 exhausted budget"
     );
 
+    // Any control waiter attached to the rejected control follow-up MUST receive INVALID_STATE.
+    let ctrl_err = ctrl_waiter_rx
+        .await
+        .expect("control waiter must be resolved")
+        .expect_err("control follow-up must be rejected for exceeding token budget");
+    let ctrl_rpc_err = map_core_err(ctrl_err);
+    assert_eq!(ctrl_rpc_err.code, error_codes::INVALID_STATE);
+    assert!(
+        ctrl_rpc_err.message.contains("total token budget exceeded"),
+        "unexpected control waiter err: {}",
+        ctrl_rpc_err.message
+    );
+
+    // `DaemonEvent::TurnError` MUST be emitted for the rejected control follow-up.
+    let mut saw_budget_turn_error = false;
+    while let Ok(env) = session_events.rx.try_recv() {
+        if let DaemonEvent::TurnError {
+            session_id,
+            message,
+        } = env.event
+            && session_id == coord_sid
+            && message.contains("total token budget exceeded")
+        {
+            saw_budget_turn_error = true;
+        }
+    }
+    assert!(
+        saw_budget_turn_error,
+        "expected DaemonEvent::TurnError for budget-rejected control follow-up"
+    );
+
+    // `session_last_settled` MUST record `faulted: true` with the budget error.
+    let settled = state
+        .session_last_settled(&coord_sid)
+        .expect("session_last_settled must be recorded");
+    assert_eq!(settled.outcome, SettledTurnOutcome::Faulted);
+    assert!(settled.faulted);
+    assert!(
+        settled
+            .error
+            .as_deref()
+            .is_some_and(|m| m.contains("total token budget exceeded")),
+        "unexpected last_settled error: {:?}",
+        settled.error
+    );
+
     // Driver MUST have exited cleanly (not spinning on the budget-blocked control queue).
-    let dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
-    assert!(!dispatch.running);
-    assert_eq!(dispatch.active_drivers, 0);
-    drop(dispatch);
+    {
+        let dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!dispatch.running);
+        assert_eq!(dispatch.active_drivers, 0);
+    }
+
+    // Subsequent `session.prompt` MUST fail closed with `INVALID_STATE: total token budget exceeded`.
+    let followup_resp = state
+        .handle_request(RpcRequest::new(
+            RpcId::from(4u64),
+            "session.prompt",
+            json!({ "session_id": coord_sid, "text": "Turn 2", "wait": true }),
+        ))
+        .await;
+    match followup_resp.outcome {
+        RpcOutcome::Err(err) => {
+            assert_eq!(err.code, error_codes::INVALID_STATE);
+            assert!(
+                err.message.contains("total token budget exceeded"),
+                "unexpected subsequent prompt err: {}",
+                err.message
+            );
+        }
+        RpcOutcome::Ok(val) => {
+            panic!("expected subsequent session.prompt budget failure, got: {val}")
+        }
+    }
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        1,
+        "subsequent over-budget prompt must not invoke ModelClient"
+    );
 
     // Turn 1's spent tokens MUST remain durably recorded in `project.json` on disk.
     let raw = std::fs::read_to_string(

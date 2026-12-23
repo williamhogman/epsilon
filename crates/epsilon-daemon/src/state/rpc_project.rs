@@ -29,7 +29,7 @@ use super::params::{
     UserAgentPromptParams, map_core_err, parse_optional_params, parse_params,
     validate_model_config_rpc,
 };
-use super::rpc_session::extract_last_assistant_text;
+
 use super::{DaemonState, PendingSessionWork, SessionRecord};
 
 impl DaemonState {
@@ -973,7 +973,7 @@ impl DaemonState {
         );
 
         if let Some(rx) = done_rx {
-            let summary = rx
+            let outcome = rx
                 .await
                 .map_err(|_| {
                     RpcError::new(
@@ -982,24 +982,21 @@ impl DaemonState {
                     )
                 })?
                 .map_err(map_core_err)?;
-            let reply = {
-                let agent = record.agent.lock().await;
-                extract_last_assistant_text(agent.tree())
-            };
             return Ok(json!({
                 "session_id": ua_record.session_id,
                 "epoch": ua_record.epoch,
                 "accepted": true,
                 "mode": mode,
                 "was_running": was_running,
-                "reply": reply,
+                "reply": outcome.reply,
+                "end_entry_id": outcome.end_entry_id,
                 "summary": {
-                    "model_turns": summary.model_turns,
-                    "tool_calls_executed": summary.tool_calls_executed,
-                    "tool_calls_skipped": summary.tool_calls_skipped,
-                    "cancelled": summary.cancelled,
-                    "total_usage": summary.total_usage,
-                    "final_state": summary.final_state,
+                    "model_turns": outcome.summary.model_turns,
+                    "tool_calls_executed": outcome.summary.tool_calls_executed,
+                    "tool_calls_skipped": outcome.summary.tool_calls_skipped,
+                    "cancelled": outcome.summary.cancelled,
+                    "total_usage": outcome.summary.total_usage,
+                    "final_state": outcome.summary.final_state,
                 }
             }));
         }
