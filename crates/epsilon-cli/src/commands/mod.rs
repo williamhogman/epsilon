@@ -67,6 +67,10 @@ pub enum CliError {
     #[error("{0}")]
     Usage(String),
 
+    /// The command already emitted the complete failure result as JSON on stdout.
+    #[error("{0}")]
+    ReportedJson(String),
+
     #[error("{0}")]
     Mesh(String),
 

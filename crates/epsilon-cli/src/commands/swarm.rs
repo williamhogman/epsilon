@@ -518,10 +518,15 @@ pub(super) async fn run_swarm_command(
                 print!("{}", format_swarm_wait_result(&result));
             }
             if result.timed_out {
-                return Err(CliError::Usage(format!(
+                let message = format!(
                     "timed out waiting for swarm '{}' after {}ms",
                     result.swarm_id, resolved_timeout_ms
-                )));
+                );
+                return Err(if json_out {
+                    CliError::ReportedJson(message)
+                } else {
+                    CliError::Usage(message)
+                });
             }
         }
     }
