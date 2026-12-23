@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use epsilon_daemon::RpcClient;
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, DirenvMode, EventEnvelope, EventScope, MemberState, ProjectRecord,
-    ProjectSlugResolution, ReflectionPolicy, SessionId, SwarmId, SwarmMember, SwarmRoster,
-    SwarmTreeNode, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
+    BoardMessage, DaemonEvent, DirenvMode, EntryId, EventEnvelope, EventScope, MemberState,
+    ProjectRecord, ProjectSlugResolution, ReflectionPolicy, SessionId, SwarmId, SwarmMember,
+    SwarmRoster, SwarmTreeNode, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -553,6 +553,41 @@ pub(super) async fn run_swarm_command(
 /// Default bounded timeout for `epsilon swarm wait` when `--timeout-ms` is omitted (5 minutes).
 pub const DEFAULT_SWARM_WAIT_TIMEOUT_MS: u64 = 300_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmSettledTurnOutcome {
+    Completed,
+    Faulted,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmSettledTurnFault {
+    pub session_id: SessionId,
+    pub turn_seq: u64,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_entry_id: Option<EntryId>,
+    pub error: String,
+    pub settled_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmSettledTurnResult {
+    pub session_id: SessionId,
+    pub turn_seq: u64,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_entry_id: Option<EntryId>,
+    pub outcome: SwarmSettledTurnOutcome,
+    pub faulted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub settled_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fault: Option<SwarmSettledTurnFault>,
+}
+
 /// Per-member status returned by `epsilon swarm wait`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwarmWaitMemberStatus {
@@ -563,6 +598,8 @@ pub struct SwarmWaitMemberStatus {
     pub ephemeral: bool,
     pub faulted: bool,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_settled: Option<SwarmSettledTurnResult>,
 }
 
 /// Structured outcome of `epsilon swarm wait`.
@@ -607,12 +644,24 @@ fn is_wait_settled(
     }
 }
 
-async fn fetch_swarm_roster(client: &RpcClient, swarm_id: &SwarmId) -> CliResult<SwarmRoster> {
+async fn fetch_swarm_status_snapshot(
+    client: &RpcClient,
+    swarm_id: &SwarmId,
+) -> CliResult<(SwarmRoster, BTreeMap<String, SwarmSettledTurnResult>)> {
     let val = client
         .call("swarm.status", json!({ "swarm_id": swarm_id }))
         .await?;
-    serde_json::from_value::<SwarmRoster>(val.get("roster").cloned().unwrap_or(Value::Null))
-        .map_err(|err| CliError::Usage(format!("invalid swarm.status response: {err}")))
+    let roster =
+        serde_json::from_value::<SwarmRoster>(val.get("roster").cloned().unwrap_or(Value::Null))
+            .map_err(|err| CliError::Usage(format!("invalid swarm.status response: {err}")))?;
+    let last_settled = match val.get("last_settled") {
+        Some(raw) if !raw.is_null() => serde_json::from_value::<
+            BTreeMap<String, SwarmSettledTurnResult>,
+        >(raw.clone())
+        .map_err(|err| CliError::Usage(format!("invalid swarm.status last_settled: {err}")))?,
+        _ => BTreeMap::new(),
+    };
+    Ok((roster, last_settled))
 }
 
 fn sync_states_from_roster(
@@ -722,12 +771,14 @@ fn drain_buffered_faults(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_wait_result(
     swarm_id: &SwarmId,
     watched_names: &[String],
     roster: &SwarmRoster,
     states: &BTreeMap<String, MemberState>,
     faults: &BTreeMap<String, String>,
+    last_settled: &BTreeMap<String, SwarmSettledTurnResult>,
     settled: bool,
     timed_out: bool,
 ) -> SwarmWaitResult {
@@ -736,8 +787,19 @@ fn build_wait_result(
     for name in watched_names {
         if let Some(member) = roster.members.get(name) {
             let state = states.get(name).copied().unwrap_or(member.state);
-            let error = faults.get(name).cloned();
-            let faulted = error.is_some();
+            let member_last_settled = last_settled.get(name).cloned();
+            let (faulted, error) = if let Some(live_err) = faults.get(name).cloned() {
+                (true, Some(live_err))
+            } else if is_settled_member_state(state)
+                && member_last_settled.as_ref().is_some_and(|ls| ls.faulted)
+            {
+                (
+                    true,
+                    member_last_settled.as_ref().and_then(|ls| ls.error.clone()),
+                )
+            } else {
+                (false, None)
+            };
             if faulted {
                 any_faulted = true;
             }
@@ -749,6 +811,7 @@ fn build_wait_result(
                 ephemeral: member.ephemeral,
                 faulted,
                 error,
+                last_settled: member_last_settled,
             });
         }
     }
@@ -784,7 +847,7 @@ pub async fn await_swarm_members(
     let initial_seq = swarm_ack.get("latest_seq").and_then(Value::as_u64);
 
     // 2. Fetch initial `swarm.status`, resolve target member list, and map `session_id -> member`.
-    let mut roster = fetch_swarm_roster(client, swarm_id).await?;
+    let (mut roster, mut last_settled) = fetch_swarm_status_snapshot(client, swarm_id).await?;
     let watched_names: Vec<String> = if requested_members.is_empty() {
         roster
             .members
@@ -832,6 +895,7 @@ pub async fn await_swarm_members(
             &roster,
             &states,
             &faults,
+            &last_settled,
             true,
             false,
         ));
@@ -853,7 +917,7 @@ pub async fn await_swarm_members(
     //     barrier guaranteeing all replayed `TurnError` / `BoardPosted` frames from Step 1->2
     //     have arrived in `rx`, AND re-verifies no member was re-woken to `Working`).
     if is_wait_settled(&watched_names, &states, any) {
-        roster = fetch_swarm_roster(client, swarm_id).await?;
+        (roster, last_settled) = fetch_swarm_status_snapshot(client, swarm_id).await?;
         sync_states_from_roster(&watched_names, &roster, &mut states);
         if is_wait_settled(&watched_names, &states, any) {
             drain_buffered_faults(&mut rx, swarm_id, &states, &session_to_member, &mut faults);
@@ -863,6 +927,7 @@ pub async fn await_swarm_members(
                 &roster,
                 &states,
                 &faults,
+                &last_settled,
                 true,
                 false,
             ));
@@ -881,7 +946,7 @@ pub async fn await_swarm_members(
                 &mut states,
                 &mut faults,
             );
-            roster = fetch_swarm_roster(client, swarm_id).await?;
+            (roster, last_settled) = fetch_swarm_status_snapshot(client, swarm_id).await?;
             sync_states_from_roster(&watched_names, &roster, &mut states);
             let settled = is_wait_settled(&watched_names, &states, any);
             return Ok(build_wait_result(
@@ -890,6 +955,7 @@ pub async fn await_swarm_members(
                 &roster,
                 &states,
                 &faults,
+                &last_settled,
                 settled,
                 !settled,
             ));
@@ -905,7 +971,7 @@ pub async fn await_swarm_members(
                     &mut states,
                     &mut faults,
                 );
-                roster = fetch_swarm_roster(client, swarm_id).await?;
+                (roster, last_settled) = fetch_swarm_status_snapshot(client, swarm_id).await?;
                 sync_states_from_roster(&watched_names, &roster, &mut states);
                 let settled = is_wait_settled(&watched_names, &states, any);
                 return Ok(build_wait_result(
@@ -914,6 +980,7 @@ pub async fn await_swarm_members(
                     &roster,
                     &states,
                     &faults,
+                    &last_settled,
                     settled,
                     !settled,
                 ));
@@ -931,15 +998,8 @@ pub async fn await_swarm_members(
                     &mut states,
                     &mut faults,
                 );
+                let mut snapshot_fresh = false;
                 if matches!(env.event, DaemonEvent::SnapshotCatchUp { .. }) {
-                    roster = fetch_swarm_roster(client, swarm_id).await?;
-                    sync_states_from_roster(&watched_names, &roster, &mut states);
-                    check_settled = true;
-                }
-                if check_settled && is_wait_settled(&watched_names, &states, any) {
-                    // Drain any already-buffered events BEFORE fetching authoritative `swarm.status`,
-                    // then re-check `is_wait_settled` against the fresh roster so a stale `Waiting`
-                    // event followed by a re-wake (`Working`) never falsely reports `settled: true`.
                     drain_buffered_events(
                         &mut rx,
                         swarm_id,
@@ -947,8 +1007,27 @@ pub async fn await_swarm_members(
                         &mut states,
                         &mut faults,
                     );
-                    roster = fetch_swarm_roster(client, swarm_id).await?;
+                    (roster, last_settled) = fetch_swarm_status_snapshot(client, swarm_id).await?;
                     sync_states_from_roster(&watched_names, &roster, &mut states);
+                    check_settled = true;
+                    snapshot_fresh = true;
+                }
+                if check_settled && is_wait_settled(&watched_names, &states, any) {
+                    // Drain any already-buffered events BEFORE fetching authoritative `swarm.status`,
+                    // then re-check `is_wait_settled` against the fresh roster so a stale `Waiting`
+                    // event followed by a re-wake (`Working`) never falsely reports `settled: true`.
+                    if !snapshot_fresh {
+                        drain_buffered_events(
+                            &mut rx,
+                            swarm_id,
+                            &session_to_member,
+                            &mut states,
+                            &mut faults,
+                        );
+                        (roster, last_settled) =
+                            fetch_swarm_status_snapshot(client, swarm_id).await?;
+                        sync_states_from_roster(&watched_names, &roster, &mut states);
+                    }
                     if is_wait_settled(&watched_names, &states, any) {
                         drain_buffered_faults(
                             &mut rx,
@@ -963,6 +1042,7 @@ pub async fn await_swarm_members(
                             &roster,
                             &states,
                             &faults,
+                            &last_settled,
                             true,
                             false,
                         ));

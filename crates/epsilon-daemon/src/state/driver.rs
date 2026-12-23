@@ -6,14 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epsilon_core::{
-    AgentLoop, CoreError, CoreResult, DirectChildSnapshot, QueuedSystemNotice, SwarmManager,
-    TurnExitContext, TurnExitDecision, TurnRunSummary, WorkspaceHandle, classify_turn_exit,
+    AgentLoop, CoreError, CoreResult, DirectChildSnapshot, QueuedSystemNotice, SessionTree,
+    SwarmManager, TurnExitContext, TurnExitDecision, TurnRunSummary, WorkspaceHandle,
+    classify_turn_exit,
 };
 use epsilon_proto::{
-    AgentDisposition, BoardMessage, BoardPayload, CausalProvenance, DaemonEvent, EntryKind,
-    EventScope, FaultClass, MemberState, PromptMode, ScheduleId, SessionEntry, SessionId,
-    SessionMeta, SessionOutcome, SessionState, SwarmId, SystemNoticeKind, TaskInfo, TaskState,
-    TokenUsage, WorkspaceMode,
+    AgentDisposition, AssistantPart, BoardMessage, BoardPayload, CausalProvenance, DaemonEvent,
+    EntryId, EntryKind, EventScope, FaultClass, MemberState, PromptMode, ScheduleId, SessionEntry,
+    SessionId, SessionMeta, SessionOutcome, SessionState, SwarmId, SystemNoticeKind, TaskInfo,
+    TaskState, TokenUsage, WorkspaceMode,
 };
 use tokio::sync::oneshot;
 use tracing::{info, warn};
@@ -23,7 +24,8 @@ use super::rpc_session::{
     collect_tree_entries, is_background_system_session, is_background_system_session_parts,
 };
 use super::{
-    DaemonState, MAX_TRANSIENT_TURN_RETRIES, PendingSessionWork, SessionRecord, clone_core_error,
+    DaemonState, MAX_TRANSIENT_TURN_RETRIES, PendingSessionWork, SessionRecord, SettledTurnOutcome,
+    TurnWaitOutcome, clone_core_error,
 };
 
 /// Panic-safe RAII guard ensuring every `run_session_driver` exit path (normal return,
@@ -33,7 +35,7 @@ pub(super) struct SessionDriverGuard {
     pub(super) state: Arc<DaemonState>,
     pub(super) record: Arc<SessionRecord>,
     pub(super) loop_exited: bool,
-    pub(super) active_done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
+    pub(super) active_done_tx: Option<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
 }
 
 impl SessionDriverGuard {
@@ -55,14 +57,14 @@ impl SessionDriverGuard {
 
     pub(super) fn set_active_done_tx(
         &mut self,
-        done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
+        done_tx: Option<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
     ) {
         self.active_done_tx = done_tx;
     }
 
     pub(super) fn take_active_done_tx(
         &mut self,
-    ) -> Option<oneshot::Sender<CoreResult<TurnRunSummary>>> {
+    ) -> Option<oneshot::Sender<CoreResult<TurnWaitOutcome>>> {
         self.active_done_tx.take()
     }
 }
@@ -161,15 +163,23 @@ impl Drop for SessionDriverGuard {
 
                 // 3. Lock `record.agent` and cancel any orphaned foreground subprocess / dirty
                 //    turn state back to `Idle`.
-                let emitted_idle_via_agent = {
+                let (emitted_idle_via_agent, end_entry_id) = {
                     let mut agent = record.agent.lock().await;
-                    if agent.state() != SessionState::Idle {
+                    let emitted = if agent.state() != SessionState::Idle {
                         agent.cancel_for_drain_without_entry().await;
                         true
                     } else {
                         false
-                    }
+                    };
+                    (emitted, agent.tree().head_id().cloned())
                 };
+                state.record_session_last_settled(
+                    &record.session_id,
+                    end_entry_id,
+                    SettledTurnOutcome::Faulted,
+                    true,
+                    Some(err_msg.clone()),
+                );
 
                 // 4. Flush post-cancel events.
                 state.flush_session_events(&record).await;
@@ -239,6 +249,7 @@ impl Drop for SessionDriverGuard {
                             drained_waiters,
                             done_tx,
                             Err(CoreError::Model(err_msg)),
+                            None,
                         );
                     }
                 } else {
@@ -263,6 +274,7 @@ impl Drop for SessionDriverGuard {
                             drained_waiters,
                             done_tx,
                             Err(CoreError::Model(err_msg)),
+                            None,
                         );
                     }
                 }
@@ -290,6 +302,13 @@ impl Drop for SessionDriverGuard {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 snap.summary.state = SessionState::Idle;
             }
+            self.state.record_session_last_settled(
+                &self.record.session_id,
+                self.record.snapshot_head_id(),
+                SettledTurnOutcome::Faulted,
+                true,
+                Some(err_msg.clone()),
+            );
             let scope = EventScope::Session(self.record.session_id.clone());
             self.state.events.publish(
                 scope.clone(),
@@ -306,7 +325,12 @@ impl Drop for SessionDriverGuard {
                 },
             );
             if !drained_waiters.is_empty() || done_tx.is_some() {
-                resolve_turn_waiters(drained_waiters, done_tx, Err(CoreError::Model(err_msg)));
+                resolve_turn_waiters(
+                    drained_waiters,
+                    done_tx,
+                    Err(CoreError::Model(err_msg)),
+                    None,
+                );
             }
             self.state.drain_notify.notify_waiters();
         }
@@ -740,8 +764,10 @@ impl DaemonState {
                 self.ensure_session_unpersisted_usage_baseline(&record.session_id, agent.tree());
             }
 
+            let start_head_id = agent.tree().head_id().cloned();
             let mut retry_aborted_by_drain = false;
-            let mut result = match preflight {
+            let mut consume_cancel_was_drain = false;
+            let primary_result = match preflight {
                 Err(preflight_err) => {
                     let done_tx = match next_work {
                         PendingSessionWork::Prompt { done_tx, .. }
@@ -903,6 +929,7 @@ impl DaemonState {
                     }
                     PendingSessionWork::ConsumeCancel => {
                         let is_drain_cancel = record.control().is_drain_interrupt_requested();
+                        consume_cancel_was_drain = is_drain_cancel;
                         let reason = record
                             .dispatch
                             .lock()
@@ -924,9 +951,9 @@ impl DaemonState {
             };
 
             // Preserve any unrecoverable primary turn error BEFORE entering the control drain loop
-            // so an overlapping Steer/FollowUp turn succeeding and overwriting `result = Ok(extra)`
-            // can never silently drop `DaemonEvent::TurnError` or the P0.4 worker fault alert.
-            let primary_turn_error: Option<(String, bool)> = result
+            // so an overlapping Steer/FollowUp turn succeeding can never silently drop
+            // `DaemonEvent::TurnError`, the P0.4 worker fault alert, or caller A's error result.
+            let primary_turn_error: Option<(String, bool)> = primary_result
                 .as_ref()
                 .err()
                 .map(|err| (err.to_string(), retry_aborted_by_drain));
@@ -935,15 +962,35 @@ impl DaemonState {
             // Record turn 1's token usage IMMEDIATELY before entering the steer/follow-up drain
             // loop so subsequent `check_session_project_budget` checks observe turn 1's spend AND
             // turn 1's usage is never lost if a follow-up hits the budget cap or errors (`[D62]`).
-            if let Ok(ref summary) = result
+            if let Ok(ref summary) = primary_result
                 && summary.total_usage != TokenUsage::default()
             {
                 self.record_session_project_usage(&record, summary.total_usage)
                     .await;
             }
 
+            // Attribute caller A's own reply and end_entry_id (plus any in-loop steer/notice
+            // drained inside `agent_loop.rs` after A completed) IMMEDIATELY BEFORE entering the
+            // control drain loop so neither overlapping steers/follow-ups nor late cancels can
+            // steal or clobber A's completed outcome (`EPS-TRIAGE-007`).
+            let (mut primary_outcome, mut control_outcome): (
+                CoreResult<TurnWaitOutcome>,
+                Option<CoreResult<TurnWaitOutcome>>,
+            ) = match primary_result {
+                Ok(summary) => {
+                    let (primary, in_loop_control) = build_primary_and_in_loop_control_outcomes(
+                        agent.tree(),
+                        start_head_id.as_ref(),
+                        summary,
+                    );
+                    (Ok(primary), in_loop_control.map(Ok))
+                }
+                Err(err) => (Err(err), None),
+            };
+
             // Before setting `in_turn = false` and releasing `agent`, drain any steer/follow-up
             // or unconsumed cancel that arrived right as `agent` finished its turn!
+            let mut drain_cancel_marked_cancelled = false;
             loop {
                 let ctrl = record.control();
                 if ctrl.is_cancel_requested() {
@@ -959,9 +1006,28 @@ impl DaemonState {
                     } else {
                         let _ = agent.cancel(reason).await;
                     }
-                    if let Ok(ref mut summary) = result {
-                        summary.cancelled = true;
-                        summary.final_state = agent.state();
+                    let final_state = agent.state();
+                    // Never clobber an already cleanly completed turn (`model_turns > 0 && !cancelled`)
+                    // when a cancel arrives right as/after `AssistantTurn` was durably appended.
+                    if let Some(Ok(ref mut ctrl_out)) = control_outcome {
+                        if ctrl_out.summary.model_turns == 0 && !ctrl_out.summary.cancelled {
+                            ctrl_out.summary.cancelled = true;
+                            ctrl_out.summary.final_state = final_state;
+                            ctrl_out.reply.clear();
+                            if is_drain_cancel {
+                                drain_cancel_marked_cancelled = true;
+                            }
+                        }
+                    } else if let Ok(ref mut prim_out) = primary_outcome
+                        && prim_out.summary.model_turns == 0
+                        && !prim_out.summary.cancelled
+                    {
+                        prim_out.summary.cancelled = true;
+                        prim_out.summary.final_state = final_state;
+                        prim_out.reply.clear();
+                        if is_drain_cancel {
+                            drain_cancel_marked_cancelled = true;
+                        }
                     }
                     continue;
                 }
@@ -969,7 +1035,7 @@ impl DaemonState {
                     if let Err(budget_err) = self.check_session_project_budget(&record).await {
                         budget_blocked_control = true;
                         control_turn_error = Some((budget_err.to_string(), false));
-                        result = Err(budget_err);
+                        control_outcome = Some(Err(budget_err));
                         let mut dispatch = record
                             .dispatch
                             .lock()
@@ -978,6 +1044,7 @@ impl DaemonState {
                         dispatch.pending_cancel_reason = None;
                         break;
                     }
+                    let ctrl_start_head = agent.tree().head_id().cloned();
                     let mut extra_summary = TurnRunSummary::default();
                     let extra_initial = agent.run_pending_into(&mut extra_summary).await;
                     let (extra_res, extra_aborted_by_drain) = self
@@ -994,15 +1061,29 @@ impl DaemonState {
                                 self.record_session_project_usage(&record, extra.total_usage)
                                     .await;
                             }
-                            if let Ok(ref mut summary) = result {
-                                merge_turn_summaries(summary, extra);
-                            } else {
-                                result = Ok(extra);
+                            let ctrl_out = build_latest_turn_wait_outcome(
+                                agent.tree(),
+                                ctrl_start_head.as_ref(),
+                                extra,
+                            );
+                            match &mut control_outcome {
+                                Some(Ok(existing)) => {
+                                    merge_turn_summaries(&mut existing.summary, ctrl_out.summary);
+                                    if ctrl_out.end_entry_id.is_some() {
+                                        existing.end_entry_id = ctrl_out.end_entry_id;
+                                    }
+                                    if !ctrl_out.reply.is_empty() || existing.summary.cancelled {
+                                        existing.reply = ctrl_out.reply;
+                                    }
+                                }
+                                _ => {
+                                    control_outcome = Some(Ok(ctrl_out));
+                                }
                             }
                         }
                         Err(err) => {
                             control_turn_error = Some((err.to_string(), extra_aborted_by_drain));
-                            result = Err(err);
+                            control_outcome = Some(Err(err));
                             let mut dispatch = record
                                 .dispatch
                                 .lock()
@@ -1033,18 +1114,20 @@ impl DaemonState {
                 break;
             }
 
+            let effective_outcome = control_outcome.as_ref().unwrap_or(&primary_outcome);
+
             // Between-turn lossless auto-compaction (`#192` P0 #2, ADR 0004): after the turn
             // completes and `dispatch.in_turn` is cleared, compact earlier entries into a single
             // lossless `EntryKind::Compaction` node when prompt tokens reach the configured
             // threshold and enough entries exist beyond `auto_compact_keep_recent`.
-            if let Ok(ref summary) = result
-                && !summary.cancelled
-                && summary.model_turns > 0
+            if let Ok(outcome) = effective_outcome
+                && !outcome.summary.cancelled
+                && outcome.summary.model_turns > 0
                 && !self.is_draining()
                 && let Some(threshold) = self.config.auto_compact_prompt_tokens
             {
                 let observed_prompt_tokens = last_assistant_prompt_tokens(&agent)
-                    .unwrap_or(summary.total_usage.prompt_tokens);
+                    .unwrap_or(outcome.summary.total_usage.prompt_tokens);
                 if observed_prompt_tokens >= threshold {
                     match self
                         .append_lossless_compaction(
@@ -1154,7 +1237,7 @@ impl DaemonState {
             if let Some(seq_before) = board_seq_before_turn {
                 let clean_completion = !was_consume_cancel
                     && !had_turn_error
-                    && matches!(&result, Ok(summary) if !summary.cancelled && summary.model_turns > 0);
+                    && matches!(effective_outcome, Ok(o) if !o.summary.cancelled && o.summary.model_turns > 0);
                 completion_candidate = Some(CompletionNoticeCandidate {
                     board_seq_before_turn: seq_before,
                     excluded: is_system_or_reflector_excluded,
@@ -1173,9 +1256,9 @@ impl DaemonState {
                         let outcome = if had_turn_error {
                             SessionOutcome::Error
                         } else {
-                            match &result {
+                            match effective_outcome {
                                 Err(_) => SessionOutcome::Error,
-                                Ok(s) if s.cancelled => SessionOutcome::Aborted,
+                                Ok(o) if o.summary.cancelled => SessionOutcome::Aborted,
                                 Ok(_) => SessionOutcome::Completed,
                             }
                         };
@@ -1205,9 +1288,17 @@ impl DaemonState {
             // so `PurePreTool`/`CommittedPrevToolOnly` push `RunExistingHead { expected_head_id }`
             // (with ZERO `EntryKind::Cancelled` written) and `MidToolInterrupted` records a
             // `DrainResumed` wake carrying the `[D35]` salvage ref.
-            if let Ok(ref summary) = result
-                && let Some(phase) = summary.drain_interrupt_phase
-            {
+            let effective_drain_phase = effective_outcome
+                .as_ref()
+                .ok()
+                .and_then(|o| o.summary.drain_interrupt_phase)
+                .or_else(|| {
+                    primary_outcome
+                        .as_ref()
+                        .ok()
+                        .and_then(|o| o.summary.drain_interrupt_phase)
+                });
+            if let Some(phase) = effective_drain_phase {
                 match phase {
                     epsilon_proto::DrainInterruptPhase::PurePreTool
                     | epsilon_proto::DrainInterruptPhase::CommittedPrevToolOnly => {
@@ -1234,6 +1325,62 @@ impl DaemonState {
                         self.drain
                             .record_mid_tool_interrupt(&record.session_id, phase);
                     }
+                }
+            }
+
+            // Record distinct `last_settled` turn result (`EPS-TRIAGE-002`) strictly BEFORE
+            // dropping `agent`, posting fault alerts, transitioning swarm member state to
+            // `Waiting`, or resolving waiters.
+            let drain_interrupted = retry_aborted_by_drain
+                || (was_consume_cancel && consume_cancel_was_drain)
+                || drain_cancel_marked_cancelled
+                || primary_turn_error.as_ref().is_some_and(|(_, d)| *d)
+                || control_turn_error.as_ref().is_some_and(|(_, d)| *d)
+                || effective_drain_phase.is_some();
+            if !drain_interrupted {
+                let settled_end_entry_id = effective_outcome
+                    .as_ref()
+                    .ok()
+                    .and_then(|o| o.end_entry_id.clone())
+                    .or_else(|| agent.tree().head_id().cloned());
+                if had_turn_error {
+                    let settled_err = primary_turn_error
+                        .as_ref()
+                        .filter(|(_, d)| !*d)
+                        .map(|(m, _)| m.clone())
+                        .or_else(|| {
+                            control_turn_error
+                                .as_ref()
+                                .filter(|(_, d)| !*d)
+                                .map(|(m, _)| m.clone())
+                        });
+                    self.record_session_last_settled(
+                        &record.session_id,
+                        settled_end_entry_id,
+                        SettledTurnOutcome::Faulted,
+                        true,
+                        settled_err,
+                    );
+                } else if was_consume_cancel
+                    || matches!(effective_outcome, Ok(o) if o.summary.cancelled)
+                {
+                    self.record_session_last_settled(
+                        &record.session_id,
+                        settled_end_entry_id,
+                        SettledTurnOutcome::Cancelled,
+                        false,
+                        None,
+                    );
+                } else if matches!(effective_outcome, Ok(o) if o.summary.model_turns > 0)
+                    || matches!(&primary_outcome, Ok(o) if o.summary.model_turns > 0)
+                {
+                    self.record_session_last_settled(
+                        &record.session_id,
+                        settled_end_entry_id,
+                        SettledTurnOutcome::Completed,
+                        false,
+                        None,
+                    );
                 }
             }
 
@@ -1292,7 +1439,8 @@ impl DaemonState {
                 final_waiters = Some(FinalTurnWaiters {
                     control_waiters,
                     done_tx,
-                    result,
+                    primary_result: primary_outcome,
+                    control_result: control_outcome,
                 });
                 break;
             }
@@ -1313,7 +1461,7 @@ impl DaemonState {
                 )
                 .await;
             }
-            resolve_turn_waiters(control_waiters, done_tx, result);
+            resolve_turn_waiters(control_waiters, done_tx, primary_outcome, control_outcome);
         }
 
         // Driver exited (`dispatch.running == false`): persist `[D79]` post-session telemetry
@@ -1353,9 +1501,10 @@ impl DaemonState {
         // workers, attempt safe non-forced auto-retire (`PR-09`) BEFORE transitioning to `Waiting`
         // so `MemberStateChanged(Killed)` is emitted cleanly without a spurious `Waiting` race.
         let turn_succeeded = !final_had_turn_error
-            && final_waiters
-                .as_ref()
-                .is_some_and(|w| matches!(&w.result, Ok(summary) if !summary.cancelled));
+            && final_waiters.as_ref().is_some_and(|w| {
+                let effective = w.control_result.as_ref().unwrap_or(&w.primary_result);
+                matches!(effective, Ok(outcome) if !outcome.summary.cancelled)
+            });
         let auto_retired = if turn_succeeded {
             self.maybe_auto_retire_ephemeral_member(&record).await
         } else {
@@ -1380,7 +1529,12 @@ impl DaemonState {
         // and `session.prompt(wait: true)` callers observe `active_drivers == 0` immediately.
         drop(driver_guard);
         if let Some(waiters) = final_waiters {
-            resolve_turn_waiters(waiters.control_waiters, waiters.done_tx, waiters.result);
+            resolve_turn_waiters(
+                waiters.control_waiters,
+                waiters.done_tx,
+                waiters.primary_result,
+                waiters.control_result,
+            );
         }
     }
 
@@ -2647,6 +2801,173 @@ pub(super) fn sanitize_fault_alert_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn assistant_turn_text(parts: &[AssistantPart]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        if let AssistantPart::Text { text, .. } = part {
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+fn final_non_tool_assistant_turn_text(kind: &EntryKind) -> Option<String> {
+    let EntryKind::AssistantTurn { parts, .. } = kind else {
+        return None;
+    };
+    if parts
+        .iter()
+        .any(|p| matches!(p, AssistantPart::ToolCall(_)))
+    {
+        return None;
+    }
+    Some(assistant_turn_text(parts))
+}
+
+pub(super) fn extract_latest_assistant_turn_between(
+    tree: &SessionTree,
+    start_head_id: Option<&EntryId>,
+    end_id: &EntryId,
+) -> (Option<EntryId>, String) {
+    let Ok(branch) = tree.active_branch() else {
+        return (None, String::new());
+    };
+    let Some(end_idx) = branch.iter().position(|e| &e.id == end_id) else {
+        return (None, String::new());
+    };
+    let start_idx = match start_head_id {
+        Some(start_id) => match branch.iter().position(|e| &e.id == start_id) {
+            Some(idx) => idx + 1,
+            None => return (None, String::new()),
+        },
+        None => 0,
+    };
+    if start_idx > end_idx {
+        return (None, String::new());
+    }
+    let slice = &branch[start_idx..=end_idx];
+
+    for entry in slice.iter().rev() {
+        if let EntryKind::AssistantTurn { parts, .. } = &entry.kind {
+            return (Some(entry.id.clone()), assistant_turn_text(parts));
+        }
+    }
+    (None, String::new())
+}
+
+pub(super) fn build_latest_turn_wait_outcome(
+    tree: &SessionTree,
+    start_head_id: Option<&EntryId>,
+    summary: TurnRunSummary,
+) -> TurnWaitOutcome {
+    let current_head = tree.head_id().cloned();
+    if summary.cancelled {
+        let end_entry_id = current_head.filter(|head| Some(head) != start_head_id);
+        return TurnWaitOutcome {
+            summary,
+            end_entry_id,
+            reply: String::new(),
+        };
+    }
+    let Some(end_id) = current_head else {
+        return TurnWaitOutcome {
+            summary,
+            end_entry_id: None,
+            reply: String::new(),
+        };
+    };
+    let (assistant_entry_id, reply) =
+        extract_latest_assistant_turn_between(tree, start_head_id, &end_id);
+    let end_entry_id =
+        assistant_entry_id.or_else(|| (Some(&end_id) != start_head_id).then_some(end_id));
+    TurnWaitOutcome {
+        summary,
+        end_entry_id,
+        reply,
+    }
+}
+
+pub(super) fn build_primary_and_in_loop_control_outcomes(
+    tree: &SessionTree,
+    start_head_id: Option<&EntryId>,
+    summary: TurnRunSummary,
+) -> (TurnWaitOutcome, Option<TurnWaitOutcome>) {
+    let current_head = tree.head_id().cloned();
+    if summary.cancelled {
+        let end_entry_id = current_head.filter(|head| Some(head) != start_head_id);
+        return (
+            TurnWaitOutcome {
+                summary,
+                end_entry_id,
+                reply: String::new(),
+            },
+            None,
+        );
+    }
+    let Some(end_id) = current_head else {
+        return (
+            TurnWaitOutcome {
+                summary,
+                end_entry_id: None,
+                reply: String::new(),
+            },
+            None,
+        );
+    };
+
+    if let Ok(branch) = tree.active_branch()
+        && let Some(end_idx) = branch.iter().position(|e| e.id == end_id)
+    {
+        let start_idx = match start_head_id {
+            Some(start_id) => branch
+                .iter()
+                .position(|e| &e.id == start_id)
+                .map(|idx| idx + 1),
+            None => Some(0),
+        };
+        if let Some(start_idx) = start_idx
+            && start_idx <= end_idx
+        {
+            let slice = &branch[start_idx..=end_idx];
+            let mut last_final_primary_assistant: Option<(EntryId, String)> = None;
+            for (offset, entry) in slice.iter().enumerate() {
+                if offset > 0
+                    && matches!(
+                        entry.kind,
+                        EntryKind::UserMessage {
+                            mode: PromptMode::Steer,
+                            ..
+                        } | EntryKind::SystemNotice { .. }
+                    )
+                    && let Some((primary_id, primary_reply)) = last_final_primary_assistant.take()
+                {
+                    let (ctrl_reply_id, ctrl_reply) =
+                        extract_latest_assistant_turn_between(tree, Some(&primary_id), &end_id);
+                    let primary = TurnWaitOutcome {
+                        summary: summary.clone(),
+                        end_entry_id: Some(primary_id),
+                        reply: primary_reply,
+                    };
+                    let in_loop_control = Some(TurnWaitOutcome {
+                        summary,
+                        end_entry_id: ctrl_reply_id.or(Some(end_id)),
+                        reply: ctrl_reply,
+                    });
+                    return (primary, in_loop_control);
+                }
+                if let Some(text) = final_non_tool_assistant_turn_text(&entry.kind) {
+                    last_final_primary_assistant = Some((entry.id.clone(), text));
+                }
+            }
+        }
+    }
+
+    (
+        build_latest_turn_wait_outcome(tree, start_head_id, summary),
+        None,
+    )
+}
+
 pub(super) fn merge_turn_summaries(base: &mut TurnRunSummary, extra: TurnRunSummary) {
     base.model_turns = base.model_turns.saturating_add(extra.model_turns);
     base.tool_calls_executed = base
@@ -2678,25 +2999,28 @@ struct PostTurnTelemetrySnapshot {
 }
 
 pub(super) struct FinalTurnWaiters {
-    pub(super) control_waiters: Vec<oneshot::Sender<CoreResult<TurnRunSummary>>>,
-    pub(super) done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
-    pub(super) result: CoreResult<TurnRunSummary>,
+    pub(super) control_waiters: Vec<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
+    pub(super) done_tx: Option<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
+    pub(super) primary_result: CoreResult<TurnWaitOutcome>,
+    pub(super) control_result: Option<CoreResult<TurnWaitOutcome>>,
 }
 
 pub(super) fn resolve_turn_waiters(
-    control_waiters: Vec<oneshot::Sender<CoreResult<TurnRunSummary>>>,
-    done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
-    result: CoreResult<TurnRunSummary>,
+    control_waiters: Vec<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
+    done_tx: Option<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
+    primary_result: CoreResult<TurnWaitOutcome>,
+    control_result: Option<CoreResult<TurnWaitOutcome>>,
 ) {
+    let waiter_source = control_result.as_ref().unwrap_or(&primary_result);
     for waiter in control_waiters {
-        let cloned = match &result {
-            Ok(summary) => Ok(summary.clone()),
+        let cloned = match waiter_source {
+            Ok(outcome) => Ok(outcome.clone()),
             Err(err) => Err(clone_core_error(err)),
         };
         let _ = waiter.send(cloned);
     }
     if let Some(tx) = done_tx {
-        let _ = tx.send(result);
+        let _ = tx.send(primary_result);
     }
 }
 

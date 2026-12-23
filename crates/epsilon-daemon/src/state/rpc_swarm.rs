@@ -390,11 +390,25 @@ impl DaemonState {
         let params: SwarmIdParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
-        let swarm = swarm_arc.lock().await;
+        let (roster, last_board_seq, shared_cached_content) = {
+            let swarm = swarm_arc.lock().await;
+            (
+                swarm.roster().clone(),
+                swarm.last_board_seq(),
+                swarm.shared_cached_content().map(str::to_owned),
+            )
+        };
+        let mut last_settled = BTreeMap::new();
+        for (name, member) in &roster.members {
+            if let Some(settled) = self.session_last_settled(&member.session_id) {
+                last_settled.insert(name.clone(), settled);
+            }
+        }
         Ok(json!({
-            "roster": swarm.roster(),
-            "last_board_seq": swarm.last_board_seq(),
-            "shared_cached_content": swarm.shared_cached_content(),
+            "roster": roster,
+            "last_board_seq": last_board_seq,
+            "shared_cached_content": shared_cached_content,
+            "last_settled": last_settled,
         }))
     }
 

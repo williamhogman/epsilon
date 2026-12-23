@@ -74,6 +74,13 @@ pub use params::{error_codes, map_core_err, mesh_rpc_error};
 pub(crate) use params::{map_serde_err, parse_optional_params, parse_params, validate_id_slug};
 pub(crate) use rpc_swarm::WakeupGuard;
 
+/// Retained strictly to avoid `dead_code` on `rpc_session.rs::extract_last_assistant_text`
+/// while `rpc_session.rs` remains untouched in this slice.
+#[doc(hidden)]
+pub fn _legacy_extract_last_assistant_text_unused(tree: &SessionTree) -> String {
+    rpc_session::extract_last_assistant_text(tree)
+}
+
 /// Environment variable name carrying a daemon-minted 32-byte CSPRNG hex caller token for
 /// server-side agent provenance authentication (`#7 §3.2`, `F2-C4`).
 pub const ENV_EPSILON_CALLER_TOKEN: &str = "EPSILON_CALLER_TOKEN";
@@ -237,16 +244,66 @@ pub(super) struct CachedDiskSessionSummary {
     pub(super) summary: SessionSummary,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct TurnWaitOutcome {
+    pub(crate) summary: TurnRunSummary,
+    pub(crate) end_entry_id: Option<EntryId>,
+    pub(crate) reply: String,
+}
+
+impl std::ops::Deref for TurnWaitOutcome {
+    type Target = TurnRunSummary;
+
+    fn deref(&self) -> &Self::Target {
+        &self.summary
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettledTurnOutcome {
+    Completed,
+    Faulted,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettledTurnFault {
+    pub session_id: SessionId,
+    pub turn_seq: u64,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_entry_id: Option<EntryId>,
+    pub error: String,
+    pub settled_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettledTurnResult {
+    pub session_id: SessionId,
+    pub turn_seq: u64,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_entry_id: Option<EntryId>,
+    pub outcome: SettledTurnOutcome,
+    pub faulted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub settled_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fault: Option<SettledTurnFault>,
+}
+
 pub(crate) enum PendingSessionWork {
     Prompt {
         text: String,
         mode: PromptMode,
         expected_epoch: Option<u64>,
-        done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
+        done_tx: Option<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
     },
     Notice {
         notice: QueuedSystemNotice,
-        done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
+        done_tx: Option<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
     },
     SwarmMention {
         swarm_id: SwarmId,
@@ -281,7 +338,7 @@ struct DispatchState {
     killed: bool,
     pending_cancel_reason: Option<String>,
     inbox: VecDeque<PendingSessionWork>,
-    control_waiters: Vec<oneshot::Sender<CoreResult<TurnRunSummary>>>,
+    control_waiters: Vec<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
 }
 
 impl DispatchState {
@@ -450,6 +507,9 @@ pub struct DaemonState {
     /// `ProcessRunner` route to the bound sandbox), durably persisted across restarts at
     /// `<home>/compute/session_sandboxes.json`.
     session_sandboxes: StdMutex<BTreeMap<SessionId, crate::compute_rpc::SessionSandboxEntry>>,
+    /// Most recent settled turn outcome per session (`EPS-TRIAGE-002`), strictly distinct from
+    /// live `MemberState` / `SessionState`.
+    session_last_settled: StdMutex<BTreeMap<SessionId, SettledTurnResult>>,
 }
 
 impl DaemonState {
@@ -779,6 +839,7 @@ impl DaemonState {
             active_artifact_uploads: AsyncMutex::new(BTreeMap::new()),
             compute_registry,
             session_sandboxes: StdMutex::new(persisted_session_sandboxes),
+            session_last_settled: StdMutex::new(BTreeMap::new()),
         });
 
         state.hydrate_reflection_tracker_from_telemetry();
@@ -789,6 +850,58 @@ impl DaemonState {
         state.autostart_rendezvous_service_if_configured().await;
         state.revive_from_drain_manifest().await;
         Ok((state, task_exit_rx))
+    }
+
+    pub(super) fn record_session_last_settled(
+        &self,
+        session_id: &SessionId,
+        end_entry_id: Option<EntryId>,
+        outcome: SettledTurnOutcome,
+        faulted: bool,
+        error: Option<String>,
+    ) {
+        let settled_at_ms = self.clock.now_ms();
+        let mut guard = self
+            .session_last_settled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = guard.get(session_id);
+        let turn_seq = prev.map_or(1, |p| p.turn_seq.saturating_add(1));
+        let turn_id = format!("{session_id}:turn-{turn_seq}");
+        let last_fault = if faulted {
+            Some(SettledTurnFault {
+                session_id: session_id.clone(),
+                turn_seq,
+                turn_id: turn_id.clone(),
+                end_entry_id: end_entry_id.clone(),
+                error: error.clone().unwrap_or_else(|| "turn faulted".to_owned()),
+                settled_at_ms,
+            })
+        } else {
+            prev.and_then(|p| p.last_fault.clone())
+        };
+        guard.insert(
+            session_id.clone(),
+            SettledTurnResult {
+                session_id: session_id.clone(),
+                turn_seq,
+                turn_id,
+                end_entry_id,
+                outcome,
+                faulted,
+                error,
+                settled_at_ms,
+                last_fault,
+            },
+        );
+    }
+
+    pub(super) fn session_last_settled(&self, session_id: &SessionId) -> Option<SettledTurnResult> {
+        self.session_last_settled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .cloned()
     }
 
     async fn reload_persisted_swarms(
