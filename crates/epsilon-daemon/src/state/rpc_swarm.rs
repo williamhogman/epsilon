@@ -52,6 +52,70 @@ impl Drop for WakeupGuard {
     }
 }
 
+/// Verified board sender identity returned by [`DaemonState::resolve_and_authorize_board_sender`].
+pub(crate) struct ResolvedBoardSender {
+    pub(crate) effective_from: String,
+    pub(crate) is_cross_swarm: bool,
+}
+
+/// Cancellation-safe RAII guard granting a verified cross-swarm sender temporary capability to
+/// post to the target swarm's board, revoking it on normal exit, error, panic, or future drop.
+pub(crate) struct ScopedCrossSwarmActorGuard<'a> {
+    pub(crate) swarm: &'a mut SwarmManager,
+    actor: Option<String>,
+}
+
+impl<'a> ScopedCrossSwarmActorGuard<'a> {
+    pub(crate) fn enter(
+        swarm: &'a mut SwarmManager,
+        sender: &ResolvedBoardSender,
+    ) -> Result<Self, RpcError> {
+        let actor = if sender.is_cross_swarm && !swarm.can_post_to_board(&sender.effective_from) {
+            swarm
+                .authorize_scope_actor(sender.effective_from.clone())
+                .map_err(map_core_err)?;
+            Some(sender.effective_from.clone())
+        } else {
+            None
+        };
+        Ok(Self { swarm, actor })
+    }
+}
+
+impl Drop for ScopedCrossSwarmActorGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(actor) = self.actor.take() {
+            self.swarm.revoke_scope_actor(&actor);
+        }
+    }
+}
+
+/// Map `CoreError` from board posting/resolving into a clear, actionable `RpcError`
+/// (`EPS-TRIAGE-003`, `PR-08`).
+pub(crate) fn map_board_sender_core_err(
+    err: CoreError,
+    target_swarm_id: &SwarmId,
+    sender: &str,
+) -> RpcError {
+    if matches!(&err, CoreError::NotFound(msg) if msg == &format!("swarm member '{sender}'")) {
+        if sender == "solo" {
+            return RpcError::new(
+                error_codes::NOT_FOUND,
+                format!(
+                    "unknown swarm member 'solo' in swarm '{target_swarm_id}': 'solo' is a solo-session identity (inherited from $EPSILON_AGENT without $EPSILON_SWARM), not a member of swarm '{target_swarm_id}'; solo sessions cannot impersonate 'user' or swarm members — post from an active swarm member (with $EPSILON_SWARM) or an operator session"
+                ),
+            );
+        }
+        return RpcError::new(
+            error_codes::NOT_FOUND,
+            format!(
+                "unknown swarm member '{sender}' in swarm '{target_swarm_id}': sender must be an active member of '{target_swarm_id}', a verified cross-swarm member (via 'from_swarm'), or an authorized system/scope actor"
+            ),
+        );
+    }
+    map_core_err(err)
+}
+
 impl DaemonState {
     pub(crate) async fn rpc_swarm_create(
         self: &Arc<Self>,
@@ -2438,27 +2502,163 @@ impl DaemonState {
         Ok(out)
     }
 
-    pub(crate) async fn rpc_board_post(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
-        let params: BoardPostParams = parse_params(params)?;
-        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
-        if params.from.trim().is_empty() {
+    /// Resolve and authorize a board sender against `target_swarm_id`, enforcing fail-closed
+    /// cross-swarm identity verification (`PR-08`, `EPS-TRIAGE-001`, `EPS-TRIAGE-003`).
+    pub(crate) async fn resolve_and_authorize_board_sender(
+        &self,
+        target_swarm_id: &SwarmId,
+        raw_from: &str,
+        from_swarm: Option<&SwarmId>,
+    ) -> Result<ResolvedBoardSender, RpcError> {
+        let trimmed_from = raw_from.trim();
+        if trimmed_from.is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
-                "board.post 'from' must not be empty",
+                "board sender 'from' must not be empty",
             ));
         }
-        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
-        let explicit_to = params.to.unwrap_or_default();
-        let urgent = params.urgent.unwrap_or(false);
 
+        // Anti-forgery: callers must never supply a raw `swarm:<src>/<member>` (or `@swarm:...`)
+        // string in `from`.
+        if trimmed_from
+            .trim_start_matches('@')
+            .to_ascii_lowercase()
+            .starts_with("swarm:")
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "swarm-qualified sender '{trimmed_from}' cannot be passed raw in 'from'; pass plain member name in 'from' with 'from_swarm'"
+                ),
+            ));
+        }
+
+        if let Some(source_swarm_id) = from_swarm {
+            validate_id_slug("from_swarm", source_swarm_id.as_str())?;
+            // `coordinator` is a reserved member role in `is_reserved_system_slug` (so workers
+            // cannot claim it in `swarm.add`), but it IS a real swarm member that legitimately
+            // posts cross-swarm. Reject only non-member reserved system/owner/broadcast actors.
+            if epsilon_core::is_authorized_system_actor(trimmed_from)
+                || (epsilon_core::is_reserved_system_slug(trimmed_from)
+                    && trimmed_from != epsilon_core::COORDINATOR_NAME)
+            {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "reserved system/owner actor '{trimmed_from}' cannot specify 'from_swarm'"
+                    ),
+                ));
+            }
+            if trimmed_from
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | ':' | '@'))
+            {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "cross-swarm board sender '{trimmed_from}' must not contain whitespace, control characters, '/', ':', or '@'"
+                    ),
+                ));
+            }
+
+            if source_swarm_id == target_swarm_id {
+                return Ok(ResolvedBoardSender {
+                    effective_from: trimmed_from.to_owned(),
+                    is_cross_swarm: false,
+                });
+            }
+
+            let source_swarm_arc = self
+                .swarms
+                .lock()
+                .await
+                .get(source_swarm_id)
+                .cloned()
+                .ok_or_else(|| {
+                    RpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!(
+                            "unknown source swarm '{source_swarm_id}' for cross-swarm board post from '{trimmed_from}' to '{target_swarm_id}'"
+                        ),
+                    )
+                })?;
+
+            // Lock `source_swarm_arc` in a narrow lexical scope and drop it before returning so two
+            // swarm locks are NEVER held simultaneously.
+            {
+                let source_swarm = source_swarm_arc.lock().await;
+                if source_swarm.roster().archived {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "archived source swarm '{source_swarm_id}' cannot post cross-swarm to '{target_swarm_id}'"
+                        ),
+                    ));
+                }
+                let Some(member) = source_swarm.member(trimmed_from) else {
+                    return Err(RpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!(
+                            "unknown swarm member '{trimmed_from}' in source swarm '{source_swarm_id}' (cannot post cross-swarm to '{target_swarm_id}')"
+                        ),
+                    ));
+                };
+                if member.state == MemberState::Killed {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "killed member '{trimmed_from}' in source swarm '{source_swarm_id}' cannot post cross-swarm to '{target_swarm_id}'"
+                        ),
+                    ));
+                }
+            }
+
+            return Ok(ResolvedBoardSender {
+                effective_from: format!("swarm:{source_swarm_id}/{trimmed_from}"),
+                is_cross_swarm: true,
+            });
+        }
+
+        Ok(ResolvedBoardSender {
+            effective_from: trimmed_from.to_owned(),
+            is_cross_swarm: false,
+        })
+    }
+
+    pub(crate) fn enter_cross_swarm_actor_guard<'a>(
+        swarm: &'a mut SwarmManager,
+        sender: &ResolvedBoardSender,
+    ) -> Result<ScopedCrossSwarmActorGuard<'a>, RpcError> {
+        ScopedCrossSwarmActorGuard::enter(swarm, sender)
+    }
+
+    pub(crate) fn map_board_sender_core_err(
+        err: CoreError,
+        target_swarm_id: &SwarmId,
+        sender: &str,
+    ) -> RpcError {
+        map_board_sender_core_err(err, target_swarm_id, sender)
+    }
+
+    pub(crate) async fn rpc_board_post_resolved(
+        self: &Arc<Self>,
+        swarm_id: SwarmId,
+        sender: ResolvedBoardSender,
+        body: String,
+        explicit_to: Vec<String>,
+        urgent: bool,
+    ) -> Result<Value, RpcError> {
+        let swarm_arc = self.get_swarm(&swarm_id).await?;
         let bus_kp = self.load_or_generate_bus_identity_key().await?;
         let author_peer = bus_kp.peer_id();
         let (message, wake_ups, member_meta, wakeup_guards) = {
             let mut swarm = swarm_arc.lock().await;
-            let (msg, _env, wakes) = swarm
+            let guard = ScopedCrossSwarmActorGuard::enter(&mut swarm, &sender)?;
+            let (msg, _env, wakes) = guard
+                .swarm
                 .post_board_signed(
-                    &params.from,
-                    params.body,
+                    &sender.effective_from,
+                    body,
                     &explicit_to,
                     urgent,
                     author_peer,
@@ -2466,17 +2666,17 @@ impl DaemonState {
                     &Ed25519Verifier,
                 )
                 .await
-                .map_err(map_core_err)?;
+                .map_err(|err| map_board_sender_core_err(err, &swarm_id, &sender.effective_from))?;
             let mut meta = BTreeMap::new();
             let mut guards = Vec::with_capacity(wakes.len());
             for w in &wakes {
                 guards.push(self.begin_session_wakeup(&w.session_id));
-                if let Some(m) = swarm.member(&w.member) {
+                if let Some(m) = guard.swarm.member(&w.member) {
                     meta.insert(
                         w.member.clone(),
                         (
                             m.workspace_path.clone(),
-                            swarm.member_session_path(&w.member),
+                            guard.swarm.member_session_path(&w.member),
                         ),
                     );
                 }
@@ -2485,8 +2685,8 @@ impl DaemonState {
         };
 
         self.deliver_board_wakeups(
-            &params.swarm_id,
-            &params.from,
+            &swarm_id,
+            &sender.effective_from,
             message.seq,
             &wake_ups,
             &member_meta,
@@ -2495,13 +2695,30 @@ impl DaemonState {
         .map_err(map_core_err)?;
         drop(wakeup_guards);
 
-        self.flush_swarm_events(&params.swarm_id).await;
-        self.notify_swarm_activity(&params.swarm_id).await;
-        self.sync_swarm_stall_status(&params.swarm_id).await;
+        self.flush_swarm_events(&swarm_id).await;
+        self.notify_swarm_activity(&swarm_id).await;
+        self.sync_swarm_stall_status(&swarm_id).await;
         Ok(json!({
             "message": message,
             "wake_ups": wake_ups,
         }))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn rpc_board_post(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+        let params: BoardPostParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let sender = self
+            .resolve_and_authorize_board_sender(&params.swarm_id, &params.from, None)
+            .await?;
+        self.rpc_board_post_resolved(
+            params.swarm_id,
+            sender,
+            params.body,
+            params.to.unwrap_or_default(),
+            params.urgent.unwrap_or(false),
+        )
+        .await
     }
 
     pub(crate) async fn rpc_board_tail(&self, params: Value) -> Result<Value, RpcError> {

@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use epsilon_core::{CanonicalBoardKind, canonical_board_kind};
 use epsilon_daemon::RpcClient;
 use epsilon_proto::{
-    BoardEntry, BoardEntryKind, BoardPayload, BoardResolutionStatus, BoardThreadSummary,
-    ResolvedBoardEntry,
+    BoardEntry, BoardEntryKind, BoardMessage, BoardPayload, BoardResolutionStatus,
+    BoardThreadSummary, ResolvedBoardEntry, SwarmId,
 };
 use serde_json::{Value, json};
 
@@ -19,9 +19,69 @@ use super::board_routing::{
 };
 use super::swarm::run_board_command_legacy;
 use super::{
-    BoardArgs, BoardCommands, CliError, CliResult, ENV_EPSILON_AGENT, non_empty_env_string,
-    print_json, read_optional_text_or_file, resolve_swarm_id,
+    BoardArgs, BoardCommands, CliError, CliResult, ENV_EPSILON_AGENT, ENV_EPSILON_SWARM,
+    non_empty_env_string, print_json, read_optional_text_or_file, resolve_swarm_id,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedCliBoardSender {
+    from: String,
+    from_swarm: Option<SwarmId>,
+}
+
+/// Deterministically resolve CLI board sender identity (`from` + optional originating
+/// `from_swarm`) without ever silently rewriting solo or agent identities (`PR-08`).
+fn resolve_cli_board_sender(
+    target_swarm: &SwarmId,
+    cli_from: Option<String>,
+    env_agent: Option<String>,
+    env_swarm: Option<String>,
+) -> ResolvedCliBoardSender {
+    let env_agent = env_agent
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let env_swarm = env_swarm
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    match cli_from {
+        None => match env_agent {
+            Some(agent) => {
+                let from_swarm = if epsilon_core::is_authorized_system_actor(&agent) {
+                    None
+                } else {
+                    env_swarm
+                        .map(SwarmId::from)
+                        .filter(|src| src != target_swarm)
+                };
+                ResolvedCliBoardSender {
+                    from: agent,
+                    from_swarm,
+                }
+            }
+            None => ResolvedCliBoardSender {
+                from: "user".to_owned(),
+                from_swarm: None,
+            },
+        },
+        Some(explicit) => {
+            let trimmed = explicit.trim().to_owned();
+            let from_swarm = if env_agent.as_deref() == Some(trimmed.as_str())
+                && !epsilon_core::is_authorized_system_actor(&trimmed)
+            {
+                env_swarm
+                    .map(SwarmId::from)
+                    .filter(|src| src != target_swarm)
+            } else {
+                None
+            };
+            ResolvedCliBoardSender {
+                from: trimmed,
+                from_swarm,
+            }
+        }
+    }
+}
 
 pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) -> CliResult<()> {
     let json_out = args.json;
@@ -39,38 +99,13 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
             file,
             message,
         } => {
-            if kind.is_none()
-                && thread.is_none()
-                && reply_to.is_none()
-                && payload_json.is_none()
-                && delegated_by.is_none()
-            {
-                return run_board_command_legacy(
-                    client,
-                    BoardArgs {
-                        json: json_out,
-                        command: BoardCommands::Post {
-                            swarm,
-                            from,
-                            delegated_by,
-                            to,
-                            urgent,
-                            kind,
-                            thread,
-                            reply_to,
-                            payload_json,
-                            file,
-                            message,
-                        },
-                    },
-                )
-                .await;
-            }
-
             let swarm_id = resolve_swarm_id(swarm)?;
-            let sender = from
-                .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
-                .unwrap_or_else(|| "user".to_owned());
+            let resolved_sender = resolve_cli_board_sender(
+                &swarm_id,
+                from,
+                non_empty_env_string(ENV_EPSILON_AGENT),
+                non_empty_env_string(ENV_EPSILON_SWARM),
+            );
 
             let inline = if message.is_empty() {
                 None
@@ -86,6 +121,58 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
                     ));
                 }
             };
+
+            let is_plain_v1 = kind.is_none()
+                && thread.is_none()
+                && reply_to.is_none()
+                && payload_json.is_none()
+                && delegated_by.is_none();
+
+            if is_plain_v1 {
+                let mut params = json!({
+                    "swarm_id": swarm_id,
+                    "from": resolved_sender.from,
+                    "body": body,
+                    "urgent": urgent,
+                });
+                if let Some(obj) = params.as_object_mut() {
+                    if let Some(src_swarm) = resolved_sender.from_swarm {
+                        obj.insert("from_swarm".to_owned(), json!(src_swarm));
+                    }
+                    if !to.is_empty() {
+                        obj.insert("to".to_owned(), json!(to));
+                    }
+                }
+
+                let val = client.call("board.post", params).await?;
+                if json_out {
+                    print_json(&val)?;
+                } else if let Some(msg) = val
+                    .get("message")
+                    .and_then(|v| serde_json::from_value::<BoardMessage>(v.clone()).ok())
+                {
+                    let delegated_suffix = msg
+                        .delegated_by
+                        .as_deref()
+                        .map(|d| format!(" [delegated by {d}]"))
+                        .unwrap_or_default();
+                    println!("#{} from @{}{} posted", msg.seq, msg.from, delegated_suffix);
+                    let woken = extract_woken_members_from_post_response(&val);
+                    let analysis = analyze_post_routing(
+                        &msg.body,
+                        BoardEntryKind::Message,
+                        Some(&to),
+                        &msg.mentions,
+                        woken,
+                    );
+                    for line in format_post_routing_lines(&analysis) {
+                        println!("{line}");
+                    }
+                } else {
+                    print_json(&val)?;
+                }
+                return Ok(());
+            }
 
             let parsed_payload: Option<BoardPayload> =
                 match payload_json {
@@ -117,12 +204,15 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
 
             let mut params = json!({
                 "swarm_id": swarm_id,
-                "from": sender,
+                "from": resolved_sender.from,
                 "body": body,
                 "urgent": urgent,
                 "kind": parsed_kind,
             });
             if let Some(obj) = params.as_object_mut() {
+                if let Some(src_swarm) = resolved_sender.from_swarm {
+                    obj.insert("from_swarm".to_owned(), json!(src_swarm));
+                }
                 if !to.is_empty() {
                     obj.insert("to".to_owned(), json!(to));
                 }
@@ -246,19 +336,25 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
             rationale,
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let sender = from
-                .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
-                .unwrap_or_else(|| "user".to_owned());
+            let resolved_sender = resolve_cli_board_sender(
+                &swarm_id,
+                from,
+                non_empty_env_string(ENV_EPSILON_AGENT),
+                non_empty_env_string(ENV_EPSILON_SWARM),
+            );
             let target_op_id = validate_cli_required_id("<OP_ID>", &op_id)?;
             let parsed_status: BoardResolutionStatus = status.parse().map_err(CliError::Usage)?;
 
             let mut params = json!({
                 "swarm_id": swarm_id,
-                "from": sender,
+                "from": resolved_sender.from,
                 "target_op_id": target_op_id,
                 "status": parsed_status,
             });
             if let Some(obj) = params.as_object_mut() {
+                if let Some(src_swarm) = resolved_sender.from_swarm {
+                    obj.insert("from_swarm".to_owned(), json!(src_swarm));
+                }
                 if let Some(c) = choice.filter(|s| !s.trim().is_empty()) {
                     obj.insert("chosen_option".to_owned(), json!(c));
                 }
@@ -729,8 +825,9 @@ mod tests {
     };
 
     use super::{
-        format_posted_entry_line, format_resolved_entry_line, format_thread_summary_line,
-        select_board_routing_reports, validate_cli_optional_id,
+        ResolvedCliBoardSender, format_posted_entry_line, format_resolved_entry_line,
+        format_thread_summary_line, resolve_cli_board_sender, select_board_routing_reports,
+        validate_cli_optional_id,
     };
     use crate::commands::{BoardArgs, BoardCommands, Commands, parse_cli_from};
 
@@ -1090,5 +1187,122 @@ mod tests {
         };
         let tline = format_thread_summary_line(&summary);
         assert!(tline.contains("thr-1 [decision_request] resolved:approved entries=2"));
+    }
+
+    #[test]
+    fn resolve_cli_board_sender_preserves_cross_swarm_and_blocks_impersonation() {
+        let build = SwarmId::from("build");
+
+        // Operator default (neither CLI --from nor env set).
+        assert_eq!(
+            resolve_cli_board_sender(&build, None, None, None),
+            ResolvedCliBoardSender {
+                from: "user".to_owned(),
+                from_swarm: None,
+            }
+        );
+
+        // Same-swarm inherited env omits `from_swarm`.
+        assert_eq!(
+            resolve_cli_board_sender(
+                &build,
+                None,
+                Some("coordinator".to_owned()),
+                Some("build".to_owned()),
+            ),
+            ResolvedCliBoardSender {
+                from: "coordinator".to_owned(),
+                from_swarm: None,
+            }
+        );
+
+        // Cross-swarm inherited env preserves originating `$EPSILON_SWARM`.
+        assert_eq!(
+            resolve_cli_board_sender(
+                &build,
+                None,
+                Some("coordinator".to_owned()),
+                Some("quality".to_owned()),
+            ),
+            ResolvedCliBoardSender {
+                from: "coordinator".to_owned(),
+                from_swarm: Some(SwarmId::from("quality")),
+            }
+        );
+
+        // Cross-swarm redundant explicit `--from coordinator` matching `$EPSILON_AGENT` keeps `from_swarm`.
+        assert_eq!(
+            resolve_cli_board_sender(
+                &build,
+                Some(" coordinator ".to_owned()),
+                Some("coordinator".to_owned()),
+                Some("quality".to_owned()),
+            ),
+            ResolvedCliBoardSender {
+                from: "coordinator".to_owned(),
+                from_swarm: Some(SwarmId::from("quality")),
+            }
+        );
+
+        // Solo session inherited env (`EPSILON_AGENT=solo`, no `EPSILON_SWARM`) NEVER rewrites to `user`.
+        assert_eq!(
+            resolve_cli_board_sender(&build, None, Some("solo".to_owned()), None),
+            ResolvedCliBoardSender {
+                from: "solo".to_owned(),
+                from_swarm: None,
+            }
+        );
+
+        // Authorized system/owner actor never attaches `from_swarm` even if `$EPSILON_SWARM` is set.
+        assert_eq!(
+            resolve_cli_board_sender(
+                &build,
+                None,
+                Some("user".to_owned()),
+                Some("quality".to_owned()),
+            ),
+            ResolvedCliBoardSender {
+                from: "user".to_owned(),
+                from_swarm: None,
+            }
+        );
+        assert_eq!(
+            resolve_cli_board_sender(
+                &build,
+                Some("system".to_owned()),
+                Some("system".to_owned()),
+                Some("quality".to_owned()),
+            ),
+            ResolvedCliBoardSender {
+                from: "system".to_owned(),
+                from_swarm: None,
+            }
+        );
+
+        // Explicit different `--from` does not inherit an unrelated `$EPSILON_SWARM`.
+        assert_eq!(
+            resolve_cli_board_sender(
+                &build,
+                Some("lead-alpha".to_owned()),
+                Some("coordinator".to_owned()),
+                Some("quality".to_owned()),
+            ),
+            ResolvedCliBoardSender {
+                from: "lead-alpha".to_owned(),
+                from_swarm: None,
+            }
+        );
+        assert_eq!(
+            resolve_cli_board_sender(
+                &build,
+                Some("user".to_owned()),
+                Some("coordinator".to_owned()),
+                Some("quality".to_owned()),
+            ),
+            ResolvedCliBoardSender {
+                from: "user".to_owned(),
+                from_swarm: None,
+            }
+        );
     }
 }
