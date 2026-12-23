@@ -1428,6 +1428,9 @@ pub enum SwarmCommands {
         /// Target swarm ID (defaults to `$EPSILON_SWARM`).
         #[arg(long, value_name = "ID")]
         swarm: Option<String>,
+        /// Include separately sampled session state, background tasks and cached health on this node.
+        #[arg(long)]
+        activity: bool,
     },
     /// Render the hierarchical parent-child agent tree for a swarm.
     Tree {

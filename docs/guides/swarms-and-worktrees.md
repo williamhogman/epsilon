@@ -71,6 +71,23 @@ epsilon swarm status --swarm auth-refactor
 epsilon swarm tree --swarm auth-refactor
 ```
 
+For a closer look at each member (proposed), run
+`epsilon swarm status --swarm auth-refactor --activity`. Add `--json` for the
+`activity` map keyed by member name. Roster state, session state, background
+tasks and the last cached health sample are separate observations on the
+target node. A `working` member can have an `idle` session and running tasks.
+The last task event records a start or finish. A sample can predate a stop
+or a new turn. Neither timestamp proves current progress.
+
+The view shows recorded wait and block reasons when available. Members
+hosted on another peer or without a matching session show unknown activity.
+A missing health sample is `null`. The `swarm_wait_task_ids` field identifies
+running tasks whose recorded command is a simple, direct `epsilon swarm wait`
+invocation. A wait can be quiet. Complex shell scripts remain unclassified,
+and this label leaves the health sample unchanged. The added fields omit commands, logs and
+transcript text. Use a running task ID with `epsilon task status` on the same
+node to investigate further.
+
 To inspect every active agent across solo sessions, swarms, and mesh-scoped agents in one view, use `epsilon agent`:
 
 ```bash
