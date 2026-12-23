@@ -1,12 +1,19 @@
 //! Pure deterministic Layer-2 contrastive adoption gate (`[D4]`, `PR-01`, `PR-08`).
 //!
 //! Evaluates a baseline arm against zero or more candidate arms on identical offline
-//! primary probes and mandatory/optional regression controls. Fails closed on unknown
-//! input fields, unsafe identifiers, schema errors, missing mandatory controls, suite
-//! mismatches, ungraded outcomes, verdict leaks, missing provenance, confounded
-//! (non-isolated) baseline or candidate provenance, budget violations, mandatory
-//! control failures (even when baseline also fails), and ties. Baseline is ALWAYS
-//! retained in the pool (`KeepBase` is first-class).
+//! primary probes and strictly disjoint mandatory/optional regression controls. Fails
+//! closed on unknown input fields, unsafe identifiers, schema errors, overlapping
+//! primary/control case IDs, missing mandatory controls, suite mismatches, ungraded
+//! outcomes, verdict leaks, missing or identical provenance, confounded (non-isolated)
+//! baseline or candidate provenance, symmetric baseline/candidate budget violations,
+//! mandatory control failures (even when baseline also fails), and ties. Baseline is
+//! ALWAYS retained in the pool (`KeepBase` is first-class).
+//!
+//! Scope notes:
+//! - `provenance_ref` is caller-declared metadata, not cryptographic authentication.
+//! - Omitting `budgets.require_matched_requests` and `budgets.max_*` leaves
+//!   request/token/cost budgets unconstrained; callers requiring matched-cost discipline
+//!   must declare `budgets.require_matched_requests: true` and/or explicit `max_*` caps.
 //!
 //! Strictly deterministic: uses only `BTreeMap`/`BTreeSet`, performs zero I/O, and reads
 //! zero wall-clock or ambient state (`PR-01`).
@@ -96,6 +103,8 @@ impl fmt::Display for EvidenceKind {
 }
 
 /// Measured evidence for a single baseline or candidate arm.
+///
+/// Note: `provenance_ref` is caller-declared metadata, not cryptographic authentication.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArmEvidence {
@@ -118,6 +127,11 @@ pub struct ArmEvidence {
 }
 
 /// Optional budget parity and ceiling constraints for a contrastive trial.
+///
+/// Omitting `require_matched_requests` and `max_*` leaves request/token/cost budgets
+/// unconstrained. Callers requiring matched-cost discipline must declare
+/// `require_matched_requests: true` and/or explicit `max_*` caps (enforced symmetrically on
+/// both baseline and candidates).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContrastBudgets {
@@ -175,9 +189,13 @@ pub enum RejectionReason {
         missing_baseline: bool,
         missing_candidate: bool,
     },
+    IdenticalProvenance,
     UnmatchedBudget {
         baseline_requests: Option<u64>,
         candidate_requests: Option<u64>,
+    },
+    MissingBudgetMetric {
+        metric: String,
     },
     BudgetExceeded {
         metric: String,
@@ -231,6 +249,9 @@ impl fmt::Display for RejectionReason {
                 f,
                 "missing_provenance (missing_baseline={missing_baseline}, missing_candidate={missing_candidate})"
             ),
+            Self::IdenticalProvenance => {
+                f.write_str("identical_provenance (candidate matches baseline provenance_ref)")
+            }
             Self::UnmatchedBudget {
                 baseline_requests,
                 candidate_requests,
@@ -240,6 +261,9 @@ impl fmt::Display for RejectionReason {
                 fmt_opt_u64(*baseline_requests),
                 fmt_opt_u64(*candidate_requests)
             ),
+            Self::MissingBudgetMetric { metric } => {
+                write!(f, "missing_budget_metric ({metric})")
+            }
             Self::BudgetExceeded {
                 metric,
                 observed,
@@ -338,6 +362,8 @@ pub struct CandidateAssessment {
 pub struct ContrastReport {
     pub schema_version: u32,
     pub trial_id: String,
+    #[serde(default)]
+    pub budgets: ContrastBudgets,
     pub decision: ContrastDecision,
     pub baseline: ArmScoreSummary,
     pub candidates: Vec<CandidateAssessment>,
@@ -474,6 +500,17 @@ pub fn evaluate_contrast(trial: &ContrastTrial) -> ContrastReport {
         invalid_reasons.push("baseline.verdict_leak_detected is true".to_owned());
     }
 
+    // Primary probes and control suites MUST be strictly disjoint (counts only).
+    let primary_control_overlap = baseline_primary
+        .keys()
+        .filter(|k| baseline_controls.contains_key(*k))
+        .count();
+    if primary_control_overlap > 0 {
+        invalid_reasons.push(format!(
+            "primary and controls suites must have disjoint case_ids ({primary_control_overlap} overlapping)"
+        ));
+    }
+
     // Build mandatory control specification map.
     // Fail-closed: if controls_spec is empty, every baseline control defaults to mandatory = true;
     // at least one control MUST have mandatory = true.
@@ -522,6 +559,24 @@ pub fn evaluate_contrast(trial: &ContrastTrial) -> ContrastReport {
             "budgets.require_matched_requests is true but baseline.requests is missing".to_owned(),
         );
     }
+    check_baseline_budget_cap(
+        "requests",
+        trial.baseline.requests,
+        trial.budgets.max_requests,
+        &mut invalid_reasons,
+    );
+    check_baseline_budget_cap(
+        "tokens",
+        trial.baseline.tokens,
+        trial.budgets.max_tokens,
+        &mut invalid_reasons,
+    );
+    check_baseline_budget_cap(
+        "cost_micros",
+        trial.baseline.cost_micros,
+        trial.budgets.max_cost_micros,
+        &mut invalid_reasons,
+    );
 
     let mandatory_controls_total = control_mandatory.values().filter(|&&m| m).count();
     let optional_controls_total = control_mandatory
@@ -541,6 +596,7 @@ pub fn evaluate_contrast(trial: &ContrastTrial) -> ContrastReport {
         return ContrastReport {
             schema_version: CONTRAST_TRIAL_SCHEMA_VERSION,
             trial_id: sanitize_id_for_report(&trial.trial_id),
+            budgets: trial.budgets.clone(),
             decision: ContrastDecision::InvalidEvidence {
                 reasons: invalid_reasons,
             },
@@ -560,6 +616,7 @@ pub fn evaluate_contrast(trial: &ContrastTrial) -> ContrastReport {
         return ContrastReport {
             schema_version: CONTRAST_TRIAL_SCHEMA_VERSION,
             trial_id: trial.trial_id.clone(),
+            budgets: trial.budgets.clone(),
             decision: ContrastDecision::KeepBase {
                 reason: KeepBaseReason::NoCandidates,
             },
@@ -703,6 +760,12 @@ pub fn evaluate_contrast(trial: &ContrastTrial) -> ContrastReport {
                 missing_baseline: missing_baseline_prov,
                 missing_candidate: missing_candidate_prov,
             });
+        } else if let (Some(base_prov), Some(cand_prov)) = (
+            trial.baseline.provenance_ref.as_deref(),
+            cand.provenance_ref.as_deref(),
+        ) && base_prov == cand_prov
+        {
+            rejections.push(RejectionReason::IdenticalProvenance);
         }
 
         // Budget parity and ceiling checks (fail closed when cap is set and metric is missing).
@@ -816,9 +879,34 @@ pub fn evaluate_contrast(trial: &ContrastTrial) -> ContrastReport {
     ContrastReport {
         schema_version: CONTRAST_TRIAL_SCHEMA_VERSION,
         trial_id: trial.trial_id.clone(),
+        budgets: trial.budgets.clone(),
         decision,
         baseline: baseline_summary,
         candidates: assessments,
+    }
+}
+
+fn check_baseline_budget_cap(
+    metric: &str,
+    observed: Option<u64>,
+    limit: Option<u64>,
+    invalid_reasons: &mut Vec<String>,
+) {
+    let Some(cap) = limit else {
+        return;
+    };
+    match observed {
+        Some(obs) if obs > cap => {
+            invalid_reasons.push(format!(
+                "baseline.{metric} ({obs}) exceeds budgets.max_{metric} ({cap})"
+            ));
+        }
+        Some(_) => {}
+        None => {
+            invalid_reasons.push(format!(
+                "baseline.{metric} is missing while budgets.max_{metric}={cap} is enforced"
+            ));
+        }
     }
 }
 
@@ -841,10 +929,8 @@ fn check_budget_cap(
         }
         Some(_) => {}
         None => {
-            rejections.push(RejectionReason::MismatchedSuite {
-                detail: format!(
-                    "missing candidate budget metric '{metric}' while max_{metric}={cap} is enforced"
-                ),
+            rejections.push(RejectionReason::MissingBudgetMetric {
+                metric: metric.to_owned(),
             });
         }
     }
@@ -984,6 +1070,27 @@ fn sanitize_markdown_inline(raw: &str) -> String {
     out
 }
 
+fn format_budget_policy(budgets: &ContrastBudgets) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if budgets.require_matched_requests {
+        parts.push("require_matched_requests=true".to_owned());
+    }
+    if let Some(n) = budgets.max_requests {
+        parts.push(format!("max_requests={n}"));
+    }
+    if let Some(n) = budgets.max_tokens {
+        parts.push(format!("max_tokens={n}"));
+    }
+    if let Some(n) = budgets.max_cost_micros {
+        parts.push(format!("max_cost_micros={n}"));
+    }
+    if parts.is_empty() {
+        "unconstrained".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
 /// Format a deterministic, concise, advisory Markdown handoff report (`PR-01`, `PR-08`).
 ///
 /// Strictly advisory (non-authoritative; NOT a Reviewer verdict). Write to a file, verify exit
@@ -1028,6 +1135,16 @@ pub fn format_contrast_review_markdown(report: &ContrastReport) -> String {
             }
         }
     }
+
+    let _ = writeln!(
+        out,
+        "**Budget policy:** {}",
+        format_budget_policy(&report.budgets)
+    );
+    let _ = writeln!(
+        out,
+        "**Provenance note:** `provenance_ref` is caller-declared metadata, not cryptographic authentication."
+    );
 
     let _ = writeln!(out);
     let _ = writeln!(
@@ -1553,5 +1670,206 @@ mod tests {
                 | RejectionReason::MandatoryControlFailed { .. }
                 | RejectionReason::ControlRegressed { .. }
         )));
+    }
+
+    #[test]
+    fn disjoint_primary_controls_symmetric_baseline_caps_and_identical_provenance() {
+        // 1. Overlapping primary/controls case_id -> InvalidEvidence (count-only).
+        let overlap = ContrastTrial {
+            schema_version: CONTRAST_TRIAL_SCHEMA_VERSION,
+            trial_id: "overlap-ids".to_owned(),
+            description: None,
+            controls_spec: Vec::new(),
+            budgets: ContrastBudgets::default(),
+            baseline: isolated_arm(
+                "base",
+                vec![case("shared_id", CaseOutcome::Fail)],
+                vec![case("shared_id", CaseOutcome::Pass)],
+                Some(2),
+            ),
+            candidates: vec![isolated_arm(
+                "cand",
+                vec![case("shared_id", CaseOutcome::Pass)],
+                vec![case("shared_id", CaseOutcome::Pass)],
+                Some(2),
+            )],
+        };
+        match evaluate_contrast(&overlap).decision {
+            ContrastDecision::InvalidEvidence { reasons } => {
+                assert!(
+                    reasons
+                        .iter()
+                        .any(|r| r.contains("disjoint case_ids (1 overlapping)"))
+                );
+            }
+            other => panic!("expected InvalidEvidence, got {other:?}"),
+        }
+
+        // 2. Symmetric baseline cap enforcement: absent baseline cost or baseline tokens > max_tokens -> InvalidEvidence.
+        let missing_base_cost = ContrastTrial {
+            schema_version: CONTRAST_TRIAL_SCHEMA_VERSION,
+            trial_id: "missing-base-cost".to_owned(),
+            description: None,
+            controls_spec: Vec::new(),
+            budgets: ContrastBudgets {
+                max_cost_micros: Some(500),
+                ..ContrastBudgets::default()
+            },
+            baseline: isolated_arm(
+                "base",
+                vec![case("p1", CaseOutcome::Fail)],
+                vec![case("c1", CaseOutcome::Pass)],
+                Some(2),
+            ),
+            candidates: vec![ArmEvidence {
+                cost_micros: Some(400),
+                ..isolated_arm(
+                    "cand",
+                    vec![case("p1", CaseOutcome::Pass)],
+                    vec![case("c1", CaseOutcome::Pass)],
+                    Some(2),
+                )
+            }],
+        };
+        assert!(matches!(
+            evaluate_contrast(&missing_base_cost).decision,
+            ContrastDecision::InvalidEvidence { .. }
+        ));
+
+        let base_over_tokens = ContrastTrial {
+            schema_version: CONTRAST_TRIAL_SCHEMA_VERSION,
+            trial_id: "base-over-tokens".to_owned(),
+            description: None,
+            controls_spec: Vec::new(),
+            budgets: ContrastBudgets {
+                max_tokens: Some(1_000),
+                ..ContrastBudgets::default()
+            },
+            baseline: ArmEvidence {
+                tokens: Some(1_500),
+                ..isolated_arm(
+                    "base",
+                    vec![case("p1", CaseOutcome::Fail)],
+                    vec![case("c1", CaseOutcome::Pass)],
+                    Some(2),
+                )
+            },
+            candidates: vec![],
+        };
+        assert!(matches!(
+            evaluate_contrast(&base_over_tokens).decision,
+            ContrastDecision::InvalidEvidence { .. }
+        ));
+
+        // 3. Per-arm rejection preserved for IdenticalProvenance and MissingBudgetMetric while
+        // a valid sibling candidate is adopted cleanly.
+        let mixed_pool = ContrastTrial {
+            schema_version: CONTRAST_TRIAL_SCHEMA_VERSION,
+            trial_id: "per-arm-independence".to_owned(),
+            description: None,
+            controls_spec: Vec::new(),
+            budgets: ContrastBudgets {
+                max_tokens: Some(1_000),
+                ..ContrastBudgets::default()
+            },
+            baseline: ArmEvidence {
+                tokens: Some(800),
+                ..isolated_arm(
+                    "base",
+                    vec![case("p1", CaseOutcome::Fail)],
+                    vec![case("c1", CaseOutcome::Pass)],
+                    Some(3),
+                )
+            },
+            candidates: vec![
+                ArmEvidence {
+                    provenance_ref: Some("worktree:base".to_owned()),
+                    tokens: None,
+                    ..isolated_arm(
+                        "cand-bad",
+                        vec![case("p1", CaseOutcome::Pass)],
+                        vec![case("c1", CaseOutcome::Pass)],
+                        Some(3),
+                    )
+                },
+                ArmEvidence {
+                    tokens: Some(900),
+                    ..isolated_arm(
+                        "cand-good",
+                        vec![case("p1", CaseOutcome::Pass)],
+                        vec![case("c1", CaseOutcome::Pass)],
+                        Some(3),
+                    )
+                },
+            ],
+        };
+        let mixed_report = evaluate_contrast(&mixed_pool);
+        assert_eq!(
+            mixed_report.decision,
+            ContrastDecision::Adopt {
+                winner_arm_id: "cand-good".to_owned(),
+                primary_gain: 1,
+                mandatory_controls_passed: 1,
+            }
+        );
+        assert_eq!(
+            mixed_report.candidates[0].rejections,
+            vec![
+                RejectionReason::IdenticalProvenance,
+                RejectionReason::MissingBudgetMetric {
+                    metric: "tokens".to_owned(),
+                },
+            ]
+        );
+        assert!(mixed_report.candidates[1].eligible);
+
+        // 4. Omitted budgets shows `Budget policy: unconstrained` vs `require_matched_requests: true`
+        // rejecting requests 3 vs 500.
+        let mut req_skew = ContrastTrial {
+            schema_version: CONTRAST_TRIAL_SCHEMA_VERSION,
+            trial_id: "budget-policy-visibility".to_owned(),
+            description: None,
+            controls_spec: Vec::new(),
+            budgets: ContrastBudgets::default(),
+            baseline: isolated_arm(
+                "base",
+                vec![case("p1", CaseOutcome::Fail)],
+                vec![case("c1", CaseOutcome::Pass)],
+                Some(3),
+            ),
+            candidates: vec![isolated_arm(
+                "cand",
+                vec![case("p1", CaseOutcome::Pass)],
+                vec![case("c1", CaseOutcome::Pass)],
+                Some(500),
+            )],
+        };
+        let unconstrained = evaluate_contrast(&req_skew);
+        assert!(matches!(
+            unconstrained.decision,
+            ContrastDecision::Adopt { .. }
+        ));
+        let md_unconstrained = format_contrast_review_markdown(&unconstrained);
+        assert!(md_unconstrained.contains("**Budget policy:** unconstrained"));
+        assert!(md_unconstrained.contains("caller-declared metadata"));
+
+        req_skew.budgets.require_matched_requests = true;
+        let matched = evaluate_contrast(&req_skew);
+        assert_eq!(
+            matched.decision,
+            ContrastDecision::KeepBase {
+                reason: KeepBaseReason::AllCandidatesRejected
+            }
+        );
+        assert!(
+            matched.candidates[0]
+                .rejections
+                .contains(&RejectionReason::UnmatchedBudget {
+                    baseline_requests: Some(3),
+                    candidate_requests: Some(500),
+                })
+        );
+        let md_matched = format_contrast_review_markdown(&matched);
+        assert!(md_matched.contains("**Budget policy:** require_matched_requests=true"));
     }
 }

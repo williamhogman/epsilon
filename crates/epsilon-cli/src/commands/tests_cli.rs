@@ -4158,4 +4158,52 @@ fn telemetry_contrast_cli_parses_rejects_remote_and_evaluates_offline() {
         crate::telemetry::evaluate_contrast_reader(Cursor::new(b"{not-json"), false, false, false)
             .is_err()
     );
+
+    // 10. Primary/controls overlap and absent baseline capped cost -> InvalidEvidence (exit 2).
+    let overlap_trial = r#"{
+        "schema_version": 1,
+        "trial_id": "cli-overlap",
+        "baseline": {
+            "arm_id": "base",
+            "evidence_kind": "source_isolated",
+            "source_isolated": true,
+            "provenance_ref": "git:base",
+            "primary": [{"case_id": "same_case", "outcome": "fail"}],
+            "controls": [{"case_id": "same_case", "outcome": "pass"}]
+        },
+        "candidates": []
+    }"#;
+    let (ov_md, ov_err) = crate::telemetry::evaluate_contrast_reader(
+        Cursor::new(overlap_trial.as_bytes()),
+        false,
+        true,
+        true,
+    )
+    .expect("overlap renders markdown");
+    assert!(ov_md.contains("disjoint case_ids (1 overlapping)"));
+    assert!(ov_md.contains("**Budget policy:** unconstrained"));
+    assert_eq!(ov_err.expect("overlap exit 2").exit_code(), 2);
+
+    let missing_base_cost_trial = r#"{
+        "schema_version": 1,
+        "trial_id": "cli-missing-base-cost",
+        "budgets": {"max_cost_micros": 1000},
+        "baseline": {
+            "arm_id": "base",
+            "evidence_kind": "source_isolated",
+            "source_isolated": true,
+            "provenance_ref": "git:base",
+            "primary": [{"case_id": "p1", "outcome": "fail"}],
+            "controls": [{"case_id": "c1", "outcome": "pass"}]
+        },
+        "candidates": []
+    }"#;
+    let (_mc_out, mc_err) = crate::telemetry::evaluate_contrast_reader(
+        Cursor::new(missing_base_cost_trial.as_bytes()),
+        true,
+        false,
+        true,
+    )
+    .expect("missing baseline cost renders JSON");
+    assert_eq!(mc_err.expect("missing baseline cost exit 2").exit_code(), 2);
 }

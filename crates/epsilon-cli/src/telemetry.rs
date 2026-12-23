@@ -31,7 +31,7 @@ pub struct TelemetryContrastArgs {
     /// Path to a `ContrastTrial` JSON file, or `-` to read from stdin.
     #[arg(value_name = "FILE|-")]
     pub file: String,
-    /// Emit a deterministic advisory Markdown handoff report (non-authoritative; not a review verdict).
+    /// Emit a deterministic advisory Markdown handoff report including active budget policy and provenance note (non-authoritative; not a review verdict).
     #[arg(long)]
     pub markdown: bool,
     /// Exit non-zero unless the decision is `adopt` (1 on `keep_base`, 2 on `invalid_evidence`).
@@ -176,6 +176,8 @@ pub enum TelemetryCommands {
         min_samples: Option<usize>,
     },
     /// Offline zero-daemon grounded contrastive evaluation gate over a `ContrastTrial` JSON file or stdin (`-`).
+    /// Note: `provenance_ref` is caller-declared metadata (not cryptographic auth), and omitting `budgets`
+    /// fields leaves request/token/cost budgets unconstrained unless `require_matched_requests` or `max_*` is set.
     Contrast(TelemetryContrastArgs),
 }
 

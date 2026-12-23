@@ -600,14 +600,174 @@ fn fails_closed_on_hardening_invariants_typos_ids_provenance_controls_and_budget
 
     let mb = &report.candidates[1];
     assert!(!mb.eligible);
-    assert!(mb.rejections.iter().any(|r| matches!(
-        r,
-        RejectionReason::MismatchedSuite { detail } if detail.contains("tokens")
-    )));
-    assert!(mb.rejections.iter().any(|r| matches!(
-        r,
-        RejectionReason::MismatchedSuite { detail } if detail.contains("cost_micros")
-    )));
+    assert!(
+        mb.rejections
+            .contains(&RejectionReason::MissingBudgetMetric {
+                metric: "tokens".to_owned(),
+            })
+    );
+    assert!(
+        mb.rejections
+            .contains(&RejectionReason::MissingBudgetMetric {
+                metric: "cost_micros".to_owned(),
+            })
+    );
+}
+
+#[test]
+fn enforces_disjoint_suites_symmetric_baseline_caps_identical_provenance_and_budget_policy_visibility()
+ {
+    // 1. Overlapping primary/controls case_id -> InvalidEvidence.
+    let overlap_trial = ContrastTrial {
+        schema_version: CONTRAST_TRIAL_SCHEMA_VERSION,
+        trial_id: "sim-overlap".to_owned(),
+        description: None,
+        controls_spec: Vec::new(),
+        budgets: ContrastBudgets::default(),
+        baseline: isolated_arm(
+            "base",
+            vec![
+                case("p1", CaseOutcome::Fail),
+                case("shared_case", CaseOutcome::Fail),
+            ],
+            vec![case("shared_case", CaseOutcome::Pass)],
+            Some(3),
+        ),
+        candidates: vec![isolated_arm(
+            "cand",
+            vec![
+                case("p1", CaseOutcome::Pass),
+                case("shared_case", CaseOutcome::Pass),
+            ],
+            vec![case("shared_case", CaseOutcome::Pass)],
+            Some(3),
+        )],
+    };
+    assert!(matches!(
+        evaluate_contrast(&overlap_trial).decision,
+        ContrastDecision::InvalidEvidence { ref reasons }
+            if reasons.iter().any(|r| r.contains("disjoint case_ids (1 overlapping)"))
+    ));
+
+    // 2. Symmetric baseline max_cost_micros (absent) and max_tokens (exceeded) -> InvalidEvidence.
+    let missing_cost_trial = ContrastTrial {
+        schema_version: CONTRAST_TRIAL_SCHEMA_VERSION,
+        trial_id: "sim-missing-base-cost".to_owned(),
+        description: None,
+        controls_spec: Vec::new(),
+        budgets: ContrastBudgets {
+            max_cost_micros: Some(250),
+            ..ContrastBudgets::default()
+        },
+        baseline: isolated_arm(
+            "base",
+            vec![case("p1", CaseOutcome::Fail)],
+            vec![case("c1", CaseOutcome::Pass)],
+            Some(2),
+        ),
+        candidates: vec![],
+    };
+    assert!(matches!(
+        evaluate_contrast(&missing_cost_trial).decision,
+        ContrastDecision::InvalidEvidence { .. }
+    ));
+
+    let over_tokens_trial = ContrastTrial {
+        schema_version: CONTRAST_TRIAL_SCHEMA_VERSION,
+        trial_id: "sim-base-over-tokens".to_owned(),
+        description: None,
+        controls_spec: Vec::new(),
+        budgets: ContrastBudgets {
+            max_tokens: Some(500),
+            ..ContrastBudgets::default()
+        },
+        baseline: ArmEvidence {
+            tokens: Some(501),
+            ..isolated_arm(
+                "base",
+                vec![case("p1", CaseOutcome::Fail)],
+                vec![case("c1", CaseOutcome::Pass)],
+                Some(2),
+            )
+        },
+        candidates: vec![],
+    };
+    assert!(matches!(
+        evaluate_contrast(&over_tokens_trial).decision,
+        ContrastDecision::InvalidEvidence { .. }
+    ));
+
+    // 3. Per-arm independence: identical provenance_ref on bad candidate does NOT block clean sibling.
+    let per_arm_trial = ContrastTrial {
+        schema_version: CONTRAST_TRIAL_SCHEMA_VERSION,
+        trial_id: "sim-per-arm-provenance".to_owned(),
+        description: None,
+        controls_spec: Vec::new(),
+        budgets: ContrastBudgets::default(),
+        baseline: isolated_arm(
+            "base",
+            vec![case("p1", CaseOutcome::Fail)],
+            vec![case("c1", CaseOutcome::Pass)],
+            Some(3),
+        ),
+        candidates: vec![
+            ArmEvidence {
+                provenance_ref: Some("worktree:base".to_owned()),
+                ..isolated_arm(
+                    "cand-same-prov",
+                    vec![case("p1", CaseOutcome::Pass)],
+                    vec![case("c1", CaseOutcome::Pass)],
+                    Some(3),
+                )
+            },
+            isolated_arm(
+                "cand-distinct-prov",
+                vec![case("p1", CaseOutcome::Pass)],
+                vec![case("c1", CaseOutcome::Pass)],
+                Some(500),
+            ),
+        ],
+    };
+    let unconstrained_report = evaluate_contrast(&per_arm_trial);
+    assert_eq!(
+        unconstrained_report.decision,
+        ContrastDecision::Adopt {
+            winner_arm_id: "cand-distinct-prov".to_owned(),
+            primary_gain: 1,
+            mandatory_controls_passed: 1,
+        }
+    );
+    assert_eq!(
+        unconstrained_report.candidates[0].rejections,
+        vec![RejectionReason::IdenticalProvenance]
+    );
+    let md_unconstrained = format_contrast_review_markdown(&unconstrained_report);
+    assert!(md_unconstrained.contains("**Budget policy:** unconstrained"));
+    assert!(md_unconstrained.contains("caller-declared metadata"));
+
+    // 4. Enabling `require_matched_requests: true` rejects 3 vs 500 cleanly.
+    let mut matched_trial = per_arm_trial;
+    matched_trial.budgets.require_matched_requests = true;
+    let matched_report = evaluate_contrast(&matched_trial);
+    assert_eq!(
+        matched_report.decision,
+        ContrastDecision::KeepBase {
+            reason: KeepBaseReason::AllCandidatesRejected
+        }
+    );
+    assert_eq!(
+        matched_report.candidates[0].rejections,
+        vec![RejectionReason::IdenticalProvenance]
+    );
+    assert_eq!(
+        matched_report.candidates[1].rejections,
+        vec![RejectionReason::UnmatchedBudget {
+            baseline_requests: Some(3),
+            candidate_requests: Some(500),
+        }]
+    );
+    let md_matched = format_contrast_review_markdown(&matched_report);
+    assert!(md_matched.contains("**Budget policy:** require_matched_requests=true"));
 }
 
 #[test]

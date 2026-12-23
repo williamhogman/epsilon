@@ -22,12 +22,21 @@ config) against a baseline with deterministic offline evidence (`[D4]`,
    - Baseline ALWAYS stays in the evaluation pool (`KeepBase` is a first-class
      outcome).
    - Both baseline AND candidate MUST have `source_isolated: true`,
-     `evidence_kind: "source_isolated"`, and a non-empty safe `provenance_ref`
-     (ASCII `[A-Za-z0-9._:/-]`, max 128 chars). Never claim adoption from
-     binary-only, prior-transfer, or unisolated comparisons.
-   - Every trial MUST include at least one mandatory regression or negative
+     `evidence_kind: "source_isolated"`, and distinct non-empty safe
+     `provenance_ref` values (ASCII `[A-Za-z0-9._:/-]`, max 128 chars; identical
+     baseline/candidate `provenance_ref` is rejected per-arm). Note that
+     `provenance_ref` is caller-declared metadata, not cryptographic
+     authentication. Never claim adoption from binary-only, prior-transfer, or
+     unisolated comparisons.
+   - Primary probes and controls MUST have strictly disjoint `case_id` sets.
+     Every trial MUST include at least one mandatory regression or negative
      control, and every mandatory control MUST pass for a candidate to be
      eligible, even when the baseline also fails that control.
+   - **Budget constraint scope**: omitting `budgets.require_matched_requests`
+     and `budgets.max_*` leaves request/token/cost budgets unconstrained.
+     Callers requiring matched-cost discipline MUST declare
+     `budgets.require_matched_requests: true` and/or explicit `max_*` caps
+     (enforced symmetrically on baseline and candidates).
    - Unknown JSON keys and unsafe identifier characters fail closed at parse or
      validation time.
    - Zero live-web lookups or verdict leaks during probe execution.
