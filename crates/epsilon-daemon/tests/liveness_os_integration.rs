@@ -1383,10 +1383,23 @@ async fn mf2_mf3_mf4_mf5_drain_pin_escaped_kill_multi_task_and_nonblocking_tokio
     //     kills SIGTERM-ignoring grandchild, marks TaskState::Killed (NOT Exited), and never
     //     starves a concurrent Tokio timer tick! ---
     let gc_pid_file = tmp.path().join("mf2_gc.pid");
+    // Publish closed sibling files by basename. Both commands run in tmp, so its path
+    // never needs to appear in the single-quoted Python source.
+    let gc_pid_tmp = "mf2_gc.pid.tmp";
     let cmd_mf2 = format!(
-        "python3 -c 'import signal, os, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open({:?}, \"w\").write(str(os.getpid())); time.sleep(30)' & \
-         trap 'exit 0' TERM; while true; do sleep 0.05; done",
-        gc_pid_file.to_str().unwrap()
+        concat!(
+            "python3 -c 'import signal, os, time\n",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n",
+            "with open({:?}, \"w\") as f:\n",
+            "    f.write(str(os.getpid()))\n",
+            "    f.flush()\n",
+            "os.replace({:?}, {:?})\n",
+            "time.sleep(30)' & ",
+            "trap 'exit 0' TERM; while true; do sleep 0.05; done",
+        ),
+        gc_pid_tmp,
+        gc_pid_tmp,
+        gc_pid_file.file_name().unwrap(),
     );
     let task_mf2 = runner
         .spawn_background(BashRunRequest {
@@ -1458,8 +1471,10 @@ async fn mf2_mf3_mf4_mf5_drain_pin_escaped_kill_multi_task_and_nonblocking_tokio
     // BFS/`pgrp`).
     // Phase 3: `runner.kill_task` MUST still terminate `p2` via forwarded `escaped_descendants`!
     let esc_pid_file = tmp.path().join("mf3_esc.pid");
+    let esc_pid_tmp = "mf3_esc.pid.tmp";
     let go_file = tmp.path().join("mf3_go");
     let p1_exited_file = tmp.path().join("mf3_p1_done");
+    let p1_exited_tmp = "mf3_p1_done.tmp";
     let cmd_mf3 = format!(
         concat!(
             "python3 -c 'import os, time\n",
@@ -1468,18 +1483,28 @@ async fn mf2_mf3_mf4_mf5_drain_pin_escaped_kill_multi_task_and_nonblocking_tokio
             "    os.setsid()\n",
             "    p2 = os.fork()\n",
             "    if p2 == 0:\n",
-            "        open({:?}, \"w\").write(str(os.getpid()))\n",
+            "        with open({:?}, \"w\") as f:\n",
+            "            f.write(str(os.getpid()))\n",
+            "            f.flush()\n",
+            "        os.replace({:?}, {:?})\n",
             "        time.sleep(30)\n",
             "    while not os.path.exists({:?}):\n",
             "        time.sleep(0.01)\n",
             "    os._exit(0)\n",
             "os.waitpid(p1, 0)\n",
-            "open({:?}, \"w\").write(\"1\")\n",
+            "with open({:?}, \"w\") as f:\n",
+            "    f.write(\"1\")\n",
+            "    f.flush()\n",
+            "os.replace({:?}, {:?})\n",
             "time.sleep(30)'",
         ),
-        esc_pid_file.to_str().unwrap(),
-        go_file.to_str().unwrap(),
-        p1_exited_file.to_str().unwrap(),
+        esc_pid_tmp,
+        esc_pid_tmp,
+        esc_pid_file.file_name().unwrap(),
+        go_file.file_name().unwrap(),
+        p1_exited_tmp,
+        p1_exited_tmp,
+        p1_exited_file.file_name().unwrap(),
     );
     let task_mf3 = runner
         .spawn_background(BashRunRequest {
