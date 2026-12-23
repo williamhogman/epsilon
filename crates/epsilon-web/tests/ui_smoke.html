@@ -44,6 +44,7 @@ const replies = {
     created_at_ms: 1, updated_at_ms: 1
   }] },
   "swarm.list": { swarms: [roster] },
+  "swarm.status": roster,
   "inbox.list": { approvals: [], open_cards: [{
     card_id: "card-cos", swarm_id: "self-host", from: "planner", title: "Release",
     state: "open", kind: { card_kind: "question", prompt: "Should we deploy?" }
@@ -74,6 +75,12 @@ window.WebSocket = class extends EventTarget {
     if (method === "session.open" && params.session_id === "ua-1") {
       queueMicrotask(() => this.receive({ frame: "response", id,
         result: { session: { session_id: "ua-1", state: "idle" }, entries: [] } }));
+    } else if (method === "session.open" && params.session_id === "coordinator") {
+      queueMicrotask(() => this.receive({ frame: "response", id,
+        result: { session: {
+          session_id: "coordinator", title: "Coordinator", swarm_id: "release",
+          workspace_path: session.workspace_path, state: "idle"
+        }, entries: [] } }));
     } else if (Object.hasOwn(replies, method)) {
       queueMicrotask(() => this.receive({ frame: "response", id, result: replies[method] }));
     }
@@ -126,14 +133,18 @@ function stream(seq, type, delta) {
 async function checkHandoff(prompt) {
   get(prompt).value = "Keep the original draft";
   showSidebar();
+  click("open-user-agent");
+  await frame();
   click("open-inbox");
   await frame();
   click("discuss-with-cos");
-  check(initializations.length === 1, "Missing delayed Chief of Staff initialization");
+  const initId = initializations.at(-1);
+  check(Boolean(initId) && initializations.length >= 1,
+    "Missing delayed Chief of Staff initialization");
   key("Enter");
   check(!document.querySelector(prompt) && !prompts.length,
     "Handoff was sendable from the previous session");
-  socket.receive({ frame: "response", id: initializations[0], result: { user_agent: {
+  socket.receive({ frame: "response", id: initId, result: { user_agent: {
     session_id: "ua-1", placement: { kind: "pinned", server_id: "local" },
     model: { model: "gemini-4-neon" }, epoch: 1, home_dir: "/work/ua",
     created_at_ms: 1, updated_at_ms: 1
@@ -143,7 +154,6 @@ async function checkHandoff(prompt) {
     !prompts.length, "Chief of Staff prefill missing or automatically sent");
 
   get(prompt).value = "Existing Chief of Staff draft";
-  showSidebar();
   click("open-inbox");
   await frame();
   click("discuss-with-cos");
@@ -182,12 +192,20 @@ async function test() {
   click("toggle-theme");
   check(page.dataset.theme !== theme, "Theme did not change");
   click("toggle-theme");
+  click("open-user-agent");
+  await frame();
   click("open-inbox");
+  await frame();
   check(location.hash === "#inbox", "Inbox navigation failed");
   check(!get('[data-region="workspace"]').inert, "Inbox is inert");
 
   showSidebar();
   click("open-swarm");
+  await frame();
+  await frame();
+  // Clicking a Swarm opens Coordinator Chat directly (chat-first); switch to Board tab.
+  get('[data-tab="board"]').click();
+  await frame();
   const board = 'textarea[name="board_text"]';
   get(board).value = "Check packaging";
   key("k", true);

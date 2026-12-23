@@ -20,6 +20,8 @@ pub const CHEVRON_DOWN: &str = r#"<svg class="eps-ico eps-ico-xs" viewBox="0 0 1
 
 pub const CHEVRON_RIGHT: &str = r#"<svg class="eps-ico eps-ico-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6.2 4.2 10 8 6.2 11.8"/></svg>"#;
 
+pub const CHEVRON_LEFT: &str = r#"<svg class="eps-ico eps-ico-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9.8 4.2 6 8 9.8 11.8"/></svg>"#;
+
 pub const TERMINAL: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.2 5 6.8 8 3.2 11"/><line x1="8.2" y1="11" x2="12.8" y2="11"/></svg>"#;
 
 pub const SPARKLE: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2Q8.7 7.3 14 8Q8.7 8.7 8 14Q7.3 8.7 2 8Q7.3 7.3 8 2Z"/></svg>"#;
@@ -86,6 +88,7 @@ mod tests {
             ("PLUS", PLUS),
             ("CHEVRON_DOWN", CHEVRON_DOWN),
             ("CHEVRON_RIGHT", CHEVRON_RIGHT),
+            ("CHEVRON_LEFT", CHEVRON_LEFT),
             ("TERMINAL", TERMINAL),
             ("SPARKLE", SPARKLE),
             ("BRANCH", BRANCH),

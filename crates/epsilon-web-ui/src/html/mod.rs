@@ -15,17 +15,17 @@ pub mod swarm_inbox;
 use std::fmt::Write as _;
 
 use epsilon_proto::{
-    ApprovalStatus, MemberState, NodeHealthState, NodeTrustTier, SessionState, TokenUsage,
-    TransportPath,
+    ApprovalStatus, MemberState, NodeHealthState, NodeTrustTier, TokenUsage, TransportPath,
 };
 use epsilon_ui_model::{
     AgentsRosterView, IuiView, OnboardingState, OnboardingView, SidebarTreeView,
-    SurfaceCapabilities, SwarmTreeRow, UiModel, derive_onboarding_view,
+    SurfaceCapabilities, SwarmTreeRow, UiModel, derive_onboarding_view, sanitize_human_label,
 };
 
 use crate::commands::{PALETTE_MAX_ITEMS, build_palette_items, count_palette_matches};
 use crate::icons;
 use crate::iui_render;
+use crate::markdown::escape_html_attr;
 use crate::state::WebUiState;
 use crate::transport::{ActiveModal, ConnectionStatus, SwarmTab, ThemeMode, WebView};
 
@@ -279,10 +279,11 @@ fn render_region_html_with_views(
                     k.swarm_id.as_str()
                 )
             });
-            let is_cos = state
-                .active_session_id
-                .as_ref()
-                .is_some_and(|sid| state.is_user_agent_session(sid));
+            let is_cos = state.active_view == WebView::Inbox
+                || state
+                    .active_session_id
+                    .as_ref()
+                    .is_some_and(|sid| state.is_user_agent_session(sid));
             let meta = serde_json::json!({
                 "theme": theme,
                 "sidebar_open": state.sidebar_open,
@@ -342,6 +343,7 @@ fn render_active_modal(state: &WebUiState, ob: &OnboardingView, out: &mut String
         ActiveModal::ReconcileBranch => render_reconcile_branch_modal(state, out),
         ActiveModal::RegisterProject => onboarding::render_register_project_modal(state, ob, out),
         ActiveModal::Onboarding => onboarding::render_onboarding_modal(state, ob, out),
+        ActiveModal::Nodes => render_nodes_modal(state, out),
     }
 }
 
@@ -394,6 +396,112 @@ fn render_palette_list_inner(state: &WebUiState, out: &mut String) {
     }
 }
 
+fn render_nodes_modal(state: &WebUiState, out: &mut String) {
+    let modal_kind = state.active_modal_slug();
+    let (conn_cls, conn_label) = connection_pill(&state.connection);
+
+    let _ = write!(
+        out,
+        r#"<div class="eps-modal-backdrop" data-action="close-modal" data-modal-kind="{modal_kind}">"#
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-modal eps-nodes-modal" role="dialog" aria-modal="true" aria-labelledby="eps-modal-title-nodes" data-modal-kind="{modal_kind}" data-stop-propagation="true">"#
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-modal-head"><div class="eps-modal-head-title"><h3 id="eps-modal-title-nodes">Nodes &amp; Devices</h3><span class="eps-conn-pill {conn_cls}"><span class="eps-dot" aria-hidden="true"></span><span>{}</span></span></div><div class="eps-modal-head-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-gateway" data-refresh-remote="true" title="Refresh nodes" aria-label="Refresh nodes">{}</button><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div></div>"#,
+        escape_html(&conn_label),
+        icons::REFRESH,
+        icons::CLOSE
+    );
+
+    out.push_str(r#"<div class="eps-modal-body" tabindex="0"><ul class="eps-nodes-list">"#);
+    if state.mesh_nodes.is_empty() {
+        let dot_tone = match state.connection {
+            ConnectionStatus::Connected => "is-online",
+            ConnectionStatus::Connecting | ConnectionStatus::Reconnecting { .. } => "is-warn",
+            ConnectionStatus::Disconnected { .. } => "is-offline",
+        };
+        let _ = write!(
+            out,
+            r#"<li class="eps-node-row"><div class="eps-node-row-main"><span class="eps-presence-dot {dot_tone}" aria-hidden="true"></span><span class="eps-node-row-name">Local daemon</span><span class="eps-diag-badge eps-diag-badge-ok">This device</span></div><div class="eps-node-row-meta"><span class="eps-chip eps-chip-subtle eps-tabular">local</span></div></li>"#
+        );
+    } else {
+        for node in &state.mesh_nodes {
+            let health = state.effective_node_health(node);
+            let dot_tone = match health {
+                NodeHealthState::Online => "is-online",
+                NodeHealthState::Degraded | NodeHealthState::VersionSkew => "is-warn",
+                NodeHealthState::Revoked | NodeHealthState::AuthDenied => "is-revoked",
+                NodeHealthState::Offline => "is-offline",
+            };
+            let fallback = if node.is_local {
+                "This device"
+            } else {
+                "Device"
+            };
+            let label = sanitize_human_label(&node.label, fallback);
+            let (badge_cls, badge_lbl) = if node.is_local {
+                ("eps-diag-badge-ok", "This device")
+            } else {
+                node_health_badge(health)
+            };
+            let transport_chip =
+                format_transport_chip(node.transport_path, node.rtt_ms, node.is_local);
+
+            let _ = write!(
+                out,
+                r#"<li class="eps-node-row"><div class="eps-node-row-main"><span class="eps-presence-dot {dot_tone}" aria-hidden="true"></span><span class="eps-node-row-name">{}</span><span class="eps-diag-badge {badge_cls}">{}</span></div><div class="eps-node-row-meta">"#,
+                escape_html(&label),
+                escape_html(badge_lbl)
+            );
+            if let Some(chip) = transport_chip {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-chip eps-chip-subtle eps-tabular">{}</span>"#,
+                    escape_html(&chip)
+                );
+            }
+            if let Some(ver) = node
+                .daemon_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-node-version eps-tabular">v{}</span>"#,
+                    escape_html(ver)
+                );
+            }
+            out.push_str("</div></li>");
+        }
+    }
+    out.push_str("</ul></div>");
+
+    out.push_str(r#"<div class="eps-modal-foot eps-nodes-footer">"#);
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-sm" data-action="open-diagnostics-from-modal">{}<span>Diagnostics</span>"#,
+        icons::DIAGNOSTICS
+    );
+    if !state.recent_rpc_errors.is_empty() {
+        let _ = write!(
+            out,
+            r#"<span class="eps-diag-error-count eps-tabular">{}</span>"#,
+            state.recent_rpc_errors.len()
+        );
+    }
+    out.push_str("</button>");
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-btn eps-btn-primary eps-btn-sm" data-action="open-modal" data-modal="pair_mobile">{}<span>Pair Mobile Device</span></button>"#,
+        icons::MOBILE
+    );
+    out.push_str("</div></div></div>");
+}
+
 fn render_command_palette(state: &WebUiState, out: &mut String) {
     let modal_kind = state.active_modal_slug();
     let _ = write!(
@@ -406,21 +514,34 @@ fn render_command_palette(state: &WebUiState, out: &mut String) {
     );
     let _ = write!(
         out,
-        r#"<div class="eps-palette-search">{}<input id="eps-palette-input" type="text" name="palette_query" class="eps-palette-input" value="{}" aria-label="Command palette search" placeholder="Jump to User Agent, project, swarm, worker, session, or action..." autocomplete="off" /><kbd>ESC</kbd></div>"#,
+        r#"<div class="eps-palette-search">{}<input id="eps-palette-input" type="text" name="palette_query" class="eps-palette-input" value="{}" aria-label="Command palette search" placeholder="Jump to project, swarm, chat, agent, or action…" autocomplete="off" /><kbd>ESC</kbd></div>"#,
         icons::SEARCH,
         escape_html(&state.palette_query)
     );
     out.push_str(r#"<div class="eps-palette-results" data-region="palette-list">"#);
     render_palette_list_inner(state, out);
-    out.push_str("</div></div></div>");
+    out.push_str("</div>");
+    out.push_str(
+        r#"<div class="eps-palette-footer"><span class="eps-palette-hint"><kbd>↑</kbd><kbd>↓</kbd> Navigate</span><span class="eps-palette-hint"><kbd>↵</kbd> Open</span><span class="eps-palette-hint"><kbd>Esc</kbd> Close</span></div>"#,
+    );
+    out.push_str("</div></div>");
 }
 
 fn render_new_session_modal(state: &WebUiState, out: &mut String) {
-    let default_ws = state
-        .session_meta
+    let selected_project = state
+        .modal_project_slug
         .as_ref()
-        .map(|m| m.workspace_path.as_str())
+        .and_then(|slug| state.projects.iter().find(|p| &p.slug == slug));
+    let default_ws = selected_project
+        .map(|p| p.repo_path.as_str())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            state
+                .session_meta
+                .as_ref()
+                .map(|m| m.workspace_path.as_str())
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| state.projects.first().map(|p| p.repo_path.as_str()))
         .unwrap_or(".");
     let modal_kind = state.active_modal_slug();
@@ -431,30 +552,57 @@ fn render_new_session_modal(state: &WebUiState, out: &mut String) {
     );
     let _ = write!(
         out,
-        r#"<div class="eps-modal" role="dialog" aria-modal="true" aria-labelledby="eps-modal-title-new-session" data-modal-kind="{modal_kind}" data-stop-propagation="true">"#
+        r#"<div class="eps-modal eps-create-modal" role="dialog" aria-modal="true" aria-labelledby="eps-modal-title-new-session" data-modal-kind="{modal_kind}" data-stop-propagation="true">"#
     );
     let _ = write!(
         out,
-        r#"<div class="eps-modal-head"><h3 id="eps-modal-title-new-session">New Session</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
+        r#"<div class="eps-modal-head"><div class="eps-modal-head-copy"><h3 id="eps-modal-title-new-session">New Chat</h3><p class="eps-modal-subtitle">Start a direct conversation in a workspace.</p></div><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
         icons::CLOSE
     );
     out.push_str(r#"<form class="eps-modal-form" data-action="create-session" tabindex="0">"#);
+    out.push_str(
+        r#"<label class="eps-field" for="eps-new-session-title"><span>Title</span><input id="eps-new-session-title" type="text" name="title" class="eps-input" placeholder="e.g. Investigate memory leak (optional)" autofocus /></label>"#,
+    );
+    if !state.projects.is_empty() {
+        out.push_str(
+            r#"<label class="eps-field" for="eps-new-session-project"><span>Project</span><select id="eps-new-session-project" name="project" class="eps-input">"#,
+        );
+        for proj in &state.projects {
+            let slug = escape_html(proj.slug.as_str());
+            let repo_attr = escape_html_attr(&proj.repo_path);
+            let sel = if selected_project.is_some_and(|p| p.slug == proj.slug) {
+                " selected"
+            } else {
+                ""
+            };
+            let _ = write!(
+                out,
+                r#"<option value="{slug}" data-repo-path="{repo_attr}"{sel}>{}</option>"#,
+                escape_html(&proj.title)
+            );
+        }
+        let custom_sel = if selected_project.is_none() {
+            " selected"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            r#"<option value=""{custom_sel}>Custom workspace path</option></select></label>"#
+        );
+    }
     let _ = write!(
         out,
         r#"<label class="eps-field" for="eps-new-session-workspace"><span>Workspace path</span><input id="eps-new-session-workspace" type="text" name="workspace_path" class="eps-input" value="{}" placeholder="/path/to/repo" required /></label>"#,
         escape_html(default_ws)
     );
-    out.push_str(
-        r#"<label class="eps-field" for="eps-new-session-title"><span>Title <em class="eps-muted">(optional)</em></span><input id="eps-new-session-title" type="text" name="title" class="eps-input" placeholder="e.g. Refactor auth middleware" /></label>"#,
+    let _ = write!(
+        out,
+        r#"<details class="eps-modal-advanced"><summary class="eps-modal-advanced-summary"><span>Advanced options</span>{}</summary><div class="eps-modal-advanced-body"><label class="eps-field" for="eps-new-session-ws-mode"><span>Workspace Mode</span><select id="eps-new-session-ws-mode" name="workspace_mode" class="eps-input"><option value="">Default (inherit)</option><option value="none">none — no repo checkout</option><option value="isolated">isolated — non-git state dir</option><option value="inherit">inherit — shared workspace</option><option value="worktree">worktree — isolated git worktree</option><option value="fork">fork — independent workspace clone</option></select></label><label class="eps-field" for="eps-new-session-skills"><span>Skills <em class="eps-muted">(--skill &lt;ns:name&gt;, comma-separated)</em></span><input id="eps-new-session-skills" type="text" name="skills" class="eps-input" placeholder="e.g. builtin:chief-of-staff, repo:reviewer" /></label></div></details>"#,
+        icons::CHEVRON_DOWN
     );
     out.push_str(
-        r#"<label class="eps-field" for="eps-new-session-ws-mode"><span>Workspace Mode</span><select id="eps-new-session-ws-mode" name="workspace_mode" class="eps-input"><option value="">Default (inherit)</option><option value="none">none — no repo checkout</option><option value="isolated">isolated — non-git state dir</option><option value="inherit">inherit — shared workspace</option><option value="worktree">worktree — isolated git worktree</option><option value="fork">fork — independent workspace clone</option></select></label>"#,
-    );
-    out.push_str(
-        r#"<label class="eps-field" for="eps-new-session-skills"><span>Skills <em class="eps-muted">(--skill &lt;ns:name&gt;, comma-separated)</em></span><input id="eps-new-session-skills" type="text" name="skills" class="eps-input" placeholder="e.g. builtin:chief-of-staff, repo:reviewer" /></label>"#,
-    );
-    out.push_str(
-        r#"<div class="eps-modal-actions"><button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button><button type="submit" class="eps-btn eps-btn-primary">Create Session</button></div></form></div></div>"#,
+        r#"<div class="eps-modal-actions"><button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button><button type="submit" class="eps-btn eps-btn-primary">Create Chat</button></div></form></div></div>"#,
     );
 }
 
@@ -597,17 +745,16 @@ fn render_reconcile_branch_modal(state: &WebUiState, out: &mut String) {
 }
 
 fn render_new_swarm_modal(state: &WebUiState, out: &mut String) {
-    let default_repo = state
-        .projects
-        .first()
-        .map(|p| p.repo_path.as_str())
-        .or_else(|| {
-            state
-                .session_meta
-                .as_ref()
-                .map(|m| m.workspace_path.as_str())
-                .filter(|s| !s.is_empty())
-        })
+    let selected_project = state
+        .modal_project_slug
+        .as_ref()
+        .and_then(|slug| state.projects.iter().find(|p| &p.slug == slug))
+        .or_else(|| state.projects.first());
+    let fallback_repo = state
+        .session_meta
+        .as_ref()
+        .map(|m| m.workspace_path.as_str())
+        .filter(|s| !s.is_empty())
         .unwrap_or(".");
     let modal_kind = state.active_modal_slug();
 
@@ -617,43 +764,63 @@ fn render_new_swarm_modal(state: &WebUiState, out: &mut String) {
     );
     let _ = write!(
         out,
-        r#"<div class="eps-modal" role="dialog" aria-modal="true" aria-labelledby="eps-modal-title-new-swarm" data-modal-kind="{modal_kind}" data-stop-propagation="true">"#
+        r#"<div class="eps-modal eps-create-modal" role="dialog" aria-modal="true" aria-labelledby="eps-modal-title-new-swarm" data-modal-kind="{modal_kind}" data-stop-propagation="true">"#
     );
     let _ = write!(
         out,
-        r#"<div class="eps-modal-head"><h3 id="eps-modal-title-new-swarm">New Swarm</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
+        r#"<div class="eps-modal-head"><div class="eps-modal-head-copy"><h3 id="eps-modal-title-new-swarm">New Swarm</h3><p class="eps-modal-subtitle">Start a coordinated multi-agent workspace.</p></div><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
         icons::CLOSE
     );
     out.push_str(r#"<form class="eps-modal-form" data-action="create-swarm" tabindex="0">"#);
     out.push_str(
-        r#"<label class="eps-field" for="eps-new-swarm-title"><span>Title</span><input id="eps-new-swarm-title" type="text" name="title" class="eps-input" placeholder="e.g. Feature Delivery Swarm" required /></label>"#,
-    );
-    let _ = write!(
-        out,
-        r#"<label class="eps-field" for="eps-new-swarm-repo"><span>Base repository path</span><input id="eps-new-swarm-repo" type="text" name="base_repo_path" class="eps-input" value="{}" placeholder="/path/to/git/repo" required /></label>"#,
-        escape_html(default_repo)
-    );
-    out.push_str(
-        r#"<label class="eps-field" for="eps-new-swarm-id"><span>Swarm ID <em class="eps-muted">(optional slug)</em></span><input id="eps-new-swarm-id" type="text" name="swarm_id" class="eps-input" placeholder="e.g. delivery-01" /></label>"#,
+        r#"<label class="eps-field" for="eps-new-swarm-title"><span>Title</span><input id="eps-new-swarm-title" type="text" name="title" class="eps-input" placeholder="e.g. Auth Refactor" required autofocus /></label>"#,
     );
     if !state.projects.is_empty() {
         out.push_str(
-            r#"<label class="eps-field" for="eps-new-swarm-project"><span>Project <em class="eps-muted">(optional)</em></span><select id="eps-new-swarm-project" name="project" class="eps-input"><option value="">None (standalone)</option>"#,
+            r#"<label class="eps-field" for="eps-new-swarm-project"><span>Project</span><select id="eps-new-swarm-project" name="project" class="eps-input">"#,
         );
         for proj in &state.projects {
             let slug = escape_html(proj.slug.as_str());
+            let repo_attr = escape_html_attr(&proj.repo_path);
+            let sel = if selected_project.is_some_and(|p| p.slug == proj.slug) {
+                " selected"
+            } else {
+                ""
+            };
             let _ = write!(
                 out,
-                r#"<option value="{slug}">{} ({slug})</option>"#,
+                r#"<option value="{slug}" data-repo-path="{repo_attr}"{sel}>{}</option>"#,
                 escape_html(&proj.title)
             );
         }
-        out.push_str("</select></label>");
+        out.push_str(r#"<option value="">Standalone (no project)</option></select></label>"#);
+    }
+
+    if let Some(proj) = selected_project {
+        let _ = write!(
+            out,
+            r#"<div class="eps-inherited-path" data-role="swarm-inherited-path">Repository: <code>{}</code></div>"#,
+            escape_html(&proj.repo_path)
+        );
+        out.push_str(
+            r#"<label class="eps-field eps-standalone-repo-field is-hidden" data-role="swarm-standalone-repo" for="eps-new-swarm-repo" hidden><span>Repository path</span><input id="eps-new-swarm-repo" type="text" name="base_repo_path" class="eps-input" value="" placeholder="/path/to/git/repo" /></label>"#,
+        );
     } else {
         out.push_str(
-            r#"<label class="eps-field" for="eps-new-swarm-project"><span>Project slug <em class="eps-muted">(optional)</em></span><input id="eps-new-swarm-project" type="text" name="project" class="eps-input" placeholder="e.g. epsilon" /></label>"#,
+            r#"<div class="eps-inherited-path is-hidden" data-role="swarm-inherited-path" hidden>Repository: <code></code></div>"#,
+        );
+        let _ = write!(
+            out,
+            r#"<label class="eps-field eps-standalone-repo-field" data-role="swarm-standalone-repo" for="eps-new-swarm-repo"><span>Repository path</span><input id="eps-new-swarm-repo" type="text" name="base_repo_path" class="eps-input" value="{}" placeholder="/path/to/git/repo" required /></label>"#,
+            escape_html(fallback_repo)
         );
     }
+
+    let _ = write!(
+        out,
+        r#"<details class="eps-modal-advanced"><summary class="eps-modal-advanced-summary"><span>Advanced options</span>{}</summary><div class="eps-modal-advanced-body"><label class="eps-field" for="eps-new-swarm-id"><span>Custom Swarm ID <em class="eps-muted">(optional slug)</em></span><input id="eps-new-swarm-id" type="text" name="swarm_id" class="eps-input" placeholder="e.g. auth-refactor" /></label></div></details>"#,
+        icons::CHEVRON_DOWN
+    );
     out.push_str(
         r#"<div class="eps-modal-actions"><button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button><button type="submit" class="eps-btn eps-btn-primary">Create Swarm</button></div></form></div></div>"#,
     );
@@ -814,16 +981,6 @@ pub(crate) fn connection_pill(status: &ConnectionStatus) -> (&'static str, Strin
     }
 }
 
-pub(crate) const fn session_dot_class(state: SessionState) -> &'static str {
-    match state {
-        SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting => {
-            "dot-working"
-        }
-        SessionState::Waiting => "dot-waiting",
-        SessionState::Idle => "dot-muted",
-    }
-}
-
 pub(crate) const fn member_dot_class(state: MemberState) -> &'static str {
     match state {
         MemberState::Working => "dot-working",
@@ -935,7 +1092,7 @@ pub(crate) fn format_concise_time(ms: u64) -> Option<(String, String)> {
 mod tests {
     use super::*;
     use crate::state::WebSessionSummary;
-    use epsilon_proto::{SessionId, SwarmId};
+    use epsilon_proto::{SessionId, SessionState, SwarmId};
 
     #[test]
     fn sidebar_region_keeps_mounted_aside_and_backdrop_when_collapsed() {
@@ -971,6 +1128,7 @@ mod tests {
             (ActiveModal::ReconcileBranch, "reconcile_branch", false),
             (ActiveModal::RegisterProject, "register_project", false),
             (ActiveModal::Onboarding, "onboarding", true),
+            (ActiveModal::Nodes, "nodes", false),
         ];
 
         for (modal, slug, expect_wide) in modals {
@@ -1028,6 +1186,11 @@ mod tests {
 
         let html = render_region_html(&state, REGION_MODAL);
         assert!(html.contains(r#"aria-label="Command palette search""#));
+        assert!(html.contains(r#"placeholder="Jump to project, swarm, chat, agent, or action…""#));
+        assert!(html.contains(r#"class="eps-palette-footer""#));
+        assert!(html.contains("Navigate"));
+        assert!(html.contains("Open"));
+        assert!(html.contains("Close"));
         assert!(html.contains(
             r#"<ul class="eps-palette-list" role="listbox" aria-label="Command palette results" data-scroll-key="palette-list" tabindex="0">"#
         ));
@@ -1060,5 +1223,176 @@ mod tests {
         assert_eq!(meta["active_swarm_id"], "sw-alpha");
         assert_eq!(meta["active_swarm_key"], "local:sw-alpha");
         assert_eq!(meta["sidebar_open"], true);
+
+        state.active_modal = ActiveModal::Nodes;
+        let nodes_meta: serde_json::Value =
+            serde_json::from_str(&render_region_html(&state, REGION_SHELL_META))
+                .expect("valid JSON");
+        assert_eq!(nodes_meta["active_modal_kind"], "nodes");
+    }
+
+    #[test]
+    fn nodes_modal_renders_nodes_diagnostics_with_errors_pair_button_and_escapes_xss() {
+        use epsilon_proto::{GatewayNodeSnapshot, NodeCapabilities, PeerId};
+
+        let mut state = WebUiState::new();
+        state.connection = ConnectionStatus::Connected;
+        state.active_modal = ActiveModal::Nodes;
+
+        // Empty mesh_nodes renders calm single local daemon fallback.
+        let fallback_html = render_region_html(&state, REGION_MODAL);
+        assert!(fallback_html.contains("eps-nodes-modal"));
+        assert!(fallback_html.contains("Nodes &amp; Devices"));
+        assert!(fallback_html.contains("Local daemon"));
+        assert!(fallback_html.contains("This device"));
+        assert!(fallback_html.contains(r#"data-action="open-diagnostics-from-modal""#));
+        assert!(fallback_html.contains(r#"data-action="open-modal" data-modal="pair_mobile""#));
+        assert!(fallback_html.contains("Pair Mobile Device"));
+        assert!(!fallback_html.contains("eps-diag-error-count"));
+        assert!(!fallback_html.contains("style="));
+
+        // Multi-node mesh with untrusted label + daemon version + quiet error count badge.
+        state.mesh_nodes.push(GatewayNodeSnapshot {
+            peer_id: PeerId::from("peer-local"),
+            label: "orcrist".to_owned(),
+            trust_tier: NodeTrustTier::OwnerDevice,
+            is_local: true,
+            online: true,
+            capabilities: NodeCapabilities::default(),
+            projects: Vec::new(),
+            swarms: Vec::new(),
+            sessions: Vec::new(),
+            cos_agents: Vec::new(),
+            last_refreshed_ms: None,
+            health_state: Some(NodeHealthState::Online),
+            transport_path: TransportPath::Local,
+            rtt_ms: Some(1),
+            active_addr: None,
+            daemon_version: Some("0.9.1".to_owned()),
+            protocol_version: None,
+            cert_expires_at_ms: None,
+            last_error_code: None,
+            last_error: None,
+        });
+        state.mesh_nodes.push(GatewayNodeSnapshot {
+            peer_id: PeerId::from("peer-remote"),
+            label: r#"<script>alert("x")</script>"#.to_owned(),
+            trust_tier: NodeTrustTier::OwnerDevice,
+            is_local: false,
+            online: true,
+            capabilities: NodeCapabilities::default(),
+            projects: Vec::new(),
+            swarms: Vec::new(),
+            sessions: Vec::new(),
+            cos_agents: Vec::new(),
+            last_refreshed_ms: None,
+            health_state: Some(NodeHealthState::Online),
+            transport_path: TransportPath::DirectQuic,
+            rtt_ms: Some(14),
+            active_addr: None,
+            daemon_version: Some("0.9.1".to_owned()),
+            protocol_version: None,
+            cert_expires_at_ms: None,
+            last_error_code: None,
+            last_error: None,
+        });
+        state
+            .recent_rpc_errors
+            .push_back(crate::state::DiagnosticErrorEntry {
+                seq: 1,
+                source: "mesh.status".to_owned(),
+                code: Some(-32000),
+                message: "timeout".to_owned(),
+            });
+
+        let html = render_region_html(&state, REGION_MODAL);
+        assert!(html.contains("orcrist"));
+        assert!(html.contains("local 1ms"));
+        assert!(html.contains("direct 14ms"));
+        assert!(html.contains("v0.9.1"));
+        assert!(html.contains(r#"<span class="eps-diag-error-count eps-tabular">1</span>"#));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("style="));
+    }
+
+    #[test]
+    fn new_swarm_and_new_chat_modals_inherit_project_repo_hide_advanced_and_escape_xss() {
+        use epsilon_proto::{ProjectKind, ProjectRecord, ProjectSlug, ReflectionPolicy};
+
+        let mut state = WebUiState::new();
+        state.projects.push(ProjectRecord {
+            slug: ProjectSlug::from("epsilon"),
+            title: "Epsilon Core".to_owned(),
+            repo_path: "/code/epsilon".to_owned(),
+            kind: ProjectKind::Repo,
+            area_uuid: None,
+            canonical_git_remote: None,
+            default_model: None,
+            token_budget: None,
+            mcp_config_path: None,
+            inherit_global_mcp: None,
+            skills_paths: Vec::new(),
+            reflection_policy: ReflectionPolicy::default(),
+            direnv_mode: None,
+            cos: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+        state.projects.push(ProjectRecord {
+            slug: ProjectSlug::from("docs"),
+            title: "Docs <script>".to_owned(),
+            repo_path: "/code/docs\"repo".to_owned(),
+            kind: ProjectKind::Repo,
+            area_uuid: None,
+            canonical_git_remote: None,
+            default_model: None,
+            token_budget: None,
+            mcp_config_path: None,
+            inherit_global_mcp: None,
+            skills_paths: Vec::new(),
+            reflection_policy: ReflectionPolicy::default(),
+            direnv_mode: None,
+            cos: None,
+            created_at_ms: 2,
+            updated_at_ms: 2,
+        });
+
+        // New Swarm with modal_project_slug pre-selected: read-only inherited path, hidden standalone repo input!
+        state.active_modal = ActiveModal::NewSwarm;
+        state.modal_project_slug = Some(ProjectSlug::from("docs"));
+        let swarm_html = render_region_html(&state, REGION_MODAL);
+        assert!(swarm_html.contains("eps-create-modal"));
+        assert!(
+            swarm_html.contains(r#"value="docs" data-repo-path="/code/docs&quot;repo" selected"#)
+        );
+        assert!(swarm_html.contains(r#"data-role="swarm-inherited-path">Repository: <code>/code/docs&quot;repo</code></div>"#));
+        assert!(swarm_html.contains(r#"class="eps-field eps-standalone-repo-field is-hidden" data-role="swarm-standalone-repo" for="eps-new-swarm-repo" hidden"#));
+        assert!(swarm_html.contains(r#"<details class="eps-modal-advanced">"#));
+        assert!(swarm_html.contains("Custom Swarm ID"));
+        assert!(!swarm_html.contains("<script>"));
+        assert!(!swarm_html.contains("style="));
+
+        // New Swarm without any projects: visible required standalone repo input.
+        let mut standalone_state = WebUiState::new();
+        standalone_state.active_modal = ActiveModal::NewSwarm;
+        let standalone_html = render_region_html(&standalone_state, REGION_MODAL);
+        assert!(standalone_html.contains(
+            r#"class="eps-field eps-standalone-repo-field" data-role="swarm-standalone-repo""#
+        ));
+        assert!(standalone_html.contains(r#"name="base_repo_path""#));
+        assert!(standalone_html.contains(" required"));
+        assert!(!standalone_html.contains("style="));
+
+        // New Chat with modal_project_slug pre-selected: workspace pre-filled & advanced options collapsed.
+        state.active_modal = ActiveModal::NewSession;
+        state.modal_project_slug = Some(ProjectSlug::from("epsilon"));
+        let chat_html = render_region_html(&state, REGION_MODAL);
+        assert!(chat_html.contains("eps-create-modal"));
+        assert!(chat_html.contains(">New Chat</h3>"));
+        assert!(chat_html.contains(r#"value="epsilon" data-repo-path="/code/epsilon" selected"#));
+        assert!(chat_html.contains(r#"id="eps-new-session-workspace" type="text" name="workspace_path" class="eps-input" value="/code/epsilon""#));
+        assert!(chat_html.contains(r#"<details class="eps-modal-advanced">"#));
+        assert!(chat_html.contains("Create Chat"));
+        assert!(!chat_html.contains("style="));
     }
 }

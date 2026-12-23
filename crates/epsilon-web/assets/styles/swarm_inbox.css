@@ -1495,7 +1495,12 @@ textarea.eps-board-input {
 }
 
 .eps-session-li:hover .eps-promote-btn,
-.eps-session-li:focus-within .eps-promote-btn,
+.eps-session-li:focus-within .eps-promote-btn {
+  opacity: 0.72;
+  pointer-events: auto;
+}
+
+.eps-promote-btn:hover,
 .eps-promote-btn:focus-visible {
   opacity: 1;
   pointer-events: auto;
@@ -2389,9 +2394,9 @@ textarea.eps-board-input {
    Responsive Mobile, Touch & Laptop Height Density (WUI-P0-14, P1-11, P1-18)
    ============================================================================ */
 
-@media (hover: none), (max-width: 780px) {
+@media (hover: none) and (pointer: coarse) {
   .eps-promote-btn {
-    opacity: 0.85;
+    opacity: 0.65;
     pointer-events: auto;
   }
 }
@@ -2435,6 +2440,7 @@ textarea.eps-board-input {
   .eps-swarm-agents .eps-agents-details > summary,
   .eps-worker-name,
   .eps-retired-toggle,
+  .eps-inactive-toggle,
   .eps-board-composer .eps-btn,
   .eps-board-dock .eps-mention-chip,
   .eps-board-dock .eps-mention-menu .eps-slash-item,

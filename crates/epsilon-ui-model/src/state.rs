@@ -51,14 +51,18 @@ pub const DEFAULT_MODEL_NAME: &str = "gemini-4-neon";
 /// Default number of latest Swarm Board messages rendered before "Load earlier" (`WUI-P0-04`).
 pub const DEFAULT_BOARD_VISIBLE_LIMIT: usize = 40;
 
-/// Canonical definition of an active swarm member (`WUI-P1-02`): `Working | Waiting`.
+/// Canonical definition of an active (currently running) swarm member: `Working` only.
 pub fn is_member_active(state: MemberState) -> bool {
-    matches!(state, MemberState::Working | MemberState::Waiting)
+    matches!(state, MemberState::Working)
 }
 
-/// Canonical definition of an active direct session: any state other than `Idle`.
+/// Canonical definition of an active (currently running) direct session:
+/// `Streaming | RunningTool | Compacting` only (excludes `Waiting` and `Idle`).
 pub fn is_session_active(state: SessionState) -> bool {
-    !matches!(state, SessionState::Idle)
+    matches!(
+        state,
+        SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting
+    )
 }
 
 /// Sanitize raw daemon / provider / proxy error messages before surfacing them in the
@@ -1329,6 +1333,8 @@ pub struct WebUiState {
     pub inspector_open: bool,
     pub inspector_tab: InspectorTab,
     pub active_modal: ActiveModal,
+    /// Optional pre-selected project slug when opening New Swarm / New Session from a Project `+` button.
+    pub modal_project_slug: Option<ProjectSlug>,
     pub palette_query: String,
     pub palette_selected_index: usize,
     pub slash_selected_index: usize,
@@ -1354,6 +1360,8 @@ pub struct WebUiState {
     pub swarm_rosters: BTreeMap<SwarmKey, SwarmRoster>,
     pub collapsed_swarms: BTreeSet<SwarmKey>,
     pub expanded_idle_swarms: BTreeSet<SwarmKey>,
+    /// Swarms explicitly expanded by the user in the sidebar (all swarms default to collapsed).
+    pub expanded_swarms: BTreeSet<SwarmKey>,
     pub collapsed_projects: BTreeSet<ProjectSlug>,
     pub expanded_idle_projects: BTreeSet<ProjectSlug>,
     pub show_idle_projects: bool,
@@ -1443,6 +1451,8 @@ pub struct WebUiState {
     pub session_open_seq: u64,
     /// Last-visited member session per swarm key string so `SwitchSwarmTab::Chat` stays in-swarm (`WUI-P0-06`).
     pub last_swarm_session: BTreeMap<String, SessionId>,
+    /// Swarm awaiting its initial `swarm.status` roster reply so `OpenSwarm` can open `coordinator` chat immediately.
+    pending_open_coordinator_swarm: Option<SwarmKey>,
     /// Whether `EventScope::Global` is already subscribed on the current WS connection (`WUI-P0-15`).
     global_subscribed: bool,
     /// True after a disconnect/reconnect drop until `Connected` completes `resubscribe_after_reconnect`.
@@ -1519,12 +1529,13 @@ impl WebUiState {
     pub fn new() -> Self {
         Self {
             active_view: WebView::Transcript,
-            swarm_tab: SwarmTab::Board,
+            swarm_tab: SwarmTab::Chat,
             theme: ThemeMode::Dark,
             sidebar_open: true,
             inspector_open: false,
             inspector_tab: InspectorTab::Board,
             active_modal: ActiveModal::None,
+            modal_project_slug: None,
             palette_query: String::new(),
             palette_selected_index: 0,
             slash_selected_index: 0,
@@ -1548,10 +1559,11 @@ impl WebUiState {
             swarm_rosters: BTreeMap::new(),
             collapsed_swarms: BTreeSet::new(),
             expanded_idle_swarms: BTreeSet::new(),
+            expanded_swarms: BTreeSet::new(),
             collapsed_projects: BTreeSet::new(),
             expanded_idle_projects: BTreeSet::new(),
             show_idle_projects: false,
-            sidebar_filter_mode: SidebarFilterMode::Active,
+            sidebar_filter_mode: SidebarFilterMode::All,
             sidebar_query: String::new(),
             show_idle_swarms: BTreeSet::new(),
             collapsed_swarm_nodes: BTreeMap::new(),
@@ -1621,6 +1633,7 @@ impl WebUiState {
             loading_older_entries: false,
             session_open_seq: 0,
             last_swarm_session: BTreeMap::new(),
+            pending_open_coordinator_swarm: None,
             global_subscribed: false,
             needs_resubscribe: false,
             needs_cos_status: false,
@@ -2056,6 +2069,7 @@ impl WebUiState {
             ActiveModal::ReconcileBranch => "reconcile_branch",
             ActiveModal::RegisterProject => "register_project",
             ActiveModal::Onboarding => "onboarding",
+            ActiveModal::Nodes => "nodes",
         }
     }
 
@@ -2064,7 +2078,7 @@ impl WebUiState {
         self.board_message_views.get(&seq)
     }
 
-    /// Count active (`Working | Waiting`) members in `key` using the unified [`is_member_active`] rule (`WUI-P1-02`).
+    /// Count active (currently running `Working`) members in `key` using the unified [`is_member_active`] rule.
     pub fn swarm_active_member_count(&self, key: &SwarmKey) -> usize {
         self.swarm_rosters
             .get(key)
@@ -2117,6 +2131,20 @@ impl WebUiState {
             return Some(active.name.clone());
         }
         roster.members.keys().next().cloned()
+    }
+
+    /// Prefer opening `"coordinator"` directly when clicking a Swarm row, falling back to
+    /// [`Self::pick_default_swarm_member`] only when `"coordinator"` is absent from the roster.
+    fn pick_coordinator_or_default_member(&self, key: &SwarmKey) -> Option<String> {
+        let roster = self.swarm_rosters.get(key).or_else(|| {
+            self.swarm_roster.as_ref().filter(|r| {
+                r.swarm_id == key.swarm_id && self.active_swarm_key().as_ref() == Some(key)
+            })
+        })?;
+        if roster.members.contains_key("coordinator") {
+            return Some("coordinator".to_owned());
+        }
+        self.pick_default_swarm_member(key)
     }
 
     fn sync_swarm_member_count(&mut self, key: &SwarmKey, member_count: usize) {
@@ -2591,6 +2619,8 @@ impl WebUiState {
             UiEvent::OpenInbox => {
                 self.active_view = WebView::Inbox;
                 self.active_modal = ActiveModal::None;
+                self.modal_project_slug = None;
+                self.pending_open_coordinator_swarm = None;
                 self.remote_session_view = None;
                 self.active_swarm_host_peer = None;
                 if self.inbox_projection.items.is_empty()
@@ -2608,6 +2638,7 @@ impl WebUiState {
                         self.switch_active_swarm_to_chat(transport);
                     }
                     SwarmTab::Board => {
+                        self.pending_open_coordinator_swarm = None;
                         self.active_view = WebView::Swarm;
                         if let Some(key) = self.active_swarm_key() {
                             self.unread_mentions_by_swarm.remove(&key);
@@ -2615,6 +2646,7 @@ impl WebUiState {
                         self.refresh_active_swarm_key(transport);
                     }
                     SwarmTab::Agents => {
+                        self.pending_open_coordinator_swarm = None;
                         self.active_view = WebView::Swarm;
                         if !self.is_remote_swarm() {
                             let sw = self.active_swarm_id.clone();
@@ -2663,20 +2695,38 @@ impl WebUiState {
                 host_peer,
             } => {
                 let key = self.resolve_swarm_key(&SwarmId::from(swarm_id), host_peer);
-                if self.is_swarm_idle_collapsed_by_default(&key) {
-                    if !self.expanded_idle_swarms.remove(&key) {
-                        self.expanded_idle_swarms.insert(key);
+                let expanded_now = if self.expanded_swarms.remove(&key) {
+                    self.expanded_idle_swarms.remove(&key);
+                    false
+                } else {
+                    self.expanded_swarms.insert(key.clone());
+                    self.expanded_idle_swarms.insert(key.clone());
+                    true
+                };
+                if expanded_now && !self.swarm_rosters.contains_key(&key) {
+                    if let Some(remote_peer) = key.host_peer.clone()
+                        && self.is_remote_peer(&remote_peer)
+                    {
+                        let _ = self.dispatch_action(
+                            WebAction::ProxyRemoteRpc {
+                                peer_id: remote_peer,
+                                method: "swarm.status".to_owned(),
+                                params: json!({ "swarm_id": key.swarm_id }),
+                            },
+                            transport,
+                        );
+                    } else {
+                        let status_req = self.alloc_request(
+                            "swarm.status",
+                            json!({ "swarm_id": key.swarm_id }),
+                            PendingRequest::SwarmStatus(key.swarm_id.clone()),
+                        );
+                        let _ = transport.enqueue_request(status_req);
                     }
-                } else if !self.collapsed_swarms.remove(&key) {
-                    self.collapsed_swarms.insert(key);
                 }
             }
             UiEvent::ToggleProjectGroup { slug } => {
-                if self.is_project_idle(&slug) {
-                    if !self.expanded_idle_projects.remove(&slug) {
-                        self.expanded_idle_projects.insert(slug);
-                    }
-                } else if !self.collapsed_projects.remove(&slug) {
+                if !self.collapsed_projects.remove(&slug) {
                     self.collapsed_projects.insert(slug);
                 }
             }
@@ -2714,6 +2764,11 @@ impl WebUiState {
                 }
             }
             UiEvent::OpenUserAgent => {
+                self.active_swarm_id = None;
+                self.active_swarm_host_peer = None;
+                self.swarm_roster = None;
+                self.selected_swarm_member = None;
+                self.pending_open_coordinator_swarm = None;
                 if let Some(ua) = &self.user_agent {
                     self.open_local_session(ua.session_id.clone(), transport);
                 } else {
@@ -2842,12 +2897,20 @@ impl WebUiState {
                     self.set_info_banner("No active session selected.");
                 }
             }
-            UiEvent::OpenModal { modal } => {
+            UiEvent::OpenModal { modal, project } => {
                 if modal == ActiveModal::SpawnAgent && self.is_viewing_remote() {
                     self.set_info_banner("Read-only remote view — mutations are disabled");
                     return;
                 }
                 self.active_modal = modal;
+                self.modal_project_slug = project.and_then(|p| {
+                    let t = p.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(ProjectSlug::from(t))
+                    }
+                });
                 match modal {
                     ActiveModal::CommandPalette => {
                         self.palette_query.clear();
@@ -2873,11 +2936,28 @@ impl WebUiState {
                             transport,
                         );
                     }
+                    ActiveModal::Nodes => {
+                        if matches!(self.connection, ConnectionStatus::Connected) {
+                            let _ = self.dispatch_action(
+                                WebAction::RefreshGateway {
+                                    refresh_remote: false,
+                                },
+                                transport,
+                            );
+                            let mesh_req = self.alloc_request(
+                                "mesh.status",
+                                json!({}),
+                                PendingRequest::MeshStatus,
+                            );
+                            let _ = transport.enqueue_request(mesh_req);
+                        }
+                    }
                     _ => {}
                 }
             }
             UiEvent::CloseModal => {
                 self.active_modal = ActiveModal::None;
+                self.modal_project_slug = None;
                 self.palette_query.clear();
                 self.palette_selected_index = 0;
             }
@@ -2886,17 +2966,43 @@ impl WebUiState {
                 title,
                 skills,
                 workspace_mode,
+                project,
             } => {
                 if self.guard_remote_mutation() {
                     self.active_modal = ActiveModal::None;
+                    self.modal_project_slug = None;
                     return;
                 }
-                let ws = workspace_path.trim();
-                if ws.is_empty() {
+                let clean_proj = project
+                    .and_then(|p| {
+                        let t = p.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(ProjectSlug::from(t))
+                        }
+                    })
+                    .or_else(|| self.modal_project_slug.clone());
+                let resolved_ws: String = {
+                    let trimmed = workspace_path.trim();
+                    if !trimmed.is_empty() {
+                        trimmed.to_owned()
+                    } else if let Some(slug) = &clean_proj {
+                        self.projects
+                            .iter()
+                            .find(|p| &p.slug == slug)
+                            .map(|p| p.repo_path.trim().to_owned())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                };
+                if resolved_ws.is_empty() {
                     self.set_info_banner("Workspace path is required.");
                     return;
                 }
                 self.active_modal = ActiveModal::None;
+                self.modal_project_slug = None;
                 let clean_title = title.and_then(|t| {
                     let tr = t.trim();
                     if tr.is_empty() {
@@ -2912,7 +3018,7 @@ impl WebUiState {
                             kind: AgentKind::Solo,
                             name: clean_title.clone(),
                             swarm_id: None,
-                            workspace_path: ws.to_owned(),
+                            workspace_path: resolved_ws,
                             workspace_mode,
                             skills: clean_skills,
                             title: clean_title,
@@ -2922,7 +3028,7 @@ impl WebUiState {
                 } else {
                     let _ = self.dispatch_action(
                         WebAction::CreateSession {
-                            workspace_path: ws.to_owned(),
+                            workspace_path: resolved_ws,
                             title: clean_title,
                         },
                         transport,
@@ -2937,23 +3043,10 @@ impl WebUiState {
             } => {
                 if self.guard_remote_mutation() {
                     self.active_modal = ActiveModal::None;
+                    self.modal_project_slug = None;
                     return;
                 }
                 let clean_title = title.trim();
-                let clean_repo = base_repo_path.trim();
-                if clean_title.is_empty() || clean_repo.is_empty() {
-                    self.set_info_banner("Swarm title and repository path are required.");
-                    return;
-                }
-                self.active_modal = ActiveModal::None;
-                let clean_id = swarm_id.and_then(|s| {
-                    let t = s.trim();
-                    if t.is_empty() {
-                        None
-                    } else {
-                        Some(SwarmId::from(t))
-                    }
-                });
                 let clean_proj = project.and_then(|p| {
                     let t = p.trim();
                     if t.is_empty() {
@@ -2962,10 +3055,38 @@ impl WebUiState {
                         Some(ProjectSlug::from(t))
                     }
                 });
+                let resolved_repo: String = {
+                    let trimmed = base_repo_path.trim();
+                    if !trimmed.is_empty() {
+                        trimmed.to_owned()
+                    } else if let Some(slug) = &clean_proj {
+                        self.projects
+                            .iter()
+                            .find(|p| &p.slug == slug)
+                            .map(|p| p.repo_path.trim().to_owned())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                };
+                if clean_title.is_empty() || resolved_repo.is_empty() {
+                    self.set_info_banner("Swarm title and repository path are required.");
+                    return;
+                }
+                self.active_modal = ActiveModal::None;
+                self.modal_project_slug = None;
+                let clean_id = swarm_id.and_then(|s| {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(SwarmId::from(t))
+                    }
+                });
                 let _ = self.dispatch_action(
                     WebAction::CreateSwarm {
                         title: clean_title.to_owned(),
-                        base_repo_path: clean_repo.to_owned(),
+                        base_repo_path: resolved_repo,
                         swarm_id: clean_id,
                         project: clean_proj,
                     },
@@ -3233,18 +3354,33 @@ impl WebUiState {
                 }
             }
             UiEvent::OpenSession { session_id } => {
+                self.pending_open_coordinator_swarm = None;
                 let sid = SessionId::from(session_id);
-                // Record last-visited session if this session belongs to a known local swarm.
-                if let Some(sw_key) = self
+                // Record last-visited session if this session belongs to a known local swarm;
+                // otherwise clear active swarm context so solo chat does not retain stale swarm chrome.
+                let roster_swarm_key = self
                     .swarm_rosters
                     .iter()
                     .find(|(k, r)| {
                         k.host_peer.is_none() && r.members.values().any(|m| m.session_id == sid)
                     })
-                    .map(|(k, _)| k.clone())
-                {
+                    .map(|(k, _)| k.clone());
+                let active_roster_match = self
+                    .active_swarm_key()
+                    .is_some_and(|k| self.session_belongs_to_swarm(&sid, &k));
+                let summary_has_swarm = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.host_peer.is_none() && s.session_id == sid)
+                    .is_some_and(|s| s.swarm_id.is_some());
+                if let Some(sw_key) = roster_swarm_key {
                     self.last_swarm_session
                         .insert(Self::swarm_key_storage_id(&sw_key), sid.clone());
+                } else if !active_roster_match && !summary_has_swarm {
+                    self.active_swarm_id = None;
+                    self.active_swarm_host_peer = None;
+                    self.swarm_roster = None;
+                    self.selected_swarm_member = None;
                 }
                 self.open_local_session(sid, transport);
             }
@@ -3294,20 +3430,60 @@ impl WebUiState {
             } => {
                 let sw = SwarmId::from(swarm_id);
                 let key = self.resolve_swarm_key(&sw, host_peer);
-                let switching = self.active_swarm_key().as_ref() != Some(&key);
-                self.active_view = WebView::Swarm;
-                self.swarm_tab = SwarmTab::Board;
+                let remote_peer_opt = key
+                    .host_peer
+                    .clone()
+                    .filter(|peer| self.is_remote_peer(peer));
+                let effective_key = match &remote_peer_opt {
+                    Some(_) => key.clone(),
+                    None => SwarmKey::local(sw.clone()),
+                };
+                let switching = self.active_swarm_key().as_ref() != Some(&effective_key);
+
+                // Chat-first default: clicking a Swarm opens its `coordinator` chat directly
+                // while keeping the Swarm workspace context (`Chat | Board | Org Tree` tabs) active,
+                // preserving unread Board mentions until Board is explicitly opened, and never
+                // auto-expanding the collapsed Swarm node in the sidebar.
+                self.active_view = WebView::Transcript;
+                self.swarm_tab = SwarmTab::Chat;
                 self.inspector_open = false;
-                self.unread_mentions_by_swarm.remove(&key);
-                if let Some(remote_peer) = key.host_peer.clone()
-                    && self.is_remote_peer(&remote_peer)
-                {
-                    // Clear any remote session banner from another peer when switching swarm boards (`WUI-P0-13`).
-                    self.remote_session_view = None;
-                    self.switch_active_swarm_key(key.clone());
-                    self.swarm_roster = self.swarm_rosters.get(&key).cloned();
-                    self.swarm_loading = switching
-                        || (self.board_messages.is_empty() && self.swarm_roster.is_none());
+                self.remote_session_view = None;
+                self.switch_active_swarm_key(effective_key.clone());
+                self.swarm_roster = self.swarm_rosters.get(&effective_key).cloned();
+                self.swarm_loading =
+                    switching || (self.board_messages.is_empty() && self.swarm_roster.is_none());
+
+                if let Some(member_name) = self.pick_coordinator_or_default_member(&effective_key) {
+                    self.pending_open_coordinator_swarm = None;
+                    self.handle_ui_event_inner(
+                        UiEvent::JumpToWorker {
+                            name: member_name,
+                            swarm_id: Some(effective_key.swarm_id.as_str().to_owned()),
+                            host_peer: effective_key.host_peer.clone(),
+                        },
+                        transport,
+                    );
+                } else {
+                    self.pending_open_coordinator_swarm = Some(effective_key.clone());
+                    self.save_active_session_to_cache();
+                    self.session_open_seq = self.session_open_seq.wrapping_add(1);
+                    self.active_session_id = None;
+                    self.session_meta = None;
+                    self.session_state = SessionState::Idle;
+                    self.transcript.clear();
+                    self.tree_entries.clear();
+                    self.rendered_entry_ids.clear();
+                    self.turn_artifacts.clear();
+                    self.session_total_entries = 0;
+                    self.has_older_entries = false;
+                    self.oldest_entry_id = None;
+                    self.pending_session_title = Some(format!("{} / coordinator", sw));
+                    self.session_loading = true;
+                    self.bump_transcript_version();
+                }
+
+                // Always refresh swarm status & board metadata in the background so roster/status stay fresh.
+                if let Some(remote_peer) = remote_peer_opt {
                     let _ = self.dispatch_action(
                         WebAction::ProxyRemoteRpc {
                             peer_id: remote_peer.clone(),
@@ -3325,12 +3501,6 @@ impl WebUiState {
                         transport,
                     );
                 } else {
-                    // Opening a local swarm MUST clear any lingering remote session read-only banner (`WUI-P0-13`).
-                    self.remote_session_view = None;
-                    let local_key = SwarmKey::local(sw.clone());
-                    self.switch_active_swarm_key(local_key);
-                    self.swarm_loading = switching
-                        || (self.board_messages.is_empty() && self.swarm_roster.is_none());
                     let _ = self.dispatch_action(WebAction::OpenSwarm { swarm_id: sw }, transport);
                 }
             }
@@ -3374,6 +3544,7 @@ impl WebUiState {
                 swarm_id,
                 host_peer,
             } => {
+                self.pending_open_coordinator_swarm = None;
                 let target_session = if let Some(sw_raw) = swarm_id {
                     let sw = SwarmId::from(sw_raw);
                     let key = self.resolve_swarm_key(&sw, host_peer);
@@ -5245,15 +5416,15 @@ impl WebUiState {
                 session_id,
                 message,
             } => {
+                self.record_diagnostic_error("turn.error", None, message.clone());
+                self.dirty_mask |= DIRTY_DIAGNOSTICS | DIRTY_SIDEBAR;
                 if self.is_active_session(&session_id) {
                     self.clear_active_turn_indicators();
                     self.auto_collapse_previous_successful_bash_blocks();
-                    self.set_error_banner(message.clone());
                     self.transcript
                         .push(WebTranscriptItem::TurnError { message });
                     self.bump_transcript_version();
-                    self.dirty_mask |=
-                        DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER | DIRTY_SHELL;
+                    self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
                 }
             }
             DaemonEvent::ToolStarted { session_id, call } => {
@@ -5557,12 +5728,9 @@ impl WebUiState {
     }
 
     /// Canonical collapse state for a swarm group in the sidebar.
+    /// All swarms default to collapsed (`true`) unless explicitly expanded by the user.
     pub fn is_swarm_collapsed(&self, key: &SwarmKey) -> bool {
-        if self.is_swarm_idle_collapsed_by_default(key) {
-            !self.expanded_idle_swarms.contains(key)
-        } else {
-            self.collapsed_swarms.contains(key)
-        }
+        !self.expanded_swarms.contains(key)
     }
 
     /// True when a project has zero active swarm members and zero active direct sessions.
@@ -5725,8 +5893,9 @@ impl WebUiState {
         }
     }
 
-    /// Count active (`Working | Waiting`) swarm members across local + remote `swarm_rosters`
-    /// plus active solo `sessions`, deduplicated by [`SessionId`] (`[D83]`).
+    /// Count currently running (`Working`) swarm members across local + remote `swarm_rosters`
+    /// plus running direct `sessions` (and the active session if streaming/running a tool),
+    /// deduplicated by [`SessionId`].
     pub fn total_active_agents_count(&self) -> usize {
         let mut active: BTreeSet<&SessionId> = BTreeSet::new();
         for roster in self.swarm_rosters.values().chain(self.swarm_roster.iter()) {
@@ -5737,19 +5906,120 @@ impl WebUiState {
             }
         }
         for sess in &self.sessions {
-            if sess.swarm_id.is_none() && !matches!(sess.state, SessionState::Idle) {
+            if sess.swarm_id.is_none() && is_session_active(sess.state) {
                 active.insert(&sess.session_id);
             }
+        }
+        if let Some(active_sid) = &self.active_session_id
+            && is_session_active(self.session_state)
+        {
+            active.insert(active_sid);
         }
         active.len()
     }
 
-    /// Partition swarm tree rows into `(active_rows, retired_rows)` (`[D83]`).
+    /// True when the specified swarm member currently has an active (non-resolved, non-snoozed)
+    /// blocking attention item in `inbox_projection`, `inbox_approvals`, or `inbox_cards`.
+    pub fn member_has_blocking_attention(
+        &self,
+        swarm_key: &SwarmKey,
+        member_name: &str,
+        session_id: &SessionId,
+    ) -> bool {
+        let peer_matches = |item_peer: Option<&PeerId>| -> bool {
+            match &swarm_key.host_peer {
+                Some(expected) => item_peer == Some(expected),
+                None => item_peer.is_none() || item_peer == self.local_peer_id.as_ref(),
+            }
+        };
+
+        // 1. Canonical Attention Inbox projection items (active non-snoozed, non-resolved tiers).
+        for item in &self.inbox_projection.items {
+            if !item.tier.is_active() {
+                continue;
+            }
+            let status_lower = item.status.trim().to_ascii_lowercase();
+            if matches!(
+                status_lower.as_str(),
+                "resolved" | "responded" | "expired" | "cancelled" | "snoozed" | "denied"
+            ) {
+                continue;
+            }
+            let matches_session = item.scope_id.as_ref().is_some_and(|sc| {
+                let raw = sc.as_str();
+                raw == session_id.as_str()
+                    || raw.strip_prefix("session:") == Some(session_id.as_str())
+            }) || item
+                .metadata
+                .get("session_id")
+                .is_some_and(|sid| sid == session_id.as_str());
+            let matches_member = item.swarm_id.as_ref() == Some(&swarm_key.swarm_id)
+                && peer_matches(item.peer_id.as_ref())
+                && (item.from.as_deref() == Some(member_name)
+                    || item
+                        .metadata
+                        .get("agent_name")
+                        .is_some_and(|a| a == member_name));
+            if matches_session || matches_member {
+                return true;
+            }
+        }
+
+        // 2. Pending governance approvals.
+        for approval in &self.inbox_approvals {
+            if approval.status != ApprovalStatus::Pending {
+                continue;
+            }
+            let matches_swarm = approval.swarm_id == swarm_key.swarm_id;
+            let matches_agent = approval.request.op.member_name() == member_name
+                || approval.requester_label == member_name;
+            let matches_session = approval.op_summary.contains(session_id.as_str());
+            if (matches_swarm && matches_agent) || matches_session {
+                return true;
+            }
+        }
+
+        // 3. Open blocking inbox cards.
+        for card in &self.inbox_cards {
+            if card.status != WebCardStatus::Open {
+                continue;
+            }
+            let matches_swarm = card.swarm_id.as_ref() == Some(&swarm_key.swarm_id)
+                && peer_matches(card.peer_id.as_ref());
+            if matches_swarm && card.author == member_name {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Partition swarm tree rows into `(visible_rows, hidden_inactive_rows)` for a specific swarm.
     ///
-    /// Keeps any `Working | Waiting` row, any retired row currently focused via
-    /// `active_session_id`, and any retired ancestor of a kept row.
+    /// Keeps any currently running (`Working`) row, any row focused via `active_session_id`,
+    /// any row with a blocking attention item (`member_has_blocking_attention`), and any ancestor
+    /// of a kept row so tree hierarchy stays unbroken. All other (`Waiting`, `Stopped`, `Killed`)
+    /// rows go into the hidden inactive bucket.
+    pub fn partition_swarm_tree_rows_for_key<'a>(
+        &self,
+        key: &SwarmKey,
+        rows: &'a [SwarmTreeRow],
+    ) -> (Vec<&'a SwarmTreeRow>, Vec<&'a SwarmTreeRow>) {
+        self.partition_swarm_tree_rows_inner(Some(key), rows)
+    }
+
+    /// Partition swarm tree rows using the active swarm key (if any).
     pub fn partition_swarm_tree_rows<'a>(
         &self,
+        rows: &'a [SwarmTreeRow],
+    ) -> (Vec<&'a SwarmTreeRow>, Vec<&'a SwarmTreeRow>) {
+        let active_key = self.active_swarm_key();
+        self.partition_swarm_tree_rows_inner(active_key.as_ref(), rows)
+    }
+
+    fn partition_swarm_tree_rows_inner<'a>(
+        &self,
+        key: Option<&SwarmKey>,
         rows: &'a [SwarmTreeRow],
     ) -> (Vec<&'a SwarmTreeRow>, Vec<&'a SwarmTreeRow>) {
         if rows.is_empty() {
@@ -5759,6 +6029,9 @@ impl WebUiState {
         for (i, row) in rows.iter().enumerate() {
             if is_member_active(row.state)
                 || self.active_session_id.as_ref() == Some(&row.session_id)
+                || key.is_some_and(|k| {
+                    self.member_has_blocking_attention(k, &row.name, &row.session_id)
+                })
             {
                 keep[i] = true;
             }
@@ -5777,15 +6050,15 @@ impl WebUiState {
         }
 
         let mut active_rows = Vec::new();
-        let mut retired_rows = Vec::new();
+        let mut hidden_rows = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             if keep[i] {
                 active_rows.push(row);
             } else {
-                retired_rows.push(row);
+                hidden_rows.push(row);
             }
         }
-        (active_rows, retired_rows)
+        (active_rows, hidden_rows)
     }
 
     /// True if `session_id` belongs to the singleton Chief of Staff / User Agent.
@@ -6009,28 +6282,33 @@ impl WebUiState {
             return (Vec::new(), 0);
         }
 
+        // Flatten the redundant `"coordinator"` root: the Swarm row itself IS the coordinator chat,
+        // so `"coordinator"` is omitted from the worker tree and its direct children are promoted
+        // to `depth = 0`, shifting all descendants up by 1 indentation level.
         let mut children: BTreeMap<Option<&str>, Vec<&SwarmMember>> = BTreeMap::new();
         for member in roster.members.values() {
+            if member.name == "coordinator" {
+                continue;
+            }
             let parent_key = member
                 .parent
                 .as_deref()
                 .or(member.spawned_by.as_deref())
-                .filter(|p| *p != member.name && roster.members.contains_key(*p));
+                .filter(|p| {
+                    *p != member.name && *p != "coordinator" && roster.members.contains_key(*p)
+                });
             children.entry(parent_key).or_default().push(member);
         }
         for list in children.values_mut() {
             list.sort_by(|a, b| {
-                let a_coord = a.name == "coordinator";
-                let b_coord = b.name == "coordinator";
                 let state_rank = |st: MemberState| match st {
                     MemberState::Working => 0u8,
                     MemberState::Waiting => 1,
                     MemberState::Stopped => 2,
                     MemberState::Killed => 3,
                 };
-                b_coord
-                    .cmp(&a_coord)
-                    .then_with(|| state_rank(a.state).cmp(&state_rank(b.state)))
+                state_rank(a.state)
+                    .cmp(&state_rank(b.state))
                     .then_with(|| a.name.cmp(&b.name))
             });
         }
@@ -6101,7 +6379,7 @@ impl WebUiState {
         let remaining: Vec<&SwarmMember> = roster
             .members
             .values()
-            .filter(|m| !visited.contains(m.name.as_str()))
+            .filter(|m| m.name != "coordinator" && !visited.contains(m.name.as_str()))
             .collect();
         for member in remaining {
             if !visited.contains(member.name.as_str()) {
@@ -6124,11 +6402,9 @@ impl WebUiState {
         };
         let mentions_map = self.unread_mentions_by_swarm.get(key);
 
-        #[allow(clippy::too_many_arguments)]
         fn emit_rows<'a>(
             name: &'a str,
             stats: &BTreeMap<&'a str, NodeTreeStats<'a>>,
-            max_depth: usize,
             collapsed_set: Option<&BTreeSet<String>>,
             mentions_map: Option<&BTreeMap<String, usize>>,
             selected_member: Option<&str>,
@@ -6142,17 +6418,12 @@ impl WebUiState {
             let is_active = is_member_active(member.state);
             let is_retired = matches!(member.state, MemberState::Stopped | MemberState::Killed);
             let is_collapsed = collapsed_set.is_some_and(|s| s.contains(member.name.as_str()));
-            let role_label = if node.depth == 0 || member.name == "coordinator" {
-                "Coordinator".to_owned()
-            } else if node.depth == 1
-                && (has_children
-                    || max_depth >= 2
-                    || member.name.to_ascii_lowercase().contains("director"))
-            {
-                "Director".to_owned()
-            } else {
-                "Worker".to_owned()
-            };
+            let role_label =
+                if has_children || member.name.to_ascii_lowercase().contains("director") {
+                    "Director".to_owned()
+                } else {
+                    "Worker".to_owned()
+                };
             let unread_mentions = mentions_map
                 .and_then(|m| m.get(&member.name))
                 .copied()
@@ -6188,7 +6459,6 @@ impl WebUiState {
                     emit_rows(
                         child_name,
                         stats,
-                        max_depth,
                         collapsed_set,
                         mentions_map,
                         selected_member,
@@ -6204,7 +6474,6 @@ impl WebUiState {
             emit_rows(
                 root_name,
                 &stats,
-                max_depth,
                 collapsed_set,
                 mentions_map,
                 selected_member,
@@ -6430,7 +6699,13 @@ impl WebUiState {
                 self.handle_ui_event(UiEvent::SwitchInspectorTab { tab }, transport);
             }
             PaletteAction::OpenModal(modal) => {
-                self.handle_ui_event(UiEvent::OpenModal { modal }, transport);
+                self.handle_ui_event(
+                    UiEvent::OpenModal {
+                        modal,
+                        project: None,
+                    },
+                    transport,
+                );
             }
         }
     }
@@ -6513,6 +6788,7 @@ impl WebUiState {
                 self.handle_ui_event(
                     UiEvent::OpenModal {
                         modal: ActiveModal::SpawnAgent,
+                        project: None,
                     },
                     transport,
                 );
@@ -6525,6 +6801,7 @@ impl WebUiState {
                     self.handle_ui_event(
                         UiEvent::OpenModal {
                             modal: ActiveModal::NewSession,
+                            project: None,
                         },
                         transport,
                     );
@@ -6535,6 +6812,7 @@ impl WebUiState {
                             title: None,
                             skills: Vec::new(),
                             workspace_mode: None,
+                            project: None,
                         },
                         transport,
                     );
@@ -6544,6 +6822,7 @@ impl WebUiState {
                 self.handle_ui_event(
                     UiEvent::OpenModal {
                         modal: ActiveModal::NewSwarm,
+                        project: None,
                     },
                     transport,
                 );
@@ -6779,6 +7058,13 @@ impl WebUiState {
                         | PendingRequest::BoardList { .. },
                     ) => {
                         self.swarm_loading = false;
+                        if matches!(pending, Some(PendingRequest::SwarmStatus(_)))
+                            && self.pending_open_coordinator_swarm.is_some()
+                        {
+                            self.pending_open_coordinator_swarm = None;
+                            self.session_loading = false;
+                            err_dirty |= DIRTY_TRANSCRIPT;
+                        }
                         err_dirty |= DIRTY_WORKSPACE | DIRTY_HEADER;
                     }
                     Some(PendingRequest::InboxList) => {
@@ -6803,6 +7089,13 @@ impl WebUiState {
                             "swarm.status" | "board.list" | "board.tail"
                         ) {
                             self.swarm_loading = false;
+                            if method == "swarm.status"
+                                && self.pending_open_coordinator_swarm.is_some()
+                            {
+                                self.pending_open_coordinator_swarm = None;
+                                self.session_loading = false;
+                                err_dirty |= DIRTY_TRANSCRIPT;
+                            }
                             err_dirty |= DIRTY_WORKSPACE | DIRTY_HEADER;
                         }
                     }
@@ -6904,35 +7197,9 @@ impl WebUiState {
                     }
                     _ => {}
                 }
-                // Background/optional RPCs fail quietly into the diagnostics log instead of
-                // spamming the primary workspace banner.
-                if !matches!(
-                    pending,
-                    Some(
-                        PendingRequest::ModelsList
-                            | PendingRequest::GatewaySnapshot
-                            | PendingRequest::MeshList
-                            | PendingRequest::InboxList
-                            | PendingRequest::AgentList
-                            | PendingRequest::AgentTree
-                            | PendingRequest::DaemonInfo
-                            | PendingRequest::MeshStatus
-                            | PendingRequest::PolicyGet
-                            | PendingRequest::MeshBudgetSummary
-                            | PendingRequest::ArtifactCardShow { .. }
-                            | PendingRequest::ArtifactRead { .. }
-                            | PendingRequest::FileRead { .. }
-                            | PendingRequest::SessionOpen {
-                                is_prefetch: true,
-                                ..
-                            }
-                    )
-                ) {
-                    self.set_error_banner(format!("RPC error ({}): {}", err.code, err.message));
-                    err_dirty |= DIRTY_HEADER | DIRTY_SHELL;
-                } else if self.diagnostics_open {
-                    err_dirty |= DIRTY_DIAGNOSTICS;
-                }
+                // Internal RPC / daemon command failures route quietly into Diagnostics
+                // (`recent_rpc_errors`) rather than shouting over the workspace via `status_banner`.
+                err_dirty |= DIRTY_DIAGNOSTICS | DIRTY_SIDEBAR;
                 self.dirty_mask |= err_dirty;
             }
             RpcOutcome::Ok(val) => {
@@ -7026,7 +7293,11 @@ impl WebUiState {
                     }
                     Some(PendingRequest::SwarmCreate) => {
                         self.apply_swarm_create_payload(&val);
-                        self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER;
+                        self.dirty_mask |= DIRTY_TRANSCRIPT
+                            | DIRTY_WORKSPACE
+                            | DIRTY_SIDEBAR
+                            | DIRTY_HEADER
+                            | DIRTY_COMPOSER;
                     }
                     Some(PendingRequest::SwarmStatus(sw)) => {
                         self.apply_swarm_status_payload(sw, &val);
@@ -7096,12 +7367,18 @@ impl WebUiState {
                         if self.diagnostics_open {
                             self.dirty_mask |= DIRTY_DIAGNOSTICS;
                         }
+                        if self.active_modal == ActiveModal::Nodes {
+                            self.dirty_mask |= DIRTY_MODAL;
+                        }
                     }
                     Some(PendingRequest::MeshList) => {
                         self.apply_mesh_list_payload(&val);
                         self.dirty_mask |= DIRTY_SIDEBAR;
                         if self.diagnostics_open {
                             self.dirty_mask |= DIRTY_DIAGNOSTICS;
+                        }
+                        if self.active_modal == ActiveModal::Nodes {
+                            self.dirty_mask |= DIRTY_MODAL;
                         }
                     }
                     Some(PendingRequest::ProxyRemoteRpc {
@@ -7218,6 +7495,9 @@ impl WebUiState {
                         self.update_diagnostics_loading_flag();
                         if self.diagnostics_open {
                             self.dirty_mask |= DIRTY_DIAGNOSTICS;
+                        }
+                        if self.active_modal == ActiveModal::Nodes {
+                            self.dirty_mask |= DIRTY_MODAL;
                         }
                     }
                     Some(PendingRequest::PolicyGet) => {
@@ -7406,6 +7686,15 @@ impl WebUiState {
             {
                 self.sessions.insert(0, summary);
             }
+            self.pending_open_coordinator_swarm = None;
+            self.remote_session_view = None;
+            if meta.swarm_id.is_none() {
+                self.active_swarm_id = None;
+                self.active_swarm_host_peer = None;
+                self.swarm_roster = None;
+                self.selected_swarm_member = None;
+            }
+            self.active_view = WebView::Transcript;
             self.hydrate_session(meta, SessionState::Idle, Vec::new(), 0);
             self.pending_followups.push(WebAction::Subscribe {
                 scope: EventScope::Session(sid),
@@ -7846,11 +8135,43 @@ impl WebUiState {
             .or_else(|| serde_json::from_value::<SwarmRoster>(val.clone()).ok())
         {
             let sw = roster.swarm_id.clone();
+            let key = SwarmKey::local(sw.clone());
+            let coord_member = roster
+                .members
+                .get("coordinator")
+                .or_else(|| roster.members.values().next())
+                .map(|m| (m.name.clone(), m.session_id.clone()));
             self.hydrate_swarm(roster, Vec::new(), 0);
-            self.collapsed_swarms.remove(&SwarmKey::local(sw.clone()));
-            self.active_view = WebView::Swarm;
-            self.swarm_tab = SwarmTab::Board;
+            self.active_view = WebView::Transcript;
+            self.swarm_tab = SwarmTab::Chat;
             self.inspector_open = false;
+            self.remote_session_view = None;
+            if let Some((member_name, coord_sid)) = coord_member {
+                self.pending_open_coordinator_swarm = None;
+                self.selected_swarm_member = Some(member_name.clone());
+                self.last_swarm_session
+                    .insert(Self::swarm_key_storage_id(&key), coord_sid.clone());
+                self.save_active_session_to_cache();
+                self.session_open_seq = self.session_open_seq.wrapping_add(1);
+                self.active_session_id = Some(coord_sid.clone());
+                self.session_meta = None;
+                self.session_state = SessionState::Idle;
+                self.transcript.clear();
+                self.tree_entries.clear();
+                self.rendered_entry_ids.clear();
+                self.turn_artifacts.clear();
+                self.session_total_entries = 0;
+                self.has_older_entries = false;
+                self.oldest_entry_id = None;
+                self.pending_session_title = Some(format!("{sw} / {member_name}"));
+                self.session_loading = true;
+                self.bump_transcript_version();
+                self.pending_followups.push(WebAction::OpenSession {
+                    session_id: coord_sid,
+                });
+            } else {
+                self.pending_open_coordinator_swarm = Some(key);
+            }
             self.pending_followups.push(WebAction::Subscribe {
                 scope: EventScope::Swarm(sw),
                 after_seq: None,
@@ -8608,6 +8929,8 @@ impl WebUiState {
             self.set_info_banner(format!("Spawned agent '{}' ({sid}).", agent.name));
             self.agents.retain(|a| a.agent_id != agent.agent_id);
             self.agents.push(agent);
+            self.active_view = WebView::Transcript;
+            self.active_session_id = Some(sid.clone());
             self.pending_followups
                 .push(WebAction::OpenSession { session_id: sid });
         }
@@ -8705,34 +9028,41 @@ impl WebUiState {
     }
 
     fn apply_swarm_status_payload_for_key(&mut self, key: SwarmKey, val: &Value) {
-        if self.active_swarm_key().as_ref() != Some(&key) && self.active_swarm_id.is_some() {
-            return;
-        }
-        self.swarm_loading = false;
         let roster = val
             .get("roster")
             .and_then(|v| serde_json::from_value::<SwarmRoster>(v.clone()).ok())
             .or_else(|| serde_json::from_value::<SwarmRoster>(val.clone()).ok());
-        if let Some(roster) = roster {
-            if self.active_swarm_id.as_ref() != Some(&roster.swarm_id)
-                && self.active_swarm_id.is_some()
-            {
-                return;
-            }
-            let effective_key = SwarmKey {
+        let effective_key = if let Some(r) = &roster {
+            let ek = SwarmKey {
                 host_peer: key.host_peer.clone(),
-                swarm_id: roster.swarm_id.clone(),
+                swarm_id: r.swarm_id.clone(),
             };
-            let member_count = roster.members.len();
+            let member_count = r.members.len();
+            // Always cache the roster in `swarm_rosters` so expanding a collapsed non-active
+            // swarm populates its child workers immediately without hijacking active view state.
+            self.swarm_rosters.insert(ek.clone(), r.clone());
+            self.sync_swarm_member_count(&ek, member_count);
+            ek
+        } else {
+            key.clone()
+        };
+
+        // Never hijack active view/chat when `swarm.status` was triggered for a non-active swarm
+        // (e.g. expanding a collapsed swarm chevron while viewing Chief of Staff, a Solo Chat,
+        // or another swarm) — even when `active_swarm_id` is `None`.
+        if self.active_swarm_key().as_ref() != Some(&effective_key)
+            && self.pending_open_coordinator_swarm.as_ref() != Some(&effective_key)
+        {
+            return;
+        }
+        self.swarm_loading = false;
+        if let Some(roster) = roster {
             self.active_swarm_id = Some(roster.swarm_id.clone());
-            self.active_swarm_host_peer = key.host_peer;
-            self.swarm_rosters
-                .insert(effective_key.clone(), roster.clone());
-            self.sync_swarm_member_count(&effective_key, member_count);
+            self.active_swarm_host_peer = effective_key.host_peer.clone();
             self.swarm_roster = Some(roster);
         } else {
-            self.active_swarm_id = Some(key.swarm_id);
-            self.active_swarm_host_peer = key.host_peer;
+            self.active_swarm_id = Some(effective_key.swarm_id.clone());
+            self.active_swarm_host_peer = effective_key.host_peer.clone();
         }
         if let Some(board) = val
             .get("board")
@@ -8741,6 +9071,102 @@ impl WebUiState {
             self.insert_board_messages_batch(board);
         }
         self.extract_cards_from_board_value(val);
+
+        // Only auto-open `"coordinator"` chat when an explicit `OpenSwarm` / `SwarmCreate`
+        // recorded `pending_open_coordinator_swarm` for this exact swarm key.
+        let should_open_coordinator =
+            self.pending_open_coordinator_swarm.as_ref() == Some(&effective_key);
+        if should_open_coordinator {
+            self.pending_open_coordinator_swarm = None;
+            if let Some(member_name) = self.pick_coordinator_or_default_member(&effective_key)
+                && let Some(member) = self
+                    .swarm_rosters
+                    .get(&effective_key)
+                    .and_then(|r| r.members.get(&member_name))
+                    .cloned()
+            {
+                let session_id = member.session_id.clone();
+                let remote_peer = member
+                    .host_peer
+                    .clone()
+                    .or_else(|| effective_key.host_peer.clone())
+                    .filter(|p| self.is_remote_peer(p));
+                self.selected_swarm_member = Some(member_name.clone());
+                self.last_swarm_session.insert(
+                    Self::swarm_key_storage_id(&effective_key),
+                    session_id.clone(),
+                );
+                self.session_open_seq = self.session_open_seq.wrapping_add(1);
+                let provisional_title =
+                    Some(format!("{} / {}", effective_key.swarm_id, member_name));
+                if let Some(peer_id) = remote_peer {
+                    let node_label = self.peer_label(&peer_id);
+                    let cache_hit = self.try_hydrate_from_cache(&session_id).is_some();
+                    if !cache_hit {
+                        self.active_session_id = Some(session_id.clone());
+                        self.session_meta = None;
+                        self.session_state = SessionState::Idle;
+                        self.transcript.clear();
+                        self.tree_entries.clear();
+                        self.rendered_entry_ids.clear();
+                        self.turn_artifacts.clear();
+                        self.session_total_entries = 0;
+                        self.has_older_entries = false;
+                        self.oldest_entry_id = None;
+                        self.pending_session_title = provisional_title;
+                        self.session_loading = true;
+                        self.bump_transcript_version();
+                    } else {
+                        self.pending_session_title = None;
+                    }
+                    self.remote_session_view = Some(RemoteSessionContext {
+                        peer_id: peer_id.clone(),
+                        node_label,
+                        session_id: session_id.clone(),
+                    });
+                    self.pending_followups.push(WebAction::ProxyRemoteRpc {
+                        peer_id,
+                        method: "session.open".to_owned(),
+                        params: json!({
+                            "session_id": session_id,
+                            "tail_limit": SESSION_OPEN_TAIL_LIMIT,
+                            "include_active_branch": false,
+                        }),
+                    });
+                } else {
+                    self.remote_session_view = None;
+                    if let Some(cached_seq) = self.try_hydrate_from_cache(&session_id) {
+                        self.pending_session_title = None;
+                        let scope = EventScope::Session(session_id);
+                        let after_seq = cached_seq.max(self.after_seq(&scope));
+                        self.pending_followups.push(WebAction::Subscribe {
+                            scope,
+                            after_seq: Some(after_seq),
+                        });
+                    } else {
+                        self.active_session_id = Some(session_id.clone());
+                        self.session_meta = None;
+                        self.session_state = SessionState::Idle;
+                        self.transcript.clear();
+                        self.tree_entries.clear();
+                        self.rendered_entry_ids.clear();
+                        self.turn_artifacts.clear();
+                        self.session_total_entries = 0;
+                        self.has_older_entries = false;
+                        self.oldest_entry_id = None;
+                        self.pending_session_title = provisional_title;
+                        self.session_loading = true;
+                        self.bump_transcript_version();
+                        self.pending_followups
+                            .push(WebAction::OpenSession { session_id });
+                    }
+                }
+                self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER | DIRTY_SIDEBAR;
+            } else {
+                self.session_loading = false;
+                self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+            }
+        }
     }
 
     fn apply_board_tail_payload(&mut self, sw: SwarmId, val: &Value) {
@@ -12128,7 +12554,7 @@ mod state_engine_tests {
         );
         let _ = transport.drain_outgoing_requests();
 
-        // Click Swarm B (Board) then click Chat tab -> MUST switch to Swarm B's coordinator (NOT Swarm A!)
+        // Click Swarm B -> Chat-first default MUST switch immediately to Swarm B's coordinator (NOT Swarm A!)
         state.handle_ui_event(
             UiEvent::OpenSwarm {
                 swarm_id: "swarm-b".to_owned(),
@@ -12136,6 +12562,27 @@ mod state_engine_tests {
             },
             &mut transport,
         );
+        assert_eq!(state.active_view, WebView::Transcript);
+        assert_eq!(state.swarm_tab, SwarmTab::Chat);
+        assert_eq!(
+            state.active_session_id,
+            Some(SessionId::from("sess-b-coord"))
+        );
+        let open_reqs = transport.drain_outgoing_requests();
+        assert!(
+            open_reqs
+                .iter()
+                .any(|r| r.method == "session.open" && r.params["session_id"] == "sess-b-coord")
+        );
+
+        // Switching to Board then back to Chat keeps Swarm B's coordinator active cleanly.
+        state.handle_ui_event(
+            UiEvent::SwitchSwarmTab {
+                tab: SwarmTab::Board,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_view, WebView::Swarm);
         let _ = transport.drain_outgoing_requests();
 
         state.handle_ui_event(
@@ -12144,15 +12591,10 @@ mod state_engine_tests {
             },
             &mut transport,
         );
+        assert_eq!(state.active_view, WebView::Transcript);
         assert_eq!(
             state.active_session_id,
             Some(SessionId::from("sess-b-coord"))
-        );
-        let chat_reqs = transport.drain_outgoing_requests();
-        assert!(
-            chat_reqs
-                .iter()
-                .any(|r| r.method == "session.open" && r.params["session_id"] == "sess-b-coord")
         );
     }
 
@@ -12492,6 +12934,7 @@ mod state_engine_tests {
                 title: Some("blocked".to_owned()),
                 skills: Vec::new(),
                 workspace_mode: None,
+                project: None,
             },
             &mut transport,
         );
@@ -13989,5 +14432,718 @@ mod state_engine_tests {
                 .collect::<Vec<_>>(),
             vec!["c4", "c5"]
         );
+    }
+
+    #[test]
+    fn calm_redesign_open_swarm_async_coordinator_chat_preserves_board_mentions_and_keeps_swarm_collapsed()
+     {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        assert_eq!(state.swarm_tab, SwarmTab::Chat);
+        assert_eq!(state.sidebar_filter_mode, SidebarFilterMode::All);
+
+        let sw_id = SwarmId::from("sw-cold");
+        let sw_key = SwarmKey::local(sw_id.clone());
+        state.swarms.push(WebSwarmSummary {
+            swarm_id: sw_id.clone(),
+            title: "Cold Swarm".to_owned(),
+            member_count: 2,
+            project: None,
+            host_peer: None,
+        });
+        state
+            .unread_mentions_by_swarm
+            .entry(sw_key.clone())
+            .or_default()
+            .insert("user".to_owned(), 3);
+
+        // Swarm starts collapsed by default
+        assert!(state.is_swarm_collapsed(&sw_key));
+
+        // Clicking a Swarm before roster loads: lands on Chat tab, preserves Board mentions,
+        // keeps swarm collapsed, and fetches swarm.status.
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "sw-cold".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_view, WebView::Transcript);
+        assert_eq!(state.swarm_tab, SwarmTab::Chat);
+        assert!(state.is_swarm_collapsed(&sw_key));
+        assert!(state.session_loading);
+        assert_eq!(
+            state
+                .unread_mentions_by_swarm
+                .get(&sw_key)
+                .and_then(|m| m.get("user"))
+                .copied(),
+            Some(3),
+            "opening coordinator chat must preserve Board unread mention badge"
+        );
+
+        let reqs = transport.drain_outgoing_requests();
+        let status_id = reqs
+            .iter()
+            .find(|r| r.method == "swarm.status")
+            .expect("OpenSwarm emits swarm.status")
+            .id
+            .clone();
+
+        // Deliver swarm.status roster -> automatically opens `coordinator` chat via followup!
+        let roster = test_roster(
+            "sw-cold",
+            &[
+                ("coordinator", "sess-cold-coord", MemberState::Waiting),
+                ("maker-1", "sess-cold-maker", MemberState::Working),
+            ],
+        );
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            status_id,
+            json!({ "roster": roster }),
+        )));
+        state.flush_followups(&mut transport);
+
+        assert_eq!(
+            state.active_session_id,
+            Some(SessionId::from("sess-cold-coord"))
+        );
+        assert_eq!(state.selected_swarm_member.as_deref(), Some("coordinator"));
+        let followups = transport.drain_outgoing_requests();
+        assert!(
+            followups
+                .iter()
+                .any(|r| r.method == "session.open" && r.params["session_id"] == "sess-cold-coord"),
+            "roster arrival must open coordinator session automatically"
+        );
+
+        // Switching to Board tab clears unread mentions for the swarm
+        state.handle_ui_event(
+            UiEvent::SwitchSwarmTab {
+                tab: SwarmTab::Board,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_view, WebView::Swarm);
+        assert_eq!(state.swarm_tab, SwarmTab::Board);
+        assert!(!state.unread_mentions_by_swarm.contains_key(&sw_key));
+    }
+
+    #[test]
+    fn calm_redesign_toggle_swarm_group_expands_and_fetches_missing_roster_without_hijacking_active_swarm()
+     {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        let active_key = SwarmKey::local(SwarmId::from("sw-active"));
+        let other_key = SwarmKey::local(SwarmId::from("sw-other"));
+        state.hydrate_swarm(
+            test_roster(
+                "sw-active",
+                &[("coordinator", "sess-act-c", MemberState::Working)],
+            ),
+            vec![],
+            1,
+        );
+        state.swarms.push(WebSwarmSummary {
+            swarm_id: SwarmId::from("sw-other"),
+            title: "Other Swarm".to_owned(),
+            member_count: 3,
+            project: None,
+            host_peer: None,
+        });
+
+        assert!(state.is_swarm_collapsed(&active_key));
+        assert!(state.is_swarm_collapsed(&other_key));
+
+        // Expanding `sw-other` (missing roster) expands it and dispatches lightweight `swarm.status`
+        state.handle_ui_event(
+            UiEvent::ToggleSwarmGroup {
+                swarm_id: "sw-other".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        assert!(!state.is_swarm_collapsed(&other_key));
+        assert!(state.is_swarm_collapsed(&active_key));
+        let reqs = transport.drain_outgoing_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "swarm.status");
+        assert_eq!(reqs[0].params["swarm_id"], "sw-other");
+
+        // Response caches `sw-other` roster WITHOUT hijacking `active_swarm_id`!
+        let other_roster = test_roster(
+            "sw-other",
+            &[
+                ("coordinator", "sess-oth-c", MemberState::Waiting),
+                ("worker-1", "sess-oth-w1", MemberState::Working),
+                ("worker-2", "sess-oth-w2", MemberState::Stopped),
+            ],
+        );
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            reqs[0].id.clone(),
+            json!({ "roster": other_roster }),
+        )));
+        assert_eq!(state.active_swarm_id, Some(SwarmId::from("sw-active")));
+        assert!(state.swarm_rosters.contains_key(&other_key));
+
+        // Clicking chevron again collapses `sw-other` without extra RPCs
+        state.handle_ui_event(
+            UiEvent::ToggleSwarmGroup {
+                swarm_id: "sw-other".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        assert!(state.is_swarm_collapsed(&other_key));
+        assert!(transport.drain_outgoing_requests().is_empty());
+    }
+
+    #[test]
+    fn calm_redesign_partition_keeps_working_selected_and_blocking_attention_with_ancestors() {
+        assert!(is_member_active(MemberState::Working));
+        assert!(!is_member_active(MemberState::Waiting));
+        assert!(!is_member_active(MemberState::Stopped));
+        assert!(!is_member_active(MemberState::Killed));
+
+        assert!(is_session_active(SessionState::Streaming));
+        assert!(is_session_active(SessionState::RunningTool));
+        assert!(is_session_active(SessionState::Compacting));
+        assert!(!is_session_active(SessionState::Waiting));
+        assert!(!is_session_active(SessionState::Idle));
+
+        let mut state = WebUiState::new();
+        let sw_id = SwarmId::from("sw-attn");
+        let sw_key = SwarmKey::local(sw_id.clone());
+
+        let mk = |name: &str, sid: &str, st: MemberState, parent: Option<&str>| SwarmMember {
+            name: name.to_owned(),
+            session_id: SessionId::from(sid),
+            model: ModelConfig::new("gemini-4-neon"),
+            state: st,
+            workspace_mode: WorkspaceMode::Inherit,
+            workspace_path: "/tmp".to_owned(),
+            branch: None,
+            parent: parent.map(str::to_owned),
+            spawned_by: parent.map(str::to_owned),
+            depth: 0,
+            last_board_seq: 0,
+            host_peer: None,
+            ephemeral: false,
+            dispatch_epoch: 0,
+            fault_counters: Default::default(),
+            disposition: None,
+        };
+
+        let mut members = BTreeMap::new();
+        members.insert(
+            "coordinator".to_owned(),
+            mk("coordinator", "s-coord", MemberState::Waiting, None),
+        );
+        members.insert(
+            "dir-waiting".to_owned(),
+            mk(
+                "dir-waiting",
+                "s-dir",
+                MemberState::Waiting,
+                Some("coordinator"),
+            ),
+        );
+        members.insert(
+            "w-working".to_owned(),
+            mk(
+                "w-working",
+                "s-work",
+                MemberState::Working,
+                Some("coordinator"),
+            ),
+        );
+        members.insert(
+            "w-selected".to_owned(),
+            mk(
+                "w-selected",
+                "s-sel",
+                MemberState::Stopped,
+                Some("coordinator"),
+            ),
+        );
+        members.insert(
+            "w-question".to_owned(),
+            mk(
+                "w-question",
+                "s-q",
+                MemberState::Waiting,
+                Some("dir-waiting"),
+            ),
+        );
+        members.insert(
+            "w-card".to_owned(),
+            mk(
+                "w-card",
+                "s-card",
+                MemberState::Waiting,
+                Some("coordinator"),
+            ),
+        );
+        members.insert(
+            "w-snoozed".to_owned(),
+            mk(
+                "w-snoozed",
+                "s-snz",
+                MemberState::Waiting,
+                Some("coordinator"),
+            ),
+        );
+        members.insert(
+            "w-idle".to_owned(),
+            mk(
+                "w-idle",
+                "s-idle",
+                MemberState::Waiting,
+                Some("coordinator"),
+            ),
+        );
+
+        let roster = SwarmRoster {
+            swarm_id: sw_id.clone(),
+            title: "Attention Test".to_owned(),
+            base_repo_path: "/tmp".to_owned(),
+            project: None,
+            created_at_ms: 1,
+            stall_timeout_ms: None,
+            archived: false,
+            archived_at_ms: None,
+            members,
+        };
+        state.active_session_id = Some(SessionId::from("s-sel"));
+        state.inbox_projection.items.push(InboxProjectionItem {
+            id: "q-open".to_owned(),
+            tier: InboxTier::Questions,
+            swarm_id: Some(sw_id.clone()),
+            from: Some("w-question".to_owned()),
+            status: "open".to_owned(),
+            ..InboxProjectionItem::default()
+        });
+        state.inbox_projection.items.push(InboxProjectionItem {
+            id: "q-snoozed".to_owned(),
+            tier: InboxTier::Snoozed,
+            swarm_id: Some(sw_id.clone()),
+            from: Some("w-snoozed".to_owned()),
+            status: "snoozed".to_owned(),
+            ..InboxProjectionItem::default()
+        });
+        state.inbox_cards.push(WebCardView {
+            card_id: "card-open".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(sw_id),
+            peer_id: None,
+            node_label: None,
+            author: "w-card".to_owned(),
+            delegated_by: None,
+            title: "Need decision".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Alert {
+                severity: "warning".to_owned(),
+                message: "Blocked".to_owned(),
+            },
+            response_summary: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+
+        let rows = state.build_swarm_tree_rows_for_key(&sw_key, &roster);
+        // Coordinator MUST NOT be emitted; direct children are at depth 0, w-question at depth 1
+        assert!(!rows.iter().any(|r| r.name == "coordinator"));
+        assert_eq!(
+            rows.iter().find(|r| r.name == "dir-waiting").unwrap().depth,
+            0
+        );
+        assert_eq!(
+            rows.iter().find(|r| r.name == "w-question").unwrap().depth,
+            1
+        );
+
+        let (visible, hidden) = state.partition_swarm_tree_rows_for_key(&sw_key, &rows);
+        let vis_names: Vec<&str> = visible.iter().map(|r| r.name.as_str()).collect();
+        let hid_names: Vec<&str> = hidden.iter().map(|r| r.name.as_str()).collect();
+
+        // Kept: w-working (Working), dir-waiting (ancestor of w-question), w-question (open inbox projection),
+        //       w-card (open inbox card), w-selected (active_session_id)
+        assert!(vis_names.contains(&"w-working"));
+        assert!(vis_names.contains(&"dir-waiting"));
+        assert!(vis_names.contains(&"w-question"));
+        assert!(vis_names.contains(&"w-card"));
+        assert!(vis_names.contains(&"w-selected"));
+
+        // Hidden: w-snoozed (snoozed only) + w-idle (plain Waiting)
+        assert_eq!(hid_names, vec!["w-idle", "w-snoozed"]);
+    }
+
+    #[test]
+    fn calm_redesign_quiet_rpc_and_turn_errors_route_to_diagnostics_not_banner() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // 1. Trigger a normal RPC and fail it -> logged to Diagnostics, NO status_banner!
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-err".to_owned(),
+            },
+            &mut transport,
+        );
+        let open_id = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.open")
+            .unwrap()
+            .id;
+        state.dirty_mask = DIRTY_NONE;
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            open_id,
+            RpcError {
+                code: -32000,
+                message: "daemon internal hiccup".to_owned(),
+                data: None,
+            },
+        )));
+        assert!(
+            state.status_banner.is_none(),
+            "internal RPC error must NOT show noisy status_banner"
+        );
+        assert_eq!(state.recent_rpc_errors.len(), 1);
+        assert_eq!(state.recent_rpc_errors[0].code, Some(-32000));
+        assert_ne!(state.dirty_mask & DIRTY_DIAGNOSTICS, 0);
+        assert_ne!(state.dirty_mask & DIRTY_SIDEBAR, 0);
+
+        // 2. TurnError -> keeps WebTranscriptItem::TurnError AND logs to Diagnostics, NO status_banner!
+        state.active_session_id = Some(SessionId::from("sess-err"));
+        state.dirty_mask = DIRTY_NONE;
+        state.apply_event_envelope(EventEnvelope {
+            seq: 1,
+            scope: EventScope::Session(SessionId::from("sess-err")),
+            event: DaemonEvent::TurnError {
+                session_id: SessionId::from("sess-err"),
+                message: "provider timeout".to_owned(),
+            },
+        });
+        assert!(
+            state.status_banner.is_none(),
+            "TurnError must NOT duplicate into status_banner"
+        );
+        assert_eq!(state.recent_rpc_errors.len(), 2);
+        assert_eq!(state.recent_rpc_errors[1].source, "turn.error");
+        assert!(state.transcript.iter().any(|item| matches!(
+            item,
+            WebTranscriptItem::TurnError { message } if message == "provider timeout"
+        )));
+        assert_ne!(state.dirty_mask & DIRTY_DIAGNOSTICS, 0);
+        assert_ne!(state.dirty_mask & DIRTY_SIDEBAR, 0);
+    }
+
+    #[test]
+    fn calm_redesign_nodes_modal_and_project_scoped_create_swarm_and_session() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.connection = ConnectionStatus::Connected;
+        state.projects.push(
+            serde_json::from_value(json!({
+                "slug": "epsilon",
+                "title": "Epsilon Core",
+                "repo_path": "/srv/epsilon",
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            }))
+            .expect("project record"),
+        );
+
+        // 1. ActiveModal::Nodes triggers lightweight refresh when connected & switches cleanly to/from PairMobile
+        state.handle_ui_event(
+            UiEvent::OpenModal {
+                modal: ActiveModal::Nodes,
+                project: None,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_modal, ActiveModal::Nodes);
+        assert_eq!(state.active_modal_slug(), "nodes");
+        let node_reqs = transport.drain_outgoing_requests();
+        assert!(
+            node_reqs
+                .iter()
+                .any(|r| r.method == "mesh.gateway.snapshot")
+        );
+        assert!(node_reqs.iter().any(|r| r.method == "mesh.status"));
+
+        state.handle_ui_event(
+            UiEvent::OpenModal {
+                modal: ActiveModal::PairMobile,
+                project: None,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_modal, ActiveModal::PairMobile);
+        state.handle_ui_event(
+            UiEvent::OpenModal {
+                modal: ActiveModal::Nodes,
+                project: None,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_modal, ActiveModal::Nodes);
+        let _ = transport.drain_outgoing_requests();
+
+        // 2. Project-scoped New Swarm modal pre-selects project & CreateSwarm resolves repo_path from project
+        state.handle_ui_event(
+            UiEvent::OpenModal {
+                modal: ActiveModal::NewSwarm,
+                project: Some("epsilon".to_owned()),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_modal, ActiveModal::NewSwarm);
+        assert_eq!(state.modal_project_slug, Some(ProjectSlug::from("epsilon")));
+
+        state.handle_ui_event(
+            UiEvent::CreateSwarm {
+                title: "Calm UI".to_owned(),
+                base_repo_path: String::new(), // resolved automatically from project!
+                swarm_id: Some("sw-calm".to_owned()),
+                project: Some("epsilon".to_owned()),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_modal, ActiveModal::None);
+        assert_eq!(state.modal_project_slug, None);
+        let create_reqs = transport.drain_outgoing_requests();
+        let sw_create = create_reqs
+            .iter()
+            .find(|r| r.method == "swarm.create")
+            .expect("swarm.create emitted");
+        assert_eq!(sw_create.params["base_repo_path"], "/srv/epsilon");
+        assert_eq!(sw_create.params["project"], "epsilon");
+
+        // Completing swarm.create lands directly in coordinator chat!
+        let created_roster = test_roster(
+            "sw-calm",
+            &[("coordinator", "sess-calm-coord", MemberState::Waiting)],
+        );
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            sw_create.id.clone(),
+            json!({ "roster": created_roster }),
+        )));
+        state.flush_followups(&mut transport);
+        assert_eq!(state.active_view, WebView::Transcript);
+        assert_eq!(state.swarm_tab, SwarmTab::Chat);
+        assert_eq!(
+            state.active_session_id,
+            Some(SessionId::from("sess-calm-coord"))
+        );
+        let sw_followups = transport.drain_outgoing_requests();
+        assert!(
+            sw_followups
+                .iter()
+                .any(|r| r.method == "session.open" && r.params["session_id"] == "sess-calm-coord")
+        );
+
+        // 3. Project-scoped CreateSession resolves repo_path and lands directly in Chat!
+        state.active_view = WebView::Inbox;
+        state.handle_ui_event(
+            UiEvent::CreateSession {
+                workspace_path: String::new(),
+                title: Some("Quick Note".to_owned()),
+                skills: Vec::new(),
+                workspace_mode: None,
+                project: Some("epsilon".to_owned()),
+            },
+            &mut transport,
+        );
+        let sess_reqs = transport.drain_outgoing_requests();
+        let sess_create = sess_reqs
+            .iter()
+            .find(|r| r.method == "session.create")
+            .expect("session.create emitted");
+        assert_eq!(sess_create.params["workspace_path"], "/srv/epsilon");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            sess_create.id.clone(),
+            json!({
+                "session_id": "sess-note-1",
+                "title": "Quick Note",
+                "workspace_path": "/srv/epsilon",
+                "state": "idle"
+            }),
+        )));
+        assert_eq!(state.active_view, WebView::Transcript);
+        assert_eq!(
+            state.active_session_id,
+            Some(SessionId::from("sess-note-1"))
+        );
+    }
+
+    #[test]
+    fn calm_redesign_expanding_cold_swarm_while_viewing_cos_or_solo_never_hijacks_chat() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // User is viewing Chief of Staff (no active swarm: `active_swarm_id.is_none()`).
+        state.user_agent = Some(UserAgentRecord {
+            session_id: SessionId::from("sess-cos"),
+            placement: epsilon_proto::UserAgentPlacement::Pinned {
+                server_id: "local".to_owned(),
+            },
+            epoch: 1,
+            home_dir: "/work/cos".to_owned(),
+            model: ModelConfig::new(DEFAULT_MODEL_NAME),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+        state.hydrate_session(test_meta("sess-cos", None), SessionState::Idle, vec![], 1);
+        assert!(state.active_swarm_id.is_none());
+
+        let cold_key = SwarmKey::local(SwarmId::from("sw-cold-expand"));
+        state.swarms.push(WebSwarmSummary {
+            swarm_id: SwarmId::from("sw-cold-expand"),
+            title: "Cold Expand".to_owned(),
+            member_count: 2,
+            project: None,
+            host_peer: None,
+        });
+
+        // Click expand chevron on collapsed cold swarm -> emits lightweight `swarm.status`
+        state.handle_ui_event(
+            UiEvent::ToggleSwarmGroup {
+                swarm_id: "sw-cold-expand".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        assert!(!state.is_swarm_collapsed(&cold_key));
+        let status_req = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "swarm.status")
+            .expect("expanding cold swarm emits swarm.status");
+
+        // Deliver `swarm.status` reply -> MUST cache roster & keep swarm expanded,
+        // WITHOUT overwriting `active_swarm_id` or hijacking Chief of Staff chat!
+        let cold_roster = test_roster(
+            "sw-cold-expand",
+            &[
+                ("coordinator", "sess-cold-coord", MemberState::Waiting),
+                ("worker-1", "sess-cold-w1", MemberState::Working),
+            ],
+        );
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            status_req.id,
+            json!({ "roster": cold_roster }),
+        )));
+        state.flush_followups(&mut transport);
+
+        assert!(state.swarm_rosters.contains_key(&cold_key));
+        assert!(!state.is_swarm_collapsed(&cold_key));
+        assert_eq!(state.active_swarm_id, None);
+        assert_eq!(state.swarm_roster, None);
+        assert_eq!(state.active_session_id, Some(SessionId::from("sess-cos")));
+        assert!(
+            transport.drain_outgoing_requests().is_empty(),
+            "expanding a cold swarm while viewing CoS must not emit session.open"
+        );
+    }
+
+    #[test]
+    fn calm_redesign_switching_from_swarm_to_cos_or_solo_clears_swarm_context_and_ignores_late_status()
+     {
+        for target_is_cos in [true, false] {
+            let mut state = WebUiState::new();
+            let mut transport = QueueTransport::default();
+            state.user_agent = Some(UserAgentRecord {
+                session_id: SessionId::from("sess-cos"),
+                placement: epsilon_proto::UserAgentPlacement::Pinned {
+                    server_id: "local".to_owned(),
+                },
+                epoch: 1,
+                home_dir: "/work/cos".to_owned(),
+                model: ModelConfig::new(DEFAULT_MODEL_NAME),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            });
+            state.sessions.push(WebSessionSummary {
+                session_id: SessionId::from("sess-solo"),
+                title: Some("Solo Chat".to_owned()),
+                workspace_path: "/tmp".to_owned(),
+                state: SessionState::Idle,
+                model: None,
+                swarm_id: None,
+                agent_name: None,
+                project_key: None,
+                host_peer: None,
+            });
+
+            // 1. User clicks cold Swarm A (`OpenSwarm`) -> `swarm.status` in flight
+            state.handle_ui_event(
+                UiEvent::OpenSwarm {
+                    swarm_id: "sw-a".to_owned(),
+                    host_peer: None,
+                },
+                &mut transport,
+            );
+            assert_eq!(state.active_swarm_id, Some(SwarmId::from("sw-a")));
+            let late_status_id = transport
+                .drain_outgoing_requests()
+                .into_iter()
+                .find(|r| r.method == "swarm.status")
+                .expect("OpenSwarm emits swarm.status")
+                .id;
+
+            // 2. Before `sw-a` status returns, user switches to Chief of Staff or Solo Chat
+            if target_is_cos {
+                state.handle_ui_event(UiEvent::OpenUserAgent, &mut transport);
+            } else {
+                state.handle_ui_event(
+                    UiEvent::OpenSession {
+                        session_id: "sess-solo".to_owned(),
+                    },
+                    &mut transport,
+                );
+            }
+            let expected_sid = if target_is_cos {
+                SessionId::from("sess-cos")
+            } else {
+                SessionId::from("sess-solo")
+            };
+            assert_eq!(state.active_session_id, Some(expected_sid.clone()));
+            assert_eq!(state.active_swarm_id, None);
+            assert_eq!(state.active_swarm_host_peer, None);
+            assert_eq!(state.swarm_roster, None);
+            assert_eq!(state.selected_swarm_member, None);
+            let _ = transport.drain_outgoing_requests();
+
+            // 3. Late `swarm.status` for `sw-a` arrives -> caches roster, MUST NOT hijack CoS/Solo!
+            let late_roster = test_roster(
+                "sw-a",
+                &[
+                    ("coordinator", "sess-a-coord", MemberState::Working),
+                    ("worker-a", "sess-a-w1", MemberState::Working),
+                ],
+            );
+            state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+                late_status_id,
+                json!({ "roster": late_roster }),
+            )));
+            state.flush_followups(&mut transport);
+
+            assert!(
+                state
+                    .swarm_rosters
+                    .contains_key(&SwarmKey::local(SwarmId::from("sw-a")))
+            );
+            assert_eq!(state.active_swarm_id, None);
+            assert_eq!(state.active_session_id, Some(expected_sid));
+            assert!(
+                transport.drain_outgoing_requests().is_empty(),
+                "late swarm.status must not hijack CoS or Solo Chat"
+            );
+        }
     }
 }

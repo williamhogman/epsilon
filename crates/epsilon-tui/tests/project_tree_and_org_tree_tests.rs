@@ -400,31 +400,16 @@ fn project_tree_renders_pinned_items_active_projects_unicode_org_tree_direct_ses
         "expected Attention Inbox badge count:\n{screen}"
     );
 
-    // Active project + nested swarm + Unicode Org-Tree rails + role badges + live glyphs.
+    // Default mode is All: Projects EXPANDED by default, Swarms COLLAPSED by default,
+    // and running-only active counts (`Working` only: coordinator + director-a = 2).
     // Note: ratatui's TestBackend renders double-width emoji `📁` across 2 cells (`📁 ` + trailing space).
     assert!(
-        screen.contains("▾ 📁") && screen.contains("Epsilon Core (3 active)"),
+        screen.contains("▾ 📁") && screen.contains("Epsilon Core (2 active)"),
         "expected expanded active project header:\n{screen}"
     );
     assert!(
-        screen.contains("├─ ▾ Wave 2 Build ● 3/5"),
-        "expected active swarm with live dot and counts:\n{screen}"
-    );
-    assert!(
-        screen.contains("│  ├─ [C] coordinator  ● working  gemini-2.5-pro"),
-        "expected coordinator row with [C] badge and model:\n{screen}"
-    );
-    assert!(
-        screen.contains("│  │  └─ [D] director-a  ● working"),
-        "expected director row with [D] badge and Unicode rail:\n{screen}"
-    );
-    assert!(
-        screen.contains("│  │     └─ [W] worker-1  ◐ waiting"),
-        "expected worker row with [W] badge and waiting glyph:\n{screen}"
-    );
-    assert!(
-        screen.contains("│  └─ ▸ +2 retired (r to show)"),
-        "expected retired workers fold row:\n{screen}"
+        screen.contains("├─ ▸ Wave 2 Build ● 2/5"),
+        "expected active swarm collapsed by default with running counts:\n{screen}"
     );
     assert!(
         screen.contains("└─ ◇ Direct API Audit ○ [idle]"),
@@ -437,14 +422,49 @@ fn project_tree_renders_pinned_items_active_projects_unicode_org_tree_direct_ses
         "expected remote project badge:\n{screen}"
     );
 
-    // Smart Idle-Project Folding: Legacy Docs is folded at the bottom.
+    // Idle project Legacy Docs is visible and expanded by default in All mode!
     assert!(
-        screen.contains("▸ Idle Projects (1) [i: expand | a: active/all]"),
-        "expected folded idle projects summary row:\n{screen}"
+        screen.contains("▾ 📁") && screen.contains("Legacy Docs (idle)"),
+        "expected expanded idle project in All mode:\n{screen}"
+    );
+
+    // Expand `Wave 2 Build` swarm via Space -> shows flattened tree (coordinator omitted,
+    // director-a promoted to depth 0, waiting/stopped/killed workers folded behind +3 retired).
+    let sw_idx = state
+        .project_tree_nav_rows()
+        .iter()
+        .position(|r| matches!(r, ProjectTreeNavRow::SwarmHeader { swarm_id, .. } if swarm_id.as_str() == "sw-build"))
+        .expect("Wave 2 Build swarm row");
+    state.sessions_overlay.tree_selected = sw_idx;
+    assert!(state.handle_key(key(KeyCode::Char(' '))).is_empty());
+    let expanded_swarm_screen = render_to_string(&state, 130, 36);
+    assert!(
+        expanded_swarm_screen.contains("├─ ▾ Wave 2 Build ● 2/5"),
+        "expected expanded swarm header:\n{expanded_swarm_screen}"
     );
     assert!(
-        !screen.contains("Legacy Docs"),
-        "idle project should stay folded until expanded:\n{screen}"
+        !expanded_swarm_screen.contains("[C] coordinator"),
+        "coordinator must be flattened out of worker tree:\n{expanded_swarm_screen}"
+    );
+    assert!(
+        expanded_swarm_screen.contains("[D] director-a  ● working"),
+        "expected director-a promoted to depth 0:\n{expanded_swarm_screen}"
+    );
+    assert!(
+        expanded_swarm_screen.contains("▸ +3 retired (r to show)"),
+        "expected waiting + retired workers folded by default:\n{expanded_swarm_screen}"
+    );
+
+    // Switching to Active-only mode folds idle projects at the bottom!
+    assert!(state.handle_key(key(KeyCode::Char('a'))).is_empty());
+    let active_screen = render_to_string(&state, 130, 34);
+    assert!(
+        active_screen.contains("▸ Idle Projects (1) [i: expand | a: active/all]"),
+        "expected folded idle projects summary row in Active mode:\n{active_screen}"
+    );
+    assert!(
+        !active_screen.contains("Legacy Docs"),
+        "idle project should stay folded in Active mode until expanded:\n{active_screen}"
     );
 
     // Verify Attention Inbox hides count badge cleanly when count is 0.
@@ -463,23 +483,7 @@ fn project_tree_keybindings_drive_ui_model_intents_and_direct_jumps() {
     state.handle_key(ctrl('p'));
     assert_eq!(state.active_view, ActiveView::SessionsOverlay);
 
-    // 1. `i` toggles Idle Projects via UiIntent::ToggleIdleProjects.
-    assert!(state.handle_key(key(KeyCode::Char('i'))).is_empty());
-    let idle_expanded_screen = render_to_string(&state, 130, 36);
-    assert!(idle_expanded_screen.contains("▾ Idle Projects (1) [i: collapse | a: active/all]"));
-    assert!(
-        idle_expanded_screen.contains("▸ 📁")
-            && idle_expanded_screen.contains("Legacy Docs (idle)")
-    );
-    assert!(state.handle_key(key(KeyCode::Char('i'))).is_empty());
-    assert!(!render_to_string(&state, 130, 36).contains("Legacy Docs"));
-
-    // 2. `a` toggles SidebarFilterMode::Active <-> All via UiIntent::SetSidebarFilterMode.
-    assert_eq!(
-        state.ui_model.sidebar_tree_view().filter_mode,
-        SidebarFilterMode::Active
-    );
-    assert!(state.handle_key(key(KeyCode::Char('a'))).is_empty());
+    // 1. Default is All; `a` toggles SidebarFilterMode::All <-> Active via UiIntent::SetSidebarFilterMode.
     assert_eq!(
         state.ui_model.sidebar_tree_view().filter_mode,
         SidebarFilterMode::All
@@ -488,13 +492,34 @@ fn project_tree_keybindings_drive_ui_model_intents_and_direct_jumps() {
     assert!(all_screen.contains("Workspaces [All]"));
     assert!(all_screen.contains("Legacy Docs"));
     assert!(all_screen.contains("Past Release"));
+
     assert!(state.handle_key(key(KeyCode::Char('a'))).is_empty());
     assert_eq!(
         state.ui_model.sidebar_tree_view().filter_mode,
         SidebarFilterMode::Active
     );
 
-    // 3. Navigate to `director-a` and collapse/expand via Left/Right/Space (UiIntent::ToggleSwarmTreeNode).
+    // 2. In Active mode, `i` toggles Idle Projects via UiIntent::ToggleIdleProjects.
+    assert!(state.handle_key(key(KeyCode::Char('i'))).is_empty());
+    let idle_expanded_screen = render_to_string(&state, 130, 36);
+    assert!(idle_expanded_screen.contains("▾ Idle Projects (1) [i: collapse | a: active/all]"));
+    assert!(
+        idle_expanded_screen.contains("▾ 📁")
+            && idle_expanded_screen.contains("Legacy Docs (idle)")
+    );
+    assert!(state.handle_key(key(KeyCode::Char('i'))).is_empty());
+    assert!(!render_to_string(&state, 130, 36).contains("Legacy Docs"));
+
+    // 3. Expand Wave 2 Build swarm (swarms default collapsed), then press `r` to show inactive workers
+    //    and navigate to `director-a` to collapse/expand via Left/Right.
+    let sw_idx = state
+        .project_tree_nav_rows()
+        .iter()
+        .position(|r| matches!(r, ProjectTreeNavRow::SwarmHeader { swarm_id, .. } if swarm_id.as_str() == "sw-build"))
+        .expect("Wave 2 Build swarm row");
+    state.sessions_overlay.tree_selected = sw_idx;
+    assert!(state.handle_key(key(KeyCode::Char(' '))).is_empty());
+
     let nav_rows = state.project_tree_nav_rows();
     let dir_idx = nav_rows
         .iter()
@@ -504,6 +529,17 @@ fn project_tree_keybindings_drive_ui_model_intents_and_direct_jumps() {
         .expect("director-a row");
     state.sessions_overlay.tree_selected = dir_idx;
 
+    // 4. Press `r` while focused on a swarm agent -> reveals waiting + retired workers!
+    assert!(state.handle_key(key(KeyCode::Char('r'))).is_empty());
+    let retired_shown_screen = render_to_string(&state, 130, 36);
+    assert!(retired_shown_screen.contains("worker-1"));
+    assert!(retired_shown_screen.contains("worker-old-1"));
+    assert!(retired_shown_screen.contains("○ stopped"));
+    assert!(retired_shown_screen.contains("worker-old-2"));
+    assert!(retired_shown_screen.contains("✕ killed"));
+    assert!(!retired_shown_screen.contains("+3 retired"));
+
+    // Collapse/expand `director-a` via Left/Right (UiIntent::ToggleSwarmTreeNode).
     assert!(state.handle_key(key(KeyCode::Left)).is_empty());
     let dir_collapsed_screen = render_to_string(&state, 130, 36);
     assert!(
@@ -515,17 +551,9 @@ fn project_tree_keybindings_drive_ui_model_intents_and_direct_jumps() {
     assert!(state.handle_key(key(KeyCode::Right)).is_empty());
     assert!(render_to_string(&state, 130, 36).contains("worker-1"));
 
-    // 4. Press `r` while focused on a swarm agent -> toggles retired workers via UiEvent::ToggleRetiredWorkers.
+    // Press `r` again to re-fold inactive/retired workers.
     assert!(state.handle_key(key(KeyCode::Char('r'))).is_empty());
-    let retired_shown_screen = render_to_string(&state, 130, 36);
-    assert!(retired_shown_screen.contains("worker-old-1"));
-    assert!(retired_shown_screen.contains("○ stopped"));
-    assert!(retired_shown_screen.contains("worker-old-2"));
-    assert!(retired_shown_screen.contains("✕ killed"));
-    assert!(!retired_shown_screen.contains("+2 retired"));
-    // Press `r` again to re-fold retired workers.
-    assert!(state.handle_key(key(KeyCode::Char('r'))).is_empty());
-    assert!(render_to_string(&state, 130, 36).contains("+2 retired (r to show)"));
+    assert!(render_to_string(&state, 130, 36).contains("+3 retired (r to show)"));
 
     // 5. Collapse and re-expand Project `epsilon` via Space (UiIntent::ToggleProjectGroup).
     let proj_idx = state
@@ -574,26 +602,27 @@ fn project_tree_keybindings_drive_ui_model_intents_and_direct_jumps() {
     );
     assert_eq!(state.active_view, ActiveView::SwarmOverlay);
 
-    // 9. Enter on SwarmAgent (`worker-1`) -> switches straight to worker-1's transcript.
+    // 9. Enter on running SwarmAgent (`director-a`) -> switches straight to director-a's transcript.
     state.handle_key(ctrl('p'));
     let worker_idx = state
         .project_tree_nav_rows()
         .iter()
         .position(
-            |r| matches!(r, ProjectTreeNavRow::SwarmAgent { row, .. } if row.name == "worker-1"),
+            |r| matches!(r, ProjectTreeNavRow::SwarmAgent { row, .. } if row.name == "director-a"),
         )
-        .expect("worker-1 row");
+        .expect("director-a row");
     state.sessions_overlay.tree_selected = worker_idx;
     assert_eq!(
         state.handle_key(key(KeyCode::Enter)),
         vec![TuiAction::SwitchSession {
-            session_id: SessionId::from("sess-worker-1"),
+            session_id: SessionId::from("sess-dir-a"),
         }]
     );
     assert_eq!(state.active_view, ActiveView::Transcript);
 
-    // 10. Enter on DirectSession (`Direct API Audit`) -> switches straight to `sess-direct-1`.
+    // 10. Switch back to All mode (`a`) and Enter on idle DirectSession (`Direct API Audit`) -> `sess-direct-1`.
     state.handle_key(ctrl('p'));
+    assert!(state.handle_key(key(KeyCode::Char('a'))).is_empty());
     let direct_idx = state
         .project_tree_nav_rows()
         .iter()
@@ -709,15 +738,14 @@ fn swarm_overlay_org_tree_summary_bar_role_badges_live_glyphs_and_retired_toggle
     state.handle_key(key(KeyCode::Tab));
     assert_eq!(state.active_view, ActiveView::SwarmOverlay);
 
-    // Default: retired hidden, crisp summary bar + Unicode rails + role badges + live glyphs + node pill.
+    // Default: coordinator flattened, retired hidden, crisp summary bar + Unicode rails + role badges + live glyphs + node pill.
     let active_screen = render_to_string(&state, 130, 26);
     assert!(
         active_screen.contains("Working: 2 · ◐ Waiting: 1 · ○ Retired: 2 [r: show +2 retired]"),
         "expected top summary bar:\n{active_screen}"
     );
-    assert!(active_screen.contains("▾ coordinator [C]"));
-    assert!(active_screen.contains("◐ waiting"));
-    assert!(active_screen.contains("└─ ▾ director-a [D]"));
+    assert!(!active_screen.contains("coordinator [C]"));
+    assert!(active_screen.contains("▾ director-a [D]"));
     assert!(active_screen.contains("● working"));
     assert!(active_screen.contains("└─ worker-1 [node:gpu-box] [W]"));
     assert!(!active_screen.contains("worker-ret"));
@@ -727,17 +755,17 @@ fn swarm_overlay_org_tree_summary_bar_role_badges_live_glyphs_and_retired_toggle
     assert!(state.handle_key(key(KeyCode::Char('r'))).is_empty());
     let full_screen = render_to_string(&state, 130, 26);
     assert!(full_screen.contains("[r: hide retired]"));
-    assert!(full_screen.contains("├─ ▾ director-a [D]"));
-    assert!(full_screen.contains("worker-ret [W]"));
+    assert!(full_screen.contains("▾ director-a [D]"));
+    assert!(full_screen.contains("├─ worker-1 [node:gpu-box] [W]"));
+    assert!(full_screen.contains("└─ worker-ret [W]"));
     assert!(full_screen.contains("○ stopped"));
-    assert!(full_screen.contains("└─ worker-kill [D]"));
+    assert!(full_screen.contains("worker-kill [W]"));
     assert!(full_screen.contains("✕ killed"));
 
-    // Collapse `director-a` via Down + Space -> shows `(+2)` descendants, hides children.
-    state.handle_key(key(KeyCode::Down));
+    // Collapse `director-a` (already index 0) via Space -> shows `(+2)` descendants, hides children.
     assert!(state.handle_key(key(KeyCode::Char(' '))).is_empty());
     let collapsed_screen = render_to_string(&state, 130, 26);
-    assert!(collapsed_screen.contains("├─ ▸ director-a (+2) [D]"));
+    assert!(collapsed_screen.contains("▸ director-a (+2) [D]"));
     assert!(!collapsed_screen.contains("worker-1"));
     assert!(!collapsed_screen.contains("worker-ret"));
 

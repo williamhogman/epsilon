@@ -256,11 +256,11 @@ html[data-theme="light"],
   --dur-base: 150ms;
 
   /* Spatial layout */
-  --sidebar-width: clamp(276px, 22vw, 308px);
+  --sidebar-width: clamp(272px, 22vw, 304px);
   --inspector-width: 348px;
   --artifact-drawer-width: clamp(380px, 44%, 680px);
   --canvas-max-width: 780px;
-  --toolbar-height: 56px;
+  --toolbar-height: 44px;
 
   /* Typography stacks */
   --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
@@ -672,6 +672,11 @@ kbd {
   background: var(--status-online);
   box-shadow: 0 0 0 2px var(--status-online-soft);
   animation: eps-pulse 2s var(--ease-out) infinite;
+}
+
+.eps-presence-dot.is-idle {
+  background: var(--status-offline);
+  opacity: 0.36;
 }
 
 /* ============================================================================
