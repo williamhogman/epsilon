@@ -12,7 +12,7 @@ use clap::{Args, Subcommand};
 use epsilon_daemon::RpcClient;
 use epsilon_proto::{
     AlertSeverity, Card, CardChoice, CardKind, CardLifecycleState, DaemonEvent, EventScope, PeerId,
-    SwarmId,
+    ScopeId, SwarmId,
 };
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -422,6 +422,22 @@ pub enum CardAwaitOutcome {
     TimedOut(Card),
 }
 
+/// Normalize either a bare `card_id` or a qualified `card:<scope_or_swarm>:<card_id>` projection
+/// ID emitted by `epsilon inbox list` (`CARD-03`).
+pub fn parse_qualified_card_id(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("card:")
+        && let Some((scope_part, card_part)) = rest.rsplit_once(':')
+    {
+        let scope_trimmed = scope_part.trim();
+        let card_trimmed = card_part.trim();
+        if !scope_trimmed.is_empty() && !card_trimmed.is_empty() {
+            return (card_trimmed.to_owned(), Some(scope_trimmed.to_owned()));
+        }
+    }
+    (trimmed.to_owned(), None)
+}
+
 /// Wait for a `Card` to receive at least one `CardResponse` or reach a terminal state using
 /// daemon `events.subscribe` with zero busy-polling (`[D78]`, `PR-05`).
 pub async fn await_card_response(
@@ -430,17 +446,39 @@ pub async fn await_card_response(
     card_id: &str,
     timeout: Duration,
 ) -> CliResult<CardAwaitOutcome> {
+    let scope_id = ScopeId::from(swarm_id.as_str());
+    await_card_response_in_scope(client, &scope_id, Some(swarm_id), card_id, timeout).await
+}
+
+/// Reactively await a response (or terminal/expired state) for `card_id` in either a Swarm scope
+/// or a standalone non-Swarm [`ScopeId`] (`CARD-02`, `CARD-04`).
+pub async fn await_card_response_in_scope(
+    client: &RpcClient,
+    scope_id: &ScopeId,
+    swarm_id: Option<&SwarmId>,
+    card_id: &str,
+    timeout: Duration,
+) -> CliResult<CardAwaitOutcome> {
     // 1. Register atomic subscription BEFORE initial `card.show` so no response can race past.
-    let (_ack, mut rx) = client
-        .subscribe(EventScope::Swarm(swarm_id.clone()), None)
+    let (_scope_ack, mut scope_rx) = client
+        .subscribe(EventScope::Scope(scope_id.clone()), None)
         .await?;
+    let mut swarm_rx = match swarm_id {
+        Some(sw) if !sw.as_str().trim().is_empty() => {
+            let (_ack, rx) = client
+                .subscribe(EventScope::Swarm(sw.clone()), None)
+                .await?;
+            Some(rx)
+        }
+        _ => None,
+    };
 
     let fetch_card = || async {
         let val = client
             .call(
                 "card.show",
                 json!({
-                    "swarm_id": swarm_id,
+                    "scope_id": scope_id,
                     "card_id": card_id,
                 }),
             )
@@ -456,19 +494,57 @@ pub async fn await_card_response(
     }
 
     let deadline = Instant::now() + timeout;
+    // Allow at most 2 wall-clock expiry boundary rechecks (5ms + 25ms) so real daemons return
+    // promptly upon expiry (`CARD-04`) while frozen simulated clocks never busy-spin.
+    let mut expiry_skew_retries: u8 = 0;
+
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(CardAwaitOutcome::TimedOut(latest));
         }
 
-        let next_event = tokio::time::timeout(remaining, rx.recv()).await;
+        let (wait_dur, expiry_boundary) = if expiry_skew_retries < 2
+            && let Some(exp_ms) = latest.expires_at_ms
+        {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let slack_ms = if expiry_skew_retries == 0 { 5 } else { 25 };
+            let until_expiry =
+                Duration::from_millis(exp_ms.saturating_sub(now_ms).saturating_add(slack_ms));
+            if until_expiry < remaining {
+                (until_expiry, true)
+            } else {
+                (remaining, false)
+            }
+        } else {
+            (remaining, false)
+        };
+
+        let next_event = tokio::time::timeout(wait_dur, async {
+            if let Some(ref mut sw_rx) = swarm_rx {
+                tokio::select! {
+                    ev = scope_rx.recv() => ev,
+                    ev = sw_rx.recv() => ev,
+                }
+            } else {
+                scope_rx.recv().await
+            }
+        })
+        .await;
+
         match next_event {
             Err(_) => {
-                // Final check on deadline boundary in case response landed concurrently.
+                // Check card state at either the expiry boundary or the overall timeout boundary.
                 latest = fetch_card().await?;
                 if !latest.responses.is_empty() || latest.state.is_terminal() {
                     return Ok(CardAwaitOutcome::Responded(latest));
+                }
+                if expiry_boundary {
+                    expiry_skew_retries = expiry_skew_retries.saturating_add(1);
+                    continue;
                 }
                 return Ok(CardAwaitOutcome::TimedOut(latest));
             }
@@ -478,7 +554,12 @@ pub async fn await_card_response(
                 ));
             }
             Ok(Some(env)) => {
-                if matches!(env.event, DaemonEvent::BoardPosted { .. }) {
+                let relevant = match &env.event {
+                    DaemonEvent::BoardPosted { .. } => true,
+                    DaemonEvent::CardUpserted { card, .. } => card.card_id == card_id,
+                    _ => false,
+                };
+                if relevant {
                     latest = fetch_card().await?;
                     if !latest.responses.is_empty() || latest.state.is_terminal() {
                         return Ok(CardAwaitOutcome::Responded(latest));
@@ -726,8 +807,21 @@ pub async fn run_card_command(
                 .to_owned();
 
             if wait {
-                return finish_await_output(client, &swarm_id, &card_id, timeout_dur, json_out)
-                    .await;
+                let scope_id = ScopeId::from(swarm_id.as_str());
+                return finish_await_output_in_scope(
+                    client,
+                    &scope_id,
+                    Some(&swarm_id),
+                    &card_id,
+                    timeout_dur,
+                    json_out,
+                )
+                .await
+                .map_err(|err| {
+                    CliError::Usage(format!(
+                        "card '{card_id}' was posted, but awaiting response failed: {err}"
+                    ))
+                });
             }
 
             if json_out {
@@ -845,10 +939,34 @@ pub async fn run_card_command(
                 .to_owned();
 
             if wait {
-                let await_sw =
-                    resolved_swarm.unwrap_or_else(|| SwarmId::from(resolved_scope.as_str()));
-                return finish_await_output(client, &await_sw, &card_id, timeout_dur, json_out)
-                    .await;
+                let actual_scope = val
+                    .get("scope_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ScopeId::from)
+                    .unwrap_or(resolved_scope);
+                let actual_swarm = val
+                    .get("card")
+                    .and_then(|c| c.get("swarm_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(SwarmId::from)
+                    .or(resolved_swarm);
+                return finish_await_output_in_scope(
+                    client,
+                    &actual_scope,
+                    actual_swarm.as_ref(),
+                    &card_id,
+                    timeout_dur,
+                    json_out,
+                )
+                .await
+                .map_err(|err| {
+                    CliError::Usage(format!(
+                        "card '{card_id}' was posted, but awaiting response failed: {err}"
+                    ))
+                });
             }
 
             if json_out {
@@ -869,6 +987,7 @@ pub async fn run_card_command(
             node,
             text,
         } => {
+            let (bare_card_id, inferred_scope) = parse_qualified_card_id(&card_id);
             let sender = from
                 .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
                 .unwrap_or_else(|| "user".to_owned());
@@ -914,32 +1033,55 @@ pub async fn run_card_command(
                 }
             }
 
-            let swarm_id = match swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM)) {
-                Some(sw) => SwarmId::from(sw),
-                None => {
-                    let shown = client
-                        .call("card.show", json!({ "card_id": card_id }))
-                        .await?;
-                    let discovered = shown
-                        .get("card")
-                        .and_then(|c| c.get("swarm_id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            CliError::Usage(format!(
-                                "could not determine swarm_id for card '{card_id}'; pass --swarm <ID> or set $EPSILON_SWARM"
-                            ))
-                        })?;
-                    SwarmId::from(discovered)
-                }
-            };
+            let explicit_swarm = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM));
+            if let (Some(sw), Some(inferred)) =
+                (explicit_swarm.as_deref(), inferred_scope.as_deref())
+                && sw.trim() != inferred
+            {
+                return Err(CliError::Usage(format!(
+                    "conflicting `--swarm {sw}` and qualified card scope '{inferred}'"
+                )));
+            }
+
             let mut params = json!({
-                "swarm_id": swarm_id,
-                "card_id": card_id,
+                "card_id": bare_card_id,
                 "from": sender,
                 "selected_choices": choices,
             });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(sw) = explicit_swarm {
+                    obj.insert("swarm_id".to_owned(), json!(SwarmId::from(sw)));
+                } else if let Some(sc) = inferred_scope {
+                    obj.insert("scope_id".to_owned(), json!(ScopeId::from(sc)));
+                } else {
+                    let shown = client
+                        .call("card.show", json!({ "card_id": bare_card_id }))
+                        .await?;
+                    let discovered_scope = shown
+                        .get("card")
+                        .and_then(|c| {
+                            c.get("scope_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    c.get("swarm_id")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                })
+                        })
+                        .ok_or_else(|| {
+                            CliError::Usage(format!(
+                                "could not determine scope_id or swarm_id for card '{bare_card_id}'; pass --swarm <ID> or set $EPSILON_SWARM"
+                            ))
+                        })?;
+                    obj.insert(
+                        "scope_id".to_owned(),
+                        json!(ScopeId::from(discovered_scope)),
+                    );
+                }
+            }
             if let Some(obj) = params.as_object_mut() {
                 if let Some(act) = action {
                     obj.insert("action".to_owned(), json!(act));
@@ -1007,6 +1149,8 @@ pub async fn run_card_command(
                 print_json(&val)?;
             } else if unsnooze {
                 println!("unsnoozed card {card_id}");
+            } else if val.get("snoozed").and_then(Value::as_bool) == Some(false) {
+                println!("card {card_id} not snoozed (deadline already passed)");
             } else {
                 let ts = val
                     .get("snoozed_until_ms")
@@ -1029,16 +1173,21 @@ pub async fn run_card_command(
             choice,
             rationale,
         } => {
-            let swarm_id = resolve_swarm_id(swarm)?;
+            let (bare_card_id, inferred_scope) = parse_qualified_card_id(&card_id);
+            let explicit_swarm = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM));
             let sender = from
                 .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
                 .unwrap_or_else(|| "user".to_owned());
             let mut params = json!({
-                "swarm_id": swarm_id,
-                "card_id": card_id,
+                "card_id": bare_card_id,
                 "from": sender,
             });
             if let Some(obj) = params.as_object_mut() {
+                if let Some(sw) = explicit_swarm {
+                    obj.insert("swarm_id".to_owned(), json!(SwarmId::from(sw)));
+                } else if let Some(sc) = inferred_scope {
+                    obj.insert("scope_id".to_owned(), json!(ScopeId::from(sc)));
+                }
                 if let Some(c) = choice {
                     obj.insert("chosen_option".to_owned(), json!(c));
                 }
@@ -1050,7 +1199,7 @@ pub async fn run_card_command(
             if json_out {
                 print_json(&val)?;
             } else {
-                println!("resolved card {card_id}");
+                println!("resolved card {bare_card_id}");
             }
         }
         CardCommands::Cancel {
@@ -1059,25 +1208,30 @@ pub async fn run_card_command(
             from,
             rationale,
         } => {
-            let swarm_id = resolve_swarm_id(swarm)?;
+            let (bare_card_id, inferred_scope) = parse_qualified_card_id(&card_id);
+            let explicit_swarm = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM));
             let sender = from
                 .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
                 .unwrap_or_else(|| "user".to_owned());
             let mut params = json!({
-                "swarm_id": swarm_id,
-                "card_id": card_id,
+                "card_id": bare_card_id,
                 "from": sender,
             });
-            if let Some(r) = rationale
-                && let Some(obj) = params.as_object_mut()
-            {
-                obj.insert("rationale".to_owned(), json!(r));
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(sw) = explicit_swarm {
+                    obj.insert("swarm_id".to_owned(), json!(SwarmId::from(sw)));
+                } else if let Some(sc) = inferred_scope {
+                    obj.insert("scope_id".to_owned(), json!(ScopeId::from(sc)));
+                }
+                if let Some(r) = rationale {
+                    obj.insert("rationale".to_owned(), json!(r));
+                }
             }
             let val = client.call("card.cancel", params).await?;
             if json_out {
                 print_json(&val)?;
             } else {
-                println!("cancelled card {card_id}");
+                println!("cancelled card {bare_card_id}");
             }
         }
         CardCommands::List {
@@ -1129,12 +1283,23 @@ pub async fn run_card_command(
             }
         }
         CardCommands::Show { card_id, swarm } => {
+            let (bare_card_id, inferred_scope) = parse_qualified_card_id(&card_id);
             let resolved_swarm = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM));
-            let mut params = json!({ "card_id": card_id });
-            if let Some(ref sw) = resolved_swarm
-                && let Some(obj) = params.as_object_mut()
+            if let (Some(sw), Some(inferred)) =
+                (resolved_swarm.as_deref(), inferred_scope.as_deref())
+                && sw.trim() != inferred
             {
-                obj.insert("swarm_id".to_owned(), json!(sw));
+                return Err(CliError::Usage(format!(
+                    "conflicting `--swarm {sw}` and qualified card scope '{inferred}'"
+                )));
+            }
+            let mut params = json!({ "card_id": bare_card_id });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(ref sw) = resolved_swarm {
+                    obj.insert("swarm_id".to_owned(), json!(sw));
+                } else if let Some(ref sc) = inferred_scope {
+                    obj.insert("scope_id".to_owned(), json!(sc));
+                }
             }
             let val = client.call("card.show", params).await?;
             if json_out {
@@ -1162,39 +1327,65 @@ pub async fn run_card_command(
             swarm,
             timeout,
         } => {
+            let (bare_card_id, inferred_scope) = parse_qualified_card_id(&card_id);
             let timeout_dur = match timeout.as_deref() {
                 Some(raw) => parse_duration_str(raw).map_err(CliError::Usage)?,
                 None => DEFAULT_CARD_AWAIT_TIMEOUT,
             };
-            let swarm_id =
-                if let Some(sw) = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM)) {
-                    SwarmId::from(sw)
-                } else {
-                    // Discover the owning swarm from `card.show` before subscribing.
-                    let val = client
-                        .call("card.show", json!({ "card_id": card_id }))
-                        .await?;
-                    let card: Card =
-                        serde_json::from_value(val.get("card").cloned().unwrap_or(Value::Null))
-                            .map_err(|err| {
-                                CliError::Usage(format!("invalid card.show response: {err}"))
-                            })?;
-                    card.swarm_id
-                };
-            finish_await_output(client, &swarm_id, &card_id, timeout_dur, json_out).await?;
+            let explicit_swarm = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM));
+            if let (Some(sw), Some(inferred)) =
+                (explicit_swarm.as_deref(), inferred_scope.as_deref())
+                && sw.trim() != inferred
+            {
+                return Err(CliError::Usage(format!(
+                    "conflicting `--swarm {sw}` and qualified card scope '{inferred}'"
+                )));
+            }
+            let (scope_id, swarm_id) = if let Some(sw) = explicit_swarm {
+                let sw_id = SwarmId::from(sw);
+                (ScopeId::from(sw_id.as_str()), Some(sw_id))
+            } else {
+                // Discover the owning scope (and optional Swarm) from `card.show` before subscribing.
+                let mut show_params = json!({ "card_id": bare_card_id });
+                if let Some(ref sc) = inferred_scope
+                    && let Some(obj) = show_params.as_object_mut()
+                {
+                    obj.insert("scope_id".to_owned(), json!(sc));
+                }
+                let val = client.call("card.show", show_params).await?;
+                let card: Card =
+                    serde_json::from_value(val.get("card").cloned().unwrap_or(Value::Null))
+                        .map_err(|err| {
+                            CliError::Usage(format!("invalid card.show response: {err}"))
+                        })?;
+                let discovered_scope = ScopeId::from(card.effective_scope_id());
+                let discovered_swarm =
+                    (!card.swarm_id.as_str().trim().is_empty()).then_some(card.swarm_id);
+                (discovered_scope, discovered_swarm)
+            };
+            finish_await_output_in_scope(
+                client,
+                &scope_id,
+                swarm_id.as_ref(),
+                &bare_card_id,
+                timeout_dur,
+                json_out,
+            )
+            .await?;
         }
     }
     Ok(())
 }
 
-async fn finish_await_output(
+async fn finish_await_output_in_scope(
     client: &RpcClient,
-    swarm_id: &SwarmId,
+    scope_id: &ScopeId,
+    swarm_id: Option<&SwarmId>,
     card_id: &str,
     timeout: Duration,
     json_out: bool,
 ) -> CliResult<()> {
-    match await_card_response(client, swarm_id, card_id, timeout).await? {
+    match await_card_response_in_scope(client, scope_id, swarm_id, card_id, timeout).await? {
         CardAwaitOutcome::Responded(card) => {
             let latest_response = card.responses.last().cloned();
             if json_out {
@@ -1415,5 +1606,25 @@ mod tests {
             },
             other => panic!("expected Card command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn card_03_parse_qualified_card_id_handles_bare_swarm_and_scope_ids() {
+        assert_eq!(
+            super::parse_qualified_card_id("op-123"),
+            ("op-123".to_owned(), None)
+        );
+        assert_eq!(
+            super::parse_qualified_card_id("card:sw-main:op-123"),
+            ("op-123".to_owned(), Some("sw-main".to_owned()))
+        );
+        assert_eq!(
+            super::parse_qualified_card_id("card:demo:card-42"),
+            ("card-42".to_owned(), Some("demo".to_owned()))
+        );
+        assert_eq!(
+            super::parse_qualified_card_id("card:scope:demo:card-42"),
+            ("card-42".to_owned(), Some("scope:demo".to_owned()))
+        );
     }
 }

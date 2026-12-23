@@ -863,6 +863,7 @@ async fn sim_idempotent_dedup_across_duplicate_paths_and_restart() {
             status: DispatchAckStatus::Admitted {
                 session_id: Some(SessionId::from("sess-worker-dup")),
                 member_name: "worker-dup".to_owned(),
+                initial_state: Some(MemberState::Working),
             },
             responder_peer: laptop.peer_id(),
             handled_at_ms: 2_000,

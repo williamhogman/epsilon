@@ -8,7 +8,7 @@ license.workspace = true
 crossterm = { workspace = true }
 epsilon-proto = { workspace = true }
 epsilon-ui-model = { workspace = true }
-ratatui = { workspace = true }
+ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

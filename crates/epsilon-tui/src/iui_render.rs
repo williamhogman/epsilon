@@ -259,7 +259,19 @@ pub struct FocusableIuiControl {
     pub input_value: String,
     pub file_path: Option<String>,
     pub file_uri: Option<String>,
+    pub state_key: Option<String>,
     pub state_keys: Vec<String>,
+}
+
+impl FocusableIuiControl {
+    /// Resolve the target IUI state key for this control, preferring its explicit
+    /// `stateKey` / `bind` / `state` prop before falling back to the block's first slot.
+    #[must_use]
+    pub fn resolved_state_key(&self) -> Option<&str> {
+        self.state_key
+            .as_deref()
+            .or_else(|| self.state_keys.first().map(String::as_str))
+    }
 }
 
 /// Active focus/editing visual context passed into [`render_iui_block_lines`].
@@ -334,6 +346,7 @@ fn collect_controls_from_nodes(
         {
             let disabled = prop_bool(props, "disabled").unwrap_or(false);
             if !disabled {
+                let state_key = prop_state_key(props);
                 match kind {
                     TuiPrimitiveKind::Button => {
                         let label = prop_string(props, "label")
@@ -360,6 +373,7 @@ fn collect_controls_from_nodes(
                             file_path: prop_string(props, "path"),
                             file_uri: prop_string(props, "uri")
                                 .or_else(|| prop_string(props, "href")),
+                            state_key,
                             state_keys: state_keys.to_vec(),
                         });
                     }
@@ -397,6 +411,7 @@ fn collect_controls_from_nodes(
                             input_value: String::new(),
                             file_path: None,
                             file_uri: None,
+                            state_key,
                             state_keys: state_keys.to_vec(),
                         });
                     }
@@ -426,6 +441,7 @@ fn collect_controls_from_nodes(
                             input_value: String::new(),
                             file_path: None,
                             file_uri: None,
+                            state_key,
                             state_keys: state_keys.to_vec(),
                         });
                     }
@@ -459,6 +475,7 @@ fn collect_controls_from_nodes(
                             input_value: String::new(),
                             file_path: None,
                             file_uri: None,
+                            state_key,
                             state_keys: state_keys.to_vec(),
                         });
                     }
@@ -485,6 +502,7 @@ fn collect_controls_from_nodes(
                             input_value,
                             file_path: None,
                             file_uri: None,
+                            state_key,
                             state_keys: state_keys.to_vec(),
                         });
                     }
@@ -519,6 +537,7 @@ fn collect_controls_from_nodes(
                             input_value: String::new(),
                             file_path: None,
                             file_uri: None,
+                            state_key,
                             state_keys: state_keys.to_vec(),
                         });
                         if !open {
@@ -555,6 +574,7 @@ fn collect_controls_from_nodes(
                                 input_value: String::new(),
                                 file_path: path,
                                 file_uri: uri,
+                                state_key,
                                 state_keys: state_keys.to_vec(),
                             });
                         }
@@ -2261,6 +2281,14 @@ fn prop_string(props: &BTreeMap<String, TuiRenderedPropValue>, key: &str) -> Opt
         TuiIuiValue::Bool(b) => Some(b.to_string()),
         _ => None,
     })
+}
+
+fn prop_state_key(props: &BTreeMap<String, TuiRenderedPropValue>) -> Option<String> {
+    prop_string(props, "stateKey")
+        .or_else(|| prop_string(props, "bind"))
+        .or_else(|| prop_string(props, "state"))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 fn prop_compact(props: &BTreeMap<String, TuiRenderedPropValue>, key: &str) -> Option<String> {

@@ -7224,4 +7224,113 @@ mod tests {
             "Swarm reply 2",
         );
     }
+
+    #[test]
+    fn webui_branches_open_dismiss_keeps_load_earlier_button_and_multi_page_pagination() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // 35-entry session with newest 32 loaded initially (3 older entries remain).
+        let mut entries = Vec::with_capacity(35);
+        for i in 1..=35u64 {
+            entries.push(SessionEntry {
+                id: EntryId::from(format!("e{i}")),
+                parent_id: if i == 1 {
+                    None
+                } else {
+                    Some(EntryId::from(format!("e{}", i - 1)))
+                },
+                ts_ms: 2_000 + i,
+                kind: EntryKind::UserMessage {
+                    text: format!("turn {i}"),
+                    mode: PromptMode::Normal,
+                },
+                idempotency_key: None,
+            });
+        }
+        let meta = sample_meta("sess-ui01", Some("e35"));
+
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-ui01".to_owned(),
+            },
+            &mut transport,
+        );
+        let open_req = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.open")
+            .expect("session.open");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            open_req.id,
+            json!({
+                "session": meta,
+                "meta": meta,
+                "entries": &entries[3..],
+                "total_entries": 35,
+                "has_more": true,
+                "next_before_id": "e4",
+                "latest_seq": 35
+            }),
+        )));
+
+        // Open and dismiss Branches without switching.
+        state.handle_ui_event(
+            UiEvent::OpenModal {
+                modal: ActiveModal::Branches,
+            },
+            &mut transport,
+        );
+        let tree_req = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.tree")
+            .expect("session.tree");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            tree_req.id,
+            json!({
+                "session_id": "sess-ui01",
+                "head_id": "e35",
+                "entries": &entries,
+            }),
+        )));
+        state.handle_ui_event(UiEvent::CloseModal, &mut transport);
+
+        // Canvas must still render the Load earlier messages button with exact count (3 older entries).
+        let html = render_app_html(&state);
+        assert!(
+            html.contains(r#"data-action="load-older-entries""#),
+            "Load earlier messages button must still render after viewing & dismissing Branches"
+        );
+        assert!(
+            html.contains("Load earlier messages (3 older entries)"),
+            "Remaining count must reflect loaded transcript entries (35 - 32 = 3), not full tree"
+        );
+
+        // Clicking Load earlier messages must emit session.open with before_entry_id = "e4".
+        state.handle_ui_event(UiEvent::LoadOlderEntries, &mut transport);
+        let load_req = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.open")
+            .expect("LoadOlderEntries request");
+        assert_eq!(load_req.params["before_entry_id"], json!("e4"));
+
+        // Loading a partial page (e2..=e3, has_more: true) must NOT dump e1 from tree_entries!
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            load_req.id,
+            json!({
+                "entries": &entries[1..3],
+                "total_entries": 35,
+                "has_more": true,
+                "next_before_id": "e2",
+            }),
+        )));
+        assert!(state.has_older_entries);
+        assert_eq!(state.oldest_entry_id, Some(EntryId::from("e2")));
+        assert_eq!(state.loaded_transcript_entry_count(), 34);
+        assert_eq!(state.transcript.len(), 34);
+        let mid_html = render_app_html(&state);
+        assert!(mid_html.contains("Load earlier messages (1 older entries)"));
+    }
 }
