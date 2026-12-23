@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -951,23 +951,38 @@ pub fn apply_edits_with_options(
             .push((hunk_index, edit));
     }
 
-    // Phase 1: load and apply every edit in memory (fail closed before touching disk).
-    // Collect per-hunk errors across files so multi-hunk failures return complete diagnostics
-    // while strictly guaranteeing ZERO disk writes on any failure.
-    let mut staged: Vec<(PathBuf, String, fs::Permissions, usize, Vec<MatchTier>)> =
-        Vec::with_capacity(per_file.len());
+    // Phase 1: acquire advisory per-file locks in canonical sorted `BTreeMap` order (preventing
+    // AB/BA deadlocks across multi-file batches and serializing concurrent read-modify-write
+    // callers across threads and processes), then load and apply every edit in memory (fail closed
+    // before creating temp files or touching disk).
+    struct StagedFile {
+        path: PathBuf,
+        content: String,
+        original_bytes: Option<Vec<u8>>,
+        permissions: fs::Permissions,
+        replacements: usize,
+        match_tiers: Vec<MatchTier>,
+    }
+
+    let multi_file = per_file.len() > 1;
+    let mut held_locks: Vec<fs::File> = Vec::with_capacity(per_file.len());
+    let mut locked_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut staged: Vec<StagedFile> = Vec::with_capacity(per_file.len());
     let mut collected_errors: Vec<PatchError> = Vec::new();
 
     for (path, file_edits) in per_file {
-        let metadata = fs::metadata(&path).map_err(|source| PatchError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        let (mut locked_file, metadata) =
+            open_and_lock_target(&path, !options.dry_run, &mut locked_inodes)?;
         let permissions = metadata.permissions();
-        let mut content = fs::read_to_string(&path).map_err(|source| PatchError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        let mut content = String::new();
+        locked_file
+            .read_to_string(&mut content)
+            .map_err(|source| PatchError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        let original_bytes = (multi_file && !options.dry_run).then(|| content.as_bytes().to_vec());
+        held_locks.push(locked_file);
 
         let mut total_replacements = 0usize;
         let mut match_tiers = Vec::with_capacity(file_edits.len());
@@ -1023,7 +1038,14 @@ pub fn apply_edits_with_options(
             }
         }
 
-        staged.push((path, content, permissions, total_replacements, match_tiers));
+        staged.push(StagedFile {
+            path,
+            content,
+            original_bytes,
+            permissions,
+            replacements: total_replacements,
+            match_tiers,
+        });
     }
 
     if !collected_errors.is_empty() {
@@ -1036,23 +1058,42 @@ pub fn apply_edits_with_options(
         });
     }
 
-    // Phase 2: persist every modified file atomically via same-directory temp file + rename
-    // (skipped completely when `options.dry_run` is true).
-    let mut reports = Vec::with_capacity(staged.len());
-    for (path, content, permissions, replacements, match_tiers) in staged {
-        let bytes_written = if options.dry_run {
-            0
-        } else {
-            write_atomic(&path, content.as_bytes(), permissions)?;
-            content.len()
-        };
-        reports.push(PatchedFileReport {
-            file: path,
-            replacements,
-            bytes_written,
-            match_tiers,
+    if options.dry_run {
+        let reports = staged
+            .into_iter()
+            .map(|s| PatchedFileReport {
+                file: s.path,
+                replacements: s.replacements,
+                bytes_written: 0,
+                match_tiers: s.match_tiers,
+            })
+            .collect();
+        drop(held_locks);
+        return Ok(reports);
+    }
+
+    // Phase 2a: prepare, lock, write, fsync, and chmod EVERY same-directory temp file BEFORE
+    // renaming any target file so permission/filesystem errors leave the entire batch untouched.
+    let mut prepared: Vec<PreparedWrite> = Vec::with_capacity(staged.len());
+    for s in staged {
+        let tmp = prepare_atomic_write(&s.path, s.content.as_bytes(), s.permissions.clone())?;
+        prepared.push(PreparedWrite {
+            path: s.path,
+            tmp,
+            bytes_written: s.content.len(),
+            original_bytes: s.original_bytes,
+            permissions: s.permissions,
+            replacements: s.replacements,
+            match_tiers: s.match_tiers,
         });
     }
+
+    // Phase 2b: commit all prepared temp files with rollback on mid-commit failure while keeping
+    // both the old target inode locks (`held_locks`) and new persisted inode locks (`persisted_locks`)
+    // held until the entire batch completes.
+    let (reports, persisted_locks) = commit_prepared_writes(prepared)?;
+    drop(persisted_locks);
+    drop(held_locks);
 
     Ok(reports)
 }
@@ -1428,13 +1469,21 @@ fn run_tier(
     dominant_eol: &str,
 ) -> PatchResult<Vec<MatchedSpan>> {
     match tier {
-        MatchTier::Exact => Ok(match_tier1_exact(content, line_spans, scope, old, new)),
+        MatchTier::Exact => Ok(match_tier1_exact(
+            content,
+            line_spans,
+            scope,
+            old,
+            new,
+            replace_all,
+        )),
         MatchTier::LineEndingNormalized => Ok(match_tier2_line_ending(
             content,
             line_spans,
             scope,
             old,
             new,
+            replace_all,
             dominant_eol,
         )),
         MatchTier::TrailingWhitespaceNormalized => Ok(match_tier3_trailing_ws(
@@ -1452,6 +1501,7 @@ fn run_tier(
             scope,
             old,
             new,
+            replace_all,
             dominant_eol,
         )),
         MatchTier::IndentationFlexibleReindent => match_tier5_indent_reindent(
@@ -1483,18 +1533,46 @@ fn apply_matched_spans(content: &str, matches: &[MatchedSpan]) -> String {
     out
 }
 
-/// Tier 1: Byte-exact `match_indices`.
+/// Find byte start offsets of `needle` inside `haystack`.
+///
+/// When `replace_all` is `true`, returns disjoint left-to-right matches (safe for simultaneous
+/// span replacement). When `replace_all` is `false`, advances by one UTF-8 character after each
+/// match so overlapping occurrences (e.g. `"a\na"` inside `"a\na\na\n"`) are detected and fail
+/// closed as `PatchError::Ambiguous`.
+fn find_match_starts(haystack: &str, needle: &str, replace_all: bool) -> Vec<usize> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    if replace_all {
+        return haystack.match_indices(needle).map(|(i, _)| i).collect();
+    }
+    let mut starts = Vec::new();
+    let mut cursor = 0usize;
+    while cursor <= haystack.len() {
+        let Some(rel) = haystack[cursor..].find(needle) else {
+            break;
+        };
+        let pos = cursor + rel;
+        starts.push(pos);
+        let step = haystack[pos..].chars().next().map_or(1, char::len_utf8);
+        cursor = pos + step;
+    }
+    starts
+}
+
+/// Tier 1: Byte-exact matching (detects overlapping occurrences when `!replace_all`).
 fn match_tier1_exact(
     content: &str,
     line_spans: &[LineSpan],
     scope: ScopeWindow,
     old: &str,
     new: &str,
+    replace_all: bool,
 ) -> Vec<MatchedSpan> {
     let slice = &content[scope.byte_start..scope.byte_end];
-    slice
-        .match_indices(old)
-        .map(|(rel_start, _)| {
+    find_match_starts(slice, old, replace_all)
+        .into_iter()
+        .map(|rel_start| {
             let byte_start = scope.byte_start + rel_start;
             let byte_end = byte_start + old.len();
             let (start_line, end_line) = line_range_for_bytes(line_spans, byte_start, byte_end);
@@ -1517,6 +1595,7 @@ fn match_tier2_line_ending(
     scope: ScopeWindow,
     old: &str,
     new: &str,
+    replace_all: bool,
     dominant_eol: &str,
 ) -> Vec<MatchedSpan> {
     let slice = &content[scope.byte_start..scope.byte_end];
@@ -1531,9 +1610,9 @@ fn match_tier2_line_ending(
     }
 
     let replacement = normalize_eol_to(new, dominant_eol);
-    norm_scope
-        .match_indices(&norm_old)
-        .map(|(ns, _)| {
+    find_match_starts(&norm_scope, &norm_old, replace_all)
+        .into_iter()
+        .map(|ns| {
             let byte_start = scope.byte_start + norm_to_orig[ns];
             let byte_end = scope.byte_start + norm_to_orig[ns + norm_old.len()];
             let (start_line, end_line) = line_range_for_bytes(line_spans, byte_start, byte_end);
@@ -1707,6 +1786,7 @@ fn match_tier4_unicode_punct(
     scope: ScopeWindow,
     old: &str,
     new: &str,
+    replace_all: bool,
     dominant_eol: &str,
 ) -> Vec<MatchedSpan> {
     let slice = &content[scope.byte_start..scope.byte_end];
@@ -1720,9 +1800,9 @@ fn match_tier4_unicode_punct(
         return Vec::new();
     }
 
-    norm_scope
-        .match_indices(&norm_old)
-        .map(|(ns, _)| {
+    find_match_starts(&norm_scope, &norm_old, replace_all)
+        .into_iter()
+        .map(|ns| {
             let byte_start = scope.byte_start + norm_to_orig[ns];
             let byte_end = scope.byte_start + norm_to_orig[ns + norm_old.len()];
             let matched_orig = &content[byte_start..byte_end];
@@ -2861,15 +2941,110 @@ fn format_batch_failed(errors: &[PatchError]) -> String {
 }
 
 // =============================================================================
-// Atomic Persistence (Same-Directory Temp File + sync_all + Rename)
+// Per-File Advisory Locking & Two-Phase Atomic Persistence
 // =============================================================================
 
-fn write_atomic(path: &Path, bytes: &[u8], permissions: fs::Permissions) -> PatchResult<()> {
+#[cfg(unix)]
+fn file_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    match (file_identity(a), file_identity(b)) {
+        (Some(id_a), Some(id_b)) => id_a == id_b,
+        _ => true,
+    }
+}
+
+/// Open `path` and acquire an advisory per-open-file-description lock (`flock` on Unix), retrying
+/// if a concurrent writer atomically renamed a new inode over `path` while we waited.
+///
+/// Tracks `(dev, ino)` identities already exclusively locked by the current batch in
+/// `locked_inodes` so distinct hardlinked paths sharing an inode do not self-deadlock on a second
+/// `flock(LOCK_EX)` over a fresh open file description.
+fn open_and_lock_target(
+    path: &Path,
+    exclusive: bool,
+    locked_inodes: &mut BTreeSet<(u64, u64)>,
+) -> PatchResult<(fs::File, fs::Metadata)> {
+    loop {
+        let file = fs::File::open(path).map_err(|source| PatchError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut fd_meta = file.metadata().map_err(|source| PatchError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let identity = file_identity(&fd_meta);
+        let already_locked = exclusive && identity.is_some_and(|id| locked_inodes.contains(&id));
+        if !already_locked {
+            let lock_res = if exclusive {
+                file.lock()
+            } else {
+                file.lock_shared()
+            };
+            lock_res.map_err(|source| PatchError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            fd_meta = file.metadata().map_err(|source| PatchError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+        let path_meta = fs::metadata(path).map_err(|source| PatchError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if same_file_identity(&fd_meta, &path_meta) {
+            if exclusive && let Some(id) = identity {
+                locked_inodes.insert(id);
+            }
+            return Ok((file, fd_meta));
+        }
+        // `path` was replaced by atomic rename while waiting for the lock; drop the stale fd and
+        // re-acquire on the current inode.
+    }
+}
+
+struct PreparedWrite {
+    path: PathBuf,
+    tmp: NamedTempFile,
+    bytes_written: usize,
+    original_bytes: Option<Vec<u8>>,
+    permissions: fs::Permissions,
+    replacements: usize,
+    match_tiers: Vec<MatchTier>,
+}
+
+struct CommittedFile {
+    path: PathBuf,
+    original_bytes: Option<Vec<u8>>,
+    permissions: fs::Permissions,
+    _lock: fs::File,
+}
+
+fn prepare_atomic_write(
+    path: &Path,
+    bytes: &[u8],
+    permissions: fs::Permissions,
+) -> PatchResult<NamedTempFile> {
     let parent = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
     let mut tmp = NamedTempFile::new_in(parent).map_err(|source| PatchError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    tmp.as_file().lock().map_err(|source| PatchError::Io {
         path: path.to_path_buf(),
         source,
     })?;
@@ -2885,11 +3060,74 @@ fn write_atomic(path: &Path, bytes: &[u8], permissions: fs::Permissions) -> Patc
         path: path.to_path_buf(),
         source,
     })?;
+    Ok(tmp)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], permissions: fs::Permissions) -> PatchResult<()> {
+    let tmp = prepare_atomic_write(path, bytes, permissions)?;
     tmp.persist(path).map_err(|err| PatchError::Io {
         path: path.to_path_buf(),
         source: err.error,
     })?;
     Ok(())
+}
+
+fn commit_prepared_writes(
+    prepared: Vec<PreparedWrite>,
+) -> PatchResult<(Vec<PatchedFileReport>, Vec<fs::File>)> {
+    let mut reports = Vec::with_capacity(prepared.len());
+    let mut committed: Vec<CommittedFile> = Vec::with_capacity(prepared.len());
+
+    for prep in prepared {
+        match prep.tmp.persist(&prep.path) {
+            Ok(persisted_file) => {
+                committed.push(CommittedFile {
+                    path: prep.path.clone(),
+                    original_bytes: prep.original_bytes,
+                    permissions: prep.permissions,
+                    _lock: persisted_file,
+                });
+                reports.push(PatchedFileReport {
+                    file: prep.path,
+                    replacements: prep.replacements,
+                    bytes_written: prep.bytes_written,
+                    match_tiers: prep.match_tiers,
+                });
+            }
+            Err(persist_err) => {
+                let mut unreverted: Vec<String> = Vec::new();
+                for prev in committed.into_iter().rev() {
+                    if let Some(orig_bytes) = prev.original_bytes {
+                        if write_atomic(&prev.path, &orig_bytes, prev.permissions).is_err() {
+                            unreverted.push(prev.path.display().to_string());
+                        }
+                    } else {
+                        unreverted.push(prev.path.display().to_string());
+                    }
+                }
+                if unreverted.is_empty() {
+                    return Err(PatchError::Io {
+                        path: prep.path,
+                        source: persist_err.error,
+                    });
+                }
+                unreverted.reverse();
+                let kind = persist_err.error.kind();
+                let detail = format!(
+                    "{}; partial batch commit could not roll back already-updated file(s): {}",
+                    persist_err.error,
+                    unreverted.join(", ")
+                );
+                return Err(PatchError::Io {
+                    path: prep.path,
+                    source: io::Error::new(kind, detail),
+                });
+            }
+        }
+    }
+
+    let persisted_locks = committed.into_iter().map(|c| c._lock).collect();
+    Ok((reports, persisted_locks))
 }
 
 // =============================================================================
@@ -4300,6 +4538,330 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
             expected.replace("let v = 30;", "let v = 40;")
+        );
+    }
+
+    #[test]
+    fn edit01_concurrent_patches_on_large_file_preserve_all_edits_and_avoid_deadlock() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+
+        // Widen the read-modify-write window with a large file (matching the EDIT-01 repro shape).
+        let mut initial = String::from("BLUE\nGREEN\nRED\nYELLOW\n");
+        for _ in 0..200_000 {
+            initial.push_str("abc def\n");
+        }
+        fs::write(&shared, &initial).unwrap();
+
+        let pairs = [
+            ("BLUE", "blue"),
+            ("GREEN", "green"),
+            ("RED", "red"),
+            ("YELLOW", "yellow"),
+        ];
+        let barrier = Arc::new(Barrier::new(pairs.len()));
+        let mut handles = Vec::with_capacity(pairs.len());
+        for (old, new) in pairs {
+            let path = shared.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                apply_single_edit(&simple_edit(path, old, new))
+            }));
+        }
+
+        for handle in handles {
+            let report = handle
+                .join()
+                .expect("worker thread panicked")
+                .expect("concurrent patch must succeed without lost update");
+            assert_eq!(report.replacements, 1);
+        }
+
+        let after = fs::read_to_string(&shared).unwrap();
+        assert!(
+            after.starts_with("blue\ngreen\nred\nyellow\n"),
+            "all concurrent edits must survive, got header: {:?}",
+            &after[..after.len().min(64)]
+        );
+
+        // Multi-file concurrent batches submitted in opposite path orders MUST serialize without
+        // AB/BA deadlock and preserve both edits in both files.
+        let file_a = tmp.path().join("a.txt");
+        let file_b = tmp.path().join("b.txt");
+        fs::write(&file_a, "A1\nA2\n").unwrap();
+        fs::write(&file_b, "B1\nB2\n").unwrap();
+
+        let barrier2 = Arc::new(Barrier::new(2));
+        let fa1 = file_a.clone();
+        let fb1 = file_b.clone();
+        let b1 = Arc::clone(&barrier2);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            apply_edits(&[simple_edit(fa1, "A1", "a1"), simple_edit(fb1, "B1", "b1")])
+        });
+        let fa2 = file_a.clone();
+        let fb2 = file_b.clone();
+        let b2 = Arc::clone(&barrier2);
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            apply_edits(&[simple_edit(fb2, "B2", "b2"), simple_edit(fa2, "A2", "a2")])
+        });
+
+        t1.join().unwrap().expect("batch 1 must succeed");
+        t2.join().unwrap().expect("batch 2 must succeed");
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), "a1\na2\n");
+        assert_eq!(fs::read_to_string(&file_b).unwrap(), "b1\nb2\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit01_hardlinked_paths_in_single_batch_do_not_self_deadlock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_a = tmp.path().join("a.txt");
+        let file_b = tmp.path().join("b.txt");
+        fs::write(&file_a, "A1\nB1\n").unwrap();
+        fs::hard_link(&file_a, &file_b).unwrap();
+        assert!(
+            same_file_identity(
+                &fs::metadata(&file_a).unwrap(),
+                &fs::metadata(&file_b).unwrap()
+            ),
+            "test precondition: a.txt and b.txt must share an inode"
+        );
+
+        let edits = [
+            simple_edit(file_a.clone(), "A1", "a1"),
+            simple_edit(file_b.clone(), "B1", "b1"),
+        ];
+
+        // Dry-run (shared locks) must also succeed without modifying either path.
+        let dry_reports = apply_edits_with_options(
+            &edits,
+            PatchOptions {
+                strict: false,
+                dry_run: true,
+            },
+        )
+        .expect("dry-run batch over hardlinked paths must succeed");
+        assert_eq!(dry_reports.len(), 2);
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), "A1\nB1\n");
+        assert_eq!(fs::read_to_string(&file_b).unwrap(), "A1\nB1\n");
+
+        // Exclusive batch edit must skip re-locking the already-held inode rather than
+        // self-deadlocking on a second open file description for the same `(dev, ino)`.
+        let reports =
+            apply_edits(&edits).expect("multi-file batch over hardlinked paths must not deadlock");
+        assert_eq!(reports.len(), 2);
+        assert!(reports.iter().all(|r| r.replacements == 1));
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), "a1\nB1\n");
+        assert_eq!(fs::read_to_string(&file_b).unwrap(), "A1\nb1\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit02_batch_write_failure_in_readonly_dir_leaves_earlier_files_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root ignores POSIX 0555 directory permissions; still test Phase 2b rollback below.
+        // SAFETY: `libc::geteuid` is thread-safe with no preconditions.
+        let is_root = unsafe { libc::geteuid() == 0 };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file_a = tmp.path().join("a.txt");
+        let dir_z = tmp.path().join("z");
+        fs::create_dir_all(&dir_z).unwrap();
+        let file_b = dir_z.join("b.txt");
+        fs::write(&file_a, "old\n").unwrap();
+        fs::write(&file_b, "old\n").unwrap();
+
+        if !is_root {
+            struct RestoreDirMode(PathBuf);
+            impl Drop for RestoreDirMode {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+            fs::set_permissions(&dir_z, fs::Permissions::from_mode(0o555)).unwrap();
+            let _guard = RestoreDirMode(dir_z.clone());
+
+            let err = apply_edits(&[
+                simple_edit(file_a.clone(), "old", "new"),
+                simple_edit(file_b.clone(), "old", "new"),
+            ])
+            .expect_err("batch targeting non-writable directory must fail");
+            assert!(
+                matches!(err, PatchError::Io { .. }),
+                "expected Io error, got {err:?}"
+            );
+
+            // Earlier file `a.txt` MUST remain completely untouched, and zero stray temp files.
+            assert_eq!(fs::read_to_string(&file_a).unwrap(), "old\n");
+            assert_eq!(fs::read_to_string(&file_b).unwrap(), "old\n");
+            let root_entries: Vec<String> = fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                root_entries.len(),
+                2,
+                "no stray temp files: {root_entries:?}"
+            );
+        }
+
+        // Also directly verify Phase 2b rollback when a later `persist` fails after an earlier
+        // file has already been persisted (e.g., second target path is a directory -> EISDIR).
+        let perms = fs::metadata(&file_a).unwrap().permissions();
+        let tmp1 = prepare_atomic_write(&file_a, b"new\n", perms.clone()).unwrap();
+        let tmp2 = prepare_atomic_write(&file_a, b"bad\n", perms.clone()).unwrap();
+        let bad_target = tmp.path().join("target_is_dir");
+        fs::create_dir_all(&bad_target).unwrap();
+
+        let err = commit_prepared_writes(vec![
+            PreparedWrite {
+                path: file_a.clone(),
+                tmp: tmp1,
+                bytes_written: 4,
+                original_bytes: Some(b"old\n".to_vec()),
+                permissions: perms.clone(),
+                replacements: 1,
+                match_tiers: vec![MatchTier::Exact],
+            },
+            PreparedWrite {
+                path: bad_target,
+                tmp: tmp2,
+                bytes_written: 4,
+                original_bytes: None,
+                permissions: perms,
+                replacements: 1,
+                match_tiers: vec![MatchTier::Exact],
+            },
+        ])
+        .expect_err("persisting over a directory must fail");
+        assert!(matches!(err, PatchError::Io { .. }));
+        assert_eq!(
+            fs::read_to_string(&file_a).unwrap(),
+            "old\n",
+            "Phase 2b rollback must restore earlier committed file to original bytes"
+        );
+    }
+
+    #[test]
+    fn edit03_overlapping_matches_fail_closed_as_ambiguous_unless_replace_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("overlap.txt");
+        fs::write(&file, "a\na\na\n").unwrap();
+
+        // 1. `--strict` without `--replace-all` MUST detect both overlapping matches (lines 1-2 & 2-3).
+        let strict_err = apply_single_edit_with_options(
+            &simple_edit(file.clone(), "a\na", "z"),
+            PatchOptions {
+                strict: true,
+                dry_run: false,
+            },
+        )
+        .expect_err("strict overlapping search without replace_all must be ambiguous");
+        match strict_err {
+            PatchError::Ambiguous {
+                count,
+                tier,
+                locations,
+                ..
+            } => {
+                assert_eq!(count, 2);
+                assert_eq!(tier, MatchTier::Exact);
+                assert_eq!(locations.len(), 2);
+                assert_eq!((locations[0].start_line, locations[0].end_line), (1, 2));
+                assert_eq!((locations[1].start_line, locations[1].end_line), (2, 3));
+            }
+            other => panic!("expected Ambiguous {{ count: 2 }}, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "a\na\na\n",
+            "ambiguous strict edit must not write to disk"
+        );
+
+        // 2. Default (non-strict) without `--replace-all` MUST also detect the overlap.
+        let default_err = apply_single_edit(&simple_edit(file.clone(), "a\na", "z"))
+            .expect_err("non-strict overlapping search without replace_all must be ambiguous");
+        assert!(matches!(
+            default_err,
+            PatchError::Ambiguous {
+                count: 2,
+                tier: MatchTier::Exact,
+                ..
+            }
+        ));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\na\na\n");
+
+        // 3. With `replace_all: true`, disjoint left-to-right replacement still succeeds cleanly.
+        let mut replace_all_edit = simple_edit(file.clone(), "a\na", "z");
+        replace_all_edit.replace_all = true;
+        let rep = apply_single_edit_with_options(
+            &replace_all_edit,
+            PatchOptions {
+                strict: true,
+                dry_run: false,
+            },
+        )
+        .expect("replace_all disjoint match must succeed");
+        assert_eq!(rep.replacements, 1);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "z\na\n");
+
+        // 4. Tier 2 (CRLF normalization) overlapping match without replace_all MUST be ambiguous.
+        let crlf_file = tmp.path().join("overlap_crlf.txt");
+        fs::write(&crlf_file, "a\r\na\r\na\r\n").unwrap();
+        let crlf_err = apply_single_edit(&simple_edit(crlf_file.clone(), "a\na", "z"))
+            .expect_err("CRLF overlapping search without replace_all must be ambiguous");
+        assert!(matches!(
+            crlf_err,
+            PatchError::Ambiguous {
+                count: 2,
+                tier: MatchTier::LineEndingNormalized,
+                ..
+            }
+        ));
+        assert_eq!(fs::read_to_string(&crlf_file).unwrap(), "a\r\na\r\na\r\n");
+
+        // 5. Multi-byte UTF-8 overlapping match advances cleanly on UTF-8 char boundaries.
+        let utf8_file = tmp.path().join("overlap_utf8.txt");
+        fs::write(&utf8_file, "ééé\n").unwrap();
+        let utf8_err = apply_single_edit_with_options(
+            &simple_edit(utf8_file.clone(), "éé", "x"),
+            PatchOptions {
+                strict: true,
+                dry_run: false,
+            },
+        )
+        .expect_err("UTF-8 overlapping match must be ambiguous");
+        assert!(matches!(
+            utf8_err,
+            PatchError::Ambiguous {
+                count: 2,
+                tier: MatchTier::Exact,
+                ..
+            }
+        ));
+
+        // 6. Tier 4 (Unicode punctuation normalization) overlapping match without replace_all.
+        let punct_file = tmp.path().join("overlap_punct.txt");
+        fs::write(&punct_file, "\u{2018}\n\u{2018}\n\u{2018}\n").unwrap();
+        let punct_err = apply_single_edit(&simple_edit(punct_file.clone(), "'\n'", "x"))
+            .expect_err("Tier 4 overlapping match must be ambiguous");
+        assert!(matches!(
+            punct_err,
+            PatchError::Ambiguous {
+                count: 2,
+                tier: MatchTier::UnicodePunctuationNormalized,
+                ..
+            }
+        ));
+        assert_eq!(
+            fs::read_to_string(&punct_file).unwrap(),
+            "\u{2018}\n\u{2018}\n\u{2018}\n"
         );
     }
 }

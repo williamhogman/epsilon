@@ -1093,7 +1093,8 @@ pub(crate) async fn default_salvage_dir(
     Ok(root.join(leaf))
 }
 
-/// Salvage tracked diffs (`changes.patch`) and dirty/untracked files from `handle` into `dest`.
+/// Salvage tracked working-tree diffs (`changes.patch`), staged index diffs (`staged.patch` +
+/// `staged/<path>`), and dirty/untracked files (`files/<path>`) from `handle` into `dest`.
 pub(crate) async fn salvage_worktree_to(
     git_bin: &Path,
     handle: &WorkspaceHandle,
@@ -1101,6 +1102,19 @@ pub(crate) async fn salvage_worktree_to(
 ) -> CoreResult<SalvageReport> {
     let wt_path = Path::new(&handle.path);
     let status = git_dirty_status(git_bin, wt_path, None).await?;
+    let porcelain_bytes = run_git_readonly(
+        git_bin,
+        wt_path,
+        &["status", "--porcelain=v1", "-uall", "-z"],
+    )
+    .await?;
+    let (has_staged, has_unmerged) = parse_porcelain_v1_z_index_flags(&porcelain_bytes)?;
+    if has_unmerged {
+        return Err(CoreError::Workspace(format!(
+            "cannot salvage worktree '{}': unmerged git conflict entries exist in the index; resolve conflicts or force-remove explicitly",
+            handle.path
+        )));
+    }
 
     tokio::fs::create_dir_all(dest).await.map_err(|err| {
         CoreError::Io(format!(
@@ -1109,10 +1123,12 @@ pub(crate) async fn salvage_worktree_to(
         ))
     })?;
 
-    // Capture full tracked diff (staged + unstaged + binary + deletions) against HEAD,
-    // isolated from user git diff config overrides.
+    // Capture BOTH tracked diffs against HEAD, isolated from user git diff config overrides:
+    // 1. `changes.patch`: HEAD -> working tree (captures unstaged/working-copy edits)
+    // 2. `staged.patch`: HEAD -> index (captures staged edits even when the working copy was
+    //    restored to HEAD or edited differently, e.g. `MM` / `AD` states; PR-09 / [D35]).
     let diff_bytes = git_tracked_diff_head(git_bin, wt_path).await?;
-    let patch_path = if !diff_bytes.is_empty() {
+    let changes_patch_path = if !diff_bytes.is_empty() {
         let patch_file = dest.join("changes.patch");
         tokio::fs::write(&patch_file, &diff_bytes)
             .await
@@ -1127,13 +1143,62 @@ pub(crate) async fn salvage_worktree_to(
         None
     };
 
+    let staged_diff_bytes = git_staged_diff_head(git_bin, wt_path).await?;
+    let staged_patch_path = if !staged_diff_bytes.is_empty() {
+        let patch_file = dest.join("staged.patch");
+        tokio::fs::write(&patch_file, &staged_diff_bytes)
+            .await
+            .map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to write staged salvage patch '{}': {err}",
+                    patch_file.display()
+                ))
+            })?;
+        Some(path_to_string(&patch_file)?)
+    } else {
+        None
+    };
+
+    if has_staged && staged_patch_path.is_none() {
+        return Err(CoreError::Workspace(format!(
+            "failed to capture staged index diff while salvaging worktree '{}'",
+            handle.path
+        )));
+    }
+
+    // Also persist exact indexed bytes for staged regular files under `dest/staged/<rel>` so
+    // staged edits are directly recoverable as files in addition to `staged.patch`.
+    let staged_dir = dest.join("staged");
+    let staged_entries = git_staged_blob_entries(git_bin, wt_path).await?;
+    let mut staged_files_preserved = 0usize;
+    for (rel, oid) in staged_entries {
+        validate_relative_path(&rel)?;
+        let blob_bytes = run_git_readonly(git_bin, wt_path, &["cat-file", "blob", &oid]).await?;
+        let dst = staged_dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to create staged salvage directory '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        tokio::fs::write(&dst, &blob_bytes).await.map_err(|err| {
+            CoreError::Io(format!(
+                "failed to write staged salvage file '{}': {err}",
+                dst.display()
+            ))
+        })?;
+        staged_files_preserved += 1;
+    }
+
     let files_dir = dest.join("files");
     let mut preserved_files = Vec::new();
     for rel in &status.uncommitted_files {
         validate_relative_path(rel)?;
         let trimmed_rel = rel.trim_end_matches('/');
         let src = wt_path.join(trimmed_rel);
-        // Deleted tracked files no longer exist on disk; their deletion is captured in changes.patch.
+        // Deleted tracked files no longer exist on disk; their deletion is captured in changes.patch / staged.patch.
         if tokio::fs::symlink_metadata(&src).await.is_ok() {
             let dst = files_dir.join(trimmed_rel);
             copy_entry_safely(&src, &dst).await?;
@@ -1142,19 +1207,160 @@ pub(crate) async fn salvage_worktree_to(
     }
     preserved_files.sort();
 
-    let notes = format!(
-        "salvaged {} file(s) and {} patch from '{}' into '{}'",
-        preserved_files.len(),
-        if patch_path.is_some() { "1" } else { "no" },
-        handle.path,
-        dest.display()
-    );
+    // Fail closed if git reported uncommitted files yet salvage captured no patches or files.
+    if !status.uncommitted_files.is_empty()
+        && changes_patch_path.is_none()
+        && staged_patch_path.is_none()
+        && preserved_files.is_empty()
+        && staged_files_preserved == 0
+    {
+        return Err(CoreError::Workspace(format!(
+            "salvage of dirty worktree '{}' captured no files or patches; refusing to mark salvage successful",
+            handle.path
+        )));
+    }
+
+    let patch_path = changes_patch_path
+        .clone()
+        .or_else(|| staged_patch_path.clone());
+
+    let notes = match (&changes_patch_path, &staged_patch_path) {
+        (Some(_), Some(_)) => format!(
+            "salvaged {} file(s), {} staged file(s), changes.patch, and staged.patch from '{}' into '{}'",
+            preserved_files.len(),
+            staged_files_preserved,
+            handle.path,
+            dest.display()
+        ),
+        (None, Some(_)) => format!(
+            "salvaged {} file(s), {} staged file(s), and staged.patch from '{}' into '{}'",
+            preserved_files.len(),
+            staged_files_preserved,
+            handle.path,
+            dest.display()
+        ),
+        _ => format!(
+            "salvaged {} file(s) and {} patch from '{}' into '{}'",
+            preserved_files.len(),
+            if patch_path.is_some() { "1" } else { "no" },
+            handle.path,
+            dest.display()
+        ),
+    };
 
     Ok(SalvageReport {
         patch_path,
         preserved_files,
         notes,
     })
+}
+
+/// Inspect `git status --porcelain=v1 -uall -z` for staged index entries and unmerged conflicts.
+fn parse_porcelain_v1_z_index_flags(bytes: &[u8]) -> CoreResult<(bool, bool)> {
+    let mut has_staged = false;
+    let mut has_unmerged = false;
+    let records: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    let mut idx = 0;
+
+    while idx < records.len() {
+        let rec = records[idx];
+        idx += 1;
+        if rec.is_empty() {
+            continue;
+        }
+        if rec.len() < 4 || rec[2] != b' ' {
+            return Err(CoreError::Workspace(format!(
+                "malformed git status porcelain record: '{}'",
+                String::from_utf8_lossy(rec)
+            )));
+        }
+
+        let x = rec[0];
+        let y = rec[1];
+        if matches!((x, y), (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D')) {
+            has_unmerged = true;
+        } else if !matches!(x, b' ' | b'?' | b'!') {
+            has_staged = true;
+        }
+
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if idx >= records.len() || records[idx].is_empty() {
+                return Err(CoreError::Workspace(
+                    "truncated rename/copy record in git status output".to_owned(),
+                ));
+            }
+            idx += 1;
+        }
+    }
+
+    Ok((has_staged, has_unmerged))
+}
+
+/// Return `(relative_path, blob_oid)` for every regular-file entry staged differently from `HEAD`.
+async fn git_staged_blob_entries(
+    git_bin: &Path,
+    wt_path: &Path,
+) -> CoreResult<Vec<(String, String)>> {
+    let raw = run_git_readonly(
+        git_bin,
+        wt_path,
+        &[
+            "-c",
+            "diff.renames=false",
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-abbrev",
+            "--no-ext-diff",
+            "--no-relative",
+            "--no-color",
+            "-z",
+            "HEAD",
+            "--",
+        ],
+    )
+    .await?;
+
+    let mut entries = Vec::new();
+    let records: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+    let mut idx = 0;
+    while idx < records.len() {
+        let meta_rec = records[idx];
+        idx += 1;
+        if meta_rec.is_empty() {
+            continue;
+        }
+        let meta_str = std::str::from_utf8(meta_rec).map_err(|err| {
+            CoreError::Workspace(format!("non-UTF-8 raw diff record in git output: {err}"))
+        })?;
+        let Some(rest) = meta_str.strip_prefix(':') else {
+            return Err(CoreError::Workspace(format!(
+                "malformed raw git diff record: '{meta_str}'"
+            )));
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() < 5 {
+            return Err(CoreError::Workspace(format!(
+                "truncated raw git diff record: '{meta_str}'"
+            )));
+        }
+        let new_mode = parts[1];
+        let new_oid = parts[3];
+        if idx >= records.len() || records[idx].is_empty() {
+            return Err(CoreError::Workspace(
+                "truncated path in raw git diff output".to_owned(),
+            ));
+        }
+        let path_str = std::str::from_utf8(records[idx]).map_err(|err| {
+            CoreError::Workspace(format!("non-UTF-8 staged path in git output: {err}"))
+        })?;
+        idx += 1;
+
+        if matches!(new_mode, "100644" | "100755") && !new_oid.bytes().all(|b| b == b'0') {
+            entries.push((path_str.to_owned(), new_oid.to_owned()));
+        }
+    }
+    Ok(entries)
 }
 
 /// Parse `git status --porcelain=v1 -uall -z` output into sorted, unique relative paths.
@@ -1213,42 +1419,83 @@ fn parse_porcelain_v1_z_with_kind(bytes: &[u8]) -> CoreResult<Vec<(String, bool)
     Ok(paths.into_iter().collect())
 }
 
-/// Capture a canonical binary tracked diff against `HEAD`, isolated from user git diff config.
-async fn git_tracked_diff_head(git_bin: &Path, wt_path: &Path) -> CoreResult<Vec<u8>> {
-    run_git_readonly(
-        git_bin,
-        wt_path,
-        &[
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.relative=false",
-            "diff",
-            "--binary",
-            "--no-ext-diff",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--no-relative",
-            "--no-color",
-            "HEAD",
-            "--",
-        ],
-    )
-    .await
+/// Run `git diff --binary` isolated from user git diff config overrides.
+async fn run_git_canonical_diff(
+    git_bin: &Path,
+    wt_path: &Path,
+    extra_args: &[&str],
+) -> CoreResult<Vec<u8>> {
+    let mut args = vec![
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.relative=false",
+        "diff",
+        "--binary",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-relative",
+        "--no-color",
+    ];
+    args.extend_from_slice(extra_args);
+    run_git_readonly(git_bin, wt_path, &args).await
 }
 
-/// Copy tracked diffs (staged + unstaged) and untracked non-ignored files from `source` to `dest`
-/// without mutating `source`.
+/// Capture a canonical binary tracked diff from `HEAD` to the working tree.
+async fn git_tracked_diff_head(git_bin: &Path, wt_path: &Path) -> CoreResult<Vec<u8>> {
+    run_git_canonical_diff(git_bin, wt_path, &["HEAD", "--"]).await
+}
+
+/// Capture a canonical binary staged diff from `HEAD` to the index (`--cached`).
+async fn git_staged_diff_head(git_bin: &Path, wt_path: &Path) -> CoreResult<Vec<u8>> {
+    run_git_canonical_diff(git_bin, wt_path, &["--cached", "HEAD", "--"]).await
+}
+
+/// Capture a canonical binary unstaged diff from the index to the working tree.
+async fn git_worktree_diff_index(git_bin: &Path, wt_path: &Path) -> CoreResult<Vec<u8>> {
+    run_git_canonical_diff(git_bin, wt_path, &["--"]).await
+}
+
+/// Copy tracked diffs (preserving staged index state and unstaged working-tree edits separately)
+/// and untracked non-ignored files from `source` to `dest` without mutating `source`.
 async fn copy_uncommitted_state(git_bin: &Path, source: &Path, dest: &Path) -> CoreResult<()> {
-    // 1. Apply tracked diff from HEAD -> working tree (includes staged, unstaged, deletions, binary).
-    let diff_bytes = git_tracked_diff_head(git_bin, source).await?;
-    if !diff_bytes.is_empty() {
-        apply_patch(git_bin, dest, &diff_bytes).await?;
+    let porcelain_bytes = run_git_readonly(
+        git_bin,
+        source,
+        &["status", "--porcelain=v1", "-uall", "-z"],
+    )
+    .await?;
+    let (_, has_unmerged) = parse_porcelain_v1_z_index_flags(&porcelain_bytes)?;
+    if has_unmerged {
+        return Err(CoreError::Workspace(format!(
+            "cannot fork worktree '{}': unmerged git conflict entries exist in the index",
+            source.display()
+        )));
     }
 
-    // 2. Copy untracked, non-ignored files and directories (e.g. nested repos) verbatim.
+    // 1. Apply staged diff (HEAD -> index) with `--index` so both `dest`'s index and working tree
+    //    match `source`'s staged state (handles `MM`, `AD`, `AM`, renames, modes, and binaries).
+    let staged_diff = git_staged_diff_head(git_bin, source).await?;
+    if !staged_diff.is_empty() {
+        apply_patch_with_args(
+            git_bin,
+            dest,
+            &staged_diff,
+            &["apply", "--index", "--allow-empty", "--whitespace=nowarn"],
+        )
+        .await?;
+    }
+
+    // 2. Apply unstaged diff (index -> working tree) onto `dest`'s working tree only.
+    let worktree_diff = git_worktree_diff_index(git_bin, source).await?;
+    if !worktree_diff.is_empty() {
+        apply_patch(git_bin, dest, &worktree_diff).await?;
+    }
+
+    // 3. Copy untracked, non-ignored files and directories (e.g. nested repos) verbatim.
     let untracked_bytes = run_git_readonly(
         git_bin,
         source,
@@ -1274,10 +1521,25 @@ async fn copy_uncommitted_state(git_bin: &Path, source: &Path, dest: &Path) -> C
 }
 
 async fn apply_patch(git_bin: &Path, dest: &Path, patch: &[u8]) -> CoreResult<()> {
+    apply_patch_with_args(
+        git_bin,
+        dest,
+        patch,
+        &["apply", "--allow-empty", "--whitespace=nowarn"],
+    )
+    .await
+}
+
+async fn apply_patch_with_args(
+    git_bin: &Path,
+    dest: &Path,
+    patch: &[u8],
+    args: &[&str],
+) -> CoreResult<()> {
     let mut child = Command::new(git_bin)
         .arg("-C")
         .arg(dest)
-        .args(["apply", "--allow-empty", "--whitespace=nowarn"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

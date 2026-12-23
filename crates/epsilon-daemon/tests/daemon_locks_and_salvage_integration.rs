@@ -537,3 +537,235 @@ async fn swarm_kill_recursive_with_salvage_rescues_dirty_subtree() {
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn ws01_swarm_kill_salvage_without_force_preserves_staged_mm_edit() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_model(Arc::new(StubModelClient))
+        .with_workspace(Arc::new(GitWorktreeBackend::new()));
+    let (state, _hub) = DaemonState::initialize(cfg).await.unwrap();
+
+    let created = rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "base_repo_path": repo.to_string_lossy(),
+            "title": "ws01-mm-kill-salvage",
+        }),
+    )
+    .await;
+    let swarm_id = created["roster"]["swarm_id"].as_str().unwrap().to_owned();
+
+    let added = rpc_ok(
+        &state,
+        "swarm.add",
+        json!({
+            "swarm_id": swarm_id,
+            "name": "worker-mm",
+            "workspace_mode": "worktree",
+        }),
+    )
+    .await;
+    let wt_path = PathBuf::from(added["members"][0]["workspace_path"].as_str().unwrap());
+
+    // Stage a distinct edit to tracked.txt, then restore ONLY the working copy to HEAD bytes (`MM`).
+    let head_bytes = std::fs::read_to_string(wt_path.join("tracked.txt")).unwrap();
+    let staged_bytes = "line1\nstaged-only-precious-edit\n";
+    std::fs::write(wt_path.join("tracked.txt"), staged_bytes).unwrap();
+    let add_status = std::process::Command::new("git")
+        .args(["add", "tracked.txt"])
+        .current_dir(&wt_path)
+        .status()
+        .expect("git add");
+    assert!(add_status.success());
+    std::fs::write(wt_path.join("tracked.txt"), &head_bytes).unwrap();
+
+    // Plain `swarm.kill` without force/salvage MUST refuse.
+    let err = rpc_err(
+        &state,
+        "swarm.kill",
+        json!({
+            "swarm_id": swarm_id,
+            "member": "worker-mm",
+        }),
+    )
+    .await;
+    assert_eq!(err.code, error_codes::DIRTY_WORKSPACE);
+    assert!(wt_path.exists());
+
+    // `swarm.kill --salvage` without `--force` MUST preserve the staged bytes before removing.
+    let kill_val = rpc_ok(
+        &state,
+        "swarm.kill",
+        json!({
+            "swarm_id": swarm_id,
+            "member": "worker-mm",
+            "salvage": true,
+        }),
+    )
+    .await;
+    assert_eq!(kill_val["member"]["state"], json!("killed"));
+    assert!(!wt_path.exists());
+
+    let report: SalvageReport =
+        serde_json::from_value(kill_val["salvage_report"].clone()).expect("salvage_report");
+    let patch_path = PathBuf::from(
+        report
+            .patch_path
+            .as_deref()
+            .expect("staged-only MM edit must produce staged.patch"),
+    );
+    assert_eq!(
+        patch_path.file_name().and_then(|s| s.to_str()),
+        Some("staged.patch")
+    );
+    let patch_body = std::fs::read_to_string(&patch_path).unwrap();
+    assert!(
+        patch_body.contains("staged-only-precious-edit"),
+        "staged.patch must contain staged bytes: {patch_body}"
+    );
+    let salvage_dir = patch_path.parent().expect("salvage dir");
+    assert_eq!(
+        std::fs::read_to_string(salvage_dir.join("staged").join("tracked.txt")).unwrap(),
+        staged_bytes
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws02_failed_sharded_spawn_rolls_back_earlier_worktree_branch_session_and_roster() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_model(Arc::new(StubModelClient))
+        .with_workspace(Arc::new(GitWorktreeBackend::new()));
+    let (state, _hub) = DaemonState::initialize(cfg).await.unwrap();
+
+    // Swarm A claims `pair-2` in the shared git repository.
+    let swarm_a = rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "base_repo_path": repo.to_string_lossy(),
+            "title": "ws02-swarm-a",
+        }),
+    )
+    .await;
+    let swarm_a_id = swarm_a["roster"]["swarm_id"].as_str().unwrap().to_owned();
+    let pair2_added = rpc_ok(
+        &state,
+        "swarm.add",
+        json!({
+            "swarm_id": swarm_a_id,
+            "name": "pair-2",
+            "workspace_mode": "worktree",
+            "start": false,
+        }),
+    )
+    .await;
+    let pair2_wt = PathBuf::from(
+        pair2_added["members"][0]["workspace_path"]
+            .as_str()
+            .unwrap(),
+    );
+    assert!(pair2_wt.exists());
+
+    // Swarm B tries to spawn `pair` with `--shard 2` -> `pair-1` succeeds, `pair-2` collides!
+    let swarm_b = rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "base_repo_path": repo.to_string_lossy(),
+            "title": "ws02-swarm-b",
+        }),
+    )
+    .await;
+    let swarm_b_id = swarm_b["roster"]["swarm_id"].as_str().unwrap().to_owned();
+
+    let err = rpc_err(
+        &state,
+        "swarm.add",
+        json!({
+            "swarm_id": swarm_b_id,
+            "name": "pair",
+            "workspace_mode": "worktree",
+            "shards": 2,
+            "start": false,
+        }),
+    )
+    .await;
+    assert_eq!(err.code, error_codes::WORKSPACE_ERROR);
+
+    // 1. Live roster of Swarm B MUST NOT contain `pair-1` or `pair-2`.
+    let b_status = rpc_ok(&state, "swarm.status", json!({ "swarm_id": swarm_b_id })).await;
+    let b_members = b_status["roster"]["members"]
+        .as_object()
+        .expect("members object");
+    assert!(
+        !b_members.contains_key("pair-1"),
+        "pair-1 leaked into Swarm B live roster: {b_members:?}"
+    );
+    assert!(
+        !b_members.contains_key("pair-2"),
+        "pair-2 leaked into Swarm B live roster: {b_members:?}"
+    );
+
+    // 2. `pair-1` worktree directory MUST NOT exist (rolled back).
+    let wt_parent = pair2_wt.parent().expect("worktree parent");
+    let pair1_wt = wt_parent.join("pair-1");
+    assert!(
+        !pair1_wt.exists(),
+        "orphan pair-1 worktree directory remained at {}",
+        pair1_wt.display()
+    );
+
+    // 3. `epsilon/pair-1` branch MUST NOT exist, while Swarm A's `epsilon/pair-2` MUST remain intact.
+    let pair1_branch = std::process::Command::new("git")
+        .args(["branch", "--list", "epsilon/pair-1"])
+        .current_dir(&repo)
+        .output()
+        .expect("git branch list pair-1");
+    assert!(
+        String::from_utf8_lossy(&pair1_branch.stdout)
+            .trim()
+            .is_empty(),
+        "orphan branch epsilon/pair-1 remained: {}",
+        String::from_utf8_lossy(&pair1_branch.stdout)
+    );
+    let pair2_branch = std::process::Command::new("git")
+        .args(["branch", "--list", "epsilon/pair-2"])
+        .current_dir(&repo)
+        .output()
+        .expect("git branch list pair-2");
+    assert!(
+        String::from_utf8_lossy(&pair2_branch.stdout).contains("epsilon/pair-2"),
+        "Swarm A's epsilon/pair-2 branch must remain untouched"
+    );
+    assert!(
+        pair2_wt.exists(),
+        "Swarm A's pair-2 worktree must remain untouched"
+    );
+
+    // 4. `pair-1.jsonl` session file in Swarm B MUST NOT exist.
+    let pair1_jsonl = home
+        .join("swarms")
+        .join(&swarm_b_id)
+        .join("sessions")
+        .join("pair-1.jsonl");
+    assert!(
+        !pair1_jsonl.exists(),
+        "orphan session file remained at {}",
+        pair1_jsonl.display()
+    );
+
+    state.shutdown().await;
+}

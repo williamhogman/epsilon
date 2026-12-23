@@ -1550,15 +1550,35 @@ impl SwarmManager {
                 }
             }
         }
-        let mut spawned = Vec::with_capacity(names.len());
+        if matches!(
+            req.workspace_mode,
+            WorkspaceMode::None | WorkspaceMode::Isolated
+        ) {
+            return Err(CoreError::InvalidState(format!(
+                "workspace mode '{:?}' is not yet provisioned by SwarmManager (planned for ADR 0021 Wave 2)",
+                req.workspace_mode
+            )));
+        }
+
+        // Stage every shard locally before mutating `self.roster.members`, `self.workspace_handles`,
+        // or emitting events so a mid-batch failure (e.g. branch collision on shard N) rolls back
+        // all earlier shards' worktrees, branches, and session JSONL files with zero orphans.
+        struct StagedWorker {
+            name: String,
+            handle: Option<WorkspaceHandle>,
+            session_path: Option<String>,
+            member: Option<SwarmMember>,
+        }
+
+        let mut staged: Vec<StagedWorker> = Vec::with_capacity(names.len());
 
         for worker_name in names {
             // 1. Provision isolated or inherited workspace via WorkspaceBackend.
-            let handle = match req.workspace_mode {
+            let handle_res = match req.workspace_mode {
                 WorkspaceMode::Fork => {
                     let source_key = req.fork_from_member.as_deref().unwrap_or(&req.requester);
                     if let Some(src_handle) = self.workspace_handles.get(source_key).cloned() {
-                        self.deps.workspace.fork(&src_handle, &worker_name).await?
+                        self.deps.workspace.fork(&src_handle, &worker_name).await
                     } else {
                         self.deps
                             .workspace
@@ -1567,7 +1587,7 @@ impl SwarmManager {
                                 &worker_name,
                                 WorkspaceMode::Fork,
                             )
-                            .await?
+                            .await
                     }
                 }
                 WorkspaceMode::Inherit => {
@@ -1578,7 +1598,7 @@ impl SwarmManager {
                             &worker_name,
                             WorkspaceMode::Inherit,
                         )
-                        .await?
+                        .await
                 }
                 WorkspaceMode::Worktree => {
                     self.deps
@@ -1588,21 +1608,37 @@ impl SwarmManager {
                             &worker_name,
                             WorkspaceMode::Worktree,
                         )
-                        .await?
+                        .await
                 }
-                WorkspaceMode::None | WorkspaceMode::Isolated => {
-                    return Err(CoreError::InvalidState(format!(
-                        "workspace mode '{:?}' is not yet provisioned by SwarmManager (planned for ADR 0021 Wave 2)",
-                        req.workspace_mode
-                    )));
+                WorkspaceMode::None | WorkspaceMode::Isolated => unreachable!(),
+            };
+            let handle = match handle_res {
+                Ok(h) => h,
+                Err(err) => {
+                    for prev in staged.into_iter().rev() {
+                        if let Some(path) = prev.session_path {
+                            let _ = self.deps.fs.remove_file(&path).await;
+                        }
+                        if let Some(prev_handle) = prev.handle {
+                            let _ = self.deps.workspace.remove(&prev_handle, true).await;
+                        }
+                    }
+                    return Err(err);
                 }
             };
+
+            staged.push(StagedWorker {
+                name: worker_name.clone(),
+                handle: (req.workspace_mode != WorkspaceMode::Inherit).then_some(handle.clone()),
+                session_path: None,
+                member: None,
+            });
 
             let session_id = SessionId::from(self.deps.rng.next_id("sess"));
             let now_ms = self.deps.clock.now_ms();
 
             // 2. Initialize or fork the worker's durable JSONL session tree.
-            let worker_tree = if let Some(ref source_tree) = fork_source_tree {
+            let tree_res = if let Some(ref source_tree) = fork_source_tree {
                 self.clone_session_tree_for_fork(
                     source_tree,
                     &session_id,
@@ -1611,7 +1647,7 @@ impl SwarmManager {
                     &model,
                     &req.brief,
                     now_ms,
-                )?
+                )
             } else {
                 self.build_fresh_worker_tree(
                     &session_id,
@@ -1620,14 +1656,42 @@ impl SwarmManager {
                     &model,
                     &req.brief,
                     now_ms,
-                )?
+                )
+            };
+            let jsonl_res = tree_res.and_then(|tree| tree.to_jsonl());
+            let jsonl = match jsonl_res {
+                Ok(j) => j,
+                Err(err) => {
+                    for prev in staged.into_iter().rev() {
+                        if let Some(path) = prev.session_path {
+                            let _ = self.deps.fs.remove_file(&path).await;
+                        }
+                        if let Some(prev_handle) = prev.handle {
+                            let _ = self.deps.workspace.remove(&prev_handle, true).await;
+                        }
+                    }
+                    return Err(err);
+                }
             };
 
             let session_path = self.member_session_path(&worker_name);
-            self.deps
+            if let Err(err) = self
+                .deps
                 .fs
-                .write_bytes(&session_path, worker_tree.to_jsonl()?.as_bytes())
-                .await?;
+                .write_bytes(&session_path, jsonl.as_bytes())
+                .await
+            {
+                let _ = self.deps.fs.remove_file(&session_path).await;
+                for prev in staged.into_iter().rev() {
+                    if let Some(path) = prev.session_path {
+                        let _ = self.deps.fs.remove_file(&path).await;
+                    }
+                    if let Some(prev_handle) = prev.handle {
+                        let _ = self.deps.workspace.remove(&prev_handle, true).await;
+                    }
+                }
+                return Err(err);
+            }
 
             let initial_state = if req.brief.trim().is_empty() {
                 MemberState::Waiting
@@ -1636,7 +1700,7 @@ impl SwarmManager {
             };
 
             let member = SwarmMember {
-                name: worker_name.clone(),
+                name: worker_name,
                 session_id,
                 state: initial_state,
                 model: model.clone(),
@@ -1654,23 +1718,58 @@ impl SwarmManager {
                 disposition: None,
             };
 
-            if req.workspace_mode != WorkspaceMode::Inherit {
-                self.workspace_handles.insert(worker_name.clone(), handle);
+            if let Some(last) = staged.last_mut() {
+                last.session_path = Some(session_path);
+                last.member = Some(member);
             }
-            self.roster
-                .members
-                .insert(worker_name.clone(), member.clone());
-            self.emit(DaemonEvent::MemberStateChanged {
-                swarm_id: self.roster.swarm_id.clone(),
-                member: worker_name,
-                state: initial_state,
-            });
-            spawned.push(member);
+        }
+
+        // All shards succeeded on disk: publish into live state and persist roster atomically.
+        // If `persist_roster` fails, revert live state and roll back all provisioned artifacts.
+        let mut inserted_names = Vec::with_capacity(staged.len());
+        for entry in &staged {
+            if let Some(ref handle) = entry.handle {
+                self.workspace_handles
+                    .insert(entry.name.clone(), handle.clone());
+            }
+            if let Some(ref member) = entry.member {
+                self.roster
+                    .members
+                    .insert(entry.name.clone(), member.clone());
+            }
+            inserted_names.push(entry.name.clone());
+        }
+
+        if let Err(err) = self.persist_roster().await {
+            for name in &inserted_names {
+                self.roster.members.remove(name);
+                self.workspace_handles.remove(name);
+            }
+            for prev in staged.into_iter().rev() {
+                if let Some(path) = prev.session_path {
+                    let _ = self.deps.fs.remove_file(&path).await;
+                }
+                if let Some(prev_handle) = prev.handle {
+                    let _ = self.deps.workspace.remove(&prev_handle, true).await;
+                }
+            }
+            return Err(err);
+        }
+
+        let mut spawned = Vec::with_capacity(staged.len());
+        for entry in staged {
+            if let Some(member) = entry.member {
+                self.emit(DaemonEvent::MemberStateChanged {
+                    swarm_id: self.roster.swarm_id.clone(),
+                    member: member.name.clone(),
+                    state: member.state,
+                });
+                spawned.push(member);
+            }
         }
 
         self.notify_stall_activity();
         self.refresh_stall_timer();
-        self.persist_roster().await?;
         Ok(spawned)
     }
 
@@ -7070,6 +7169,131 @@ mod tests {
             assert!(!unarchived.archived);
             assert!(unarchived.archived_at_ms.is_none());
             assert_eq!(reloaded.stall_readiness(), (true, true));
+        });
+    }
+
+    #[test]
+    fn ws02_sharded_spawn_rolls_back_workspace_session_and_events_on_shard_collision() {
+        #[derive(Default)]
+        struct CollidingWorkspace {
+            created: std::sync::Mutex<Vec<String>>,
+            removed: std::sync::Mutex<Vec<(String, bool)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkspaceBackend for CollidingWorkspace {
+            fn name(&self) -> &'static str {
+                "colliding"
+            }
+            async fn detect(&self, _repo_path: &str) -> CoreResult<bool> {
+                Ok(true)
+            }
+            async fn create(
+                &self,
+                repo_path: &str,
+                name: &str,
+                mode: WorkspaceMode,
+            ) -> CoreResult<WorkspaceHandle> {
+                if name == "pair-2" {
+                    return Err(CoreError::Workspace(
+                        "branch 'epsilon/pair-2' already exists".to_owned(),
+                    ));
+                }
+                self.created.lock().unwrap().push(name.to_owned());
+                Ok(WorkspaceHandle {
+                    name: name.to_owned(),
+                    path: format!("{repo_path}/wt/{name}"),
+                    branch: Some(format!("epsilon/{name}")),
+                    mode,
+                    backend: "colliding".to_owned(),
+                })
+            }
+            async fn fork(
+                &self,
+                _source: &WorkspaceHandle,
+                _new_name: &str,
+            ) -> CoreResult<WorkspaceHandle> {
+                unreachable!()
+            }
+            async fn is_dirty(
+                &self,
+                _handle: &WorkspaceHandle,
+            ) -> CoreResult<crate::seams::DirtyStatus> {
+                Ok(crate::seams::DirtyStatus::default())
+            }
+            async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
+                self.removed
+                    .lock()
+                    .unwrap()
+                    .push((handle.name.clone(), force));
+                Ok(())
+            }
+            async fn salvage(
+                &self,
+                _handle: &WorkspaceHandle,
+            ) -> CoreResult<crate::seams::SalvageReport> {
+                Ok(crate::seams::SalvageReport::default())
+            }
+        }
+
+        futures::executor::block_on(async {
+            let fs = Arc::new(TestFs::default());
+            let ws = Arc::new(CollidingWorkspace::default());
+            let deps = SwarmDeps {
+                clock: Arc::new(TestClock(1_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(1))),
+                fs: fs.clone(),
+                workspace: ws.clone(),
+            };
+            let mut sw = SwarmManager::create(
+                deps,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-ws02")),
+                    title: "WS02 Rollback".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-ws02".to_owned(),
+                    coordinator_model: ModelConfig::new("gemini-4-neon"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm");
+            let (tx, mut rx) = futures::channel::mpsc::unbounded();
+            sw.set_event_sink(Some(tx));
+
+            let err = sw
+                .add_worker(AddWorkerRequest {
+                    requester: COORDINATOR_NAME.to_owned(),
+                    name: "pair".to_owned(),
+                    workspace_mode: WorkspaceMode::Worktree,
+                    fork_from_member: None,
+                    model: None,
+                    shards: Some(2),
+                    brief: String::new(),
+                    ephemeral: false,
+                })
+                .await
+                .expect_err("shard collision must fail");
+            assert!(matches!(err, CoreError::Workspace(_)));
+
+            // `pair-1` was created, then forcibly rolled back on `pair-2` failure.
+            assert_eq!(*ws.created.lock().unwrap(), vec!["pair-1".to_owned()]);
+            assert_eq!(
+                *ws.removed.lock().unwrap(),
+                vec![("pair-1".to_owned(), true)]
+            );
+            // Zero live roster leak, zero workspace handle leak, zero emitted MemberStateChanged events,
+            // and zero orphan session JSONL file.
+            assert!(!sw.roster().members.contains_key("pair-1"));
+            assert!(!sw.roster().members.contains_key("pair-2"));
+            assert!(sw.workspace_handle("pair-1").is_none());
+            assert!(rx.try_recv().is_err());
+            assert!(
+                !fs.exists(&sw.member_session_path("pair-1"))
+                    .await
+                    .expect("exists check")
+            );
         });
     }
 }

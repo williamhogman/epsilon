@@ -2141,3 +2141,225 @@ async fn pr09_depth1_director_merging_depth2_child_removes_cleanly_without_force
     // Cleanup director worktree.
     composite.remove(&director, true).await.unwrap();
 }
+
+#[tokio::test]
+async fn ws01_salvage_preserves_staged_index_edit_when_worktree_restored_to_head() {
+    let tmp = TestTempDir::new("ws01-salvage-mm-head");
+    let repo = init_test_repo(tmp.path());
+    let wt_root = tmp.path().join("worktrees");
+    let salvage_dest = tmp.path().join("salvage-mm");
+
+    let backend = GitWorktreeBackend::new().with_worktree_root(WorktreeRoot::Directory(wt_root));
+    let handle = backend
+        .create(
+            repo.to_str().unwrap(),
+            "ws01-mm-worker",
+            WorkspaceMode::Worktree,
+        )
+        .await
+        .expect("create worktree");
+    let wt_path = Path::new(&handle.path);
+
+    let head_bytes = fs::read_to_string(wt_path.join("README.md")).unwrap();
+    let staged_bytes = "# Test Repo\nprecious staged-only edit\n";
+    fs::write(wt_path.join("README.md"), staged_bytes).unwrap();
+    run_git(wt_path, &["add", "README.md"]);
+    // Restore ONLY the working copy to HEAD bytes -> `git status --porcelain` shows `MM`.
+    fs::write(wt_path.join("README.md"), &head_bytes).unwrap();
+
+    let porcelain = run_git(wt_path, &["status", "--porcelain"]);
+    assert!(
+        porcelain.contains("MM README.md"),
+        "expected MM status, got: {porcelain:?}"
+    );
+    assert_eq!(
+        run_git(wt_path, &["show", ":README.md"]),
+        staged_bytes.trim()
+    );
+
+    let report = backend
+        .salvage_to(&handle, &salvage_dest)
+        .await
+        .expect("salvage MM worktree");
+
+    // `patch_path` MUST point to `staged.patch` when working tree == HEAD.
+    let patch_path = PathBuf::from(
+        report
+            .patch_path
+            .as_deref()
+            .expect("staged-only MM edit must produce staged.patch in patch_path"),
+    );
+    assert_eq!(
+        patch_path.file_name().and_then(|s| s.to_str()),
+        Some("staged.patch")
+    );
+    let patch_text = fs::read_to_string(&patch_path).unwrap();
+    assert!(
+        patch_text.contains("precious staged-only edit"),
+        "staged.patch must contain the staged edit: {patch_text}"
+    );
+    assert_eq!(
+        fs::read_to_string(salvage_dest.join("staged/README.md")).unwrap(),
+        staged_bytes
+    );
+    assert_eq!(
+        fs::read_to_string(salvage_dest.join("files/README.md")).unwrap(),
+        head_bytes
+    );
+
+    // Verify `staged.patch` applies cleanly onto a fresh checkout at HEAD to recover exact bytes.
+    let verify_handle = backend
+        .create(
+            repo.to_str().unwrap(),
+            "ws01-verify-apply",
+            WorkspaceMode::Worktree,
+        )
+        .await
+        .expect("create verify worktree");
+    run_git(
+        Path::new(&verify_handle.path),
+        &["apply", patch_path.to_str().unwrap()],
+    );
+    assert_eq!(
+        fs::read_to_string(Path::new(&verify_handle.path).join("README.md")).unwrap(),
+        staged_bytes
+    );
+
+    backend.remove(&handle, true).await.unwrap();
+    backend.remove(&verify_handle, true).await.unwrap();
+}
+
+#[tokio::test]
+async fn ws01_salvage_preserves_both_distinct_staged_and_unstaged_edits() {
+    let tmp = TestTempDir::new("ws01-salvage-both");
+    let repo = init_test_repo(tmp.path());
+    let wt_root = tmp.path().join("worktrees");
+    let salvage_dest = tmp.path().join("salvage-both");
+
+    let backend = GitWorktreeBackend::new().with_worktree_root(WorktreeRoot::Directory(wt_root));
+    let handle = backend
+        .create(
+            repo.to_str().unwrap(),
+            "ws01-both-worker",
+            WorkspaceMode::Worktree,
+        )
+        .await
+        .expect("create worktree");
+    let wt_path = Path::new(&handle.path);
+
+    let staged_bytes = "# Test Repo\nversion-staged-in-index\n";
+    let unstaged_bytes = "# Test Repo\nversion-unstaged-on-disk\n";
+    fs::write(wt_path.join("README.md"), staged_bytes).unwrap();
+    run_git(wt_path, &["add", "README.md"]);
+    fs::write(wt_path.join("README.md"), unstaged_bytes).unwrap();
+
+    let report = backend
+        .salvage_to(&handle, &salvage_dest)
+        .await
+        .expect("salvage worktree with distinct staged and unstaged edits");
+
+    let changes_patch = PathBuf::from(
+        report
+            .patch_path
+            .as_deref()
+            .expect("changes.patch should be reported in patch_path"),
+    );
+    assert_eq!(
+        changes_patch.file_name().and_then(|s| s.to_str()),
+        Some("changes.patch")
+    );
+    assert!(
+        fs::read_to_string(&changes_patch)
+            .unwrap()
+            .contains("version-unstaged-on-disk")
+    );
+    let staged_patch = salvage_dest.join("staged.patch");
+    assert!(staged_patch.is_file(), "staged.patch must also be written");
+    assert!(
+        fs::read_to_string(&staged_patch)
+            .unwrap()
+            .contains("version-staged-in-index")
+    );
+    assert_eq!(
+        fs::read_to_string(salvage_dest.join("files/README.md")).unwrap(),
+        unstaged_bytes
+    );
+    assert_eq!(
+        fs::read_to_string(salvage_dest.join("staged/README.md")).unwrap(),
+        staged_bytes
+    );
+    assert!(report.notes.contains("staged.patch"));
+
+    backend.remove(&handle, true).await.unwrap();
+}
+
+#[tokio::test]
+async fn ws01_fork_preserves_staged_index_and_worktree_mm_state() {
+    let tmp = TestTempDir::new("ws01-fork-mm");
+    let repo = init_test_repo(tmp.path());
+    let wt_root = tmp.path().join("worktrees");
+
+    let backend = GitWorktreeBackend::new().with_worktree_root(WorktreeRoot::Directory(wt_root));
+    let source = backend
+        .create(
+            repo.to_str().unwrap(),
+            "ws01-fork-src",
+            WorkspaceMode::Worktree,
+        )
+        .await
+        .expect("create source worktree");
+    let src_path = Path::new(&source.path);
+
+    let head_bytes = fs::read_to_string(src_path.join("README.md")).unwrap();
+    let staged_bytes = "# Test Repo\nforked staged-only index bytes\n";
+    fs::write(src_path.join("README.md"), staged_bytes).unwrap();
+    run_git(src_path, &["add", "README.md"]);
+    fs::write(src_path.join("README.md"), &head_bytes).unwrap();
+
+    // Also stage a brand-new file then delete it from the working tree (`AD`).
+    let ad_bytes = "staged-new-then-deleted\n";
+    fs::write(src_path.join("staged_deleted.txt"), ad_bytes).unwrap();
+    run_git(src_path, &["add", "staged_deleted.txt"]);
+    fs::remove_file(src_path.join("staged_deleted.txt")).unwrap();
+
+    let forked = backend
+        .fork(&source, "ws01-fork-dst")
+        .await
+        .expect("fork MM+AD worktree");
+    let dst_path = Path::new(&forked.path);
+
+    // Forked worktree MUST preserve BOTH the staged index bytes AND the working-copy bytes.
+    let show_readme = Command::new("git")
+        .arg("-C")
+        .arg(dst_path)
+        .args(["show", ":README.md"])
+        .output()
+        .expect("git show :README.md");
+    assert!(show_readme.status.success());
+    assert_eq!(show_readme.stdout, staged_bytes.as_bytes());
+    assert_eq!(
+        fs::read_to_string(dst_path.join("README.md")).unwrap(),
+        head_bytes
+    );
+    let show_ad = Command::new("git")
+        .arg("-C")
+        .arg(dst_path)
+        .args(["show", ":staged_deleted.txt"])
+        .output()
+        .expect("git show :staged_deleted.txt");
+    assert!(show_ad.status.success());
+    assert_eq!(show_ad.stdout, ad_bytes.as_bytes());
+    assert!(!dst_path.join("staged_deleted.txt").exists());
+    let dst_porcelain = run_git(dst_path, &["status", "--porcelain"]);
+    assert!(
+        dst_porcelain.contains("MM README.md"),
+        "forked worktree should keep MM status, got: {dst_porcelain:?}"
+    );
+    assert!(
+        dst_porcelain.contains("AD staged_deleted.txt"),
+        "forked worktree should keep AD status, got: {dst_porcelain:?}"
+    );
+
+    backend.remove(&forked, true).await.unwrap();
+    backend.remove(&source, true).await.unwrap();
+}
