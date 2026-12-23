@@ -2571,35 +2571,32 @@ pub(super) fn build_swarm_mention_notice(
 
 pub(super) fn build_task_completed_batch_notice(tasks: &[TaskInfo]) -> QueuedSystemNotice {
     let mut lines = Vec::with_capacity(tasks.len() + 1);
-    lines.push(format!("{} background tasks finished:", tasks.len()));
+    lines.push(format!(
+        "Queued task completion results ({} finished; only these listed task IDs, not other running tasks):",
+        tasks.len()
+    ));
     let mut ids = Vec::with_capacity(tasks.len());
+    let mut finished_by_id = BTreeMap::new();
     for task in tasks {
         let command_summary = epsilon_core::truncate_command_summary(
             &task.command,
             epsilon_core::DEFAULT_COMMAND_SUMMARY_MAX_CHARS,
         );
         ids.push(task.id.as_str().to_owned());
-        if task.state == TaskState::Killed {
-            lines.push(format!(
-                "- Background task {} (`{}`) was cancelled externally (state {:?}). Log: {}",
-                task.id,
-                command_summary,
-                task.state,
-                task.log_path.as_deref().unwrap_or("none")
-            ));
-        } else {
-            lines.push(format!(
-                "- Background task {} (`{}`) finished with state {:?}. Log: {}",
-                task.id,
-                command_summary,
-                task.state,
-                task.log_path.as_deref().unwrap_or("none")
-            ));
+        if let Some(finished_at_ms) = task.finished_at_ms {
+            finished_by_id.insert(task.id.as_str(), finished_at_ms);
         }
+        let line = epsilon_core::agent_loop::format_task_exit_line(task, &command_summary);
+        lines.push(format!("- {line}"));
     }
     let mut metadata = BTreeMap::new();
     metadata.insert("count".to_owned(), tasks.len().to_string());
     metadata.insert("task_ids".to_owned(), ids.join(","));
+    if !finished_by_id.is_empty()
+        && let Ok(encoded) = serde_json::to_string(&finished_by_id)
+    {
+        metadata.insert("finished_at_ms_by_task_id".to_owned(), encoded);
+    }
     if tasks.iter().any(|t| t.state == TaskState::Killed) {
         metadata.insert("cancelled_externally".to_owned(), "true".to_owned());
     }
@@ -2750,5 +2747,95 @@ mod tests {
         assert!(!is_transient_model_error(&CoreError::InvalidEntry(
             "HTTP 500".to_owned()
         )));
+    }
+
+    #[test]
+    fn build_task_completed_batch_notice_pairs_per_id_finished_at_ms_without_fabrication() {
+        let tasks = vec![
+            TaskInfo {
+                id: epsilon_proto::TaskId::from("task-1"),
+                session_id: SessionId::from("sess-batch"),
+                command: "echo one".to_owned(),
+                cwd: "/repo".to_owned(),
+                state: TaskState::Exited { exit_code: 0 },
+                started_at_ms: 10,
+                finished_at_ms: Some(1_001),
+                log_path: Some("/logs/1.log".to_owned()),
+            },
+            TaskInfo {
+                id: epsilon_proto::TaskId::from("task-2"),
+                session_id: SessionId::from("sess-batch"),
+                command: "sleep 60".to_owned(),
+                cwd: "/repo".to_owned(),
+                state: TaskState::Killed,
+                started_at_ms: 20,
+                finished_at_ms: None,
+                log_path: Some("/logs/2.log".to_owned()),
+            },
+            TaskInfo {
+                id: epsilon_proto::TaskId::from("task-3"),
+                session_id: SessionId::from("sess-batch"),
+                command: "echo three".to_owned(),
+                cwd: "/repo".to_owned(),
+                state: TaskState::Exited { exit_code: 2 },
+                started_at_ms: 30,
+                finished_at_ms: Some(3_003),
+                log_path: Some("/logs/3.log".to_owned()),
+            },
+        ];
+
+        let notice = build_task_completed_batch_notice(&tasks);
+        assert_eq!(notice.kind, SystemNoticeKind::TaskCompleted);
+        assert_eq!(notice.source, "tasks:batch");
+        let lines: Vec<&str> = notice.body.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("Queued task completion results"));
+        assert!(lines[0].contains("not other running tasks"));
+        assert!(lines[1].contains("task-1 finished_at_ms=1001"));
+        assert!(lines[2].contains("task-2 (`sleep 60`) was cancelled externally"));
+        assert!(!lines[2].contains("finished_at_ms"));
+        assert!(lines[3].contains("task-3 finished_at_ms=3003"));
+
+        assert_eq!(notice.metadata.get("count").map(String::as_str), Some("3"));
+        assert_eq!(
+            notice.metadata.get("task_ids").map(String::as_str),
+            Some("task-1,task-2,task-3")
+        );
+        assert_eq!(
+            notice.metadata.get("task_id").map(String::as_str),
+            Some("task-3")
+        );
+        assert_eq!(
+            notice
+                .metadata
+                .get("cancelled_externally")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            notice
+                .metadata
+                .get("finished_at_ms_by_task_id")
+                .map(String::as_str),
+            Some(r#"{"task-1":1001,"task-3":3003}"#)
+        );
+
+        let all_none = vec![TaskInfo {
+            id: epsilon_proto::TaskId::from("task-n1"),
+            session_id: SessionId::from("sess-batch"),
+            command: "echo n1".to_owned(),
+            cwd: "/repo".to_owned(),
+            state: TaskState::Exited { exit_code: 0 },
+            started_at_ms: 10,
+            finished_at_ms: None,
+            log_path: None,
+        }];
+        let none_notice = build_task_completed_batch_notice(&all_none);
+        assert!(!none_notice.body.contains("finished_at_ms"));
+        assert!(
+            !none_notice
+                .metadata
+                .contains_key("finished_at_ms_by_task_id")
+        );
     }
 }
