@@ -14,15 +14,15 @@ use std::collections::BTreeMap;
 
 use epsilon_core::{
     BashRunRequest, CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest,
-    ModelStreamEvent, ProcessRunner,
+    ModelStreamEvent, ProcessRunner, SessionTree,
 };
 use epsilon_daemon::{
-    DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonServer, DrainReviveManifest, DrainReviveWork,
-    OsProcessRunner, RpcClient, SystemClock, SystemRng,
+    DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonServer, DrainReviveEntry, DrainReviveManifest,
+    DrainReviveWork, OsProcessRunner, RpcClient, RunningDaemon, SystemClock, SystemRng,
 };
 use epsilon_proto::{
-    CoreTool, DaemonEvent, EventScope, MemberState, SessionId, TaskId, TaskInfo, TaskState,
-    TokenUsage, ToolCall,
+    CoreTool, DaemonEvent, EntryId, EntryKind, EventScope, MemberState, PromptMode, SessionEntry,
+    SessionId, TaskId, TaskInfo, TaskState, TokenUsage, ToolCall,
 };
 use futures::stream;
 use serde_json::{Value, json};
@@ -2657,4 +2657,1038 @@ async fn session_cancel_and_swarm_kill_unblock_hung_session_compact() {
 
     drop(client);
     running.shutdown().await.expect("shutdown");
+}
+
+struct DrainedUserAgentFixture {
+    running: RunningDaemon,
+    client: RpcClient,
+    model: Arc<GatedModelClient>,
+    ua_session_id: String,
+    drain_id: u64,
+    jsonl_before_migrate: String,
+}
+
+async fn setup_drained_user_agent_fixture(
+    home: &Path,
+    stale_normal_text: &str,
+    stale_steer_text: &str,
+    unfenced_followup_text: Option<&str>,
+) -> DrainedUserAgentFixture {
+    let model = Arc::new(GatedModelClient::new(Some("ua-inflight-epoch1-anchor")));
+    let cfg = DaemonConfig::for_home_dir(home).with_model(model.clone());
+    let running = DaemonServer::bind(cfg)
+        .await
+        .expect("bind daemon #1")
+        .spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect daemon #1");
+
+    let ua_init = client
+        .call("user_agent.init", json!({ "server_id": "home-a" }))
+        .await
+        .expect("user_agent.init");
+    assert_eq!(ua_init["user_agent"]["epoch"], json!(1));
+    let ua_session_id = ua_init["user_agent"]["session_id"]
+        .as_str()
+        .expect("ua session_id")
+        .to_owned();
+
+    // 1. Hold an active `user_agent.prompt` at epoch 1 inside `GatedModelClient`.
+    let sock_for_active = running.socket_path().to_path_buf();
+    let active_task = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&sock_for_active)
+            .await
+            .expect("connect active prompt client");
+        c.call(
+            "user_agent.prompt",
+            json!({
+                "prompt": "ua-inflight-epoch1-anchor",
+                "expected_epoch": 1,
+                "mode": "normal",
+                "wait": true,
+            }),
+        )
+        .await
+        .expect("active epoch-1 prompt completes")
+    });
+
+    wait_for_condition(Duration::from_secs(15), || {
+        let m = model.clone();
+        async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
+    })
+    .await;
+
+    // 2. Begin `daemon.drain` while the epoch-1 prompt is in-flight.
+    let sock_for_drain = running.socket_path().to_path_buf();
+    let drain_task = tokio::spawn(async move {
+        let drain_client = RpcClient::connect_unix(&sock_for_drain)
+            .await
+            .expect("connect drain client");
+        drain_client
+            .call("daemon.drain", json!({ "timeout_ms": 15_000 }))
+            .await
+            .expect("daemon.drain")
+    });
+
+    wait_for_condition(Duration::from_secs(15), || {
+        let c = &client;
+        async move {
+            c.call("daemon.info", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["draining"].as_bool())
+                == Some(true)
+        }
+    })
+    .await;
+
+    // 3. While draining, enqueue `wait: false` fenced normal + steer prompts (and optional
+    //    unfenced follow-up).
+    let normal_resp = client
+        .call(
+            "user_agent.prompt",
+            json!({
+                "prompt": stale_normal_text,
+                "expected_epoch": 1,
+                "mode": "normal",
+                "wait": false,
+            }),
+        )
+        .await
+        .expect("enqueue fenced normal prompt during drain");
+    assert_eq!(normal_resp["accepted"], json!(true));
+
+    let steer_resp = client
+        .call(
+            "user_agent.prompt",
+            json!({
+                "prompt": stale_steer_text,
+                "expected_epoch": 1,
+                "mode": "steer",
+                "wait": false,
+            }),
+        )
+        .await
+        .expect("enqueue fenced steer prompt during drain");
+    assert_eq!(steer_resp["accepted"], json!(true));
+
+    if let Some(unfenced) = unfenced_followup_text {
+        let unfenced_resp = client
+            .call(
+                "user_agent.prompt",
+                json!({
+                    "prompt": unfenced,
+                    "mode": "follow_up",
+                    "wait": false,
+                }),
+            )
+            .await
+            .expect("enqueue unfenced follow_up prompt during drain");
+        assert_eq!(unfenced_resp["accepted"], json!(true));
+    }
+
+    assert_eq!(
+        model.requests().len(),
+        1,
+        "no queued drain-time prompt may start while draining"
+    );
+
+    // 4. Complete the active call and await drained.
+    model.release_notify.notify_waiters();
+    active_task.await.expect("join active task");
+    let drain_resp = drain_task.await.expect("join drain task");
+    assert_eq!(drain_resp["drained"], json!(true));
+    let drain_id = drain_resp["drain_id"]
+        .as_u64()
+        .expect("drain_id from daemon.drain");
+
+    // Verify `drain_revive.json` persisted `expected_epoch: Some(1)` on both fenced prompts.
+    let revive_path = home.join(DRAIN_REVIVE_FILENAME);
+    let manifest: DrainReviveManifest = serde_json::from_str(
+        &std::fs::read_to_string(&revive_path).expect("read drain_revive.json"),
+    )
+    .expect("parse drain_revive.json");
+    let ua_entry = manifest
+        .entries
+        .iter()
+        .find(|e| e.session_id.as_str() == ua_session_id)
+        .expect("user-agent entry present in drain_revive.json");
+
+    let mut saw_fenced_normal = false;
+    let mut saw_fenced_steer = false;
+    let mut saw_unfenced = false;
+    for w in &ua_entry.pending_work {
+        if let DrainReviveWork::Prompt {
+            text,
+            mode,
+            expected_epoch,
+            ..
+        } = w
+        {
+            if text == stale_normal_text {
+                assert_eq!(*mode, PromptMode::Normal);
+                assert_eq!(*expected_epoch, Some(1));
+                saw_fenced_normal = true;
+            } else if text == stale_steer_text {
+                assert_eq!(*mode, PromptMode::Steer);
+                assert_eq!(*expected_epoch, Some(1));
+                saw_fenced_steer = true;
+            } else if unfenced_followup_text.is_some_and(|u| u == text) {
+                assert_eq!(*expected_epoch, None);
+                saw_unfenced = true;
+            }
+        }
+    }
+    assert!(
+        saw_fenced_normal && saw_fenced_steer,
+        "drain_revive.json must persist expected_epoch=1 for both fenced normal and steer prompts: {:?}",
+        ua_entry.pending_work
+    );
+    if unfenced_followup_text.is_some() {
+        assert!(
+            saw_unfenced,
+            "drain_revive.json must persist unfenced follow_up prompt: {:?}",
+            ua_entry.pending_work
+        );
+    }
+
+    let jsonl_path = home.join("user-agent").join("session.jsonl");
+    let jsonl_before_migrate =
+        std::fs::read_to_string(&jsonl_path).expect("read user-agent/session.jsonl");
+    assert!(!jsonl_before_migrate.contains(stale_normal_text));
+    assert!(!jsonl_before_migrate.contains(stale_steer_text));
+
+    DrainedUserAgentFixture {
+        running,
+        client,
+        model,
+        ua_session_id,
+        drain_id,
+        jsonl_before_migrate,
+    }
+}
+
+#[tokio::test]
+async fn p10_drain_cancel_vs_restart_parity_drops_stale_fenced_user_agent_prompts() {
+    // --- Subcase A: Drain cancel after epoch 1 -> 2 migration drops stale work ---
+    {
+        let home = TempDir::new().expect("cancel home tempdir");
+        let fixture = setup_drained_user_agent_fixture(
+            home.path(),
+            "p10-cancel-stale-normal",
+            "p10-cancel-stale-steer",
+            None,
+        )
+        .await;
+        let _ua_sid = &fixture.ua_session_id;
+
+        let mig = fixture
+            .client
+            .call(
+                "user_agent.migrate",
+                json!({ "expected_epoch": 1, "server_id": "home-b" }),
+            )
+            .await
+            .expect("user_agent.migrate -> epoch 2");
+        assert_eq!(mig["user_agent"]["epoch"], json!(2));
+
+        let cancel_resp = fixture
+            .client
+            .call(
+                "daemon.drain",
+                json!({ "cancel_drain": true, "drain_id": fixture.drain_id }),
+            )
+            .await
+            .expect("cancel_drain");
+        assert_eq!(cancel_resp["draining"], json!(false));
+
+        wait_for_condition(Duration::from_secs(10), || {
+            let c = &fixture.client;
+            async move {
+                c.call("daemon.info", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v["active_turns"].as_u64())
+                    == Some(0)
+            }
+        })
+        .await;
+
+        let jsonl_after_cancel =
+            std::fs::read_to_string(home.path().join("user-agent").join("session.jsonl"))
+                .expect("read user-agent/session.jsonl after cancel");
+        assert_eq!(
+            jsonl_after_cancel, fixture.jsonl_before_migrate,
+            "cancel_drain must NOT write stale fenced prompts to user-agent/session.jsonl"
+        );
+        assert_eq!(
+            fixture.model.requests().len(),
+            1,
+            "cancel_drain must NOT submit stale fenced prompts to the model"
+        );
+
+        let valid_resp = fixture
+            .client
+            .call(
+                "user_agent.prompt",
+                json!({
+                    "prompt": "p10-valid-epoch2-after-cancel",
+                    "expected_epoch": 2,
+                    "wait": true,
+                }),
+            )
+            .await
+            .expect("valid epoch-2 prompt after cancel");
+        assert_eq!(valid_resp["epoch"], json!(2));
+        assert_eq!(fixture.model.requests().len(), 2);
+
+        drop(fixture.client);
+        fixture
+            .running
+            .shutdown()
+            .await
+            .expect("shutdown cancel daemon");
+    }
+
+    // --- Subcase B: Clean shutdown + restart/rebind (stale-only) MUST match cancel parity ---
+    {
+        let home = TempDir::new().expect("restart home tempdir");
+        let fixture = setup_drained_user_agent_fixture(
+            home.path(),
+            "p10-restart-stale-normal",
+            "p10-restart-stale-steer",
+            None,
+        )
+        .await;
+
+        let mig = fixture
+            .client
+            .call(
+                "user_agent.migrate",
+                json!({ "expected_epoch": 1, "server_id": "home-b" }),
+            )
+            .await
+            .expect("user_agent.migrate -> epoch 2");
+        assert_eq!(mig["user_agent"]["epoch"], json!(2));
+
+        let jsonl_before = fixture.jsonl_before_migrate.clone();
+        drop(fixture.client);
+        fixture
+            .running
+            .shutdown()
+            .await
+            .expect("clean shutdown daemon #1");
+
+        assert!(
+            home.path().join(DRAIN_REVIVE_FILENAME).exists(),
+            "drain_revive.json must remain persisted across clean shutdown"
+        );
+
+        // Rebind on the same isolated home with a fresh synthetic model client.
+        let model2 = Arc::new(GatedModelClient::new(None));
+        let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2.clone());
+        let running2 = DaemonServer::bind(cfg2)
+            .await
+            .expect("bind daemon #2")
+            .spawn();
+        let client2 = RpcClient::connect_unix(running2.socket_path())
+            .await
+            .expect("connect daemon #2");
+
+        wait_for_condition(Duration::from_secs(10), || {
+            let c = &client2;
+            async move {
+                c.call("daemon.info", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v["active_turns"].as_u64())
+                    == Some(0)
+            }
+        })
+        .await;
+
+        assert!(
+            !home.path().join(DRAIN_REVIVE_FILENAME).exists(),
+            "drain_revive.json must be unlinked after boot revive"
+        );
+
+        let jsonl_after_restart =
+            std::fs::read_to_string(home.path().join("user-agent").join("session.jsonl"))
+                .expect("read user-agent/session.jsonl after restart");
+        assert_eq!(
+            jsonl_after_restart, jsonl_before,
+            "restart revival MUST NOT write stale fenced prompts to user-agent/session.jsonl"
+        );
+        assert!(
+            model2.requests().is_empty(),
+            "restart revival MUST NOT call the model for stale-only fenced prompts, got {} request(s)",
+            model2.requests().len()
+        );
+
+        // Valid epoch-2 prompt after revival must succeed cleanly.
+        let valid_resp = client2
+            .call(
+                "user_agent.prompt",
+                json!({
+                    "prompt": "p10-valid-epoch2-after-restart",
+                    "expected_epoch": 2,
+                    "wait": true,
+                }),
+            )
+            .await
+            .expect("valid epoch-2 prompt after restart");
+        assert_eq!(valid_resp["epoch"], json!(2));
+        assert_eq!(valid_resp["accepted"], json!(true));
+
+        let reqs = model2.requests();
+        assert_eq!(
+            reqs.len(),
+            1,
+            "only the fresh epoch-2 prompt may call the model"
+        );
+        let req_text = GatedModelClient::request_text(&reqs[0]);
+        assert!(req_text.contains("p10-valid-epoch2-after-restart"));
+        assert!(!req_text.contains("p10-restart-stale-normal"));
+        assert!(!req_text.contains("p10-restart-stale-steer"));
+
+        drop(client2);
+        running2.shutdown().await.expect("shutdown daemon #2");
+    }
+}
+
+#[tokio::test]
+async fn p10_drain_restart_mixed_stale_fenced_and_unfenced_prompts_drops_only_stale() {
+    let home = TempDir::new().expect("mixed home tempdir");
+    let fixture = setup_drained_user_agent_fixture(
+        home.path(),
+        "p10-mixed-stale-normal",
+        "p10-mixed-stale-steer",
+        Some("p10-mixed-unfenced-followup"),
+    )
+    .await;
+
+    let mig = fixture
+        .client
+        .call(
+            "user_agent.migrate",
+            json!({ "expected_epoch": 1, "server_id": "home-b" }),
+        )
+        .await
+        .expect("user_agent.migrate -> epoch 2");
+    assert_eq!(mig["user_agent"]["epoch"], json!(2));
+
+    drop(fixture.client);
+    fixture
+        .running
+        .shutdown()
+        .await
+        .expect("shutdown daemon #1");
+
+    let model2 = Arc::new(GatedModelClient::new(None));
+    let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2.clone());
+    let running2 = DaemonServer::bind(cfg2)
+        .await
+        .expect("bind daemon #2")
+        .spawn();
+    let client2 = RpcClient::connect_unix(running2.socket_path())
+        .await
+        .expect("connect daemon #2");
+
+    wait_for_condition(Duration::from_secs(15), || {
+        let m = model2.clone();
+        let c = &client2;
+        async move {
+            !m.requests().is_empty()
+                && c.call("daemon.info", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v["active_turns"].as_u64())
+                    == Some(0)
+        }
+    })
+    .await;
+
+    let jsonl = std::fs::read_to_string(home.path().join("user-agent").join("session.jsonl"))
+        .expect("read user-agent/session.jsonl");
+    assert!(
+        jsonl.contains("p10-mixed-unfenced-followup"),
+        "unfenced follow-up prompt must be committed on restart"
+    );
+    assert!(
+        !jsonl.contains("p10-mixed-stale-normal"),
+        "stale fenced normal prompt must NOT be committed on restart"
+    );
+    assert!(
+        !jsonl.contains("p10-mixed-stale-steer"),
+        "stale fenced steer prompt must NOT be committed on restart"
+    );
+
+    let reqs = model2.requests();
+    assert_eq!(
+        reqs.len(),
+        1,
+        "exactly one revived turn for the unfenced prompt"
+    );
+    let req_text = GatedModelClient::request_text(&reqs[0]);
+    assert!(req_text.contains("p10-mixed-unfenced-followup"));
+    assert!(!req_text.contains("p10-mixed-stale-normal"));
+    assert!(!req_text.contains("p10-mixed-stale-steer"));
+
+    drop(client2);
+    running2.shutdown().await.expect("shutdown daemon #2");
+}
+
+#[tokio::test]
+async fn p10_drain_restart_same_epoch_fenced_prompts_revive_and_run_cleanly() {
+    let home = TempDir::new().expect("same-epoch home tempdir");
+    let fixture = setup_drained_user_agent_fixture(
+        home.path(),
+        "p10-same-epoch-normal",
+        "p10-same-epoch-steer",
+        None,
+    )
+    .await;
+
+    // NO migration: epoch remains 1 across clean shutdown and restart.
+    drop(fixture.client);
+    fixture
+        .running
+        .shutdown()
+        .await
+        .expect("shutdown daemon #1");
+
+    let model2 = Arc::new(GatedModelClient::new(None));
+    let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2.clone());
+    let running2 = DaemonServer::bind(cfg2)
+        .await
+        .expect("bind daemon #2")
+        .spawn();
+    let client2 = RpcClient::connect_unix(running2.socket_path())
+        .await
+        .expect("connect daemon #2");
+
+    wait_for_condition(Duration::from_secs(15), || {
+        let m = model2.clone();
+        let c = &client2;
+        async move {
+            !m.requests().is_empty()
+                && c.call("daemon.info", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v["active_turns"].as_u64())
+                    == Some(0)
+        }
+    })
+    .await;
+
+    let jsonl = std::fs::read_to_string(home.path().join("user-agent").join("session.jsonl"))
+        .expect("read user-agent/session.jsonl");
+    assert!(
+        jsonl.contains("p10-same-epoch-normal"),
+        "same-epoch fenced normal prompt must be preserved and committed"
+    );
+    assert!(
+        jsonl.contains("p10-same-epoch-steer"),
+        "same-epoch fenced steer prompt must be preserved and committed"
+    );
+
+    let all_req_text: String = model2
+        .requests()
+        .iter()
+        .map(GatedModelClient::request_text)
+        .collect::<Vec<_>>()
+        .join("\n---\n");
+    assert!(all_req_text.contains("p10-same-epoch-normal"));
+    assert!(all_req_text.contains("p10-same-epoch-steer"));
+
+    drop(client2);
+    running2.shutdown().await.expect("shutdown daemon #2");
+}
+
+#[tokio::test]
+async fn p10_drain_restart_cas_recovery_and_mismatched_session_fail_closed_on_stale_epoch() {
+    let home = TempDir::new().expect("cas home tempdir");
+    let repo = TempDir::new().expect("cas repo tempdir");
+    init_git_repo(repo.path());
+
+    // 1. Seed user-agent at epoch 1, migrate to epoch 2, also create a solo session, then shutdown.
+    let model1 = Arc::new(GatedModelClient::new(None));
+    let cfg1 = DaemonConfig::for_home_dir(home.path()).with_model(model1.clone());
+    let running1 = DaemonServer::bind(cfg1)
+        .await
+        .expect("bind daemon #1")
+        .spawn();
+    let client1 = RpcClient::connect_unix(running1.socket_path())
+        .await
+        .expect("connect daemon #1");
+
+    let ua_init = client1
+        .call("user_agent.init", json!({ "server_id": "home-a" }))
+        .await
+        .expect("user_agent.init");
+    let ua_sid = ua_init["user_agent"]["session_id"]
+        .as_str()
+        .expect("ua session_id")
+        .to_owned();
+
+    client1
+        .call(
+            "user_agent.prompt",
+            json!({
+                "prompt": "p10-cas-seed-turn",
+                "expected_epoch": 1,
+                "wait": true,
+            }),
+        )
+        .await
+        .expect("seed user_agent.prompt");
+
+    let mig = client1
+        .call(
+            "user_agent.migrate",
+            json!({ "expected_epoch": 1, "server_id": "home-b" }),
+        )
+        .await
+        .expect("user_agent.migrate -> epoch 2");
+    assert_eq!(mig["user_agent"]["epoch"], json!(2));
+
+    let solo_sid = client1
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo.path().to_string_lossy(),
+                "title": "p10-non-ua-solo",
+            }),
+        )
+        .await
+        .expect("session.create")["session_id"]
+        .as_str()
+        .expect("solo session_id")
+        .to_owned();
+    client1
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": solo_sid,
+                "text": "p10-solo-seed",
+                "wait": true,
+            }),
+        )
+        .await
+        .expect("seed solo prompt");
+
+    drop(client1);
+    running1.shutdown().await.expect("shutdown daemon #1");
+
+    // 2. Simulate crash-after-fsync: pre-commit an idempotent UserMessage entry at the head of
+    //    `user-agent/session.jsonl` whose revive work item carries stale `expected_epoch: Some(1)`,
+    //    AND include a non-UA solo entry carrying `expected_epoch: Some(2)` (session mismatch).
+    let ua_jsonl_path = home.path().join("user-agent").join("session.jsonl");
+    let raw_ua_jsonl = std::fs::read_to_string(&ua_jsonl_path).expect("read ua session.jsonl");
+    let tree = SessionTree::from_jsonl(&raw_ua_jsonl).expect("parse ua session tree");
+    let prev_head = tree.head_id().cloned().expect("ua head id");
+
+    let precommitted_key = format!("revive:99:{ua_sid}:prompt:0");
+    let precommitted_id = EntryId::from("ent-p10-precommitted-stale");
+    let precommitted_entry = SessionEntry {
+        id: precommitted_id.clone(),
+        parent_id: Some(prev_head),
+        ts_ms: 1_700_000_000_000,
+        kind: EntryKind::UserMessage {
+            text: "p10-precommitted-stale-epoch1-prompt".to_owned(),
+            mode: PromptMode::Steer,
+        },
+        idempotency_key: Some(precommitted_key.clone()),
+    };
+    let mut updated_ua_jsonl = raw_ua_jsonl;
+    if !updated_ua_jsonl.ends_with('\n') {
+        updated_ua_jsonl.push('\n');
+    }
+    updated_ua_jsonl.push_str(
+        &serde_json::to_string(&precommitted_entry).expect("serialize precommitted entry"),
+    );
+    updated_ua_jsonl.push('\n');
+    std::fs::write(&ua_jsonl_path, &updated_ua_jsonl).expect("write precommitted ua jsonl");
+
+    let manifest = DrainReviveManifest {
+        version: 2,
+        created_at_ms: 1_700_000_000_001,
+        entries: vec![
+            DrainReviveEntry {
+                session_id: SessionId::from(ua_sid.clone()),
+                swarm_id: None,
+                member: None,
+                member_state: None,
+                scope_id: None,
+                mesh_replicated: false,
+                queued_prompts: vec!["p10-precommitted-stale-epoch1-prompt".to_owned()],
+                pending_work: vec![
+                    DrainReviveWork::RunExistingHead {
+                        expected_head_id: Some(precommitted_id.clone()),
+                        revive_op_id: format!("revive:99:{ua_sid}:head:0"),
+                    },
+                    DrainReviveWork::Prompt {
+                        revive_op_id: precommitted_key,
+                        text: "p10-precommitted-stale-epoch1-prompt".to_owned(),
+                        mode: PromptMode::Steer,
+                        expected_epoch: Some(1),
+                    },
+                ],
+            },
+            DrainReviveEntry {
+                session_id: SessionId::from(solo_sid.clone()),
+                swarm_id: None,
+                member: None,
+                member_state: None,
+                scope_id: None,
+                mesh_replicated: false,
+                queued_prompts: vec!["p10-fenced-on-non-ua-session".to_owned()],
+                pending_work: vec![DrainReviveWork::Prompt {
+                    revive_op_id: format!("revive:99:{solo_sid}:prompt:0"),
+                    text: "p10-fenced-on-non-ua-session".to_owned(),
+                    mode: PromptMode::Normal,
+                    expected_epoch: Some(2),
+                }],
+            },
+        ],
+    };
+    std::fs::write(
+        home.path().join(DRAIN_REVIVE_FILENAME),
+        serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
+    )
+    .expect("write drain_revive.json");
+
+    // 3. Restart daemon #2 and prove ZERO model calls and ZERO commits for both stale CAS and
+    //    mismatched non-UA fenced prompt.
+    let model2 = Arc::new(GatedModelClient::new(None));
+    let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2.clone());
+    let running2 = DaemonServer::bind(cfg2)
+        .await
+        .expect("bind daemon #2")
+        .spawn();
+    let client2 = RpcClient::connect_unix(running2.socket_path())
+        .await
+        .expect("connect daemon #2");
+
+    wait_for_condition(Duration::from_secs(10), || {
+        let c = &client2;
+        async move {
+            c.call("daemon.info", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["active_turns"].as_u64())
+                == Some(0)
+        }
+    })
+    .await;
+
+    assert!(
+        !home.path().join(DRAIN_REVIVE_FILENAME).exists(),
+        "drain_revive.json must be unlinked after boot revive"
+    );
+    assert!(
+        model2.requests().is_empty(),
+        "stale pre-committed CAS entry and non-UA fenced prompt MUST NOT trigger any model call, got {} request(s)",
+        model2.requests().len()
+    );
+    let ua_jsonl_after = std::fs::read_to_string(&ua_jsonl_path).expect("read ua jsonl after");
+    assert_eq!(
+        ua_jsonl_after, updated_ua_jsonl,
+        "stale CAS recovery must NOT append any entry to user-agent/session.jsonl"
+    );
+
+    // Verify solo session did NOT commit the fenced prompt.
+    let solo_tree = client2
+        .call("session.tree", json!({ "session_id": solo_sid }))
+        .await
+        .expect("session.tree solo");
+    assert!(
+        !solo_tree
+            .to_string()
+            .contains("p10-fenced-on-non-ua-session"),
+        "non-UA session must fail closed on fenced prompt, got {solo_tree}"
+    );
+
+    // Fresh valid epoch-2 prompt after CAS skip succeeds cleanly.
+    let valid_resp = client2
+        .call(
+            "user_agent.prompt",
+            json!({
+                "prompt": "p10-valid-epoch2-after-cas-skip",
+                "expected_epoch": 2,
+                "wait": true,
+            }),
+        )
+        .await
+        .expect("valid epoch-2 prompt after CAS skip");
+    assert_eq!(valid_resp["epoch"], json!(2));
+    assert_eq!(model2.requests().len(), 1);
+
+    drop(client2);
+    running2.shutdown().await.expect("shutdown daemon #2");
+}
+
+#[derive(Default)]
+struct P10Rng(std::sync::atomic::AtomicU64);
+
+impl epsilon_core::RngSource for P10Rng {
+    fn next_u64(&self) -> u64 {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+async fn p10_boot(config: DaemonConfig) -> (RunningDaemon, RpcClient) {
+    let running = DaemonServer::bind(config)
+        .await
+        .expect("bind isolated daemon")
+        .spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .unwrap();
+    (running, client)
+}
+
+async fn p10_wait_for_idle(client: &RpcClient) {
+    // Binding applies the manifest and claims the driver slot before returning.
+    wait_for_condition(Duration::from_secs(10), || async {
+        client.call("daemon.info", json!({})).await.unwrap()["active_turns"] == 0
+    })
+    .await;
+}
+
+async fn p10_interrupt_revived_head(legacy: bool) {
+    let home = TempDir::new().unwrap();
+    let path = home.path().join(DRAIN_REVIVE_FILENAME);
+    let read_manifest =
+        || serde_json::from_slice::<DrainReviveManifest>(&std::fs::read(&path).unwrap()).unwrap();
+    let jsonl = home.path().join("user-agent/session.jsonl");
+    // Replay a single deterministic source of IDs across the three daemon boots.
+    let ids = Arc::new(P10Rng::default());
+    let config = || DaemonConfig::for_home_dir(home.path()).with_rng(ids.clone());
+    let (running, client) =
+        p10_boot(config().with_model(Arc::new(GatedModelClient::new(None)))).await;
+    let init = client
+        .call("user_agent.init", json!({"server_id": "home-a"}))
+        .await
+        .unwrap();
+    let sid = init["user_agent"]["session_id"].as_str().unwrap();
+    let legacy_key = format!("revive:1:{sid}:prompt:1");
+
+    // Hold phase 2 on an idle daemon to queue two unfenced prompts in the first
+    // phase-3 manifest, with the second prompt at index 1 and no extra head.
+    let state = running.state();
+    let controller = state.drain_controller();
+    let (entered, release) = controller.arm_phase2_hold();
+    let wait = entered.notified();
+    tokio::pin!(wait);
+    wait.as_mut().enable();
+    let queue = async {
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap();
+        for prompt in ["p10-first", "p10-pending-head"] {
+            client
+                .call(
+                    "user_agent.prompt",
+                    json!({"prompt": prompt, "wait": false}),
+                )
+                .await
+                .unwrap();
+        }
+        release.notify_one();
+    };
+    let (drain, ()) = tokio::join!(
+        controller.start_or_attach(
+            Arc::clone(&state),
+            epsilon_proto::DrainPolicy::EvictStuckThenInterruptActive,
+            0,
+            false
+        ),
+        queue,
+    );
+    assert_eq!(drain.unwrap().drain_id, 1);
+    drop(state);
+    drop(client);
+    running.shutdown().await.unwrap();
+
+    let mut first = read_manifest();
+    let [
+        DrainReviveWork::Prompt { .. },
+        DrainReviveWork::Prompt {
+            revive_op_id,
+            expected_epoch: None,
+            ..
+        },
+    ] = first.entries[0].pending_work.as_mut_slice()
+    else {
+        panic!("expected two queued prompts")
+    };
+    if legacy {
+        *revive_op_id = legacy_key.clone();
+        std::fs::write(&path, serde_json::to_vec(&first).unwrap()).unwrap();
+    }
+
+    // Crash boundary of interest: the pending head is already fsynced, but
+    // its model turn has not started a tool or committed a response.
+    let model = Arc::new(GatedModelClient::new(Some("p10-pending-head")));
+    let streaming = model.entered_notify.notified();
+    tokio::pin!(streaming);
+    streaming.as_mut().enable();
+    let (running, client) = p10_boot(config().with_model(model.clone())).await;
+    tokio::time::timeout(Duration::from_secs(10), streaming)
+        .await
+        .unwrap();
+    let tree = SessionTree::from_jsonl(&std::fs::read_to_string(&jsonl).unwrap()).unwrap();
+    let head = tree.get(tree.head_id().unwrap()).unwrap();
+    let head_key = head.idempotency_key.as_ref().unwrap();
+    client
+        .call(
+            "user_agent.prompt",
+            json!({
+                "prompt": "p10-new-stale", "expected_epoch": 1, "mode": "normal", "wait": false,
+            }),
+        )
+        .await
+        .unwrap();
+    let drain = client
+        .call(
+            "daemon.drain",
+            json!({
+                "policy": "evict_stuck_then_interrupt_active", "timeout_ms": 0,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drain["drained"], true);
+    assert_eq!(drain["drain_id"], 1);
+    let migrated = client
+        .call(
+            "user_agent.migrate",
+            json!({
+                "expected_epoch": 1, "server_id": "home-b",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(migrated["user_agent"]["epoch"], 2);
+    drop(client);
+    running.shutdown().await.unwrap();
+
+    let mut second = read_manifest();
+    let [
+        DrainReviveWork::RunExistingHead {
+            expected_head_id: Some(expected),
+            ..
+        },
+        DrainReviveWork::Prompt {
+            revive_op_id,
+            expected_epoch: Some(1),
+            ..
+        },
+    ] = second.entries[0].pending_work.as_mut_slice()
+    else {
+        panic!("expected interrupted head followed by queued prompt")
+    };
+    assert_eq!(expected, &head.id);
+    if legacy {
+        // Old daemons reused the same op ID at index 1 after every restart.
+        assert_eq!(head_key, &legacy_key);
+        *revive_op_id = legacy_key;
+        std::fs::write(&path, serde_json::to_vec(&second).unwrap()).unwrap();
+    } else {
+        assert_ne!(
+            revive_op_id, head_key,
+            "new work reused a prior boot's op ID"
+        );
+    }
+
+    let model = Arc::new(GatedModelClient::new(None));
+    let (running, client) = p10_boot(config().with_model(model.clone())).await;
+    p10_wait_for_idle(&client).await;
+    assert!(!path.exists());
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1, "lost or duplicated pending head");
+    let request = GatedModelClient::request_text(&requests[0]);
+    assert!(request.contains("p10-pending-head"));
+    assert!(!request.contains("p10-new-stale"));
+    let after = std::fs::read_to_string(&jsonl).unwrap();
+    assert!(!after.contains("p10-new-stale"));
+    assert_eq!(after.matches("p10-pending-head").count(), 1);
+    let resumed = SessionTree::from_jsonl(&after).unwrap();
+    let answer = resumed.get(resumed.head_id().unwrap()).unwrap();
+    assert_eq!(answer.parent_id.as_ref(), Some(&head.id));
+    assert!(matches!(answer.kind, EntryKind::AssistantTurn { .. }));
+    drop(client);
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn p10_phase3_prompt_ids_do_not_repeat_across_restarts() {
+    p10_interrupt_revived_head(false).await;
+}
+
+#[tokio::test]
+async fn p10_legacy_prompt_collision_keeps_unrelated_interrupted_head() {
+    p10_interrupt_revived_head(true).await;
+}
+
+async fn p10_misdirected_user_agent_log(shadow: bool) {
+    let home = TempDir::new().unwrap();
+    let fixture = setup_drained_user_agent_fixture(
+        home.path(),
+        "p10-wrong-target-normal",
+        "p10-wrong-target-steer",
+        None,
+    )
+    .await;
+    drop(fixture.client);
+    fixture.running.shutdown().await.unwrap();
+
+    let path = home.path().join("user-agent/session.jsonl");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let target = if shadow {
+        // Keep the correct ID and role, but put a copy in the earlier solo search path.
+        let directory = home.path().join("sessions/shadow");
+        std::fs::create_dir_all(&directory).unwrap();
+        let shadow_path = directory.join(format!("{}.jsonl", fixture.ua_session_id));
+        std::fs::write(&shadow_path, &original).unwrap();
+        shadow_path
+    } else {
+        // The metadata and manifest both name A. Only the valid JSONL root names B.
+        let other = original.replace(&fixture.ua_session_id, "ua-sess-other");
+        let tree = SessionTree::from_jsonl(&other).unwrap();
+        assert_eq!(
+            tree.root_meta().unwrap().session_id.as_str(),
+            "ua-sess-other"
+        );
+        std::fs::write(&path, other).unwrap();
+        path.clone()
+    };
+    let before = std::fs::read(&target).unwrap();
+    let model = Arc::new(GatedModelClient::new(None));
+    let (running, client) =
+        p10_boot(DaemonConfig::for_home_dir(home.path()).with_model(model.clone())).await;
+    p10_wait_for_idle(&client).await;
+    assert!(!home.path().join(DRAIN_REVIVE_FILENAME).exists());
+    assert!(
+        model.requests().is_empty(),
+        "fenced prompt reached the wrong session"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+    if shadow {
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+    drop(client);
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn p10_fenced_revival_rejects_foreign_jsonl_at_user_agent_path() {
+    p10_misdirected_user_agent_log(false).await;
+}
+
+#[tokio::test]
+async fn p10_fenced_revival_rejects_solo_shadow_of_user_agent_log() {
+    p10_misdirected_user_agent_log(true).await;
 }
