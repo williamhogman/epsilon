@@ -534,18 +534,49 @@ pub(super) async fn run_swarm_command(
             } else {
                 print!("{}", format_swarm_wait_result(&result));
             }
-            if result.timed_out {
-                let message = format!(
-                    "timed out waiting for swarm '{}' after {}ms",
-                    result.swarm_id, resolved_timeout_ms
-                );
-                return Err(if json_out {
-                    CliError::ReportedJson(message)
-                } else {
-                    CliError::Usage(message)
-                });
-            }
+            validate_swarm_wait_exit(&result, any, resolved_timeout_ms, json_out)?;
         }
+    }
+    Ok(())
+}
+
+fn validate_swarm_wait_exit(
+    result: &SwarmWaitResult,
+    any: bool,
+    resolved_timeout_ms: u64,
+    json_out: bool,
+) -> CliResult<()> {
+    let report_err = |message: String| {
+        if json_out {
+            CliError::ReportedJson(message)
+        } else {
+            CliError::Usage(message)
+        }
+    };
+    if result.timed_out {
+        return Err(report_err(format!(
+            "timed out waiting for swarm '{}' after {}ms",
+            result.swarm_id, resolved_timeout_ms
+        )));
+    }
+    let killed_non_ephemeral: Vec<&str> = result
+        .members
+        .iter()
+        .filter(|m| m.state == MemberState::Killed && !m.ephemeral)
+        .map(|m| m.name.as_str())
+        .collect();
+    let has_clean_settlement = result.members.iter().any(|m| {
+        matches!(m.state, MemberState::Waiting | MemberState::Stopped)
+            || (m.state == MemberState::Killed && m.ephemeral)
+    });
+    if (!killed_non_ephemeral.is_empty() && !any)
+        || (any && !killed_non_ephemeral.is_empty() && !has_clean_settlement)
+    {
+        return Err(report_err(format!(
+            "watched swarm member(s) killed in swarm '{}': {}",
+            result.swarm_id,
+            killed_non_ephemeral.join(", ")
+        )));
     }
     Ok(())
 }
@@ -1893,6 +1924,7 @@ mod tests {
 
     use clap::Parser;
 
+    use super::*;
     use crate::commands::{Cli, Commands, ProjectArgs, ProjectCommands};
 
     #[test]
@@ -1948,5 +1980,162 @@ mod tests {
             }
             other => panic!("unexpected parse: {other:?}"),
         }
+    }
+
+    #[test]
+    fn swarm_wait_exit_code_fails_on_non_ephemeral_kill_and_allows_ephemeral_auto_retire() {
+        let mk = |name: &str, state: MemberState, ephemeral: bool| SwarmWaitMemberStatus {
+            name: name.to_owned(),
+            session_id: SessionId::from(format!("sess-{name}")),
+            state,
+            branch: None,
+            ephemeral,
+            faulted: false,
+            error: None,
+            last_settled: None,
+        };
+
+        // 1. Non-ephemeral killed -> Err (non-zero CLI exit).
+        let killed_non_eph = SwarmWaitResult {
+            swarm_id: SwarmId::from("sw-1"),
+            settled: true,
+            timed_out: false,
+            any_faulted: false,
+            members: vec![mk("w1", MemberState::Killed, false)],
+        };
+        let err = validate_swarm_wait_exit(&killed_non_eph, false, 5_000, false)
+            .expect_err("non-ephemeral killed member must exit non-zero");
+        assert!(matches!(err, CliError::Usage(_)));
+        assert!(err.to_string().contains("watched swarm member(s) killed"));
+        assert!(err.to_string().contains("w1"));
+        let err_json = validate_swarm_wait_exit(&killed_non_eph, false, 5_000, true)
+            .expect_err("non-ephemeral killed member in JSON mode must exit non-zero");
+        assert!(matches!(err_json, CliError::ReportedJson(_)));
+        assert!(
+            err_json
+                .to_string()
+                .contains("watched swarm member(s) killed")
+        );
+
+        // 2. Ephemeral auto-retired -> Ok (exit 0).
+        let killed_eph = SwarmWaitResult {
+            swarm_id: SwarmId::from("sw-1"),
+            settled: true,
+            timed_out: false,
+            any_faulted: false,
+            members: vec![mk("w-eph", MemberState::Killed, true)],
+        };
+        validate_swarm_wait_exit(&killed_eph, false, 5_000, false)
+            .expect("ephemeral auto-retire must exit 0");
+
+        // 3. `--any` with one clean Waiting + one non-ephemeral Killed -> Ok (exit 0).
+        let any_with_clean = SwarmWaitResult {
+            swarm_id: SwarmId::from("sw-1"),
+            settled: true,
+            timed_out: false,
+            any_faulted: false,
+            members: vec![
+                mk("w1", MemberState::Killed, false),
+                mk("w2", MemberState::Waiting, false),
+            ],
+        };
+        validate_swarm_wait_exit(&any_with_clean, true, 5_000, false)
+            .expect("--any with clean Waiting settlement must exit 0");
+        validate_swarm_wait_exit(&any_with_clean, false, 5_000, false)
+            .expect_err("non-any with killed non-ephemeral member must exit non-zero");
+
+        // 4. `--any` with one non-ephemeral Killed + one Working -> Err (non-zero).
+        let any_only_killed = SwarmWaitResult {
+            swarm_id: SwarmId::from("sw-1"),
+            settled: true,
+            timed_out: false,
+            any_faulted: false,
+            members: vec![
+                mk("w1", MemberState::Killed, false),
+                mk("w2", MemberState::Working, false),
+            ],
+        };
+        validate_swarm_wait_exit(&any_only_killed, true, 5_000, false)
+            .expect_err("--any settled solely by non-ephemeral kill must exit non-zero");
+    }
+
+    #[tokio::test]
+    async fn run_swarm_command_wait_returns_error_when_non_ephemeral_member_is_killed() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "t@e.local"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["commit", "--allow-empty", "-q", "-m", "init"]);
+
+        let daemon = epsilon_daemon::DaemonServer::bind(
+            epsilon_daemon::DaemonConfig::for_home_dir(tmp.path().join("home")),
+        )
+        .await
+        .expect("bind")
+        .spawn();
+        let client = RpcClient::connect_unix(daemon.socket_path())
+            .await
+            .expect("connect");
+
+        let created = client
+            .call(
+                "swarm.create",
+                json!({
+                    "title": "cli-wait-kill-exit",
+                    "base_repo_path": repo_dir.to_string_lossy(),
+                }),
+            )
+            .await
+            .expect("swarm.create");
+        let swarm_id = created["roster"]["swarm_id"].as_str().unwrap().to_owned();
+        client
+            .call(
+                "swarm.add",
+                json!({
+                    "swarm_id": swarm_id,
+                    "name": "w1",
+                    "workspace_mode": "inherit",
+                    "brief": "",
+                    "start": false,
+                }),
+            )
+            .await
+            .expect("swarm.add");
+        client
+            .call(
+                "swarm.kill",
+                json!({ "swarm_id": swarm_id, "member": "w1" }),
+            )
+            .await
+            .expect("swarm.kill");
+
+        let err = run_swarm_command(
+            &client,
+            false,
+            SwarmArgs {
+                json: true,
+                command: SwarmCommands::Wait {
+                    swarm: Some(swarm_id),
+                    members: vec!["w1".to_owned()],
+                    timeout_ms: Some(5_000),
+                    any: false,
+                },
+            },
+        )
+        .await
+        .expect_err("SwarmCommands::Wait must fail when non-ephemeral w1 was killed");
+        assert!(err.to_string().contains("watched swarm member(s) killed"));
+
+        daemon.shutdown().await.expect("shutdown");
     }
 }

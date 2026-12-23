@@ -132,7 +132,7 @@ pub struct ArmedBarrierRecord {
     pub status: BarrierStatus,
 }
 
-use rpc_session::{build_summary_from_agent, collect_tree_entries};
+use rpc_session::{build_session_catchup_snapshot, build_summary_from_agent};
 
 /// Default Gemini model for new sessions when unspecified (`[D37]`).
 pub const DEFAULT_MODEL_NAME: &str = "gemini-4-neon";
@@ -429,6 +429,7 @@ pub struct DaemonState {
     scheduler: AsyncMutex<Scheduler>,
     tasks: StdMutex<BTreeMap<TaskId, TaskInfo>>,
     claimed_external_kills: StdMutex<BTreeSet<TaskId>>,
+    suppressed_task_wakeups: StdMutex<BTreeSet<TaskId>>,
     draining: AtomicBool,
     drain_notify: Arc<Notify>,
     /// Single-flight graceful drain controller (`#7 §4.1`, `F2-C7`), awaited by `SIGTERM`.
@@ -777,6 +778,7 @@ impl DaemonState {
             scheduler: AsyncMutex::new(scheduler),
             tasks: StdMutex::new(BTreeMap::new()),
             claimed_external_kills: StdMutex::new(BTreeSet::new()),
+            suppressed_task_wakeups: StdMutex::new(BTreeSet::new()),
             draining: AtomicBool::new(false),
             drain_notify: Arc::new(Notify::new()),
             drain: Arc::new(DrainController::new()),
@@ -2245,7 +2247,7 @@ impl DaemonState {
                     if self.is_session_killed(coordinator_session_id) {
                         continue;
                     }
-                    let _wakeup = self.begin_session_wakeup(coordinator_session_id);
+                    let wakeup = self.begin_session_wakeup(coordinator_session_id);
                     // Transition coordinator back to Working if swarm is loaded.
                     let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
                     if let Some(swarm_arc) = swarm_opt {
@@ -2273,13 +2275,14 @@ impl DaemonState {
                             ),
                             metadata,
                         };
-                        self.enqueue_session_work(
+                        self.enqueue_session_work_with_wakeup(
                             record,
                             PendingSessionWork::Notice {
                                 notice,
                                 done_tx: None,
                             },
                             false,
+                            Some(wakeup),
                         );
                     }
                 }
@@ -2310,8 +2313,25 @@ impl DaemonState {
 
     /// Route a completed background `bash` task to its owning session reactively (`PR-03`).
     pub async fn handle_task_exited(self: &Arc<Self>, task: TaskInfo) {
+        self.handle_task_exited_with_wakeup(task, None).await;
+    }
+
+    /// Route a completed background `bash` task to its owning session reactively (`PR-03`),
+    /// atomically handing off an optional [`WakeupGuard`] into `enqueue_session_work_with_wakeup`
+    /// and suppressing obsoleted `swarm wait` wakeups while still publishing honest `TaskExited`.
+    pub(crate) async fn handle_task_exited_with_wakeup(
+        self: &Arc<Self>,
+        task: TaskInfo,
+        wakeup_guard: Option<WakeupGuard>,
+    ) {
         self.record_task(task.clone());
-        if self.is_session_killed(&task.session_id) {
+        let suppressed = self
+            .suppressed_task_wakeups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&task.id);
+        if suppressed || self.is_session_killed(&task.session_id) {
+            drop(wakeup_guard);
             self.events.publish(
                 EventScope::Session(task.session_id.clone()),
                 DaemonEvent::TaskExited { task },
@@ -2319,13 +2339,15 @@ impl DaemonState {
         } else {
             match self.ensure_session_loaded(&task.session_id).await {
                 Ok(record) => {
-                    self.enqueue_session_work(
+                    self.enqueue_session_work_with_wakeup(
                         record,
                         PendingSessionWork::TaskCompleted(task),
                         false,
+                        wakeup_guard,
                     );
                 }
                 Err(_) => {
+                    drop(wakeup_guard);
                     self.events.publish(
                         EventScope::Session(task.session_id.clone()),
                         DaemonEvent::TaskExited { task },
@@ -2403,43 +2425,30 @@ impl DaemonState {
                         // its event forwarder and read the exact post-snapshot `latest_seq`.
                         self.flush_session_events(&record).await;
                         let summary = build_summary_from_agent(&agent);
-                        let entries = collect_tree_entries(agent.tree());
-                        let active_branch_ids = agent
-                            .tree()
-                            .active_branch()
-                            .map(|b| b.into_iter().map(|e| e.id.clone()).collect::<Vec<_>>())
-                            .unwrap_or_default();
                         let exact_seq = self.events.latest_seq();
+                        let payload =
+                            build_session_catchup_snapshot(summary, agent.tree(), exact_seq);
                         drop(agent);
-                        (
-                            json!({
-                                "found": true,
-                                "session": summary,
-                                "entries": entries,
-                                "active_branch_ids": active_branch_ids,
-                            }),
-                            exact_seq,
-                            SnapshotDedupFilter::default(),
-                        )
+                        (payload, exact_seq, SnapshotDedupFilter::default())
                     } else {
                         let (summary, maybe_from_snap) = {
                             let snap = record
                                 .snapshot
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let summary = snap.summary.clone();
                             let from_snap = snap.tree.as_ref().map(|tree| {
-                                let all = collect_tree_entries(tree);
-                                let branch = tree
-                                    .active_branch()
-                                    .map(|b| {
-                                        b.into_iter().map(|e| e.id.clone()).collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default();
-                                (all, branch)
+                                let payload =
+                                    build_session_catchup_snapshot(summary.clone(), tree, sub_seq);
+                                // `PR-05`: populate dedup filter from the FULL tree (server-side
+                                // only) so byte-clamping never leaks duplicate live entries.
+                                let entry_ids: HashSet<EntryId> =
+                                    tree.entry_ids().iter().cloned().collect();
+                                (payload, entry_ids)
                             });
-                            (snap.summary.clone(), from_snap)
+                            (summary, from_snap)
                         };
-                        let (entries, active_branch_ids) = match maybe_from_snap {
+                        let (payload, entry_ids) = match maybe_from_snap {
                             Some(pair) => pair,
                             None => {
                                 let raw = self
@@ -2448,31 +2457,36 @@ impl DaemonState {
                                     .await
                                     .unwrap_or_default();
                                 match SessionTree::from_jsonl(&raw) {
-                                    Ok(tree) => {
-                                        let all = collect_tree_entries(&tree);
-                                        let branch = tree
-                                            .active_branch()
-                                            .map(|b| {
-                                                b.into_iter()
-                                                    .map(|e| e.id.clone())
-                                                    .collect::<Vec<_>>()
-                                            })
-                                            .unwrap_or_default();
-                                        (all, branch)
+                                    Ok(mut tree) => {
+                                        if let Some(head) = summary.head_id.as_ref() {
+                                            let _ = tree.switch_branch(head);
+                                        }
+                                        let payload =
+                                            build_session_catchup_snapshot(summary, &tree, sub_seq);
+                                        let entry_ids: HashSet<EntryId> =
+                                            tree.entry_ids().iter().cloned().collect();
+                                        (payload, entry_ids)
                                     }
-                                    Err(_) => (Vec::new(), Vec::new()),
+                                    Err(_) => (
+                                        json!({
+                                            "found": true,
+                                            "session": summary,
+                                            "meta": Value::Null,
+                                            "entries": [],
+                                            "active_branch_ids": [],
+                                            "total_entries": 0,
+                                            "returned_entries": 0,
+                                            "has_more": false,
+                                            "truncated_by_bytes": false,
+                                            "latest_seq": sub_seq,
+                                        }),
+                                        HashSet::new(),
+                                    ),
                                 }
                             }
                         };
-                        let entry_ids: HashSet<EntryId> =
-                            entries.iter().map(|e| e.id.clone()).collect();
                         (
-                            json!({
-                                "found": true,
-                                "session": summary,
-                                "entries": entries,
-                                "active_branch_ids": active_branch_ids,
-                            }),
+                            payload,
                             sub_seq,
                             SnapshotDedupFilter {
                                 entry_ids,

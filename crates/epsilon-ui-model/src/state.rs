@@ -5105,7 +5105,12 @@ impl WebUiState {
                         self.bump_transcript_version();
                         self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
                     } else {
-                        self.cache_session_open_payload(sid.clone(), &snapshot, None);
+                        self.cache_session_open_payload_inner(
+                            sid.clone(),
+                            &snapshot,
+                            None,
+                            Some(latest_seq),
+                        );
                         self.last_seq_by_scope
                             .insert(EventScope::Session(sid), latest_seq);
                     }
@@ -7452,6 +7457,16 @@ impl WebUiState {
         val: &Value,
         remote_context: Option<RemoteSessionContext>,
     ) {
+        self.cache_session_open_payload_inner(sid, val, remote_context, None);
+    }
+
+    fn cache_session_open_payload_inner(
+        &mut self,
+        sid: SessionId,
+        val: &Value,
+        remote_context: Option<RemoteSessionContext>,
+        authoritative_snapshot_seq: Option<u64>,
+    ) {
         if val.get("found").and_then(Value::as_bool) == Some(false) {
             return;
         }
@@ -7465,21 +7480,24 @@ impl WebUiState {
             .or_else(|| val.get("state"))
             .and_then(|v| serde_json::from_value::<SessionState>(v.clone()).ok())
             .unwrap_or_default();
-        let latest_seq = val
-            .get("latest_seq")
-            .or_else(|| val.get("last_seq"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let scope_seq = self.after_seq(&EventScope::Session(sid.clone()));
-        if latest_seq < scope_seq {
-            return;
-        }
-        if let Some(existing) = self.session_cache.get(&sid)
-            && (existing.latest_seq > latest_seq
-                || (existing.latest_seq == latest_seq
-                    && existing.tree_entries.len() >= entries.len()))
-        {
-            return;
+        let latest_seq = authoritative_snapshot_seq.unwrap_or_else(|| {
+            val.get("latest_seq")
+                .or_else(|| val.get("last_seq"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        });
+        if authoritative_snapshot_seq.is_none() {
+            let scope_seq = self.after_seq(&EventScope::Session(sid.clone()));
+            if latest_seq < scope_seq {
+                return;
+            }
+            if let Some(existing) = self.session_cache.get(&sid)
+                && (existing.latest_seq > latest_seq
+                    || (existing.latest_seq == latest_seq
+                        && existing.tree_entries.len() >= entries.len()))
+            {
+                return;
+            }
         }
         let total_entries = val
             .get("total_entries")
@@ -13726,5 +13744,192 @@ mod state_engine_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bounded_snapshot_catchup_preserves_pagination_and_loads_older_entries_cleanly() {
+        let sid_active = SessionId::from("sess-bounded-active");
+        let sid_cached = SessionId::from("sess-bounded-cached");
+        let make_meta = |sid: &SessionId, title: &str| SessionMeta {
+            session_id: sid.clone(),
+            project_key: "proj-test".to_owned(),
+            workspace_path: "/tmp/ws".to_owned(),
+            created_at_ms: 1000,
+            title: Some(title.to_owned()),
+            model: ModelConfig::new("gemini-2.5-pro"),
+            head_id: None,
+            swarm_id: None,
+            agent_name: None,
+            is_reflector: false,
+            direnv_mode: None,
+        };
+        let make_user = |id: &str, parent: Option<&str>, text: &str, ts: u64| SessionEntry {
+            id: EntryId::from(id),
+            parent_id: parent.map(EntryId::from),
+            ts_ms: ts,
+            kind: EntryKind::UserMessage {
+                text: text.to_owned(),
+                mode: PromptMode::Normal,
+            },
+            idempotency_key: None,
+        };
+
+        let meta_active = make_meta(&sid_active, "Active Bounded CoS");
+        let e1 = SessionEntry {
+            id: EntryId::from("e1"),
+            parent_id: None,
+            ts_ms: 1000,
+            kind: EntryKind::SessionMeta(meta_active.clone()),
+            idempotency_key: None,
+        };
+        let e2 = make_user("e2", Some("e1"), "older msg 1", 1001);
+        let e3 = make_user("e3", Some("e2"), "older msg 2", 1002);
+        let e4 = make_user("e4", Some("e3"), "recent msg 1", 1003);
+        let e5 = make_user("e5", Some("e4"), "recent msg 2", 1004);
+
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // 1. Active session receives a byte-bounded SnapshotCatchUp (only [e4, e5] out of 5).
+        let catchup_env = EventEnvelope {
+            seq: 80,
+            scope: EventScope::Session(sid_active.clone()),
+            event: DaemonEvent::SnapshotCatchUp {
+                scope: EventScope::Session(sid_active.clone()),
+                latest_seq: 80,
+                snapshot: json!({
+                    "found": true,
+                    "session": {
+                        "session_id": sid_active.as_str(),
+                        "project_key": "proj-test",
+                        "workspace_path": "/tmp/ws",
+                        "session_path": "/tmp/ws/sess.jsonl",
+                        "title": "Active Bounded CoS",
+                        "model": ModelConfig::new("gemini-2.5-pro"),
+                        "state": "idle",
+                        "head_id": "e5",
+                        "created_at_ms": 1000,
+                        "entries_count": 5
+                    },
+                    "meta": meta_active,
+                    "entries": [e4.clone(), e5.clone()],
+                    "active_branch_ids": ["e4", "e5"],
+                    "total_entries": 5,
+                    "returned_entries": 2,
+                    "has_more": true,
+                    "next_before_id": "e4",
+                    "truncated_by_bytes": true,
+                    "latest_seq": 80,
+                }),
+            },
+        };
+        assert!(state.apply_event_envelope(catchup_env));
+        assert_eq!(state.active_session_id.as_ref(), Some(&sid_active));
+        assert_eq!(
+            state.session_meta.as_ref().and_then(|m| m.title.as_deref()),
+            Some("Active Bounded CoS")
+        );
+        assert!(state.has_older_entries);
+        assert_eq!(state.oldest_entry_id, Some(EntryId::from("e4")));
+        assert_eq!(state.session_total_entries, 5);
+        assert_eq!(
+            state
+                .tree_entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["e4", "e5"]
+        );
+
+        // 2. Trigger `UiEvent::LoadOlderEntries` and verify the outgoing `session.open` cursor.
+        state.handle_ui_event(UiEvent::LoadOlderEntries, &mut transport);
+        let reqs = transport.drain_outgoing_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "session.open");
+        assert_eq!(reqs[0].params["before_entry_id"], json!("e4"));
+        assert_eq!(reqs[0].params["include_active_branch"], json!(false));
+
+        // 3. Apply older page response -> exact chronological order [e1, e2, e3, e4, e5], zero dups.
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            reqs[0].id.clone(),
+            json!({
+                "entries": [e1, e2, e3],
+                "returned_entries": 3,
+                "total_entries": 5,
+                "has_more": false,
+                "truncated_by_bytes": false,
+            }),
+        )));
+        assert!(!state.has_older_entries);
+        assert_eq!(state.oldest_entry_id, None);
+        assert_eq!(
+            state
+                .tree_entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["e1", "e2", "e3", "e4", "e5"]
+        );
+
+        // 4. Inactive (cached) session receives a bounded SnapshotCatchUp after daemon restart
+        //    (latest_seq resets downward from 200 -> 12 and window is smaller than prior cache).
+        let meta_cached = make_meta(&sid_cached, "Cached Bounded Session");
+        let c4 = make_user("c4", Some("c3"), "cached tail 1", 3003);
+        let c5 = make_user("c5", Some("c4"), "cached tail 2", 3004);
+        state.cache_session_open_payload(
+            sid_cached.clone(),
+            &json!({
+                "found": true,
+                "meta": meta_cached,
+                "entries": [
+                    make_user("c1", None, "old 1", 3000),
+                    make_user("c2", Some("c1"), "old 2", 3001),
+                    make_user("c3", Some("c2"), "old 3", 3002),
+                ],
+                "state": "idle",
+                "total_entries": 3,
+                "has_more": false,
+                "latest_seq": 200,
+            }),
+            None,
+        );
+        let inactive_catchup = EventEnvelope {
+            seq: 12,
+            scope: EventScope::Session(sid_cached.clone()),
+            event: DaemonEvent::SnapshotCatchUp {
+                scope: EventScope::Session(sid_cached.clone()),
+                latest_seq: 12,
+                snapshot: json!({
+                    "found": true,
+                    "meta": meta_cached,
+                    "entries": [c4, c5],
+                    "active_branch_ids": ["c4", "c5"],
+                    "state": "idle",
+                    "total_entries": 5,
+                    "returned_entries": 2,
+                    "has_more": true,
+                    "next_before_id": "c4",
+                    "truncated_by_bytes": true,
+                    "latest_seq": 12,
+                }),
+            },
+        };
+        assert!(state.apply_event_envelope(inactive_catchup));
+        let cached = state
+            .session_cache
+            .get(&sid_cached)
+            .expect("cached session updated by bounded SnapshotCatchUp");
+        assert_eq!(cached.latest_seq, 12);
+        assert!(cached.has_older_entries);
+        assert_eq!(cached.oldest_entry_id, Some(EntryId::from("c4")));
+        assert_eq!(cached.total_entries, 5);
+        assert_eq!(
+            cached
+                .tree_entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c4", "c5"]
+        );
     }
 }

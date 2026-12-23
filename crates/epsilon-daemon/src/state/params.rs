@@ -280,6 +280,9 @@ pub(super) struct SessionOpenParams {
     /// Defaults to `true` for full backwards compatibility with legacy CLI/TUI callers.
     #[serde(default)]
     pub(super) include_active_branch: Option<bool>,
+    /// Optional serialized response byte budget (clamped to the safe RPC frame ceiling).
+    #[serde(default)]
+    pub(super) max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]

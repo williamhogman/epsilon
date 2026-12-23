@@ -355,10 +355,10 @@ impl DaemonState {
             entry.seq,
             &wake_ups,
             &member_meta,
+            wakeup_guards,
         )
         .await
         .map_err(map_core_err)?;
-        drop(wakeup_guards);
 
         self.flush_swarm_events(&params.swarm_id).await;
         self.notify_swarm_activity(&params.swarm_id).await;
@@ -570,10 +570,10 @@ impl DaemonState {
             resolve_entry.seq,
             &wake_ups,
             &member_meta,
+            wakeup_guards,
         )
         .await
         .map_err(map_core_err)?;
-        drop(wakeup_guards);
 
         self.flush_swarm_events(&params.swarm_id).await;
         self.notify_swarm_activity(&params.swarm_id).await;
