@@ -89,6 +89,17 @@ pub const MAX_REFLECTORS_PER_SESSION_ON_ANOMALY: u32 = 3;
 /// (`[D79]`, `PR-08`; TBD, measure first).
 pub const MAX_REFLECTORS_PER_SESSION_ALWAYS: u32 = 1;
 
+/// Private on-disk companion to the public `SessionMetrics` fields. The cumulative usage
+/// absent from the transcript must be durable in the same append as its snapshot (PR-02).
+/// Older rows have only the public fields. RPC and Board readers still project SessionMetrics.
+#[derive(Serialize, Deserialize)]
+struct SessionTelemetryRow {
+    #[serde(flatten)]
+    metrics: SessionMetrics,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unpersisted_usage: Option<TokenUsage>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct SessionReflectionWatermark {
     in_flight: bool,
@@ -108,8 +119,7 @@ pub(crate) struct ReflectionSessionTracker {
     provenance: CausalProvenanceRegistry,
     subscription_cursors: BTreeMap<String, SubscriptionDeliveryCursor>,
     board_lamport_ts: u64,
-    /// Latest persisted `SessionMetrics` token totals hydrated ONCE at daemon startup from
-    /// `telemetry/sessions.jsonl` for sessions not yet loaded into a turn in this process.
+    /// Only legacy rows need a one-time comparison with the session transcript.
     hydrated_latest_usage: BTreeMap<SessionId, TokenUsage>,
     /// Cumulative unpersisted failed/retried model-attempt token usage per session (hydrated
     /// baseline delta + in-process failed/retried attempts).
@@ -362,14 +372,29 @@ impl ReflectionSessionTracker {
         self.board_lamport_ts
     }
 
-    /// Hydrate per-session latest persisted telemetry token totals ONCE at daemon startup from
-    /// `sessions.jsonl` so reloaded sessions preserve prior unpersisted failed-turn usage across
-    /// restarts without O(history) per-turn scans (`[D79]`).
-    pub(crate) fn hydrate_session_usage_baselines(&mut self, sessions: &[SessionMetrics]) {
-        for latest in deduplicate_sessions_latest(sessions) {
-            let usage = session_metrics_usage(&latest);
-            if usage != TokenUsage::default() {
-                self.hydrated_latest_usage.insert(latest.session_id, usage);
+    /// Keep a checkpoint paired with its own snapshot, using the same latest timestamp and
+    /// last-in-file tie break as `deduplicate_sessions_latest` (`[D79]`).
+    fn hydrate_session_usage_baselines(&mut self, rows: &[SessionTelemetryRow]) {
+        let mut latest: BTreeMap<&SessionId, &SessionTelemetryRow> = BTreeMap::new();
+        for row in rows {
+            let id = &row.metrics.session_id;
+            if latest
+                .get(id)
+                .is_none_or(|prev| prev.metrics.recorded_at_ms <= row.metrics.recorded_at_ms)
+            {
+                latest.insert(id, row);
+            }
+        }
+        for (id, row) in latest {
+            if let Some(checkpoint) = row.unpersisted_usage {
+                // A crash can leave newer AssistantTurns than the last telemetry append.
+                // Subtracting them from this older snapshot would erase earlier spend.
+                self.add_unpersisted_usage(id, checkpoint);
+            } else {
+                let usage = session_metrics_usage(&row.metrics);
+                if usage != TokenUsage::default() {
+                    self.hydrated_latest_usage.insert(id.clone(), usage);
+                }
             }
         }
     }
@@ -673,7 +698,7 @@ impl DaemonState {
         //    failed-turn usage baselines (O(1) per turn thereafter) AND reflection watermarks
         //    (PR-02 lossless compatibility with pre-ADR-0021 telemetry).
         let sessions_path = self.telemetry_sessions_path();
-        let sessions = match read_private_jsonl_lines::<SessionMetrics>(&dir, &sessions_path) {
+        let rows = match read_private_jsonl_lines::<SessionTelemetryRow>(&dir, &sessions_path) {
             Ok(rows) => rows,
             Err(err) => {
                 warn!(
@@ -683,11 +708,11 @@ impl DaemonState {
                 Vec::new()
             }
         };
-        if !sessions.is_empty() {
+        if !rows.is_empty() {
             self.reflection_tracker()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .hydrate_session_usage_baselines(&sessions);
+                .hydrate_session_usage_baselines(&rows);
         }
 
         let reflections_path = self.telemetry_reflections_path();
@@ -708,6 +733,7 @@ impl DaemonState {
             return;
         }
 
+        let sessions: Vec<_> = rows.into_iter().map(|row| row.metrics).collect();
         let hydrated = self.hydrate_reflection_tracker_entries(&reflections, &sessions);
         if hydrated > 0 {
             info!(
@@ -1052,7 +1078,10 @@ impl DaemonState {
 
         // Append zero-token SessionMetrics to `<home>/telemetry/sessions.jsonl` (PR-02 preserved;
         // never fail user turn).
-        if let Err(err) = self.append_session_metrics(&metrics).await {
+        if let Err(err) = self
+            .append_session_metrics(&metrics, unpersisted_usage)
+            .await
+        {
             warn!(
                 "failed to append zero-token telemetry for session '{}': {err}",
                 meta.session_id
@@ -1925,12 +1954,19 @@ impl DaemonState {
         })
     }
 
-    async fn append_session_metrics(&self, metrics: &SessionMetrics) -> CoreResult<()> {
+    async fn append_session_metrics(
+        &self,
+        metrics: &SessionMetrics,
+        unpersisted_usage: TokenUsage,
+    ) -> CoreResult<()> {
         let _guard = self.telemetry_lock().lock().await;
         let dir = self.telemetry_dir();
         let path = self.telemetry_sessions_path();
-        let cloned = metrics.clone();
-        tokio::task::spawn_blocking(move || append_private_jsonl_line(&dir, &path, &cloned))
+        let row = SessionTelemetryRow {
+            metrics: metrics.clone(),
+            unpersisted_usage: Some(unpersisted_usage),
+        };
+        tokio::task::spawn_blocking(move || append_private_jsonl_line(&dir, &path, &row))
             .await
             .map_err(|err| CoreError::Io(format!("telemetry append task failed: {err}")))?
     }
@@ -4201,7 +4237,10 @@ mod tests {
         s_legacy.total_tokens = 15;
 
         let mut tracker = ReflectionSessionTracker::default();
-        tracker.hydrate_session_usage_baselines(&[s1, s2, s_legacy]);
+        let legacy_rows = [s1, s2, s_legacy].map(|metrics| {
+            serde_json::from_str(&serde_json::to_string(&metrics).unwrap()).unwrap()
+        });
+        tracker.hydrate_session_usage_baselines(&legacy_rows);
         assert!(tracker.has_pending_usage_baseline(&sid));
         assert!(tracker.has_pending_usage_baseline(&legacy_sid));
 

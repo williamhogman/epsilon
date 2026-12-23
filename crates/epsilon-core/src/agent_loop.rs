@@ -389,9 +389,8 @@ fn normalize_attempt_usage_total(mut u: TokenUsage) -> TokenUsage {
     u
 }
 
-/// Account already-observed cumulative `TokenUsage` when an active model stream exits via
-/// cancellation or Phase-2 drain interruption without persisting an `EntryKind::AssistantTurn`.
-fn record_cancelled_stream_usage(summary: &mut TurnRunSummary, usage: Option<TokenUsage>) {
+/// Account for a failed or cancelled stream that produced no `AssistantTurn`.
+fn record_unpersisted_stream_usage(summary: &mut TurnRunSummary, usage: Option<TokenUsage>) {
     if let Some(u) = usage {
         let normalized = normalize_attempt_usage_total(u);
         summary.total_usage = summary.total_usage.saturating_add(normalized);
@@ -1152,7 +1151,7 @@ impl AgentLoop {
                     // partial AssistantTurn or executing buffered tool calls (`PR-02`, `PR-07`),
                     // while accounting any already-observed cumulative usage (`[D62]`, `[D79]`).
                     drop(stream);
-                    record_cancelled_stream_usage(summary, usage);
+                    record_unpersisted_stream_usage(summary, usage);
                     let (reason, is_drain) = self
                         .control
                         .take_cancel_with_kind()
@@ -1173,8 +1172,17 @@ impl AgentLoop {
                 };
 
                 if let Some((reason, is_drain)) = self.control.take_cancel_with_kind() {
+                    // Cancellation can become ready inside the winning stream poll. Its
+                    // cumulative usage replaces the previous frame, even on a terminal item.
+                    let observed = match item {
+                        Ok(
+                            ModelStreamEvent::Usage(u)
+                            | ModelStreamEvent::Done { usage: Some(u), .. },
+                        ) => Some(u),
+                        _ => usage,
+                    };
                     drop(stream);
-                    record_cancelled_stream_usage(summary, usage);
+                    record_unpersisted_stream_usage(summary, observed);
                     if is_drain {
                         let phase = self.classify_pre_tool_drain_phase();
                         self.cancel_for_drain_without_entry().await;
@@ -1195,12 +1203,7 @@ impl AgentLoop {
                 let event = match item {
                     Ok(ev) => ev,
                     Err(err) => {
-                        if let Some(u) = usage {
-                            summary.total_usage = summary.total_usage.saturating_add(u);
-                            summary.unpersisted_usage = summary
-                                .unpersisted_usage
-                                .saturating_add(normalize_attempt_usage_total(u));
-                        }
+                        record_unpersisted_stream_usage(summary, usage);
                         return Err(err);
                     }
                 };
@@ -1248,7 +1251,11 @@ impl AgentLoop {
 
             summary.model_turns += 1;
             if let Some(u) = usage {
-                summary.total_usage = summary.total_usage.saturating_add(u);
+                // Normalize before summing attempts. Keep the provider's raw metadata in
+                // the transcript and TurnCompleted event (PR-07).
+                summary.total_usage = summary
+                    .total_usage
+                    .saturating_add(normalize_attempt_usage_total(u));
             }
 
             let tool_calls: Vec<ToolCall> = parts
@@ -4711,6 +4718,100 @@ mod tests {
             1,
             "iteration 1 tool call must NOT re-execute on retry"
         );
+    }
+
+    #[test]
+    fn ready_usage_or_done_racing_cancel_or_drain_closes_the_cap_without_another_poll() {
+        struct CancelOnReady {
+            control: AgentControlHandle,
+            drain: bool,
+            event: ModelStreamEvent,
+        }
+
+        #[async_trait::async_trait]
+        impl ModelClient for CancelOnReady {
+            async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<crate::ModelEventStream> {
+                let prefix = futures::stream::iter([
+                    Ok(ModelStreamEvent::Usage(TokenUsage {
+                        prompt_tokens: 13,
+                        output_tokens: 4,
+                        total_tokens: 17,
+                        ..TokenUsage::default()
+                    })),
+                    Ok(ModelStreamEvent::ToolCall(make_bash_call(
+                        "buffered", "false",
+                    ))),
+                ]);
+                let control = self.control.clone();
+                let drain = self.drain;
+                let mut event = Some(self.event.clone());
+                Ok(Box::pin(prefix.chain(futures::stream::poll_fn(
+                    move |_| {
+                        let item = event.take().expect("polled after cancellation");
+                        if drain {
+                            control.request_drain_interrupt();
+                        } else {
+                            control.request_cancel(None);
+                        }
+                        std::task::Poll::Ready(Some(Ok(item)))
+                    },
+                ))))
+            }
+        }
+
+        let expected = TokenUsage {
+            prompt_tokens: 15,
+            output_tokens: 6,
+            cached_tokens: 3,
+            total_tokens: 21,
+            ..TokenUsage::default()
+        };
+        for drain in [false, true] {
+            for event in [
+                ModelStreamEvent::Usage(expected),
+                ModelStreamEvent::Done {
+                    usage: Some(expected),
+                    finish_reason: Some("STOP".to_owned()),
+                },
+            ] {
+                let mut agent = make_test_agent(Arc::new(StubModel), Arc::new(StubProcess));
+                agent.deps.model = Arc::new(CancelOnReady {
+                    control: agent.control_handle(),
+                    drain,
+                    event,
+                });
+                let summary = futures::executor::block_on(
+                    agent.submit_prompt("cancel on usage", PromptMode::Normal),
+                )
+                .unwrap();
+                assert!(summary.cancelled);
+                assert_eq!(summary.total_usage, expected);
+                assert_eq!(summary.unpersisted_usage, expected);
+                assert_eq!(summary.tool_calls_executed, 0);
+                assert_eq!(
+                    summary.drain_interrupt_phase,
+                    drain.then_some(DrainInterruptPhase::PurePreTool)
+                );
+                let branch = agent.tree().active_branch().unwrap();
+                assert!(
+                    !branch
+                        .iter()
+                        .any(|e| matches!(e.kind, EntryKind::AssistantTurn { .. }))
+                );
+                assert_eq!(
+                    branch
+                        .iter()
+                        .any(|e| matches!(e.kind, EntryKind::Cancelled { .. })),
+                    !drain
+                );
+                let mut budget = epsilon_proto::TokenBudget {
+                    max_total_tokens: Some(21),
+                    ..Default::default()
+                };
+                budget.saturating_record(summary.total_usage);
+                assert!(budget.exceeded().is_some());
+            }
+        }
     }
 
     #[test]

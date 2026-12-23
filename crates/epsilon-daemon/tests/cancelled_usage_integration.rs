@@ -938,6 +938,94 @@ async fn prior_persisted_tool_iteration_plus_cancelled_second_iteration_has_zero
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn mixed_provider_totals_use_the_fallback_per_persisted_or_failed_attempt() {
+    let first = usage_with_total(0, 10, 2, 5);
+    let second = usage_with_total(17, 7, 1, 3);
+    for retry in [false, true] {
+        let attempts = if retry {
+            vec![
+                ScriptedTurn::Complete(vec![
+                    Ok(ModelStreamEvent::Usage(first)),
+                    Err(CoreError::Model("HTTP 503 service unavailable".to_owned())),
+                ]),
+                ScriptedTurn::Complete(vec![
+                    Ok(ModelStreamEvent::TextDelta {
+                        text: "retry succeeded".to_owned(),
+                        thought_signature: None,
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        usage: Some(second),
+                        finish_reason: Some("STOP".to_owned()),
+                    }),
+                ]),
+            ]
+        } else {
+            vec![
+                ScriptedTurn::Complete(vec![
+                    Ok(ModelStreamEvent::ToolCall(make_bash_call(
+                        "tool", "echo ok",
+                    ))),
+                    Ok(ModelStreamEvent::Done {
+                        usage: Some(first),
+                        finish_reason: Some("STOP".to_owned()),
+                    }),
+                ]),
+                ScriptedTurn::HoldOpen(vec![
+                    Ok(ModelStreamEvent::Usage(second)),
+                    Ok(ModelStreamEvent::TextDelta {
+                        text: "cancel here".to_owned(),
+                        thought_signature: None,
+                    }),
+                ]),
+            ]
+        };
+        let model = Arc::new(CountingScriptedModel::new(attempts));
+        let slug = "mixed-usage";
+        let (tmp, state, process, sid) = setup_project_swarm_session(model.clone(), slug, 32).await;
+        let mut sub =
+            state.subscribe_events(EventScope::Session(SessionId::from(sid.as_str())), None);
+        let prompt = rpc_ok(
+            &state,
+            "session.prompt",
+            json!({ "session_id": sid, "text": "mixed usage", "wait": true }),
+        );
+        let cancel = async {
+            if !retry {
+                wait_for_text_delta(&mut sub, "cancel here").await;
+                rpc_ok(&state, "session.cancel", json!({ "session_id": sid })).await;
+            }
+        };
+        let (response, ()) = tokio::join!(prompt, cancel);
+        assert_eq!(response["summary"]["cancelled"], !retry);
+        assert_eq!(response["summary"]["total_usage"]["total_tokens"], 32);
+        assert_eq!(project_spent_tokens(&state, slug).await, (32, 17, 8));
+        let rows = telemetry_rows(&state, &sid).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total_tokens, 32);
+        assert_eq!(rows[0].cached_tokens, 3);
+        assert_eq!(process.commands().len(), usize::from(!retry));
+        let entries = read_session_entries(&coordinator_session_jsonl_path(tmp.path(), slug));
+        let raw: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| match entry.kind {
+                EntryKind::AssistantTurn { usage, .. } => usage,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(raw, [if retry { second } else { first }]);
+        let err = rpc_err(
+            &state,
+            "session.prompt",
+            json!({ "session_id": sid, "text": "over cap", "wait": true }),
+        )
+        .await;
+        assert_budget_exceeded(&err);
+        assert_eq!(model.call_count(), 2);
+        state.shutdown().await;
+    }
+}
+
 /// 6. Active-turn drain interruption (`timeout_ms: 0`, `evict_stuck_then_interrupt_active`) after
 ///    cumulative `[17, 21]` with `cap = 21`:
 ///    - Daemon 1: `21` billed ONCE across RPC summary, project budget, and telemetry; `run_existing_head`
@@ -1143,6 +1231,11 @@ async fn drain_interrupt_17_below_cap_21_stays_billed_across_restart_replay_17_t
 
     state1.shutdown().await;
 
+    let telemetry_path = tmp.path().join("telemetry/sessions.jsonl");
+    let before_replay = fs::read(&telemetry_path).unwrap();
+    let durable: SessionMetrics = serde_json::from_slice(&before_replay).unwrap();
+    assert_eq!(durable.total_tokens, 17);
+
     // Boot Daemon 2: replays legitimately and reaches cumulative 37 (17 + 20).
     let model2 = Arc::new(CountingScriptedModel::new(vec![ScriptedTurn::Complete(
         vec![
@@ -1178,6 +1271,64 @@ async fn drain_interrupt_17_below_cap_21_stays_billed_across_restart_replay_17_t
     assert_eq!(count_assistant_turns(&entries2), 1);
 
     state2.shutdown().await;
+
+    // Reconstruct a crash after the replay committed its AssistantTurn and project spend
+    // but before its telemetry append. Only the original 17-token snapshot is durable.
+    fs::write(&telemetry_path, before_replay).unwrap();
+    let model3 = Arc::new(CountingScriptedModel::new(vec![ScriptedTurn::Complete(
+        vec![
+            Ok(ModelStreamEvent::TextDelta {
+                text: "no new usage".to_owned(),
+                thought_signature: None,
+            }),
+            Ok(ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            }),
+        ],
+    )]));
+    let state3 = init_daemon(
+        tmp.path(),
+        model3.clone(),
+        Arc::new(RecordingProcessRunner::default()),
+    )
+    .await;
+    rpc_ok(
+        &state3,
+        "project.update",
+        json!({ "slug": "p17-drain-17", "max_total_tokens": 100 }),
+    )
+    .await;
+    rpc_ok(
+        &state3,
+        "session.prompt",
+        json!({ "session_id": coord_sid, "text": "after replay crash", "wait": true }),
+    )
+    .await;
+    assert_eq!(model3.call_count(), 1);
+    assert_eq!(
+        project_spent_tokens(&state3, "p17-drain-17").await,
+        (37, 27, 10)
+    );
+    let result = rpc_ok(
+        &state3,
+        "telemetry.sessions",
+        json!({ "session_id": coord_sid }),
+    )
+    .await;
+    let rows = result["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| row.get("unpersisted_usage").is_none())
+    );
+    let recovered: SessionMetrics = serde_json::from_value(rows[1].clone()).unwrap();
+    assert_eq!(recovered.total_tokens, 37);
+    assert_eq!(recovered.prompt_tokens, 27);
+    assert_eq!(recovered.cached_tokens, 8);
+    assert_eq!(recovered.output_tokens, 10);
+    assert!((recovered.cache_hit_ratio - 8.0 / 27.0).abs() < 1e-9);
+    state3.shutdown().await;
 }
 
 /// 8. Active-turn drain interruption with ZERO observed usage (`[]`):
