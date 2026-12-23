@@ -1,9 +1,16 @@
 //! `epsilon telemetry` CLI subcommands for `[D79]` Two-Speed Self-Reflection:
 //! zero-token `sessions`, `reflections`, `record`, and deterministic cross-session `synthesize`.
 
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, Read};
 use std::str::FromStr;
 
 use clap::{Args, Subcommand};
+use epsilon_core::contrast::{
+    ContrastDecision, ContrastReport, ContrastTrial, evaluate_contrast,
+    format_contrast_review_markdown,
+};
 use epsilon_core::reflection::TelemetryCalibrationReport;
 use epsilon_daemon::RpcClient;
 use epsilon_proto::reflection::{FlywheelHealthStatus, OutcomeVerificationReport};
@@ -14,6 +21,23 @@ use epsilon_proto::{
 use serde_json::{Value, json};
 
 use crate::commands::{CliError, CliResult, ENV_EPSILON_SESSION, non_empty_env_string, print_json};
+
+/// Maximum UTF-8 JSON bytes accepted by offline `epsilon telemetry contrast` (`PR-08`).
+pub const MAX_CONTRAST_TRIAL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Arguments for offline `epsilon telemetry contrast`.
+#[derive(Debug, Args)]
+pub struct TelemetryContrastArgs {
+    /// Path to a `ContrastTrial` JSON file, or `-` to read from stdin.
+    #[arg(value_name = "FILE|-")]
+    pub file: String,
+    /// Emit a deterministic advisory Markdown handoff report including active budget policy and provenance note (non-authoritative; not a review verdict).
+    #[arg(long)]
+    pub markdown: bool,
+    /// Exit non-zero unless the decision is `adopt` (1 on `keep_base`, 2 on `invalid_evidence`).
+    #[arg(long)]
+    pub strict_exit: bool,
+}
 
 /// Arguments for `epsilon telemetry`.
 #[derive(Debug, Args)]
@@ -151,6 +175,174 @@ pub enum TelemetryCommands {
         #[arg(long, value_name = "N")]
         min_samples: Option<usize>,
     },
+    /// Offline zero-daemon grounded contrastive evaluation gate over a `ContrastTrial` JSON file or stdin (`-`).
+    /// Note: `provenance_ref` is caller-declared metadata (not cryptographic auth), and omitting `budgets`
+    /// fields leaves request/token/cost budgets unconstrained unless `require_matched_requests` or `max_*` is set.
+    Contrast(TelemetryContrastArgs),
+}
+
+/// Execute `epsilon telemetry contrast` strictly offline with zero daemon connection (`PR-01`, `PR-08`).
+pub fn run_telemetry_contrast_offline(
+    args: TelemetryContrastArgs,
+    json_out: bool,
+) -> CliResult<()> {
+    if json_out && args.markdown {
+        return Err(CliError::Usage(
+            "`--json` and `--markdown` cannot be combined for `telemetry contrast`".to_owned(),
+        ));
+    }
+    let output_res = if args.file == "-" {
+        let stdin = io::stdin();
+        evaluate_contrast_reader(stdin.lock(), json_out, args.markdown, args.strict_exit)
+    } else {
+        let file = File::open(&args.file)?;
+        evaluate_contrast_reader(file, json_out, args.markdown, args.strict_exit)
+    };
+    match output_res {
+        Ok((rendered, exit_err)) => {
+            print!("{rendered}");
+            if !rendered.ends_with('\n') {
+                println!();
+            }
+            if let Some(err) = exit_err {
+                Err(err)
+            } else {
+                Ok(())
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Pure testable offline evaluator for `epsilon telemetry contrast`.
+///
+/// Returns `(rendered_stdout, optional_exit_error)` so callers always receive the rendered report
+/// before surfacing a fail-closed non-zero exit code on `InvalidEvidence` or `--strict-exit`.
+pub(crate) fn evaluate_contrast_reader<R: Read>(
+    reader: R,
+    json_out: bool,
+    markdown: bool,
+    strict_exit: bool,
+) -> CliResult<(String, Option<CliError>)> {
+    if json_out && markdown {
+        return Err(CliError::Usage(
+            "`--json` and `--markdown` cannot be combined for `telemetry contrast`".to_owned(),
+        ));
+    }
+
+    let mut raw = Vec::new();
+    reader
+        .take((MAX_CONTRAST_TRIAL_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_CONTRAST_TRIAL_BYTES {
+        return Err(CliError::Usage(format!(
+            "contrast trial input exceeds maximum allowed size ({MAX_CONTRAST_TRIAL_BYTES} bytes)"
+        )));
+    }
+    if raw.is_empty() {
+        return Err(CliError::Usage(
+            "contrast trial input is empty (expected ContrastTrial JSON)".to_owned(),
+        ));
+    }
+
+    let trial: ContrastTrial = serde_json::from_slice(&raw)?;
+    let report = evaluate_contrast(&trial);
+    let rendered = if json_out {
+        serde_json::to_string_pretty(&report)?
+    } else if markdown {
+        format_contrast_review_markdown(&report)
+    } else {
+        format_contrast_human_summary(&report)
+    };
+
+    let exit_err = match &report.decision {
+        ContrastDecision::InvalidEvidence { reasons } => Some(CliError::ExitCode {
+            code: 2,
+            message: format!(
+                "invalid contrast evidence ({} error(s)): {}",
+                reasons.len(),
+                reasons.join("; ")
+            ),
+        }),
+        ContrastDecision::KeepBase { reason } if strict_exit => Some(CliError::ExitCode {
+            code: 1,
+            message: format!("contrastive gate kept baseline ({reason})"),
+        }),
+        ContrastDecision::KeepBase { .. } | ContrastDecision::Adopt { .. } => None,
+    };
+
+    Ok((rendered, exit_err))
+}
+
+fn format_contrast_human_summary(report: &ContrastReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "trial_id={}", report.trial_id);
+    match &report.decision {
+        ContrastDecision::Adopt {
+            winner_arm_id,
+            primary_gain,
+            mandatory_controls_passed,
+        } => {
+            let _ = writeln!(
+                out,
+                "decision=adopt winner={winner_arm_id} primary_gain=+{primary_gain} mandatory_controls={mandatory_controls_passed}/{}",
+                report.baseline.mandatory_controls_total
+            );
+        }
+        ContrastDecision::KeepBase { reason } => {
+            let _ = writeln!(out, "decision=keep_base reason={reason}");
+        }
+        ContrastDecision::InvalidEvidence { reasons } => {
+            let _ = writeln!(out, "decision=invalid_evidence errors={}", reasons.len());
+            for r in reasons {
+                let _ = writeln!(out, "  error: {r}");
+            }
+        }
+    }
+
+    let b = &report.baseline;
+    let _ = writeln!(
+        out,
+        "baseline={} evidence={} isolated={} primary={}/{} mandatory_controls={}/{} optional_controls={}/{} requests={}",
+        b.arm_id,
+        b.evidence_kind,
+        b.source_isolated,
+        b.primary_passed,
+        b.primary_total,
+        b.mandatory_controls_passed,
+        b.mandatory_controls_total,
+        b.optional_controls_passed,
+        b.optional_controls_total,
+        b.requests
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+    );
+
+    for cand in &report.candidates {
+        let s = &cand.score;
+        let _ = writeln!(
+            out,
+            "candidate={} eligible={} evidence={} isolated={} primary={}/{} mandatory_controls={}/{} optional_controls={}/{} requests={}",
+            s.arm_id,
+            cand.eligible,
+            s.evidence_kind,
+            s.source_isolated,
+            s.primary_passed,
+            s.primary_total,
+            s.mandatory_controls_passed,
+            s.mandatory_controls_total,
+            s.optional_controls_passed,
+            s.optional_controls_total,
+            s.requests
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+        );
+        for reason in &cand.rejections {
+            let _ = writeln!(out, "  reject: {reason}");
+        }
+    }
+
+    out
 }
 
 pub(crate) async fn run_telemetry_command(
@@ -582,6 +774,9 @@ pub(crate) async fn run_telemetry_command(
             } else {
                 print_json(&val)?;
             }
+        }
+        TelemetryCommands::Contrast(contrast_args) => {
+            return run_telemetry_contrast_offline(contrast_args, json_out);
         }
     }
     Ok(())

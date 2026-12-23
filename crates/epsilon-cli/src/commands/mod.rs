@@ -331,10 +331,23 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         Some(Commands::Inbox(args)) => {
             crate::policy_inbox::run_inbox_command(&transport, args).await
         }
-        Some(Commands::Telemetry(args)) => {
-            let conn = transport.connect().await?;
-            crate::telemetry::run_telemetry_command(conn.client(), args).await
-        }
+        Some(Commands::Telemetry(args)) => match args.command {
+            crate::telemetry::TelemetryCommands::Contrast(contrast_args) => {
+                transport.require_local("telemetry contrast")?;
+                crate::telemetry::run_telemetry_contrast_offline(contrast_args, args.json)
+            }
+            other => {
+                let conn = transport.connect().await?;
+                crate::telemetry::run_telemetry_command(
+                    conn.client(),
+                    crate::telemetry::TelemetryArgs {
+                        json: args.json,
+                        command: other,
+                    },
+                )
+                .await
+            }
+        },
     }
 }
 
