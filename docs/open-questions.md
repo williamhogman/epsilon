@@ -144,6 +144,38 @@ The source review identified these blockers in `epsilon-harness-opt`.
 Should the owner authorize a separate slice to address these findings or
 abandon the offline evaluator?
 
+### [Q-ANTHROPIC-INTEGRATION] Native Anthropic integration
+
+**Open** (ADR 0015). The private integration remains on hold after one
+correction. Independent source review returned `REFUTED` for
+`b5773e8e80fdb62f37e863a53d59152ee36402dc` (staged 31-path patch SHA-256
+`6ed5672442cdd79847b01327c002f044d924ff308116ea0cc165e486a4083433`,
+preview tree `598f8863a2c8b1947683a1761e8894f77c101b62`).
+
+The review found gaps in stream completion checks before tool execution,
+secret redaction, isolation of reasoning data between providers and
+handling of keepalives split across reads. Setup could also report a
+static configuration check as live verification.
+
+Should the owner reopen the integration as a separate slice or abandon it?
+
+### [Q-CORE-HEDGE-IMAGE] Request hedging and image validation
+
+**Open** (ADR 0015). Both changes remain on hold after one correction.
+Independent source review returned `REFUTED` for private commit
+`ef0f50bb8df2108fc2634a96c93eb5426327c88e` (artifact SHA-256
+`d5115e05a379ee8a3c38e57dcef6162a0c4fe2f3e4a2178bfff95ef5c2ce3524`).
+
+- Pruning the budget window before the clock moves backward can undercount
+  spending. Costs can exceed reservations and an oversized capacity can
+  cause a panic (`hedge_policy.rs:264,332-387,473-531`).
+- Image validation can accept truncated PNGs within size limits and
+  malformed JPEG or WebP headers (`image_budget.rs:246-255,398-583`).
+
+The review did not refute the per-ID credential pool, which remains
+separate for evaluation. Should the owner reopen hedging and image
+validation as separate slices or abandon either change?
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
