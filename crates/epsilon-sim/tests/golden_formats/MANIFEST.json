@@ -1,0 +1,54 @@
+{
+  "manifest_version": 1,
+  "description": "Frozen canonical wire and persistence format golden corpus for epsilon-proto and epsilon-core (PR-02).",
+  "fixtures": [
+    {
+      "file": "session_tree_v1.jsonl",
+      "format_id": "epsilon.session_tree",
+      "version": "v1",
+      "kind": "positive",
+      "record_count": 11,
+      "description": "Append-only SessionEntry JSONL stream covering SessionMeta, UserMessage, AssistantTurn (Thought/Text/ToolCall), ToolResult (bash + multimodal view_image), ModelChange, SystemNotice with idempotency_key, Compaction, BranchSummary, and CardRef."
+    },
+    {
+      "file": "board_v2_entries.jsonl",
+      "format_id": "epsilon.board_v2",
+      "version": "v2",
+      "kind": "positive",
+      "record_count": 12,
+      "description": "Board v2 coordination and attention records covering BoardMessage, typed BoardEntry payloads (DecisionRequest, Handoff, TaskCard, ReviewVerdict, SystemAlert, Card, CardResponse, causal BoardResolution), projected Card, CardTriageOp, and InboxProjectionItem."
+    },
+    {
+      "file": "rpc_wire_v1.jsonl",
+      "format_id": "epsilon.rpc_wire",
+      "version": "v1",
+      "kind": "positive",
+      "record_count": 12,
+      "description": "Daemon JSON-RPC wire frames covering RpcRequest (including _must_understand), RpcResponse (ok object, ok null, error with data), EventEnvelope across scopes, ServerFrame (Response & Event), and DaemonEvent (including forward-compatible unknown tag)."
+    },
+    {
+      "file": "scope_sync_v1.jsonl",
+      "format_id": "epsilon.scope_sync",
+      "version": "v1",
+      "kind": "positive",
+      "record_count": 10,
+      "description": "Causal ScopeSyncLog envelopes (BoardEntry, SessionAppend, MemoryWrite, CardTriage, LeaseGrant, RevokeCert), ActiveWriterLease, ActiveWriterLeasePolicy, LeaseGuardDecision variants, and SignedJoinCert."
+    },
+    {
+      "file": "swarm_and_task_v1.json",
+      "format_id": "epsilon.swarm_and_task",
+      "version": "v1",
+      "kind": "positive",
+      "record_count": 1,
+      "description": "Structured JSON bundle covering SwarmRoster, SwarmMember, SwarmTreeNode, TaskInfo states, ScheduleInfo kinds, Card hierarchy, and recursive ScopeNode definitions."
+    },
+    {
+      "file": "corrupt_negative_v1.jsonl",
+      "format_id": "epsilon.corrupt_negative",
+      "version": "v1",
+      "kind": "negative",
+      "record_count": 15,
+      "description": "Explicit negative corpus of malformed, truncated, or contract-breaking wire/persistence payloads that MUST fail closed on deserialization."
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 //! Deterministic simulation and replay harness implementing every `epsilon-core` seam (`PR-01`).
 
 pub mod bus;
+pub mod canary;
 pub mod clock;
 pub mod compute;
 pub mod fs;
@@ -13,6 +14,10 @@ pub mod workspace;
 pub use bus::{
     FakeBusNetwork, FakeBusStats, FakeBusTransport, FakeEd25519Signer, FakeEd25519Verifier,
     FakeEnvelopeCipher, FaultProfile,
+};
+pub use canary::{
+    CanaryCase, CanaryCaseReport, CanaryDomain, CanaryMutation, CanaryResult, CanarySuite,
+    CanarySuiteReport, CanaryVerifierFn,
 };
 pub use clock::{SeededRng, SleepGapEvent, VirtualClock};
 pub use compute::{FakeComputeProvider, FakeSandboxProvider};

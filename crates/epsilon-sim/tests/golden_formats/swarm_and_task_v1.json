@@ -1,0 +1,302 @@
+{
+  "swarm_roster": {
+    "swarm_id": "sw_golden",
+    "title": "Golden Verification Swarm",
+    "base_repo_path": "/work/epsilon",
+    "project": "epsilon",
+    "members": {
+      "coordinator": {
+        "name": "coordinator",
+        "session_id": "sess_coord_01",
+        "state": "waiting",
+        "model": {
+          "model": "gemini-2.5-pro",
+          "thinking_level": "high",
+          "google_search": false,
+          "url_context": false,
+          "code_execution": false,
+          "persistent_mode": false
+        },
+        "workspace_mode": "inherit",
+        "workspace_path": "/work/epsilon",
+        "depth": 0,
+        "last_board_seq": 9,
+        "dispatch_epoch": 1,
+        "disposition": {
+          "disposition": "idle",
+          "implicit": false,
+          "summary": "Waiting on worker-1"
+        }
+      },
+      "worker-1": {
+        "name": "worker-1",
+        "session_id": "sess_worker_01",
+        "state": "working",
+        "model": {
+          "model": "gemini-2.5-flash",
+          "thinking_level": "medium",
+          "google_search": false,
+          "url_context": false,
+          "code_execution": false,
+          "persistent_mode": false
+        },
+        "workspace_mode": "worktree",
+        "workspace_path": "/work/epsilon/.worktrees/worker-1",
+        "branch": "swarm/worker-1",
+        "spawned_by": "coordinator",
+        "parent": "coordinator",
+        "depth": 1,
+        "last_board_seq": 7,
+        "host_peer": "peer-dev-1",
+        "dispatch_epoch": 2,
+        "fault_counters": {
+          "fault_epoch": 1,
+          "fault_acked_epoch": 1,
+          "block_epoch": 0,
+          "block_acked_epoch": 0
+        },
+        "disposition": {
+          "disposition": "working"
+        }
+      }
+    },
+    "stall_timeout_ms": 300000,
+    "created_at_ms": 1700000000000
+  },
+  "swarm_tree": {
+    "name": "coordinator",
+    "depth": 0,
+    "state": "waiting",
+    "model": "gemini-2.5-pro",
+    "workspace_mode": "inherit",
+    "session_id": "sess_coord_01",
+    "children": [
+      {
+        "name": "worker-1",
+        "parent": "coordinator",
+        "depth": 1,
+        "state": "working",
+        "model": "gemini-2.5-flash",
+        "workspace_mode": "worktree",
+        "branch": "swarm/worker-1",
+        "session_id": "sess_worker_01",
+        "children": []
+      }
+    ]
+  },
+  "tasks": [
+    {
+      "id": "task_01",
+      "session_id": "sess_worker_01",
+      "command": "cargo nextest run -p epsilon-sim",
+      "cwd": "/work/epsilon/.worktrees/worker-1",
+      "state": {
+        "state": "running"
+      },
+      "started_at_ms": 1700000030000,
+      "log_path": "/tmp/epsilon/task_01.log"
+    },
+    {
+      "id": "task_02",
+      "session_id": "sess_worker_01",
+      "command": "cargo fmt --all --check",
+      "cwd": "/work/epsilon/.worktrees/worker-1",
+      "state": {
+        "state": "exited",
+        "exit_code": 0
+      },
+      "started_at_ms": 1700000020000,
+      "finished_at_ms": 1700000021500
+    },
+    {
+      "id": "task_03",
+      "session_id": "sess_worker_01",
+      "command": "sleep 9999",
+      "cwd": "/work/epsilon/.worktrees/worker-1",
+      "state": {
+        "state": "killed"
+      },
+      "started_at_ms": 1700000010000,
+      "finished_at_ms": 1700000015000
+    },
+    {
+      "id": "task_04",
+      "session_id": "sess_worker_01",
+      "command": "/nonexistent/bin",
+      "cwd": "/work/epsilon/.worktrees/worker-1",
+      "state": {
+        "state": "failed",
+        "message": "ENOENT: command not found"
+      },
+      "started_at_ms": 1700000005000,
+      "finished_at_ms": 1700000005050
+    }
+  ],
+  "schedules": [
+    {
+      "id": "sched_01",
+      "session_id": "sess_coord_01",
+      "kind": {
+        "kind": "once",
+        "fire_at_ms": 1700000600000,
+        "cancel_on": "board:peer-b:2"
+      },
+      "prompt": "Check Slice 1 verification progress",
+      "runs": 0,
+      "active": true,
+      "created_at_ms": 1700000000000,
+      "next_fire_at_ms": 1700000600000
+    },
+    {
+      "id": "sched_02",
+      "session_id": "sess_coord_01",
+      "kind": {
+        "kind": "cron",
+        "expression": "*/15 * * * *",
+        "max_runs": 10
+      },
+      "prompt": "Periodic health sweep",
+      "runs": 2,
+      "active": true,
+      "created_at_ms": 1700000000000,
+      "next_fire_at_ms": 1700000900000
+    }
+  ],
+  "cards": [
+    {
+      "card_id": "card_approval_01",
+      "swarm_id": "sw_golden",
+      "scope_id": "sw_golden",
+      "seq": 10,
+      "from": "coordinator",
+      "to": [
+        "owner"
+      ],
+      "title": "Remote Dispatch Approval",
+      "kind": {
+        "card_kind": "approval",
+        "approval_id": "appr_01",
+        "dispatch_id": "disp_01",
+        "payload_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "target_peer_id": "peer-dev-1",
+        "expires_at_ms": 1700003600000,
+        "summary": "Allow remote build worker dispatch"
+      },
+      "state": "open",
+      "created_at_ms": 1700000040000,
+      "expires_at_ms": 1700003600000,
+      "responses": []
+    },
+    {
+      "card_id": "card_handoff_01",
+      "swarm_id": "sw_golden",
+      "scope_id": "sw_golden",
+      "seq": 11,
+      "from": "worker-1",
+      "to": [
+        "coordinator"
+      ],
+      "title": "Slice 1 Handoff",
+      "kind": {
+        "card_kind": "handoff",
+        "branch": "epsilon/local-cherrypicks-suite",
+        "commit": "0123456789abcdef",
+        "tree": "fedcba9876543210",
+        "checks": [
+          "cargo fmt --all --check",
+          "cargo clippy -p epsilon-sim",
+          "cargo nextest run -p epsilon-sim"
+        ],
+        "summary": "All canaries caught and golden corpus verified."
+      },
+      "state": "responded",
+      "created_at_ms": 1700000045000,
+      "responses": [
+        {
+          "response_id": "resp_01",
+          "card_id": "card_handoff_01",
+          "from": "coordinator",
+          "selected_choices": [],
+          "action": "ack",
+          "text": "Received handoff, starting verify.",
+          "next_state": "responded",
+          "created_at_ms": 1700000046000
+        }
+      ]
+    },
+    {
+      "card_id": "card_review_01",
+      "swarm_id": "sw_golden",
+      "scope_id": "sw_golden",
+      "seq": 12,
+      "from": "reviewer-1",
+      "to": [
+        "coordinator"
+      ],
+      "kind": {
+        "card_kind": "review",
+        "target_card_id": "card_handoff_01",
+        "verdict": "approve",
+        "findings": []
+      },
+      "state": "resolved",
+      "created_at_ms": 1700000050000,
+      "responses": []
+    },
+    {
+      "card_id": "card_alert_01",
+      "swarm_id": "sw_golden",
+      "scope_id": "sw_golden",
+      "seq": 13,
+      "from": "system",
+      "to": [
+        "coordinator"
+      ],
+      "kind": {
+        "card_kind": "alert",
+        "severity": "critical",
+        "code": "LEASE_EXPIRED",
+        "summary": "Active writer lease expired after sleep gap",
+        "details": {
+          "epoch": "2"
+        }
+      },
+      "state": "open",
+      "created_at_ms": 1700000055000,
+      "responses": []
+    }
+  ],
+  "scope_nodes": [
+    {
+      "scope_id": "mesh",
+      "kind": "mesh",
+      "label": "Personal Mesh",
+      "policy": {
+        "max_wake_depth": 4,
+        "allow_repo_skills": false
+      },
+      "workspace_mode": "none",
+      "created_at_ms": 1700000000000
+    },
+    {
+      "scope_id": "proj-epsilon",
+      "parent_id": "mesh",
+      "kind": "project",
+      "label": "Epsilon Project",
+      "policy": {
+        "default_model": {
+          "model": "gemini-2.5-pro",
+          "thinking_level": "high",
+          "google_search": false,
+          "url_context": false,
+          "code_execution": false,
+          "persistent_mode": false
+        },
+        "reflection_policy": "on_anomaly"
+      },
+      "workspace_mode": "inherit",
+      "pinned_node": "peer-dev-1",
+      "created_at_ms": 1700000001000
+    }
+  ]
+}
