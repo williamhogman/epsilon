@@ -1013,6 +1013,7 @@ mod tests {
                     swarm_id: None,
                     action: "comment".to_owned(),
                     body: Some("acknowledged".to_owned()),
+                    selected_choices: Vec::new(),
                 },
             }),
             signature_hex: String::new(),
@@ -1103,6 +1104,7 @@ mod tests {
                         swarm_id: SwarmId::from("swarm-1"),
                         mentions: huge_mentions,
                         body: "b".repeat(4096),
+                        urgent: false,
                     },
                 }),
                 signature_hex: String::new(),
@@ -1190,5 +1192,134 @@ mod tests {
         expected.extend_from_slice(&expected_digest);
 
         assert_eq!(proto_bytes, expected);
+    }
+
+    #[test]
+    fn offline_note_signature_authenticates_selected_choices_and_board_urgent() {
+        let key = MeshRendezvousKey::from_bytes([0x55; 32]);
+        let ca_hex = "ab".repeat(32);
+        let sender_kp = Ed25519KeyPair::generate();
+        let recipient_kp = Ed25519KeyPair::generate();
+        let now_ms = 1_775_000_000_000;
+
+        let card_note = sign_offline_note(
+            OfflineNote {
+                version: RENDEZVOUS_V2_VERSION,
+                note_id: "note-card-choices".to_owned(),
+                sender_peer: sender_kp.peer_id(),
+                recipient_peer: recipient_kp.peer_id(),
+                created_at_ms: now_ms,
+                expires_at_ms: now_ms + 60_000,
+                payload: OfflineNotePayload::PendingIntent(PendingIntentNote {
+                    intent_id: "intent-card-choices".to_owned(),
+                    project: None,
+                    action: PendingIntentKind::CardRespond {
+                        card_id: "card-q".to_owned(),
+                        swarm_id: Some(SwarmId::from("swarm-1")),
+                        action: "reply".to_owned(),
+                        body: None,
+                        selected_choices: vec!["opt_a".to_owned()],
+                    },
+                }),
+                signature_hex: String::new(),
+            },
+            &sender_kp,
+        )
+        .expect("sign card_note");
+        let sealed_card = seal_offline_note(&key, &ca_hex, &card_note, 60_000, [1u8; 12])
+            .expect("seal card_note");
+        let opened_card = open_and_verify_offline_note(
+            &key,
+            &ca_hex,
+            &recipient_kp.peer_id(),
+            &sealed_card,
+            now_ms + 1_000,
+            &Ed25519Verifier,
+        )
+        .expect("valid signed card choices note");
+        assert_eq!(opened_card, card_note);
+
+        let mut tampered_card = card_note.clone();
+        if let OfflineNotePayload::PendingIntent(ref mut intent) = tampered_card.payload
+            && let PendingIntentKind::CardRespond {
+                ref mut selected_choices,
+                ..
+            } = intent.action
+        {
+            *selected_choices = vec!["opt_b".to_owned()];
+        }
+        let sealed_tampered_card =
+            seal_offline_note(&key, &ca_hex, &tampered_card, 60_000, [2u8; 12])
+                .expect("seal tampered card");
+        assert!(
+            open_and_verify_offline_note(
+                &key,
+                &ca_hex,
+                &recipient_kp.peer_id(),
+                &sealed_tampered_card,
+                now_ms + 1_000,
+                &Ed25519Verifier,
+            )
+            .is_err(),
+            "tampering selected_choices MUST invalidate Ed25519 signature"
+        );
+
+        let board_note = sign_offline_note(
+            OfflineNote {
+                version: RENDEZVOUS_V2_VERSION,
+                note_id: "note-board-urgent".to_owned(),
+                sender_peer: sender_kp.peer_id(),
+                recipient_peer: recipient_kp.peer_id(),
+                created_at_ms: now_ms,
+                expires_at_ms: now_ms + 60_000,
+                payload: OfflineNotePayload::PendingIntent(PendingIntentNote {
+                    intent_id: "intent-board-urgent".to_owned(),
+                    project: None,
+                    action: PendingIntentKind::BoardPost {
+                        swarm_id: SwarmId::from("swarm-1"),
+                        mentions: vec!["coordinator".to_owned()],
+                        body: "urgent update".to_owned(),
+                        urgent: true,
+                    },
+                }),
+                signature_hex: String::new(),
+            },
+            &sender_kp,
+        )
+        .expect("sign board_note");
+        let sealed_board = seal_offline_note(&key, &ca_hex, &board_note, 60_000, [3u8; 12])
+            .expect("seal board_note");
+        let opened_board = open_and_verify_offline_note(
+            &key,
+            &ca_hex,
+            &recipient_kp.peer_id(),
+            &sealed_board,
+            now_ms + 1_000,
+            &Ed25519Verifier,
+        )
+        .expect("valid signed urgent board note");
+        assert_eq!(opened_board, board_note);
+
+        let mut tampered_board = board_note.clone();
+        if let OfflineNotePayload::PendingIntent(ref mut intent) = tampered_board.payload
+            && let PendingIntentKind::BoardPost { ref mut urgent, .. } = intent.action
+        {
+            *urgent = false;
+        }
+        let sealed_tampered_board =
+            seal_offline_note(&key, &ca_hex, &tampered_board, 60_000, [4u8; 12])
+                .expect("seal tampered board");
+        assert!(
+            open_and_verify_offline_note(
+                &key,
+                &ca_hex,
+                &recipient_kp.peer_id(),
+                &sealed_tampered_board,
+                now_ms + 1_000,
+                &Ed25519Verifier,
+            )
+            .is_err(),
+            "tampering BoardPost.urgent MUST invalidate Ed25519 signature"
+        );
     }
 }

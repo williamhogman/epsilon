@@ -328,8 +328,8 @@ public enum CalmFormat {
         return trimmed
     }
 
-    public static func relativeTime(fromMs timestampMs: UInt64, now: Date = Date()) -> String {
-        guard timestampMs > 0 else { return "just now" }
+    public static func optionalRelativeTime(fromMs timestampMs: UInt64, now: Date = Date()) -> String? {
+        guard timestampMs > 0 else { return nil }
         let then = Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1000.0)
         let delta = max(0, Int(now.timeIntervalSince(then)))
         if delta < 45 {
@@ -341,6 +341,10 @@ public enum CalmFormat {
         } else {
             return "\(delta / 86_400)d ago"
         }
+    }
+
+    public static func relativeTime(fromMs timestampMs: UInt64, now: Date = Date()) -> String {
+        optionalRelativeTime(fromMs: timestampMs, now: now) ?? ""
     }
 
     public static func expiryCountdown(expiresAtMs: UInt64?, now: Date = Date()) -> String? {

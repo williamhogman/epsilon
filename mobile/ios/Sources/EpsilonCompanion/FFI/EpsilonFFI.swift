@@ -754,7 +754,10 @@ struct PulseSwarmView: Codable, Sendable, Equatable, Identifiable, Hashable {
     let openCards: Int
     let stalledCount: Int
 
-    var id: String { swarmId }
+    var id: String {
+        let peer = (nodePeerId?.isEmpty == false) ? nodePeerId! : "local"
+        return "\(peer)::\(swarmId)"
+    }
 
     enum CodingKeys: String, CodingKey {
         case swarmId = "swarm_id"
@@ -1324,17 +1327,22 @@ enum OfflineNotePayloadBuilder {
         project: String? = nil,
         swarmId: String,
         mentions: [String],
-        body: String
+        body: String,
+        urgent: Bool = false
     ) -> JSONValue {
+        var action: [String: JSONValue] = [
+            "action": .string("board_post"),
+            "swarm_id": .string(swarmId),
+            "mentions": .array(mentions.map { .string($0) }),
+            "body": .string(body)
+        ]
+        if urgent {
+            action["urgent"] = .bool(true)
+        }
         var obj: [String: JSONValue] = [
             "kind": .string("pending_intent"),
             "intent_id": .string(intentId),
-            "action": .object([
-                "action": .string("board_post"),
-                "swarm_id": .string(swarmId),
-                "mentions": .array(mentions.map { .string($0) }),
-                "body": .string(body)
-            ])
+            "action": .object(action)
         ]
         if let project, !project.isEmpty {
             obj["project"] = .string(project)
@@ -1348,7 +1356,8 @@ enum OfflineNotePayloadBuilder {
         cardId: String,
         swarmId: String?,
         cardAction: String,
-        body: String?
+        body: String?,
+        selectedChoices: [String] = []
     ) -> JSONValue {
         var action: [String: JSONValue] = [
             "action": .string("card_respond"),
@@ -1360,6 +1369,9 @@ enum OfflineNotePayloadBuilder {
         }
         if let body, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             action["body"] = .string(body)
+        }
+        if !selectedChoices.isEmpty {
+            action["selected_choices"] = .array(selectedChoices.map { .string($0) })
         }
         var obj: [String: JSONValue] = [
             "kind": .string("pending_intent"),
@@ -1431,7 +1443,14 @@ enum DaemonEventPayload: Sendable, Equatable {
     case boardPosted(swarmId: String, seq: UInt64, from: String, body: String, mentions: [String], tsMs: UInt64)
     case memberStateChanged(swarmId: String, member: String, state: String)
     case sessionStateChanged(sessionId: String, state: String)
-    case sessionEntryAppended(sessionId: String, entryId: String, role: String, text: String, tsMs: UInt64)
+    case sessionEntryAppended(
+        sessionId: String,
+        entryId: String,
+        role: String,
+        text: String,
+        tsMs: UInt64,
+        source: String? = nil
+    )
     case snapshotCatchUp(scopeKind: String, scopeId: String?, latestSeq: UInt64, snapshot: JSONValue)
     case unknown(eventType: String, payload: JSONValue)
 
@@ -1578,13 +1597,14 @@ enum DaemonEventPayload: Sendable, Equatable {
             let entry = obj["entry"]?.objectValue ?? [:]
             let entryId = entry["id"]?.stringValue ?? UUID().uuidString
             let tsMs = entry["ts_ms"]?.uint64Value ?? UInt64(Date().timeIntervalSince1970 * 1000)
-            let (role, text) = Self.extractSessionEntryContent(entry)
+            let (role, text, source) = Self.extractSessionEntryContent(entry)
             return .sessionEntryAppended(
                 sessionId: sid,
                 entryId: entryId,
                 role: role,
                 text: text,
-                tsMs: tsMs
+                tsMs: tsMs,
+                source: source
             )
 
         case "snapshot_catch_up":
@@ -1619,13 +1639,13 @@ enum DaemonEventPayload: Sendable, Equatable {
         return toolName
     }
 
-    private static func extractSessionEntryContent(_ entry: [String: JSONValue]) -> (role: String, text: String) {
+    private static func extractSessionEntryContent(_ entry: [String: JSONValue]) -> (role: String, text: String, source: String?) {
         let kindObj = entry["kind"]?.objectValue ?? entry
         let kindType = kindObj["type"]?.stringValue
 
         switch kindType {
         case "user_message":
-            return ("user", kindObj["text"]?.stringValue ?? "")
+            return ("user", kindObj["text"]?.stringValue ?? "", nil)
         case "assistant_turn":
             if let parts = kindObj["parts"]?.arrayValue {
                 let textParts = parts.compactMap { part -> String? in
@@ -1638,13 +1658,19 @@ enum DaemonEventPayload: Sendable, Equatable {
                     }
                     return text
                 }
-                return ("assistant", textParts.joined(separator: "\n"))
+                return ("assistant", textParts.joined(separator: "\n"), nil)
             }
-            return ("assistant", kindObj["text"]?.stringValue ?? "")
+            return ("assistant", kindObj["text"]?.stringValue ?? "", nil)
         case "system_notice":
-            return ("system", kindObj["body"]?.stringValue ?? "")
-        case "compaction", "branch_summary":
-            return ("system", kindObj["summary"]?.stringValue ?? "")
+            let rawSource = kindObj["source"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let source = (rawSource?.isEmpty == false) ? rawSource : nil
+            return ("system", kindObj["body"]?.stringValue ?? "", source)
+        case "compaction":
+            return ("compaction", kindObj["summary"]?.stringValue ?? "", "Compaction")
+        case "branch_summary":
+            return ("system", kindObj["summary"]?.stringValue ?? "", "Branch Summary")
+        case "cancelled":
+            return ("cancelled", kindObj["reason"]?.stringValue ?? "Turn cancelled", "Cancelled")
         default:
             break
         }
@@ -1653,28 +1679,30 @@ enum DaemonEventPayload: Sendable, Equatable {
             ?? entry["role"]?.stringValue
             ?? kindType
             ?? "assistant"
+        let rawSource = kindObj["source"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = (rawSource?.isEmpty == false) ? rawSource : nil
 
         if let text = kindObj["text"]?.stringValue, !text.isEmpty {
-            return (role, text)
+            return (role, text, source)
         }
         if let content = kindObj["content"]?.stringValue, !content.isEmpty {
-            return (role, content)
+            return (role, content, source)
         }
         if let message = kindObj["message"]?.objectValue {
             let msgRole = message["role"]?.stringValue ?? role
             if let text = message["text"]?.stringValue {
-                return (msgRole, text)
+                return (msgRole, text, source)
             }
             if let blocks = message["content"]?.arrayValue {
                 let joined = blocks.compactMap { $0.objectValue?["text"]?.stringValue }.joined(separator: "\n")
-                return (msgRole, joined)
+                return (msgRole, joined, source)
             }
         }
         if let blocks = kindObj["content"]?.arrayValue {
             let joined = blocks.compactMap { $0.objectValue?["text"]?.stringValue }.joined(separator: "\n")
-            return (role, joined)
+            return (role, joined, source)
         }
-        return (role, "")
+        return (role, "", source)
     }
 }
 

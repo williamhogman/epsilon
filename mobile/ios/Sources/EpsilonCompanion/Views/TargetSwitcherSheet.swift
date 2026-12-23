@@ -21,11 +21,27 @@ struct TargetSwitcherSheet: View {
         selectedNodeFilter ?? store.effectiveActiveNodePeerId ?? store.knownNodes.first?.peerId ?? "local"
     }
 
-    private var swarmsForNode: [PulseSwarmView] {
-        store.pulse.swarms.filter { swarm in
-            guard let nodePeer = swarm.nodePeerId, !nodePeer.isEmpty else { return true }
-            return nodePeer == effectiveNodeId
+    static func swarms(
+        forNode nodeId: String,
+        in store: CompanionStore
+    ) -> [PulseSwarmView] {
+        let fallbackPeer = store.pulseSourcePeerId ?? store.effectiveActiveNodePeerId
+        return store.pulse.swarms.filter { swarm in
+            let resolvedPeer: String?
+            if let nodePeer = swarm.nodePeerId, !nodePeer.isEmpty {
+                resolvedPeer = nodePeer
+            } else {
+                resolvedPeer = fallbackPeer
+            }
+            guard let resolvedPeer, !resolvedPeer.isEmpty else {
+                return false
+            }
+            return resolvedPeer == nodeId
         }
+    }
+
+    private var swarmsForNode: [PulseSwarmView] {
+        Self.swarms(forNode: effectiveNodeId, in: store)
     }
 
     private var recentSessionTargets: [ChatTarget] {
@@ -72,7 +88,7 @@ struct TargetSwitcherSheet: View {
             .onAppear {
                 selectedNodeFilter = store.effectiveActiveNodePeerId
                 for swarm in swarmsForNode {
-                    expandedSwarms.insert(swarm.swarmId)
+                    expandedSwarms.insert(swarm.id)
                 }
             }
         }
@@ -174,8 +190,13 @@ struct TargetSwitcherSheet: View {
     }
 
     private func swarmDisclosureCard(_ swarm: PulseSwarmView) -> some View {
-        let isExpanded = expandedSwarms.contains(swarm.swarmId)
-        let nodeId = swarm.nodePeerId ?? effectiveNodeId
+        let isExpanded = expandedSwarms.contains(swarm.id)
+        let nodeId: String = {
+            if let peer = swarm.nodePeerId, !peer.isEmpty {
+                return peer
+            }
+            return store.pulseSourcePeerId ?? effectiveNodeId
+        }()
         let roots = store.swarmTree(nodePeerId: nodeId, swarmId: swarm.swarmId)
         let members = roots.flatMap { $0.flattened() }
         let boardTarget = ChatTarget.swarmBoard(nodePeerId: nodeId, swarmId: swarm.swarmId, label: swarm.label)
@@ -183,9 +204,9 @@ struct TargetSwitcherSheet: View {
         return VStack(alignment: .leading, spacing: 0) {
             Button {
                 if isExpanded {
-                    expandedSwarms.remove(swarm.swarmId)
+                    expandedSwarms.remove(swarm.id)
                 } else {
-                    expandedSwarms.insert(swarm.swarmId)
+                    expandedSwarms.insert(swarm.id)
                     Task {
                         await store.fetchSwarmTree(nodePeerId: nodeId, swarmId: swarm.swarmId)
                     }

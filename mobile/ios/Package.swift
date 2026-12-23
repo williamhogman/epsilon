@@ -89,6 +89,19 @@ if hasXCFramework {
             ]
         )
     )
+    targets.append(
+        .testTarget(
+            name: "EpsilonCompanionTests",
+            dependencies: [
+                "EpsilonCompanion",
+                "EpsilonShared",
+            ],
+            path: "Tests/EpsilonCompanionTests",
+            swiftSettings: [
+                .swiftLanguageMode(.v5),
+            ]
+        )
+    )
 }
 
 let package = Package(
