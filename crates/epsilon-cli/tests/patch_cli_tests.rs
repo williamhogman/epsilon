@@ -271,3 +271,65 @@ fn cli_strict_dry_run_lines_scope_and_near_miss_diagnostics() {
     assert!(amb_err.contains("LINES: A-B"), "{amb_err}");
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
 }
+
+#[test]
+fn edit01_cli_concurrent_processes_preserve_both_edits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shared = dir.path().join("shared");
+
+    let mut initial = String::from("BLUE\nGREEN\n");
+    for _ in 0..400_000 {
+        initial.push_str("abc def\n");
+    }
+    fs::write(&shared, &initial).expect("write shared");
+
+    let child1 = Command::new(epsilon_bin())
+        .args([
+            "patch",
+            "--file",
+            shared.to_str().unwrap(),
+            "--old",
+            "BLUE",
+            "--new",
+            "blue",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child1");
+
+    let child2 = Command::new(epsilon_bin())
+        .args([
+            "patch",
+            "--file",
+            shared.to_str().unwrap(),
+            "--old",
+            "GREEN",
+            "--new",
+            "green",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child2");
+
+    let out1 = child1.wait_with_output().expect("wait child1");
+    let out2 = child2.wait_with_output().expect("wait child2");
+    assert!(
+        out1.status.success(),
+        "child1 failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        out2.status.success(),
+        "child2 failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    let after = fs::read_to_string(&shared).expect("read shared");
+    assert!(
+        after.starts_with("blue\ngreen\n"),
+        "both concurrent CLI process edits must survive, got header: {:?}",
+        &after[..after.len().min(32)]
+    );
+}
