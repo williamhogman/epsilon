@@ -119,6 +119,31 @@ source review and an in-memory Python trace only.
 Should the change stay on hold, or should the owner authorize a separate
 slice to address pin provenance, checkpoint validation and summary limits?
 
+### [Q-OFFLINE-SIM] Offline Self-Improvement Memory evaluator
+
+**Open** (ADR 0015). The implementation and its Proposed ADR remain off
+`main`. After the single fix round, independent reviewer
+`review_simopt_landing` returned `REFUTED` for private commit
+`a090c4a6d54663e34ec3f7a076f9bb1626dcfa2d` on integration tree
+`2c3fd7de22ffeef8b1b74ccc33354cbd2df77098` (artifact SHA-256
+`a5b78542d89907f01122360c3dc34f116e2a03b669d4a982dda2ecdfc39890b9`).
+
+The source review identified these blockers in `epsilon-harness-opt`.
+
+- Merging interleaved histories `A,C,D` and `B` at `E` records `A,C,B,D,E`
+  (`memory.rs:487-495,605-615,854-869`).
+- If writing `sim.json` fails after the checkpoint commits, the engine
+  retains stale state. A retry can overwrite the committed round
+  (`engine.rs:994-1022`).
+- Output can overwrite an input `transfer_bundle.json` in the work
+  directory. Resume can follow a `harness/` symlink and overwrite unrelated
+  files (`main.rs:321-325,367-369`, `engine.rs:509-521,615-668`).
+- Resume can accept inconsistent scores for completed runs and changed
+  policy requirements under the same name (`engine.rs:392-434,615-668,702-718`).
+
+Should the owner authorize a separate slice to address these findings or
+abandon the offline evaluator?
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
