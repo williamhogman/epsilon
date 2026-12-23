@@ -2,6 +2,8 @@
 disallowed-types = [
     { path = "std::collections::HashMap", reason = "use std::collections::BTreeMap for deterministic iteration order (ADR 0011)" },
     { path = "std::collections::HashSet", reason = "use std::collections::BTreeSet for deterministic iteration order (ADR 0011)" },
+    { path = "futures::stream::FuturesUnordered", reason = "Wake timing can affect poll order. Poll pending futures in the parent task in a stable order so cancellation drops them." },
+    { path = "futures_util::stream::FuturesUnordered", reason = "Wake timing can affect poll order. Poll pending futures in the parent task in a stable order so cancellation drops them." },
 ]
 
 disallowed-methods = [
@@ -9,4 +11,8 @@ disallowed-methods = [
     { path = "std::time::Instant::now", reason = "inject time via Clock for deterministic replay (ADR 0011)" },
     { path = "rand::thread_rng", reason = "inject randomness via RngSource for deterministic replay (ADR 0011)" },
     { path = "rand::rng", reason = "inject randomness via RngSource for deterministic replay (ADR 0011)" },
+    { path = "futures::future::join_all", reason = "Results preserve input order, but poll order can depend on wake timing. Poll pending futures in the parent task in a stable order." },
+    { path = "futures_util::future::join_all", reason = "Results preserve input order, but poll order can depend on wake timing. Poll pending futures in the parent task in a stable order." },
+    { path = "futures::future::try_join_all", reason = "Poll order can depend on wake timing. Poll pending futures in the parent task in a stable order and return on the first observed error." },
+    { path = "futures_util::future::try_join_all", reason = "Poll order can depend on wake timing. Poll pending futures in the parent task in a stable order and return on the first observed error." },
 ]
