@@ -6733,4 +6733,495 @@ mod tests {
             "Day-1 LaunchChiefOfStaff must auto-init CoS: {cos_reqs:?}"
         );
     }
+
+    #[test]
+    fn app_js_apply_dirty_regions_mask_is_mutable_and_never_const() {
+        const APP_JS: &str = include_str!("../../epsilon-web/assets/app.js");
+
+        assert!(
+            APP_JS.contains("let mask = wasm.take_dirty_mask();"),
+            "applyDirtyRegions MUST declare `let mask = wasm.take_dirty_mask();` because later dirty-bit expansions mutate `mask |= ...`"
+        );
+        assert!(
+            !APP_JS.contains("const mask = wasm.take_dirty_mask();"),
+            "regression guard: `const mask = wasm.take_dirty_mask();` throws `TypeError: Assignment to constant variable.` on every DIRTY_ONBOARDING/DIRTY_IUI/DIRTY_INBOX/DIRTY_TOASTS update"
+        );
+        assert!(
+            APP_JS.contains("mask |= DIRTY_SIDEBAR | DIRTY_HEADER | DIRTY_MODAL | DIRTY_COMPOSER;"),
+            "expected DIRTY_ONBOARDING expansion in applyDirtyRegions"
+        );
+        // A missing streaming node now falls through to the Rust-rendered transcript.
+        assert!(
+            APP_JS.contains("if (mask & (DIRTY_IUI | DIRTY_STREAM_TAIL))")
+                && APP_JS
+                    .contains(r#"scroller.classList.toggle("is-empty", Boolean(meta.is_empty))"#),
+            "Coalesced stream updates must reconcile the placeholder on the transcript scroller"
+        );
+    }
+
+    #[test]
+    fn wasm_bridge_unbound_pinned_chat_preserves_the_source_draft_and_recipient() {
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+        let _ = bridge.take_outgoing_json_buf();
+        bridge.state_mut().hydrate_session(
+            sample_meta("source-a", None),
+            SessionState::Idle,
+            Vec::new(),
+            0,
+        );
+        bridge
+            .handle_ui_event_str(r#"{"type":"open_user_agent"}"#)
+            .unwrap();
+        let requests: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "user_agent.init");
+        assert!(
+            bridge
+                .render_region_buf(crate::html::REGION_HEADER)
+                .contains(r#"class="eps-crumb-title">Chief of Staff</span>"#)
+        );
+        assert!(
+            bridge
+                .render_region_buf(crate::html::REGION_TRANSCRIPT)
+                .contains("eps-transcript-loading")
+        );
+        bridge
+            .handle_ui_event_str(
+                r#"{"type":"submit_prompt","text":"Keep this draft","mode":"normal"}"#,
+            )
+            .unwrap();
+        let blocked: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert!(
+            blocked.is_empty(),
+            "previous session must not receive the draft"
+        );
+        assert!(
+            bridge
+                .render_region_buf(crate::html::REGION_COMPOSER)
+                .contains("Keep this draft</textarea>")
+        );
+
+        bridge
+            .handle_ui_event_str(r#"{"type":"open_inbox"}"#)
+            .unwrap();
+        let _ = bridge.take_outgoing_json_buf();
+        let reply = ServerFrame::Response(RpcResponse::ok(
+            requests[0].id.clone(),
+            json!({
+                "user_agent": {
+                    "session_id":"cos-live","placement":{"kind":"pinned","server_id":"local"},
+                    "model":{"model":"gemini-4-neon"},"epoch":1,"home_dir":"/work/cos",
+                    "created_at_ms":1,"updated_at_ms":1
+                }
+            }),
+        ));
+        bridge
+            .handle_server_frame_str(&serde_json::to_string(&reply).unwrap())
+            .unwrap();
+        assert_eq!(bridge.state().active_view, WebView::Inbox);
+        // Cmd+. returns to the previous conversation, without reviving the pending title.
+        bridge
+            .handle_ui_event_str(r#"{"type":"toggle_inspector"}"#)
+            .unwrap();
+        assert_eq!(bridge.state().active_view, WebView::Transcript);
+        assert_eq!(
+            bridge.state().active_session_id,
+            Some(SessionId::from("source-a"))
+        );
+        assert!(!bridge.state().session_loading);
+        assert!(bridge.state().pending_session_title.is_none());
+        assert!(
+            bridge
+                .render_region_buf(crate::html::REGION_HEADER)
+                .contains(r#"class="eps-crumb-title">Test Session</span>"#)
+        );
+        assert!(
+            !bridge
+                .render_region_buf(crate::html::REGION_TRANSCRIPT)
+                .contains("eps-transcript-loading")
+        );
+        assert!(
+            bridge
+                .render_region_buf(crate::html::REGION_COMPOSER)
+                .contains("Keep this draft</textarea>")
+        );
+        let nav: Vec<RpcRequest> = serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert!(
+            nav.is_empty(),
+            "neither open nor send in the background: {nav:?}"
+        );
+
+        bridge
+            .handle_ui_event_str(
+                r#"{"type":"submit_prompt","text":"For session A","mode":"normal"}"#,
+            )
+            .unwrap();
+        let sent: Vec<RpcRequest> = serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].method, "session.prompt");
+        assert_eq!(sent[0].params["session_id"], "source-a");
+        assert_eq!(sent[0].params["text"], "For session A");
+    }
+
+    #[test]
+    fn wasm_bridge_consecutive_prompts_across_sessions_swarm_error_and_reconnect() {
+        let mut bridge = crate::wasm_abi::WasmHostBridge::default();
+        bridge.init();
+        let _boot: Vec<RpcRequest> = serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+
+        let drive_turn = |bridge: &mut crate::wasm_abi::WasmHostBridge,
+                          sid: &str,
+                          seq: &mut u64,
+                          turn_idx: usize,
+                          prompt_text: &str,
+                          mode: &str,
+                          reply_text: &str| {
+            bridge
+                .handle_ui_event_str(
+                    &json!({
+                        "type": "submit_prompt",
+                        "text": prompt_text,
+                        "mode": mode,
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            let reqs: Vec<RpcRequest> =
+                serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+            assert_eq!(reqs.len(), 1, "one request per submit: {reqs:?}");
+            let prompt_req = &reqs[0];
+            assert_eq!(prompt_req.method, "session.prompt");
+            assert_eq!(prompt_req.params["mode"], mode);
+            assert_eq!(prompt_req.params["session_id"], json!(sid));
+            assert_eq!(prompt_req.params["text"], json!(prompt_text));
+
+            // Consume SubmitPrompt dirty mask (includes DIRTY_ONBOARDING via DIRTY_ALL_SECTIONS).
+            let submit_mask = bridge.take_dirty_mask();
+            assert_ne!(submit_mask & crate::state::DIRTY_COMPOSER, 0);
+
+            // 1. RPC ack
+            let ack = ServerFrame::Response(RpcResponse::ok(
+                prompt_req.id.clone(),
+                json!({ "session_id": sid, "accepted": true, "mode": mode, "was_running": false }),
+            ));
+            bridge
+                .handle_server_frame_str(&serde_json::to_string(&ack).unwrap())
+                .unwrap();
+
+            let scope = EventScope::Session(SessionId::from(sid));
+            fn send_ev(
+                bridge: &mut crate::wasm_abi::WasmHostBridge,
+                scope: &EventScope,
+                seq: &mut u64,
+                event: DaemonEvent,
+            ) {
+                *seq += 1;
+                let frame = ServerFrame::event(EventEnvelope {
+                    seq: *seq,
+                    scope: scope.clone(),
+                    event,
+                });
+                bridge
+                    .handle_server_frame_str(&serde_json::to_string(&frame).unwrap())
+                    .unwrap();
+            }
+
+            // 2. User entry + TurnStarted + TurnTextDelta
+            let user_ts = 1_000 + *seq;
+            send_ev(
+                bridge,
+                &scope,
+                seq,
+                DaemonEvent::SessionEntryAppended {
+                    session_id: SessionId::from(sid),
+                    entry: SessionEntry {
+                        id: EntryId::from(format!("u-{sid}-{turn_idx}")),
+                        parent_id: None,
+                        ts_ms: user_ts,
+                        kind: EntryKind::UserMessage {
+                            text: prompt_text.to_owned(),
+                            mode: PromptMode::Normal,
+                        },
+                        idempotency_key: None,
+                    },
+                },
+            );
+            send_ev(
+                bridge,
+                &scope,
+                seq,
+                DaemonEvent::TurnStarted {
+                    session_id: SessionId::from(sid),
+                    turn_entry_id: None,
+                },
+            );
+            assert!(bridge.state().is_session_busy());
+            let busy_composer = bridge
+                .render_region_buf(crate::html::REGION_COMPOSER)
+                .to_owned();
+            assert!(busy_composer.contains("eps-stop-btn"));
+            assert!(!busy_composer.contains(r#"disabled aria-disabled="true""#));
+
+            send_ev(
+                bridge,
+                &scope,
+                seq,
+                DaemonEvent::TurnTextDelta {
+                    session_id: SessionId::from(sid),
+                    delta: reply_text.to_owned(),
+                },
+            );
+
+            // 3. Final assistant entry + TurnCompleted + SessionStateChanged(Idle)
+            let asst_id = EntryId::from(format!("a-{sid}-{turn_idx}"));
+            let asst_ts = 1_100 + *seq;
+            send_ev(
+                bridge,
+                &scope,
+                seq,
+                DaemonEvent::SessionEntryAppended {
+                    session_id: SessionId::from(sid),
+                    entry: SessionEntry {
+                        id: asst_id.clone(),
+                        parent_id: Some(EntryId::from(format!("u-{sid}-{turn_idx}"))),
+                        ts_ms: asst_ts,
+                        kind: EntryKind::AssistantTurn {
+                            parts: vec![AssistantPart::Text {
+                                text: reply_text.to_owned(),
+                                thought_signature: None,
+                            }],
+                            usage: None,
+                            finish_reason: Some("stop".to_owned()),
+                        },
+                        idempotency_key: None,
+                    },
+                },
+            );
+            send_ev(
+                bridge,
+                &scope,
+                seq,
+                DaemonEvent::TurnCompleted {
+                    session_id: SessionId::from(sid),
+                    entry_id: asst_id,
+                    usage: None,
+                },
+            );
+            send_ev(
+                bridge,
+                &scope,
+                seq,
+                DaemonEvent::SessionStateChanged {
+                    session_id: SessionId::from(sid),
+                    state: SessionState::Idle,
+                },
+            );
+
+            assert!(!bridge.state().is_session_busy());
+            let done_mask = bridge.take_dirty_mask();
+            assert_ne!(done_mask & crate::state::DIRTY_COMPOSER, 0);
+            assert_ne!(done_mask & crate::state::DIRTY_TRANSCRIPT, 0);
+
+            let idle_composer = bridge
+                .render_region_buf(crate::html::REGION_COMPOSER)
+                .to_owned();
+            assert!(!idle_composer.contains("eps-stop-btn"));
+            assert!(!idle_composer.contains(r#"disabled aria-disabled="true""#));
+            let tx_html = bridge
+                .render_region_buf(crate::html::REGION_TRANSCRIPT)
+                .to_owned();
+            assert!(tx_html.contains(prompt_text));
+            assert!(tx_html.contains(reply_text));
+            assert!(!tx_html.contains("is-streaming"));
+        };
+
+        // 1. Existing project session: 1st -> 2nd -> 3rd consecutive turns.
+        let mut seq = 10u64;
+        bridge.state_mut().hydrate_session(
+            SessionMeta {
+                session_id: SessionId::from("sess-proj-1"),
+                project_key: "proj-alpha".to_owned(),
+                workspace_path: "/tmp/synthetic-proj".to_owned(),
+                title: Some("Alpha".to_owned()),
+                model: ModelConfig::new("gemini-2.5-pro"),
+                created_at_ms: 1_000,
+                head_id: None,
+                swarm_id: None,
+                agent_name: None,
+                is_reflector: false,
+                direnv_mode: None,
+            },
+            SessionState::Idle,
+            Vec::new(),
+            seq,
+        );
+        drive_turn(
+            &mut bridge,
+            "sess-proj-1",
+            &mut seq,
+            1,
+            "Prompt 1",
+            "normal",
+            "Answer 1",
+        );
+        drive_turn(
+            &mut bridge,
+            "sess-proj-1",
+            &mut seq,
+            2,
+            "Prompt 2",
+            "normal",
+            "Answer 2",
+        );
+        drive_turn(
+            &mut bridge,
+            "sess-proj-1",
+            &mut seq,
+            3,
+            "Prompt 3",
+            "normal",
+            "Answer 3",
+        );
+
+        // 2. Mid-turn Follow-up + Steer while streaming, then clean unlock on TurnCompleted.
+        seq += 1;
+        bridge
+            .handle_server_frame_str(
+                &serde_json::to_string(&ServerFrame::event(EventEnvelope {
+                    seq,
+                    scope: EventScope::Session(SessionId::from("sess-proj-1")),
+                    event: DaemonEvent::TurnStarted {
+                        session_id: SessionId::from("sess-proj-1"),
+                        turn_entry_id: None,
+                    },
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        bridge
+            .handle_ui_event_str(
+                r#"{"type":"submit_prompt","text":"Mid-turn followup","mode":"normal"}"#,
+            )
+            .unwrap();
+        let fu_reqs: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert_eq!(fu_reqs[0].params["mode"], json!("follow_up"));
+
+        bridge
+            .handle_ui_event_str(
+                r#"{"type":"submit_prompt","text":"Mid-turn steer","mode":"steer"}"#,
+            )
+            .unwrap();
+        let st_reqs: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        assert_eq!(st_reqs[0].params["mode"], json!("steer"));
+        assert_eq!(bridge.state().queued_prompts.len(), 2);
+
+        seq += 1;
+        bridge
+            .handle_server_frame_str(
+                &serde_json::to_string(&ServerFrame::event(EventEnvelope {
+                    seq,
+                    scope: EventScope::Session(SessionId::from("sess-proj-1")),
+                    event: DaemonEvent::TurnCompleted {
+                        session_id: SessionId::from("sess-proj-1"),
+                        entry_id: EntryId::from("a-mid-turn"),
+                        usage: None,
+                    },
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(!bridge.state().is_session_busy());
+        assert!(bridge.state().queued_prompts.is_empty());
+
+        // 3. RPC error on session.prompt must NOT wedge the composer; next prompt succeeds!
+        bridge
+            .handle_ui_event_str(
+                r#"{"type":"submit_prompt","text":"Failing prompt","mode":"normal"}"#,
+            )
+            .unwrap();
+        let err_reqs: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).unwrap();
+        let err_resp = ServerFrame::Response(RpcResponse::err(
+            err_reqs[0].id.clone(),
+            RpcError::new(-32000, "synthetic transient failure"),
+        ));
+        bridge
+            .handle_server_frame_str(&serde_json::to_string(&err_resp).unwrap())
+            .unwrap();
+        assert!(!bridge.state().is_session_busy());
+        drive_turn(
+            &mut bridge,
+            "sess-proj-1",
+            &mut seq,
+            4,
+            "Recovered after error",
+            "normal",
+            "Recovered answer",
+        );
+
+        // 4. WebSocket disconnect + reconnect -> subsequent prompt succeeds cleanly.
+        bridge
+            .handle_ui_event_str(
+                r#"{"type":"connection_changed","status":{"state":"reconnecting","attempt":1}}"#,
+            )
+            .unwrap();
+        let _ = bridge.take_outgoing_json_buf();
+        bridge
+            .handle_ui_event_str(r#"{"type":"connection_changed","status":{"state":"connected"}}"#)
+            .unwrap();
+        let _ = bridge.take_outgoing_json_buf();
+        drive_turn(
+            &mut bridge,
+            "sess-proj-1",
+            &mut seq,
+            5,
+            "After reconnect",
+            "normal",
+            "Reconnect answer",
+        );
+
+        // 5. Session switch to a swarm worker session -> 1st & 2nd prompts route to swarm session.
+        let mut sw_seq = 1u64;
+        bridge.state_mut().hydrate_session(
+            SessionMeta {
+                session_id: SessionId::from("sess-swarm-w1"),
+                project_key: "proj-alpha".to_owned(),
+                workspace_path: "/tmp/synthetic-swarm-w1".to_owned(),
+                title: Some("Worker 1".to_owned()),
+                model: ModelConfig::new("gemini-2.5-pro"),
+                created_at_ms: 2_000,
+                head_id: None,
+                swarm_id: Some(SwarmId::from("sw-alpha")),
+                agent_name: Some("worker-1".to_owned()),
+                is_reflector: false,
+                direnv_mode: None,
+            },
+            SessionState::Idle,
+            Vec::new(),
+            sw_seq,
+        );
+        drive_turn(
+            &mut bridge,
+            "sess-swarm-w1",
+            &mut sw_seq,
+            1,
+            "Swarm prompt 1",
+            "normal",
+            "Swarm reply 1",
+        );
+        drive_turn(
+            &mut bridge,
+            "sess-swarm-w1",
+            &mut sw_seq,
+            2,
+            "Swarm prompt 2",
+            "normal",
+            "Swarm reply 2",
+        );
+    }
 }

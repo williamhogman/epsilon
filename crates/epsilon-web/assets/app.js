@@ -3594,6 +3594,12 @@
       text,
       mode: normalizePromptMode(mode),
     });
+    if (!lastOverlayActive) {
+      const nextTa = root.querySelector('textarea[name="prompt"]');
+      if (nextTa && !nextTa.disabled && !nextTa.closest("[inert]")) {
+        nextTa.focus({ preventScroll: true });
+      }
+    }
   }
 
   function submitBoardForm(form) {
