@@ -97,6 +97,28 @@ inherited test runner lock if the parent's `Drop` never runs.
 Should both tests stay on hold, or should the owner authorize a separate
 slice to isolate inherited descriptors and clean up after interruption?
 
+### [Q-COMPACTION-PINS] Pinned constraints across successive compactions
+
+**Open** (ADR 0015). The compaction change remains on hold after the
+single correction to `9b3a0977`. Fresh-context reviewer
+`review_compact_integration` returned `REFUTED` (ADR 0023) for
+`121e282401daa212c3e07bca468fc206b7cf3dbe` on merged tree
+`a51a0710ca3f883b4b0d16d6d3d9766c62e5c26c`. The evidence comes from
+source review and an in-memory Python trace only.
+
+- Repeated headers can cause the next compaction to treat model-generated
+  text as authoritative pinned constraints. Newlines in untrusted metadata
+  can have the same effect.
+- The candidate checks for an empty summary before sanitizing it. An empty
+  checkpoint can then replace the earlier context shown to the model while
+  the original history remains on disk.
+- Formatting can drop the last pin when the selected pins exactly fill
+  their byte budget. Adding genuine pins to an unbounded model response can
+  also push the combined summary over its limit.
+
+Should the change stay on hold, or should the owner authorize a separate
+slice to address pin provenance, checkpoint validation and summary limits?
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
