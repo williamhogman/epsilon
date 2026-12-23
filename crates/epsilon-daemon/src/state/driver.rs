@@ -530,6 +530,7 @@ impl DaemonState {
     ) {
         let mut final_waiters: Option<FinalTurnWaiters> = None;
         let mut final_telemetry: Option<PostTurnTelemetrySnapshot> = None;
+        let mut final_had_turn_error = false;
         let mut completion_candidate: Option<CompletionNoticeCandidate> = None;
 
         loop {
@@ -918,6 +919,15 @@ impl DaemonState {
                 },
             };
 
+            // Preserve any unrecoverable primary turn error BEFORE entering the control drain loop
+            // so an overlapping Steer/FollowUp turn succeeding and overwriting `result = Ok(extra)`
+            // can never silently drop `DaemonEvent::TurnError` or the P0.4 worker fault alert.
+            let primary_turn_error: Option<(String, bool)> = result
+                .as_ref()
+                .err()
+                .map(|err| (err.to_string(), retry_aborted_by_drain));
+            let mut control_turn_error: Option<(String, bool)> = None;
+
             // Record turn 1's token usage IMMEDIATELY before entering the steer/follow-up drain
             // loop so subsequent `check_session_project_budget` checks observe turn 1's spend AND
             // turn 1's usage is never lost if a follow-up hits the budget cap or errors (`[D62]`).
@@ -949,6 +959,7 @@ impl DaemonState {
                 if ctrl.has_pending_steer() || ctrl.has_pending_follow_up() {
                     if let Err(budget_err) = self.check_session_project_budget(&record).await {
                         budget_blocked_control = true;
+                        control_turn_error = Some((budget_err.to_string(), false));
                         result = Err(budget_err);
                         let mut dispatch = record
                             .dispatch
@@ -968,7 +979,6 @@ impl DaemonState {
                             extra_initial,
                         )
                         .await;
-                    retry_aborted_by_drain |= extra_aborted_by_drain;
                     match extra_res {
                         Ok(extra) => {
                             if extra.total_usage != TokenUsage::default() {
@@ -982,6 +992,7 @@ impl DaemonState {
                             }
                         }
                         Err(err) => {
+                            control_turn_error = Some((err.to_string(), extra_aborted_by_drain));
                             result = Err(err);
                             let mut dispatch = record
                                 .dispatch
@@ -1059,11 +1070,21 @@ impl DaemonState {
             // race with another `record.agent` holder (such as `rpc_session_compact`).
             self.flush_session_events(&record).await;
 
-            let mut turn_err_msg: Option<String> = None;
-            if let Err(ref err) = result {
-                warn!("session '{}' turn error: {err}", record.session_id);
-                let msg = err.to_string();
-                turn_err_msg = Some(msg.clone());
+            let mut turn_error_events: Vec<String> = Vec::new();
+            if let Some((ref primary_msg, _)) = primary_turn_error {
+                turn_error_events.push(primary_msg.clone());
+            }
+            if let Some((ref control_msg, _)) = control_turn_error {
+                turn_error_events.push(control_msg.clone());
+            }
+            let had_turn_error = !turn_error_events.is_empty();
+            let worker_fault_alert_msg: Option<String> =
+                match (primary_turn_error.as_ref(), control_turn_error.as_ref()) {
+                    (Some((msg, false)), _) => Some(msg.clone()),
+                    (_, Some((msg, false))) => Some(msg.clone()),
+                    _ => None,
+                };
+            if had_turn_error {
                 let was_idle = {
                     let mut snap = record
                         .snapshot
@@ -1074,13 +1095,16 @@ impl DaemonState {
                     was_idle
                 };
                 let scope = EventScope::Session(record.session_id.clone());
-                self.events.publish(
-                    scope.clone(),
-                    DaemonEvent::TurnError {
-                        session_id: record.session_id.clone(),
-                        message: msg,
-                    },
-                );
+                for msg in turn_error_events {
+                    warn!("session '{}' turn error: {msg}", record.session_id);
+                    self.events.publish(
+                        scope.clone(),
+                        DaemonEvent::TurnError {
+                            session_id: record.session_id.clone(),
+                            message: msg,
+                        },
+                    );
+                }
                 if !was_idle {
                     self.events.publish(
                         scope,
@@ -1104,26 +1128,27 @@ impl DaemonState {
                     })
                 })
             };
+            let is_system_or_reflector_excluded = match &meta_opt {
+                Some(meta) => {
+                    meta.is_reflector
+                        || self.is_session_causally_excluded(meta)
+                        || is_background_system_session_parts(
+                            meta.session_id.as_str(),
+                            meta.title.as_deref(),
+                            meta.is_reflector,
+                        )
+                }
+                None => is_background_system_session(&record.summary()),
+            } || turn_provenance
+                .as_ref()
+                .is_some_and(|p| p.no_recurse_inherited);
             if let Some(seq_before) = board_seq_before_turn {
-                let excluded = match &meta_opt {
-                    Some(meta) => {
-                        meta.is_reflector
-                            || self.is_session_causally_excluded(meta)
-                            || is_background_system_session_parts(
-                                meta.session_id.as_str(),
-                                meta.title.as_deref(),
-                                meta.is_reflector,
-                            )
-                    }
-                    None => is_background_system_session(&record.summary()),
-                } || turn_provenance
-                    .as_ref()
-                    .is_some_and(|p| p.no_recurse_inherited);
                 let clean_completion = !was_consume_cancel
+                    && !had_turn_error
                     && matches!(&result, Ok(summary) if !summary.cancelled && summary.model_turns > 0);
                 completion_candidate = Some(CompletionNoticeCandidate {
                     board_seq_before_turn: seq_before,
-                    excluded,
+                    excluded: is_system_or_reflector_excluded,
                     clean_completion,
                 });
             } else {
@@ -1136,10 +1161,14 @@ impl DaemonState {
                     Some(meta) if !self.is_session_causally_excluded(&meta) => {
                         let entries = collect_tree_entries(agent.tree());
                         let source_session_path = agent.config().session_path.clone();
-                        let outcome = match &result {
-                            Err(_) => SessionOutcome::Error,
-                            Ok(s) if s.cancelled => SessionOutcome::Aborted,
-                            Ok(_) => SessionOutcome::Completed,
+                        let outcome = if had_turn_error {
+                            SessionOutcome::Error
+                        } else {
+                            match &result {
+                                Err(_) => SessionOutcome::Error,
+                                Ok(s) if s.cancelled => SessionOutcome::Aborted,
+                                Ok(_) => SessionOutcome::Completed,
+                            }
                         };
                         let recorded_at_ms = self.clock.now_ms();
                         let wall_ms = if meta.created_at_ms > 0 {
@@ -1201,11 +1230,12 @@ impl DaemonState {
 
             // P0.4: Surface unrecoverable non-coordinator worker turn errors to `@coordinator`
             // on the swarm's durable board so crashed workers never silently hang in `waiting`.
-            if let Some(err_text) = turn_err_msg
+            if let Some(err_text) = worker_fault_alert_msg
+                && !is_system_or_reflector_excluded
                 && let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name)
                 && member_name != epsilon_core::COORDINATOR_NAME
             {
-                let should_alert = !retry_aborted_by_drain && {
+                let should_alert = {
                     let dispatch = record
                         .dispatch
                         .lock()
@@ -1246,6 +1276,7 @@ impl DaemonState {
             };
             let done_tx = driver_guard.take_active_done_tx();
             if exiting {
+                final_had_turn_error = had_turn_error;
                 final_telemetry = post_turn_telemetry;
                 final_waiters = Some(FinalTurnWaiters {
                     control_waiters,
@@ -1308,9 +1339,10 @@ impl DaemonState {
         // Driver exited (`dispatch.running == false`). For clean turn completions of `--ephemeral`
         // workers, attempt safe non-forced auto-retire (`PR-09`) BEFORE transitioning to `Waiting`
         // so `MemberStateChanged(Killed)` is emitted cleanly without a spurious `Waiting` race.
-        let turn_succeeded = final_waiters
-            .as_ref()
-            .is_some_and(|w| matches!(&w.result, Ok(summary) if !summary.cancelled));
+        let turn_succeeded = !final_had_turn_error
+            && final_waiters
+                .as_ref()
+                .is_some_and(|w| matches!(&w.result, Ok(summary) if !summary.cancelled));
         let auto_retired = if turn_succeeded {
             self.maybe_auto_retire_ephemeral_member(&record).await
         } else {
