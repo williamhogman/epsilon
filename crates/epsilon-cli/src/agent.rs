@@ -100,18 +100,22 @@ pub struct AgentSpawnArgs {
     pub no_start: bool,
 }
 
-/// Validate and build the canonical `agent.spawn` RPC payload deterministically (`PR-01`, `PR-08`).
-pub fn build_agent_spawn_params(args: &AgentSpawnArgs) -> CliResult<Value> {
-    let kind = match args.kind.as_deref() {
+fn resolve_agent_spawn_kind(args: &AgentSpawnArgs) -> CliResult<AgentKind> {
+    match args.kind.as_deref() {
         Some(raw) => serde_json::from_value::<AgentKind>(Value::String(raw.trim().to_owned()))
             .map_err(|_| {
                 CliError::Usage(format!(
                     "invalid `--kind` '{raw}' (expected solo, swarm_member, or user_agent)"
                 ))
-            })?,
-        None if args.swarm.is_some() => AgentKind::SwarmMember,
-        None => AgentKind::Solo,
-    };
+            }),
+        None if args.swarm.is_some() => Ok(AgentKind::SwarmMember),
+        None => Ok(AgentKind::Solo),
+    }
+}
+
+/// Validate and build the canonical `agent.spawn` RPC payload deterministically (`PR-01`, `PR-08`).
+pub fn build_agent_spawn_params(args: &AgentSpawnArgs) -> CliResult<Value> {
+    let kind = resolve_agent_spawn_kind(args)?;
 
     if let Some(ref name) = args.name
         && name.trim().is_empty()
@@ -186,6 +190,68 @@ pub fn build_agent_spawn_params(args: &AgentSpawnArgs) -> CliResult<Value> {
         params.insert("requester".to_owned(), Value::String(requester));
     }
     Ok(Value::Object(params))
+}
+
+/// Prepare the wire-level `agent.spawn` RPC payload for dispatch to the daemon (`PR-01`, `PR-08`).
+///
+/// Preserves [`build_agent_spawn_params`] as the logical builder while enforcing kind-specific
+/// fail-closed compatibility checks at the RPC boundary:
+/// - `AgentKind::Solo`: rejects unsupported/cross-kind options (`--swarm`, `--brief`,
+///   `--brief-file`, `--parent`), omits the swarm-only `start` field (both with and without
+///   `--no-start`, since solo spawns create an idle session with zero implicit model work), and
+///   populates `workspace_path` from the local working directory for local
+///   `inherit`/`worktree`/`fork` spawns.
+/// - `AgentKind::SwarmMember`: preserves the exact swarm payload (`start`, `requester`,
+///   `swarm_id`, `brief`, etc.).
+/// - `AgentKind::UserAgent`: rejects cross-kind `--swarm` and otherwise preserves existing
+///   `user_agent` behavior unchanged.
+pub fn prepare_agent_spawn_rpc_params(args: &AgentSpawnArgs, is_remote: bool) -> CliResult<Value> {
+    let kind = resolve_agent_spawn_kind(args)?;
+    match kind {
+        AgentKind::Solo => {
+            if args.swarm.is_some() {
+                return Err(CliError::Usage(
+                    "`--kind solo` cannot be combined with `--swarm`".to_owned(),
+                ));
+            }
+            if args.brief.is_some() || args.brief_file.is_some() {
+                return Err(CliError::Usage(
+                    "`--brief` and `--brief-file` are not supported for solo `agent spawn`; solo spawns create an idle session without starting a turn".to_owned(),
+                ));
+            }
+            if args.parent.is_some() {
+                return Err(CliError::Usage(
+                    "`--parent` is not supported for solo `agent spawn`".to_owned(),
+                ));
+            }
+        }
+        AgentKind::SwarmMember => {}
+        AgentKind::UserAgent => {
+            if args.swarm.is_some() {
+                return Err(CliError::Usage(
+                    "`--kind user_agent` cannot be combined with `--swarm`".to_owned(),
+                ));
+            }
+        }
+    }
+
+    let mut params = build_agent_spawn_params(args)?;
+    if kind == AgentKind::Solo
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.remove("start");
+        if !is_remote
+            && matches!(
+                args.workspace,
+                CliWorkspaceMode::Inherit | CliWorkspaceMode::Worktree | CliWorkspaceMode::Fork
+            )
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            obj.entry("workspace_path".to_owned())
+                .or_insert_with(|| Value::String(cwd.to_string_lossy().into_owned()));
+        }
+    }
+    Ok(params)
 }
 
 /// Execute `epsilon agent {list,get,tree,spawn}` against the connected daemon RPC client (`[D73]`, ADR 0020, ADR 0024).
@@ -269,16 +335,7 @@ pub async fn run_agent_command(
             }
         }
         AgentCommands::Spawn(spawn_args) => {
-            let mut params = build_agent_spawn_params(&spawn_args)?;
-            if !is_remote
-                && spawn_args.workspace == CliWorkspaceMode::Inherit
-                && params.get("kind").and_then(Value::as_str) == Some("solo")
-                && let Ok(cwd) = std::env::current_dir()
-                && let Some(obj) = params.as_object_mut()
-            {
-                obj.entry("workspace_path".to_owned())
-                    .or_insert_with(|| Value::String(cwd.to_string_lossy().into_owned()));
-            }
+            let params = prepare_agent_spawn_rpc_params(&spawn_args, is_remote)?;
             let val = client.call("agent.spawn", params).await?;
             if json_out {
                 print_json(&val)?;
@@ -697,5 +754,236 @@ mod tests {
             }
             other => panic!("expected Agent, got {other:?}"),
         }
+    }
+
+    fn parse_spawn_args<I, T>(argv: I) -> AgentSpawnArgs
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let cli = parse_cli_from(argv).expect("agent spawn cli parses");
+        match cli.command {
+            Some(Commands::Agent(args)) => match args.command {
+                AgentCommands::Spawn(spawn) => spawn,
+                other => panic!("expected Spawn, got {other:?}"),
+            },
+            other => panic!("expected Agent, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prepare_agent_spawn_rpc_params_solo_omits_start_and_resolves_workspace_path() {
+        for extra in [vec![], vec!["--no-start"]] {
+            let mut argv = vec![
+                "epsilon",
+                "agent",
+                "spawn",
+                "--name",
+                "illustration",
+                "--workspace",
+                "isolated",
+                "--skill",
+                "builtin:self-reflect",
+                "--pin",
+                "dev-box",
+                "--project",
+                "epsilon",
+                "--model",
+                "gemini-4-neon",
+                "--persistent",
+            ];
+            argv.extend(extra);
+            let spawn = parse_spawn_args(argv);
+            let payload = prepare_agent_spawn_rpc_params(&spawn, false).expect("solo isolated rpc");
+            assert_eq!(payload["kind"], "solo");
+            assert_eq!(payload["name"], "illustration");
+            assert_eq!(payload["workspace_mode"], "isolated");
+            assert_eq!(payload["skills"], json!(["builtin:self-reflect"]));
+            assert_eq!(payload["pinned_node"], "dev-box");
+            assert_eq!(payload["project"], "epsilon");
+            assert_eq!(payload["model"], "gemini-4-neon");
+            assert_eq!(payload["persistent_mode"], true);
+            assert!(
+                payload.get("start").is_none(),
+                "solo RPC payload must omit swarm-only 'start': {payload}"
+            );
+            assert!(
+                payload.get("workspace_path").is_none(),
+                "isolated solo RPC payload must not inject local cwd: {payload}"
+            );
+        }
+
+        let none_spawn = parse_spawn_args([
+            "epsilon",
+            "agent",
+            "spawn",
+            "--name",
+            "scratch",
+            "--workspace",
+            "none",
+            "--skill",
+            "builtin:self-reflect",
+        ]);
+        let none_payload =
+            prepare_agent_spawn_rpc_params(&none_spawn, false).expect("solo none rpc");
+        assert!(none_payload.get("start").is_none());
+        assert!(none_payload.get("workspace_path").is_none());
+
+        for mode in ["inherit", "worktree", "fork"] {
+            let spawn = parse_spawn_args([
+                "epsilon",
+                "agent",
+                "spawn",
+                "--name",
+                "local-ws",
+                "--workspace",
+                mode,
+                "--skill",
+                "builtin:self-reflect",
+            ]);
+            let local_payload =
+                prepare_agent_spawn_rpc_params(&spawn, false).expect("local solo ws rpc");
+            assert!(local_payload.get("start").is_none());
+            assert!(
+                local_payload
+                    .get("workspace_path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !p.is_empty()),
+                "local solo --workspace {mode} must populate workspace_path: {local_payload}"
+            );
+
+            let remote_payload =
+                prepare_agent_spawn_rpc_params(&spawn, true).expect("remote solo ws rpc");
+            assert!(remote_payload.get("start").is_none());
+            assert!(
+                remote_payload.get("workspace_path").is_none(),
+                "remote solo --workspace {mode} must not inject client cwd: {remote_payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_agent_spawn_rpc_params_rejects_incompatible_combinations_fail_closed() {
+        for (label, argv) in [
+            (
+                "solo with --swarm",
+                vec![
+                    "epsilon", "agent", "spawn", "--kind", "solo", "--swarm", "sw-1",
+                ],
+            ),
+            (
+                "solo with --brief",
+                vec![
+                    "epsilon",
+                    "agent",
+                    "spawn",
+                    "--name",
+                    "solo-b",
+                    "--workspace",
+                    "isolated",
+                    "--brief",
+                    "do work",
+                ],
+            ),
+            (
+                "solo with --brief-file",
+                vec![
+                    "epsilon",
+                    "agent",
+                    "spawn",
+                    "--name",
+                    "solo-bf",
+                    "--workspace",
+                    "isolated",
+                    "--brief-file",
+                    "-",
+                ],
+            ),
+            (
+                "solo with --parent",
+                vec![
+                    "epsilon",
+                    "agent",
+                    "spawn",
+                    "--name",
+                    "solo-p",
+                    "--workspace",
+                    "isolated",
+                    "--parent",
+                    "mesh",
+                ],
+            ),
+            (
+                "user_agent with --swarm",
+                vec![
+                    "epsilon",
+                    "agent",
+                    "spawn",
+                    "--kind",
+                    "user_agent",
+                    "--swarm",
+                    "sw-1",
+                ],
+            ),
+        ] {
+            let spawn = parse_spawn_args(argv);
+            let err = match prepare_agent_spawn_rpc_params(&spawn, false) {
+                Err(err) => err,
+                Ok(val) => panic!("{label} must fail closed, got {val}"),
+            };
+            assert!(
+                matches!(err, CliError::Usage(_)),
+                "{label} must return CliError::Usage, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_agent_spawn_rpc_params_preserves_swarm_member_and_user_agent_payloads() {
+        let swarm_spawn = parse_spawn_args([
+            "epsilon",
+            "agent",
+            "spawn",
+            "--swarm",
+            "sw-ctrl",
+            "--name",
+            "worker-1",
+            "--workspace",
+            "inherit",
+            "--skill",
+            "builtin:self-reflect",
+            "--brief",
+            "check status",
+            "--no-start",
+        ]);
+        let swarm_payload =
+            prepare_agent_spawn_rpc_params(&swarm_spawn, false).expect("swarm rpc payload");
+        assert_eq!(swarm_payload["kind"], "swarm_member");
+        assert_eq!(swarm_payload["swarm_id"], "sw-ctrl");
+        assert_eq!(swarm_payload["name"], "worker-1");
+        assert_eq!(swarm_payload["start"], false);
+        assert_eq!(swarm_payload["brief"], "check status");
+        assert_eq!(swarm_payload["skills"], json!(["builtin:self-reflect"]));
+        assert!(
+            swarm_payload
+                .get("requester")
+                .and_then(Value::as_str)
+                .is_some_and(|r| !r.is_empty())
+        );
+
+        let ua_spawn = parse_spawn_args([
+            "epsilon",
+            "agent",
+            "spawn",
+            "--kind",
+            "user_agent",
+            "--pin",
+            "home-box",
+            "--skill",
+            "builtin:chief-of-staff",
+        ]);
+        let ua_logical = build_agent_spawn_params(&ua_spawn).expect("ua logical");
+        let ua_rpc = prepare_agent_spawn_rpc_params(&ua_spawn, false).expect("ua rpc");
+        assert_eq!(ua_rpc, ua_logical);
     }
 }

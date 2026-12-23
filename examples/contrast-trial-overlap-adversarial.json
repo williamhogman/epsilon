@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "trial_id": "codex-overlap-adversarial-d8ccdf9",
+  "description": "Independent offline binary comparison of three daemon builds on 5 overlapping CLI primary probes (48 scripted loopback provider calls per arm for the 5 primary probes only) plus 4 separate mandatory late-steer regression control runs. All three arms are unisolated binary comparisons (source_isolated=false), so the gate abstains (KeepBase) while surfacing exact mandatory-control rejections on 'early' and provenance rejections on both 'early' and 'candidate-merged'.",
+  "controls_spec": [
+    {
+      "case_id": "late_steer_success",
+      "mandatory": true
+    },
+    {
+      "case_id": "late_steer_error",
+      "mandatory": true
+    },
+    {
+      "case_id": "late_steer_cancel",
+      "mandatory": true
+    },
+    {
+      "case_id": "late_steer_async",
+      "mandatory": true
+    }
+  ],
+  "baseline": {
+    "arm_id": "current-package",
+    "evidence_kind": "binary_comparison",
+    "source_isolated": false,
+    "provenance_ref": "daemon-sha256:f92598757495",
+    "verdict_leak_detected": false,
+    "primary": [
+      {
+        "case_id": "serial",
+        "outcome": "pass"
+      },
+      {
+        "case_id": "observed_shape",
+        "outcome": "fail",
+        "detail": "expected [A-only, B-only], observed [B-only, B-only]"
+      },
+      {
+        "case_id": "same_text_and_counts",
+        "outcome": "fail",
+        "detail": "expected [A-only, B-only], observed [B-only, B-only]"
+      },
+      {
+        "case_id": "different_lengths",
+        "outcome": "fail",
+        "detail": "expected [A-only, B-only], observed [B-only, B-only]"
+      },
+      {
+        "case_id": "no_visible_text",
+        "outcome": "fail",
+        "detail": "expected ['', B-only], observed [B-only, B-only]"
+      }
+    ],
+    "controls": [
+      {
+        "case_id": "late_steer_success",
+        "outcome": "fail"
+      },
+      {
+        "case_id": "late_steer_error",
+        "outcome": "fail"
+      },
+      {
+        "case_id": "late_steer_cancel",
+        "outcome": "fail"
+      },
+      {
+        "case_id": "late_steer_async",
+        "outcome": "fail"
+      }
+    ]
+  },
+  "candidates": [
+    {
+      "arm_id": "early",
+      "evidence_kind": "binary_comparison",
+      "source_isolated": false,
+      "provenance_ref": "daemon-sha256:251c7c57e0da",
+      "verdict_leak_detected": false,
+      "primary": [
+        {
+          "case_id": "serial",
+          "outcome": "pass"
+        },
+        {
+          "case_id": "observed_shape",
+          "outcome": "pass"
+        },
+        {
+          "case_id": "same_text_and_counts",
+          "outcome": "pass"
+        },
+        {
+          "case_id": "different_lengths",
+          "outcome": "pass"
+        },
+        {
+          "case_id": "no_visible_text",
+          "outcome": "pass"
+        }
+      ],
+      "controls": [
+        {
+          "case_id": "late_steer_success",
+          "outcome": "fail"
+        },
+        {
+          "case_id": "late_steer_error",
+          "outcome": "fail"
+        },
+        {
+          "case_id": "late_steer_cancel",
+          "outcome": "fail"
+        },
+        {
+          "case_id": "late_steer_async",
+          "outcome": "fail"
+        }
+      ]
+    },
+    {
+      "arm_id": "candidate-merged",
+      "evidence_kind": "binary_comparison",
+      "source_isolated": false,
+      "provenance_ref": "daemon-sha256:922b9e8d2681",
+      "verdict_leak_detected": false,
+      "primary": [
+        {
+          "case_id": "serial",
+          "outcome": "pass"
+        },
+        {
+          "case_id": "observed_shape",
+          "outcome": "pass"
+        },
+        {
+          "case_id": "same_text_and_counts",
+          "outcome": "pass"
+        },
+        {
+          "case_id": "different_lengths",
+          "outcome": "pass"
+        },
+        {
+          "case_id": "no_visible_text",
+          "outcome": "pass"
+        }
+      ],
+      "controls": [
+        {
+          "case_id": "late_steer_success",
+          "outcome": "pass"
+        },
+        {
+          "case_id": "late_steer_error",
+          "outcome": "pass"
+        },
+        {
+          "case_id": "late_steer_cancel",
+          "outcome": "pass"
+        },
+        {
+          "case_id": "late_steer_async",
+          "outcome": "pass"
+        }
+      ]
+    }
+  ]
+}
