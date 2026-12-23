@@ -11,6 +11,7 @@ pub mod bus;
 pub mod circuit_breaker;
 pub mod compute;
 pub mod contrast;
+pub mod credential_pool;
 pub mod discovery;
 pub mod dispatch;
 pub mod error;
@@ -91,6 +92,13 @@ pub use contrast::{
     CaseResult, ContrastBudgets, ContrastDecision, ContrastReport, ContrastTrial, ControlSpec,
     EvidenceKind, KeepBaseReason, MAX_CONTRAST_ID_LEN, RejectionReason, evaluate_contrast,
     format_contrast_review_markdown, is_safe_contrast_id,
+};
+pub use credential_pool::{
+    CredentialAcquire, CredentialFailureKind, CredentialFailureOutcome, CredentialHealthState,
+    CredentialInput, CredentialKeyStatus, CredentialLease, CredentialPool, CredentialPoolConfig,
+    CredentialPoolError, CredentialPoolSnapshot, DEFAULT_CREDENTIAL_BASE_COOLDOWN_MS,
+    DEFAULT_CREDENTIAL_MAX_COOLDOWN_MS, DEFAULT_CREDENTIAL_MAX_RETRY_AFTER_MS,
+    REDACTED_SECRET_PLACEHOLDER, derive_credential_key_id,
 };
 pub use discovery::{
     AgentsDoc, BuiltinSkill, DEFAULT_MAX_MEMORY_MD_BYTES, DiscoveryBundle, DiscoveryConfig,
