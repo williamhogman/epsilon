@@ -912,6 +912,89 @@ pub fn collect_request_call_ids(req: &ModelRequest) -> BTreeSet<String> {
     ids
 }
 
+/// Canonical allowlist of explicit documented blocked/malformed Gemini `FinishReason` tokens
+/// (`https://aistudio.google.com/api-reference/generate-content`, `PR-08`).
+///
+/// Unknown or non-policy finish reasons (such as `STOP`, `MAX_TOKENS`, `OTHER`, or
+/// `FINISH_REASON_UNSPECIFIED`) return `None` so unrelated policy stays out of scope.
+fn canonical_blocked_finish_reason(reason: &str) -> Option<&'static str> {
+    match reason.trim() {
+        "RECITATION" => Some("RECITATION"),
+        "SAFETY" => Some("SAFETY"),
+        "MALFORMED_FUNCTION_CALL" => Some("MALFORMED_FUNCTION_CALL"),
+        "MALFORMED_RESPONSE" => Some("MALFORMED_RESPONSE"),
+        "LANGUAGE" => Some("LANGUAGE"),
+        "BLOCKLIST" => Some("BLOCKLIST"),
+        "PROHIBITED_CONTENT" => Some("PROHIBITED_CONTENT"),
+        "SPII" => Some("SPII"),
+        "IMAGE_SAFETY" => Some("IMAGE_SAFETY"),
+        "IMAGE_PROHIBITED_CONTENT" => Some("IMAGE_PROHIBITED_CONTENT"),
+        "IMAGE_RECITATION" => Some("IMAGE_RECITATION"),
+        "UNEXPECTED_TOOL_CALL" => Some("UNEXPECTED_TOOL_CALL"),
+        "TOO_MANY_TOOL_CALLS" => Some("TOO_MANY_TOOL_CALLS"),
+        "MISSING_THOUGHT_SIGNATURE" => Some("MISSING_THOUGHT_SIGNATURE"),
+        "ESCALATION" => Some("ESCALATION"),
+        "PUP_LIMITED_DISABLED" => Some("PUP_LIMITED_DISABLED"),
+        _ => None,
+    }
+}
+
+/// Canonical sanitization of `promptFeedback.blockReason` tokens (`PR-08`).
+///
+/// Empty/whitespace strings and `BLOCK_REASON_UNSPECIFIED` are NOT blocks (`None`).
+/// Documented `BlockReason` values return their exact static canonical token; any unknown
+/// explicit non-empty `blockReason` fails closed as static `"UNKNOWN"` without ever
+/// interpolating arbitrary provider text.
+fn canonical_prompt_block_reason(reason: &str) -> Option<&'static str> {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() || trimmed == "BLOCK_REASON_UNSPECIFIED" {
+        return None;
+    }
+    Some(match trimmed {
+        "SAFETY" => "SAFETY",
+        "BLOCKLIST" => "BLOCKLIST",
+        "PROHIBITED_CONTENT" => "PROHIBITED_CONTENT",
+        "IMAGE_SAFETY" => "IMAGE_SAFETY",
+        "OTHER" => "OTHER",
+        _ => "UNKNOWN",
+    })
+}
+
+fn chunk_prompt_block_reason(chunk: &GenerateContentResponse) -> Option<&'static str> {
+    chunk
+        .prompt_feedback
+        .as_ref()
+        .and_then(|feedback| feedback.block_reason.as_deref())
+        .and_then(canonical_prompt_block_reason)
+}
+
+fn chunk_candidate_blocked_finish_reason(chunk: &GenerateContentResponse) -> Option<&'static str> {
+    chunk
+        .candidates
+        .first()
+        .and_then(|candidate| candidate.finish_reason.as_deref())
+        .and_then(canonical_blocked_finish_reason)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockedTerminalOutcome {
+    PromptBlocked(&'static str),
+    CandidateBlocked(&'static str),
+}
+
+impl BlockedTerminalOutcome {
+    fn to_error(self) -> CoreError {
+        match self {
+            Self::PromptBlocked(reason) => {
+                CoreError::Model(format!("Gemini blocked prompt: {reason}"))
+            }
+            Self::CandidateBlocked(reason) => {
+                CoreError::Model(format!("Gemini response blocked/malformed: {reason}"))
+            }
+        }
+    }
+}
+
 /// Stateful converter mapping ordered `GenerateContentResponse` SSE chunks to `ModelStreamEvent`s (`PR-07`).
 #[derive(Debug)]
 pub struct StreamChunkConverter {
@@ -919,6 +1002,7 @@ pub struct StreamChunkConverter {
     next_call_index: u64,
     latest_usage: Option<TokenUsage>,
     latest_finish_reason: Option<String>,
+    blocked_outcome: Option<BlockedTerminalOutcome>,
     seen_any_chunk: bool,
     current_phase: StreamWatchdogPhase,
 }
@@ -930,6 +1014,7 @@ impl Default for StreamChunkConverter {
             next_call_index: 0,
             latest_usage: None,
             latest_finish_reason: None,
+            blocked_outcome: None,
             seen_any_chunk: false,
             current_phase: StreamWatchdogPhase::AwaitingFirstByte,
         }
@@ -956,6 +1041,12 @@ impl StreamChunkConverter {
         self.current_phase
     }
 
+    /// Return the latched sanitized non-transient terminal error if a blocked/malformed
+    /// outcome has already been observed on this stream.
+    pub(crate) fn blocked_error(&self) -> Option<CoreError> {
+        self.blocked_outcome.map(BlockedTerminalOutcome::to_error)
+    }
+
     fn next_synthetic_call_id(&mut self) -> String {
         loop {
             let candidate = format!("{SYNTHETIC_CALL_ID_PREFIX}{}", self.next_call_index);
@@ -967,24 +1058,54 @@ impl StreamChunkConverter {
     }
 
     /// Convert one `GenerateContentResponse` chunk into zero or more `ModelStreamEvent`s.
+    ///
+    /// Preserves the direct no-usage no-candidate `promptFeedback.blockReason` -> `Err` contract
+    /// while latching the sanitized reason-only outcome and preserving `usageMetadata` when present.
     pub fn push_chunk(
+        &mut self,
+        chunk: GenerateContentResponse,
+    ) -> CoreResult<Vec<ModelStreamEvent>> {
+        let legacy_no_usage_prompt_block = self.blocked_outcome.is_none()
+            && chunk.candidates.is_empty()
+            && chunk.usage_metadata.is_none()
+            && chunk_prompt_block_reason(&chunk).is_some();
+        let events = self.push_stream_chunk(chunk)?;
+        if legacy_no_usage_prompt_block && let Some(err) = self.blocked_error() {
+            return Err(err);
+        }
+        Ok(events)
+    }
+
+    /// Streaming chunk ingestion used by `GeminiClient`'s SSE loop (`PR-07`, `PR-08`).
+    ///
+    /// Monotonically latches blocked/malformed prompt or candidate outcomes without aborting
+    /// before trailing `usageMetadata` frames arrive, suppresses all content from known-blocked
+    /// and subsequent chunks, and defers the sanitized terminal `Err` to [`Self::finish`].
+    pub(crate) fn push_stream_chunk(
         &mut self,
         chunk: GenerateContentResponse,
     ) -> CoreResult<Vec<ModelStreamEvent>> {
         self.seen_any_chunk = true;
         let mut events = Vec::new();
 
-        if chunk.candidates.is_empty()
-            && let Some(ref feedback) = chunk.prompt_feedback
-            && let Some(ref reason) = feedback.block_reason
-        {
-            let detail = feedback
-                .block_reason_message
-                .as_deref()
-                .filter(|m| !m.trim().is_empty())
-                .map(|m| format!("{reason}: {m}"))
-                .unwrap_or_else(|| reason.clone());
-            return Err(CoreError::Model(format!("Gemini blocked prompt: {detail}")));
+        if self.blocked_outcome.is_none() {
+            if let Some(reason) = chunk_prompt_block_reason(&chunk) {
+                self.blocked_outcome = Some(BlockedTerminalOutcome::PromptBlocked(reason));
+            } else if let Some(reason) = chunk_candidate_blocked_finish_reason(&chunk) {
+                self.blocked_outcome = Some(BlockedTerminalOutcome::CandidateBlocked(reason));
+            }
+        }
+
+        if self.blocked_outcome.is_some() {
+            // Suppress all candidate content (thoughts, text, tool calls) and ignore any
+            // contradictory/later STOP once blocked, while still recording `usageMetadata`.
+            self.current_phase = StreamWatchdogPhase::AwaitingDone;
+            if let Some(usage_meta) = chunk.usage_metadata {
+                let usage = TokenUsage::from(usage_meta);
+                self.latest_usage = Some(usage);
+                events.push(ModelStreamEvent::Usage(usage));
+            }
+            return Ok(events);
         }
 
         if let Some(candidate) = chunk.candidates.first() {
@@ -1100,12 +1221,15 @@ impl StreamChunkConverter {
     }
 
     /// Finalize the stream, emitting the terminal `ModelStreamEvent::Done` or failing closed if
-    /// empty or truncated before a terminal `finishReason` (`PR-07`, `PR-08`).
+    /// empty, blocked/malformed, or truncated before a terminal `finishReason` (`PR-07`, `PR-08`).
     pub fn finish(&self) -> CoreResult<ModelStreamEvent> {
         if !self.seen_any_chunk {
             return Err(CoreError::Model(
                 "Gemini SSE stream ended without any response chunks".to_owned(),
             ));
+        }
+        if let Some(err) = self.blocked_error() {
+            return Err(err);
         }
         let Some(ref finish_reason) = self.latest_finish_reason else {
             return Err(CoreError::Model(

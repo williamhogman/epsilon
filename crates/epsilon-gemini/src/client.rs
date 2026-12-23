@@ -884,6 +884,12 @@ impl SseStreamState {
         None
     }
 
+    fn fail_stream(&mut self, err: CoreError) {
+        let final_err = self.converter.blocked_error().unwrap_or(err);
+        self.pending.push_back(Err(final_err));
+        self.finished = true;
+    }
+
     fn ingest_frames(&mut self, frames: Vec<SseFrame>) {
         for frame in frames {
             match frame {
@@ -903,15 +909,14 @@ impl SseStreamState {
                     self.watchdog
                         .on_wire_comment(self.wire_bytes_received, now_ms);
                     if let Some(err) = self.check_watchdog_abort(now_ms) {
-                        self.pending.push_back(Err(err));
-                        self.finished = true;
+                        self.fail_stream(err);
                         break;
                     }
                     self.maybe_emit_progress(phase, true);
                 }
                 SseFrame::Event { data, .. } => {
                     match parse_sse_json_chunk(&data, &self.secret_to_redact)
-                        .and_then(|chunk| self.converter.push_chunk(chunk))
+                        .and_then(|chunk| self.converter.push_stream_chunk(chunk))
                     {
                         Ok(events) => {
                             let converter_phase = self.converter.current_phase();
@@ -956,8 +961,7 @@ impl SseStreamState {
                             }
                         }
                         Err(err) => {
-                            self.pending.push_back(Err(err));
-                            self.finished = true;
+                            self.fail_stream(err);
                             break;
                         }
                     }
@@ -1016,8 +1020,7 @@ fn build_event_stream(
                     () = tokio::time::sleep_until(deadline) => {
                         let eval_now = state.now_ms().max(deadline_ms);
                         if let Some(err) = state.check_watchdog_abort(eval_now) {
-                            state.finished = true;
-                            return Some((Err(err), state));
+                            state.fail_stream(err);
                         }
                         continue;
                     }
@@ -1055,8 +1058,7 @@ fn build_event_stream(
                                         .watchdog
                                         .on_wire_comment(state.wire_bytes_received, now_ms);
                                     if let Some(err) = state.check_watchdog_abort(now_ms) {
-                                        state.pending.push_back(Err(err));
-                                        state.finished = true;
+                                        state.fail_stream(err);
                                     } else {
                                         state.maybe_emit_progress(phase, true);
                                     }
@@ -1066,26 +1068,20 @@ fn build_event_stream(
                             }
                         }
                         Err(err) => {
-                            state.finished = true;
-                            return Some((Err(err), state));
+                            state.fail_stream(err);
                         }
                     }
                 }
                 Some(Err(err)) => {
-                    state.finished = true;
                     let safe =
                         redact_secret(&err.without_url().to_string(), &state.secret_to_redact);
-                    return Some((
-                        Err(CoreError::Model(format!("Gemini SSE stream error: {safe}"))),
-                        state,
-                    ));
+                    state.fail_stream(CoreError::Model(format!("Gemini SSE stream error: {safe}")));
                 }
                 None => {
                     match state.parser.finish() {
                         Ok(frames) => state.ingest_frames(frames),
                         Err(err) => {
-                            state.finished = true;
-                            return Some((Err(err), state));
+                            state.fail_stream(err);
                         }
                     }
                     if !state.finished {
