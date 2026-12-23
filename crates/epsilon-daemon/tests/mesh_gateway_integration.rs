@@ -1592,10 +1592,19 @@ async fn background_iroh_supervisor_serves_gateway_snapshot_and_proxy_without_ma
                 .await
         });
     }
-    let (res_ab, res_ba) = tokio::join!(
-        futures::future::join_all(a_to_b),
-        futures::future::join_all(b_to_a)
-    );
+    // Poll both batches together only after all clients are connected. Each result is checked
+    // against its direction below, regardless of completion order.
+    async fn run_proxies<F: Future>(calls: Vec<F>) -> Vec<F::Output> {
+        let mut results = Vec::with_capacity(calls.len());
+        let mut pending: Vec<_> = calls.into_iter().map(Box::pin).collect();
+        while !pending.is_empty() {
+            let (response, _, rest) = futures::future::select_all(pending).await;
+            results.push(response);
+            pending = rest;
+        }
+        results
+    }
+    let (res_ab, res_ba) = tokio::join!(run_proxies(a_to_b), run_proxies(b_to_a));
     for r in res_ab {
         let v = r.expect("A -> B proxy under permit saturation must succeed");
         assert_eq!(v["result"]["swarms_count"], json!(1));
