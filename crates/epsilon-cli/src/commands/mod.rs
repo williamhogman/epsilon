@@ -113,13 +113,6 @@ pub enum CliError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("MCP tool '{server}/{tool}' returned an error: {message}")]
-    McpToolError {
-        server: String,
-        tool: String,
-        message: String,
-    },
-
     #[error("{message}")]
     ExitCode { code: u8, message: String },
 }

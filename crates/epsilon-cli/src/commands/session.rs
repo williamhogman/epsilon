@@ -373,17 +373,36 @@ pub(super) async fn run_mcp_command(
     is_remote: bool,
     args: McpArgs,
 ) -> CliResult<()> {
-    let workspace_path = resolve_mcp_workspace_path(is_remote, args.cwd.as_deref())?;
+    let workspace_res = resolve_mcp_workspace_path(is_remote, args.cwd.as_deref());
 
     match args.command {
         McpCommands::Servers { json: json_out } => {
+            let workspace_path = match workspace_res {
+                Ok(ws) => ws,
+                Err(err) => {
+                    return Err(if json_out {
+                        emit_mcp_error_json(None, err)
+                    } else {
+                        err
+                    });
+                }
+            };
             let mut params = json!({});
             if let Some(ws) = workspace_path
                 && let Some(obj) = params.as_object_mut()
             {
                 obj.insert("workspace_path".to_owned(), Value::String(ws));
             }
-            let val = client.call("mcp.servers", params).await?;
+            let val = match client.call("mcp.servers", params).await {
+                Ok(val) => val,
+                Err(err) => {
+                    return Err(if json_out {
+                        emit_mcp_error_json(None, err.into())
+                    } else {
+                        err.into()
+                    });
+                }
+            };
             if json_out {
                 print_json(&val)?;
             } else {
@@ -409,6 +428,16 @@ pub(super) async fn run_mcp_command(
             filter,
             json: json_out,
         } => {
+            let workspace_path = match workspace_res {
+                Ok(ws) => ws,
+                Err(err) => {
+                    return Err(if json_out {
+                        emit_mcp_error_json(Some(&server), err)
+                    } else {
+                        err
+                    });
+                }
+            };
             let mut params = json!({ "server": server });
             if let Some(obj) = params.as_object_mut() {
                 if let Some(f) = filter {
@@ -418,7 +447,16 @@ pub(super) async fn run_mcp_command(
                     obj.insert("workspace_path".to_owned(), Value::String(ws));
                 }
             }
-            let val = client.call("mcp.tools", params).await?;
+            let val = match client.call("mcp.tools", params).await {
+                Ok(val) => val,
+                Err(err) => {
+                    return Err(if json_out {
+                        emit_mcp_error_json(Some(&server), err.into())
+                    } else {
+                        err.into()
+                    });
+                }
+            };
             if json_out {
                 print_json(&val)?;
             } else {
@@ -437,7 +475,14 @@ pub(super) async fn run_mcp_command(
             }
         }
         McpCommands::Call { server, tool, json } => {
-            let arguments = parse_mcp_call_arguments(json.as_deref())?;
+            let workspace_path = match workspace_res {
+                Ok(ws) => ws,
+                Err(err) => return Err(emit_mcp_call_error_json(&server, &tool, err)),
+            };
+            let arguments = match parse_mcp_call_arguments(json.as_deref()) {
+                Ok(arguments) => arguments,
+                Err(err) => return Err(emit_mcp_call_error_json(&server, &tool, err)),
+            };
             let mut params = json!({
                 "server": server,
                 "tool": tool,
@@ -448,18 +493,20 @@ pub(super) async fn run_mcp_command(
             {
                 obj.insert("workspace_path".to_owned(), Value::String(ws));
             }
-            let val = client.call("mcp.call", params).await?;
+            let val = match client.call("mcp.call", params).await {
+                Ok(val) => val,
+                Err(err) => return Err(emit_mcp_call_error_json(&server, &tool, err.into())),
+            };
             if let Some(call_res) = val
                 .get("result")
                 .and_then(|v| serde_json::from_value::<McpCallResult>(v.clone()).ok())
             {
                 print_json(&serde_json::to_value(&call_res)?)?;
                 if call_res.is_error {
-                    return Err(CliError::McpToolError {
-                        server: call_res.server,
-                        tool: call_res.tool,
-                        message: call_res.content.to_string(),
-                    });
+                    return Err(CliError::ReportedJson(format!(
+                        "MCP tool '{}/{}' returned an error: {}",
+                        call_res.server, call_res.tool, call_res.content
+                    )));
                 }
             } else {
                 print_json(&val)?;
@@ -469,13 +516,32 @@ pub(super) async fn run_mcp_command(
             server,
             json: json_out,
         } => {
+            let workspace_path = match workspace_res {
+                Ok(ws) => ws,
+                Err(err) => {
+                    return Err(if json_out {
+                        emit_mcp_error_json(Some(&server), err)
+                    } else {
+                        err
+                    });
+                }
+            };
             let mut params = json!({ "server": server });
             if let Some(ws) = workspace_path
                 && let Some(obj) = params.as_object_mut()
             {
                 obj.insert("workspace_path".to_owned(), Value::String(ws));
             }
-            let val = client.call("mcp.restart", params).await?;
+            let val = match client.call("mcp.restart", params).await {
+                Ok(val) => val,
+                Err(err) => {
+                    return Err(if json_out {
+                        emit_mcp_error_json(Some(&server), err.into())
+                    } else {
+                        err.into()
+                    });
+                }
+            };
             if json_out {
                 print_json(&val)?;
             } else if let Some(info) = val
@@ -492,6 +558,86 @@ pub(super) async fn run_mcp_command(
         }
     }
     Ok(())
+}
+
+fn mcp_error_details(err: &CliError) -> (&'static str, Option<i64>, String) {
+    let message = err.to_string();
+    let (code, lower) = match err {
+        CliError::Rpc(RpcClientError::Rpc {
+            code,
+            message: rpc_msg,
+            ..
+        }) => (Some(i64::from(*code)), rpc_msg.to_ascii_lowercase()),
+        _ => (None, message.to_ascii_lowercase()),
+    };
+    let primary = lower
+        .split(" (stderr:")
+        .next()
+        .unwrap_or(&lower)
+        .split("; stderr:")
+        .next()
+        .unwrap_or(&lower);
+    let kind = match err {
+        CliError::Json(_) => "invalid_arguments",
+        _ if primary.contains("timed out") || primary.contains("timeout") => "timeout",
+        _ if primary.contains("unsupported mcp protocolversion") => "protocol_error",
+        _ if primary.contains("malformed") => "malformed_result",
+        _ if primary.contains("protocolversion") => "protocol_error",
+        _ if primary.contains("exited")
+            || primary.contains("eof")
+            || primary.contains("broken pipe")
+            || primary.contains("writing to mcp stdio")
+            || primary.contains("reader terminated") =>
+        {
+            "crash"
+        }
+        _ if primary.contains("tool arguments must be a json object")
+            || primary.contains("must not be empty") =>
+        {
+            "invalid_arguments"
+        }
+        CliError::Rpc(RpcClientError::Rpc { .. }) => "rpc_error",
+        _ => "mcp_error",
+    };
+    (kind, code, message)
+}
+
+fn build_mcp_error_object(err: &CliError) -> (Value, String) {
+    let (kind, code, message) = mcp_error_details(err);
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("kind".to_owned(), Value::String(kind.to_owned()));
+    if let Some(code) = code {
+        err_obj.insert("code".to_owned(), json!(code));
+    }
+    err_obj.insert("message".to_owned(), Value::String(message.clone()));
+    (Value::Object(err_obj), message)
+}
+
+fn emit_mcp_call_error_json(server: &str, tool: &str, err: CliError) -> CliError {
+    let (error_obj, message) = build_mcp_error_object(&err);
+    let payload = json!({
+        "server": server,
+        "tool": tool,
+        "is_error": true,
+        "error": error_obj,
+    });
+    if let Err(io_err) = print_json(&payload) {
+        return io_err;
+    }
+    CliError::ReportedJson(message)
+}
+
+fn emit_mcp_error_json(server: Option<&str>, err: CliError) -> CliError {
+    let (error_obj, message) = build_mcp_error_object(&err);
+    let mut payload = serde_json::Map::new();
+    if let Some(server) = server {
+        payload.insert("server".to_owned(), Value::String(server.to_owned()));
+    }
+    payload.insert("error".to_owned(), error_obj);
+    if let Err(io_err) = print_json(&Value::Object(payload)) {
+        return io_err;
+    }
+    CliError::ReportedJson(message)
 }
 
 fn parse_mcp_call_arguments(raw_arg: Option<&str>) -> CliResult<Value> {

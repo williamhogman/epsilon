@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -65,6 +65,18 @@ impl ServerEntry {
             health,
         }
     }
+
+    async fn shutdown(&self) {
+        let _gate = self.connect_gate.lock().await;
+        let old = {
+            let mut state = self.state.lock().await;
+            state.health = McpServerHealth::Stopped;
+            state.transport.take()
+        };
+        if let Some(transport) = old {
+            transport.close().await;
+        }
+    }
 }
 
 /// Filter discovered MCP tools for `epsilon mcp tools <server> [filter]`.
@@ -90,12 +102,14 @@ pub fn filter_tools(tools: Vec<McpToolInfo>, filter: Option<&str>) -> Vec<McpToo
 /// Daemon-managed persistent MCP server connection pool (ADR 0006, `PR-04`).
 pub struct McpPool {
     config: McpConfig,
+    workspace_root: Option<PathBuf>,
     entries: BTreeMap<String, Arc<ServerEntry>>,
 }
 
 impl fmt::Debug for McpPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("McpPool")
+            .field("workspace_root", &self.workspace_root)
             .field("servers", &self.entries.keys().collect::<Vec<_>>())
             .finish()
     }
@@ -120,18 +134,47 @@ impl McpPool {
             .iter()
             .map(|(name, spec)| (name.clone(), Arc::new(ServerEntry::new(spec.clone()))))
             .collect();
-        Self { config, entries }
+        Self {
+            config,
+            workspace_root: None,
+            entries,
+        }
+    }
+
+    /// Create a persistent MCP pool bound to a specific workspace directory.
+    ///
+    /// Stdio servers spawned by this pool run with `workspace_root` as their working directory.
+    pub fn from_config_for_workspace(
+        config: McpConfig,
+        workspace_root: impl Into<PathBuf>,
+    ) -> Self {
+        let entries = config
+            .servers
+            .iter()
+            .map(|(name, spec)| (name.clone(), Arc::new(ServerEntry::new(spec.clone()))))
+            .collect();
+        Self {
+            config,
+            workspace_root: Some(workspace_root.into()),
+            entries,
+        }
     }
 
     /// Load merged global + project MCP configuration for `workspace_root` and build a pool.
     pub fn load_for_workspace(workspace_root: impl AsRef<Path>) -> CoreResult<Self> {
-        let config = McpConfig::load_for_workspace(workspace_root)?;
-        Ok(Self::from_config(config))
+        let root = workspace_root.as_ref().to_path_buf();
+        let config = McpConfig::load_for_workspace(&root)?;
+        Ok(Self::from_config_for_workspace(config, root))
     }
 
     /// Inspect the underlying validated MCP configuration.
     pub fn config(&self) -> &McpConfig {
         &self.config
+    }
+
+    /// Return the workspace directory bound to this pool, if any.
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
     }
 
     /// Eagerly connect a single configured server if not already connected.
@@ -153,18 +196,52 @@ impl McpPool {
         infos
     }
 
+    /// Rebuild this pool from an updated [`McpConfig`], preserving live server entries whose
+    /// specification is unchanged (unless explicitly forced via `force_replace_server`), and
+    /// cleanly shutting down every removed or replaced server entry.
+    pub async fn rebuild_with_config(
+        &self,
+        new_config: McpConfig,
+        force_replace_server: Option<&str>,
+    ) -> Self {
+        let mut entries = BTreeMap::new();
+        let mut retired = Vec::new();
+
+        for (name, new_spec) in &new_config.servers {
+            let preserve = self.entries.get(name).filter(|old_entry| {
+                old_entry.spec == *new_spec && force_replace_server != Some(name.as_str())
+            });
+            if let Some(old_entry) = preserve {
+                entries.insert(name.clone(), Arc::clone(old_entry));
+            } else {
+                if let Some(old_entry) = self.entries.get(name) {
+                    retired.push(Arc::clone(old_entry));
+                }
+                entries.insert(name.clone(), Arc::new(ServerEntry::new(new_spec.clone())));
+            }
+        }
+
+        for (name, old_entry) in &self.entries {
+            if !new_config.servers.contains_key(name) {
+                retired.push(Arc::clone(old_entry));
+            }
+        }
+
+        for entry in retired {
+            entry.shutdown().await;
+        }
+
+        Self {
+            config: new_config,
+            workspace_root: self.workspace_root.clone(),
+            entries,
+        }
+    }
+
     /// Cleanly shut down all active MCP transports and mark servers `Stopped`.
     pub async fn shutdown(&self) {
         for entry in self.entries.values() {
-            let _gate = entry.connect_gate.lock().await;
-            let old = {
-                let mut state = entry.state.lock().await;
-                state.health = McpServerHealth::Stopped;
-                state.transport.take()
-            };
-            if let Some(transport) = old {
-                transport.close().await;
-            }
+            entry.shutdown().await;
         }
     }
 
@@ -207,7 +284,7 @@ impl McpPool {
     async fn spawn_and_handshake(&self, entry: &ServerEntry) -> CoreResult<Arc<dyn McpTransport>> {
         let transport: Arc<dyn McpTransport> = match &entry.spec.transport {
             McpTransportSpec::Stdio { command, args, env } => {
-                match StdioTransport::spawn(command, args, env) {
+                match StdioTransport::spawn(command, args, env, self.workspace_root.as_deref()) {
                     Ok(t) => Arc::new(t),
                     Err(err) => {
                         let reason = format_transport_error(&err);

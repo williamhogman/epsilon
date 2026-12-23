@@ -1416,3 +1416,705 @@ async fn http_500_malformed_payloads_and_timeout_isolate_faults_and_recover() {
     pool.shutdown().await;
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn mcp01_null_and_non_array_tools_call_content_fails_closed_and_marks_unhealthy() {
+    let dir = TestTempDir::new("mcp01-null-content");
+    let script = dir.path().join("mcp01_server.py");
+    fs::write(
+        &script,
+        r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mcp01", "version": "1.0"},
+            },
+        })
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/call":
+        name = params.get("name")
+        if name == "empty_content":
+            content = []
+        elif name == "null_content":
+            content = None
+        elif name == "string_content":
+            content = "text"
+        elif name == "null_item_content":
+            content = [None]
+        else:
+            content = [{"type": "text", "text": "ok"}]
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"content": content, "isError": False},
+        })
+"#,
+    )
+    .expect("write mcp01 script");
+
+    let pool = stdio_pool_for_script(&script, 5_000);
+
+    // Control: empty array content `[]` is valid per MCP spec.
+    let empty_res = pool
+        .call_tool("mock", "empty_content", json!({}))
+        .await
+        .expect("empty content array should succeed");
+    assert_eq!(empty_res.content, json!([]));
+    assert!(!empty_res.is_error);
+    assert_eq!(
+        pool.list_servers().await.expect("list_servers")[0].health,
+        McpServerHealth::Healthy
+    );
+
+    // Null content must fail closed and mark server Unhealthy.
+    let null_err = pool
+        .call_tool("mock", "null_content", json!({}))
+        .await
+        .expect_err("null content must fail");
+    assert!(
+        null_err
+            .to_string()
+            .contains("malformed MCP tools/call result"),
+        "unexpected error for null content: {null_err}"
+    );
+    assert!(matches!(
+        pool.list_servers().await.expect("list_servers")[0].health,
+        McpServerHealth::Unhealthy { ref reason } if reason.contains("malformed MCP tools/call result")
+    ));
+
+    // Non-array string content must fail closed and mark server Unhealthy.
+    let str_err = pool
+        .call_tool("mock", "string_content", json!({}))
+        .await
+        .expect_err("string content must fail");
+    assert!(
+        str_err
+            .to_string()
+            .contains("malformed MCP tools/call result"),
+        "unexpected error for string content: {str_err}"
+    );
+    assert!(matches!(
+        pool.list_servers().await.expect("list_servers")[0].health,
+        McpServerHealth::Unhealthy { .. }
+    ));
+
+    // Array with non-object item `[null]` must fail closed and mark server Unhealthy.
+    let item_err = pool
+        .call_tool("mock", "null_item_content", json!({}))
+        .await
+        .expect_err("[null] content must fail");
+    assert!(
+        item_err
+            .to_string()
+            .contains("content item must be a JSON object"),
+        "unexpected error for [null] content: {item_err}"
+    );
+    assert!(matches!(
+        pool.list_servers().await.expect("list_servers")[0].health,
+        McpServerHealth::Unhealthy { .. }
+    ));
+
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp02_unrecognized_protocol_version_rejected_on_initialize_and_restart() {
+    let dir = TestTempDir::new("mcp02-proto-version");
+    let script = dir.path().join("mcp02_server.py");
+    fs::write(
+        &script,
+        r#"import json, os, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": os.environ.get("MOCK_PROTOCOL_VERSION", "2025-03-26"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mcp02", "version": "1.0"},
+            },
+        })
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/call":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"content": [{"type": "text", "text": "pong"}], "isError": False},
+        })
+"#,
+    )
+    .expect("write mcp02 script");
+
+    let make_pool = |version: &str| {
+        let mut env = BTreeMap::new();
+        env.insert("MOCK_PROTOCOL_VERSION".to_string(), version.to_string());
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "ver".to_string(),
+            McpServerSpec {
+                name: "ver".to_string(),
+                description: "protocolVersion test server".to_string(),
+                transport: McpTransportSpec::Stdio {
+                    command: "python3".to_string(),
+                    args: vec![script.to_string_lossy().into_owned()],
+                    env,
+                },
+                timeout_ms: 5_000,
+                initialize_timeout_ms: Some(DEFAULT_INITIALIZE_TIMEOUT_MS),
+            },
+        );
+        McpPool::from_config(McpConfig { servers })
+    };
+
+    // Unrecognized protocolVersion must be rejected and leave server Unhealthy.
+    let bad_pool = make_pool("not-an-mcp-version");
+    let restart_err = bad_pool
+        .restart_server("ver")
+        .await
+        .expect_err("unrecognized protocolVersion must fail restart");
+    assert!(
+        restart_err
+            .to_string()
+            .contains("unsupported MCP protocolVersion 'not-an-mcp-version'"),
+        "unexpected error: {restart_err}"
+    );
+    assert!(matches!(
+        bad_pool.list_servers().await.expect("list_servers")[0].health,
+        McpServerHealth::Unhealthy { ref reason }
+            if reason.contains("unsupported MCP protocolVersion 'not-an-mcp-version'")
+    ));
+    let call_err = bad_pool
+        .call_tool("ver", "ping", json!({}))
+        .await
+        .expect_err("unrecognized protocolVersion must fail call_tool");
+    assert!(
+        call_err
+            .to_string()
+            .contains("unsupported MCP protocolVersion"),
+        "unexpected error: {call_err}"
+    );
+    bad_pool.shutdown().await;
+
+    // Supported versions must negotiate cleanly and reach Healthy.
+    for valid in ["2024-11-05", "2025-03-26"] {
+        let good_pool = make_pool(valid);
+        let info = good_pool
+            .restart_server("ver")
+            .await
+            .expect("supported protocolVersion should succeed");
+        assert_eq!(info.health, McpServerHealth::Healthy);
+        let res = good_pool
+            .call_tool("ver", "ping", json!({}))
+            .await
+            .expect("call after valid handshake should succeed");
+        assert!(!res.is_error);
+        good_pool.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn mcp04_exited_server_with_helper_holding_stdout_reaped_and_marked_unhealthy() {
+    let dir = TestTempDir::new("mcp04-helper-stdout-zombie");
+    let script = dir.path().join("mcp04_server.py");
+    let helper_pid_file = dir.path().join("helper.pid");
+    let trigger_file = dir.path().join("exit.trigger");
+
+    fs::write(
+        &script,
+        r#"import json, os, subprocess, sys, threading, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mcp04", "version": "1.0"},
+            },
+        })
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/call":
+        args = params.get("arguments") or {}
+        helper = subprocess.Popen(
+            ["sleep", "30"],
+            stdin=subprocess.DEVNULL,
+            stdout=sys.stdout,
+            stderr=sys.stderr,
+        )
+        with open(args["helper_pid_file"], "w") as fh:
+            fh.write(str(helper.pid))
+
+        trigger = args["trigger_file"]
+        def exit_when_triggered():
+            while not os.path.exists(trigger):
+                time.sleep(0.005)
+            os._exit(7)
+
+        threading.Thread(target=exit_when_triggered, daemon=True).start()
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": json.dumps({"server_pid": os.getpid(), "helper_pid": helper.pid}),
+                }],
+                "isError": False,
+            },
+        })
+"#,
+    )
+    .expect("write mcp04 script");
+
+    let pool = stdio_pool_for_script(&script, 5_000);
+    let reply = pool
+        .call_tool(
+            "mock",
+            "spawn_and_exit",
+            json!({
+                "helper_pid_file": helper_pid_file.to_string_lossy(),
+                "trigger_file": trigger_file.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("initial call before exit must succeed");
+
+    let text = reply.content[0]["text"].as_str().expect("text payload");
+    let info: Value = serde_json::from_str(text).expect("parse pid json");
+    let server_pid = info["server_pid"].as_u64().expect("server_pid") as u32;
+    let helper_pid = info["helper_pid"].as_u64().expect("helper_pid") as u32;
+    assert_eq!(
+        fs::read_to_string(&helper_pid_file)
+            .expect("read helper pid file")
+            .trim()
+            .parse::<u32>()
+            .expect("parse helper pid"),
+        helper_pid
+    );
+    assert_eq!(
+        pool.list_servers().await.expect("list_servers")[0].health,
+        McpServerHealth::Healthy
+    );
+    assert!(pid_is_present_or_zombie(server_pid).await);
+    assert!(pid_is_present_or_zombie(helper_pid).await);
+
+    // Trigger server exit(7) while helper `sleep 30` still holds stdout/stderr open.
+    fs::write(&trigger_file, "go\n").expect("write exit trigger");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let unhealthy_reason = loop {
+        let servers = pool.list_servers().await.expect("list_servers");
+        if let McpServerHealth::Unhealthy { reason } = &servers[0].health {
+            break reason.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "exited server with helper holding stdout never became Unhealthy; still {:?}",
+            servers[0].health
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(
+        unhealthy_reason.contains("exited") && unhealthy_reason.contains('7'),
+        "expected exit status 7 in unhealthy reason, got: {unhealthy_reason}"
+    );
+
+    // Server must already be reaped (zero zombie) and helper must also be terminated.
+    assert!(
+        !pid_is_present_or_zombie(server_pid).await,
+        "exited server pid={server_pid} remained unreaped/zombie"
+    );
+    assert!(
+        !pid_is_present_or_zombie(helper_pid).await,
+        "lingering helper pid={helper_pid} was not terminated on server exit"
+    );
+
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp05_restart_terminates_old_server_helper_processes() {
+    let dir = TestTempDir::new("mcp05-restart-helper-cleanup");
+    let script = dir.path().join("mcp05_server.py");
+    let helper_pid_file = dir.path().join("helper.pid");
+
+    fs::write(
+        &script,
+        r#"import json, os, subprocess, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mcp05", "version": "1.0"},
+            },
+        })
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/call":
+        args = params.get("arguments") or {}
+        helper = subprocess.Popen(
+            ["sleep", "30"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with open(args["helper_pid_file"], "w") as fh:
+            fh.write(str(helper.pid))
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": json.dumps({"server_pid": os.getpid(), "helper_pid": helper.pid}),
+                }],
+                "isError": False,
+            },
+        })
+"#,
+    )
+    .expect("write mcp05 script");
+
+    let pool = stdio_pool_for_script(&script, 5_000);
+    let r1 = pool
+        .call_tool(
+            "mock",
+            "spawn_helper",
+            json!({ "helper_pid_file": helper_pid_file.to_string_lossy() }),
+        )
+        .await
+        .expect("first call spawning detached helper");
+    let info1: Value =
+        serde_json::from_str(r1.content[0]["text"].as_str().expect("text")).expect("json");
+    let server_pid_1 = info1["server_pid"].as_u64().expect("server_pid_1") as u32;
+    let helper_pid_1 = info1["helper_pid"].as_u64().expect("helper_pid_1") as u32;
+    assert!(pid_is_present_or_zombie(server_pid_1).await);
+    assert!(pid_is_present_or_zombie(helper_pid_1).await);
+
+    // Restart must terminate both the old server and its detached-stdio helper.
+    let restarted = pool
+        .restart_server("mock")
+        .await
+        .expect("restart_server should succeed");
+    assert_eq!(restarted.health, McpServerHealth::Healthy);
+    assert!(
+        !pid_is_present_or_zombie(server_pid_1).await,
+        "old server pid={server_pid_1} survived restart"
+    );
+    assert!(
+        !pid_is_present_or_zombie(helper_pid_1).await,
+        "old helper pid={helper_pid_1} survived restart"
+    );
+
+    let r2 = pool
+        .call_tool(
+            "mock",
+            "spawn_helper",
+            json!({ "helper_pid_file": helper_pid_file.to_string_lossy() }),
+        )
+        .await
+        .expect("second call after restart");
+    let info2: Value =
+        serde_json::from_str(r2.content[0]["text"].as_str().expect("text")).expect("json");
+    let server_pid_2 = info2["server_pid"].as_u64().expect("server_pid_2") as u32;
+    let helper_pid_2 = info2["helper_pid"].as_u64().expect("helper_pid_2") as u32;
+    assert_ne!(server_pid_2, server_pid_1);
+
+    pool.shutdown().await;
+    assert!(
+        !pid_is_present_or_zombie(server_pid_2).await,
+        "server pid={server_pid_2} survived shutdown"
+    );
+    assert!(
+        !pid_is_present_or_zombie(helper_pid_2).await,
+        "helper pid={helper_pid_2} survived shutdown"
+    );
+}
+
+#[tokio::test]
+async fn mcp07_workspace_pool_spawns_stdio_server_in_workspace_cwd() {
+    let dir_a = TestTempDir::new("mcp07-ws-a");
+    let dir_b = TestTempDir::new("mcp07-ws-b");
+    fs::create_dir_all(dir_b.path().join(".epsilon")).expect("create .epsilon in B");
+
+    // Put `./server.py` ONLY inside Workspace B (not A, not process cwd).
+    let server_b = dir_b.path().join("server.py");
+    fs::write(
+        &server_b,
+        r#"import json, os, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "ws-b-server", "version": "1.0"},
+            },
+        })
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/call":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": os.getcwd()}],
+                "isError": False,
+            },
+        })
+"#,
+    )
+    .expect("write server.py in B");
+    assert!(!dir_a.path().join("server.py").exists());
+
+    fs::write(
+        dir_b.path().join(".epsilon/mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "ws_local": {
+                    "command": "python3",
+                    "args": ["./server.py"]
+                }
+            }
+        }))
+        .expect("serialize mcp.json"),
+    )
+    .expect("write .epsilon/mcp.json in B");
+
+    let pool = McpPool::load_for_workspace(dir_b.path()).expect("load pool for workspace B");
+    assert_eq!(pool.workspace_root(), Some(dir_b.path()));
+
+    let res = pool
+        .call_tool("ws_local", "get_cwd", json!({}))
+        .await
+        .expect("python3 ./server.py should resolve and run in workspace B");
+    let reported_cwd = PathBuf::from(res.content[0]["text"].as_str().expect("cwd text"));
+    let expected_b = fs::canonicalize(dir_b.path()).expect("canonicalize B");
+    let actual_b = fs::canonicalize(&reported_cwd).expect("canonicalize reported cwd");
+    assert_eq!(
+        actual_b, expected_b,
+        "stdio server must run in workspace B, not daemon/process cwd"
+    );
+
+    pool.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp08_pool_rebuild_with_config_preserves_unchanged_replaces_changed_and_stops_removed() {
+    let dir = TestTempDir::new("mcp08-rebuild");
+    let server_script = dir.path().join("tagged_server.py");
+    fs::write(
+        &server_script,
+        r#"import json, os, sys
+
+tag = "default"
+for arg in sys.argv[1:]:
+    if arg.startswith("--tag="):
+        tag = arg.split("=", 1)[1]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "tagged", "version": "1.0"},
+            },
+        })
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/call":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps({"pid": os.getpid(), "tag": tag})}],
+                "isError": False,
+            },
+        })
+"#,
+    )
+    .expect("write tagged_server.py");
+
+    let script_str = server_script.to_string_lossy().into_owned();
+    let cfg_v1 = McpConfig::from_json_str(
+        &serde_json::to_string(&json!({
+            "mcpServers": {
+                "alpha": { "command": "python3", "args": [&script_str, "--tag=alpha-v1"] },
+                "beta":  { "command": "python3", "args": [&script_str, "--tag=beta-v1"] },
+                "gamma": { "command": "python3", "args": [&script_str, "--tag=gamma-v1"] },
+                "delta": { "command": "python3", "args": [&script_str, "--tag=delta-v1"] }
+            }
+        }))
+        .expect("serialize v1"),
+    )
+    .expect("parse v1");
+
+    let pool_v1 = McpPool::from_config_for_workspace(cfg_v1, dir.path());
+
+    async fn call_info(pool: &McpPool, srv: &str) -> (i32, String) {
+        let res = pool
+            .call_tool(srv, "whoami", json!({}))
+            .await
+            .expect("call whoami");
+        let payload: Value = serde_json::from_str(res.content[0]["text"].as_str().expect("text"))
+            .expect("json payload");
+        (
+            payload["pid"].as_i64().expect("pid") as i32,
+            payload["tag"].as_str().expect("tag").to_owned(),
+        )
+    }
+
+    let (alpha_pid_1, alpha_tag_1) = call_info(&pool_v1, "alpha").await;
+    let (beta_pid_1, _) = call_info(&pool_v1, "beta").await;
+    let (gamma_pid_1, gamma_tag_1) = call_info(&pool_v1, "gamma").await;
+    let (delta_pid_1, delta_tag_1) = call_info(&pool_v1, "delta").await;
+    assert_eq!(alpha_tag_1, "alpha-v1");
+    assert_eq!(gamma_tag_1, "gamma-v1");
+    assert_eq!(delta_tag_1, "delta-v1");
+
+    // Update: alpha forced-replaced with new args, beta removed, gamma unchanged, delta changed.
+    let cfg_v2 = McpConfig::from_json_str(
+        &serde_json::to_string(&json!({
+            "mcpServers": {
+                "alpha": { "command": "python3", "args": [&script_str, "--tag=alpha-v2"] },
+                "gamma": { "command": "python3", "args": [&script_str, "--tag=gamma-v1"] },
+                "delta": { "command": "python3", "args": [&script_str, "--tag=delta-v2"] }
+            }
+        }))
+        .expect("serialize v2"),
+    )
+    .expect("parse v2");
+
+    let pool_v2 = pool_v1.rebuild_with_config(cfg_v2, Some("alpha")).await;
+    assert_eq!(pool_v2.workspace_root(), Some(dir.path()));
+    assert!(!pool_v2.config().servers.contains_key("beta"));
+    assert!(pool_v2.config().servers.contains_key("alpha"));
+    assert!(pool_v2.config().servers.contains_key("gamma"));
+    assert!(pool_v2.config().servers.contains_key("delta"));
+
+    let is_alive = |pid: i32| {
+        // SAFETY: kill(pid, 0) only probes process existence without delivering a signal.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        }
+    };
+
+    // Retired entries (alpha v1, beta v1, delta v1) must already be terminated and reaped.
+    assert!(!is_alive(alpha_pid_1), "old alpha must be stopped");
+    assert!(!is_alive(beta_pid_1), "removed beta must be stopped");
+    assert!(!is_alive(delta_pid_1), "changed delta must be stopped");
+    // Unchanged gamma must stay alive with the exact same PID.
+    assert!(is_alive(gamma_pid_1), "unchanged gamma must stay alive");
+
+    let (alpha_pid_2, alpha_tag_2) = call_info(&pool_v2, "alpha").await;
+    let (gamma_pid_2, gamma_tag_2) = call_info(&pool_v2, "gamma").await;
+    let (delta_pid_2, delta_tag_2) = call_info(&pool_v2, "delta").await;
+    assert_ne!(alpha_pid_2, alpha_pid_1);
+    assert_eq!(alpha_tag_2, "alpha-v2");
+    assert_eq!(gamma_pid_2, gamma_pid_1);
+    assert_eq!(gamma_tag_2, "gamma-v1");
+    assert_ne!(delta_pid_2, delta_pid_1);
+    assert_eq!(delta_tag_2, "delta-v2");
+
+    let beta_err = pool_v2
+        .call_tool("beta", "whoami", json!({}))
+        .await
+        .expect_err("removed beta must fail as not configured");
+    assert!(
+        beta_err.to_string().contains("not configured"),
+        "unexpected error: {beta_err}"
+    );
+
+    pool_v2.shutdown().await;
+}
