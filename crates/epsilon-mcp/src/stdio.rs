@@ -1,8 +1,9 @@
 //! Persistent stdio MCP transport with JSON-RPC 2.0 multiplexing and fault detection (`PR-04`, `PR-08`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -21,8 +22,24 @@ use crate::transport::McpTransport;
 
 const MAX_STDERR_BYTES: usize = 4096;
 const EOF_REAP_GRACE: Duration = Duration::from_millis(50);
+const PGID_TERM_GRACE: Duration = Duration::from_millis(200);
+#[cfg(unix)]
+const PGID_KILL_POLL_GRACE: Duration = Duration::from_millis(200);
+#[cfg(unix)]
+const PGID_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 type WaiterTx = oneshot::Sender<Result<Value, TransportError>>;
+
+#[derive(Debug, Clone, Copy)]
+enum ChildControl {
+    Terminate,
+    StdoutEof,
+}
+
+enum ChildWaitEvent {
+    Exited(std::io::Result<ExitStatus>),
+    Control(ChildControl),
+}
 
 #[derive(Default)]
 struct PendingState {
@@ -36,30 +53,56 @@ fn lock_pending(pending: &Arc<StdMutex<PendingState>>) -> StdMutexGuard<'_, Pend
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn resolve_stdio_program(command: &str, working_dir: Option<&Path>) -> PathBuf {
+    let cmd_path = Path::new(command);
+    let has_separator = command.contains('/')
+        || (std::path::MAIN_SEPARATOR != '/' && command.contains(std::path::MAIN_SEPARATOR));
+    if let Some(dir) = working_dir
+        && cmd_path.is_relative()
+        && has_separator
+    {
+        dir.join(cmd_path)
+    } else {
+        PathBuf::from(command)
+    }
+}
+
 /// Persistent child-process MCP transport over newline-delimited JSON-RPC 2.0 stdio.
 pub(crate) struct StdioTransport {
     next_id: AtomicU64,
     stdin: Mutex<ChildStdin>,
     pending: Arc<StdMutex<PendingState>>,
     stderr_buf: Arc<Mutex<String>>,
-    child: Arc<Mutex<Option<Child>>>,
+    #[cfg(unix)]
+    pgid: Option<i32>,
+    pgid_cleaned: Arc<AtomicBool>,
+    ctrl_tx: mpsc::UnboundedSender<ChildControl>,
+    exited_rx: watch::Receiver<bool>,
     reader_task: JoinHandle<()>,
     stderr_task: JoinHandle<()>,
+    child_task: JoinHandle<()>,
 }
 
 impl StdioTransport {
-    /// Spawn the configured MCP stdio subprocess (`kill_on_drop(true)`).
+    /// Spawn the configured MCP stdio subprocess (`kill_on_drop(true)` and dedicated process group on Unix).
     pub(crate) fn spawn(
         command: &str,
         args: &[String],
         env: &BTreeMap<String, String>,
+        working_dir: Option<&Path>,
     ) -> Result<Self, TransportError> {
-        let mut cmd = Command::new(command);
+        let program = resolve_stdio_program(command, working_dir);
+        let mut cmd = Command::new(&program);
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
+        #[cfg(unix)]
+        cmd.process_group(0);
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -67,6 +110,12 @@ impl StdioTransport {
         let mut child = cmd.spawn().map_err(|err| {
             TransportError::Fault(format!("failed to spawn stdio command '{command}': {err}"))
         })?;
+
+        #[cfg(unix)]
+        let pgid = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&p| p > 1);
 
         let stdin = child.stdin.take().ok_or_else(|| {
             TransportError::Fault(format!("stdio command '{command}' missing stdin pipe"))
@@ -80,14 +129,26 @@ impl StdioTransport {
 
         let pending = Arc::new(StdMutex::new(PendingState::default()));
         let stderr_buf = Arc::new(Mutex::new(String::new()));
-        let child = Arc::new(Mutex::new(Some(child)));
+        let pgid_cleaned = Arc::new(AtomicBool::new(false));
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (exited_tx, exited_rx) = watch::channel(false);
 
         let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_buf)));
+        let child_task = tokio::spawn(supervise_child(
+            child,
+            #[cfg(unix)]
+            pgid,
+            Arc::clone(&pgid_cleaned),
+            Arc::clone(&pending),
+            Arc::clone(&stderr_buf),
+            ctrl_rx,
+            exited_tx,
+        ));
         let reader_task = tokio::spawn(read_stdout_loop(
             stdout,
             Arc::clone(&pending),
-            Arc::clone(&stderr_buf),
-            Arc::clone(&child),
+            ctrl_tx.clone(),
+            exited_rx.clone(),
         ));
 
         Ok(Self {
@@ -95,9 +156,14 @@ impl StdioTransport {
             stdin: Mutex::new(stdin),
             pending,
             stderr_buf,
-            child,
+            #[cfg(unix)]
+            pgid,
+            pgid_cleaned,
+            ctrl_tx,
+            exited_rx,
             reader_task,
             stderr_task,
+            child_task,
         })
     }
 
@@ -151,8 +217,15 @@ impl StdioTransport {
 
 impl Drop for StdioTransport {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self.pgid_cleaned.load(Ordering::Acquire)
+            && let Some(pgid) = self.pgid
+        {
+            signal_process_group(pgid, libc::SIGKILL);
+        }
         self.reader_task.abort();
         self.stderr_task.abort();
+        self.child_task.abort();
     }
 }
 
@@ -238,7 +311,9 @@ impl McpTransport for StdioTransport {
         fail_all_pending(&self.pending, "MCP stdio transport closed");
         self.reader_task.abort();
         self.stderr_task.abort();
-        reap_child(&self.child, true).await;
+        let _ = self.ctrl_tx.send(ChildControl::Terminate);
+        let mut rx = self.exited_rx.clone();
+        let _ = rx.wait_for(|&done| done).await;
     }
 }
 
@@ -260,25 +335,172 @@ fn fail_all_pending(pending: &Arc<StdMutex<PendingState>>, reason: &str) {
     }
 }
 
-async fn reap_child(child: &Arc<Mutex<Option<Child>>>, kill: bool) {
-    let mut guard = child.lock().await;
-    if let Some(child_proc) = guard.as_mut() {
-        if kill {
-            let _ = child_proc.kill().await;
-            let _ = child_proc.wait().await;
-        } else {
-            // On stdout EOF the process has normally already exited; wait briefly to reap cleanly
-            // before forcing kill if a misbehaving child closed stdout without exiting.
-            if tokio::time::timeout(EOF_REAP_GRACE, child_proc.wait())
-                .await
-                .is_err()
-            {
-                let _ = child_proc.kill().await;
-                let _ = child_proc.wait().await;
+async fn append_stderr_snapshot(base: String, stderr_buf: &Arc<Mutex<String>>) -> String {
+    let stderr = stderr_buf.lock().await;
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        base
+    } else {
+        format!("{base} (stderr: {trimmed})")
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: i32, sig: i32) {
+    if pgid <= 1 {
+        return;
+    }
+    // SAFETY: `pgid > 1` targets only the dedicated child process group created via
+    // `Command::process_group(0)`, never PID 0 (our own process group) or -1 (all processes).
+    unsafe {
+        let _ = libc::kill(-pgid, sig);
+    }
+}
+
+#[cfg(unix)]
+fn process_group_has_members(pgid: i32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    // SAFETY: Sending signal 0 to `-pgid` (`pgid > 1`) probes process-group liveness without
+    // delivering a signal.
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+async fn cleanup_process_group(pgid: Option<i32>, term_grace: Duration, send_initial_term: bool) {
+    let Some(pgid) = pgid.filter(|&p| p > 1) else {
+        return;
+    };
+    if !process_group_has_members(pgid) {
+        return;
+    }
+    if send_initial_term {
+        signal_process_group(pgid, libc::SIGTERM);
+    }
+    let term_deadline = Instant::now() + term_grace;
+    while process_group_has_members(pgid) && Instant::now() < term_deadline {
+        tokio::time::sleep(PGID_POLL_INTERVAL).await;
+    }
+    if process_group_has_members(pgid) {
+        signal_process_group(pgid, libc::SIGKILL);
+        let kill_deadline = Instant::now() + PGID_KILL_POLL_GRACE;
+        while process_group_has_members(pgid) && Instant::now() < kill_deadline {
+            tokio::time::sleep(PGID_POLL_INTERVAL).await;
+        }
+    }
+}
+
+async fn terminate_child_and_group(child: &mut Child, #[cfg(unix)] pgid: Option<i32>) {
+    let started = Instant::now();
+    #[cfg(unix)]
+    if let Some(pgid) = pgid {
+        signal_process_group(pgid, libc::SIGTERM);
+    } else {
+        let _ = child.start_kill();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.start_kill();
+    }
+
+    let exited_in_grace = tokio::time::timeout(PGID_TERM_GRACE, child.wait())
+        .await
+        .is_ok();
+    if !exited_in_grace {
+        #[cfg(unix)]
+        if let Some(pgid) = pgid {
+            signal_process_group(pgid, libc::SIGKILL);
+        }
+        let _ = child.kill().await;
+    }
+
+    // `child` is now reaped, so probing `-pgid` only sees surviving helper processes.
+    #[cfg(unix)]
+    {
+        let remaining = PGID_TERM_GRACE.saturating_sub(started.elapsed());
+        cleanup_process_group(pgid, remaining, false).await;
+    }
+    #[cfg(not(unix))]
+    let _ = started;
+}
+
+async fn supervise_child(
+    mut child: Child,
+    #[cfg(unix)] pgid: Option<i32>,
+    pgid_cleaned: Arc<AtomicBool>,
+    pending: Arc<StdMutex<PendingState>>,
+    stderr_buf: Arc<Mutex<String>>,
+    mut ctrl_rx: mpsc::UnboundedReceiver<ChildControl>,
+    exited_tx: watch::Sender<bool>,
+) {
+    let event = tokio::select! {
+        wait_res = child.wait() => ChildWaitEvent::Exited(wait_res),
+        ctrl = ctrl_rx.recv() => ChildWaitEvent::Control(ctrl.unwrap_or(ChildControl::Terminate)),
+    };
+
+    match event {
+        ChildWaitEvent::Exited(wait_res) => {
+            // `child.wait()` has already reaped the server process; mark fault immediately
+            // without waiting for stdout/stderr EOF (a lingering helper may still hold pipes).
+            let base = match wait_res {
+                Ok(status) => format!("MCP stdio process exited unexpectedly ({status})"),
+                Err(err) => format!("MCP stdio process exited unexpectedly (wait error: {err})"),
+            };
+            let reason = append_stderr_snapshot(base, &stderr_buf).await;
+            fail_all_pending(&pending, &reason);
+            #[cfg(unix)]
+            cleanup_process_group(pgid, PGID_TERM_GRACE, true).await;
+        }
+        ChildWaitEvent::Control(ChildControl::StdoutEof) => {
+            match tokio::time::timeout(EOF_REAP_GRACE, child.wait()).await {
+                Ok(Ok(status)) => {
+                    let base =
+                        format!("MCP stdio process exited unexpectedly ({status}; EOF on stdout)");
+                    let reason = append_stderr_snapshot(base, &stderr_buf).await;
+                    fail_all_pending(&pending, &reason);
+                    #[cfg(unix)]
+                    cleanup_process_group(pgid, PGID_TERM_GRACE, true).await;
+                }
+                Ok(Err(err)) => {
+                    let base = format!(
+                        "MCP stdio process exited unexpectedly (EOF on stdout; wait error: {err})"
+                    );
+                    let reason = append_stderr_snapshot(base, &stderr_buf).await;
+                    fail_all_pending(&pending, &reason);
+                    #[cfg(unix)]
+                    cleanup_process_group(pgid, PGID_TERM_GRACE, true).await;
+                }
+                Err(_) => {
+                    let base =
+                        "MCP stdio process closed stdout unexpectedly (EOF on stdout)".to_string();
+                    let reason = append_stderr_snapshot(base, &stderr_buf).await;
+                    fail_all_pending(&pending, &reason);
+                    terminate_child_and_group(
+                        &mut child,
+                        #[cfg(unix)]
+                        pgid,
+                    )
+                    .await;
+                }
             }
         }
-        *guard = None;
+        ChildWaitEvent::Control(ChildControl::Terminate) => {
+            terminate_child_and_group(
+                &mut child,
+                #[cfg(unix)]
+                pgid,
+            )
+            .await;
+        }
     }
+
+    pgid_cleaned.store(true, Ordering::Release);
+    let _ = exited_tx.send(true);
 }
 
 async fn drain_stderr(mut stderr: ChildStderr, stderr_buf: Arc<Mutex<String>>) {
@@ -306,8 +528,8 @@ async fn drain_stderr(mut stderr: ChildStderr, stderr_buf: Arc<Mutex<String>>) {
 async fn read_stdout_loop(
     stdout: ChildStdout,
     pending: Arc<StdMutex<PendingState>>,
-    stderr_buf: Arc<Mutex<String>>,
-    child: Arc<Mutex<Option<Child>>>,
+    ctrl_tx: mpsc::UnboundedSender<ChildControl>,
+    mut exited_rx: watch::Receiver<bool>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -316,16 +538,12 @@ async fn read_stdout_loop(
         line.clear();
         match reader.read_line(&mut line).await {
             Ok(0) => {
-                reap_child(&child, false).await;
-                let stderr_snippet = stderr_buf.lock().await.trim().to_string();
-                let reason = if stderr_snippet.is_empty() {
-                    "MCP stdio process exited unexpectedly (EOF on stdout)".to_string()
-                } else {
-                    format!(
-                        "MCP stdio process exited unexpectedly (EOF on stdout; stderr: {stderr_snippet})"
-                    )
-                };
-                fail_all_pending(&pending, &reason);
+                let _ = ctrl_tx.send(ChildControl::StdoutEof);
+                let _ = exited_rx.wait_for(|&done| done).await;
+                fail_all_pending(
+                    &pending,
+                    "MCP stdio process exited unexpectedly (EOF on stdout)",
+                );
                 break;
             }
             Ok(_) => {
@@ -340,8 +558,9 @@ async fn read_stdout_loop(
                             let _ = tx.send(outcome);
                         } else {
                             let reason = format!("MCP stdio JSON-RPC response for unknown id {id}");
-                            reap_child(&child, true).await;
                             fail_all_pending(&pending, &reason);
+                            let _ = ctrl_tx.send(ChildControl::Terminate);
+                            let _ = exited_rx.wait_for(|&done| done).await;
                             break;
                         }
                     }
@@ -359,21 +578,24 @@ async fn read_stdout_loop(
                         let reason = format!(
                             "MCP stdio server returned null-id JSON-RPC error {code}: {message}"
                         );
-                        reap_child(&child, true).await;
                         fail_all_pending(&pending, &reason);
+                        let _ = ctrl_tx.send(ChildControl::Terminate);
+                        let _ = exited_rx.wait_for(|&done| done).await;
                         break;
                     }
                     Err(err) => {
-                        reap_child(&child, true).await;
                         fail_all_pending(&pending, &err);
+                        let _ = ctrl_tx.send(ChildControl::Terminate);
+                        let _ = exited_rx.wait_for(|&done| done).await;
                         break;
                     }
                 }
             }
             Err(err) => {
                 let reason = format!("error reading MCP stdio stdout: {err}");
-                reap_child(&child, true).await;
                 fail_all_pending(&pending, &reason);
+                let _ = ctrl_tx.send(ChildControl::Terminate);
+                let _ = exited_rx.wait_for(|&done| done).await;
                 break;
             }
         }

@@ -65,12 +65,8 @@ impl DaemonState {
 
     pub(super) async fn rpc_mcp_restart(&self, params: Value) -> Result<Value, RpcError> {
         let params: McpRestartParams = parse_params(params)?;
-        let client = self
-            .mcp_client_for(params.workspace_path.as_deref())
-            .await
-            .map_err(map_core_err)?;
-        let server = client
-            .restart_server(&params.server)
+        let server = self
+            .restart_mcp_server(params.workspace_path.as_deref(), &params.server)
             .await
             .map_err(map_core_err)?;
         Ok(json!({ "server": server }))

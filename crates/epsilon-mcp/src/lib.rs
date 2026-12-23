@@ -11,4 +11,4 @@ pub use config::{
     DEFAULT_INITIALIZE_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, McpConfig, McpServerSpec, McpTransportSpec,
 };
 pub use pool::{McpPool, filter_tools};
-pub use protocol::MCP_PROTOCOL_VERSION;
+pub use protocol::{MCP_PROTOCOL_VERSION, SUPPORTED_MCP_PROTOCOL_VERSIONS};

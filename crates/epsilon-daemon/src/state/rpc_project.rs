@@ -9,9 +9,9 @@ use epsilon_core::{
     EffectiveProjectConfig, SwarmManager, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID,
     UpdateProjectRequest, build_user_agent_system_prompt_with_projects,
     canonicalize_or_validate_git_remote, chief_of_staff_boot_snapshot, constant_time_eq,
-    is_ed25519_peer_id_hex, load_effective_project_config, resolve_cross_node_project_slug,
-    sign_backup_snapshot, sign_epoch_fence, user_agent_to_agent_record, user_agent_to_scope_node,
-    validate_project_slug,
+    is_ed25519_peer_id_hex, load_effective_project_config, normalize_posix_path,
+    resolve_cross_node_project_slug, sign_backup_snapshot, sign_epoch_fence,
+    user_agent_to_agent_record, user_agent_to_scope_node, validate_project_slug,
 };
 use epsilon_proto::{
     AgentLifecycleState, EpochFenceNotice, MemberState, NodeTrustTier, PeerId, ProjectRecord,
@@ -192,6 +192,8 @@ impl DaemonState {
             })
             .await
             .map_err(map_core_err)?;
+        self.invalidate_workspace_mcp_pools_for_repo(&record.repo_path)
+            .await;
         self.mirror_project_to_scope_store(&record)
             .await
             .map_err(map_core_err)?;
@@ -273,13 +275,14 @@ impl DaemonState {
         } else {
             None
         };
+        let existing_repo_path = store
+            .get(params.slug.as_str())
+            .await
+            .ok()
+            .map(|r| r.repo_path);
         let effective_repo_for_paths = match params.repo_path.as_deref() {
             Some(rp) => Some(std::path::PathBuf::from(rp)),
-            None => store
-                .get(params.slug.as_str())
-                .await
-                .ok()
-                .map(|r| std::path::PathBuf::from(r.repo_path)),
+            None => existing_repo_path.as_ref().map(std::path::PathBuf::from),
         };
         let validated_mcp_update = match params.mcp_config_path {
             Some(Some(raw)) => {
@@ -333,9 +336,17 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
         drop(store);
-        if mcp_changed {
-            // Invalidate cached workspace MCP pools so updated `mcp_config_path` takes effect.
-            self.workspace_mcp_pools.lock().await.clear();
+        let repo_changed = existing_repo_path.as_deref().is_some_and(|old| {
+            normalize_posix_path(old) != normalize_posix_path(&record.repo_path)
+        });
+        if mcp_changed || repo_changed {
+            // Invalidate only cached workspace MCP pools matching this project (and its previous
+            // repo path if moved) so unrelated workspaces keep their live persistent servers.
+            self.invalidate_workspace_mcp_pools_for_repo(&record.repo_path)
+                .await;
+            if repo_changed && let Some(old_repo) = existing_repo_path.as_deref() {
+                self.invalidate_workspace_mcp_pools_for_repo(old_repo).await;
+            }
         }
         self.mirror_project_to_scope_store(&record)
             .await
@@ -385,6 +396,8 @@ impl DaemonState {
             .delete(params.slug.as_str())
             .await
             .map_err(map_core_err)?;
+        self.invalidate_workspace_mcp_pools_for_repo(&project.repo_path)
+            .await;
         if let Ok(scope_id) = ScopeId::new(project.slug.as_str()) {
             let removed = {
                 let mut scopes = self.scope_store.lock().await;

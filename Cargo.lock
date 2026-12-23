@@ -1120,6 +1120,7 @@ dependencies = [
  "async-trait",
  "epsilon-core",
  "epsilon-proto",
+ "libc",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

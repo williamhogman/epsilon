@@ -36,9 +36,9 @@ use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
     AgentDisposition, BoardMessage, CardRefRole, CausalProvenance, DEFAULT_MAX_ARTIFACT_BYTES,
     DaemonEvent, DaemonRpcMethod, DirenvMode, DispatchAck, EntryId, EntryKind, EventEnvelope,
-    EventScope, FaultClass, GatewayNodeSnapshot, MemberState, ModelConfig, PeerId, ProjectRecord,
-    ProjectSlug, ProjectSpendReport, PromptMode, RpcError, RpcProxyResponse, RpcRequest,
-    RpcResponse, ScheduleId, ScopeId, SessionId, SessionState, SwarmId, SwarmRoster,
+    EventScope, FaultClass, GatewayNodeSnapshot, McpServerInfo, MemberState, ModelConfig, PeerId,
+    ProjectRecord, ProjectSlug, ProjectSpendReport, PromptMode, RpcError, RpcProxyResponse,
+    RpcRequest, RpcResponse, ScheduleId, ScopeId, SessionId, SessionState, SwarmId, SwarmRoster,
     SystemNoticeKind, TaskId, TaskInfo, UserAgentPlacement, UserAgentRecord, WaitReason,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
@@ -409,8 +409,10 @@ pub struct DaemonState {
     provider_runtime: Arc<StdRwLock<ProviderRuntimeState>>,
     workspace: Arc<dyn WorkspaceBackend>,
     injected_mcp: Option<Arc<dyn McpClient>>,
-    global_mcp_pool: Option<Arc<McpPool>>,
+    global_mcp_reload_lock: AsyncMutex<()>,
+    global_mcp_pool: AsyncMutex<Option<Arc<McpPool>>>,
     workspace_mcp_pools: AsyncMutex<BTreeMap<String, Arc<McpPool>>>,
+    workspace_mcp_locks: StdMutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     events: Arc<EventHub>,
     sessions: AsyncMutex<BTreeMap<SessionId, Arc<SessionRecord>>>,
     /// Read/write barrier for session loading: concurrent cold per-session loads take read() +
@@ -759,8 +761,10 @@ impl DaemonState {
             provider_runtime,
             workspace,
             injected_mcp,
-            global_mcp_pool,
+            global_mcp_reload_lock: AsyncMutex::new(()),
+            global_mcp_pool: AsyncMutex::new(global_mcp_pool),
             workspace_mcp_pools: AsyncMutex::new(BTreeMap::new()),
+            workspace_mcp_locks: StdMutex::new(BTreeMap::new()),
             events,
             sessions: AsyncMutex::new(BTreeMap::new()),
             session_load_lock: tokio::sync::RwLock::new(()),
@@ -3134,7 +3138,8 @@ impl DaemonState {
         if let Some(os_runner) = &self.os_process {
             os_runner.terminate_all_active_tasks_on_shutdown().await;
         }
-        if let Some(pool) = &self.global_mcp_pool {
+        let global_pool = self.global_mcp_pool.lock().await.take();
+        if let Some(pool) = global_pool {
             pool.shutdown().await;
         }
         let pools: Vec<Arc<McpPool>> = {
@@ -3180,6 +3185,62 @@ impl DaemonState {
         )
     }
 
+    pub(super) fn workspace_matches_repo(norm_workspace: &str, repo_path: &str) -> bool {
+        if repo_path.trim().is_empty() {
+            return false;
+        }
+        let repo = normalize_posix_path(repo_path);
+        norm_workspace == repo
+            || (repo == "/" && norm_workspace.starts_with('/'))
+            || norm_workspace
+                .strip_prefix(&repo)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    fn workspace_mcp_lock(&self, norm_workspace: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .workspace_mcp_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(norm_workspace.to_owned())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    pub(super) async fn invalidate_workspace_mcp_pools_for_repo(&self, repo_path: &str) {
+        let mut keys = BTreeSet::new();
+        {
+            let pools = self.workspace_mcp_pools.lock().await;
+            for key in pools.keys() {
+                if Self::workspace_matches_repo(key, repo_path) {
+                    keys.insert(key.clone());
+                }
+            }
+        }
+        {
+            let locks = self
+                .workspace_mcp_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for key in locks.keys() {
+                if Self::workspace_matches_repo(key, repo_path) {
+                    keys.insert(key.clone());
+                }
+            }
+        }
+
+        for key in keys {
+            let ws_lock = self.workspace_mcp_lock(&key);
+            let _ws_guard = ws_lock.lock().await;
+            let removed = self.workspace_mcp_pools.lock().await.remove(&key);
+            if let Some(pool) = removed {
+                pool.shutdown().await;
+            }
+        }
+    }
+
     async fn resolve_workspace_mcp_config_path(
         &self,
         norm_workspace: &str,
@@ -3188,14 +3249,8 @@ impl DaemonState {
         if let Ok(projects) = self.project_store.lock().await.list().await {
             let matched = projects
                 .into_iter()
-                .filter(|p| {
-                    let repo = normalize_posix_path(&p.repo_path);
-                    norm_workspace == repo
-                        || norm_workspace
-                            .strip_prefix(&repo)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                })
-                .max_by_key(|p| p.repo_path.len());
+                .filter(|p| Self::workspace_matches_repo(norm_workspace, &p.repo_path))
+                .max_by_key(|p| normalize_posix_path(&p.repo_path).len());
             if let Some(proj) = matched
                 && let Some(raw_mcp) = proj.mcp_config_path.as_deref()
             {
@@ -3246,6 +3301,12 @@ impl DaemonState {
                 let dyn_client: Arc<dyn McpClient> = existing;
                 return Ok(dyn_client);
             }
+            let ws_lock = self.workspace_mcp_lock(&norm);
+            let _ws_guard = ws_lock.lock().await;
+            if let Some(existing) = self.workspace_mcp_pools.lock().await.get(&norm).cloned() {
+                let dyn_client: Arc<dyn McpClient> = existing;
+                return Ok(dyn_client);
+            }
             let global_path = self.config.global_config_dir.join("mcp.json");
             let project_path = self.resolve_workspace_mcp_config_path(&norm).await?;
             let cfg = McpConfig::load_merged_async(
@@ -3253,7 +3314,10 @@ impl DaemonState {
                 Some(project_path.as_path()),
             )
             .await?;
-            let pool = Arc::new(McpPool::from_config(cfg));
+            let pool = Arc::new(McpPool::from_config_for_workspace(
+                cfg,
+                std::path::PathBuf::from(&norm),
+            ));
             self.workspace_mcp_pools
                 .lock()
                 .await
@@ -3264,10 +3328,65 @@ impl DaemonState {
 
         let pool = self
             .global_mcp_pool
+            .lock()
+            .await
             .clone()
             .unwrap_or_else(|| Arc::new(McpPool::new()));
         let dyn_client: Arc<dyn McpClient> = pool;
         Ok(dyn_client)
+    }
+
+    pub(super) async fn restart_mcp_server(
+        &self,
+        workspace_path: Option<&str>,
+        server: &str,
+    ) -> CoreResult<McpServerInfo> {
+        if let Some(client) = &self.injected_mcp {
+            return client.restart_server(server).await;
+        }
+
+        if let Some(ws) = workspace_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = normalize_posix_path(ws);
+            let ws_lock = self.workspace_mcp_lock(&norm);
+            let new_pool = {
+                let _ws_guard = ws_lock.lock().await;
+                let global_path = self.config.global_config_dir.join("mcp.json");
+                let project_path = self.resolve_workspace_mcp_config_path(&norm).await?;
+                let new_cfg = McpConfig::load_merged_async(
+                    Some(global_path.as_path()),
+                    Some(project_path.as_path()),
+                )
+                .await?;
+                let old_pool = self.workspace_mcp_pools.lock().await.get(&norm).cloned();
+                let new_pool = match old_pool {
+                    Some(old) => Arc::new(old.rebuild_with_config(new_cfg, Some(server)).await),
+                    None => Arc::new(McpPool::from_config_for_workspace(
+                        new_cfg,
+                        std::path::PathBuf::from(&norm),
+                    )),
+                };
+                self.workspace_mcp_pools
+                    .lock()
+                    .await
+                    .insert(norm, Arc::clone(&new_pool));
+                new_pool
+            };
+            return new_pool.restart_server(server).await;
+        }
+
+        let new_pool = {
+            let _global_guard = self.global_mcp_reload_lock.lock().await;
+            let global_path = self.config.global_config_dir.join("mcp.json");
+            let new_cfg = McpConfig::load_merged_async(Some(global_path.as_path()), None).await?;
+            let old_pool = self.global_mcp_pool.lock().await.clone();
+            let new_pool = match old_pool {
+                Some(old) => Arc::new(old.rebuild_with_config(new_cfg, Some(server)).await),
+                None => Arc::new(McpPool::from_config(new_cfg)),
+            };
+            *self.global_mcp_pool.lock().await = Some(Arc::clone(&new_pool));
+            new_pool
+        };
+        new_pool.restart_server(server).await
     }
 
     async fn flush_session_events(&self, record: &SessionRecord) {

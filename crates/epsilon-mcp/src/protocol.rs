@@ -8,6 +8,10 @@ use serde_json::{Value, json};
 /// MCP protocol version advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
+/// MCP protocol versions supported by this client during `initialize` negotiation.
+pub const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
 /// JSON-RPC version string required on every frame.
 pub const JSONRPC_VERSION: &str = "2.0";
 
@@ -226,6 +230,13 @@ pub(crate) fn parse_initialize_result(result: Value) -> Result<InitializeResult,
             "malformed MCP initialize result: empty protocolVersion".to_string(),
         ));
     }
+    if !SUPPORTED_MCP_PROTOCOL_VERSIONS.contains(&parsed.protocol_version.as_str()) {
+        return Err(TransportError::Fault(format!(
+            "unsupported MCP protocolVersion '{}'; supported versions: {}",
+            parsed.protocol_version,
+            SUPPORTED_MCP_PROTOCOL_VERSIONS.join(", ")
+        )));
+    }
     Ok(parsed)
 }
 
@@ -285,7 +296,7 @@ pub(crate) fn normalize_call_arguments(arguments: Value) -> CoreResult<Value> {
 
 #[derive(Debug, Deserialize)]
 struct RawToolsCallResult {
-    content: Value,
+    content: Vec<Value>,
     #[serde(default, rename = "isError")]
     is_error: bool,
 }
@@ -299,10 +310,16 @@ pub(crate) fn parse_tools_call_result(
     let parsed: RawToolsCallResult = serde_json::from_value(result)
         .map_err(|err| TransportError::Fault(format!("malformed MCP tools/call result: {err}")))?;
 
+    if !parsed.content.iter().all(Value::is_object) {
+        return Err(TransportError::Fault(
+            "malformed MCP tools/call result: content item must be a JSON object".to_string(),
+        ));
+    }
+
     Ok(McpCallResult {
         server: server.to_string(),
         tool: tool.to_string(),
-        content: parsed.content,
+        content: Value::Array(parsed.content),
         is_error: parsed.is_error,
     })
 }
