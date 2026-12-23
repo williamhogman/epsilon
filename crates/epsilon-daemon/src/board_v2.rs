@@ -24,6 +24,9 @@ use crate::state::{DaemonState, error_codes, map_core_err, parse_params, validat
 struct BoardPostV2Params {
     swarm_id: SwarmId,
     from: String,
+    /// Optional originating swarm ID for cross-swarm board dispatch (`PR-08`).
+    #[serde(default)]
+    from_swarm: Option<SwarmId>,
     body: String,
     #[serde(default)]
     to: Option<Vec<String>>,
@@ -75,6 +78,9 @@ struct BoardListParams {
 struct BoardResolveParams {
     swarm_id: SwarmId,
     from: String,
+    /// Optional originating swarm ID for cross-swarm board dispatch (`PR-08`).
+    #[serde(default)]
+    from_swarm: Option<SwarmId>,
     target_op_id: String,
     #[serde(default)]
     status: Option<BoardResolutionStatus>,
@@ -148,15 +154,21 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let params: BoardPostV2Params = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
-        if params.from.trim().is_empty() {
-            return Err(RpcError::new(
-                RpcError::INVALID_PARAMS,
-                "board.post 'from' must not be empty",
-            ));
-        }
+        let resolved_sender = self
+            .resolve_and_authorize_board_sender(
+                &params.swarm_id,
+                &params.from,
+                params.from_swarm.as_ref(),
+            )
+            .await?;
 
-        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+        let _ = epsilon_core::swarm::validate_delegated_by(
             &params.from,
+            params.delegated_by.as_deref(),
+        )
+        .map_err(map_core_err)?;
+        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+            &resolved_sender.effective_from,
             params.delegated_by.as_deref(),
         )
         .map_err(map_core_err)?;
@@ -182,9 +194,12 @@ impl DaemonState {
             let author_peer = bus_kp.peer_id();
             let entry = {
                 let mut swarm = swarm_arc.lock().await;
-                let (entry, _env) = swarm
+                let guard =
+                    DaemonState::enter_cross_swarm_actor_guard(&mut swarm, &resolved_sender)?;
+                let (entry, _env) = guard
+                    .swarm
                     .post_board_event_signed(
-                        &params.from,
+                        &resolved_sender.effective_from,
                         event_kind,
                         params.body,
                         params.event_details.unwrap_or_default(),
@@ -195,7 +210,13 @@ impl DaemonState {
                         &Ed25519Verifier,
                     )
                     .await
-                    .map_err(map_core_err)?;
+                    .map_err(|err| {
+                        DaemonState::map_board_sender_core_err(
+                            err,
+                            &params.swarm_id,
+                            &resolved_sender.effective_from,
+                        )
+                    })?;
                 entry
             };
             self.flush_swarm_events(&params.swarm_id).await;
@@ -261,22 +282,15 @@ impl DaemonState {
             && params.payload.is_none()
             && delegated_by.is_none()
         {
-            let mut v1 = json!({
-                "swarm_id": params.swarm_id,
-                "from": params.from,
-                "body": params.body,
-            });
-            if let Some(to) = params.to
-                && let Some(obj) = v1.as_object_mut()
-            {
-                obj.insert("to".to_owned(), json!(to));
-            }
-            if let Some(urgent) = params.urgent
-                && let Some(obj) = v1.as_object_mut()
-            {
-                obj.insert("urgent".to_owned(), json!(urgent));
-            }
-            let mut response = self.rpc_board_post(v1).await?;
+            let mut response = self
+                .rpc_board_post_resolved(
+                    params.swarm_id,
+                    resolved_sender,
+                    params.body,
+                    params.to.unwrap_or_default(),
+                    params.urgent.unwrap_or(false),
+                )
+                .await?;
             if let Some(obj) = response.as_object_mut()
                 && let Some(msg) = obj.get("message").cloned()
             {
@@ -293,9 +307,11 @@ impl DaemonState {
         let author_peer = bus_kp.peer_id();
         let (entry, wake_ups, member_meta, wakeup_guards) = {
             let mut swarm = swarm_arc.lock().await;
-            let (entry, _env, wakes) = swarm
+            let guard = DaemonState::enter_cross_swarm_actor_guard(&mut swarm, &resolved_sender)?;
+            let (entry, _env, wakes) = guard
+                .swarm
                 .post_board_v2_delegated_signed(
-                    &params.from,
+                    &resolved_sender.effective_from,
                     params.body,
                     &explicit_to,
                     urgent,
@@ -309,17 +325,23 @@ impl DaemonState {
                     &Ed25519Verifier,
                 )
                 .await
-                .map_err(map_core_err)?;
+                .map_err(|err| {
+                    DaemonState::map_board_sender_core_err(
+                        err,
+                        &params.swarm_id,
+                        &resolved_sender.effective_from,
+                    )
+                })?;
             let mut meta = BTreeMap::new();
             let mut guards = Vec::with_capacity(wakes.len());
             for w in &wakes {
                 guards.push(self.begin_session_wakeup(&w.session_id));
-                if let Some(m) = swarm.member(&w.member) {
+                if let Some(m) = guard.swarm.member(&w.member) {
                     meta.insert(
                         w.member.clone(),
                         (
                             m.workspace_path.clone(),
-                            swarm.member_session_path(&w.member),
+                            guard.swarm.member_session_path(&w.member),
                         ),
                     );
                 }
@@ -329,7 +351,7 @@ impl DaemonState {
 
         self.deliver_board_wakeups(
             &params.swarm_id,
-            &params.from,
+            &resolved_sender.effective_from,
             entry.seq,
             &wake_ups,
             &member_meta,
@@ -433,14 +455,20 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let params: BoardResolveParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
-        if params.from.trim().is_empty() {
-            return Err(RpcError::new(
-                RpcError::INVALID_PARAMS,
-                "board.resolve 'from' must not be empty",
-            ));
-        }
-        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+        let resolved_sender = self
+            .resolve_and_authorize_board_sender(
+                &params.swarm_id,
+                &params.from,
+                params.from_swarm.as_ref(),
+            )
+            .await?;
+        let _ = epsilon_core::swarm::validate_delegated_by(
             &params.from,
+            params.delegated_by.as_deref(),
+        )
+        .map_err(map_core_err)?;
+        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+            &resolved_sender.effective_from,
             params.delegated_by.as_deref(),
         )
         .map_err(map_core_err)?;
@@ -489,17 +517,19 @@ impl DaemonState {
                 ));
             }
 
+            let guard = DaemonState::enter_cross_swarm_actor_guard(&mut swarm, &resolved_sender)?;
             let resolution = BoardResolution {
                 status,
                 chosen_option,
                 rationale,
-                resolved_by: Some(params.from.clone()),
+                resolved_by: Some(resolved_sender.effective_from.clone()),
                 resolved_at_ms: None,
                 resolver_op_id: None,
             };
-            let (entry, _env, wakes) = swarm
+            let (entry, _env, wakes) = guard
+                .swarm
                 .resolve_board_entry_delegated_signed(
-                    &params.from,
+                    &resolved_sender.effective_from,
                     &target_op_id,
                     resolution,
                     body,
@@ -509,18 +539,24 @@ impl DaemonState {
                     &Ed25519Verifier,
                 )
                 .await
-                .map_err(map_core_err)?;
+                .map_err(|err| {
+                    DaemonState::map_board_sender_core_err(
+                        err,
+                        &params.swarm_id,
+                        &resolved_sender.effective_from,
+                    )
+                })?;
 
             let mut meta = BTreeMap::new();
             let mut guards = Vec::with_capacity(wakes.len());
             for w in &wakes {
                 guards.push(self.begin_session_wakeup(&w.session_id));
-                if let Some(m) = swarm.member(&w.member) {
+                if let Some(m) = guard.swarm.member(&w.member) {
                     meta.insert(
                         w.member.clone(),
                         (
                             m.workspace_path.clone(),
-                            swarm.member_session_path(&w.member),
+                            guard.swarm.member_session_path(&w.member),
                         ),
                     );
                 }
@@ -530,7 +566,7 @@ impl DaemonState {
 
         self.deliver_board_wakeups(
             &params.swarm_id,
-            &params.from,
+            &resolved_sender.effective_from,
             resolve_entry.seq,
             &wake_ups,
             &member_meta,

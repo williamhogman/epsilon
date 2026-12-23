@@ -304,6 +304,41 @@ pub(crate) fn format_post_routing_lines(analysis: &BoardRoutingAnalysis) -> Vec<
     lines
 }
 
+/// Canonical swarm-qualified board actor identity `(swarm_id, member)` normalized to ASCII lowercase.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct BoardActorIdentity {
+    swarm_id: String,
+    member: String,
+}
+
+impl BoardActorIdentity {
+    fn parse(raw_from: &str, default_swarm_lower: &str) -> Self {
+        let normalized = raw_from.trim().trim_start_matches('@').to_ascii_lowercase();
+        if let Some(rest) = normalized.strip_prefix("swarm:")
+            && let Some((src_swarm, member)) = rest.split_once('/')
+            && !src_swarm.is_empty()
+            && !member.is_empty()
+            && !member.contains('/')
+            && !member.contains(':')
+            && !src_swarm.chars().any(char::is_whitespace)
+            && !member.chars().any(char::is_whitespace)
+        {
+            return Self {
+                swarm_id: src_swarm.to_owned(),
+                member: member.to_owned(),
+            };
+        }
+        Self {
+            swarm_id: default_swarm_lower.to_owned(),
+            member: normalized,
+        }
+    }
+
+    fn canonical_qualified(&self) -> String {
+        format!("swarm:{}/{}", self.swarm_id, self.member)
+    }
+}
+
 /// Compute read-only routing and causal delivery/response status for `entries[index]`
 /// against the full ordered board slice `entries`.
 pub(crate) fn analyze_board_entry_routing_report(
@@ -313,18 +348,22 @@ pub(crate) fn analyze_board_entry_routing_report(
     let target = &entries[index];
     let routing = analyze_post_routing(&target.body, target.kind, None, &target.mentions, None);
 
-    let sender_lower = target.from.trim().to_ascii_lowercase();
+    let target_swarm_lower = target.swarm_id.as_str().trim().to_ascii_lowercase();
+    let sender_id = BoardActorIdentity::parse(&target.from, &target_swarm_lower);
+    let is_self_mention =
+        |m: &str| sender_id.swarm_id == target_swarm_lower && sender_id.member == m;
+
     let is_broadcast = routing.effective_mentions.iter().any(|m| m == "all");
-    let self_mentioned = !sender_lower.is_empty()
+    let self_mentioned = !sender_id.member.is_empty()
         && routing
             .effective_mentions
             .iter()
-            .any(|m| m == &sender_lower);
+            .any(|m| is_self_mention(m));
 
     let tracked_recipients: Vec<String> = routing
         .effective_mentions
         .iter()
-        .filter(|m| m.as_str() != "all" && m.as_str() != sender_lower.as_str())
+        .filter(|m| m.as_str() != "all" && !is_self_mention(m))
         .cloned()
         .collect();
     let tracked_set: BTreeSet<&str> = tracked_recipients.iter().map(String::as_str).collect();
@@ -341,17 +380,24 @@ pub(crate) fn analyze_board_entry_routing_report(
         if canonical_board_kind(other) == CanonicalBoardKind::Event {
             continue;
         }
-        let other_from = other.from.trim().to_ascii_lowercase();
-        if other_from.is_empty() || other_from == sender_lower {
+        let other_id = BoardActorIdentity::parse(&other.from, &target_swarm_lower);
+        if other_id.member.is_empty() || other_id == sender_id {
             continue;
         }
+        let is_local_member = other_id.swarm_id == target_swarm_lower;
+        let other_qualified = other_id.canonical_qualified();
+        let broadcast_label = if is_local_member {
+            other_id.member.as_str()
+        } else {
+            other_qualified.as_str()
+        };
 
         // 1. Direct resolution targeting exact `target.op_id`.
         if target.op_id.is_some() && other.resolves_op_id == target.op_id {
-            if tracked_set.contains(other_from.as_str()) {
+            if is_local_member && tracked_set.contains(other_id.member.as_str()) {
                 record_best_explicit(
                     &mut best_tracked_explicit,
-                    &other_from,
+                    &other_id.member,
                     other.seq,
                     ExplicitResponseKind::Resolves,
                 );
@@ -359,7 +405,7 @@ pub(crate) fn analyze_board_entry_routing_report(
             if is_broadcast {
                 record_best_explicit(
                     &mut best_broadcast_explicit,
-                    &other_from,
+                    broadcast_label,
                     other.seq,
                     ExplicitResponseKind::Resolves,
                 );
@@ -374,10 +420,10 @@ pub(crate) fn analyze_board_entry_routing_report(
 
         // 2. Direct reply targeting exact `target.op_id`.
         if target.op_id.is_some() && other.reply_to == target.op_id {
-            if tracked_set.contains(other_from.as_str()) {
+            if is_local_member && tracked_set.contains(other_id.member.as_str()) {
                 record_best_explicit(
                     &mut best_tracked_explicit,
-                    &other_from,
+                    &other_id.member,
                     other.seq,
                     ExplicitResponseKind::ReplyTo,
                 );
@@ -385,7 +431,7 @@ pub(crate) fn analyze_board_entry_routing_report(
             if is_broadcast {
                 record_best_explicit(
                     &mut best_broadcast_explicit,
-                    &other_from,
+                    broadcast_label,
                     other.seq,
                     ExplicitResponseKind::ReplyTo,
                 );
@@ -409,11 +455,11 @@ pub(crate) fn analyze_board_entry_routing_report(
 
         // Unlinked subsequent activity (including plain same-thread chatter):
         // NEVER clears `unconfirmed`; tracked strictly as a separate diagnostic.
-        if tracked_set.contains(other_from.as_str()) {
-            record_earliest_unlinked(&mut earliest_tracked_unlinked, &other_from, other.seq);
+        if is_local_member && tracked_set.contains(other_id.member.as_str()) {
+            record_earliest_unlinked(&mut earliest_tracked_unlinked, &other_id.member, other.seq);
         }
         if is_broadcast {
-            record_earliest_unlinked(&mut earliest_broadcast_unlinked, &other_from, other.seq);
+            record_earliest_unlinked(&mut earliest_broadcast_unlinked, broadcast_label, other.seq);
         }
     }
 
@@ -1315,5 +1361,138 @@ mod tests {
                 assert!(!core_routed.contains(m), "fenced overlap {m} on {body}");
             }
         }
+    }
+
+    #[test]
+    fn cross_swarm_coordinator_routing_tracks_local_recipient_and_prevents_collision() {
+        let mut cross_post = synth_entry(
+            1,
+            "swarm:quality/coordinator",
+            &["coordinator"],
+            "@coordinator please verify build status",
+        );
+        cross_post.swarm_id = SwarmId::from("build");
+
+        // Follow-up from the same cross-swarm sender is skipped as same sender.
+        let mut same_sender_followup = synth_entry(
+            2,
+            "swarm:quality/coordinator",
+            &[],
+            "additional context from quality",
+        );
+        same_sender_followup.swarm_id = SwarmId::from("build");
+        same_sender_followup.reply_to = Some("op-1".to_owned());
+
+        // Reply from a third swarm's coordinator MUST NOT clear build's local coordinator.
+        let mut third_swarm_reply = synth_entry(
+            3,
+            "swarm:docs/coordinator",
+            &[],
+            "docs coordinator chiming in",
+        );
+        third_swarm_reply.swarm_id = SwarmId::from("build");
+        third_swarm_reply.reply_to = Some("op-1".to_owned());
+
+        let before_local_reply = vec![
+            cross_post.clone(),
+            same_sender_followup.clone(),
+            third_swarm_reply.clone(),
+        ];
+        let report_before = analyze_board_entry_routing_report(&before_local_reply, 0);
+        assert!(!report_before.delivery.self_mentioned);
+        assert_eq!(
+            report_before.delivery.tracked_recipients,
+            vec!["coordinator"]
+        );
+        assert!(report_before.delivery.explicit_responses.is_empty());
+        assert_eq!(report_before.delivery.unconfirmed, vec!["coordinator"]);
+        assert!(report_before.delivery.later_unlinked_posts.is_empty());
+
+        // Local `build` coordinator replying via `reply_to` clears `unconfirmed`.
+        let mut local_reply = synth_entry(4, "coordinator", &[], "ack from build coordinator");
+        local_reply.swarm_id = SwarmId::from("build");
+        local_reply.reply_to = Some("op-1".to_owned());
+
+        let after_local_reply = vec![
+            cross_post,
+            same_sender_followup,
+            third_swarm_reply,
+            local_reply,
+        ];
+        let report_after = analyze_board_entry_routing_report(&after_local_reply, 0);
+        assert!(!report_after.delivery.self_mentioned);
+        assert_eq!(
+            report_after.delivery.tracked_recipients,
+            vec!["coordinator"]
+        );
+        assert_eq!(
+            report_after.delivery.explicit_responses,
+            vec![ExplicitResponse {
+                member: "coordinator".to_owned(),
+                seq: 4,
+                kind: ExplicitResponseKind::ReplyTo,
+            }]
+        );
+        assert!(report_after.delivery.unconfirmed.is_empty());
+    }
+
+    #[test]
+    fn same_swarm_and_self_qualified_self_mention_still_detected() {
+        let mut plain_self =
+            synth_entry(1, "coordinator", &["coordinator"], "self note @coordinator");
+        plain_self.swarm_id = SwarmId::from("build");
+        let r_plain = analyze_board_entry_routing_report(&[plain_self], 0);
+        assert!(r_plain.delivery.self_mentioned);
+        assert!(r_plain.delivery.tracked_recipients.is_empty());
+        assert!(r_plain.delivery.unconfirmed.is_empty());
+
+        let mut qualified_self = synth_entry(
+            2,
+            "swarm:build/coordinator",
+            &["coordinator"],
+            "self-qualified note @coordinator",
+        );
+        qualified_self.swarm_id = SwarmId::from("build");
+        let r_qual = analyze_board_entry_routing_report(&[qualified_self], 0);
+        assert!(r_qual.delivery.self_mentioned);
+        assert!(r_qual.delivery.tracked_recipients.is_empty());
+        assert!(r_qual.delivery.unconfirmed.is_empty());
+    }
+
+    #[test]
+    fn broadcast_all_keeps_local_and_cross_swarm_responders_distinct() {
+        let mut b1 = synth_entry(1, "user", &["all"], "Broadcast @all status check");
+        b1.swarm_id = SwarmId::from("build");
+
+        let mut local_coord = synth_entry(2, "coordinator", &[], "build coordinator ack");
+        local_coord.swarm_id = SwarmId::from("build");
+        local_coord.reply_to = Some("op-1".to_owned());
+
+        let mut cross_coord = synth_entry(
+            3,
+            "swarm:quality/coordinator",
+            &[],
+            "quality coordinator ack",
+        );
+        cross_coord.swarm_id = SwarmId::from("build");
+        cross_coord.reply_to = Some("op-1".to_owned());
+
+        let report = analyze_board_entry_routing_report(&[b1, local_coord, cross_coord], 0);
+        assert!(report.delivery.is_broadcast);
+        assert_eq!(
+            report.delivery.broadcast_explicit_responses,
+            vec![
+                ExplicitResponse {
+                    member: "coordinator".to_owned(),
+                    seq: 2,
+                    kind: ExplicitResponseKind::ReplyTo,
+                },
+                ExplicitResponse {
+                    member: "swarm:quality/coordinator".to_owned(),
+                    seq: 3,
+                    kind: ExplicitResponseKind::ReplyTo,
+                },
+            ]
+        );
     }
 }
