@@ -2179,6 +2179,15 @@ pub(crate) fn format_swarm_kill_output(val: &Value) -> Option<String> {
                 }
             }
         }
+        if let Some(sbx_reports) = val.get("sandbox_salvages").and_then(Value::as_object) {
+            for (member_name, report) in sbx_reports {
+                if let Some(path) = report.get("saved_path").and_then(Value::as_str) {
+                    out.push_str(&format!(
+                        "salvaged sandbox {member_name}: saved_to={path}\n"
+                    ));
+                }
+            }
+        }
         return Some(out);
     }
 
@@ -2196,6 +2205,13 @@ pub(crate) fn format_swarm_kill_output(val: &Value) -> Option<String> {
             .and_then(Value::as_str)
         {
             out.push_str(&format!("salvaged: {notes}\n"));
+        }
+        if let Some(path) = val
+            .get("sandbox_salvage")
+            .and_then(|r| r.get("saved_path"))
+            .and_then(Value::as_str)
+        {
+            out.push_str(&format!("salvaged sandbox: saved_to={path}\n"));
         }
         return Some(out);
     }

@@ -1114,7 +1114,7 @@ impl DrainController {
                         });
                     }
                 } else {
-                    let _ = state.process.cancel_foreground(sid).await;
+                    let _ = state.cancel_session_foreground(sid).await;
                 }
             }
         }
@@ -1604,7 +1604,16 @@ impl DaemonState {
 
     pub(super) async fn running_tasks_count(&self) -> usize {
         if let Some(os_runner) = &self.os_process {
-            return os_runner.running_or_pending_tasks_count();
+            let mut count = os_runner.running_or_pending_tasks_count();
+            for runner in self.bound_sandbox_runners() {
+                count += runner
+                    .list_tasks(None)
+                    .await
+                    .into_iter()
+                    .filter(|t| t.state == TaskState::Running)
+                    .count();
+            }
+            return count;
         }
         self.list_all_tasks(None)
             .await
@@ -1613,7 +1622,18 @@ impl DaemonState {
             .count()
     }
 
-    pub(super) fn has_running_tasks_for_session(&self, session_id: &SessionId) -> bool {
+    fn has_running_sandbox_tasks_for_session(&self, session_id: &SessionId) -> bool {
+        matches!(
+            self.session_sandbox_entry(session_id),
+            Some(crate::compute_rpc::SessionSandboxEntry::Bound(binding))
+                if binding.runner.has_running_tasks_sync(Some(session_id))
+        )
+    }
+
+    pub fn has_running_tasks_for_session(&self, session_id: &SessionId) -> bool {
+        if self.has_running_sandbox_tasks_for_session(session_id) {
+            return true;
+        }
         if let Some(os_runner) = &self.os_process {
             return os_runner
                 .list_tasks(Some(session_id))

@@ -1007,8 +1007,7 @@ impl DaemonState {
         }
 
         let killed_fg = self
-            .process
-            .cancel_foreground(&params.session_id)
+            .cancel_session_foreground(&params.session_id)
             .await
             .map_err(map_core_err)?;
 
@@ -2047,8 +2046,7 @@ impl DaemonState {
     pub(super) async fn rpc_task_status(&self, params: Value) -> Result<Value, RpcError> {
         let params: TaskStatusParams = parse_params(params)?;
         let info = self
-            .process
-            .task_status(&params.task_id)
+            .lookup_task_status(&params.task_id)
             .await
             .map_err(map_core_err)?;
         self.record_task(info.clone());
@@ -2057,10 +2055,21 @@ impl DaemonState {
 
     pub(super) async fn rpc_task_input(&self, params: Value) -> Result<Value, RpcError> {
         let params: TaskInputParams = parse_params(params)?;
-        self.process
-            .send_input(&params.task_id, &params.input)
+        let (_, remote_runner) = self
+            .resolve_task_runner(&params.task_id)
             .await
             .map_err(map_core_err)?;
+        if let Some(runner) = remote_runner {
+            runner
+                .send_input(&params.task_id, &params.input)
+                .await
+                .map_err(map_core_err)?;
+        } else {
+            self.process
+                .send_input(&params.task_id, &params.input)
+                .await
+                .map_err(map_core_err)?;
+        }
         Ok(json!({
             "task_id": params.task_id,
             "sent": true,
@@ -2069,9 +2078,8 @@ impl DaemonState {
 
     pub(super) async fn rpc_task_kill(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: TaskIdParams = parse_params(params)?;
-        let before = self
-            .process
-            .task_status(&params.task_id)
+        let (before, remote_runner) = self
+            .resolve_task_runner(&params.task_id)
             .await
             .map_err(map_core_err)?;
         let owner_sid = before.session_id.clone();
@@ -2097,39 +2105,58 @@ impl DaemonState {
             }
         }
 
-        let (updated_opt, transitioned_to_killed, ack_guard) =
-            if let Some(os_runner) = &self.os_process {
-                let reserve_exit_delivery = !is_self_stop;
-                let (updated, transitioned, pending_guard) = os_runner
-                    .kill_task_with_outcome(&params.task_id, reserve_exit_delivery)
+        let (updated_opt, transitioned_to_killed, ack_guard) = if let Some(runner) = remote_runner {
+            if before.state == TaskState::Running {
+                runner
+                    .kill_task(&params.task_id)
                     .await
                     .map_err(map_core_err)?;
-                let guard = pending_guard.map(|pg| ExternalKillAckGuard {
-                    pending_guard: Some(pg),
-                    drain_notify: &self.drain_notify,
-                });
-                (Some(updated), transitioned, guard)
+            }
+            let updated_opt = runner.task_status(&params.task_id).await.ok();
+            let transitioned = if let Some(ref updated) = updated_opt
+                && before.state == TaskState::Running
+                && updated.state == TaskState::Killed
+            {
+                self.claimed_external_kills
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(params.task_id.clone())
             } else {
-                if before.state == TaskState::Running {
-                    self.process
-                        .kill_task(&params.task_id)
-                        .await
-                        .map_err(map_core_err)?;
-                }
-                let updated_opt = self.process.task_status(&params.task_id).await.ok();
-                let transitioned = if let Some(ref updated) = updated_opt
-                    && before.state == TaskState::Running
-                    && updated.state == TaskState::Killed
-                {
-                    self.claimed_external_kills
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(params.task_id.clone())
-                } else {
-                    false
-                };
-                (updated_opt, transitioned, None)
+                false
             };
+            (updated_opt, transitioned, None)
+        } else if let Some(os_runner) = &self.os_process {
+            let reserve_exit_delivery = !is_self_stop;
+            let (updated, transitioned, pending_guard) = os_runner
+                .kill_task_with_outcome(&params.task_id, reserve_exit_delivery)
+                .await
+                .map_err(map_core_err)?;
+            let guard = pending_guard.map(|pg| ExternalKillAckGuard {
+                pending_guard: Some(pg),
+                drain_notify: &self.drain_notify,
+            });
+            (Some(updated), transitioned, guard)
+        } else {
+            if before.state == TaskState::Running {
+                self.process
+                    .kill_task(&params.task_id)
+                    .await
+                    .map_err(map_core_err)?;
+            }
+            let updated_opt = self.process.task_status(&params.task_id).await.ok();
+            let transitioned = if let Some(ref updated) = updated_opt
+                && before.state == TaskState::Running
+                && updated.state == TaskState::Killed
+            {
+                self.claimed_external_kills
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(params.task_id.clone())
+            } else {
+                false
+            };
+            (updated_opt, transitioned, None)
+        };
 
         let final_state = updated_opt
             .as_ref()
@@ -2414,7 +2441,7 @@ impl DaemonState {
                                 let tid_clone = tid.clone();
                                 tokio::spawn(async move {
                                     if let Ok(info) =
-                                        state_for_lookup.process.task_status(&tid_clone).await
+                                        state_for_lookup.lookup_task_status(&tid_clone).await
                                     {
                                         state_for_lookup.record_task(info);
                                     }
@@ -3034,6 +3061,11 @@ impl DaemonState {
                 self.record_task(info);
             }
         }
+        for runner in self.bound_sandbox_runners() {
+            for info in runner.list_tasks(None).await {
+                self.record_task(info);
+            }
+        }
 
         let ids: Vec<TaskId> = {
             let guard = self
@@ -3044,7 +3076,7 @@ impl DaemonState {
         };
 
         for id in ids {
-            if let Ok(fresh) = self.process.task_status(&id).await {
+            if let Ok(fresh) = self.lookup_task_status(&id).await {
                 self.record_task(fresh);
             }
         }

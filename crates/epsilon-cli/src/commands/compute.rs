@@ -1,6 +1,12 @@
 //! CLI command handlers for `epsilon compute {providers,provision,list,status,destroy}`
 //! (`epsilon-compute-v1`, `[D8]`, `PR-09`).
 
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use epsilon_daemon::RpcClient;
 use epsilon_proto::{
     AttachmentMode, ComputeBudget, ComputeProviderInfo, SandboxHandle, SandboxSalvageFormat,
@@ -9,9 +15,13 @@ use epsilon_proto::{
 use serde_json::{Value, json};
 
 use crate::commands::args::{CliAttachmentMode, ComputeArgs, ComputeCommands};
-use crate::commands::{CliResult, print_json};
+use crate::commands::{CliError, CliResult, print_json};
 
-pub async fn run_compute_command(client: &RpcClient, args: ComputeArgs) -> CliResult<()> {
+pub async fn run_compute_command(
+    client: &RpcClient,
+    home_dir: &Path,
+    args: ComputeArgs,
+) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
         ComputeCommands::Providers => {
@@ -209,11 +219,12 @@ pub async fn run_compute_command(client: &RpcClient, args: ComputeArgs) -> CliRe
             force,
             salvage,
         } => {
+            let format = SandboxSalvageFormat::GitBundle;
             let mut params = json!({
                 "id": id,
                 "force": force,
                 "salvage": salvage,
-                "format": SandboxSalvageFormat::GitBundle,
+                "format": format,
             });
             if let Some(p) = provider
                 && let Some(obj) = params.as_object_mut()
@@ -229,11 +240,38 @@ pub async fn run_compute_command(client: &RpcClient, args: ComputeArgs) -> CliRe
                     .cloned()
                     .and_then(|v| serde_json::from_value::<SandboxSalvageResult>(v).ok());
                 if let Some(s) = salvage_res {
-                    let bytes = s.artifact_b64.as_deref().map(str::len).unwrap_or(0);
-                    println!(
-                        "destroyed sandbox {} (salvaged dirty={} summary='{}' b64_len={})",
-                        id, s.dirty, s.summary, bytes
-                    );
+                    let b64_opt = s
+                        .artifact_b64
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|raw| !raw.is_empty());
+                    if s.dirty || b64_opt.is_some() {
+                        let raw_b64 = b64_opt.ok_or_else(|| {
+                            CliError::Usage(format!(
+                                "sandbox '{id}' reported dirty salvage without an artifact payload"
+                            ))
+                        })?;
+                        let decoded =
+                            BASE64_STANDARD.decode(raw_b64.as_bytes()).map_err(|err| {
+                                CliError::Usage(format!(
+                                    "sandbox '{id}' returned invalid base64 salvage artifact: {err}"
+                                ))
+                            })?;
+                        let saved_path = persist_salvage_artifact(home_dir, &id, format, &decoded)?;
+                        println!(
+                            "destroyed sandbox {} (salvaged dirty={} summary='{}' bytes={} saved_to={})",
+                            id,
+                            s.dirty,
+                            s.summary,
+                            decoded.len(),
+                            saved_path.display()
+                        );
+                    } else {
+                        println!(
+                            "destroyed sandbox {} (salvaged dirty=false summary='{}')",
+                            id, s.summary
+                        );
+                    }
                 } else {
                     println!("destroyed sandbox {}", id);
                 }
@@ -241,6 +279,78 @@ pub async fn run_compute_command(client: &RpcClient, args: ComputeArgs) -> CliRe
         }
     }
     Ok(())
+}
+
+fn persist_salvage_artifact(
+    home_dir: &Path,
+    sandbox_id: &str,
+    format: SandboxSalvageFormat,
+    bytes: &[u8],
+) -> CliResult<PathBuf> {
+    let salvage_dir = home_dir.join("salvage");
+    std::fs::create_dir_all(&salvage_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&salvage_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let safe_id: String = sandbox_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    let safe_id = if safe_id.is_empty() {
+        "sandbox".to_owned()
+    } else {
+        safe_id
+    };
+    let ext = match format {
+        SandboxSalvageFormat::GitBundle => "bundle",
+        SandboxSalvageFormat::TarZst => "tar.zst",
+    };
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let nonce: u64 = rand::random();
+    let file_name = format!(
+        "compute-{safe_id}-{ts_ms}-{}-{nonce:08x}.{ext}",
+        std::process::id()
+    );
+    let target_path = salvage_dir.join(&file_name);
+    let tmp_path = salvage_dir.join(format!(".{file_name}.tmp-{nonce:08x}"));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(target_path)
 }
 
 fn sandbox_state_str(state: SandboxState) -> &'static str {

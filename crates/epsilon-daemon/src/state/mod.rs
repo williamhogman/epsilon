@@ -316,6 +316,18 @@ pub struct SettledTurnResult {
     pub last_fault: Option<SettledTurnFault>,
 }
 
+/// Structured salvage record emitted by `swarm.kill` / subtree kill after durably persisting a
+/// dirty compute sandbox's salvage archive under `<home>/salvage/` (`[D35]`, `PR-09`, `BOX-01`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SandboxSalvageRecord {
+    pub sandbox_id: String,
+    pub provider: String,
+    pub saved_path: String,
+    pub summary: String,
+    pub bytes: usize,
+    pub format: epsilon_proto::SandboxSalvageFormat,
+}
+
 pub(crate) enum PendingSessionWork {
     Prompt {
         text: String,
@@ -560,6 +572,10 @@ pub struct DaemonState {
     /// Most recent settled turn outcome per session (`EPS-TRIAGE-002`), strictly distinct from
     /// live `MemberState` / `SessionState`.
     session_last_settled: StdMutex<BTreeMap<SessionId, SettledTurnResult>>,
+    /// Sender for reactive exit wake-ups emitted by remote sandbox background tasks (`BOX-04`).
+    remote_task_exit_tx: mpsc::UnboundedSender<TaskInfo>,
+    /// Receiver consumed by `start_background_supervisors` to route remote task exits (`BOX-04`).
+    remote_task_exit_rx: StdMutex<Option<mpsc::UnboundedReceiver<TaskInfo>>>,
 }
 
 impl DaemonState {
@@ -801,12 +817,18 @@ impl DaemonState {
             warn!("compute provider startup reconciliation incomplete: {err}");
         }
 
+        let (remote_task_exit_tx, remote_task_exit_rx) = mpsc::unbounded_channel::<TaskInfo>();
         let session_sandboxes_path = config
             .home_dir
             .join("compute")
             .join("session_sandboxes.json");
-        let persisted_session_sandboxes =
-            load_persisted_session_sandboxes(&session_sandboxes_path, &compute_registry)?;
+        let persisted_session_sandboxes = load_persisted_session_sandboxes(
+            &session_sandboxes_path,
+            &compute_registry,
+            &config.logs_dir,
+            remote_task_exit_tx.clone(),
+        )
+        .await?;
 
         let state = Arc::new(Self {
             config,
@@ -912,6 +934,8 @@ impl DaemonState {
             compute_registry,
             session_sandboxes: StdMutex::new(persisted_session_sandboxes),
             session_last_settled: StdMutex::new(BTreeMap::new()),
+            remote_task_exit_tx,
+            remote_task_exit_rx: StdMutex::new(Some(remote_task_exit_rx)),
         });
 
         state.hydrate_reflection_tracker_from_telemetry();
@@ -1099,10 +1123,10 @@ impl DaemonState {
             }));
         }
 
-        // 3. Background task exit reactive wake-up supervisor.
+        // 3. Host OS background task exit reactive wake-up supervisor.
         if let Some(mut rx) = task_exit_rx {
             let state = Arc::clone(self);
-            let mut stop = shutdown_rx;
+            let mut stop = shutdown_rx.clone();
             handles.push(tokio::spawn(async move {
                 loop {
                     if *stop.borrow() {
@@ -1126,6 +1150,40 @@ impl DaemonState {
                 // `DaemonState::shutdown` persists them into `drain_revive.json`.
                 while let Ok(task) = rx.try_recv() {
                     state.handle_os_task_exited(task).await;
+                }
+            }));
+        }
+
+        // 4. Remote sandbox background task exit reactive wake-up supervisor (`BOX-04`, `PR-03`).
+        let remote_rx = self
+            .remote_task_exit_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(mut rx) = remote_rx {
+            let state = Arc::clone(self);
+            let mut stop = shutdown_rx;
+            handles.push(tokio::spawn(async move {
+                loop {
+                    if *stop.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        maybe_task = rx.recv() => {
+                            let Some(task) = maybe_task else {
+                                return;
+                            };
+                            state.handle_task_exited(task).await;
+                        }
+                        changed = stop.changed() => {
+                            if changed.is_err() || *stop.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                while let Ok(task) = rx.try_recv() {
+                    state.handle_task_exited(task).await;
                 }
             }));
         }
@@ -1407,6 +1465,340 @@ impl DaemonState {
             .unwrap_or_else(|p| p.into_inner())
             .get(session_id)
             .cloned()
+    }
+
+    pub(crate) fn build_sandbox_binding(
+        &self,
+        handle: epsilon_proto::SandboxHandle,
+    ) -> CoreResult<crate::compute_rpc::SandboxSessionBinding> {
+        let tx = self.remote_task_exit_tx.clone();
+        let exit_cb: epsilon_compute::TaskExitCallback = Arc::new(move |task| {
+            let _ = tx.send(task);
+        });
+        let runner = self.compute_registry().remote_runner_for_with_options(
+            &handle,
+            Some(self.config.logs_dir.clone()),
+            Some(exit_cb),
+        )?;
+        let workspace_fs = self.compute_registry().remote_fs_for(&handle)?;
+        Ok(crate::compute_rpc::SandboxSessionBinding {
+            handle,
+            runner,
+            workspace_fs,
+        })
+    }
+
+    pub(crate) fn unbind_session_sandbox(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Option<crate::compute_rpc::SessionSandboxEntry>> {
+        let path = self
+            .config
+            .home_dir
+            .join("compute")
+            .join("session_sandboxes.json");
+        let mut guard = self
+            .session_sandboxes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let removed = guard.remove(session_id);
+        if removed.is_some() {
+            let snapshot: BTreeMap<String, epsilon_proto::SandboxHandle> = guard
+                .iter()
+                .map(|(sid, entry)| (sid.as_str().to_owned(), entry.handle().clone()))
+                .collect();
+            persist_session_sandboxes_atomic(&path, &snapshot)?;
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn bound_sandbox_runners(&self) -> Vec<Arc<dyn ProcessRunner>> {
+        self.session_sandboxes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter_map(|entry| match entry {
+                crate::compute_rpc::SessionSandboxEntry::Bound(b) => Some(Arc::clone(&b.runner)),
+                crate::compute_rpc::SessionSandboxEntry::Unavailable { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Resolve a task across both the host `ProcessRunner` and all bound session sandbox runners
+    /// (`BOX-04`). Returns `(TaskInfo, None)` when owned by `self.process` or `(TaskInfo, Some(runner))`
+    /// when owned by a sandbox `RemoteProcessRunner`.
+    pub(crate) async fn resolve_task_runner(
+        &self,
+        task_id: &TaskId,
+    ) -> CoreResult<(TaskInfo, Option<Arc<dyn ProcessRunner>>)> {
+        if let Ok(info) = self.process.task_status(task_id).await {
+            return Ok((info, None));
+        }
+        for runner in self.bound_sandbox_runners() {
+            if let Ok(info) = runner.task_status(task_id).await {
+                return Ok((info, Some(runner)));
+            }
+        }
+        Err(CoreError::NotFound(format!("task '{task_id}'")))
+    }
+
+    pub(crate) async fn lookup_task_status(&self, task_id: &TaskId) -> CoreResult<TaskInfo> {
+        let (info, _) = self.resolve_task_runner(task_id).await?;
+        Ok(info)
+    }
+
+    pub(crate) async fn cancel_session_foreground(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<bool> {
+        let host_cancelled = self.process.cancel_foreground(session_id).await?;
+        let remote_cancelled = if let Some(crate::compute_rpc::SessionSandboxEntry::Bound(b)) =
+            self.session_sandbox_entry(session_id)
+        {
+            b.runner.cancel_foreground(session_id).await?
+        } else {
+            false
+        };
+        Ok(host_cancelled || remote_cancelled)
+    }
+
+    pub(crate) async fn kill_session_running_tasks(&self, session_id: &SessionId) {
+        let member_tasks = self.list_all_tasks(Some(session_id)).await;
+        for task in member_tasks {
+            if task.state == epsilon_proto::TaskState::Running {
+                match self.resolve_task_runner(&task.id).await {
+                    Ok((_, Some(remote_runner))) => {
+                        let _ = remote_runner.kill_task(&task.id).await;
+                        if let Ok(updated) = remote_runner.task_status(&task.id).await {
+                            self.record_task(updated);
+                        }
+                    }
+                    Ok((_, None)) => {
+                        let _ = self.process.kill_task(&task.id).await;
+                        if let Ok(updated) = self.process.task_status(&task.id).await {
+                            self.record_task(updated);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    /// Inspect and (when `salvage == true`) durably persist uncommitted work from a session's bound
+    /// compute sandbox BEFORE irreversible kill/teardown (`[D35]`, `PR-09`, `BOX-01`, `BOX-03`).
+    ///
+    /// - `force && !salvage`: skips inspection/salvage (`Ok(None)`).
+    /// - `salvage == true` (both `force == false` and `force == true`): invokes provider `salvage`,
+    ///   validates `artifact_b64` fail-closed via `decode_verified_salvage_artifact`, atomically
+    ///   persists (`0600`, `O_NOFOLLOW`, `sync_all`, rename) under
+    ///   `<home>/salvage/sandbox-<sanitized_id>-<timestamp_ms>.bundle`, and returns the structured
+    ///   [`SandboxSalvageRecord`]. Fails closed on ANY provider, validation, or disk error.
+    /// - `!force && !salvage`: inspects dirty state via `salvage` when the provider advertises
+    ///   `salvage_export`; refuses with `CoreError::DirtyWorkspace` if dirty, tolerates
+    ///   `CoreError::NotFound` (already gone), and fails closed on ANY other provider/IO error.
+    pub(crate) async fn prepare_session_sandbox_for_kill(
+        &self,
+        session_id: &SessionId,
+        force: bool,
+        salvage: bool,
+    ) -> CoreResult<Option<SandboxSalvageRecord>> {
+        let Some(entry) = self.session_sandbox_entry(session_id) else {
+            return Ok(None);
+        };
+        let binding = match entry {
+            crate::compute_rpc::SessionSandboxEntry::Bound(binding) => binding,
+            crate::compute_rpc::SessionSandboxEntry::Unavailable { handle, error } => {
+                if salvage {
+                    return Err(CoreError::ComputeProviderUnavailable(format!(
+                        "cannot salvage unavailable sandbox '{}': {error}",
+                        handle.id
+                    )));
+                }
+                if !force {
+                    return Err(CoreError::ComputeProviderUnavailable(format!(
+                        "cannot verify dirty state of unavailable sandbox '{}': {error}; pass force=true to kill anyway",
+                        handle.id
+                    )));
+                }
+                return Ok(None);
+            }
+        };
+
+        if force && !salvage {
+            return Ok(None);
+        }
+
+        if salvage {
+            let format = epsilon_proto::SandboxSalvageFormat::GitBundle;
+            let res = self
+                .compute_registry()
+                .salvage(Some(&binding.handle.provider), &binding.handle.id, format)
+                .await?;
+            if !res.dirty {
+                return Ok(None);
+            }
+            let decoded = epsilon_core::decode_verified_salvage_artifact(
+                &binding.handle.workspace_path,
+                &res,
+            )?;
+            let saved_path =
+                self.persist_sandbox_salvage_artifact(&binding.handle.id, format, &decoded)?;
+            return Ok(Some(SandboxSalvageRecord {
+                sandbox_id: binding.handle.id,
+                provider: binding.handle.provider,
+                saved_path: saved_path.to_string_lossy().into_owned(),
+                summary: res.summary,
+                bytes: decoded.len(),
+                format,
+            }));
+        }
+
+        // `!force && !salvage`: verify clean state fail-closed.
+        let caps = self
+            .compute_registry()
+            .capabilities(Some(&binding.handle.provider))
+            .await?;
+        if !caps.salvage_export {
+            return Ok(None);
+        }
+        match self
+            .compute_registry()
+            .salvage(
+                Some(&binding.handle.provider),
+                &binding.handle.id,
+                epsilon_proto::SandboxSalvageFormat::GitBundle,
+            )
+            .await
+        {
+            Ok(res) if res.dirty => Err(CoreError::DirtyWorkspace {
+                path: binding.handle.workspace_path,
+                reason: if res.summary.trim().is_empty() {
+                    "uncommitted sandbox changes detected; pass salvage=true or force=true"
+                        .to_owned()
+                } else {
+                    res.summary
+                },
+            }),
+            Ok(_) => Ok(None),
+            Err(CoreError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn persist_sandbox_salvage_artifact(
+        &self,
+        sandbox_id: &str,
+        format: epsilon_proto::SandboxSalvageFormat,
+        bytes: &[u8],
+    ) -> CoreResult<std::path::PathBuf> {
+        let salvage_dir = self.config.home_dir.join("salvage");
+        std::fs::create_dir_all(&salvage_dir).map_err(|err| {
+            CoreError::Io(format!(
+                "failed creating salvage directory '{}': {err}",
+                salvage_dir.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&salvage_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let safe_id: String = sandbox_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(64)
+            .collect();
+        let safe_id = if safe_id.is_empty() {
+            "sandbox".to_owned()
+        } else {
+            safe_id
+        };
+        let ext = match format {
+            epsilon_proto::SandboxSalvageFormat::GitBundle => "bundle",
+            epsilon_proto::SandboxSalvageFormat::TarZst => "tar.zst",
+        };
+        let ts_ms = self.clock.now_ms();
+        let seq = self.transfer_temp_seq.fetch_add(1, Ordering::Relaxed);
+        let file_name = format!("sandbox-{safe_id}-{ts_ms}.{ext}");
+        let mut target_path = salvage_dir.join(&file_name);
+        if target_path.exists() {
+            target_path = salvage_dir.join(format!("sandbox-{safe_id}-{ts_ms}-{seq}.{ext}"));
+        }
+        let tmp_path = salvage_dir.join(format!(
+            ".sandbox-{safe_id}-{ts_ms}.tmp-{}-{seq}",
+            std::process::id()
+        ));
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|err| {
+            CoreError::Io(format!(
+                "failed creating temp salvage artifact '{}': {err}",
+                tmp_path.display()
+            ))
+        })?;
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CoreError::Io(format!(
+                "failed writing salvage artifact '{}': {err}",
+                tmp_path.display()
+            )));
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &target_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CoreError::Io(format!(
+                "failed committing salvage artifact '{}': {err}",
+                target_path.display()
+            )));
+        }
+        Ok(target_path)
+    }
+
+    pub(crate) async fn teardown_session_sandbox(&self, session_id: &SessionId, force: bool) {
+        let Some(entry) = self.session_sandbox_entry(session_id) else {
+            return;
+        };
+        if let crate::compute_rpc::SessionSandboxEntry::Bound(binding) = entry
+            && let Err(err) = self
+                .compute_registry()
+                .destroy(Some(&binding.handle.provider), &binding.handle.id, force)
+                .await
+            && !matches!(err, CoreError::NotFound(_))
+        {
+            warn!(
+                session_id = %session_id,
+                provider = %binding.handle.provider,
+                sandbox_id = %binding.handle.id,
+                "failed destroying killed worker sandbox: {err}"
+            );
+        }
+        if let Err(err) = self.unbind_session_sandbox(session_id) {
+            warn!(
+                session_id = %session_id,
+                "failed persisting unbound session sandbox removal: {err}"
+            );
+        }
     }
 
     pub(crate) fn session_path_for_pub(&self, project_key: &str, session_id: &SessionId) -> String {
@@ -1924,7 +2316,7 @@ impl DaemonState {
 
     /// Look up the owning `SessionId` of a background task for scoped `task.status` authorization.
     pub(crate) async fn task_session_id(&self, task_id: &TaskId) -> CoreResult<SessionId> {
-        let info = self.process.task_status(task_id).await?;
+        let info = self.lookup_task_status(task_id).await?;
         Ok(info.session_id)
     }
 
@@ -4769,9 +5161,11 @@ pub(super) fn validate_project_config_path_param(
     Ok(norm)
 }
 
-fn load_persisted_session_sandboxes(
+async fn load_persisted_session_sandboxes(
     path: &std::path::Path,
     compute_registry: &epsilon_compute::ComputeRegistry,
+    logs_dir: &std::path::Path,
+    remote_task_exit_tx: mpsc::UnboundedSender<TaskInfo>,
 ) -> CoreResult<BTreeMap<SessionId, crate::compute_rpc::SessionSandboxEntry>> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -4818,23 +5212,71 @@ fn load_persisted_session_sandboxes(
     for (sid_str, handle) in parsed {
         epsilon_core::validate_sandbox_handle(&handle, &handle.provider, None, None)?;
         let sid = SessionId::from(sid_str);
-        let entry = match (
-            compute_registry.remote_runner_for(&handle),
-            compute_registry.remote_fs_for(&handle),
-        ) {
-            (Ok(runner), Ok(workspace_fs)) => crate::compute_rpc::SessionSandboxEntry::Bound(
-                crate::compute_rpc::SandboxSessionBinding {
-                    handle,
-                    runner,
-                    workspace_fs,
-                },
-            ),
-            (Err(err), _) | (_, Err(err)) => {
+        // Verify live sandbox availability on startup (`BOX-09`): if the sandbox survived and is
+        // Running, re-bind it with full logs_dir + exit callback; if missing or non-running, mark
+        // `Unavailable` so `session.open` fails closed immediately instead of failing later on bash.
+        let live_status = compute_registry
+            .status(Some(&handle.provider), &handle.id)
+            .await;
+        let entry = match live_status {
+            Ok(live_handle) if live_handle.state == epsilon_proto::SandboxState::Running => {
+                let tx = remote_task_exit_tx.clone();
+                let exit_cb: epsilon_compute::TaskExitCallback = Arc::new(move |task| {
+                    let _ = tx.send(task);
+                });
+                match (
+                    compute_registry.remote_runner_for_with_options(
+                        &live_handle,
+                        Some(logs_dir.to_path_buf()),
+                        Some(exit_cb),
+                    ),
+                    compute_registry.remote_fs_for(&live_handle),
+                ) {
+                    (Ok(runner), Ok(workspace_fs)) => {
+                        crate::compute_rpc::SessionSandboxEntry::Bound(
+                            crate::compute_rpc::SandboxSessionBinding {
+                                handle: live_handle,
+                                runner,
+                                workspace_fs,
+                            },
+                        )
+                    }
+                    (Err(err), _) | (_, Err(err)) => {
+                        warn!(
+                            session_id = %sid,
+                            provider = %live_handle.provider,
+                            sandbox_id = %live_handle.id,
+                            "persisted sandbox transport unavailable after restart; session will fail closed: {err}"
+                        );
+                        crate::compute_rpc::SessionSandboxEntry::Unavailable {
+                            handle: live_handle,
+                            error: err.to_string(),
+                        }
+                    }
+                }
+            }
+            Ok(live_handle) => {
+                let msg = format!(
+                    "sandbox '{}' is not running after restart (state: {:?})",
+                    live_handle.id, live_handle.state
+                );
+                warn!(
+                    session_id = %sid,
+                    provider = %live_handle.provider,
+                    sandbox_id = %live_handle.id,
+                    "{msg}"
+                );
+                crate::compute_rpc::SessionSandboxEntry::Unavailable {
+                    handle: live_handle,
+                    error: msg,
+                }
+            }
+            Err(err) => {
                 warn!(
                     session_id = %sid,
                     provider = %handle.provider,
                     sandbox_id = %handle.id,
-                    "persisted sandbox binding unavailable after restart; session will fail closed: {err}"
+                    "persisted sandbox unavailable after restart; session will fail closed: {err}"
                 );
                 crate::compute_rpc::SessionSandboxEntry::Unavailable {
                     handle,

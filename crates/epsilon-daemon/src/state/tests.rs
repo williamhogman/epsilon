@@ -2498,3 +2498,223 @@ async fn daemon_configure_provider_is_local_only_atomic_0600_redacted_and_fails_
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn b4_rollback_failed_swarm_add_sandboxes_unbinds_earlier_shards_and_cleans_roster() {
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let global_cfg = tmp.path().join("config");
+    let sandbox_root = tmp.path().join("sandboxes");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    }
+    std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write");
+    for args in [&["add", "README.md"][..], &["commit", "-qm", "init"][..]] {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    std::fs::create_dir_all(&global_cfg).expect("mkdir config");
+    let cfg_path = global_cfg.join("compute.json");
+    let cfg_json = json!({
+        "schema_version": 1,
+        "default_provider": "local",
+        "budget": {
+            "owner_approved": true,
+            "max_instances": 4,
+            "max_spend_cents": 1000
+        },
+        "providers": {
+            "local": {
+                "kind": "local",
+                "root_dir": sandbox_root.to_string_lossy(),
+                "default_attachment": "remote_exec",
+                "default_profile": "local"
+            }
+        }
+    });
+    std::fs::write(&cfg_path, cfg_json.to_string()).expect("write compute.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    let mut config = DaemonConfig::for_home_dir(&home);
+    config.global_config_dir = global_cfg;
+    config.default_model = ModelConfig::new("gemini-3.1-pro-preview");
+    let (state, _rx) = DaemonState::initialize(config).await.expect("init daemon");
+
+    let create = state
+        .handle_request(RpcRequest::new(
+            1u64,
+            "swarm.create",
+            json!({
+                "swarm_id": "b4-unit-swarm",
+                "base_repo_path": repo_dir.to_string_lossy(),
+                "title": "b4 unit",
+            }),
+        ))
+        .await;
+    assert!(
+        create.error().is_none(),
+        "swarm.create: {:?}",
+        create.error()
+    );
+    let swarm_id = SwarmId::from("b4-unit-swarm".to_owned());
+    let swarm_arc = state.get_swarm(&swarm_id).await.expect("get swarm");
+
+    // Provision 2 local sandboxes (simulating shards 1 and 2).
+    let spec1 = epsilon_proto::SandboxSpec {
+        name: "shard-1".to_owned(),
+        provider: "local".to_owned(),
+        profile: Some("local".to_owned()),
+        attachment: Some(epsilon_proto::AttachmentMode::RemoteExec),
+        image: None,
+        workdir: None,
+        env: Default::default(),
+        ttl_secs: None,
+        idle_timeout_secs: None,
+        estimated_cost_cents: 0,
+        provider_options: Default::default(),
+    };
+    let spec2 = epsilon_proto::SandboxSpec {
+        name: "shard-2".to_owned(),
+        provider: "local".to_owned(),
+        profile: Some("local".to_owned()),
+        attachment: Some(epsilon_proto::AttachmentMode::RemoteExec),
+        image: None,
+        workdir: None,
+        env: Default::default(),
+        ttl_secs: None,
+        idle_timeout_secs: None,
+        estimated_cost_cents: 0,
+        provider_options: Default::default(),
+    };
+    let h1 = state
+        .compute_registry()
+        .provision(spec1, true)
+        .await
+        .expect("provision shard 1");
+    let h2 = state
+        .compute_registry()
+        .provision(spec2, true)
+        .await
+        .expect("provision shard 2");
+    let b1 = state.build_sandbox_binding(h1.clone()).expect("binding 1");
+    let b2 = state.build_sandbox_binding(h2.clone()).expect("binding 2");
+
+    // Add both workers to SwarmManager (committing roster + worktrees + branches + session JSONL).
+    let spawned = {
+        let mut swarm = swarm_arc.lock().await;
+        swarm
+            .add_worker(epsilon_core::AddWorkerRequest {
+                requester: epsilon_core::COORDINATOR_NAME.to_owned(),
+                name: "sharded".to_owned(),
+                workspace_mode: epsilon_proto::WorkspaceMode::Worktree,
+                fork_from_member: None,
+                model: None,
+                shards: Some(2),
+                brief: String::new(),
+                ephemeral: false,
+            })
+            .await
+            .expect("add 2 shards")
+    };
+    assert_eq!(spawned.len(), 2);
+
+    // Bind shard 1 (simulating shard 1 succeeding before shard 2 fails seeding!).
+    state
+        .bind_session_sandbox(spawned[0].session_id.clone(), b1)
+        .expect("bind shard 1");
+    assert!(
+        state
+            .session_sandbox_entry(&spawned[0].session_id)
+            .is_some()
+    );
+
+    let mut remaining = BTreeMap::new();
+    remaining.insert(spawned[1].name.clone(), b2);
+    let bound_so_far = vec![(spawned[0].session_id.clone(), h1)];
+
+    // Invoke rollback and verify complete cleanup of shard 1 (already bound) + shard 2 + roster!
+    state
+        .rollback_failed_swarm_add_sandboxes(
+            &swarm_arc,
+            &spawned,
+            Vec::new(),
+            remaining,
+            bound_so_far,
+        )
+        .await;
+
+    // 1. ZERO workers remain in SwarmManager roster.
+    {
+        let swarm = swarm_arc.lock().await;
+        assert_eq!(
+            swarm.roster().members.len(),
+            1,
+            "only coordinator must remain in roster: {:?}",
+            swarm.roster().members.keys().collect::<Vec<_>>()
+        );
+        assert!(swarm.member("sharded-1").is_none());
+        assert!(swarm.member("sharded-2").is_none());
+    }
+
+    // 2. ZERO session_sandboxes bindings remain in memory or persisted file.
+    assert!(
+        state
+            .session_sandbox_entry(&spawned[0].session_id)
+            .is_none()
+    );
+    assert!(
+        state
+            .session_sandbox_entry(&spawned[1].session_id)
+            .is_none()
+    );
+    let persisted_raw =
+        std::fs::read_to_string(home.join("compute").join("session_sandboxes.json"))
+            .expect("read persisted session_sandboxes.json");
+    let persisted: BTreeMap<String, epsilon_proto::SandboxHandle> =
+        serde_json::from_str(&persisted_raw).expect("parse session_sandboxes.json");
+    assert!(
+        persisted.is_empty(),
+        "persisted session_sandboxes.json must be empty after rollback, got: {persisted:?}"
+    );
+
+    // 3. ZERO compute budget slots leaked!
+    let budget = state.compute_registry().budget();
+    assert_eq!(
+        budget.active_instances, 0,
+        "rollback MUST release every earlier shard's compute slot"
+    );
+    let list = state
+        .compute_registry()
+        .list(Some("local"), false)
+        .await
+        .expect("list sandboxes");
+    assert!(
+        list.iter()
+            .all(|h| h.state == epsilon_proto::SandboxState::Destroyed),
+        "zero sandboxes must remain live: {list:?}"
+    );
+
+    state.shutdown().await;
+}

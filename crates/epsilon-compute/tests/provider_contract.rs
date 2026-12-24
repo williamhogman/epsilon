@@ -923,3 +923,405 @@ for line in sys.stdin:
         .expect_err("duplicate inventory IDs must fail closed on reconcile");
     assert!(matches!(err, CoreError::InvalidEntry(_)));
 }
+
+#[tokio::test]
+async fn box01_local_sandbox_salvage_exports_recoverable_untracked_and_staged_bytes() {
+    use base64::Engine as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock(AtomicU64::new(1_700_000_000_000)));
+    let rng: Arc<dyn RngSource> = Arc::new(CounterRng(AtomicU64::new(500)));
+
+    let mut cfg = ComputeConfig {
+        budget: ComputeBudget {
+            max_instances: 2,
+            max_spend_cents: 1000,
+            active_instances: 0,
+            spent_cents: 0,
+            owner_approved: true,
+        },
+        default_provider: Some("local".to_owned()),
+        ..ComputeConfig::default()
+    };
+    cfg.providers.insert(
+        "local".to_owned(),
+        ProviderEntry {
+            kind: ProviderKind::Local,
+            root_dir: Some(dir.path().join("sandboxes").to_string_lossy().into_owned()),
+            ..ProviderEntry::local(None)
+        },
+    );
+    let registry =
+        ComputeRegistry::from_config(cfg, Arc::clone(&clock), Arc::clone(&rng)).expect("registry");
+
+    let spec = SandboxSpec {
+        name: "box01-git".to_owned(),
+        provider: "local".to_owned(),
+        profile: None,
+        image: None,
+        workdir: None,
+        attachment: Some(AttachmentMode::RemoteExec),
+        ttl_secs: None,
+        idle_timeout_secs: None,
+        env: BTreeMap::new(),
+        provider_options: serde_json::Value::Null,
+        estimated_cost_cents: 0,
+    };
+    let handle = registry.provision(spec, true).await.expect("provision");
+    let ws = std::path::PathBuf::from(&handle.workspace_path);
+
+    // Initialize valid Git HEAD with a tracked file, then write an untracked file with distinctive bytes.
+    let runner = registry.remote_runner_for(&handle).expect("runner");
+    let init_res = runner
+        .run_bash(
+            BashRunRequest {
+                session_id: SessionId::from("sess-box01"),
+                call_id: "c-init".to_owned(),
+                command: "echo tracked > base.txt && git init -q && git config user.email t@t && git config user.name t && git add base.txt && git commit -qm init".to_owned(),
+                cwd: handle.workspace_path.clone(),
+                env: BTreeMap::new(),
+                wait_ms: None,
+                background: false,
+                direnv_mode: None,
+                stdin_open: None,
+            },
+            None,
+        )
+        .await
+        .expect("git init");
+    assert_eq!(init_res.exit_code, Some(0));
+
+    let distinctive = b"BOX01-UNIQUE-UNTRACKED-BYTES-9f8e7d\n";
+    let nested_bin = b"\x00\x01\x02BOX01-BINARY-PAYLOAD\xff\xfe";
+    std::fs::write(ws.join("new.txt"), distinctive).expect("write untracked new.txt");
+    std::fs::create_dir_all(ws.join("sub")).expect("mkdir sub");
+    std::fs::write(ws.join("sub/nested.bin"), nested_bin).expect("write nested.bin");
+
+    // Salvage + destroy WITHOUT force must remove workspace AND export byte-complete Git bundle.
+    let outcome = registry
+        .salvage_and_destroy(Some("local"), &handle.id, SandboxSalvageFormat::GitBundle)
+        .await
+        .expect("salvage_and_destroy");
+    assert!(outcome.destroyed);
+    assert!(!ws.exists(), "workspace should be removed after salvage");
+    let salvage = outcome.salvage.expect("salvage result");
+    assert!(salvage.dirty);
+    let b64 = salvage.artifact_b64.expect("artifact_b64");
+    let raw_bundle = base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .expect("decode base64 bundle");
+    assert!(
+        raw_bundle.starts_with(b"# v2 git bundle") || raw_bundle.starts_with(b"# v3 git bundle"),
+        "expected genuine git bundle header, got: {:?}",
+        &raw_bundle[..raw_bundle.len().min(64)]
+    );
+
+    // Recover original untracked bytes directly from the exported Git bundle.
+    let bundle_path = dir.path().join("salvaged.bundle");
+    std::fs::write(&bundle_path, &raw_bundle).expect("write bundle");
+    let recovered_dir = dir.path().join("recovered");
+    let clone_status = std::process::Command::new("git")
+        .args([
+            "clone",
+            "-q",
+            &bundle_path.to_string_lossy(),
+            &recovered_dir.to_string_lossy(),
+        ])
+        .status()
+        .expect("git clone bundle");
+    assert!(
+        clone_status.success(),
+        "git clone from salvage bundle failed"
+    );
+    assert_eq!(
+        std::fs::read(recovered_dir.join("new.txt")).expect("read recovered new.txt"),
+        distinctive
+    );
+    assert_eq!(
+        std::fs::read(recovered_dir.join("sub/nested.bin")).expect("read recovered nested.bin"),
+        nested_bin
+    );
+}
+
+#[tokio::test]
+async fn box02_non_git_local_sandbox_with_files_fails_closed_on_plain_destroy_and_salvages_bytes() {
+    use base64::Engine as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock(AtomicU64::new(1_700_000_000_000)));
+    let rng: Arc<dyn RngSource> = Arc::new(CounterRng(AtomicU64::new(600)));
+
+    let mut cfg = ComputeConfig {
+        budget: ComputeBudget {
+            max_instances: 2,
+            max_spend_cents: 1000,
+            active_instances: 0,
+            spent_cents: 0,
+            owner_approved: true,
+        },
+        default_provider: Some("local".to_owned()),
+        ..ComputeConfig::default()
+    };
+    cfg.providers.insert(
+        "local".to_owned(),
+        ProviderEntry {
+            kind: ProviderKind::Local,
+            root_dir: Some(dir.path().join("sandboxes").to_string_lossy().into_owned()),
+            ..ProviderEntry::local(None)
+        },
+    );
+    let registry =
+        ComputeRegistry::from_config(cfg, Arc::clone(&clock), Arc::clone(&rng)).expect("registry");
+
+    let make_spec = |name: &str| SandboxSpec {
+        name: name.to_owned(),
+        provider: "local".to_owned(),
+        profile: None,
+        image: None,
+        workdir: None,
+        attachment: Some(AttachmentMode::RemoteExec),
+        ttl_secs: None,
+        idle_timeout_secs: None,
+        env: BTreeMap::new(),
+        provider_options: serde_json::Value::Null,
+        estimated_cost_cents: 0,
+    };
+
+    // 1. Empty non-Git sandbox is clean and destroys without force.
+    let clean_handle = registry
+        .provision(make_spec("box02-clean"), true)
+        .await
+        .expect("provision clean");
+    registry
+        .destroy(Some("local"), &clean_handle.id, false)
+        .await
+        .expect("empty non-git sandbox must destroy cleanly without force");
+    assert_eq!(registry.budget().active_instances, 0);
+
+    // 2. Non-Git sandbox with files MUST fail closed on plain destroy (force=false, salvage=false).
+    let dirty_handle = registry
+        .provision(make_spec("box02-dirty"), true)
+        .await
+        .expect("provision dirty");
+    let ws = std::path::PathBuf::from(&dirty_handle.workspace_path);
+    let payload = b"BOX02-NON-GIT-PENDING-WORK\n";
+    std::fs::write(ws.join("notes.txt"), payload).expect("write notes.txt");
+
+    let err = registry
+        .destroy(Some("local"), &dirty_handle.id, false)
+        .await
+        .expect_err("non-git sandbox with files must refuse plain destroy");
+    assert!(
+        matches!(err, CoreError::DirtyWorkspace { .. }),
+        "got {err:?}"
+    );
+    assert!(
+        ws.join("notes.txt").exists(),
+        "file must survive refused destroy"
+    );
+    assert_eq!(registry.budget().active_instances, 1);
+
+    // 3. Salvage + destroy exports exact non-Git file bytes and releases slot.
+    let outcome = registry
+        .salvage_and_destroy(
+            Some("local"),
+            &dirty_handle.id,
+            SandboxSalvageFormat::GitBundle,
+        )
+        .await
+        .expect("salvage non-git sandbox");
+    assert!(outcome.destroyed);
+    assert!(!ws.exists());
+    assert_eq!(registry.budget().active_instances, 0);
+    let raw_bundle = base64::engine::general_purpose::STANDARD
+        .decode(outcome.salvage.unwrap().artifact_b64.unwrap().as_bytes())
+        .expect("decode bundle");
+    let bundle_path = dir.path().join("nongit.bundle");
+    std::fs::write(&bundle_path, &raw_bundle).expect("write bundle");
+    let recovered = dir.path().join("recovered-nongit");
+    let st = std::process::Command::new("git")
+        .args([
+            "clone",
+            "-q",
+            &bundle_path.to_string_lossy(),
+            &recovered.to_string_lossy(),
+        ])
+        .status()
+        .expect("clone nongit bundle");
+    assert!(st.success());
+    assert_eq!(
+        std::fs::read(recovered.join("notes.txt")).expect("read notes.txt"),
+        payload
+    );
+}
+
+#[tokio::test]
+async fn box06_remote_runner_wait_ms_backgrounds_instead_of_killing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock(AtomicU64::new(1_700_000_000_000)));
+    let rng: Arc<dyn RngSource> = Arc::new(CounterRng(AtomicU64::new(700)));
+    let provider = Arc::new(LocalComputeProvider::new(
+        "local",
+        dir.path().join("sandboxes"),
+        Arc::clone(&clock),
+        Arc::clone(&rng),
+    ));
+    let handle = provider
+        .provision(&SandboxSpec {
+            name: "box06-wait".to_owned(),
+            provider: "local".to_owned(),
+            profile: None,
+            image: None,
+            workdir: None,
+            attachment: Some(AttachmentMode::RemoteExec),
+            ttl_secs: None,
+            idle_timeout_secs: None,
+            env: BTreeMap::new(),
+            provider_options: serde_json::Value::Null,
+            estimated_cost_cents: 0,
+        })
+        .await
+        .expect("provision");
+
+    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel();
+    let logs_dir = dir.path().join("logs");
+    let runner = RemoteProcessRunner::new(
+        provider,
+        handle.id.clone(),
+        handle.workspace_path.clone(),
+        30_000,
+        clock,
+        rng,
+    )
+    .with_logs_dir(&logs_dir)
+    .with_exit_callback(Arc::new(move |info| {
+        let _ = exit_tx.send(info);
+    }));
+
+    let gate = std::path::PathBuf::from(&handle.workspace_path).join("release.gate");
+    let cmd = format!(
+        "echo BEFORE_GATE; while [ ! -f '{}' ]; do sleep 0.01; done; echo BOX06_AFTER_GATE; exit 0",
+        gate.display()
+    );
+
+    let res = runner
+        .run_bash(
+            BashRunRequest {
+                session_id: SessionId::from("sess-box06"),
+                call_id: "c-wait".to_owned(),
+                command: cmd,
+                cwd: handle.workspace_path.clone(),
+                env: BTreeMap::new(),
+                wait_ms: Some(50),
+                background: false,
+                direnv_mode: None,
+                stdin_open: None,
+            },
+            None,
+        )
+        .await
+        .expect("run_bash wait_ms");
+
+    assert!(!res.cancelled, "wait_ms must NOT kill/cancel the command");
+    let task = res
+        .backgrounded_task
+        .expect("command exceeding wait_ms must promote to a running background Task");
+    assert_eq!(task.state, epsilon_proto::TaskState::Running);
+    let log_path = task.log_path.clone().expect("backgrounded task log_path");
+
+    // Release gate and wait for reactive completion callback.
+    std::fs::write(&gate, b"go").expect("create gate");
+    let done = tokio::time::timeout(std::time::Duration::from_secs(5), exit_rx.recv())
+        .await
+        .expect("timeout waiting for promoted task exit")
+        .expect("exit info");
+    assert_eq!(done.id, task.id);
+    assert_eq!(
+        done.state,
+        epsilon_proto::TaskState::Exited { exit_code: 0 }
+    );
+    assert_eq!(
+        runner.task_status(&task.id).await.expect("status").state,
+        epsilon_proto::TaskState::Exited { exit_code: 0 }
+    );
+    let log_body = std::fs::read_to_string(&log_path).expect("read background log");
+    assert!(
+        log_body.contains("BOX06_AFTER_GATE"),
+        "expected completion output in log, got: {log_body:?}"
+    );
+}
+
+#[tokio::test]
+async fn box07_remote_runner_spill_log_retains_complete_middle_of_600kb_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock(AtomicU64::new(1_700_000_000_000)));
+    let rng: Arc<dyn RngSource> = Arc::new(CounterRng(AtomicU64::new(800)));
+    let provider = Arc::new(LocalComputeProvider::new(
+        "local",
+        dir.path().join("sandboxes"),
+        Arc::clone(&clock),
+        Arc::clone(&rng),
+    ));
+    let handle = provider
+        .provision(&SandboxSpec {
+            name: "box07-spill".to_owned(),
+            provider: "local".to_owned(),
+            profile: None,
+            image: None,
+            workdir: None,
+            attachment: Some(AttachmentMode::RemoteExec),
+            ttl_secs: None,
+            idle_timeout_secs: None,
+            env: BTreeMap::new(),
+            provider_options: serde_json::Value::Null,
+            estimated_cost_cents: 0,
+        })
+        .await
+        .expect("provision");
+
+    let logs_dir = dir.path().join("logs");
+    let runner = RemoteProcessRunner::new(
+        provider,
+        handle.id.clone(),
+        handle.workspace_path.clone(),
+        30_000,
+        clock,
+        rng,
+    )
+    .with_logs_dir(&logs_dir);
+
+    // Emit 600,021 bytes with a unique marker right in the middle.
+    let marker = "BOX07_MIDDLE_MARKER21"; // 21 bytes
+    let cmd = format!(
+        "python3 -c 'import sys; sys.stdout.write(\"A\" * 300000 + \"{marker}\" + \"B\" * 300000)'"
+    );
+    let res = runner
+        .run_bash(
+            BashRunRequest {
+                session_id: SessionId::from("sess-box07"),
+                call_id: "c-spill".to_owned(),
+                command: cmd,
+                cwd: handle.workspace_path.clone(),
+                env: BTreeMap::new(),
+                wait_ms: Some(10_000),
+                background: false,
+                direnv_mode: None,
+                stdin_open: None,
+            },
+            None,
+        )
+        .await
+        .expect("run_bash 600kb");
+
+    assert_eq!(res.exit_code, Some(0));
+    assert!(res.truncated);
+    let spill_path = res
+        .spilled_log_path
+        .expect("600KB output MUST spill to complete host log");
+    let full = std::fs::read_to_string(&spill_path).expect("read spill log");
+    assert_eq!(full.len(), 600_021);
+    assert!(
+        full.contains(marker),
+        "spill log MUST contain middle marker verbatim"
+    );
+}

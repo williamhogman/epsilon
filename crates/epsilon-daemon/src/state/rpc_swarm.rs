@@ -31,7 +31,7 @@ use super::params::{
     validate_model_config_rpc,
 };
 use super::rpc_session::build_summary_from_agent;
-use super::{CallerKind, DaemonState, PendingSessionWork, SessionRecord};
+use super::{CallerKind, DaemonState, PendingSessionWork, SandboxSalvageRecord, SessionRecord};
 use crate::mesh_dispatch::{RemoteKillDispatchParams, RemoteSpawnDispatchParams};
 
 /// Bounded wait for `record.agent.lock()` after requesting turn cancellation and killing the
@@ -850,13 +850,7 @@ impl DaemonState {
                         .compute_registry()
                         .provision(spec, approve_budget)
                         .await?;
-                    let runner = self.compute_registry().remote_runner_for(&handle)?;
-                    let workspace_fs = self.compute_registry().remote_fs_for(&handle)?;
-                    Ok::<_, CoreError>(crate::compute_rpc::SandboxSessionBinding {
-                        handle,
-                        runner,
-                        workspace_fs,
-                    })
+                    self.build_sandbox_binding(handle)
                 }
                 .await;
                 match step {
@@ -970,15 +964,62 @@ impl DaemonState {
             }
         };
 
-        let mut provisioned_sandboxes = Vec::new();
-        for (name, session_id, workspace_path, session_path) in session_paths {
-            if let Some(binding) = pre_provisioned.remove(&name) {
+        // Phase 1: Seed and bind every pre-provisioned compute sandbox BEFORE loading sessions or
+        // enqueueing initial turns. On ANY seeding or binding failure, roll back completely:
+        // destroy the current + remaining pre-provisioned sandboxes, unbind and destroy every
+        // earlier shard's bound sandbox, and roll back ALL newly added workers from `SwarmManager`
+        // so zero orphan workers or leaked compute budget slots remain (`BOX-08`, `WS-02`).
+        let mut bound_so_far: Vec<(SessionId, epsilon_proto::SandboxHandle)> = Vec::new();
+        for (name, session_id, workspace_path, _session_path) in &session_paths {
+            if let Some(binding) = pre_provisioned.remove(name) {
+                // Seed host-local sandboxes from the worker's assigned checkout (`BOX-08`, `PR-06`)
+                // so `RemoteExec` bash sees the assigned `inherit` or `worktree` checkout while
+                // keeping sandbox path containment (`PR-08`) intact.
+                if binding.handle.metadata.get("backend").map(String::as_str) == Some("local")
+                    && let Err(err) = epsilon_compute::seed_local_sandbox_workspace(
+                        std::path::Path::new(workspace_path),
+                        std::path::Path::new(&binding.handle.workspace_path),
+                    )
+                    .await
+                {
+                    let _ = self
+                        .compute_registry()
+                        .destroy(Some(&binding.handle.provider), &binding.handle.id, true)
+                        .await;
+                    self.rollback_failed_swarm_add_sandboxes(
+                        &swarm_arc,
+                        &spawned,
+                        wakeup_guards,
+                        pre_provisioned,
+                        bound_so_far,
+                    )
+                    .await;
+                    return Err(map_core_err(err));
+                }
                 let handle = binding.handle.clone();
-                self.bind_session_sandbox(session_id, binding)
-                    .map_err(map_core_err)?;
-                provisioned_sandboxes.push(handle);
+                if let Err(err) = self.bind_session_sandbox(session_id.clone(), binding) {
+                    let _ = self
+                        .compute_registry()
+                        .destroy(Some(&handle.provider), &handle.id, true)
+                        .await;
+                    self.rollback_failed_swarm_add_sandboxes(
+                        &swarm_arc,
+                        &spawned,
+                        wakeup_guards,
+                        pre_provisioned,
+                        bound_so_far,
+                    )
+                    .await;
+                    return Err(map_core_err(err));
+                }
+                bound_so_far.push((session_id.clone(), handle));
             }
+        }
+        let provisioned_sandboxes: Vec<epsilon_proto::SandboxHandle> =
+            bound_so_far.into_iter().map(|(_, h)| h).collect();
 
+        // Phase 2: All sandboxes are seeded and bound; now load member sessions and enqueue work.
+        for (name, _session_id, workspace_path, session_path) in session_paths {
             let record = self
                 .load_swarm_member_session(&params.swarm_id, &name, &workspace_path, &session_path)
                 .await
@@ -1482,6 +1523,13 @@ impl DaemonState {
                 }));
             }
         }
+        // Fast-fail on an already-dirty bound compute sandbox when `!force && !salvage` so
+        // uncommitted changes and any live worker session/tasks remain completely untouched.
+        if !force && !salvage {
+            self.prepare_session_sandbox_for_kill(&target_session_id, false, false)
+                .await
+                .map_err(map_core_err)?;
+        }
 
         // 3. Stop the worker cleanly BEFORE salvaging or removing its worktree: pause new
         //    dispatch, cancel any running foreground turn/bash, wait with a bounded timeout for
@@ -1503,21 +1551,13 @@ impl DaemonState {
             }
             record.cancel_notify.notify_waiters();
         }
-        let _ = self.process.cancel_foreground(&target_session_id).await;
+        let _ = self.cancel_session_foreground(&target_session_id).await;
 
         let agent_guard = if let Some(ref record) = existing_record {
             match tokio::time::timeout(SWARM_KILL_AGENT_LOCK_TIMEOUT, record.agent.lock()).await {
                 Ok(guard) => Some(guard),
                 Err(_) => {
-                    let member_tasks = self.list_all_tasks(Some(&target_session_id)).await;
-                    for task in member_tasks {
-                        if task.state == TaskState::Running {
-                            let _ = self.process.kill_task(&task.id).await;
-                            if let Ok(updated) = self.process.task_status(&task.id).await {
-                                self.record_task(updated);
-                            }
-                        }
-                    }
+                    self.kill_session_running_tasks(&target_session_id).await;
                     let resume = Self::prepare_rollback_single_record(record, self.is_draining());
                     if let Some(rec) = resume {
                         self.spawn_session_driver(rec);
@@ -1538,15 +1578,7 @@ impl DaemonState {
             None
         };
 
-        let member_tasks = self.list_all_tasks(Some(&target_session_id)).await;
-        for task in member_tasks {
-            if task.state == TaskState::Running {
-                let _ = self.process.kill_task(&task.id).await;
-                if let Ok(updated) = self.process.task_status(&task.id).await {
-                    self.record_task(updated);
-                }
-            }
-        }
+        self.kill_session_running_tasks(&target_session_id).await;
         self.drain_notify.notify_waiters();
 
         // 3.5. When `salvage == true`, capture dirty working-tree files/patches via
@@ -1608,6 +1640,27 @@ impl DaemonState {
                 }
             }
         }
+
+        // 3.6. If this worker is bound to a compute sandbox, inspect dirty state and (when
+        //      `salvage == true`) durably persist the salvage archive (`0600`) BEFORE mutating
+        //      the swarm roster or destroying the sandbox (`PR-09`, `[D35]`). Fails closed on
+        //      dirty state (`!force && !salvage`) or any provider/validation/disk error.
+        let sandbox_salvage = match self
+            .prepare_session_sandbox_for_kill(&target_session_id, force, salvage)
+            .await
+        {
+            Ok(rec) => rec,
+            Err(err) => {
+                let resume = existing_record
+                    .as_ref()
+                    .and_then(|r| Self::prepare_rollback_single_record(r, self.is_draining()));
+                drop(agent_guard);
+                if let Some(rec) = resume {
+                    self.spawn_session_driver(rec);
+                }
+                return Err(map_core_err(err));
+            }
+        };
 
         // 4. Execute `SwarmManager::kill_worker` (re-checking `is_dirty` unless `effective_force`
         //    and removing the worktree safely now that no process in this worker is running and
@@ -1684,6 +1737,8 @@ impl DaemonState {
             }
         }
         drop(agent_guard);
+        self.teardown_session_sandbox(&killed.session_id, force || sandbox_salvage.is_some())
+            .await;
         self.cleanup_session_tmp(&killed.session_id);
 
         if let Some(req_sid) = requester_session_id.as_ref() {
@@ -1713,7 +1768,46 @@ impl DaemonState {
         {
             obj.insert("salvage_report".to_owned(), json!(report));
         }
+        if let Some(sbx_salvage) = sandbox_salvage
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("sandbox_salvage".to_owned(), json!(sbx_salvage));
+        }
         Ok(out)
+    }
+
+    pub(super) async fn rollback_failed_swarm_add_sandboxes(
+        &self,
+        swarm_arc: &Arc<AsyncMutex<SwarmManager>>,
+        spawned: &[epsilon_proto::SwarmMember],
+        wakeup_guards: Vec<WakeupGuard>,
+        pre_provisioned: BTreeMap<String, crate::compute_rpc::SandboxSessionBinding>,
+        bound_so_far: Vec<(SessionId, epsilon_proto::SandboxHandle)>,
+    ) {
+        for (_, rem) in pre_provisioned {
+            let _ = self
+                .compute_registry()
+                .destroy(Some(&rem.handle.provider), &rem.handle.id, true)
+                .await;
+        }
+        for (sid, handle) in bound_so_far.into_iter().rev() {
+            let _ = self.unbind_session_sandbox(&sid);
+            let _ = self
+                .compute_registry()
+                .destroy(Some(&handle.provider), &handle.id, true)
+                .await;
+        }
+        let names: Vec<String> = spawned.iter().map(|m| m.name.clone()).collect();
+        {
+            let mut swarm = swarm_arc.lock().await;
+            if let Err(err) = swarm.rollback_added_workers(&names).await {
+                tracing::warn!(
+                    "failed rolling back swarm workers {:?} after sandbox setup failure: {err}",
+                    names
+                );
+            }
+        }
+        drop(wakeup_guards);
     }
 
     fn prepare_rollback_single_record(
@@ -1971,6 +2065,7 @@ impl DaemonState {
         };
 
         let mut salvage_reports: BTreeMap<String, SalvageReport> = BTreeMap::new();
+        let mut sandbox_salvages: BTreeMap<String, SandboxSalvageRecord> = BTreeMap::new();
 
         // ---------------------------------------------------------------------
         // `force == false` (`#7 §4.3`, `F2-H3`, `INV-W5`, `INT-F2-11`):
@@ -2117,7 +2212,7 @@ impl DaemonState {
             // Step 3c: Read-only `is_dirty_with_merged_refs()` across ALL targets; if ANY is
             //          dirty, restore `terminating = false` on ALL targets and fail closed with
             //          100% byte-identical pre-call state (`INV-W5`).
-            for (name, _sid, handle_opt) in &targets {
+            for (name, sid, handle_opt) in &targets {
                 if let Some((handle, extra_refs)) = handle_opt {
                     let dirty = match self
                         .workspace
@@ -2170,6 +2265,20 @@ impl DaemonState {
                             ),
                         }));
                     }
+                }
+                // Also inspect bound compute sandboxes when `!salvage` so dirty sandboxes fail
+                // closed before acquiring agent locks or mutating any subtree state (`PR-09`).
+                if !salvage
+                    && let Err(err) = self
+                        .prepare_session_sandbox_for_kill(sid, false, false)
+                        .await
+                {
+                    let to_resume =
+                        Self::prepare_rollback_paused_records(&frozen_records, self.is_draining());
+                    for rec in to_resume {
+                        self.spawn_session_driver(rec);
+                    }
+                    return Err(map_core_err(err));
                 }
             }
 
@@ -2322,6 +2431,32 @@ impl DaemonState {
                 }
             }
 
+            // Final TOCTOU-free bound-sandbox dirty verification / `[D35]` salvage under
+            // `swarm_arc` + `agent_guards` BEFORE irreversible Step 4.
+            for (name, sid, _) in &targets {
+                match self
+                    .prepare_session_sandbox_for_kill(sid, false, salvage)
+                    .await
+                {
+                    Ok(Some(rec)) => {
+                        sandbox_salvages.insert(name.clone(), rec);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        drop(swarm);
+                        let to_resume = Self::prepare_rollback_paused_records(
+                            &frozen_records,
+                            self.is_draining(),
+                        );
+                        drop(agent_guards);
+                        for rec in to_resume {
+                            self.spawn_session_driver(rec);
+                        }
+                        return Err(map_core_err(err));
+                    }
+                }
+            }
+
             // Step 4: Irreversible post-order teardown. Pre-suppress obsoleted requester
             //         `swarm wait` tasks BEFORE `MemberStateChanged(Killed)` is emitted.
             let killed_set: BTreeSet<String> = targets.iter().map(|(n, _, _)| n.clone()).collect();
@@ -2451,11 +2586,11 @@ impl DaemonState {
                         }
                     }
                     record.cancel_notify.notify_waiters();
-                    let _ = self.process.cancel_foreground(sid).await;
+                    let _ = self.cancel_session_foreground(sid).await;
                 }
                 for (_name, sid, _) in &targets {
                     if !loaded_records.contains_key(sid) {
-                        let _ = self.process.cancel_foreground(sid).await;
+                        let _ = self.cancel_session_foreground(sid).await;
                     }
                 }
 
@@ -2467,17 +2602,7 @@ impl DaemonState {
                         Ok(guard) => agent_guards.push(guard),
                         Err(_) => {
                             for (_tname, tsid, _) in &targets {
-                                let member_tasks = self.list_all_tasks(Some(tsid)).await;
-                                for task in member_tasks {
-                                    if task.state == TaskState::Running {
-                                        let _ = self.process.kill_task(&task.id).await;
-                                        if let Ok(updated) =
-                                            self.process.task_status(&task.id).await
-                                        {
-                                            self.record_task(updated);
-                                        }
-                                    }
-                                }
+                                self.kill_session_running_tasks(tsid).await;
                             }
                             let to_resume = Self::prepare_rollback_paused_records(
                                 &paused_records,
@@ -2500,15 +2625,7 @@ impl DaemonState {
                 }
 
                 for (_name, sid, _) in &targets {
-                    let member_tasks = self.list_all_tasks(Some(sid)).await;
-                    for task in member_tasks {
-                        if task.state == TaskState::Running {
-                            let _ = self.process.kill_task(&task.id).await;
-                            if let Ok(updated) = self.process.task_status(&task.id).await {
-                                self.record_task(updated);
-                            }
-                        }
-                    }
+                    self.kill_session_running_tasks(sid).await;
                 }
                 self.drain_notify.notify_waiters();
 
@@ -2553,7 +2670,7 @@ impl DaemonState {
                 }
 
                 if salvage {
-                    for (name, _sid, handle_opt) in &targets {
+                    for (name, sid, handle_opt) in &targets {
                         if let Some((handle, extra_refs)) = handle_opt {
                             let dirty = match self
                                 .workspace
@@ -2592,6 +2709,25 @@ impl DaemonState {
                                         return Err(map_core_err(err));
                                     }
                                 }
+                            }
+                        }
+                        // Also salvage bound compute sandboxes on `force && salvage` (`[D35]`, `PR-09`).
+                        match self.prepare_session_sandbox_for_kill(sid, true, true).await {
+                            Ok(Some(rec)) => {
+                                sandbox_salvages.insert(name.clone(), rec);
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                drop(swarm);
+                                let to_resume = Self::prepare_rollback_paused_records(
+                                    &paused_records,
+                                    self.is_draining(),
+                                );
+                                drop(agent_guards);
+                                for rec in to_resume {
+                                    self.spawn_session_driver(rec);
+                                }
+                                return Err(map_core_err(err));
                             }
                         }
                     }
@@ -2722,6 +2858,11 @@ impl DaemonState {
             list
         };
 
+        for member in &killed_members {
+            let sandbox_force = force || sandbox_salvages.contains_key(&member.name);
+            self.teardown_session_sandbox(&member.session_id, sandbox_force)
+                .await;
+        }
         self.finalize_killed_members_teardown(swarm_id, swarm_arc, &killed_members)
             .await;
 
@@ -2744,6 +2885,14 @@ impl DaemonState {
                 obj.insert("salvage_report".to_owned(), json!(root_report));
             }
             obj.insert("salvage_reports".to_owned(), json!(salvage_reports));
+        }
+        if !sandbox_salvages.is_empty()
+            && let Some(obj) = out.as_object_mut()
+        {
+            if let Some(root_sbx) = sandbox_salvages.get(root_member) {
+                obj.insert("sandbox_salvage".to_owned(), json!(root_sbx));
+            }
+            obj.insert("sandbox_salvages".to_owned(), json!(sandbox_salvages));
         }
         Ok(out)
     }

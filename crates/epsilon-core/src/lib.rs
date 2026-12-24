@@ -84,9 +84,9 @@ pub use circuit_breaker::{
 pub use compute::{
     BudgetedComputeManager, BudgetedSandboxManager, ComputeProvider, SandboxDestroyOutcome,
     SandboxExecTransport, SandboxProvider, SandboxReconcileReport, SharedComputeBudget,
-    build_nixos_anywhere_bootstrap_plan, is_definite_pre_allocation_rejection,
-    validate_sandbox_env_key, validate_sandbox_handle, validate_sandbox_id,
-    validate_sandbox_inventory, validate_sandbox_slug, validate_sandbox_spec,
+    build_nixos_anywhere_bootstrap_plan, decode_verified_salvage_artifact,
+    is_definite_pre_allocation_rejection, validate_sandbox_env_key, validate_sandbox_handle,
+    validate_sandbox_id, validate_sandbox_inventory, validate_sandbox_slug, validate_sandbox_spec,
     validate_sandbox_workdir, validate_sandbox_workspace_path, validate_vm_spec,
 };
 pub use contrast::{

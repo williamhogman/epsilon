@@ -498,6 +498,17 @@ impl ComputeRegistry {
         &self,
         handle: &SandboxHandle,
     ) -> CoreResult<Arc<RemoteProcessRunner>> {
+        self.remote_runner_for_with_options(handle, None, None)
+    }
+
+    /// Build a [`RemoteProcessRunner`] bound to an active `RemoteExec` sandbox with optional host
+    /// spill/task log directory and reactive task-exit callback (`BOX-04`, `BOX-07`).
+    pub fn remote_runner_for_with_options(
+        &self,
+        handle: &SandboxHandle,
+        logs_dir: Option<PathBuf>,
+        exit_callback: Option<crate::remote_exec::TaskExitCallback>,
+    ) -> CoreResult<Arc<RemoteProcessRunner>> {
         let reg = self.get_provider(&handle.provider)?;
         let transport = reg.exec_transport.as_ref().ok_or_else(|| {
             CoreError::InvalidState(format!(
@@ -505,7 +516,7 @@ impl ComputeRegistry {
                 handle.provider
             ))
         })?;
-        Ok(Arc::new(RemoteProcessRunner::new(
+        let mut runner = RemoteProcessRunner::new(
             Arc::clone(transport),
             handle.id.clone(),
             handle.workspace_path.clone(),
@@ -516,7 +527,14 @@ impl ComputeRegistry {
             },
             Arc::clone(&self.clock),
             Arc::clone(&self.rng),
-        )))
+        );
+        if let Some(dir) = logs_dir {
+            runner = runner.with_logs_dir(dir);
+        }
+        if let Some(cb) = exit_callback {
+            runner = runner.with_exit_callback(cb);
+        }
+        Ok(Arc::new(runner))
     }
 
     /// Build a [`RemoteWorkspaceFs`] bound to an active `RemoteExec` sandbox.

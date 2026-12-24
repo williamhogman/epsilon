@@ -1799,6 +1799,23 @@ impl SwarmManager {
         Ok(spawned)
     }
 
+    /// Roll back newly added workers (for example when post-add sandbox seeding or binding fails)
+    /// so zero orphan members, worktrees, branches, or session JSONL files remain (`BOX-08`,
+    /// `WS-02`).
+    pub async fn rollback_added_workers(&mut self, names: &[String]) -> CoreResult<()> {
+        for name in names.iter().rev() {
+            self.roster.members.remove(name);
+            let session_path = self.member_session_path(name);
+            let _ = self.deps.fs.remove_file(&session_path).await;
+            if let Some(handle) = self.workspace_handles.remove(name) {
+                let _ = self.deps.workspace.remove(&handle, true).await;
+            }
+        }
+        self.persist_roster().await?;
+        self.refresh_stall_timer();
+        Ok(())
+    }
+
     /// Register a remote proxy worker hosted on `host_peer` in `roster.json` without creating a
     /// local git worktree or local `AgentLoop` session file (`[D68]`, ADR 0019).
     #[allow(clippy::too_many_arguments)]
