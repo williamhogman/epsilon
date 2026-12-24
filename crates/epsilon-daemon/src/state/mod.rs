@@ -448,6 +448,9 @@ pub struct DaemonState {
     synthesis_in_flight: AtomicBool,
     reflector_done_notify: Arc<Notify>,
     iroh_transport: AsyncMutex<Option<Arc<IrohBusTransport>>>,
+    /// Daemon-wide Personal Mesh revocation epoch broadcast (independent of `IrohBusTransport`,
+    /// so Noise_IK relay and in-process mesh streams terminate immediately on `mesh.revoke`).
+    mesh_revocation_tx: tokio::sync::watch::Sender<u64>,
     iroh_inbound_supervisor: StdMutex<Option<JoinHandle<()>>>,
     iroh_inbound_supervisor_active_gen: Arc<AtomicU64>,
     iroh_inbound_supervisor_next_gen: AtomicU64,
@@ -800,6 +803,7 @@ impl DaemonState {
             synthesis_in_flight: AtomicBool::new(false),
             reflector_done_notify: Arc::new(Notify::new()),
             iroh_transport: AsyncMutex::new(None),
+            mesh_revocation_tx: tokio::sync::watch::channel(0u64).0,
             iroh_inbound_supervisor: StdMutex::new(None),
             iroh_inbound_supervisor_active_gen: Arc::new(AtomicU64::new(0)),
             iroh_inbound_supervisor_next_gen: AtomicU64::new(1),
@@ -2052,6 +2056,21 @@ impl DaemonState {
         self.iroh_transport.lock().await.clone()
     }
 
+    /// Subscribe to daemon-wide Personal Mesh revocation epoch updates.
+    ///
+    /// Fires immediately whenever `mesh.revoke` persists a peer or certificate revocation,
+    /// even when no `IrohBusTransport` is active.
+    pub fn subscribe_mesh_revocations(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.mesh_revocation_tx.subscribe()
+    }
+
+    /// Increment the daemon-wide Personal Mesh revocation epoch so all live remote RPC
+    /// streams immediately re-verify their peer against persisted revocations.
+    pub(crate) fn bump_mesh_revocation_epoch(&self) {
+        self.mesh_revocation_tx
+            .send_modify(|epoch| *epoch = epoch.saturating_add(1));
+    }
+
     pub fn events(&self) -> &Arc<EventHub> {
         &self.events
     }
@@ -2811,7 +2830,7 @@ impl DaemonState {
                 | DaemonRpcMethod::ScheduleCreate
                 | DaemonRpcMethod::ScheduleList
                 | DaemonRpcMethod::ScheduleCancel => {
-                    Box::pin(self.dispatch_coordination_rpc(name, params)).await
+                    Box::pin(self.dispatch_coordination_rpc(caller, name, params)).await
                 }
 
                 DaemonRpcMethod::TransferBegin => {
@@ -2913,7 +2932,7 @@ impl DaemonState {
                 | DaemonRpcMethod::InboxApproveSigned
                 | DaemonRpcMethod::InboxPairingUri
                 | DaemonRpcMethod::InboxDeny => {
-                    Box::pin(self.dispatch_governance_view_rpc(name, params)).await
+                    Box::pin(self.dispatch_governance_view_rpc(caller, name, params)).await
                 }
 
                 DaemonRpcMethod::MeshTunnelOpen => Err(RpcError::new(
@@ -3040,6 +3059,7 @@ impl DaemonState {
 
     async fn dispatch_coordination_rpc(
         self: &Arc<Self>,
+        caller: &RpcCallerContext,
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
@@ -3064,7 +3084,7 @@ impl DaemonState {
             "board.threads" => self.rpc_board_threads(params).await,
             "card.ask" => Box::pin(self.rpc_card_ask(params)).await,
             "card.post" => Box::pin(self.rpc_card_post(params)).await,
-            "card.respond" => Box::pin(self.rpc_card_respond(params)).await,
+            "card.respond" => Box::pin(self.rpc_card_respond(caller, params)).await,
             "card.resolve" => Box::pin(self.rpc_card_resolve(params)).await,
             "card.cancel" => Box::pin(self.rpc_card_cancel(params)).await,
             "card.triage" => {
@@ -3152,6 +3172,7 @@ impl DaemonState {
 
     async fn dispatch_governance_view_rpc(
         self: &Arc<Self>,
+        caller: &RpcCallerContext,
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
@@ -3160,11 +3181,11 @@ impl DaemonState {
             "policy.set" => self.rpc_policy_set(params).await,
             "inbox.list" => Box::pin(self.rpc_inbox_list_rpc(params)).await,
             "inbox.triage" => Box::pin(self.rpc_inbox_triage(params)).await,
-            "inbox.respond" => Box::pin(self.rpc_inbox_respond(params)).await,
-            "inbox.approve" => Box::pin(self.rpc_inbox_approve(params)).await,
+            "inbox.respond" => Box::pin(self.rpc_inbox_respond(caller, params)).await,
+            "inbox.approve" => Box::pin(self.rpc_inbox_approve(caller, params)).await,
             "inbox.approve_signed" => Box::pin(self.rpc_inbox_approve_signed(params)).await,
             "inbox.pairing_uri" => self.rpc_inbox_pairing_uri(params).await,
-            "inbox.deny" => Box::pin(self.rpc_inbox_deny(params)).await,
+            "inbox.deny" => Box::pin(self.rpc_inbox_deny(caller, params)).await,
             other => Err(RpcError::new(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),

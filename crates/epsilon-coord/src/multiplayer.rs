@@ -8,9 +8,8 @@
 //! other projects/swarms, `LocalOnly`/`OwnerAdmin` RPCs, or unauthorized local `bash`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
-use curve25519_dalek::montgomery::MontgomeryPoint;
+pub use epsilon_crypto::X25519KeyPair;
 use epsilon_crypto::{
     CHACHA20_POLY1305_NONCE_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier,
     EnvelopeCipher, SwarmKey, Zeroize, Zeroizing, decode_base64, encode_base64, sha256, sha256_hex,
@@ -18,7 +17,6 @@ use epsilon_crypto::{
 use epsilon_proto::{DaemonRpcMethod, PeerId, RpcAccessClass, SwarmId};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 
 use crate::error::{CoordError, CoordResult};
 
@@ -27,64 +25,6 @@ const SWARM_WRAP_AAD_DOMAIN: &[u8] = b"eps-swarm-wrap-aad-v1";
 const SWARM_LOG_HASH_DOMAIN: &[u8] = b"eps-swarm-log-hash-v1";
 const SWARM_LOG_SIG_DOMAIN: &[u8] = b"eps-swarm-log-sig-v1";
 const SWARM_REQ_SIG_DOMAIN: &[u8] = b"eps-swarm-req-v1";
-
-// ============================================================================
-// X25519 Ephemeral Key Wrapping over curve25519-dalek MontgomeryPoint
-// ============================================================================
-
-/// X25519 static or ephemeral keypair used to wrap per-epoch symmetric [`SwarmKey`]s.
-#[derive(Clone)]
-pub struct X25519KeyPair {
-    secret: Zeroizing<[u8; 32]>,
-    public: [u8; 32],
-}
-
-impl fmt::Debug for X25519KeyPair {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("X25519KeyPair")
-            .field("public_hex", &self.public_key_hex())
-            .field("secret", &"<redacted>")
-            .finish()
-    }
-}
-
-impl X25519KeyPair {
-    pub fn generate(rng: &mut impl RngCore) -> Self {
-        let mut raw = [0u8; 32];
-        rng.fill_bytes(&mut raw);
-        Self::from_secret_bytes(raw)
-    }
-
-    pub fn from_secret_bytes(mut secret: [u8; 32]) -> Self {
-        let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
-        let kp = Self {
-            secret: Zeroizing::new(secret),
-            public,
-        };
-        secret.zeroize();
-        kp
-    }
-
-    pub fn public_key_bytes(&self) -> [u8; 32] {
-        self.public
-    }
-
-    pub fn public_key_hex(&self) -> String {
-        hex::encode(self.public)
-    }
-
-    /// Perform X25519 Diffie-Hellman, failing closed on the all-zero low-order shared secret.
-    pub fn diffie_hellman(&self, peer_public: &[u8; 32]) -> CoordResult<Zeroizing<[u8; 32]>> {
-        let shared = MontgomeryPoint(*peer_public)
-            .mul_clamped(*self.secret)
-            .to_bytes();
-        let is_zero = bool::from(shared.ct_eq(&[0u8; 32]));
-        if is_zero {
-            return Err(CoordError::KeyUnwrapFailed);
-        }
-        Ok(Zeroizing::new(shared))
-    }
-}
 
 fn decode_hex_32(hex_str: &str) -> CoordResult<[u8; 32]> {
     if hex_str.len() != 64
@@ -168,7 +108,9 @@ pub fn wrap_swarm_key(
     let member_x25519 = decode_hex_32(member_x25519_pubkey_hex)?;
     let ephemeral = X25519KeyPair::generate(rng);
     let ephemeral_pubkey_hex = ephemeral.public_key_hex();
-    let shared = ephemeral.diffie_hellman(&member_x25519)?;
+    let shared = ephemeral
+        .diffie_hellman(&member_x25519)
+        .map_err(|_| CoordError::KeyUnwrapFailed)?;
     let kdf_key = derive_wrap_kdf_key(
         &shared,
         swarm_id,
@@ -203,7 +145,9 @@ pub fn unwrap_swarm_key(
     }
     let eph_pub = decode_hex_32(&wrapped.ephemeral_x25519_pubkey_hex)
         .map_err(|_| CoordError::KeyUnwrapFailed)?;
-    let shared = member_x25519_keypair.diffie_hellman(&eph_pub)?;
+    let shared = member_x25519_keypair
+        .diffie_hellman(&eph_pub)
+        .map_err(|_| CoordError::KeyUnwrapFailed)?;
     let kdf_key = derive_wrap_kdf_key(
         &shared,
         swarm_id,
