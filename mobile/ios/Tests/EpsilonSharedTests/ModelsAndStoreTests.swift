@@ -599,6 +599,20 @@ struct StoreInboxTests {
         let mock = MockTransport()
         let store = EpsilonStore(transport: mock)
         store.localPeerId = "peer-local"
+        store.localProjects = [
+            ProjectRecord(
+                slug: "hyperrepo",
+                title: "Hyperrepo",
+                repoPath: "/code/hyperrepo",
+                canonicalGitRemote: nil,
+                defaultModel: nil,
+                reflectionPolicy: nil,
+                skillsPaths: nil,
+                mcpConfigPath: nil,
+                createdAtMs: nil,
+                updatedAtMs: nil
+            ),
+        ]
 
         try await mock.setResponse(
             for: "user_agent.status",
@@ -626,6 +640,7 @@ struct StoreInboxTests {
             cardId: "op-42",
             tier: .questions,
             swarmId: "hyperrepo",
+            projectSlug: "hyperrepo",
             peerId: "peer-orcrist",
             nodeLabel: "orcrist",
             title: "Should we merge PR #42?",

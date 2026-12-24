@@ -13529,6 +13529,31 @@ mod state_engine_tests {
     #[test]
     fn card_handoff_waits_for_matching_chief_of_staff_and_never_submits() {
         let mut state = WebUiState::new();
+        state.projects.push(ProjectRecord {
+            slug: ProjectSlug::from("self-host"),
+            title: "Self Host".to_owned(),
+            repo_path: "/work/self-host".to_owned(),
+            kind: epsilon_proto::ProjectKind::Repo,
+            area_uuid: None,
+            canonical_git_remote: None,
+            default_model: None,
+            token_budget: None,
+            mcp_config_path: None,
+            inherit_global_mcp: None,
+            skills_paths: vec![],
+            reflection_policy: epsilon_proto::ReflectionPolicy::default(),
+            direnv_mode: None,
+            cos: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+        state.swarms.push(WebSwarmSummary {
+            swarm_id: SwarmId::from("self-host"),
+            title: "Self Host".to_owned(),
+            member_count: 1,
+            project: Some(ProjectSlug::from("self-host")),
+            host_peer: None,
+        });
         state.hydrate_session(test_meta("source", None), SessionState::Idle, vec![], 0);
         state.composer_text = "Source draft".to_owned();
         let version = state.composer_text_version;
