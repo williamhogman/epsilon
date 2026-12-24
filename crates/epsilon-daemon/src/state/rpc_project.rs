@@ -171,28 +171,30 @@ impl DaemonState {
         let mcp_config_path = validated_param_mcp.or(effective_cfg.mcp_config_path);
         let skills_paths = validated_param_skills.unwrap_or(effective_cfg.skills_paths);
 
-        let record = self
-            .project_store
-            .lock()
-            .await
-            .create(CreateProjectRequest {
-                slug: params.slug,
-                title,
-                repo_path: params.repo_path,
-                kind: epsilon_proto::ProjectKind::Repo,
-                area_uuid: None,
-                canonical_git_remote: params.canonical_git_remote,
-                default_model,
-                token_budget,
-                mcp_config_path,
-                inherit_global_mcp: None,
-                skills_paths,
-                reflection_policy: params.reflection_policy,
-                direnv_mode: params.direnv_mode,
-                cos: None,
-            })
-            .await
-            .map_err(map_core_err)?;
+        let record = {
+            let store = self.project_store.lock().await;
+            let rec = store
+                .create(CreateProjectRequest {
+                    slug: params.slug,
+                    title,
+                    repo_path: params.repo_path,
+                    kind: epsilon_proto::ProjectKind::Repo,
+                    area_uuid: None,
+                    canonical_git_remote: params.canonical_git_remote,
+                    default_model,
+                    token_budget,
+                    mcp_config_path,
+                    inherit_global_mcp: None,
+                    skills_paths,
+                    reflection_policy: params.reflection_policy,
+                    direnv_mode: params.direnv_mode,
+                    cos: None,
+                })
+                .await
+                .map_err(map_core_err)?;
+            self.index_project_repo(&rec);
+            rec
+        };
         self.invalidate_workspace_mcp_pools_for_repo(&record.repo_path)
             .await;
         self.mirror_project_to_scope_store(&record)
@@ -336,6 +338,7 @@ impl DaemonState {
             )
             .await
             .map_err(map_core_err)?;
+        self.index_project_repo(&record);
         drop(store);
         let repo_changed = existing_repo_path.as_deref().is_some_and(|old| {
             normalize_posix_path(old) != normalize_posix_path(&record.repo_path)
@@ -390,13 +393,15 @@ impl DaemonState {
             }
         }
 
-        let project = self
-            .project_store
-            .lock()
-            .await
-            .delete(params.slug.as_str())
-            .await
-            .map_err(map_core_err)?;
+        let project = {
+            let store = self.project_store.lock().await;
+            let proj = store
+                .delete(params.slug.as_str())
+                .await
+                .map_err(map_core_err)?;
+            self.unindex_project_repo(&proj.slug);
+            proj
+        };
         self.invalidate_workspace_mcp_pools_for_repo(&project.repo_path)
             .await;
         if let Ok(scope_id) = ScopeId::new(project.slug.as_str()) {
@@ -1103,70 +1108,184 @@ impl DaemonState {
         swarm.roster().project.clone()
     }
 
+    /// Update `project_repo_index`. Callers MUST hold `self.project_store` lock so index
+    /// mutations stay strictly serialized with `project_store` create/update/delete.
+    fn index_project_repo(&self, project: &ProjectRecord) {
+        let canon = if project.repo_path.trim().is_empty() {
+            None
+        } else {
+            Some(
+                std::fs::canonicalize(&project.repo_path)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&project.repo_path)),
+            )
+        };
+        let mut idx = self
+            .project_repo_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match canon {
+            Some(path) => {
+                idx.insert(project.slug.clone(), path);
+            }
+            None => {
+                idx.remove(&project.slug);
+            }
+        }
+    }
+
+    /// Remove `slug` from `project_repo_index`. Callers MUST hold `self.project_store` lock.
+    fn unindex_project_repo(&self, slug: &ProjectSlug) {
+        self.project_repo_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(slug);
+    }
+
+    fn resolve_workspace_project_slug(&self, ws_raw: &str) -> Option<ProjectSlug> {
+        if ws_raw.trim().is_empty() {
+            return None;
+        }
+        // Snapshot the small in-memory index and release `StdMutex` BEFORE doing any
+        // filesystem canonicalization (never hold `StdMutex` across disk I/O or other locks).
+        let entries: Vec<(ProjectSlug, std::path::PathBuf)> = {
+            let guard = self
+                .project_repo_index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_empty() {
+                return None;
+            }
+            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let ws_canon =
+            std::fs::canonicalize(ws_raw).unwrap_or_else(|_| std::path::PathBuf::from(ws_raw));
+        let mut best: Option<(usize, ProjectSlug)> = None;
+        for (slug, repo_canon) in entries {
+            if ws_canon == repo_canon || ws_canon.starts_with(&repo_canon) {
+                let score = repo_canon.as_os_str().len();
+                if best.as_ref().is_none_or(|(best_len, _)| score > *best_len) {
+                    best = Some((score, slug));
+                }
+            }
+        }
+        best.map(|(_, slug)| slug)
+    }
+
+    async fn resolve_session_target_project_slug(
+        &self,
+        swarm_id: Option<&SwarmId>,
+        workspace_path: &str,
+    ) -> Option<(ProjectSlug, bool)> {
+        if let Some(swid) = swarm_id
+            && let Some(slug) = self.swarm_project_slug(swid).await
+        {
+            return Some((slug, false));
+        }
+        self.resolve_workspace_project_slug(workspace_path)
+            .map(|slug| (slug, true))
+    }
+
     pub(super) fn make_session_budget_hook(
         self: &Arc<Self>,
         record: &SessionRecord,
     ) -> Option<Arc<dyn TokenBudgetHook>> {
-        let swarm_id = record.swarm_id.clone()?;
+        let workspace_path = record
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .summary
+            .workspace_path
+            .clone();
+        if record.swarm_id.is_none() {
+            let has_projects = !self
+                .project_repo_index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty();
+            if !has_projects {
+                return None;
+            }
+        }
         Some(Arc::new(DaemonProjectBudgetHook {
             state: Arc::downgrade(self),
-            swarm_id,
+            swarm_id: record.swarm_id.clone(),
+            workspace_path,
         }))
     }
 
-    pub(super) async fn check_swarm_project_budget(
+    pub(super) async fn check_target_project_budget(
         &self,
-        swarm_id: &SwarmId,
+        swarm_id: Option<&SwarmId>,
+        workspace_path: &str,
     ) -> CoreResult<Option<ProjectSlug>> {
-        let Some(project_slug) = self.swarm_project_slug(swarm_id).await else {
+        let Some((project_slug, inferred_from_workspace)) = self
+            .resolve_session_target_project_slug(swarm_id, workspace_path)
+            .await
+        else {
             return Ok(None);
         };
-        self.project_store
-            .lock()
-            .await
-            .check_budget(project_slug.as_str())
-            .await?;
-        Ok(Some(project_slug))
+        let store = self.project_store.lock().await;
+        match store.check_budget(project_slug.as_str()).await {
+            Ok(_) => Ok(Some(project_slug)),
+            Err(CoreError::NotFound(_)) if inferred_from_workspace => {
+                // Project was deleted concurrently between index snapshot and store lock.
+                self.unindex_project_repo(&project_slug);
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
-    pub(super) async fn record_swarm_project_usage(
+    pub(super) async fn record_target_project_usage(
         &self,
-        swarm_id: &SwarmId,
+        swarm_id: Option<&SwarmId>,
+        workspace_path: &str,
         usage: TokenUsage,
     ) -> CoreResult<()> {
-        let Some(project_slug) = self.swarm_project_slug(swarm_id).await else {
+        let Some((project_slug, inferred_from_workspace)) = self
+            .resolve_session_target_project_slug(swarm_id, workspace_path)
+            .await
+        else {
             return Ok(());
         };
-        if let Err(err) = self
-            .project_store
-            .lock()
-            .await
-            .record_usage(project_slug.as_str(), usage)
-            .await
-        {
-            warn!(
-                "failed to record token usage for project '{}' (swarm '{}'): {err}",
-                project_slug, swarm_id
-            );
-            return Err(err);
+        let store = self.project_store.lock().await;
+        match store.record_usage(project_slug.as_str(), usage).await {
+            Ok(_) => Ok(()),
+            Err(CoreError::NotFound(_)) if inferred_from_workspace => {
+                self.unindex_project_repo(&project_slug);
+                Ok(())
+            }
+            Err(err) => {
+                warn!(
+                    "failed to record token usage for project '{}' (workspace '{}'): {err}",
+                    project_slug, workspace_path
+                );
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     pub(super) async fn check_session_project_budget(
         &self,
         record: &SessionRecord,
     ) -> CoreResult<Option<ProjectSlug>> {
-        let Some(ref swarm_id) = record.swarm_id else {
-            return Ok(None);
-        };
-        self.check_swarm_project_budget(swarm_id).await
+        // Acquire and release `record.snapshot` before touching `project_repo_index` or disk.
+        let workspace_path = record
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .summary
+            .workspace_path
+            .clone();
+        self.check_target_project_budget(record.swarm_id.as_ref(), &workspace_path)
+            .await
     }
 }
 
 struct DaemonProjectBudgetHook {
     state: Weak<DaemonState>,
-    swarm_id: SwarmId,
+    swarm_id: Option<SwarmId>,
+    workspace_path: String,
 }
 
 #[async_trait]
@@ -1178,7 +1297,7 @@ impl TokenBudgetHook for DaemonProjectBudgetHook {
             ));
         };
         state
-            .check_swarm_project_budget(&self.swarm_id)
+            .check_target_project_budget(self.swarm_id.as_ref(), &self.workspace_path)
             .await
             .map(|_| ())
     }
@@ -1190,7 +1309,7 @@ impl TokenBudgetHook for DaemonProjectBudgetHook {
             ));
         };
         state
-            .record_swarm_project_usage(&self.swarm_id, usage)
+            .record_target_project_usage(self.swarm_id.as_ref(), &self.workspace_path, usage)
             .await
     }
 }

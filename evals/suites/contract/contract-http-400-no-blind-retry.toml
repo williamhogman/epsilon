@@ -1,0 +1,6 @@
+id = "contract-http-400-no-blind-retry"
+suite = "contract"
+category = "retry-discipline"
+cost = "zero-cost"
+scenario = "http-400-no-blind-retry"
+description = "HTTP 400 Bad Request fails closed after strictly 1 attempt with zero blind retries"

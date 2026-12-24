@@ -1,0 +1,6 @@
+id = "contract-artifact-download-durability"
+suite = "contract"
+category = "artifact-durability"
+cost = "zero-cost"
+scenario = "artifact-download-durability"
+description = "CAS artifact publish/get round-trips exact bytes and failed download preserves existing destination"

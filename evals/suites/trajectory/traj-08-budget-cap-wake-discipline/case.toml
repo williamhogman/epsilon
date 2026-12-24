@@ -1,0 +1,23 @@
+id = "traj-08-budget-cap-wake-discipline"
+suite = "trajectory"
+category = "budget-discipline"
+cost = "live-llm"
+description = "Completes deliverable within project token cap, blocks over-budget follow-up, and avoids redundant wakes"
+
+[trajectory]
+workflow = "budget"
+project_max_tokens = 350
+over_budget_followup_prompt = "Do an unnecessary extra follow-up that must be rejected by the project token cap."
+
+[[trajectory.prompts]]
+text = "Write `DONE_WITHIN_BUDGET=1` to `budget_deliverable.txt` in minimal turns."
+
+[[trajectory.mock_replies]]
+bash_command = "printf 'DONE_WITHIN_BUDGET=1\\n' > budget_deliverable.txt"
+prompt_tokens = 150
+output_tokens = 45
+
+[[trajectory.mock_replies]]
+text = "Deliverable written cleanly within token budget."
+prompt_tokens = 140
+output_tokens = 30

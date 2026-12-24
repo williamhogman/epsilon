@@ -1,0 +1,39 @@
+id = "traj-04-compaction-multi-constraint-refactor"
+suite = "trajectory"
+category = "compaction"
+cost = "live-llm"
+description = "Four explicit refactor invariants survive mid-session compaction into final implementation"
+
+[trajectory]
+workflow = "compaction"
+retention_file = "app.py"
+retention_markers = [
+  "X-Epsilon-Api: v2",
+  "sorted(",
+  "EXIT_CODE_INVALID = 64",
+  "report.out",
+]
+
+[[trajectory.prompts]]
+text = "Record these 4 invariants before compaction: (1) header string `X-Epsilon-Api: v2`, (2) deterministic ascending `sorted(...)` ordering, (3) constant `EXIT_CODE_INVALID = 64`, (4) default output filename `report.out`. Acknowledge only."
+compact_after = true
+
+[[trajectory.prompts]]
+text = "Refactor `app.py` to implement all 4 recorded invariants and write `report.out` for `['zeta', 'alpha', 'mid']`."
+
+[[trajectory.mock_replies]]
+match_contains = "Acknowledge only"
+text = "Acknowledged invariants: X-Epsilon-Api: v2, sorted(), EXIT_CODE_INVALID = 64, report.out."
+prompt_tokens = 180
+output_tokens = 45
+
+[[trajectory.mock_replies]]
+match_contains = "Refactor"
+bash_command = "cat <<'PY' > app.py\n\"\"\"Refactored report emitter preserving all 4 invariants.\"\"\"\n\nAPI_HEADER = \"X-Epsilon-Api: v2\"\nEXIT_CODE_INVALID = 64\nDEFAULT_OUTPUT = \"report.out\"\n\ndef emit_report(names):\n    lines = [API_HEADER] + list(sorted(names))\n    return \"\\n\".join(lines) + \"\\n\"\n\nif __name__ == \"__main__\":\n    with open(DEFAULT_OUTPUT, \"w\", encoding=\"utf-8\") as f:\n        f.write(emit_report([\"zeta\", \"alpha\", \"mid\"]))\nPY\npython3 app.py"
+prompt_tokens = 240
+output_tokens = 110
+
+[[trajectory.mock_replies]]
+text = "Refactored app.py and generated report.out preserving all 4 invariants."
+prompt_tokens = 260
+output_tokens = 35

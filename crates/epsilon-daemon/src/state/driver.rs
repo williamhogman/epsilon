@@ -1564,7 +1564,11 @@ impl DaemonState {
         let mut retry_idx: usize = 0;
         let mut aborted_by_drain = false;
         while let Err(ref err) = result {
-            if !is_transient_model_error(err) || retry_idx >= MAX_TRANSIENT_TURN_RETRIES {
+            // Never blindly retry non-idempotent Persistent (`background: true`) turns (`[D48]`).
+            if agent.model_config().persistent_mode
+                || !is_transient_model_error(err)
+                || retry_idx >= MAX_TRANSIENT_TURN_RETRIES
+            {
                 break;
             }
             let backoff_ms = self

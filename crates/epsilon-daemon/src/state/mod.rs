@@ -422,6 +422,10 @@ pub struct DaemonState {
     session_load_locks: StdMutex<BTreeMap<SessionId, Arc<AsyncMutex<()>>>>,
     session_summary_cache: StdMutex<BTreeMap<String, CachedDiskSessionSummary>>,
     project_store: AsyncMutex<ProjectStore<dyn WorkspaceFs>>,
+    /// Synchronous in-memory index of registered `project_slug -> canonical repo_path`
+    /// kept in sync with `project_store` so solo-session budget resolution does zero disk I/O
+    /// or async yields on the `session.prompt` hot path.
+    project_repo_index: StdMutex<BTreeMap<ProjectSlug, std::path::PathBuf>>,
     user_agent_store: AsyncMutex<UserAgentStore<dyn WorkspaceFs>>,
     scope_store: AsyncMutex<ScopeStore>,
     swarms: AsyncMutex<BTreeMap<SwarmId, Arc<AsyncMutex<SwarmManager>>>>,
@@ -716,6 +720,16 @@ impl DaemonState {
         let home_str = config.home_dir.to_string_lossy().into_owned();
         let project_store =
             ProjectStore::new(home_str.clone(), Arc::clone(&fs), Arc::clone(&clock));
+        let mut initial_project_repo_index = BTreeMap::new();
+        if let Ok(existing_projects) = project_store.list().await {
+            for proj in existing_projects {
+                if !proj.repo_path.trim().is_empty() {
+                    let canon = std::fs::canonicalize(&proj.repo_path)
+                        .unwrap_or_else(|_| std::path::PathBuf::from(&proj.repo_path));
+                    initial_project_repo_index.insert(proj.slug, canon);
+                }
+            }
+        }
         let scope_store_path = ScopeStore::store_path(&home_str);
         let mut scope_store = ScopeStore::load_or_new(fs.as_ref(), &scope_store_path).await?;
         scope_store.ensure_mesh_root(clock.now_ms());
@@ -776,6 +790,7 @@ impl DaemonState {
             session_load_locks: StdMutex::new(BTreeMap::new()),
             session_summary_cache: StdMutex::new(BTreeMap::new()),
             project_store: AsyncMutex::new(project_store),
+            project_repo_index: StdMutex::new(initial_project_repo_index),
             user_agent_store: AsyncMutex::new(user_agent_store),
             scope_store: AsyncMutex::new(scope_store),
             swarms: AsyncMutex::new(BTreeMap::new()),

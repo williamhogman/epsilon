@@ -1,0 +1,6 @@
+id = "visual-webui-markdown-escaped-pipe"
+suite = "visual"
+category = "webui-markdown"
+cost = "zero-cost"
+scenario = "webui-markdown-escaped-pipe"
+description = "escaped Markdown table pipe (\\|) preserves literal pipe and trailing PASS column"

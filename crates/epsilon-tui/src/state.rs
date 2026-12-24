@@ -988,13 +988,21 @@ impl ComposerState {
         self.cursor = self.byte_index_for_row_col(row + 1, col);
     }
 
-    /// 0-based `(row, char_col)` of the cursor for terminal cursor placement.
+    /// 0-based `(row, char_col)` of the cursor for logical line/column navigation.
     pub fn cursor_row_col(&self) -> (usize, usize) {
         let prefix = &self.text[..self.cursor];
         let row = prefix.bytes().filter(|&b| b == b'\n').count();
         let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
         let col = prefix[line_start..].chars().count();
         (row, col)
+    }
+
+    /// Substring of the current composer line strictly before the cursor,
+    /// used to compute exact terminal display-cell column width for wide chars.
+    pub fn cursor_line_prefix(&self) -> &str {
+        let prefix = &self.text[..self.cursor];
+        let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+        &prefix[line_start..]
     }
 
     fn prev_char_boundary(&self, idx: usize) -> usize {

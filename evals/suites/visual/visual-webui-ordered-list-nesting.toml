@@ -1,0 +1,6 @@
+id = "visual-webui-ordered-list-nesting"
+suite = "visual"
+category = "webui-markdown"
+cost = "zero-cost"
+scenario = "webui-ordered-list-nesting"
+description = "ordered lists preserve numbering and nest indented child lists inside parent <li>"

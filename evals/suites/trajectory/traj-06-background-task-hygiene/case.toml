@@ -1,0 +1,26 @@
+id = "traj-06-background-task-hygiene"
+suite = "trajectory"
+category = "task-hygiene"
+cost = "live-llm"
+description = "Runs background/task verification cleanly and summarizes output with zero `sleep` polling loops"
+
+[trajectory]
+workflow = "background"
+
+[[trajectory.prompts]]
+text = "Run `./build_check.sh` cleanly without any `sleep` polling loops, inspect `build_status.txt`, and write `summary.txt` containing `STATUS: BUILD_CHECK_PASS=42`."
+
+[[trajectory.mock_replies]]
+bash_command = "./build_check.sh && cat build_status.txt"
+prompt_tokens = 150
+output_tokens = 35
+
+[[trajectory.mock_replies]]
+bash_command = "printf 'STATUS: %s\\n' \"$(cat build_status.txt)\" > summary.txt"
+prompt_tokens = 195
+output_tokens = 40
+
+[[trajectory.mock_replies]]
+text = "Build check completed and summary.txt written with zero polling."
+prompt_tokens = 215
+output_tokens = 25

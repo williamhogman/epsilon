@@ -12,8 +12,13 @@ path = "src/lib.rs"
 name = "epsilon"
 path = "src/main.rs"
 
+[[bin]]
+name = "epsilon-eval"
+path = "src/bin/epsilon-eval.rs"
+
 [dependencies]
 base64 = { workspace = true }
+bytes = { workspace = true }
 clap = { workspace = true }
 dirs = { workspace = true }
 epsilon-bus = { workspace = true }
@@ -23,10 +28,16 @@ epsilon-crypto = { workspace = true }
 epsilon-daemon = { workspace = true }
 epsilon-proto = { workspace = true }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 epsilon-tui = { workspace = true }
 epsilon-web = { workspace = true }
+epsilon-web-ui = { workspace = true }
 libc = { workspace = true }
 rand = { workspace = true }
+ratatui = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

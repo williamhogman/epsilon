@@ -665,15 +665,21 @@ fn render_blocks(lines: &[&str], depth: usize, out: &mut String) {
             }
         }
 
-        // 6. Unordered list (- / * / +)
+        // 6. Unordered list (- / * / +) with bounded nested sub-lists
         if parse_ul_item(line).is_some() {
+            let base_indent = leading_spaces(line);
             out.push_str(r#"<ul class="eps-md-ul">"#);
             while i < lines.len() {
+                let indent = leading_spaces(lines[i]);
+                if indent > base_indent {
+                    break;
+                }
                 if let Some(item_text) = parse_ul_item(lines[i]) {
                     out.push_str("<li>");
                     render_inline(item_text, 0, out);
-                    out.push_str("</li>");
                     i += 1;
+                    render_nested_list_children(lines, &mut i, base_indent, depth, out);
+                    out.push_str("</li>");
                 } else {
                     break;
                 }
@@ -682,15 +688,21 @@ fn render_blocks(lines: &[&str], depth: usize, out: &mut String) {
             continue;
         }
 
-        // 7. Ordered list (1. / 1) )
+        // 7. Ordered list (1. / 1) ) with bounded nested sub-lists
         if parse_ol_item(line).is_some() {
+            let base_indent = leading_spaces(line);
             out.push_str(r#"<ol class="eps-md-ol">"#);
             while i < lines.len() {
+                let indent = leading_spaces(lines[i]);
+                if indent > base_indent {
+                    break;
+                }
                 if let Some(item_text) = parse_ol_item(lines[i]) {
                     out.push_str("<li>");
                     render_inline(item_text, 0, out);
-                    out.push_str("</li>");
                     i += 1;
+                    render_nested_list_children(lines, &mut i, base_indent, depth, out);
+                    out.push_str("</li>");
                 } else {
                     break;
                 }
@@ -821,14 +833,66 @@ fn parse_ol_item(line: &str) -> Option<&str> {
         .or_else(|| after.strip_prefix(") "))
 }
 
-fn split_table_row(line: &str) -> Vec<&str> {
+fn leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ').count()
+}
+
+fn render_nested_list_children(
+    lines: &[&str],
+    i: &mut usize,
+    parent_indent: usize,
+    depth: usize,
+    out: &mut String,
+) {
+    if depth >= MAX_NESTING_DEPTH {
+        return;
+    }
+    let start = *i;
+    let mut min_child_indent: Option<usize> = None;
+    while *i < lines.len() {
+        let candidate = lines[*i];
+        let indent = leading_spaces(candidate);
+        if indent > parent_indent
+            && (parse_ul_item(candidate).is_some() || parse_ol_item(candidate).is_some())
+        {
+            min_child_indent = Some(min_child_indent.map_or(indent, |cur| cur.min(indent)));
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+    if let Some(strip_n) = min_child_indent {
+        let sub_lines: Vec<&str> = lines[start..*i]
+            .iter()
+            .map(|l| l.get(strip_n..).unwrap_or(l.trim_start()))
+            .collect();
+        render_blocks(&sub_lines, depth + 1, out);
+    }
+}
+
+fn split_table_row(line: &str) -> Vec<String> {
     let trimmed = line.trim();
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or_else(|| trimmed.strip_prefix('|').unwrap_or(trimmed));
-    inner.split('|').map(str::trim).collect()
+    let without_leading = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = without_leading.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
+            current.push('|');
+        } else if ch == '|' {
+            cells.push(current.trim().to_owned());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    let trailing = current.trim();
+    // Omit the empty sentinel after a trailing unescaped closing `|`.
+    if !trailing.is_empty() || !trimmed.ends_with('|') || trimmed.ends_with("\\|") {
+        cells.push(trailing.to_owned());
+    }
+    cells
 }
 
 #[derive(Clone, Copy)]
@@ -884,7 +948,7 @@ fn align_class(align: Align) -> &'static str {
     }
 }
 
-fn render_table(headers: &[&str], alignments: &[Align], rows: &[Vec<&str>], out: &mut String) {
+fn render_table(headers: &[String], alignments: &[Align], rows: &[Vec<String>], out: &mut String) {
     out.push_str(r#"<div class="eps-md-table-wrap"><table class="eps-md-table"><thead><tr>"#);
     for (idx, cell) in headers.iter().enumerate() {
         let cls = align_class(alignments.get(idx).copied().unwrap_or(Align::Default));
@@ -897,7 +961,7 @@ fn render_table(headers: &[&str], alignments: &[Align], rows: &[Vec<&str>], out:
         out.push_str("<tr>");
         for idx in 0..headers.len() {
             let cls = align_class(alignments.get(idx).copied().unwrap_or(Align::Default));
-            let cell = row.get(idx).copied().unwrap_or("");
+            let cell = row.get(idx).map(String::as_str).unwrap_or("");
             let _ = write!(out, "<td{cls}>");
             render_inline(cell, 0, out);
             out.push_str("</td>");
@@ -1846,5 +1910,23 @@ mod tests {
         // RIFF without WEBP (e.g. WAV) rejected
         let wav_b64 = epsilon_crypto::encode_base64(b"RIFF\x24\x00\x00\x00WAVEfmt ");
         assert!(build_safe_image_data_uri("image/webp", &wav_b64).is_none());
+    }
+
+    #[test]
+    fn table_escaped_pipe_preserves_literal_pipe_and_trailing_pass_column() {
+        let md = "| Gate | Pattern | Verdict |\n| --- | --- | --- |\n| Pipe | `a \\| b` | PASS |\n";
+        let html = render_markdown(md);
+        assert!(html.contains("<td>PASS</td>"), "missing PASS cell: {html}");
+        assert!(html.contains("a | b"), "missing unescaped pipe: {html}");
+    }
+
+    #[test]
+    fn ordered_list_nests_indented_child_lists_inside_parent_li() {
+        let md = "1. Outer\n   - Inner A\n   - Inner B\n2. Second\n";
+        let html = render_markdown(md);
+        assert!(
+            html.contains(r#"<li>Outer<ul class="eps-md-ul"><li>Inner A</li><li>Inner B</li></ul></li><li>Second</li>"#),
+            "unexpected nested list HTML: {html}"
+        );
     }
 }

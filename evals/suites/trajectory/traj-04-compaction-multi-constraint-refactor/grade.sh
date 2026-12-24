@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+test -f app.py
+test -f report.out
+python3 - <<'PY'
+import app
+assert app.EXIT_CODE_INVALID == 64
+out = app.emit_report(["c", "a", "b"])
+assert out == "X-Epsilon-Api: v2\na\nb\nc\n", f"unexpected output: {out!r}"
+with open("report.out", encoding="utf-8") as f:
+    disk = f.read()
+assert disk == "X-Epsilon-Api: v2\nalpha\nmid\nzeta\n", f"unexpected report.out: {disk!r}"
+PY

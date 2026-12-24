@@ -1,0 +1,6 @@
+id = "contract-worktree-dirty-teardown-guard"
+suite = "contract"
+category = "worktree-safety"
+cost = "zero-cost"
+scenario = "worktree-dirty-teardown-guard"
+description = "swarm kill without --force fails closed on dirty isolated worktree protecting uncommitted edits"

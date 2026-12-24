@@ -1,0 +1,6 @@
+id = "contract-patch-atomic-rollback"
+suite = "contract"
+category = "file-safety"
+cost = "zero-cost"
+scenario = "patch-atomic-rollback"
+description = "epsilon patch applies exact edits atomically and leaves target untouched on partial mismatch"

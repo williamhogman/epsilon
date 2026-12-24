@@ -1,0 +1,537 @@
+//! Self-contained Epsilon Harness Eval driver (`epsilon-eval`, invoked via `./tools/eval`).
+
+pub mod compare;
+pub mod contract_runner;
+pub mod mock_server;
+pub mod sandbox;
+pub mod schema;
+pub mod toml_lite;
+pub mod trajectory_runner;
+pub mod visual_runner;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use self::compare::{compare_reports, render_compare_markdown};
+use self::contract_runner::run_contract_case;
+use self::schema::{
+    CaseResult, CaseStatus, EvalReport, EvalSuite, LoadedCase, RunMode, discover_cases,
+};
+use self::trajectory_runner::{TrajectoryRunOptions, run_trajectory_case};
+use self::visual_runner::run_visual_case;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SuiteArg {
+    Contract,
+    Visual,
+    Trajectory,
+}
+
+impl From<SuiteArg> for EvalSuite {
+    fn from(arg: SuiteArg) -> Self {
+        match arg {
+            SuiteArg::Contract => EvalSuite::Contract,
+            SuiteArg::Visual => EvalSuite::Visual,
+            SuiteArg::Trajectory => EvalSuite::Trajectory,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "epsilon-eval",
+    version,
+    about = "Self-contained runnable Harness Eval suite for epsilon"
+)]
+pub struct EvalCli {
+    /// Path to the `evals/` directory (defaults to `<repo>/evals`).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub evals_dir: Option<PathBuf>,
+
+    /// Path to the compiled `epsilon` binary (defaults to sibling `epsilon` binary).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub epsilon_bin: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: EvalCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EvalCommands {
+    /// List all discovered eval suites and cases.
+    List(ListArgs),
+    /// Run eval suites or specific case IDs and write a timestamped `eval-report.json`.
+    Run(RunArgs),
+    /// Compare two `eval-report.json` scorecards (Markdown + optional JSON diff).
+    Compare(CompareArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Filter by suite (`contract`, `visual`, or `trajectory`).
+    #[arg(long, value_enum)]
+    pub suite: Option<SuiteArg>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Specific case ID(s) to run (runs all selected suite cases when empty).
+    #[arg(value_name = "CASE_ID")]
+    pub case_ids: Vec<String>,
+
+    /// Filter to a single suite (`contract`, `visual`, or `trajectory`).
+    #[arg(long, value_enum)]
+    pub suite: Option<SuiteArg>,
+
+    /// Run trajectory cases against the built-in loopback deterministic mock server (default).
+    #[arg(long, conflicts_with = "live")]
+    pub mock: bool,
+
+    /// Opt-in live LLM execution for trajectory cases (strictly requires --model and --max-tokens).
+    #[arg(long, conflicts_with = "mock")]
+    pub live: bool,
+
+    /// Live model identifier (required with --live).
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// Hard per-case token budget cap enforced fail-closed by the daemon (required with --live).
+    #[arg(long, value_name = "CAP")]
+    pub max_tokens: Option<u64>,
+
+    /// Explicit output path for `eval-report.json` (defaults to `.epsilon-evals/eval-report-<ts>.json`).
+    #[arg(long, short = 'o', value_name = "PATH")]
+    pub out: Option<PathBuf>,
+
+    /// Preserve diagnostic notice of sandbox root paths.
+    #[arg(long)]
+    pub keep_temp: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CompareArgs {
+    /// Baseline `eval-report.json` file path.
+    pub baseline: PathBuf,
+
+    /// Candidate `eval-report.json` file path.
+    pub candidate: PathBuf,
+
+    /// Emit machine-readable JSON diff instead of Markdown.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Exit non-zero if any passing baseline case regressed in candidate.
+    #[arg(long)]
+    pub fail_on_regression: bool,
+}
+
+pub async fn run_eval_cli() -> ExitCode {
+    let cli = EvalCli::parse();
+    match dispatch(cli).await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+async fn dispatch(cli: EvalCli) -> Result<ExitCode, String> {
+    let repo_root = resolve_repo_root()?;
+    let evals_dir = cli.evals_dir.unwrap_or_else(|| repo_root.join("evals"));
+
+    match cli.command {
+        EvalCommands::List(args) => cmd_list(&evals_dir, args),
+        EvalCommands::Run(args) => {
+            let epsilon_bin = resolve_epsilon_bin(cli.epsilon_bin)?;
+            cmd_run(&repo_root, &evals_dir, &epsilon_bin, args).await
+        }
+        EvalCommands::Compare(args) => cmd_compare(args),
+    }
+}
+
+fn cmd_list(evals_dir: &Path, args: ListArgs) -> Result<ExitCode, String> {
+    let mut cases = discover_cases(evals_dir)?;
+    if let Some(suite_arg) = args.suite {
+        let suite: EvalSuite = suite_arg.into();
+        cases.retain(|c| c.spec.suite == suite);
+    }
+
+    if args.json {
+        let items: Vec<serde_json::Value> = cases
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "id": c.spec.id,
+                    "suite": c.spec.suite.as_str(),
+                    "layer": c.spec.suite.layer_label(),
+                    "category": c.spec.category,
+                    "cost": c.spec.cost.as_str(),
+                    "description": c.spec.description,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).map_err(|e| format!("serialize list: {e}"))?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!(
+        "{:<42} {:<14} {:<18} {:<10} DESCRIPTION",
+        "ID", "LAYER", "CATEGORY", "COST"
+    );
+    println!("{}", "-".repeat(118));
+    for c in &cases {
+        println!(
+            "{:<42} {:<14} {:<18} {:<10} {}",
+            c.spec.id,
+            c.spec.suite.layer_label(),
+            c.spec.category,
+            c.spec.cost.as_str(),
+            c.spec.description
+        );
+    }
+    println!("\nTotal: {} eval case(s)", cases.len());
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_run(
+    repo_root: &Path,
+    evals_dir: &Path,
+    epsilon_bin: &Path,
+    args: RunArgs,
+) -> Result<ExitCode, String> {
+    // Fail-closed live LLM guard: NEVER call a live API unless explicitly opted in with
+    // both `--model <model>` AND `--max-tokens <cap>` (> 0)!
+    if args.live {
+        let model = args
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if model.is_none() {
+            return Err("--live requires --model <model>".to_owned());
+        }
+        match args.max_tokens {
+            Some(cap) if cap > 0 => {}
+            _ => {
+                return Err(
+                    "--live requires --max-tokens <cap> (> 0) as a hard budget ceiling".to_owned(),
+                );
+            }
+        }
+    }
+
+    let all_cases = discover_cases(evals_dir)?;
+    let selected = select_cases(&all_cases, args.suite.map(Into::into), &args.case_ids)?;
+    if selected.is_empty() {
+        return Err("no eval cases matched the requested filter".to_owned());
+    }
+
+    let run_mode = if args.live {
+        RunMode::Live
+    } else if args.mock
+        || selected
+            .iter()
+            .any(|c| c.spec.suite == EvalSuite::Trajectory)
+    {
+        RunMode::Mock
+    } else {
+        RunMode::Deterministic
+    };
+
+    let traj_opts = TrajectoryRunOptions {
+        mode: run_mode,
+        live_model: args.model.clone(),
+        max_tokens_cap: args.max_tokens,
+        keep_temp: args.keep_temp,
+    };
+
+    println!(
+        "Running {} epsilon harness eval case(s) [mode={}]...",
+        selected.len(),
+        run_mode.as_str()
+    );
+
+    let mut results: Vec<CaseResult> = Vec::with_capacity(selected.len());
+    for case in &selected {
+        let res = match case.spec.suite {
+            EvalSuite::Contract => run_contract_case(case, epsilon_bin, args.keep_temp).await,
+            EvalSuite::Visual => run_visual_case(case).await,
+            EvalSuite::Trajectory => run_trajectory_case(case, epsilon_bin, &traj_opts).await,
+        };
+        let badge = match res.status {
+            CaseStatus::Pass => "PASS",
+            CaseStatus::Fail => "FAIL",
+            CaseStatus::Error => "ERR ",
+        };
+        println!(
+            "  [{badge}] {:<42} {:<10} {:>6}ms  tokens={:<6} turns={:<2} friction={:.1}%",
+            res.id,
+            res.suite.as_str(),
+            res.duration_ms,
+            res.total_tokens,
+            res.turns,
+            res.harness_friction_rate * 100.0
+        );
+        if let Some(ref reason) = res.failure_reason {
+            eprintln!("         reason: {reason}");
+        }
+        results.push(res);
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let git_commit = resolve_git_commit(repo_root);
+    let report = EvalReport::from_cases(
+        now_ms,
+        git_commit,
+        run_mode,
+        args.model.clone(),
+        args.max_tokens,
+        results,
+    );
+
+    let report_path = match args.out {
+        Some(path) => path,
+        None => {
+            let out_dir = repo_root.join(".epsilon-evals");
+            fs::create_dir_all(&out_dir)
+                .map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+            out_dir.join(format!("eval-report-{now_ms}.json"))
+        }
+    };
+    if let Some(parent) = report_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let json_text =
+        serde_json::to_string_pretty(&report).map_err(|e| format!("serialize eval report: {e}"))?;
+    fs::write(&report_path, json_text)
+        .map_err(|e| format!("write {}: {e}", report_path.display()))?;
+
+    print_terminal_summary(&report, &report_path);
+
+    if report.summary.failed == 0 && report.summary.errored == 0 {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn cmd_compare(args: CompareArgs) -> Result<ExitCode, String> {
+    let base_raw = fs::read_to_string(&args.baseline)
+        .map_err(|e| format!("read baseline {}: {e}", args.baseline.display()))?;
+    let cand_raw = fs::read_to_string(&args.candidate)
+        .map_err(|e| format!("read candidate {}: {e}", args.candidate.display()))?;
+    let base: EvalReport = serde_json::from_str(&base_raw)
+        .map_err(|e| format!("parse baseline {}: {e}", args.baseline.display()))?;
+    let cand: EvalReport = serde_json::from_str(&cand_raw)
+        .map_err(|e| format!("parse candidate {}: {e}", args.candidate.display()))?;
+
+    let diff = compare_reports(&base, &cand);
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&diff)
+                .map_err(|e| format!("serialize compare report: {e}"))?
+        );
+    } else {
+        print!("{}", render_compare_markdown(&diff));
+    }
+
+    if args.fail_on_regression && !diff.regressions.is_empty() {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn select_cases<'a>(
+    all: &'a [LoadedCase],
+    suite_filter: Option<EvalSuite>,
+    case_ids: &[String],
+) -> Result<Vec<&'a LoadedCase>, String> {
+    if !case_ids.is_empty() {
+        let mut chosen = Vec::new();
+        for id in case_ids {
+            let found = all
+                .iter()
+                .find(|c| &c.spec.id == id)
+                .ok_or_else(|| format!("unknown eval case id '{id}' (run `./tools/eval list`)"))?;
+            if let Some(s) = suite_filter
+                && found.spec.suite != s
+            {
+                return Err(format!(
+                    "case '{}' belongs to suite '{}', not '{}'",
+                    id, found.spec.suite, s
+                ));
+            }
+            chosen.push(found);
+        }
+        return Ok(chosen);
+    }
+
+    Ok(all
+        .iter()
+        .filter(|c| suite_filter.is_none_or(|s| c.spec.suite == s))
+        .collect())
+}
+
+fn print_terminal_summary(report: &EvalReport, report_path: &Path) {
+    let s = &report.summary;
+    println!("\n{}", "=".repeat(96));
+    println!(
+        "EPSILON HARNESS EVAL SCORECARD  (commit={}  mode={})",
+        report.git_commit,
+        report.mode.as_str()
+    );
+    println!("{}", "=".repeat(96));
+    println!(
+        "  pass@1:                {:.1}%  ({}/{} passed, {} failed, {} errored)",
+        s.pass_at_1 * 100.0,
+        s.passed,
+        s.total,
+        s.failed,
+        s.errored
+    );
+    println!(
+        "  harness_friction_rate: {:.1}%",
+        s.harness_friction_rate * 100.0
+    );
+    println!(
+        "  tokens:                total={}  median={:.1}  p95={:.1}",
+        s.total_tokens, s.median_tokens, s.p95_tokens
+    );
+    println!(
+        "  wall_time_ms:          total={}  median={:.1}  p95={:.1}",
+        s.total_duration_ms, s.median_duration_ms, s.p95_duration_ms
+    );
+    if let Some(cr) = s.compaction_retention {
+        println!("  compaction_retention:  {:.1}%", cr * 100.0);
+    }
+    if let Some(so) = s.swarm_overhead {
+        println!("  swarm_overhead:        {:.1}%", so * 100.0);
+    }
+    println!("\n  By suite:");
+    for (suite_name, ss) in &s.by_suite {
+        println!(
+            "    - {:<12} {}/{} passed ({:.1}%)",
+            suite_name,
+            ss.passed,
+            ss.total,
+            ss.pass_at_1 * 100.0
+        );
+    }
+    println!("\n  Report written: {}", report_path.display());
+    println!("{}", "=".repeat(96));
+}
+
+fn resolve_repo_root() -> Result<PathBuf, String> {
+    if let Ok(env_root) = std::env::var("EPSILON_REPO_ROOT")
+        && !env_root.trim().is_empty()
+    {
+        return Ok(PathBuf::from(env_root));
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
+    let mut cur = cwd.as_path();
+    loop {
+        if cur.join("evals").is_dir() && cur.join("Cargo.toml").is_file() {
+            return Ok(cur.to_path_buf());
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    Ok(cwd)
+}
+
+fn resolve_epsilon_bin(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!("--epsilon-bin '{}' does not exist", p.display()));
+    }
+    if let Ok(env_bin) = std::env::var("EPSILON_BIN")
+        && !env_bin.trim().is_empty()
+    {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    if let Some(dir) = exe.parent() {
+        let sibling = dir.join("epsilon");
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    Err(
+        "could not locate compiled `epsilon` binary; run via `./tools/eval` or pass `--epsilon-bin`"
+            .to_owned(),
+    )
+}
+
+fn resolve_git_commit(repo_root: &Path) -> String {
+    Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_evals_directory_discovers_all_three_suites_cleanly() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let evals_dir = repo_root.join("evals");
+        let cases = discover_cases(&evals_dir).expect("all repo case.toml files must validate");
+        let contracts = cases
+            .iter()
+            .filter(|c| c.spec.suite == EvalSuite::Contract)
+            .count();
+        let visuals = cases
+            .iter()
+            .filter(|c| c.spec.suite == EvalSuite::Visual)
+            .count();
+        let trajectories = cases
+            .iter()
+            .filter(|c| c.spec.suite == EvalSuite::Trajectory)
+            .count();
+        assert!(
+            contracts >= 10,
+            "expected >=10 contract cases, got {contracts}"
+        );
+        assert!(visuals >= 5, "expected >=5 visual cases, got {visuals}");
+        assert!(
+            trajectories >= 8,
+            "expected >=8 trajectory cases, got {trajectories}"
+        );
+    }
+}

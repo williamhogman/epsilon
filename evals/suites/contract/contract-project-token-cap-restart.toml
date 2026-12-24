@@ -1,0 +1,6 @@
+id = "contract-project-token-cap-restart"
+suite = "contract"
+category = "token-budgets"
+cost = "zero-cost"
+scenario = "project-token-cap-restart"
+description = "project token cap blocks over-budget solo turns and remains enforced after abrupt daemon SIGKILL restart"

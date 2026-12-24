@@ -1,0 +1,6 @@
+id = "contract-cross-swarm-board-and-wait"
+suite = "contract"
+category = "swarm-provenance"
+cost = "zero-cost"
+scenario = "cross-swarm-board-and-wait"
+description = "cross-swarm board post preserves delegated_by provenance and swarm wait attributes settled worker turn"
