@@ -2917,8 +2917,22 @@ pub(super) fn sanitize_fault_alert_text(raw: &str, max_chars: usize) -> String {
 fn assistant_turn_text(parts: &[AssistantPart]) -> String {
     let mut out = String::new();
     for part in parts {
-        if let AssistantPart::Text { text, .. } = part {
-            out.push_str(text);
+        match part {
+            AssistantPart::Text { text, .. } => out.push_str(text),
+            AssistantPart::ExecutableCode { language, code, .. } => {
+                out.push_str(&epsilon_proto::render_executable_code_display(
+                    language, code,
+                ));
+            }
+            AssistantPart::CodeExecutionResult {
+                outcome, output, ..
+            } => {
+                out.push_str(&epsilon_proto::render_code_execution_result_display(
+                    outcome,
+                    output.as_deref(),
+                ));
+            }
+            AssistantPart::Thought { .. } | AssistantPart::ToolCall(_) => {}
         }
     }
     out
@@ -3302,6 +3316,45 @@ mod tests {
             !none_notice
                 .metadata
                 .contains_key("finished_at_ms_by_task_id")
+        );
+    }
+
+    #[test]
+    fn assistant_turn_text_renders_executable_code_and_code_execution_result() {
+        let parts = vec![
+            AssistantPart::Thought {
+                text: "hidden chain of thought".to_owned(),
+                thought_signature: Some("sig-thought".to_owned()),
+            },
+            AssistantPart::Text {
+                text: "Running calculation:\n".to_owned(),
+                thought_signature: None,
+            },
+            AssistantPart::ExecutableCode {
+                language: "PYTHON".to_owned(),
+                code: "print(6 * 7)\n".to_owned(),
+                thought_signature: Some("sig-code".to_owned()),
+            },
+            AssistantPart::CodeExecutionResult {
+                outcome: "OUTCOME_OK".to_owned(),
+                output: Some("42\n".to_owned()),
+                thought_signature: None,
+            },
+            AssistantPart::ToolCall(epsilon_proto::ToolCall {
+                id: "call-1".to_owned(),
+                tool: epsilon_proto::CoreTool::Bash,
+                arguments: serde_json::json!({"command": "echo ignored"}),
+                thought_signature: None,
+            }),
+            AssistantPart::Text {
+                text: "Answer is 42.".to_owned(),
+                thought_signature: None,
+            },
+        ];
+
+        assert_eq!(
+            assistant_turn_text(&parts),
+            "Running calculation:\n```python\nprint(6 * 7)\n```\n[code_execution:OUTCOME_OK]\n42\nAnswer is 42."
         );
     }
 }

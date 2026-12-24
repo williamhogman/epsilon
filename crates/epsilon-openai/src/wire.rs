@@ -10,6 +10,7 @@ use epsilon_core::{
 };
 use epsilon_proto::{
     ImageAttachment, StreamWatchdogPhase, ThinkingLevel, TokenUsage, ToolCall, ToolResult,
+    render_code_execution_result_display, render_executable_code_display,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -436,48 +437,98 @@ fn convert_contents_to_input(
                             flush_message(&mut input, "user", &mut user_parts);
                             push_function_result_items(&mut input, result)?;
                         }
+                        ModelPart::ExecutableCode { language, code, .. } => {
+                            user_parts.push(WireInputContentPart::InputText {
+                                text: render_executable_code_display(language, code),
+                            });
+                        }
+                        ModelPart::CodeExecutionResult {
+                            outcome, output, ..
+                        } => {
+                            user_parts.push(WireInputContentPart::InputText {
+                                text: render_code_execution_result_display(
+                                    outcome,
+                                    output.as_deref(),
+                                ),
+                            });
+                        }
                     }
                 }
                 flush_message(&mut input, "user", &mut user_parts);
             }
             ModelMessageRole::Model => {
                 let mut assistant_parts = Vec::new();
+                let mut pending_unsigned_thought = String::new();
                 for part in &message.parts {
                     match part {
                         ModelPart::Thought {
                             text,
                             thought_signature,
-                        } => {
-                            if let Some(sig) = thought_signature.as_deref()
-                                && let Some((id, encrypted_content)) =
-                                    decode_reasoning_signature(sig)
-                            {
-                                flush_message(&mut input, "assistant", &mut assistant_parts);
-                                let summary = if text.is_empty() {
-                                    Vec::new()
-                                } else {
-                                    vec![WireReasoningSummaryPart::summary_text(text.clone())]
-                                };
-                                input.push(WireInputItem::Reasoning {
-                                    id,
-                                    summary,
-                                    encrypted_content,
-                                });
+                        } => match thought_signature.as_deref() {
+                            None => {
+                                if !text.is_empty() {
+                                    pending_unsigned_thought.push_str(text);
+                                }
                             }
-                        }
+                            Some(sig) => {
+                                if let Some((id, encrypted_content)) =
+                                    decode_reasoning_signature(sig)
+                                {
+                                    flush_message(&mut input, "assistant", &mut assistant_parts);
+                                    let mut combined =
+                                        std::mem::take(&mut pending_unsigned_thought);
+                                    if !text.is_empty() {
+                                        combined.push_str(text);
+                                    }
+                                    let summary = if combined.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        vec![WireReasoningSummaryPart::summary_text(combined)]
+                                    };
+                                    input.push(WireInputItem::Reasoning {
+                                        id,
+                                        summary,
+                                        encrypted_content,
+                                    });
+                                } else {
+                                    pending_unsigned_thought.clear();
+                                }
+                            }
+                        },
                         ModelPart::Text { text, .. } => {
+                            pending_unsigned_thought.clear();
                             assistant_parts
                                 .push(WireInputContentPart::OutputText { text: text.clone() });
                         }
+                        ModelPart::ExecutableCode { language, code, .. } => {
+                            pending_unsigned_thought.clear();
+                            assistant_parts.push(WireInputContentPart::OutputText {
+                                text: render_executable_code_display(language, code),
+                            });
+                        }
+                        ModelPart::CodeExecutionResult {
+                            outcome, output, ..
+                        } => {
+                            pending_unsigned_thought.clear();
+                            assistant_parts.push(WireInputContentPart::OutputText {
+                                text: render_code_execution_result_display(
+                                    outcome,
+                                    output.as_deref(),
+                                ),
+                            });
+                        }
                         ModelPart::FunctionCall(call) => {
+                            pending_unsigned_thought.clear();
                             flush_message(&mut input, "assistant", &mut assistant_parts);
                             input.push(function_call_to_input_item(call)?);
                         }
                         ModelPart::FunctionResponse(result) => {
+                            pending_unsigned_thought.clear();
                             flush_message(&mut input, "assistant", &mut assistant_parts);
                             push_function_result_items(&mut input, result)?;
                         }
                         ModelPart::InlineImage(image) => {
+                            pending_unsigned_thought.clear();
                             flush_message(&mut input, "assistant", &mut assistant_parts);
                             input.push(WireInputItem::Message {
                                 role: "user".to_owned(),
@@ -529,6 +580,23 @@ fn convert_contents_to_input(
                         ModelPart::FunctionCall(call) => {
                             prev_response_image = None;
                             deferred_other_items.push(function_call_to_input_item(call)?);
+                        }
+                        ModelPart::ExecutableCode { language, code, .. } => {
+                            prev_response_image = None;
+                            deferred_user_parts.push(WireInputContentPart::InputText {
+                                text: render_executable_code_display(language, code),
+                            });
+                        }
+                        ModelPart::CodeExecutionResult {
+                            outcome, output, ..
+                        } => {
+                            prev_response_image = None;
+                            deferred_user_parts.push(WireInputContentPart::InputText {
+                                text: render_code_execution_result_display(
+                                    outcome,
+                                    output.as_deref(),
+                                ),
+                            });
                         }
                     }
                 }
@@ -943,7 +1011,11 @@ pub fn collect_request_call_ids(req: &ModelRequest) -> BTreeSet<String> {
                         ids.insert(result.call_id.clone());
                     }
                 }
-                ModelPart::Text { .. } | ModelPart::Thought { .. } | ModelPart::InlineImage(_) => {}
+                ModelPart::Text { .. }
+                | ModelPart::Thought { .. }
+                | ModelPart::InlineImage(_)
+                | ModelPart::ExecutableCode { .. }
+                | ModelPart::CodeExecutionResult { .. } => {}
             }
         }
     }
@@ -951,6 +1023,7 @@ pub fn collect_request_call_ids(req: &ModelRequest) -> BTreeSet<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OpaqueReasoningSignature {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
@@ -958,27 +1031,27 @@ struct OpaqueReasoningSignature {
     encrypted_content: Option<String>,
 }
 
-/// Encode opaque OpenAI reasoning item `id` and/or `encrypted_content` into a single
-/// `thought_signature` string without losing either field.
+/// Encode opaque OpenAI reasoning item `id` and/or `encrypted_content` into a self-identifying
+/// JSON `thought_signature` string without losing either field.
 pub(crate) fn encode_reasoning_signature(
     id: Option<&str>,
     encrypted_content: Option<&str>,
 ) -> Option<String> {
     let clean_id = id.map(str::trim).filter(|s| !s.is_empty());
     let clean_enc = encrypted_content.map(str::trim).filter(|s| !s.is_empty());
-    match (clean_id, clean_enc) {
-        (Some(id), Some(enc)) => serde_json::to_string(&OpaqueReasoningSignature {
-            id: Some(id.to_owned()),
-            encrypted_content: Some(enc.to_owned()),
-        })
-        .ok(),
-        (None, Some(enc)) => Some(enc.to_owned()),
-        (Some(id), None) => Some(id.to_owned()),
-        (None, None) => None,
+    if clean_id.is_none() && clean_enc.is_none() {
+        return None;
     }
+    serde_json::to_string(&OpaqueReasoningSignature {
+        id: clean_id.map(str::to_owned),
+        encrypted_content: clean_enc.map(str::to_owned),
+    })
+    .ok()
 }
 
-/// Decode a stored `thought_signature` back into `(id, encrypted_content)` for input round-tripping.
+/// Decode a stored OpenAI `thought_signature` back into `(id, encrypted_content)` for input
+/// round-tripping. Accepts only self-identifying `OpaqueReasoningSignature` JSON objects or
+/// legacy OpenAI `rs_*` IDs so foreign provider signatures (e.g. Gemini base64) are rejected.
 pub(crate) fn decode_reasoning_signature(sig: &str) -> Option<(Option<String>, Option<String>)> {
     let trimmed = sig.trim();
     if trimmed.is_empty() {
@@ -998,12 +1071,12 @@ pub(crate) fn decode_reasoning_signature(sig: &str) -> Option<(Option<String>, O
         if id.is_some() || enc.is_some() {
             return Some((id, enc));
         }
+        return None;
     }
-    if trimmed.starts_with("rs_") {
-        Some((Some(trimmed.to_owned()), None))
-    } else {
-        Some((None, Some(trimmed.to_owned())))
+    if trimmed.starts_with("rs_") && !trimmed.contains(char::is_whitespace) {
+        return Some((Some(trimmed.to_owned()), None));
     }
+    None
 }
 
 /// Convert a terminal [`OpenAiResponseObject`] (e.g. from Persistent mode polling) into the
@@ -1034,6 +1107,55 @@ fn ensure_terminal_success_status(
         ))),
         ResponseStatus::Completed | ResponseStatus::Incomplete => Ok(()),
     }
+}
+
+fn is_incomplete_function_call_status(
+    item_status: Option<&str>,
+    response_status: Option<ResponseStatus>,
+) -> bool {
+    match item_status.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(status) => !status.eq_ignore_ascii_case("completed"),
+        None => matches!(response_status, Some(ResponseStatus::Incomplete)),
+    }
+}
+
+fn format_incomplete_function_call_error(
+    name: &str,
+    item_status: Option<&str>,
+    response_status: Option<ResponseStatus>,
+    incomplete_details: Option<&WireIncompleteDetails>,
+    secret_to_redact: &str,
+) -> CoreError {
+    let tool_label = if name.trim().is_empty() {
+        "<unnamed>"
+    } else {
+        name.trim()
+    };
+    let status_desc = item_status
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| response_status.map(ResponseStatus::as_str))
+        .unwrap_or("incomplete");
+    let reason_suffix = incomplete_details
+        .and_then(|d| d.reason.as_deref())
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(|r| format!(" (reason: {r})"))
+        .unwrap_or_default();
+    let msg = format!(
+        "OpenAI tool call '{tool_label}' did not complete (status: {status_desc}){reason_suffix}"
+    );
+    CoreError::Model(redact_secret(&msg, secret_to_redact))
+}
+
+fn format_refusal_error(raw: &str, secret_to_redact: &str) -> CoreError {
+    let safe = redact_secret(raw.trim(), secret_to_redact);
+    let display = if safe.is_empty() {
+        "model refused request".to_owned()
+    } else {
+        safe
+    };
+    CoreError::Model(format!("OpenAI model refusal: {display}"))
 }
 
 pub fn response_object_to_events(
@@ -1076,8 +1198,7 @@ pub fn response_object_to_events(
                             }
                         }
                         WireMessageContentPart::Refusal { refusal } => {
-                            let safe = redact_secret(refusal.trim(), secret_to_redact);
-                            return Err(CoreError::Model(format!("OpenAI model refusal: {safe}")));
+                            return Err(format_refusal_error(refusal, secret_to_redact));
                         }
                         WireMessageContentPart::Unknown => {}
                     }
@@ -1088,8 +1209,17 @@ pub fn response_object_to_events(
                 call_id,
                 name,
                 arguments,
-                ..
+                status,
             } => {
+                if is_incomplete_function_call_status(status.as_deref(), Some(response.status)) {
+                    return Err(format_incomplete_function_call_error(
+                        name,
+                        status.as_deref(),
+                        Some(response.status),
+                        response.incomplete_details.as_ref(),
+                        secret_to_redact,
+                    ));
+                }
                 let call = build_validated_tool_call(
                     call_id.as_deref().or(id.as_deref()),
                     name,
@@ -1114,6 +1244,29 @@ pub fn response_object_to_events(
     });
 
     Ok(events)
+}
+
+/// Convert a terminal [`OpenAiResponseObject`] into ordered stream items, preserving reported
+/// [`ModelStreamEvent::Usage`] before terminal errors (refusals, failed responses, or incomplete
+/// function calls) so callers retain token accounting while never emitting `ToolCall` or `Done`.
+pub fn response_object_to_stream_items(
+    response: &OpenAiResponseObject,
+    used_call_ids: &BTreeSet<String>,
+    secret_to_redact: &str,
+) -> Vec<CoreResult<ModelStreamEvent>> {
+    match response_object_to_events(response, used_call_ids, secret_to_redact) {
+        Ok(events) => events.into_iter().map(Ok).collect(),
+        Err(err) => {
+            let mut items = Vec::with_capacity(2);
+            if let Some(usage) = response.usage.map(TokenUsage::from)
+                && !matches!(err, CoreError::Cancelled)
+            {
+                items.push(Ok(ModelStreamEvent::Usage(usage)));
+            }
+            items.push(Err(err));
+            items
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1191,15 +1344,26 @@ struct PendingFunctionCall {
     call_id: Option<String>,
     name: String,
     arguments_buf: String,
+    arguments_done: bool,
     emitted: bool,
+    incomplete: bool,
+    status: Option<String>,
+    order: usize,
 }
 
 #[derive(Debug, Default)]
 struct ReasoningTrack {
     id: Option<String>,
     encrypted_content: Option<String>,
-    streamed_text: bool,
+    emitted_summary_indices: BTreeSet<usize>,
+    any_summary_text_emitted: bool,
+    last_emitted_summary_index: Option<usize>,
     signature_emitted: bool,
+}
+
+#[derive(Debug, Default)]
+struct MessageTrack {
+    emitted_content_indices: BTreeSet<usize>,
 }
 
 /// Stateful incremental converter translating OpenAI Responses API SSE JSON events into
@@ -1212,10 +1376,16 @@ pub struct ResponsesStreamConverter {
     current_phase: StreamWatchdogPhase,
     pending_calls: BTreeMap<String, PendingFunctionCall>,
     call_key_by_index: BTreeMap<usize, String>,
+    next_call_order: usize,
     reasoning_items: BTreeMap<String, ReasoningTrack>,
     reasoning_key_by_index: BTreeMap<usize, String>,
-    streamed_message_keys: BTreeSet<String>,
+    message_items: BTreeMap<String, MessageTrack>,
     message_key_by_index: BTreeMap<usize, String>,
+    refusal_seen: bool,
+    refusal_buf: String,
+    refusal_authoritative: Option<String>,
+    refusal_error: Option<CoreError>,
+    terminal_error: Option<CoreError>,
 }
 
 impl Default for ResponsesStreamConverter {
@@ -1227,10 +1397,16 @@ impl Default for ResponsesStreamConverter {
             current_phase: StreamWatchdogPhase::AwaitingFirstByte,
             pending_calls: BTreeMap::new(),
             call_key_by_index: BTreeMap::new(),
+            next_call_order: 0,
             reasoning_items: BTreeMap::new(),
             reasoning_key_by_index: BTreeMap::new(),
-            streamed_message_keys: BTreeSet::new(),
+            message_items: BTreeMap::new(),
             message_key_by_index: BTreeMap::new(),
+            refusal_seen: false,
+            refusal_buf: String::new(),
+            refusal_authoritative: None,
+            refusal_error: None,
+            terminal_error: None,
         }
     }
 }
@@ -1244,14 +1420,66 @@ impl ResponsesStreamConverter {
         }
     }
 
-    /// Returns `true` if a terminal `ModelStreamEvent::Done` has already been emitted.
+    /// Returns `true` if a terminal `ModelStreamEvent::Done` (or latched terminal error) has already
+    /// finalized this stream.
     pub fn is_done(&self) -> bool {
         self.done_emitted
+    }
+
+    /// Take any latched terminal error (e.g. model refusal or incomplete tool call) that must be
+    /// yielded immediately after any preceding `ModelStreamEvent::Usage` emitted by the terminal
+    /// response frame.
+    pub fn take_terminal_error(&mut self) -> Option<CoreError> {
+        self.terminal_error.take()
     }
 
     /// Most recent stream watchdog phase observed by this converter.
     pub const fn current_phase(&self) -> StreamWatchdogPhase {
         self.current_phase
+    }
+
+    fn is_refused(&self) -> bool {
+        self.refusal_seen
+    }
+
+    fn latch_refusal_delta(&mut self, delta: &str, secret_to_redact: &str) {
+        self.refusal_seen = true;
+        self.refusal_buf.push_str(delta);
+        if self.refusal_authoritative.is_none() {
+            self.refusal_error = Some(format_refusal_error(&self.refusal_buf, secret_to_redact));
+        }
+    }
+
+    fn latch_refusal_authoritative(&mut self, text: &str, secret_to_redact: &str) {
+        self.refusal_seen = true;
+        let trimmed = text.trim();
+        let effective = if !trimmed.is_empty() {
+            self.refusal_authoritative = Some(trimmed.to_owned());
+            trimmed
+        } else if let Some(ref auth) = self.refusal_authoritative {
+            auth.as_str()
+        } else {
+            self.refusal_buf.as_str()
+        };
+        self.refusal_error = Some(format_refusal_error(effective, secret_to_redact));
+    }
+
+    fn take_refusal_error_or_default(&mut self) -> CoreError {
+        self.refusal_error.take().unwrap_or_else(|| {
+            CoreError::Model("OpenAI model refusal: model refused request".to_owned())
+        })
+    }
+
+    fn entry_for_call_key(&mut self, key: String) -> &mut PendingFunctionCall {
+        let next_order = &mut self.next_call_order;
+        self.pending_calls.entry(key).or_insert_with(|| {
+            let order = *next_order;
+            *next_order += 1;
+            PendingFunctionCall {
+                order,
+                ..PendingFunctionCall::default()
+            }
+        })
     }
 
     /// Process one SSE event frame (`event:` header + `data:` JSON string).
@@ -1304,14 +1532,23 @@ impl ResponsesStreamConverter {
                 self.current_phase = StreamWatchdogPhase::StreamingContent;
                 self.handle_output_text_done(&payload, &mut events);
             }
-            "response.refusal.delta" | "response.refusal.done" => {
+            "response.refusal.delta" => {
+                self.current_phase = StreamWatchdogPhase::StreamingContent;
+                let delta = payload
+                    .get("delta")
+                    .or_else(|| payload.get("refusal"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.latch_refusal_delta(delta, secret_to_redact);
+            }
+            "response.refusal.done" => {
+                self.current_phase = StreamWatchdogPhase::StreamingContent;
                 let text = payload
                     .get("refusal")
                     .or_else(|| payload.get("delta"))
                     .and_then(Value::as_str)
-                    .unwrap_or("model refused request");
-                let safe = redact_secret(text.trim(), secret_to_redact);
-                return Err(CoreError::Model(format!("OpenAI model refusal: {safe}")));
+                    .unwrap_or_default();
+                self.latch_refusal_authoritative(text, secret_to_redact);
             }
             "response.function_call_arguments.delta" => {
                 self.current_phase = StreamWatchdogPhase::StreamingToolCallArgs;
@@ -1319,7 +1556,7 @@ impl ResponsesStreamConverter {
             }
             "response.function_call_arguments.done" => {
                 self.current_phase = StreamWatchdogPhase::StreamingToolCallArgs;
-                self.handle_function_call_args_done(&payload, secret_to_redact, &mut events)?;
+                self.handle_function_call_args_done(&payload)?;
             }
             "response.output_item.done" => {
                 self.handle_output_item_done(&payload, secret_to_redact, &mut events)?;
@@ -1344,7 +1581,20 @@ impl ResponsesStreamConverter {
                     .map(|e| e.format_summary())
                     .unwrap_or_else(|| "response failed".to_owned());
                 let safe = redact_secret(&err_summary, secret_to_redact);
-                return Err(CoreError::Model(format!("OpenAI response failed: {safe}")));
+                let err = CoreError::Model(format!("OpenAI response failed: {safe}"));
+                if let Some(usage) = payload
+                    .get("response")
+                    .and_then(|r| r.get("usage"))
+                    .and_then(|u| serde_json::from_value::<WireResponseUsage>(u.clone()).ok())
+                    .map(TokenUsage::from)
+                {
+                    events.push(ModelStreamEvent::Usage(usage));
+                    self.terminal_error = Some(err);
+                    self.done_emitted = true;
+                    self.current_phase = StreamWatchdogPhase::Idle;
+                } else {
+                    return Err(err);
+                }
             }
             "error" => {
                 let err_summary = payload
@@ -1356,13 +1606,19 @@ impl ResponsesStreamConverter {
                 let safe = redact_secret(&err_summary, secret_to_redact);
                 return Err(CoreError::Model(format!("OpenAI SSE error: {safe}")));
             }
-            "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
+            "response.reasoning_summary_part.added" => {
                 self.current_phase = StreamWatchdogPhase::StreamingThinking;
             }
-            "response.content_part.added"
-            | "response.content_part.done"
-            | "response.output_text.annotation.added" => {
+            "response.reasoning_summary_part.done" => {
+                self.current_phase = StreamWatchdogPhase::StreamingThinking;
+                self.handle_reasoning_summary_part_done(&payload, &mut events);
+            }
+            "response.content_part.added" | "response.output_text.annotation.added" => {
                 self.current_phase = StreamWatchdogPhase::StreamingContent;
+            }
+            "response.content_part.done" => {
+                self.current_phase = StreamWatchdogPhase::StreamingContent;
+                self.handle_content_part_done(&payload, secret_to_redact, &mut events);
             }
             "response.web_search_call.in_progress"
             | "response.web_search_call.searching"
@@ -1385,8 +1641,14 @@ impl ResponsesStreamConverter {
     /// Returns `Ok(None)` when a terminal `response.completed` / `response.incomplete` event
     /// has already emitted [`ModelStreamEvent::Done`], and fails closed otherwise (`PR-08`).
     pub fn finish_on_done(&mut self) -> CoreResult<Option<ModelStreamEvent>> {
+        if let Some(err) = self.terminal_error.take() {
+            return Err(err);
+        }
         if self.done_emitted {
             return Ok(None);
+        }
+        if let Some(err) = self.refusal_error.take() {
+            return Err(err);
         }
         self.check_no_incomplete_calls()?;
         Err(CoreError::Model(
@@ -1399,8 +1661,14 @@ impl ResponsesStreamConverter {
     /// Fails closed if EOF arrived before `response.completed` / `response.incomplete`
     /// so truncated streams are never misreported as successful turns (`PR-08`).
     pub fn finish_on_eof(&mut self) -> CoreResult<Option<ModelStreamEvent>> {
+        if let Some(err) = self.terminal_error.take() {
+            return Err(err);
+        }
         if self.done_emitted {
             return Ok(None);
+        }
+        if let Some(err) = self.refusal_error.take() {
+            return Err(err);
         }
         self.check_no_incomplete_calls()?;
         if !self.seen_any_event {
@@ -1474,7 +1742,7 @@ impl ResponsesStreamConverter {
                 if let Some(idx) = output_index {
                     self.call_key_by_index.insert(idx, key.clone());
                 }
-                let entry = self.pending_calls.entry(key).or_default();
+                let entry = self.entry_for_call_key(key);
                 if call_id.is_some() {
                     entry.call_id = call_id;
                 } else if entry.call_id.is_none() {
@@ -1487,11 +1755,17 @@ impl ResponsesStreamConverter {
                     entry.arguments_buf = arguments;
                 }
             }
-            WireOutputItem::Message { id, .. } => {
+            WireOutputItem::Message { id, content, .. } => {
                 self.current_phase = StreamWatchdogPhase::StreamingContent;
                 let key = item_slot_key(id.as_deref(), output_index, "msg");
                 if let Some(idx) = output_index {
-                    self.message_key_by_index.insert(idx, key);
+                    self.message_key_by_index.insert(idx, key.clone());
+                }
+                self.message_items.entry(key).or_default();
+                for part in &content {
+                    if let WireMessageContentPart::Refusal { refusal } = part {
+                        self.latch_refusal_authoritative(refusal, secret_to_redact);
+                    }
                 }
             }
             WireOutputItem::WebSearchCall { .. } => {
@@ -1533,7 +1807,32 @@ impl ResponsesStreamConverter {
         key
     }
 
+    fn emit_reasoning_summary_chunk(
+        track: &mut ReasoningTrack,
+        summary_index: usize,
+        text: &str,
+        events: &mut Vec<ModelStreamEvent>,
+    ) {
+        let chunk = if track.any_summary_text_emitted
+            && track.last_emitted_summary_index != Some(summary_index)
+        {
+            format!("\n{text}")
+        } else {
+            text.to_owned()
+        };
+        track.emitted_summary_indices.insert(summary_index);
+        track.any_summary_text_emitted = true;
+        track.last_emitted_summary_index = Some(summary_index);
+        events.push(ModelStreamEvent::ThoughtDelta {
+            text: chunk,
+            thought_signature: None,
+        });
+    }
+
     fn handle_reasoning_delta(&mut self, payload: &Value, events: &mut Vec<ModelStreamEvent>) {
+        if self.is_refused() {
+            return;
+        }
         let delta = payload
             .get("delta")
             .and_then(Value::as_str)
@@ -1543,6 +1842,7 @@ impl ResponsesStreamConverter {
         }
         let item_id = payload.get("item_id").and_then(Value::as_str);
         let output_index = extract_output_index(payload);
+        let summary_index = extract_summary_index(payload);
         let key = self.resolve_reasoning_key(item_id, output_index);
         let track = self.reasoning_items.entry(key).or_default();
         if track.id.is_none()
@@ -1550,14 +1850,13 @@ impl ResponsesStreamConverter {
         {
             track.id = Some(id.to_owned());
         }
-        track.streamed_text = true;
-        events.push(ModelStreamEvent::ThoughtDelta {
-            text: delta.to_owned(),
-            thought_signature: None,
-        });
+        Self::emit_reasoning_summary_chunk(track, summary_index, delta, events);
     }
 
     fn handle_reasoning_text_done(&mut self, payload: &Value, events: &mut Vec<ModelStreamEvent>) {
+        if self.is_refused() {
+            return;
+        }
         let text = payload
             .get("text")
             .and_then(Value::as_str)
@@ -1567,14 +1866,48 @@ impl ResponsesStreamConverter {
         }
         let item_id = payload.get("item_id").and_then(Value::as_str);
         let output_index = extract_output_index(payload);
+        let summary_index = extract_summary_index(payload);
         let key = self.resolve_reasoning_key(item_id, output_index);
         let track = self.reasoning_items.entry(key).or_default();
-        if !track.streamed_text {
-            track.streamed_text = true;
-            events.push(ModelStreamEvent::ThoughtDelta {
-                text: text.to_owned(),
-                thought_signature: None,
-            });
+        if track.id.is_none()
+            && let Some(id) = item_id
+        {
+            track.id = Some(id.to_owned());
+        }
+        if !track.emitted_summary_indices.contains(&summary_index) {
+            Self::emit_reasoning_summary_chunk(track, summary_index, text, events);
+        }
+    }
+
+    fn handle_reasoning_summary_part_done(
+        &mut self,
+        payload: &Value,
+        events: &mut Vec<ModelStreamEvent>,
+    ) {
+        if self.is_refused() {
+            return;
+        }
+        let text = payload
+            .get("part")
+            .and_then(|part| part.get("text"))
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("text").and_then(Value::as_str))
+            .unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        let item_id = payload.get("item_id").and_then(Value::as_str);
+        let output_index = extract_output_index(payload);
+        let summary_index = extract_summary_index(payload);
+        let key = self.resolve_reasoning_key(item_id, output_index);
+        let track = self.reasoning_items.entry(key).or_default();
+        if track.id.is_none()
+            && let Some(id) = item_id
+        {
+            track.id = Some(id.to_owned());
+        }
+        if !track.emitted_summary_indices.contains(&summary_index) {
+            Self::emit_reasoning_summary_chunk(track, summary_index, text, events);
         }
     }
 
@@ -1584,7 +1917,7 @@ impl ResponsesStreamConverter {
         output_index: Option<usize>,
     ) -> String {
         if let Some(id) = item_id.map(str::trim).filter(|s| !s.is_empty())
-            && self.streamed_message_keys.contains(id)
+            && self.message_items.contains_key(id)
         {
             return id.to_owned();
         }
@@ -1601,6 +1934,9 @@ impl ResponsesStreamConverter {
     }
 
     fn handle_output_text_delta(&mut self, payload: &Value, events: &mut Vec<ModelStreamEvent>) {
+        if self.is_refused() {
+            return;
+        }
         let delta = payload
             .get("delta")
             .and_then(Value::as_str)
@@ -1610,8 +1946,10 @@ impl ResponsesStreamConverter {
         }
         let item_id = payload.get("item_id").and_then(Value::as_str);
         let output_index = extract_output_index(payload);
+        let content_index = extract_content_index(payload);
         let key = self.resolve_message_key(item_id, output_index);
-        self.streamed_message_keys.insert(key);
+        let track = self.message_items.entry(key).or_default();
+        track.emitted_content_indices.insert(content_index);
         events.push(ModelStreamEvent::TextDelta {
             text: delta.to_owned(),
             thought_signature: None,
@@ -1619,6 +1957,9 @@ impl ResponsesStreamConverter {
     }
 
     fn handle_output_text_done(&mut self, payload: &Value, events: &mut Vec<ModelStreamEvent>) {
+        if self.is_refused() {
+            return;
+        }
         let text = payload
             .get("text")
             .and_then(Value::as_str)
@@ -1628,12 +1969,50 @@ impl ResponsesStreamConverter {
         }
         let item_id = payload.get("item_id").and_then(Value::as_str);
         let output_index = extract_output_index(payload);
+        let content_index = extract_content_index(payload);
         let key = self.resolve_message_key(item_id, output_index);
-        if self.streamed_message_keys.insert(key) {
+        let track = self.message_items.entry(key).or_default();
+        if track.emitted_content_indices.insert(content_index) {
             events.push(ModelStreamEvent::TextDelta {
                 text: text.to_owned(),
                 thought_signature: None,
             });
+        }
+    }
+
+    fn handle_content_part_done(
+        &mut self,
+        payload: &Value,
+        secret_to_redact: &str,
+        events: &mut Vec<ModelStreamEvent>,
+    ) {
+        let Some(part_val) = payload.get("part") else {
+            return;
+        };
+        let Ok(part) = serde_json::from_value::<WireMessageContentPart>(part_val.clone()) else {
+            return;
+        };
+        match part {
+            WireMessageContentPart::OutputText { text, .. } => {
+                if self.is_refused() || text.is_empty() {
+                    return;
+                }
+                let item_id = payload.get("item_id").and_then(Value::as_str);
+                let output_index = extract_output_index(payload);
+                let content_index = extract_content_index(payload);
+                let key = self.resolve_message_key(item_id, output_index);
+                let track = self.message_items.entry(key).or_default();
+                if track.emitted_content_indices.insert(content_index) {
+                    events.push(ModelStreamEvent::TextDelta {
+                        text,
+                        thought_signature: None,
+                    });
+                }
+            }
+            WireMessageContentPart::Refusal { refusal } => {
+                self.latch_refusal_authoritative(&refusal, secret_to_redact);
+            }
+            WireMessageContentPart::Unknown => {}
         }
     }
 
@@ -1663,20 +2042,15 @@ impl ResponsesStreamConverter {
         let item_id = payload.get("item_id").and_then(Value::as_str);
         let output_index = extract_output_index(payload);
         let key = self.resolve_call_key(item_id, output_index);
-        let entry = self.pending_calls.entry(key).or_default();
+        let entry = self.entry_for_call_key(key);
         entry.arguments_buf.push_str(delta);
     }
 
-    fn handle_function_call_args_done(
-        &mut self,
-        payload: &Value,
-        secret_to_redact: &str,
-        events: &mut Vec<ModelStreamEvent>,
-    ) -> CoreResult<()> {
+    fn handle_function_call_args_done(&mut self, payload: &Value) -> CoreResult<()> {
         let item_id = payload.get("item_id").and_then(Value::as_str);
         let output_index = extract_output_index(payload);
         let key = self.resolve_call_key(item_id, output_index);
-        let entry = self.pending_calls.entry(key).or_default();
+        let entry = self.entry_for_call_key(key);
         if entry.emitted {
             return Ok(());
         }
@@ -1693,16 +2067,14 @@ impl ResponsesStreamConverter {
         {
             entry.call_id = Some(call_id.to_owned());
         }
+        entry.arguments_done = true;
 
-        let call = build_validated_tool_call(
-            entry.call_id.as_deref().or(item_id),
-            &entry.name,
-            &entry.arguments_buf,
-            &mut self.allocator,
-            secret_to_redact,
-        )?;
-        entry.emitted = true;
-        events.push(ModelStreamEvent::ToolCall(call));
+        // Enforce PR-03 early as soon as the tool name is known, without eagerly emitting
+        // `ModelStreamEvent::ToolCall` before `output_item.done` / terminal response confirms
+        // completion status (MODEL-01).
+        if !entry.name.is_empty() {
+            ToolRegistry::validate_tool_name(&entry.name)?;
+        }
         Ok(())
     }
 
@@ -1721,13 +2093,14 @@ impl ResponsesStreamConverter {
             CoreError::Model(format!("malformed OpenAI output item: {safe}"))
         })?;
 
-        self.finalize_output_item(output_index, &item, secret_to_redact, events)
+        self.finalize_output_item(output_index, &item, None, secret_to_redact, events)
     }
 
     fn finalize_output_item(
         &mut self,
         output_index: Option<usize>,
         item: &WireOutputItem,
+        response_status: Option<ResponseStatus>,
         secret_to_redact: &str,
         events: &mut Vec<ModelStreamEvent>,
     ) -> CoreResult<()> {
@@ -1738,6 +2111,9 @@ impl ResponsesStreamConverter {
                 encrypted_content,
                 ..
             } => {
+                if self.is_refused() {
+                    return Ok(());
+                }
                 let key = self.resolve_reasoning_key(id.as_deref(), output_index);
                 let track = self.reasoning_items.entry(key).or_default();
                 if id.is_some() {
@@ -1751,16 +2127,36 @@ impl ResponsesStreamConverter {
                     track.id.as_deref(),
                     track.encrypted_content.as_deref(),
                 );
-                let summary_text = join_reasoning_summary(summary);
 
-                if !track.streamed_text && !summary_text.is_empty() {
-                    track.streamed_text = true;
-                    if sig.is_some() {
-                        track.signature_emitted = true;
+                let mut missing_text = String::new();
+                for (summary_idx, part) in summary.iter().enumerate() {
+                    if part.text.is_empty() {
+                        continue;
                     }
+                    if track.emitted_summary_indices.insert(summary_idx) {
+                        if track.any_summary_text_emitted
+                            && track.last_emitted_summary_index != Some(summary_idx)
+                        {
+                            missing_text.push('\n');
+                        }
+                        missing_text.push_str(&part.text);
+                        track.any_summary_text_emitted = true;
+                        track.last_emitted_summary_index = Some(summary_idx);
+                    }
+                }
+
+                if !missing_text.is_empty() {
+                    let thought_signature = if !track.signature_emitted {
+                        if sig.is_some() {
+                            track.signature_emitted = true;
+                        }
+                        sig
+                    } else {
+                        None
+                    };
                     events.push(ModelStreamEvent::ThoughtDelta {
-                        text: summary_text,
-                        thought_signature: sig,
+                        text: missing_text,
+                        thought_signature,
                     });
                 } else if !track.signature_emitted
                     && let Some(signature) = sig
@@ -1774,61 +2170,94 @@ impl ResponsesStreamConverter {
             }
             WireOutputItem::Message { id, content, .. } => {
                 let key = self.resolve_message_key(id.as_deref(), output_index);
-                let already_streamed = self.streamed_message_keys.contains(&key);
                 for part in content {
-                    match part {
-                        WireMessageContentPart::OutputText { text, .. } => {
-                            if !already_streamed && !text.is_empty() {
-                                events.push(ModelStreamEvent::TextDelta {
-                                    text: text.clone(),
-                                    thought_signature: None,
-                                });
-                            }
-                        }
-                        WireMessageContentPart::Refusal { refusal } => {
-                            let safe = redact_secret(refusal.trim(), secret_to_redact);
-                            return Err(CoreError::Model(format!("OpenAI model refusal: {safe}")));
-                        }
-                        WireMessageContentPart::Unknown => {}
+                    if let WireMessageContentPart::Refusal { refusal } = part {
+                        self.latch_refusal_authoritative(refusal, secret_to_redact);
                     }
                 }
-                self.streamed_message_keys.insert(key);
+                if self.is_refused() {
+                    return Ok(());
+                }
+                let track = self.message_items.entry(key).or_default();
+                for (content_index, part) in content.iter().enumerate() {
+                    if let WireMessageContentPart::OutputText { text, .. } = part
+                        && !text.is_empty()
+                        && track.emitted_content_indices.insert(content_index)
+                    {
+                        events.push(ModelStreamEvent::TextDelta {
+                            text: text.clone(),
+                            thought_signature: None,
+                        });
+                    }
+                }
             }
             WireOutputItem::FunctionCall {
                 id,
                 call_id,
                 name,
                 arguments,
-                ..
+                status,
             } => {
                 let key = self.resolve_call_key(id.as_deref().or(call_id.as_deref()), output_index);
-                let entry = self.pending_calls.entry(key).or_default();
-                if entry.emitted {
-                    return Ok(());
+                let is_refused = self.is_refused();
+                let ready_payload = {
+                    let entry = self.entry_for_call_key(key.clone());
+                    if call_id.is_some() {
+                        entry.call_id = call_id.clone();
+                    } else if entry.call_id.is_none() {
+                        entry.call_id = id.clone();
+                    }
+                    if !name.is_empty() {
+                        entry.name = name.clone();
+                    }
+                    if !arguments.is_empty() {
+                        entry.arguments_buf = arguments.clone();
+                    }
+                    let effective_status = status.as_deref().or(entry.status.as_deref());
+                    let is_incomplete =
+                        is_incomplete_function_call_status(effective_status, response_status);
+                    let explicitly_completed = effective_status
+                        .map(str::trim)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("completed"));
+                    if status.is_some() && (!entry.incomplete || is_incomplete) {
+                        entry.status = status.clone();
+                    }
+                    if is_incomplete {
+                        entry.incomplete = true;
+                        None
+                    } else if is_refused || entry.emitted || entry.incomplete {
+                        None
+                    } else {
+                        let ready_to_emit = match response_status {
+                            None => explicitly_completed,
+                            Some(ResponseStatus::Completed) => true,
+                            Some(ResponseStatus::Incomplete) => explicitly_completed,
+                            Some(_) => false,
+                        };
+                        if ready_to_emit {
+                            Some((
+                                entry.call_id.clone().or_else(|| id.clone()),
+                                entry.name.clone(),
+                                entry.arguments_buf.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some((final_call_id, final_name, final_args)) = ready_payload {
+                    let call = build_validated_tool_call(
+                        final_call_id.as_deref(),
+                        &final_name,
+                        &final_args,
+                        &mut self.allocator,
+                        secret_to_redact,
+                    )?;
+                    if let Some(entry) = self.pending_calls.get_mut(&key) {
+                        entry.emitted = true;
+                    }
+                    events.push(ModelStreamEvent::ToolCall(call));
                 }
-                let final_name = if !name.is_empty() {
-                    name.as_str()
-                } else {
-                    entry.name.as_str()
-                };
-                let final_args = if !arguments.is_empty() {
-                    arguments.as_str()
-                } else {
-                    entry.arguments_buf.as_str()
-                };
-                let final_call_id = call_id
-                    .as_deref()
-                    .or(entry.call_id.as_deref())
-                    .or(id.as_deref());
-                let call = build_validated_tool_call(
-                    final_call_id,
-                    final_name,
-                    final_args,
-                    &mut self.allocator,
-                    secret_to_redact,
-                )?;
-                entry.emitted = true;
-                events.push(ModelStreamEvent::ToolCall(call));
             }
             WireOutputItem::WebSearchCall { .. } | WireOutputItem::Unknown => {}
         }
@@ -1852,13 +2281,145 @@ impl ResponsesStreamConverter {
                 CoreError::Model(format!("malformed OpenAI response object: {safe}"))
             })?;
 
-        ensure_terminal_success_status(&response, secret_to_redact)?;
-
-        for (idx, item) in response.output.iter().enumerate() {
-            self.finalize_output_item(Some(idx), item, secret_to_redact, events)?;
+        if let Err(err) = ensure_terminal_success_status(&response, secret_to_redact) {
+            if let Some(usage) = response.usage.map(TokenUsage::from)
+                && !matches!(err, CoreError::Cancelled)
+            {
+                events.push(ModelStreamEvent::Usage(usage));
+                self.terminal_error = Some(err);
+                self.done_emitted = true;
+                return Ok(());
+            }
+            return Err(err);
         }
 
-        self.check_no_incomplete_calls()?;
+        // First pass: latch any refusals and evaluate completion status for all function calls
+        // in `response.output` before emitting any remaining tool calls.
+        for (idx, item) in response.output.iter().enumerate() {
+            match item {
+                WireOutputItem::Message { content, .. } => {
+                    for part in content {
+                        if let WireMessageContentPart::Refusal { refusal } = part {
+                            self.latch_refusal_authoritative(refusal, secret_to_redact);
+                        }
+                    }
+                }
+                WireOutputItem::FunctionCall {
+                    id,
+                    call_id,
+                    name,
+                    arguments,
+                    status,
+                } => {
+                    let key =
+                        self.resolve_call_key(id.as_deref().or(call_id.as_deref()), Some(idx));
+                    let entry = self.entry_for_call_key(key);
+                    if call_id.is_some() {
+                        entry.call_id = call_id.clone();
+                    } else if entry.call_id.is_none() {
+                        entry.call_id = id.clone();
+                    }
+                    if !name.is_empty() {
+                        entry.name = name.clone();
+                    }
+                    if !arguments.is_empty() {
+                        entry.arguments_buf = arguments.clone();
+                    }
+                    let effective_status = status.as_deref().or(entry.status.as_deref());
+                    let is_incomplete =
+                        is_incomplete_function_call_status(effective_status, Some(response.status));
+                    if status.is_some() && (!entry.incomplete || is_incomplete) {
+                        entry.status = status.clone();
+                    }
+                    if is_incomplete {
+                        entry.incomplete = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut incomplete_call_err: Option<CoreError> = None;
+        for call in self.pending_calls.values_mut() {
+            if !call.emitted
+                && (call.incomplete
+                    || is_incomplete_function_call_status(
+                        call.status.as_deref(),
+                        Some(response.status),
+                    ))
+            {
+                call.incomplete = true;
+                if incomplete_call_err.is_none() {
+                    incomplete_call_err = Some(format_incomplete_function_call_error(
+                        &call.name,
+                        call.status.as_deref(),
+                        Some(response.status),
+                        response.incomplete_details.as_ref(),
+                        secret_to_redact,
+                    ));
+                }
+            }
+        }
+
+        if self.is_refused() {
+            if let Some(u) = response.usage.map(TokenUsage::from) {
+                events.push(ModelStreamEvent::Usage(u));
+            }
+            self.terminal_error = Some(self.take_refusal_error_or_default());
+            self.done_emitted = true;
+            return Ok(());
+        }
+
+        if let Some(err) = incomplete_call_err {
+            if let Some(u) = response.usage.map(TokenUsage::from) {
+                events.push(ModelStreamEvent::Usage(u));
+            }
+            self.terminal_error = Some(err);
+            self.done_emitted = true;
+            return Ok(());
+        }
+
+        for (idx, item) in response.output.iter().enumerate() {
+            self.finalize_output_item(
+                Some(idx),
+                item,
+                Some(response.status),
+                secret_to_redact,
+                events,
+            )?;
+        }
+
+        if response.status == ResponseStatus::Completed {
+            let mut remaining_keys: Vec<(usize, String)> = self
+                .pending_calls
+                .iter()
+                .filter(|(_, call)| !call.emitted && call.arguments_done && !call.incomplete)
+                .map(|(k, call)| (call.order, k.clone()))
+                .collect();
+            remaining_keys.sort_by_key(|(order, _)| *order);
+            for (_, key) in remaining_keys {
+                if let Some(call) = self.pending_calls.get_mut(&key) {
+                    let built = build_validated_tool_call(
+                        call.call_id.as_deref(),
+                        &call.name,
+                        &call.arguments_buf,
+                        &mut self.allocator,
+                        secret_to_redact,
+                    )?;
+                    call.emitted = true;
+                    events.push(ModelStreamEvent::ToolCall(built));
+                }
+            }
+        }
+
+        if let Err(err) = self.check_no_incomplete_calls() {
+            if let Some(u) = response.usage.map(TokenUsage::from) {
+                events.push(ModelStreamEvent::Usage(u));
+            }
+            self.terminal_error = Some(err);
+            self.done_emitted = true;
+            return Ok(());
+        }
 
         let usage = response.usage.map(TokenUsage::from);
         if let Some(u) = usage {
@@ -1880,6 +2441,23 @@ fn extract_output_index(payload: &Value) -> Option<usize> {
         .get("output_index")
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
+}
+
+fn extract_summary_index(payload: &Value) -> usize {
+    payload
+        .get("summary_index")
+        .or_else(|| payload.get("content_index"))
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+fn extract_content_index(payload: &Value) -> usize {
+    payload
+        .get("content_index")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0)
 }
 
 fn item_slot_key(id: Option<&str>, output_index: Option<usize>, prefix: &str) -> String {
@@ -1941,18 +2519,29 @@ mod tests {
         );
 
         let only_id = encode_reasoning_signature(Some("rs_only"), None).expect("only id");
-        assert_eq!(only_id, "rs_only");
+        assert_eq!(only_id, r#"{"id":"rs_only"}"#);
         assert_eq!(
             decode_reasoning_signature(&only_id),
             Some((Some("rs_only".to_owned()), None))
         );
 
         let only_enc = encode_reasoning_signature(None, Some("gAAAA_enc")).expect("only enc");
-        assert_eq!(only_enc, "gAAAA_enc");
+        assert_eq!(only_enc, r#"{"encrypted_content":"gAAAA_enc"}"#);
         assert_eq!(
             decode_reasoning_signature(&only_enc),
             Some((None, Some("gAAAA_enc".to_owned())))
         );
+
+        // Legacy bare `rs_*` IDs continue to decode cleanly, while foreign provider signatures
+        // (such as Gemini opaque base64 thoughtSignature blobs) are strictly rejected.
+        assert_eq!(
+            decode_reasoning_signature("rs_legacy_01"),
+            Some((Some("rs_legacy_01".to_owned()), None))
+        );
+        assert_eq!(decode_reasoning_signature("sig-gemini-base64=="), None);
+        assert_eq!(decode_reasoning_signature("rs_invalid with space"), None);
+        assert_eq!(decode_reasoning_signature(r#"{"other":"value"}"#), None);
+        assert_eq!(decode_reasoning_signature(r#"{}"#), None);
     }
 
     #[test]
@@ -2123,5 +2712,46 @@ mod tests {
         let json_disabled = serde_json::to_value(&wire_disabled).unwrap();
         assert!(json_disabled.get("prompt_cache_key").is_none());
         assert!(json_disabled.get("prompt_cache_retention").is_none());
+    }
+
+    #[test]
+    fn incomplete_function_call_status_classifier_handles_all_cases() {
+        for unfinished in [
+            "incomplete",
+            "in_progress",
+            "failed",
+            "cancelled",
+            "canceled",
+            "queued",
+        ] {
+            assert!(is_incomplete_function_call_status(Some(unfinished), None));
+            assert!(is_incomplete_function_call_status(
+                Some(unfinished),
+                Some(ResponseStatus::Completed)
+            ));
+            assert!(is_incomplete_function_call_status(
+                Some(unfinished),
+                Some(ResponseStatus::Incomplete)
+            ));
+        }
+
+        assert!(!is_incomplete_function_call_status(Some("completed"), None));
+        assert!(!is_incomplete_function_call_status(
+            Some("COMPLETED"),
+            Some(ResponseStatus::Incomplete)
+        ));
+        assert!(is_incomplete_function_call_status(
+            None,
+            Some(ResponseStatus::Incomplete)
+        ));
+        assert!(is_incomplete_function_call_status(
+            Some("   "),
+            Some(ResponseStatus::Incomplete)
+        ));
+        assert!(!is_incomplete_function_call_status(
+            None,
+            Some(ResponseStatus::Completed)
+        ));
+        assert!(!is_incomplete_function_call_status(None, None));
     }
 }

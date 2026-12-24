@@ -1173,3 +1173,312 @@ async fn persistent_mode_plumbing_preserved_and_persisted_across_session_and_swa
 
     daemon.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn model07_agent_loop_model_switch_scopes_opaque_signatures_both_directions_and_roundtrips() {
+    use epsilon_core::{
+        AgentLoop, AgentLoopConfig, AgentRuntimeDeps, BashOutputEvent, BashRunRequest,
+        BashRunResult, Clock, CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest,
+        ModelStreamEvent, ProcessRunner, RngSource, WorkspaceFs,
+    };
+    use epsilon_gemini::GenerateContentRequest;
+    use epsilon_openai::ResponsesRequest;
+    use epsilon_proto::{CoreTool, PromptMode, SessionId, TaskId, TaskInfo, ToolCall};
+    use std::collections::VecDeque;
+
+    struct StubClock;
+    impl Clock for StubClock {
+        fn now_ms(&self) -> u64 {
+            1_700_000_000_000
+        }
+    }
+
+    struct StubRng(std::sync::atomic::AtomicU64);
+    impl RngSource for StubRng {
+        fn next_u64(&self) -> u64 {
+            self.0.fetch_add(1, Ordering::Relaxed)
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryFs(Mutex<BTreeMap<String, Vec<u8>>>);
+    #[async_trait::async_trait]
+    impl WorkspaceFs for MemoryFs {
+        async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(path)
+                .cloned()
+                .ok_or_else(|| CoreError::Io(format!("not found: {path}")))
+        }
+        async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+            let bytes = self.read_bytes(path).await?;
+            String::from_utf8(bytes).map_err(|e| CoreError::InvalidEntry(e.to_string()))
+        }
+        async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(path.to_owned(), data.to_vec());
+            Ok(())
+        }
+        async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
+            let mut guard = self.0.lock().unwrap();
+            let entry = guard.entry(path.to_owned()).or_default();
+            entry.extend_from_slice(line.as_bytes());
+            entry.push(b'\n');
+            Ok(())
+        }
+        async fn exists(&self, path: &str) -> CoreResult<bool> {
+            Ok(self.0.lock().unwrap().contains_key(path))
+        }
+        async fn list_dir(&self, _path: &str) -> CoreResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn create_dir_all(&self, _path: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn remove_file(&self, path: &str) -> CoreResult<()> {
+            self.0.lock().unwrap().remove(path);
+            Ok(())
+        }
+    }
+
+    struct OkBashProcess;
+    #[async_trait::async_trait]
+    impl ProcessRunner for OkBashProcess {
+        async fn run_bash(
+            &self,
+            _req: BashRunRequest,
+            _events: Option<futures::channel::mpsc::UnboundedSender<BashOutputEvent>>,
+        ) -> CoreResult<BashRunResult> {
+            Ok(BashRunResult {
+                exit_code: Some(0),
+                tail_output: "status ok\n".to_owned(),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: false,
+                direnv_notice: None,
+            })
+        }
+        async fn spawn_background(&self, _req: BashRunRequest) -> CoreResult<TaskInfo> {
+            unreachable!()
+        }
+        async fn task_status(&self, _task_id: &TaskId) -> CoreResult<TaskInfo> {
+            unreachable!()
+        }
+        async fn send_input(&self, _task_id: &TaskId, _input: &str) -> CoreResult<()> {
+            unreachable!()
+        }
+        async fn kill_task(&self, _task_id: &TaskId) -> CoreResult<()> {
+            unreachable!()
+        }
+        async fn cancel_foreground(&self, _session_id: &SessionId) -> CoreResult<bool> {
+            Ok(false)
+        }
+    }
+
+    struct ScriptedModel {
+        turns: Mutex<VecDeque<Vec<CoreResult<ModelStreamEvent>>>>,
+    }
+    #[async_trait::async_trait]
+    impl ModelClient for ScriptedModel {
+        async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
+            let events = self
+                .turns
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted turn");
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    let scripted = Arc::new(ScriptedModel {
+        turns: Mutex::new(VecDeque::from([
+            // Turn 1a (Gemini): signed thought + signed tool call -> bash executes.
+            vec![
+                Ok(ModelStreamEvent::ThoughtDelta {
+                    text: "Gemini reasoning".to_owned(),
+                    thought_signature: Some("sig-gem-thought==".to_owned()),
+                }),
+                Ok(ModelStreamEvent::ToolCall(ToolCall {
+                    id: "call_gem_1".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: json!({"command": "echo hi"}),
+                    thought_signature: Some("sig-gem-fc==".to_owned()),
+                })),
+                Ok(ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ],
+            // Turn 1b (Gemini): unsigned text + trailing signature-only empty text + signed executableCode.
+            vec![
+                Ok(ModelStreamEvent::ExecutableCode {
+                    language: "PYTHON".to_owned(),
+                    code: "print(42)".to_owned(),
+                    thought_signature: Some("sig-gem-exec==".to_owned()),
+                }),
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "Gemini answer.".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::TextDelta {
+                    text: String::new(),
+                    thought_signature: Some("sig-gem-trailing==".to_owned()),
+                }),
+                Ok(ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ],
+            // Turn 2 (OpenAI): unsigned summary thought + trailing OpenAI-signed empty thought + text.
+            vec![
+                Ok(ModelStreamEvent::ThoughtDelta {
+                    text: "OpenAI reasoning summary.".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::ThoughtDelta {
+                    text: String::new(),
+                    thought_signature: Some(
+                        r#"{"id":"rs_oai_2","encrypted_content":"gAAAA_oai_2"}"#.to_owned(),
+                    ),
+                }),
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "OpenAI answer.".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("completed".to_owned()),
+                }),
+            ],
+        ])),
+    });
+
+    let deps = AgentRuntimeDeps {
+        clock: Arc::new(StubClock),
+        rng: Arc::new(StubRng(std::sync::atomic::AtomicU64::new(1))),
+        fs: Arc::new(MemoryFs::default()),
+        process: Arc::new(OkBashProcess),
+        model: scripted,
+    };
+    let config = AgentLoopConfig::new(
+        "/state/sessions/model07-switch.jsonl",
+        "/work",
+        "/state/logs",
+        "/state/daemon.sock",
+    );
+    let mut agent = AgentLoop::create(
+        deps,
+        config,
+        None,
+        "proj",
+        ModelConfig::new("gemini-4-neon"),
+        None,
+    )
+    .await
+    .expect("create agent");
+
+    // 1. Run Gemini turn (tool call + final answer).
+    agent
+        .submit_prompt("Start on Gemini", PromptMode::Normal)
+        .await
+        .expect("gemini turn");
+
+    // 2. Switch /model Gemini -> OpenAI (`gpt-6.3-astra`) and project next OpenAI request.
+    agent
+        .set_model(ModelConfig::new("gpt-6.3-astra"))
+        .await
+        .expect("switch to openai");
+    let req_to_openai = agent
+        .project_model_request()
+        .expect("project request for openai");
+    let openai_wire = ResponsesRequest::from_model_request(&req_to_openai)
+        .expect("serialize ResponsesRequest after Gemini->OpenAI switch");
+    let openai_json = serde_json::to_value(&openai_wire).expect("openai json");
+    let openai_str = openai_json.to_string();
+
+    for forbidden in [
+        "encrypted_content",
+        "sig-gem-thought==",
+        "sig-gem-fc==",
+        "sig-gem-exec==",
+        "sig-gem-trailing==",
+        r#""type":"reasoning""#,
+    ] {
+        assert!(
+            !openai_str.contains(forbidden),
+            "Gemini->OpenAI switch must not leak '{forbidden}' into ResponsesRequest: {openai_json}"
+        );
+    }
+    // Verify signature-only empty text from Gemini was dropped rather than emitted as empty output_text.
+    assert!(
+        !openai_str.contains(r#""text":"""#),
+        "signature-only empty Gemini text must be dropped on cross-provider projection: {openai_json}"
+    );
+
+    // 3. Run Turn 2 on OpenAI.
+    agent
+        .submit_prompt("Continue on OpenAI", PromptMode::Normal)
+        .await
+        .expect("openai turn");
+
+    // 4. Switch /model OpenAI -> Gemini (`gemini-4-neon`) and project Turn 3 Gemini request.
+    agent
+        .set_model(ModelConfig::new("gemini-4-neon"))
+        .await
+        .expect("switch back to gemini");
+    let req_back_to_gemini = agent
+        .project_model_request()
+        .expect("project request back on gemini");
+    let gemini_wire = GenerateContentRequest::from_model_request(&req_back_to_gemini)
+        .expect("serialize GenerateContentRequest after OpenAI->Gemini switch");
+    let gemini_json = serde_json::to_value(&gemini_wire).expect("gemini json");
+    let gemini_str = gemini_json.to_string();
+
+    // OpenAI opaque reasoning state MUST be stripped completely on Gemini replay.
+    for forbidden in ["rs_oai_2", "gAAAA_oai_2", "encrypted_content"] {
+        assert!(
+            !gemini_str.contains(forbidden),
+            "OpenAI->Gemini switch must not leak '{forbidden}' into GenerateContentRequest: {gemini_json}"
+        );
+    }
+
+    // Meanwhile Turn 1's Gemini signatures MUST survive intact in append-only JSONL and reappear
+    // verbatim on the Turn 3 Gemini request!
+    for required in [
+        "sig-gem-thought==",
+        "sig-gem-fc==",
+        "sig-gem-exec==",
+        "sig-gem-trailing==",
+    ] {
+        assert!(
+            gemini_str.contains(required),
+            "Gemini->OpenAI->Gemini round-trip must preserve native Gemini signature '{required}': {gemini_json}"
+        );
+    }
+
+    // Verify no empty unsigned thought part was emitted for Turn 2's stripped OpenAI signature-only thought.
+    let contents = gemini_json["contents"].as_array().expect("contents");
+    for msg in contents {
+        for part in msg["parts"].as_array().expect("parts") {
+            if part.get("thought") == Some(&json!(true)) && part.get("thoughtSignature").is_none() {
+                assert!(
+                    !part["text"].as_str().unwrap_or("").is_empty(),
+                    "must not emit empty unsigned thought part: {gemini_json}"
+                );
+            }
+        }
+    }
+
+    // Verify JSONL persistence round-trip kept BOTH providers' raw entries intact on disk.
+    let raw_jsonl = agent.tree().to_jsonl().expect("to_jsonl");
+    assert!(raw_jsonl.contains("sig-gem-thought=="));
+    assert!(raw_jsonl.contains("gAAAA_oai_2"));
+    let reloaded = SessionTree::from_jsonl(&raw_jsonl).expect("reload jsonl");
+    assert_eq!(&reloaded, agent.tree());
+}

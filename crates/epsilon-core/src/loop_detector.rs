@@ -618,7 +618,14 @@ impl LoopDetector {
                     }
                     let has_visible_text = parts.iter().any(|p| match p {
                         AssistantPart::Text { text, .. } => !text.trim().is_empty(),
-                        _ => false,
+                        AssistantPart::ExecutableCode { code, .. } => !code.trim().is_empty(),
+                        AssistantPart::CodeExecutionResult {
+                            outcome, output, ..
+                        } => {
+                            !outcome.trim().is_empty()
+                                || output.as_deref().is_some_and(|o| !o.trim().is_empty())
+                        }
+                        AssistantPart::Thought { .. } | AssistantPart::ToolCall(_) => false,
                     });
                     let mut calls_by_id: BTreeMap<String, &ToolCall> = BTreeMap::new();
                     let mut ordered_calls: Vec<&ToolCall> = Vec::new();

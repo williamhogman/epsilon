@@ -7,9 +7,10 @@ use std::task::{Context, Poll, Waker};
 use async_trait::async_trait;
 use epsilon_proto::{
     AssistantPart, AttachmentMode, BashArgs, CoreTool, DaemonEvent, DirenvMode,
-    DrainInterruptPhase, EntryId, EntryKind, ImageAttachment, ModelConfig, PromptMode, ScopeId,
-    SessionEntry, SessionId, SessionMeta, SessionState, SwarmId, SystemNoticeKind, TaskInfo,
-    TaskState, TokenUsage, ToolCall, ToolResult, ViewImageArgs,
+    DrainInterruptPhase, EntryId, EntryKind, ImageAttachment, ModelConfig, ModelProvider,
+    PromptMode, ScopeId, SessionEntry, SessionId, SessionMeta, SessionState, SwarmId,
+    SystemNoticeKind, TaskInfo, TaskState, TokenUsage, ToolCall, ToolResult, ViewImageArgs,
+    render_code_execution_result_display, render_executable_code_display,
 };
 use futures::channel::mpsc::UnboundedSender;
 use futures::future::FusedFuture;
@@ -1069,6 +1070,17 @@ impl AgentLoop {
                 };
                 match event {
                     ModelStreamEvent::TextDelta { text, .. } => summary.push_str(&text),
+                    ModelStreamEvent::ExecutableCode { language, code, .. } => {
+                        summary.push_str(&render_executable_code_display(&language, &code));
+                    }
+                    ModelStreamEvent::CodeExecutionResult {
+                        outcome, output, ..
+                    } => {
+                        summary.push_str(&render_code_execution_result_display(
+                            &outcome,
+                            output.as_deref(),
+                        ));
+                    }
                     ModelStreamEvent::Usage(u) => {
                         usage = Some(u);
                     }
@@ -1408,6 +1420,39 @@ impl AgentLoop {
                     ModelStreamEvent::ToolCall(call) => {
                         parts.push(AssistantPart::ToolCall(call));
                     }
+                    ModelStreamEvent::ExecutableCode {
+                        language,
+                        code,
+                        thought_signature,
+                    } => {
+                        let display = render_executable_code_display(&language, &code);
+                        self.emit(DaemonEvent::TurnTextDelta {
+                            session_id: self.session_id.clone(),
+                            delta: display,
+                        });
+                        parts.push(AssistantPart::ExecutableCode {
+                            language,
+                            code,
+                            thought_signature,
+                        });
+                    }
+                    ModelStreamEvent::CodeExecutionResult {
+                        outcome,
+                        output,
+                        thought_signature,
+                    } => {
+                        let display =
+                            render_code_execution_result_display(&outcome, output.as_deref());
+                        self.emit(DaemonEvent::TurnTextDelta {
+                            session_id: self.session_id.clone(),
+                            delta: display,
+                        });
+                        parts.push(AssistantPart::CodeExecutionResult {
+                            outcome,
+                            output,
+                            thought_signature,
+                        });
+                    }
                     ModelStreamEvent::Usage(u) => {
                         usage = Some(u);
                     }
@@ -1438,13 +1483,18 @@ impl AgentLoop {
                 .iter()
                 .filter_map(|part| match part {
                     AssistantPart::ToolCall(call) => Some(call.clone()),
-                    AssistantPart::Text { .. } | AssistantPart::Thought { .. } => None,
+                    AssistantPart::Text { .. }
+                    | AssistantPart::Thought { .. }
+                    | AssistantPart::ExecutableCode { .. }
+                    | AssistantPart::CodeExecutionResult { .. } => None,
                 })
                 .collect();
 
             let has_visible_output = parts.iter().any(|part| match part {
                 AssistantPart::Text { text, .. } => !text.is_empty(),
-                AssistantPart::ToolCall(_) => true,
+                AssistantPart::ToolCall(_)
+                | AssistantPart::ExecutableCode { .. }
+                | AssistantPart::CodeExecutionResult { .. } => true,
                 AssistantPart::Thought { .. } => false,
             });
 
@@ -1633,8 +1683,25 @@ impl AgentLoop {
     /// entries for any unmatched `ToolCall` left behind by a mid-turn crash so reloaded sessions
     /// never violate provider tool-pairing invariants.
     pub fn project_model_request(&self) -> CoreResult<ModelRequest> {
+        let branch = self.tree.active_branch()?;
+        let mut entry_providers = BTreeMap::new();
+        let mut current_provider = self.model_config.provider();
+        for entry in &branch {
+            match &entry.kind {
+                EntryKind::SessionMeta(meta) => {
+                    current_provider = meta.model.provider();
+                }
+                EntryKind::ModelChange { model } => {
+                    current_provider = model.provider();
+                }
+                _ => {}
+            }
+            entry_providers.insert(entry.id.clone(), current_provider);
+        }
+
         let projected = self.tree.project_context()?;
-        let contents = project_session_entries(&projected);
+        let target_provider = self.model_config.provider();
+        let contents = project_session_entries(&projected, &entry_providers, target_provider);
 
         Ok(ModelRequest {
             model: self.model_config.clone(),
@@ -2381,14 +2448,14 @@ fn push_thought_delta(
     text: String,
     thought_signature: Option<String>,
 ) {
-    if let Some(AssistantPart::Thought {
-        text: prev_text,
-        thought_signature: prev_sig,
-    }) = parts.last_mut()
+    if thought_signature.is_none()
+        && let Some(AssistantPart::Thought {
+            text: prev_text,
+            thought_signature: prev_sig,
+        }) = parts.last_mut()
         && prev_sig.is_none()
     {
         prev_text.push_str(&text);
-        *prev_sig = thought_signature;
         return;
     }
     parts.push(AssistantPart::Thought {
@@ -2403,14 +2470,14 @@ fn push_text_delta(
     text: String,
     thought_signature: Option<String>,
 ) {
-    if let Some(AssistantPart::Text {
-        text: prev_text,
-        thought_signature: prev_sig,
-    }) = parts.last_mut()
+    if thought_signature.is_none()
+        && let Some(AssistantPart::Text {
+            text: prev_text,
+            thought_signature: prev_sig,
+        }) = parts.last_mut()
         && prev_sig.is_none()
     {
         prev_text.push_str(&text);
-        *prev_sig = thought_signature;
         return;
     }
     parts.push(AssistantPart::Text {
@@ -3011,7 +3078,62 @@ fn synthetic_interrupted_tool_result(call: &ToolCall) -> ToolResult {
     }
 }
 
-fn project_session_entries(projected: &[&SessionEntry]) -> Vec<ModelMessage> {
+fn project_assistant_part(part: &AssistantPart, preserve_signature: bool) -> Option<ModelPart> {
+    if preserve_signature {
+        return Some(ModelPart::from(part));
+    }
+    match part {
+        AssistantPart::Text {
+            text,
+            thought_signature,
+        } => {
+            if text.is_empty() && thought_signature.is_some() {
+                None
+            } else {
+                Some(ModelPart::Text {
+                    text: text.clone(),
+                    thought_signature: None,
+                })
+            }
+        }
+        AssistantPart::Thought {
+            text,
+            thought_signature,
+        } => {
+            if text.is_empty() && thought_signature.is_some() {
+                None
+            } else {
+                Some(ModelPart::Thought {
+                    text: text.clone(),
+                    thought_signature: None,
+                })
+            }
+        }
+        AssistantPart::ToolCall(call) => {
+            let mut stripped = call.clone();
+            stripped.thought_signature = None;
+            Some(ModelPart::FunctionCall(stripped))
+        }
+        AssistantPart::ExecutableCode { language, code, .. } => Some(ModelPart::ExecutableCode {
+            language: language.clone(),
+            code: code.clone(),
+            thought_signature: None,
+        }),
+        AssistantPart::CodeExecutionResult {
+            outcome, output, ..
+        } => Some(ModelPart::CodeExecutionResult {
+            outcome: outcome.clone(),
+            output: output.clone(),
+            thought_signature: None,
+        }),
+    }
+}
+
+fn project_session_entries(
+    projected: &[&SessionEntry],
+    entry_providers: &BTreeMap<EntryId, ModelProvider>,
+    target_provider: ModelProvider,
+) -> Vec<ModelMessage> {
     let mut contents: Vec<ModelMessage> = Vec::new();
     let mut pending_calls: Vec<ToolCall> = Vec::new();
     let mut pending_tool_parts: Vec<ModelPart> = Vec::new();
@@ -3088,24 +3210,44 @@ fn project_session_entries(projected: &[&SessionEntry]) -> Vec<ModelMessage> {
             }
             EntryKind::AssistantTurn { parts, .. } => {
                 flush_tool_parts(&mut pending_calls, &mut pending_tool_parts, &mut contents);
+                let preserve_signature = entry_providers
+                    .get(&entry.id)
+                    .copied()
+                    .unwrap_or(target_provider)
+                    == target_provider;
                 for part in parts {
                     if let AssistantPart::ToolCall(call) = part {
                         pending_calls.push(call.clone());
                     }
                 }
-                contents.push(ModelMessage {
-                    role: ModelMessageRole::Model,
-                    parts: parts.iter().map(ModelPart::from).collect(),
-                });
+                let projected_parts: Vec<ModelPart> = parts
+                    .iter()
+                    .filter_map(|part| project_assistant_part(part, preserve_signature))
+                    .collect();
+                if !projected_parts.is_empty() || parts.is_empty() {
+                    contents.push(ModelMessage {
+                        role: ModelMessageRole::Model,
+                        parts: projected_parts,
+                    });
+                }
             }
             EntryKind::ToolCall(call) => {
                 if !pending_tool_parts.is_empty() {
                     flush_tool_parts(&mut pending_calls, &mut pending_tool_parts, &mut contents);
                 }
+                let preserve_signature = entry_providers
+                    .get(&entry.id)
+                    .copied()
+                    .unwrap_or(target_provider)
+                    == target_provider;
                 pending_calls.push(call.clone());
+                let mut projected_call = call.clone();
+                if !preserve_signature {
+                    projected_call.thought_signature = None;
+                }
                 contents.push(ModelMessage {
                     role: ModelMessageRole::Model,
-                    parts: vec![ModelPart::FunctionCall(call.clone())],
+                    parts: vec![ModelPart::FunctionCall(projected_call)],
                 });
             }
             EntryKind::Cancelled { reason } => {

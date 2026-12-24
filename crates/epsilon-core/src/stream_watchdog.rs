@@ -495,6 +495,32 @@ impl StreamWatchdog {
                 self.saw_comment_since_semantic = false;
                 self.transition_phase(StreamWatchdogPhase::StreamingToolCallArgs, now_ms);
             }
+            ModelStreamEvent::ExecutableCode { code, .. } => {
+                self.record_gap(now_ms);
+                if self.ttft_ms.is_none() {
+                    self.ttft_ms = Some(now_ms.saturating_sub(self.started_at_ms));
+                }
+                self.wire_bytes_received =
+                    self.wire_bytes_received.saturating_add(code.len() as u64);
+                self.partial_output_emitted = true;
+                self.last_wire_activity_ms = now_ms;
+                self.last_semantic_progress_ms = now_ms;
+                self.saw_comment_since_semantic = false;
+                self.transition_phase(StreamWatchdogPhase::ServerToolInProgress, now_ms);
+            }
+            ModelStreamEvent::CodeExecutionResult { output, .. } => {
+                self.record_gap(now_ms);
+                if self.ttft_ms.is_none() {
+                    self.ttft_ms = Some(now_ms.saturating_sub(self.started_at_ms));
+                }
+                let output_bytes = output.as_deref().map_or(0, str::len) as u64;
+                self.wire_bytes_received = self.wire_bytes_received.saturating_add(output_bytes);
+                self.partial_output_emitted = true;
+                self.last_wire_activity_ms = now_ms;
+                self.last_semantic_progress_ms = now_ms;
+                self.saw_comment_since_semantic = false;
+                self.transition_phase(StreamWatchdogPhase::ServerToolInProgress, now_ms);
+            }
             ModelStreamEvent::Usage(_) => {
                 self.record_gap(now_ms);
                 if self.ttft_ms.is_none() {
@@ -670,6 +696,18 @@ pub fn estimate_prompt_tokens(req: &ModelRequest) -> u64 {
                 }
                 ModelPart::InlineImage(img) => {
                     bytes = bytes.saturating_add(img.base64_data.len() as u64);
+                }
+                ModelPart::ExecutableCode { language, code, .. } => {
+                    bytes = bytes
+                        .saturating_add(language.len() as u64)
+                        .saturating_add(code.len() as u64);
+                }
+                ModelPart::CodeExecutionResult {
+                    outcome, output, ..
+                } => {
+                    bytes = bytes
+                        .saturating_add(outcome.len() as u64)
+                        .saturating_add(output.as_deref().map_or(0, str::len) as u64);
                 }
             }
         }

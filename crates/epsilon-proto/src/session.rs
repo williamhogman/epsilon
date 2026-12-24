@@ -196,6 +196,42 @@ pub enum AssistantPart {
         thought_signature: Option<String>,
     },
     ToolCall(ToolCall),
+    ExecutableCode {
+        language: String,
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
+    CodeExecutionResult {
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
+}
+
+/// Render a native Gemini `executableCode` part as fenced Markdown for human display surfaces.
+pub fn render_executable_code_display(language: &str, code: &str) -> String {
+    let lang = language.trim().to_ascii_lowercase();
+    let code = code.trim_end_matches('\n');
+    if lang.is_empty() || lang == "language_unspecified" {
+        format!("```\n{code}\n```\n")
+    } else {
+        format!("```{lang}\n{code}\n```\n")
+    }
+}
+
+/// Render a native Gemini `codeExecutionResult` part for human display surfaces.
+pub fn render_code_execution_result_display(outcome: &str, output: Option<&str>) -> String {
+    let outcome = outcome.trim();
+    let output = output.unwrap_or("").trim_end();
+    match (outcome.is_empty(), output.is_empty()) {
+        (false, false) => format!("[code_execution:{outcome}]\n{output}\n"),
+        (false, true) => format!("[code_execution:{outcome}]\n"),
+        (true, false) => format!("[code_execution]\n{output}\n"),
+        (true, true) => "[code_execution]\n".to_owned(),
+    }
 }
 
 /// Payload variants of an append-only JSONL session entry (ADR 0004, ADR 0009).

@@ -1828,19 +1828,79 @@ fn same_turn_mixed_explicit_and_omitted_function_call_ids_never_collide_and_roun
     .expect("parse chunk_a");
     let mut converter_a = StreamChunkConverter::new();
     let events_a = converter_a.push_chunk(chunk_a).expect("convert chunk_a");
-    let ids_a: Vec<&str> = events_a
-        .iter()
+    let calls_a: Vec<ToolCall> = events_a
+        .into_iter()
         .map(|ev| match ev {
-            ModelStreamEvent::ToolCall(call) => call.id.as_str(),
+            ModelStreamEvent::ToolCall(call) => call,
             other => panic!("expected ToolCall, got {other:?}"),
         })
         .collect();
+    assert_eq!(calls_a.len(), 2);
+    assert_ne!(calls_a[0].id, calls_a[1].id);
+    assert_eq!(calls_a[1].id, format!("{SYNTHETIC_CALL_ID_PREFIX}0"));
+
+    let replay_a = GenerateContentRequest::from_model_request(&ModelRequest {
+        model: ModelConfig::new("gemini-4-neon"),
+        system_instruction: None,
+        contents: vec![
+            ModelMessage {
+                role: ModelMessageRole::Model,
+                parts: vec![
+                    ModelPart::FunctionCall(calls_a[0].clone()),
+                    ModelPart::FunctionCall(calls_a[1].clone()),
+                ],
+            },
+            ModelMessage {
+                role: ModelMessageRole::Tool,
+                parts: vec![
+                    ModelPart::FunctionResponse(ToolResult {
+                        call_id: calls_a[0].id.clone(),
+                        tool: CoreTool::Bash,
+                        output: "ok-a".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: Some(0),
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    }),
+                    ModelPart::FunctionResponse(ToolResult {
+                        call_id: calls_a[1].id.clone(),
+                        tool: CoreTool::ViewImage,
+                        output: "ok-b".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: None,
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    }),
+                ],
+            },
+        ],
+        tools: ToolRegistry::tool_definitions(),
+    })
+    .expect("serialize replay_a");
+    let wire_a = serde_json::to_value(&replay_a).expect("value replay_a");
     assert_eq!(
-        ids_a,
-        vec![
-            format!("{SYNTHETIC_CALL_ID_PREFIX}0"),
-            format!("{SYNTHETIC_CALL_ID_PREFIX}1"),
-        ]
+        wire_a["contents"][0]["parts"][0]["functionCall"]["id"],
+        "__epsilon_synth_call_0"
+    );
+    assert!(
+        wire_a["contents"][0]["parts"][1]["functionCall"]
+            .get("id")
+            .is_none(),
+        "omitted call must stay ID-less on wire: {wire_a}"
+    );
+    assert_eq!(
+        wire_a["contents"][1]["parts"][0]["functionResponse"]["id"],
+        "__epsilon_synth_call_0"
+    );
+    assert!(
+        wire_a["contents"][1]["parts"][1]["functionResponse"]
+            .get("id")
+            .is_none(),
+        "omitted response must stay ID-less on wire: {wire_a}"
     );
 
     // Case B: omitted ID followed by explicit "__epsilon_synth_call_0" in the same chunk.
@@ -1851,19 +1911,79 @@ fn same_turn_mixed_explicit_and_omitted_function_call_ids_never_collide_and_roun
     .expect("parse chunk_b");
     let mut converter_b = StreamChunkConverter::new();
     let events_b = converter_b.push_chunk(chunk_b).expect("convert chunk_b");
-    let ids_b: Vec<&str> = events_b
-        .iter()
+    let calls_b: Vec<ToolCall> = events_b
+        .into_iter()
         .map(|ev| match ev {
-            ModelStreamEvent::ToolCall(call) => call.id.as_str(),
+            ModelStreamEvent::ToolCall(call) => call,
             other => panic!("expected ToolCall, got {other:?}"),
         })
         .collect();
+    assert_eq!(calls_b.len(), 2);
+    assert_ne!(calls_b[0].id, calls_b[1].id);
+    assert_eq!(calls_b[0].id, format!("{SYNTHETIC_CALL_ID_PREFIX}0"));
+
+    let replay_b = GenerateContentRequest::from_model_request(&ModelRequest {
+        model: ModelConfig::new("gemini-4-neon"),
+        system_instruction: None,
+        contents: vec![
+            ModelMessage {
+                role: ModelMessageRole::Model,
+                parts: vec![
+                    ModelPart::FunctionCall(calls_b[0].clone()),
+                    ModelPart::FunctionCall(calls_b[1].clone()),
+                ],
+            },
+            ModelMessage {
+                role: ModelMessageRole::Tool,
+                parts: vec![
+                    ModelPart::FunctionResponse(ToolResult {
+                        call_id: calls_b[0].id.clone(),
+                        tool: CoreTool::Bash,
+                        output: "ok-a".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: Some(0),
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    }),
+                    ModelPart::FunctionResponse(ToolResult {
+                        call_id: calls_b[1].id.clone(),
+                        tool: CoreTool::ViewImage,
+                        output: "ok-b".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: None,
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    }),
+                ],
+            },
+        ],
+        tools: ToolRegistry::tool_definitions(),
+    })
+    .expect("serialize replay_b");
+    let wire_b = serde_json::to_value(&replay_b).expect("value replay_b");
+    assert!(
+        wire_b["contents"][0]["parts"][0]["functionCall"]
+            .get("id")
+            .is_none(),
+        "omitted call must stay ID-less on wire: {wire_b}"
+    );
     assert_eq!(
-        ids_b,
-        vec![
-            format!("{SYNTHETIC_CALL_ID_PREFIX}1"),
-            format!("{SYNTHETIC_CALL_ID_PREFIX}0"),
-        ]
+        wire_b["contents"][0]["parts"][1]["functionCall"]["id"],
+        "__epsilon_synth_call_0"
+    );
+    assert!(
+        wire_b["contents"][1]["parts"][0]["functionResponse"]
+            .get("id")
+            .is_none(),
+        "omitted response must stay ID-less on wire: {wire_b}"
+    );
+    assert_eq!(
+        wire_b["contents"][1]["parts"][1]["functionResponse"]["id"],
+        "__epsilon_synth_call_0"
     );
 
     // Case C: mixed explicit Gemini ID + omitted ID round-trip on the wire.
@@ -3463,25 +3583,33 @@ async fn gemini_executable_code_and_finish_reason_emit_divergent_stream_progress
         .map(|item| item.expect("ok event"))
         .collect();
 
-    // executable_code and code_execution_result emit TextDelta followed immediately by
-    // StreamProgress { phase: ServerToolInProgress } so StreamWatchdog uses the 120s server-tool
-    // idle budget instead of the 45s content budget.
-    let server_tool_progress_count = events
-        .iter()
-        .filter(|ev| {
-            matches!(
-                ev,
-                ModelStreamEvent::StreamProgress {
-                    phase: StreamWatchdogPhase::ServerToolInProgress,
-                    is_comment_only: false,
-                    ..
-                }
-            )
-        })
-        .count();
+    // Native ExecutableCode and CodeExecutionResult events transition StreamWatchdog directly
+    // into ServerToolInProgress (using the 120s server-tool idle budget without needing a
+    // corrective StreamProgress event).
+    let mut watchdog = epsilon_core::StreamWatchdog::new(
+        epsilon_core::StreamWatchdogConfig::default(),
+        0,
+        epsilon_proto::ThinkingLevel::High,
+        0,
+    );
+    let mut server_tool_transitions = 0usize;
+    for (idx, ev) in events.iter().enumerate() {
+        watchdog.on_stream_event(ev, (idx as u64 + 1) * 10);
+        if matches!(
+            ev,
+            ModelStreamEvent::ExecutableCode { .. } | ModelStreamEvent::CodeExecutionResult { .. }
+        ) {
+            assert_eq!(
+                watchdog.phase(),
+                StreamWatchdogPhase::ServerToolInProgress,
+                "expected ServerToolInProgress after {ev:?}"
+            );
+            server_tool_transitions += 1;
+        }
+    }
     assert_eq!(
-        server_tool_progress_count, 2,
-        "expected ServerToolInProgress StreamProgress after both executableCode and codeExecutionResult chunks, got: {events:?}"
+        server_tool_transitions, 2,
+        "expected both ExecutableCode and CodeExecutionResult to enter ServerToolInProgress, got: {events:?}"
     );
 
     // Final chunk with TextDelta + Usage + finishReason emits StreamProgress { phase: AwaitingDone }
@@ -3506,5 +3634,637 @@ async fn gemini_executable_code_and_finish_reason_emit_divergent_stream_progress
     assert!(
         awaiting_done_pos < done_pos,
         "AwaitingDone StreamProgress must precede Done: {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// MODEL-04, MODEL-05, MODEL-06, MODEL-07 Deterministic Offline Regressions
+// ---------------------------------------------------------------------------
+
+struct GeminiTestClock;
+impl epsilon_core::Clock for GeminiTestClock {
+    fn now_ms(&self) -> u64 {
+        1_700_000_000_000
+    }
+}
+
+struct GeminiTestRng(std::sync::atomic::AtomicU64);
+impl epsilon_core::RngSource for GeminiTestRng {
+    fn next_u64(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+#[derive(Default)]
+struct GeminiTestMemoryFs(std::sync::Mutex<BTreeMap<String, Vec<u8>>>);
+#[async_trait::async_trait]
+impl epsilon_core::WorkspaceFs for GeminiTestMemoryFs {
+    async fn read_bytes(&self, path: &str) -> epsilon_core::CoreResult<Vec<u8>> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .ok_or_else(|| CoreError::Io(format!("not found: {path}")))
+    }
+    async fn read_to_string(&self, path: &str) -> epsilon_core::CoreResult<String> {
+        let bytes = self.read_bytes(path).await?;
+        String::from_utf8(bytes).map_err(|e| CoreError::InvalidEntry(e.to_string()))
+    }
+    async fn write_bytes(&self, path: &str, data: &[u8]) -> epsilon_core::CoreResult<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), data.to_vec());
+        Ok(())
+    }
+    async fn append_line(&self, path: &str, line: &str) -> epsilon_core::CoreResult<()> {
+        let mut guard = self.0.lock().unwrap();
+        let entry = guard.entry(path.to_owned()).or_default();
+        entry.extend_from_slice(line.as_bytes());
+        entry.push(b'\n');
+        Ok(())
+    }
+    async fn exists(&self, path: &str) -> epsilon_core::CoreResult<bool> {
+        Ok(self.0.lock().unwrap().contains_key(path))
+    }
+    async fn list_dir(&self, _path: &str) -> epsilon_core::CoreResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    async fn create_dir_all(&self, _path: &str) -> epsilon_core::CoreResult<()> {
+        Ok(())
+    }
+    async fn remove_file(&self, path: &str) -> epsilon_core::CoreResult<()> {
+        self.0.lock().unwrap().remove(path);
+        Ok(())
+    }
+}
+
+struct GeminiTestProcess;
+#[async_trait::async_trait]
+impl epsilon_core::ProcessRunner for GeminiTestProcess {
+    async fn run_bash(
+        &self,
+        _req: epsilon_core::BashRunRequest,
+        _events: Option<futures::channel::mpsc::UnboundedSender<epsilon_core::BashOutputEvent>>,
+    ) -> epsilon_core::CoreResult<epsilon_core::BashRunResult> {
+        Ok(epsilon_core::BashRunResult {
+            exit_code: Some(0),
+            tail_output: "ok\n".to_owned(),
+            truncated: false,
+            spilled_log_path: None,
+            backgrounded_task: None,
+            cancelled: false,
+            direnv_notice: None,
+        })
+    }
+    async fn spawn_background(
+        &self,
+        _req: epsilon_core::BashRunRequest,
+    ) -> epsilon_core::CoreResult<epsilon_proto::TaskInfo> {
+        unreachable!("no background tasks in Gemini replay tests")
+    }
+    async fn task_status(
+        &self,
+        _task_id: &TaskId,
+    ) -> epsilon_core::CoreResult<epsilon_proto::TaskInfo> {
+        unreachable!()
+    }
+    async fn send_input(&self, _task_id: &TaskId, _input: &str) -> epsilon_core::CoreResult<()> {
+        unreachable!()
+    }
+    async fn kill_task(&self, _task_id: &TaskId) -> epsilon_core::CoreResult<()> {
+        unreachable!()
+    }
+    async fn cancel_foreground(
+        &self,
+        _session_id: &epsilon_proto::SessionId,
+    ) -> epsilon_core::CoreResult<bool> {
+        Ok(false)
+    }
+}
+
+async fn make_gemini_test_agent(
+    client: GeminiClient,
+    model: ModelConfig,
+    events_tx: Option<futures::channel::mpsc::UnboundedSender<epsilon_proto::DaemonEvent>>,
+) -> epsilon_core::AgentLoop {
+    let deps = epsilon_core::AgentRuntimeDeps {
+        clock: Arc::new(GeminiTestClock),
+        rng: Arc::new(GeminiTestRng(std::sync::atomic::AtomicU64::new(1))),
+        fs: Arc::new(GeminiTestMemoryFs::default()),
+        process: Arc::new(GeminiTestProcess),
+        model: Arc::new(client),
+    };
+    let config = epsilon_core::AgentLoopConfig::new(
+        "/state/sessions/gemini-replay.jsonl",
+        "/work",
+        "/state/logs",
+        "/state/daemon.sock",
+    );
+    let mut agent = epsilon_core::AgentLoop::create(deps, config, None, "proj", model, None)
+        .await
+        .expect("create gemini test agent");
+    agent.set_event_sink(events_tx);
+    agent
+}
+
+#[tokio::test]
+async fn model04_agent_loop_preserves_unsigned_text_and_trailing_signed_empty_part_for_gemini_replay()
+ {
+    // Turn 1: two unsigned streaming text chunks must still coalesce into ONE unsigned text part.
+    let sse_turn_1 = concat!(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello \"}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"world\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    )
+    .to_owned();
+
+    // Turn 2: unsigned "Answer." followed by trailing signature-only empty "" part MUST stay TWO
+    // distinct parts through AgentLoop -> SessionTree -> project_model_request -> GenerateContentRequest.
+    let sse_turn_2 = concat!(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Answer.\"}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"sig-trailing-only==\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    )
+    .to_owned();
+
+    let (base_url, hits, server_task) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: sse_turn_1,
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: sse_turn_2,
+        },
+    ])
+    .await;
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url("test-key", base_url))
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let mut agent = make_gemini_test_agent(client, ModelConfig::new("gemini-4-neon"), None).await;
+
+    agent
+        .submit_prompt("Say hi", epsilon_proto::PromptMode::Normal)
+        .await
+        .expect("turn 1");
+    agent
+        .submit_prompt("Give final answer", epsilon_proto::PromptMode::Normal)
+        .await
+        .expect("turn 2");
+
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let _ = server_task.await.expect("server join");
+
+    // Verify JSONL persistence round-trip preserves exact parts.
+    let jsonl = agent.tree().to_jsonl().expect("serialize jsonl");
+    let reloaded = epsilon_core::SessionTree::from_jsonl(&jsonl).expect("reload jsonl");
+    assert_eq!(&reloaded, agent.tree());
+
+    let next_req = agent
+        .project_model_request()
+        .expect("project_model_request");
+    let wire_req =
+        GenerateContentRequest::from_model_request(&next_req).expect("serialize wire request");
+    let wire_json = serde_json::to_value(&wire_req).expect("wire json");
+
+    // contents[0]: User "Say hi"
+    // contents[1]: Model coalesced "Hello world" (unsigned)
+    // contents[2]: User "Give final answer"
+    // contents[3]: Model ["Answer." unsigned, "" signed with "sig-trailing-only=="]
+    assert_eq!(
+        wire_json["contents"][1]["parts"],
+        json!([{ "text": "Hello world" }])
+    );
+    assert_eq!(
+        wire_json["contents"][3]["parts"],
+        json!([
+            { "text": "Answer." },
+            { "text": "", "thoughtSignature": "sig-trailing-only==" }
+        ])
+    );
+}
+
+#[test]
+fn model05_separate_sse_events_reserved_and_duplicate_explicit_call_ids_never_collide_and_roundtrip()
+ {
+    // 1. Separate SSE events: event 1 has ID-less `bash`, event 2 has explicit
+    //    `id: "__epsilon_synth_call_0"` on `view_image`.
+    let chunk_1 = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{"command":"ls"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse chunk_1");
+    let chunk_2 = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"__epsilon_synth_call_0","name":"view_image","args":{"path":"ui.png"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse chunk_2");
+
+    let mut converter = StreamChunkConverter::new();
+    let ev1 = converter.push_chunk(chunk_1).expect("convert chunk_1");
+    let ev2 = converter.push_chunk(chunk_2).expect("convert chunk_2");
+    let calls: Vec<ToolCall> = ev1
+        .into_iter()
+        .chain(ev2)
+        .map(|ev| match ev {
+            ModelStreamEvent::ToolCall(call) => call,
+            other => panic!("expected ToolCall, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(
+        calls[0].id, calls[1].id,
+        "separate SSE events must never produce colliding internal call IDs: {calls:?}"
+    );
+
+    let wire = serde_json::to_value(
+        GenerateContentRequest::from_model_request(&ModelRequest {
+            model: ModelConfig::new("gemini-4-neon"),
+            system_instruction: None,
+            contents: vec![
+                ModelMessage {
+                    role: ModelMessageRole::Model,
+                    parts: vec![
+                        ModelPart::FunctionCall(calls[0].clone()),
+                        ModelPart::FunctionCall(calls[1].clone()),
+                    ],
+                },
+                ModelMessage {
+                    role: ModelMessageRole::Tool,
+                    parts: vec![
+                        ModelPart::FunctionResponse(ToolResult {
+                            call_id: calls[0].id.clone(),
+                            tool: CoreTool::Bash,
+                            output: "files".to_owned(),
+                            is_error: false,
+                            skipped: false,
+                            exit_code: Some(0),
+                            spilled_log_path: None,
+                            task_id: None,
+                            image: None,
+                        }),
+                        ModelPart::FunctionResponse(ToolResult {
+                            call_id: calls[1].id.clone(),
+                            tool: CoreTool::ViewImage,
+                            output: "loaded".to_owned(),
+                            is_error: false,
+                            skipped: false,
+                            exit_code: None,
+                            spilled_log_path: None,
+                            task_id: None,
+                            image: None,
+                        }),
+                    ],
+                },
+            ],
+            tools: ToolRegistry::tool_definitions(),
+        })
+        .expect("serialize separate-event replay"),
+    )
+    .expect("json value");
+
+    assert!(
+        wire["contents"][0]["parts"][0]["functionCall"]
+            .get("id")
+            .is_none(),
+        "ID-less bash functionCall must omit id: {wire}"
+    );
+    assert_eq!(
+        wire["contents"][0]["parts"][1]["functionCall"]["id"],
+        "__epsilon_synth_call_0"
+    );
+    assert!(
+        wire["contents"][1]["parts"][0]["functionResponse"]
+            .get("id")
+            .is_none(),
+        "ID-less bash functionResponse must omit id: {wire}"
+    );
+    assert_eq!(
+        wire["contents"][1]["parts"][1]["functionResponse"]["id"],
+        "__epsilon_synth_call_0"
+    );
+
+    // 2. Full bijection: explicit ID starting with `__epsilon_wire_call_` round-trips verbatim.
+    let chunk_wire_prefix = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"__epsilon_wire_call_0_literal","name":"bash","args":{"command":"pwd"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse wire-prefix chunk");
+    let mut conv_bijection = StreamChunkConverter::new();
+    let ev_bijection = conv_bijection
+        .push_chunk(chunk_wire_prefix)
+        .expect("convert wire-prefix chunk");
+    let call_bijection = match &ev_bijection[0] {
+        ModelStreamEvent::ToolCall(call) => call.clone(),
+        other => panic!("expected ToolCall, got {other:?}"),
+    };
+    assert_ne!(call_bijection.id, "__epsilon_wire_call_0_literal");
+    let wire_bijection = serde_json::to_value(
+        GenerateContentRequest::from_model_request(&ModelRequest {
+            model: ModelConfig::new("gemini-4-neon"),
+            system_instruction: None,
+            contents: vec![
+                ModelMessage {
+                    role: ModelMessageRole::Model,
+                    parts: vec![ModelPart::FunctionCall(call_bijection.clone())],
+                },
+                ModelMessage {
+                    role: ModelMessageRole::Tool,
+                    parts: vec![ModelPart::FunctionResponse(ToolResult {
+                        call_id: call_bijection.id.clone(),
+                        tool: CoreTool::Bash,
+                        output: "/work".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: Some(0),
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    })],
+                },
+            ],
+            tools: ToolRegistry::tool_definitions(),
+        })
+        .expect("serialize bijection replay"),
+    )
+    .expect("json value");
+    assert_eq!(
+        wire_bijection["contents"][0]["parts"][0]["functionCall"]["id"],
+        "__epsilon_wire_call_0_literal"
+    );
+    assert_eq!(
+        wire_bijection["contents"][1]["parts"][0]["functionResponse"]["id"],
+        "__epsilon_wire_call_0_literal"
+    );
+
+    // 3. Duplicate explicit ID across two separate SSE events produces distinct internal IDs
+    //    and replays the exact explicit wire ID for both calls and responses.
+    let dup_1 = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc-dup","name":"bash","args":{"command":"echo 1"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse dup_1");
+    let dup_2 = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc-dup","name":"bash","args":{"command":"echo 2"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse dup_2");
+    let mut conv_dup = StreamChunkConverter::new();
+    let dup_calls: Vec<ToolCall> = conv_dup
+        .push_chunk(dup_1)
+        .expect("conv dup_1")
+        .into_iter()
+        .chain(conv_dup.push_chunk(dup_2).expect("conv dup_2"))
+        .map(|ev| match ev {
+            ModelStreamEvent::ToolCall(call) => call,
+            other => panic!("expected ToolCall, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(dup_calls.len(), 2);
+    assert_eq!(dup_calls[0].id, "fc-dup");
+    assert_ne!(dup_calls[0].id, dup_calls[1].id);
+    let wire_dup = serde_json::to_value(
+        GenerateContentRequest::from_model_request(&ModelRequest {
+            model: ModelConfig::new("gemini-4-neon"),
+            system_instruction: None,
+            contents: vec![
+                ModelMessage {
+                    role: ModelMessageRole::Model,
+                    parts: vec![
+                        ModelPart::FunctionCall(dup_calls[0].clone()),
+                        ModelPart::FunctionCall(dup_calls[1].clone()),
+                    ],
+                },
+                ModelMessage {
+                    role: ModelMessageRole::Tool,
+                    parts: vec![
+                        ModelPart::FunctionResponse(ToolResult {
+                            call_id: dup_calls[0].id.clone(),
+                            tool: CoreTool::Bash,
+                            output: "1".to_owned(),
+                            is_error: false,
+                            skipped: false,
+                            exit_code: Some(0),
+                            spilled_log_path: None,
+                            task_id: None,
+                            image: None,
+                        }),
+                        ModelPart::FunctionResponse(ToolResult {
+                            call_id: dup_calls[1].id.clone(),
+                            tool: CoreTool::Bash,
+                            output: "2".to_owned(),
+                            is_error: false,
+                            skipped: false,
+                            exit_code: Some(0),
+                            spilled_log_path: None,
+                            task_id: None,
+                            image: None,
+                        }),
+                    ],
+                },
+            ],
+            tools: ToolRegistry::tool_definitions(),
+        })
+        .expect("serialize dup replay"),
+    )
+    .expect("json value");
+    assert_eq!(
+        wire_dup["contents"][0]["parts"][0]["functionCall"]["id"],
+        "fc-dup"
+    );
+    assert_eq!(
+        wire_dup["contents"][0]["parts"][1]["functionCall"]["id"],
+        "fc-dup"
+    );
+    assert_eq!(
+        wire_dup["contents"][1]["parts"][0]["functionResponse"]["id"],
+        "fc-dup"
+    );
+    assert_eq!(
+        wire_dup["contents"][1]["parts"][1]["functionResponse"]["id"],
+        "fc-dup"
+    );
+}
+
+#[tokio::test]
+async fn model06_agent_loop_preserves_native_executable_code_and_result_on_gemini_replay_while_streaming_display()
+ {
+    let sse_body = concat!(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"executableCode\":{\"language\":\"PYTHON\",\"code\":\"print(2+2)\"},\"thoughtSignature\":\"sig-exec-2\"}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"codeExecutionResult\":{\"outcome\":\"OUTCOME_OK\",\"output\":\"4\\n\"}}]},\"finishReason\":\"STOP\"}]}\n\n"
+    )
+    .to_owned();
+
+    let (base_url, hits, server_task) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "text/event-stream")],
+        body: sse_body,
+    }])
+    .await;
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url("test-key", base_url))
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let (events_tx, mut events_rx) = futures::channel::mpsc::unbounded();
+    let mut model = ModelConfig::new("gemini-4-neon");
+    model.code_execution = true;
+    let mut agent = make_gemini_test_agent(client, model, Some(events_tx)).await;
+
+    agent
+        .submit_prompt("Run python 2+2", epsilon_proto::PromptMode::Normal)
+        .await
+        .expect("turn 1");
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let _ = server_task.await.expect("server join");
+
+    // 1. Live DaemonEvent::TurnTextDelta still streamed the human-readable Markdown + result display.
+    let mut streamed_deltas = Vec::new();
+    while let Ok(ev) = events_rx.try_recv() {
+        if let epsilon_proto::DaemonEvent::TurnTextDelta { delta, .. } = ev {
+            streamed_deltas.push(delta);
+        }
+    }
+    assert_eq!(
+        streamed_deltas,
+        vec![
+            "```python\nprint(2+2)\n```\n".to_owned(),
+            "[code_execution:OUTCOME_OK]\n4\n".to_owned(),
+        ]
+    );
+
+    // 2. SessionTree JSONL persistence preserves native ExecutableCode and CodeExecutionResult.
+    let jsonl = agent.tree().to_jsonl().expect("to_jsonl");
+    let reloaded = epsilon_core::SessionTree::from_jsonl(&jsonl).expect("from_jsonl");
+    assert_eq!(&reloaded, agent.tree());
+
+    // 3. Replaying through project_model_request -> GenerateContentRequest preserves native
+    //    executableCode (with verbatim thoughtSignature) and codeExecutionResult without Markdown.
+    let next_req = agent
+        .project_model_request()
+        .expect("project_model_request");
+    let wire_req =
+        GenerateContentRequest::from_model_request(&next_req).expect("serialize wire request");
+    let wire_json = serde_json::to_value(&wire_req).expect("wire json");
+
+    assert_eq!(
+        wire_json["contents"][1]["parts"],
+        json!([
+            {
+                "executableCode": {
+                    "language": "PYTHON",
+                    "code": "print(2+2)"
+                },
+                "thoughtSignature": "sig-exec-2"
+            },
+            {
+                "codeExecutionResult": {
+                    "outcome": "OUTCOME_OK",
+                    "output": "4\n"
+                }
+            }
+        ])
+    );
+}
+
+#[test]
+fn model07_gemini_wire_strips_foreign_openai_reasoning_signatures_and_empty_thoughts() {
+    let openai_both = r#"{"id":"rs_1","encrypted_content":"gAAAA_blob"}"#;
+    let openai_id_only = r#"{"id":"rs_only"}"#;
+    let openai_enc_only = r#"{"encrypted_content":"gAAAA_only"}"#;
+
+    let req = ModelRequest {
+        model: ModelConfig::new("gemini-4-neon"),
+        system_instruction: None,
+        contents: vec![
+            ModelMessage {
+                role: ModelMessageRole::User,
+                parts: vec![ModelPart::Text {
+                    text: "hello".to_owned(),
+                    thought_signature: None,
+                }],
+            },
+            ModelMessage {
+                role: ModelMessageRole::Model,
+                parts: vec![
+                    // Empty OpenAI signature-only thought must be omitted completely.
+                    ModelPart::Thought {
+                        text: String::new(),
+                        thought_signature: Some(openai_both.to_owned()),
+                    },
+                    // Non-empty thought with OpenAI signature keeps text, strips signature.
+                    ModelPart::Thought {
+                        text: "summary text".to_owned(),
+                        thought_signature: Some(openai_enc_only.to_owned()),
+                    },
+                    // Empty text with OpenAI signature must be omitted.
+                    ModelPart::Text {
+                        text: String::new(),
+                        thought_signature: Some(openai_id_only.to_owned()),
+                    },
+                    // Normal text keeps text, strips foreign OpenAI signature.
+                    ModelPart::Text {
+                        text: "visible reply".to_owned(),
+                        thought_signature: Some(openai_both.to_owned()),
+                    },
+                    // FunctionCall, ExecutableCode, CodeExecutionResult strip foreign OpenAI sigs.
+                    ModelPart::FunctionCall(ToolCall {
+                        id: "call_1".to_owned(),
+                        tool: CoreTool::Bash,
+                        arguments: json!({"command": "echo hi"}),
+                        thought_signature: Some(openai_both.to_owned()),
+                    }),
+                    ModelPart::ExecutableCode {
+                        language: "PYTHON".to_owned(),
+                        code: "print(1)".to_owned(),
+                        thought_signature: Some(openai_both.to_owned()),
+                    },
+                    ModelPart::CodeExecutionResult {
+                        outcome: "OUTCOME_OK".to_owned(),
+                        output: Some("1\n".to_owned()),
+                        thought_signature: Some(openai_both.to_owned()),
+                    },
+                    // Native Gemini signature remains intact.
+                    ModelPart::Text {
+                        text: "native".to_owned(),
+                        thought_signature: Some("sig-gemini-native==".to_owned()),
+                    },
+                ],
+            },
+        ],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire = GenerateContentRequest::from_model_request(&req).expect("serialize wire");
+    let wire_json = serde_json::to_value(&wire).expect("json value");
+    let wire_str = wire_json.to_string();
+    assert!(!wire_str.contains("rs_1"), "must strip rs_1: {wire_json}");
+    assert!(
+        !wire_str.contains("gAAAA_blob"),
+        "must strip gAAAA_blob: {wire_json}"
+    );
+    assert!(
+        !wire_str.contains("gAAAA_only"),
+        "must strip gAAAA_only: {wire_json}"
+    );
+    assert!(
+        !wire_str.contains("rs_only"),
+        "must strip rs_only: {wire_json}"
+    );
+    assert_eq!(
+        wire_json["contents"][1]["parts"],
+        json!([
+            { "text": "summary text", "thought": true },
+            { "text": "visible reply" },
+            { "functionCall": { "id": "call_1", "name": "bash", "args": { "command": "echo hi" } } },
+            { "executableCode": { "language": "PYTHON", "code": "print(1)" } },
+            { "codeExecutionResult": { "outcome": "OUTCOME_OK", "output": "1\n" } },
+            { "text": "native", "thoughtSignature": "sig-gemini-native==" }
+        ])
     );
 }

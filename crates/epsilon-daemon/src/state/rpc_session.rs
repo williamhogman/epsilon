@@ -3159,8 +3159,22 @@ pub(super) fn extract_last_assistant_text(tree: &SessionTree) -> String {
         if let EntryKind::AssistantTurn { parts, .. } = &entry.kind {
             let mut out = String::new();
             for part in parts {
-                if let AssistantPart::Text { text, .. } = part {
-                    out.push_str(text);
+                match part {
+                    AssistantPart::Text { text, .. } => out.push_str(text),
+                    AssistantPart::ExecutableCode { language, code, .. } => {
+                        out.push_str(&epsilon_proto::render_executable_code_display(
+                            language, code,
+                        ));
+                    }
+                    AssistantPart::CodeExecutionResult {
+                        outcome, output, ..
+                    } => {
+                        out.push_str(&epsilon_proto::render_code_execution_result_display(
+                            outcome,
+                            output.as_deref(),
+                        ));
+                    }
+                    AssistantPart::Thought { .. } | AssistantPart::ToolCall(_) => {}
                 }
             }
             return out;

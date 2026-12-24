@@ -9856,6 +9856,21 @@ impl WebUiState {
                     match part {
                         AssistantPart::Thought { text, .. } => thought_text.push_str(text),
                         AssistantPart::Text { text, .. } => body_text.push_str(text),
+                        AssistantPart::ExecutableCode { language, code, .. } => {
+                            body_text.push_str(&epsilon_proto::render_executable_code_display(
+                                language, code,
+                            ));
+                        }
+                        AssistantPart::CodeExecutionResult {
+                            outcome, output, ..
+                        } => {
+                            body_text.push_str(
+                                &epsilon_proto::render_code_execution_result_display(
+                                    outcome,
+                                    output.as_deref(),
+                                ),
+                            );
+                        }
                         AssistantPart::ToolCall(tc) => tool_calls.push(tc.clone()),
                     }
                 }
@@ -11398,12 +11413,21 @@ fn summarize_entry_kind(kind: &EntryKind) -> (&'static str, String) {
                 .iter()
                 .find_map(|p| match p {
                     AssistantPart::Text { text, .. } if !text.trim().is_empty() => {
-                        Some(text.as_str())
+                        Some(text.clone())
                     }
+                    AssistantPart::ExecutableCode { language, code, .. } => Some(
+                        epsilon_proto::render_executable_code_display(language, code),
+                    ),
+                    AssistantPart::CodeExecutionResult {
+                        outcome, output, ..
+                    } => Some(epsilon_proto::render_code_execution_result_display(
+                        outcome,
+                        output.as_deref(),
+                    )),
                     _ => None,
                 })
-                .unwrap_or("(assistant turn)");
-            ("assistant", truncate_single_line(text, 72))
+                .unwrap_or_else(|| "(assistant turn)".to_owned());
+            ("assistant", truncate_single_line(&text, 72))
         }
         EntryKind::ToolCall(tc) => ("tool", format!("{} ({})", tc.tool, tc.id)),
         EntryKind::ToolResult(tr) => ("result", format!("{} ({})", tr.tool, tr.call_id)),

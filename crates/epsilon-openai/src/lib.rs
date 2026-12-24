@@ -25,4 +25,5 @@ pub use wire::{
     WireOutputItem, WireReasoningConfig, WireReasoningEffort, WireReasoningSummaryPart,
     WireResponseError, WireResponseUsage, WireTool, WireUsageInputDetails, WireUsageOutputDetails,
     collect_request_call_ids, derive_prompt_cache_key, response_object_to_events,
+    response_object_to_stream_items,
 };

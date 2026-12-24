@@ -423,50 +423,7 @@ impl ModelClient for WatchdogModelClient {
     }
 }
 
-/// Native model provider selected for a `ModelRequest` (`ADR 0013`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ModelProvider {
-    Gemini,
-    OpenAi,
-}
-
-impl ModelProvider {
-    /// Canonical lowercase label for diagnostics and logs.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Gemini => "gemini",
-            Self::OpenAi => "openai",
-        }
-    }
-}
-
-/// Route a model identifier to its native provider (`[D46]`, `[D51]`, ADR 0013).
-///
-/// OpenAI models:
-/// - Explicit `openai/*` prefix (ASCII case-insensitive)
-/// - `gpt-*` (e.g., `gpt-6.3-astra`, `gpt-5`, `gpt-4o`)
-/// - `o1`, `o1-*`, `o3`, `o3-*`, `o4`, `o4-*`
-/// - `chatgpt-*`
-///
-/// All other models (e.g. `gemini-4-neon`, `gemini-*`, `models/gemini-*`,
-/// `publishers/google/models/...`) route to Gemini.
-pub fn provider_for_model(model: &str) -> ModelProvider {
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.starts_with("openai/")
-        || lower.starts_with("gpt-")
-        || lower == "o1"
-        || lower.starts_with("o1-")
-        || lower == "o3"
-        || lower.starts_with("o3-")
-        || lower == "o4"
-        || lower.starts_with("o4-")
-        || lower.starts_with("chatgpt-")
-    {
-        ModelProvider::OpenAi
-    } else {
-        ModelProvider::Gemini
-    }
-}
+pub use epsilon_proto::{ModelProvider, provider_for_model};
 
 /// Normalize an OpenAI model identifier before sending to `OpenAiClient`.
 ///

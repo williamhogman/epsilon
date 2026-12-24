@@ -321,6 +321,26 @@ pub(super) fn synthesize_lossless_compaction_summary(
                         AssistantPart::ToolCall(call) => {
                             tools.push(format_tool_call_preview(call));
                         }
+                        AssistantPart::ExecutableCode { language, code, .. } => {
+                            let rendered =
+                                epsilon_proto::render_executable_code_display(language, code);
+                            if !text_buf.is_empty() {
+                                text_buf.push(' ');
+                            }
+                            text_buf.push_str(&rendered);
+                        }
+                        AssistantPart::CodeExecutionResult {
+                            outcome, output, ..
+                        } => {
+                            let rendered = epsilon_proto::render_code_execution_result_display(
+                                outcome,
+                                output.as_deref(),
+                            );
+                            if !text_buf.is_empty() {
+                                text_buf.push(' ');
+                            }
+                            text_buf.push_str(&rendered);
+                        }
                         AssistantPart::Thought { .. } => {}
                     }
                 }
