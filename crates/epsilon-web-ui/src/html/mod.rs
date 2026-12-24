@@ -25,7 +25,7 @@ use epsilon_ui_model::{
 use crate::commands::{PALETTE_MAX_ITEMS, build_palette_items, count_palette_matches};
 use crate::icons;
 use crate::iui_render;
-use crate::markdown::escape_html_attr;
+use crate::markdown::{escape_html_attr, push_escaped};
 use crate::state::WebUiState;
 use crate::transport::{ActiveModal, ConnectionStatus, ProjectTab, SwarmTab, ThemeMode, WebView};
 
@@ -547,7 +547,73 @@ fn render_nodes_modal(state: &WebUiState, out: &mut String) {
             out.push_str("</div></li>");
         }
     }
-    out.push_str("</ul></div>");
+    out.push_str("</ul>");
+
+    if let Some(ref relay) = state.mesh_relay
+        && (relay.domain.is_some()
+            || !relay.coords.is_empty()
+            || !relay.relay_tunnels.is_empty()
+            || relay.pwa_url.is_some())
+    {
+        out.push_str(
+            r#"<section class="eps-nodes-relay-section" data-section="daemon-relay-summary">"#,
+        );
+        out.push_str(r#"<div class="eps-nodes-relay-head"><h4>Blind-Relay Infrastructure</h4>"#);
+        if let Some(ref domain) = relay.domain
+            && !domain.trim().is_empty()
+        {
+            out.push_str(r#"<span class="eps-chip eps-chip-subtle">"#);
+            push_escaped(out, domain.trim());
+            out.push_str("</span>");
+        }
+        out.push_str("</div>");
+
+        if !relay.coords.is_empty() || !relay.relay_tunnels.is_empty() {
+            out.push_str(r#"<ul class="eps-relay-list">"#);
+            let entries: Vec<(&str, Option<bool>)> = if !relay.relay_tunnels.is_empty() {
+                relay
+                    .relay_tunnels
+                    .iter()
+                    .map(|t| (t.coord.as_str(), Some(t.connected)))
+                    .collect()
+            } else {
+                relay.coords.iter().map(|c| (c.as_str(), None)).collect()
+            };
+            for (idx, (coord, connected)) in entries.into_iter().enumerate() {
+                let role = if idx == 0 {
+                    "coordA · Primary"
+                } else {
+                    "coordB · Failover"
+                };
+                let (badge_cls, badge_lbl) = match connected {
+                    Some(true) => ("eps-diag-badge-ok", "Connected"),
+                    Some(false) => ("eps-diag-badge-warn", "Connecting"),
+                    None => ("eps-diag-badge-muted", "Configured"),
+                };
+                let _ = write!(
+                    out,
+                    r#"<li class="eps-relay-row"><span class="eps-relay-role">{role}</span><code class="eps-inline-code">"#
+                );
+                push_escaped(out, coord);
+                let _ = write!(
+                    out,
+                    r#"</code><span class="eps-diag-badge {badge_cls}">{badge_lbl}</span></li>"#
+                );
+            }
+            out.push_str("</ul>");
+        }
+
+        if let Some(ref pwa_url) = relay.pwa_url
+            && !pwa_url.trim().is_empty()
+        {
+            out.push_str(r#"<div class="eps-nodes-pwa-row"><span class="eps-nodes-pwa-label">Hosted PWA URL</span><code class="eps-inline-code eps-nodes-pwa-url">"#);
+            push_escaped(out, pwa_url.trim());
+            out.push_str("</code></div>");
+        }
+        out.push_str("</section>");
+    }
+
+    out.push_str("</div>");
 
     out.push_str(r#"<div class="eps-modal-foot eps-nodes-footer">"#);
     let _ = write!(
@@ -1463,5 +1529,41 @@ mod tests {
         assert!(chat_html.contains(r#"<details class="eps-modal-advanced">"#));
         assert!(chat_html.contains("Create Chat"));
         assert!(!chat_html.contains("style="));
+    }
+
+    #[test]
+    fn nodes_modal_renders_escaped_relay_infra_summary_without_inline_styles() {
+        let mut state = WebUiState::new();
+        state.active_modal = ActiveModal::Nodes;
+        state.mesh_relay = Some(epsilon_proto::MeshRelaySummary {
+            domain: Some("coord.example.com".to_owned()),
+            coords: vec![
+                "https://coord-a.example.com".to_owned(),
+                "https://coord-b.example.com".to_owned(),
+            ],
+            pwa_url: Some("https://coord-a.example.com".to_owned()),
+            relay_tunnels: vec![
+                epsilon_proto::RelayTunnelStatusSummary {
+                    coord: "https://coord-a.example.com".to_owned(),
+                    connected: true,
+                },
+                epsilon_proto::RelayTunnelStatusSummary {
+                    coord: "https://coord-b.example.com/<script>".to_owned(),
+                    connected: false,
+                },
+            ],
+        });
+
+        let html = render_region_html(&state, REGION_MODAL);
+        assert!(html.contains("Blind-Relay Infrastructure"));
+        assert!(html.contains("coord.example.com"));
+        assert!(html.contains("coordA · Primary"));
+        assert!(html.contains("coordB · Failover"));
+        assert!(html.contains("Connected"));
+        assert!(html.contains("Connecting"));
+        assert!(html.contains("Hosted PWA URL"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("style="));
     }
 }

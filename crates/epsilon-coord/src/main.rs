@@ -6,14 +6,16 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::{Parser, ValueEnum};
+use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use epsilon_coord::{
     CoordServerConfig, CoordServerHandle, DEFAULT_MAX_CONNECTIONS, DEFAULT_UI_LOOPBACK_PORT,
     HostingMode, MAX_PAIR_ATTEMPTS, MailboxLimits, OpenModeConfig, PairingLimits,
-    PrivateModeConfig, RelayConfig, SystemClock, UiServeConfig, resolve_access_token,
-    resolve_storage_path,
+    PrivateModeConfig, RelayConfig, SystemClock, UiServeConfig, WELL_KNOWN_EPSILON_VERSION,
+    WellKnownEpsilonDoc, resolve_access_token, resolve_storage_path, validate_bare_domain,
+    validate_discovered_coord_origin,
 };
 use epsilon_proto::PeerId;
+use serde_json::json;
 use tracing::info;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -29,6 +31,9 @@ enum ModeArg {
     about = "Trustless global coordinator for epsilon Personal Mesh and cross-CA multiplayer swarms"
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Socket address to bind HTTP/WebSocket listener on (supports IPv4 or `[IPv6]:port`).
     #[arg(long, default_value = "127.0.0.1:7777")]
     bind: SocketAddr,
@@ -118,10 +123,108 @@ struct Args {
     /// Blind-Relay-Only hosts.
     #[arg(long = "ui-allow-any-wss", default_value_t = false)]
     ui_allow_any_wss: bool,
+
+    /// Optional public DNS hostname advertised via static `GET /.well-known/epsilon.json`.
+    #[arg(long = "public-domain", value_name = "DOMAIN")]
+    public_domain: Option<String>,
+
+    /// Explicit `https://` coordinator origin served by `GET /.well-known/epsilon.json`
+    /// (repeatable, max 2; overrides `--public-domain` when specified).
+    #[arg(long = "well-known-coord", value_name = "ORIGIN")]
+    well_known_coords: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Offline helper printing static DNS TXT, `/.well-known/epsilon.json`, and NixOS snippets.
+    PrintDns(PrintDnsArgs),
+}
+
+#[derive(Debug, ClapArgs)]
+struct PrintDnsArgs {
+    /// Coordinator public DNS hostname (e.g. `coord.example.com`).
+    #[arg(long, value_name = "DOMAIN")]
+    domain: String,
+
+    /// Optional apex/delegating domain for `_epsilon.<apex>` TXT record (defaults to `--domain`).
+    #[arg(long, value_name = "APEX_DOMAIN")]
+    apex: Option<String>,
+
+    /// Optional secondary failover coordinator `https://` origin.
+    #[arg(long, value_name = "ORIGIN")]
+    failover: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+fn render_print_dns(args: &PrintDnsArgs) -> Result<String, Box<dyn std::error::Error>> {
+    let domain = validate_bare_domain(&args.domain)?;
+    let apex = match args.apex.as_deref() {
+        Some(raw) => validate_bare_domain(raw)?,
+        None => domain.clone(),
+    };
+    let primary_origin = format!("https://{domain}");
+    let mut coords = vec![primary_origin];
+    if let Some(ref raw_failover) = args.failover {
+        let failover = validate_discovered_coord_origin(raw_failover, false)?;
+        if !coords.contains(&failover) {
+            coords.push(failover);
+        }
+    }
+
+    let txt_tokens: Vec<String> = coords.iter().map(|c| format!("coord={c}")).collect();
+    let txt_value = format!("v=eps1 {}", txt_tokens.join(" "));
+    let dns_record = format!("_epsilon.{apex}. IN TXT \"{txt_value}\"");
+
+    let doc = WellKnownEpsilonDoc {
+        v: WELL_KNOWN_EPSILON_VERSION,
+        coords: coords.clone(),
+    };
+    let well_known_json = serde_json::to_string_pretty(&doc)?;
+
+    let nix_snippet = format!(
+        "services.epsilon-coord = {{\n  enable = true;\n  publicDomain = \"{domain}\";\n}};"
+    );
+
+    let privacy_note = "Privacy note: publishing _epsilon.<domain> TXT or /.well-known/epsilon.json makes your coordinator hostname publicly discoverable in DNS/CT logs. For personal home servers, skip public apex discovery or run Private mode (--mode private) with bearer token / CA allowlists.";
+
+    if args.json {
+        let out = json!({
+            "domain": domain,
+            "apex": apex,
+            "coords": coords,
+            "dns_txt_fqdn": format!("_epsilon.{apex}"),
+            "dns_txt_value": txt_value,
+            "dns_record": dns_record,
+            "well_known_path": "/.well-known/epsilon.json",
+            "well_known_json": doc,
+            "nixos_snippet": nix_snippet,
+            "privacy_note": privacy_note,
+        });
+        return Ok(serde_json::to_string_pretty(&out)?);
+    }
+
+    Ok(format!(
+        "# 1. Static DNS TXT record (add to your DNS zone for {apex})\n\
+         {dns_record}\n\n\
+         # 2. Static /.well-known/epsilon.json (serve at https://{apex}/.well-known/epsilon.json)\n\
+         {well_known_json}\n\n\
+         # 3. NixOS services.epsilon-coord snippet\n\
+         {nix_snippet}\n\n\
+         # {privacy_note}"
+    ))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    if let Some(Command::PrintDns(print_args)) = args.command {
+        println!("{}", render_print_dns(&print_args)?);
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -129,7 +232,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let args = Args::parse();
     let access_token = resolve_access_token(args.access_token, args.access_token_file.as_deref())?;
     let storage_path = resolve_storage_path(args.storage_path, args.state_dir)?;
     let pin_ttl_ms = args.pin_ttl_seconds.saturating_mul(1_000);
@@ -184,6 +286,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             allow_relays: args.ui_allow_relays,
             allow_any_wss: args.ui_allow_any_wss,
         },
+        public_domain: args.public_domain,
+        well_known_coords: args.well_known_coords,
         ..CoordServerConfig::default()
     };
 

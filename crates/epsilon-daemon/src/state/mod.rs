@@ -543,6 +543,7 @@ pub struct DaemonState {
     remote_gateway_snapshots: AsyncMutex<BTreeMap<PeerId, GatewayNodeSnapshot>>,
     rendezvous_lock: AsyncMutex<()>,
     rendezvous_service: StdMutex<crate::rendezvous_service::RendezvousServiceController>,
+    relay_tunnels: AsyncMutex<crate::mesh_infra::RelayTunnelLifecycle>,
     pairing_service: Arc<crate::pairing_service::PairingServiceController>,
     legacy_shim_counters: LegacyShimCounters,
     /// Server-side `SHA-256(token) -> CallerIdentity` registry (`#7 §3.2`, `F2-C4`).
@@ -924,6 +925,7 @@ impl DaemonState {
             rendezvous_service: StdMutex::new(
                 crate::rendezvous_service::RendezvousServiceController::default(),
             ),
+            relay_tunnels: AsyncMutex::new(crate::mesh_infra::RelayTunnelLifecycle::default()),
             pairing_service: Arc::new(crate::pairing_service::PairingServiceController::new()),
             legacy_shim_counters: LegacyShimCounters::new(),
             caller_tokens: StdMutex::new(BTreeMap::new()),
@@ -2003,6 +2005,12 @@ impl DaemonState {
 
     pub(crate) fn iroh_endpoint_tasks_slot(&self) -> &StdMutex<Vec<JoinHandle<()>>> {
         &self.iroh_endpoint_tasks
+    }
+
+    pub(crate) fn relay_tunnels_slot(
+        &self,
+    ) -> &AsyncMutex<crate::mesh_infra::RelayTunnelLifecycle> {
+        &self.relay_tunnels
     }
 
     /// Abort and await the `/epsilon/rpc/1` + `/epsilon/pair/1` stream acceptors and Layer A/C endpoint refresh tasks.
@@ -3885,6 +3893,9 @@ impl DaemonState {
                 | DaemonRpcMethod::MeshPairConfirm
                 | DaemonRpcMethod::MeshPairCancel
                 | DaemonRpcMethod::MeshPairJoin
+                | DaemonRpcMethod::MeshRelayGet
+                | DaemonRpcMethod::MeshRelaySet
+                | DaemonRpcMethod::MeshRelayClear
                 | DaemonRpcMethod::MeshList
                 | DaemonRpcMethod::MeshRevoke
                 | DaemonRpcMethod::MeshCaExport
@@ -4167,6 +4178,9 @@ impl DaemonState {
             "mesh.pair.confirm" => Box::pin(self.rpc_mesh_pair_confirm(params)).await,
             "mesh.pair.cancel" => self.rpc_mesh_pair_cancel(params).await,
             "mesh.pair.join" => Box::pin(self.rpc_mesh_pair_join(params)).await,
+            "mesh.relay.get" => self.rpc_mesh_relay_get(params).await,
+            "mesh.relay.set" => Box::pin(self.rpc_mesh_relay_set(params)).await,
+            "mesh.relay.clear" => Box::pin(self.rpc_mesh_relay_clear(params)).await,
             "mesh.list" => self.rpc_mesh_list(params).await,
             "mesh.revoke" => self.rpc_mesh_revoke(params).await,
             "mesh.ca.export" => self.rpc_mesh_ca_export(params).await,
@@ -4256,6 +4270,7 @@ impl DaemonState {
         for pool in pools {
             pool.shutdown().await;
         }
+        self.shutdown_relay_tunnels().await;
         self.shutdown_rendezvous_service().await;
         self.shutdown_iroh_inbound_supervisor().await;
         self.shutdown_sync_supervisors().await;

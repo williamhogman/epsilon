@@ -311,11 +311,13 @@ async fn origin_a_ui_over_blind_relay_coord_a_with_zero_plaintext_fails_over_to_
     let mut tunnel_a = RelayTunnelHandle::spawn(
         Arc::clone(&state),
         RelayTunnelConfig::new(coord_a.ws_url(&format!("/v1/relay/daemon/{daemon_slot}/ws")))
+            .with_allow_loopback(true)
             .with_auth_frame(RelayAuthFrame::with_token(token_a)),
     );
     let mut tunnel_b = RelayTunnelHandle::spawn(
         Arc::clone(&state),
         RelayTunnelConfig::new(coord_b.ws_url(&format!("/v1/relay/daemon/{daemon_slot}/ws")))
+            .with_allow_loopback(true)
             .with_auth_frame(RelayAuthFrame::with_token(token_b)),
     );
     assert!(
@@ -371,10 +373,11 @@ async fn origin_a_ui_over_blind_relay_coord_a_with_zero_plaintext_fails_over_to_
     };
 
     // 4. Phase A: Origin A client connects through `coordA` blind relay and runs Noise_IK RPCs!
-    let relay_client_a = RelayClient::connect(
+    let relay_client_a = RelayClient::connect_with_policy(
         &coord_a_client_ws,
         Some(RelayAuthFrame::with_token(token_a)),
         &[],
+        true,
     )
     .await
     .expect("client connect coordA");
@@ -419,10 +422,11 @@ async fn origin_a_ui_over_blind_relay_coord_a_with_zero_plaintext_fails_over_to_
     relay_client_a.close().await;
 
     // Fail over to `coordB` (index 1 in `[coordA, coordB]`):
-    let relay_client_b = RelayClient::connect(
+    let relay_client_b = RelayClient::connect_with_policy(
         &coord_b_client_ws,
         Some(RelayAuthFrame::with_token(token_b)),
         &[],
+        true,
     )
     .await
     .expect("failover client connect coordB");

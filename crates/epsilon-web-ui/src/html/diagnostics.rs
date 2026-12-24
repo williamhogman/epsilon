@@ -126,6 +126,72 @@ fn render_trust_mode_card(state: &WebUiState, out: &mut String) {
     }
     out.push_str("</dl>");
 
+    // Daemon configured blind-relay coordinator infrastructure summary.
+    if let Some(ref relay) = state.mesh_relay
+        && (relay.domain.is_some()
+            || !relay.coords.is_empty()
+            || !relay.relay_tunnels.is_empty()
+            || relay.pwa_url.is_some())
+    {
+        out.push_str(r#"<div class="eps-diag-relay-section" data-section="diag-daemon-relay">"#);
+        out.push_str(r#"<div class="eps-diag-subhead">Daemon Blind-Relay Infrastructure</div>"#);
+        out.push_str(r#"<dl class="eps-diag-kv">"#);
+        if let Some(ref domain) = relay.domain
+            && !domain.trim().is_empty()
+        {
+            out.push_str(
+                r#"<div class="eps-diag-kv-row"><dt>Domain</dt><dd class="eps-diag-mono">"#,
+            );
+            push_escaped(out, domain.trim());
+            out.push_str("</dd></div>");
+        }
+        if let Some(ref pwa_url) = relay.pwa_url
+            && !pwa_url.trim().is_empty()
+        {
+            out.push_str(
+                r#"<div class="eps-diag-kv-row"><dt>Hosted PWA URL</dt><dd class="eps-diag-mono">"#,
+            );
+            push_escaped(out, pwa_url.trim());
+            out.push_str("</dd></div>");
+        }
+        out.push_str("</dl>");
+        if !relay.relay_tunnels.is_empty() || !relay.coords.is_empty() {
+            out.push_str(r#"<ul class="eps-relay-list">"#);
+            let entries: Vec<(&str, Option<bool>)> = if !relay.relay_tunnels.is_empty() {
+                relay
+                    .relay_tunnels
+                    .iter()
+                    .map(|t| (t.coord.as_str(), Some(t.connected)))
+                    .collect()
+            } else {
+                relay.coords.iter().map(|c| (c.as_str(), None)).collect()
+            };
+            for (idx, (coord, connected)) in entries.into_iter().enumerate() {
+                let role = if idx == 0 {
+                    "Primary (coordA)"
+                } else {
+                    "Failover (coordB)"
+                };
+                let state_lbl = match connected {
+                    Some(true) => "Connected",
+                    Some(false) => "Connecting",
+                    None => "Configured",
+                };
+                let _ = write!(
+                    out,
+                    r#"<li class="eps-relay-row"><span class="eps-relay-role">{role}</span><code class="eps-diag-mono eps-relay-url">"#
+                );
+                push_escaped(out, coord);
+                let _ = write!(
+                    out,
+                    r#"</code><span class="eps-relay-active">{state_lbl}</span></li>"#
+                );
+            }
+            out.push_str("</ul>");
+        }
+        out.push_str("</div>");
+    }
+
     // Ordered [coordA, coordB] blind relay failover telemetry.
     if !state.relay_failover.relays.is_empty() {
         out.push_str(r#"<div class="eps-diag-relay-section">"#);

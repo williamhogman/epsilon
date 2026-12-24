@@ -1183,6 +1183,7 @@ fn project_first_sidebar_and_org_tree_four_surface_parity_and_double_run_determi
             ],
             budgets: vec![],
             pending_approvals_count: 0,
+            relay: None,
         };
 
         let _ = model.apply_wire(UiWireInput::ServerFrame {

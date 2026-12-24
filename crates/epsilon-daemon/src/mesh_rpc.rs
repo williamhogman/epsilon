@@ -64,25 +64,117 @@ pub fn derive_daemon_relay_slot_id(
     epsilon_crypto::sha256_hex(&preimage)
 }
 
-/// Derive a daemon-only 64-hex blind-relay slot ownership proof (`slot_claim_token`) via
-/// RFC 5869 `HKDF-SHA256(salt = slot_id, ikm = tunnel_x25519_secret, info = "eps-relay-slot-claim-v1")`.
+/// Canonicalize a relay/coordinator URL into an origin string `<scheme>://<host>[:<port>]`
+/// used for origin-binding daemon relay slot claim tokens (`PR-08`, ADR 0027).
 ///
-/// The relay only hashes this opaque token (`SHA-256`) to authenticate slot ownership/reconnects
-/// and remains 100% blind to `PeerId` and `tunnel_x25519_pubkey`.
+/// - Permits schemes `https`, `wss`, `http`, `ws` ONLY, normalizing `wss` -> `https` and
+///   `ws` -> `http` so `https://coord.example` and `wss://coord.example:443/v1/relay/daemon/<slot>/ws`
+///   produce the exact same canonical origin `https://coord.example`.
+/// - Rejects userinfo (`username`/`password`), missing host, or invalid/zero port.
+/// - Lowercases ASCII hostnames, brackets IPv6 literals, omits default ports (`443` for `https`,
+///   `80` for `http`), preserves explicit non-default ports, and strips path/query/fragment.
+pub fn canonicalize_relay_claim_origin(raw_url: &str) -> CoreResult<String> {
+    if raw_url.is_empty()
+        || raw_url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(CoreError::InvalidState(format!(
+            "relay origin URL '{raw_url}' is empty or contains whitespace/control characters"
+        )));
+    }
+    let parsed = url::Url::parse(raw_url).map_err(|e| {
+        CoreError::InvalidState(format!("invalid relay origin URL '{raw_url}': {e}"))
+    })?;
+    let scheme = match parsed.scheme() {
+        "https" | "wss" => "https",
+        "http" | "ws" => "http",
+        other => {
+            return Err(CoreError::InvalidState(format!(
+                "relay origin URL '{raw_url}' uses disallowed scheme '{other}'"
+            )));
+        }
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::InvalidState(format!(
+            "relay origin URL '{raw_url}' must not include userinfo"
+        )));
+    }
+    let host = match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            if domain.is_empty()
+                || domain.starts_with('.')
+                || domain.contains("..")
+                || domain.ends_with("..")
+            {
+                return Err(CoreError::InvalidState(format!(
+                    "relay origin URL '{raw_url}' has invalid domain host '{domain}'"
+                )));
+            }
+            let normalized = domain.strip_suffix('.').unwrap_or(domain);
+            if normalized.is_empty() {
+                return Err(CoreError::InvalidState(format!(
+                    "relay origin URL '{raw_url}' has empty domain host"
+                )));
+            }
+            normalized.to_ascii_lowercase()
+        }
+        Some(url::Host::Ipv4(v4)) => v4.to_string(),
+        Some(url::Host::Ipv6(v6)) => format!("[{v6}]"),
+        None => {
+            return Err(CoreError::InvalidState(format!(
+                "relay origin URL '{raw_url}' is missing host"
+            )));
+        }
+    };
+    let port = match parsed.port() {
+        Some(0) => {
+            return Err(CoreError::InvalidState(format!(
+                "relay origin URL '{raw_url}' has invalid port 0"
+            )));
+        }
+        Some(443) if scheme == "https" => None,
+        Some(80) if scheme == "http" => None,
+        other => other,
+    };
+    Ok(match port {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+/// Derive a daemon-only, origin-bound 64-hex blind-relay slot ownership proof (`slot_claim_token`)
+/// via RFC 5869 `HKDF-SHA256`:
+/// - `salt = slot_id.as_bytes()`
+/// - `ikm  = tunnel_x25519_key.secret_bytes()`
+/// - `info = b"eps-relay-slot-claim-v2\0" || canonical_origin.as_bytes()`
+///
+/// Origin-binding prevents a compromised or rogue coordinator from replaying a harvested claim
+/// token to evict or hijack the daemon's slot on an honest coordinator.
 pub fn derive_daemon_relay_claim_token(
     tunnel_x25519_key: &epsilon_crypto::X25519KeyPair,
     slot_id: &str,
-) -> epsilon_crypto::Zeroizing<String> {
+    relay_origin: &str,
+) -> CoreResult<epsilon_crypto::Zeroizing<String>> {
+    if slot_id.is_empty() {
+        return Err(CoreError::InvalidState(
+            "relay slot_id must not be empty".to_owned(),
+        ));
+    }
+    let canonical_origin = canonicalize_relay_claim_origin(relay_origin)?;
+    let mut info = Vec::with_capacity(24 + canonical_origin.len());
+    info.extend_from_slice(b"eps-relay-slot-claim-v2\0");
+    info.extend_from_slice(canonical_origin.as_bytes());
     let raw = epsilon_crypto::Zeroizing::new(
         epsilon_crypto::hkdf_sha256(
             slot_id.as_bytes(),
             tunnel_x25519_key.secret_bytes(),
-            b"eps-relay-slot-claim-v1",
+            &info,
             32,
         )
         .expect("32-byte HKDF-SHA256 output is always valid"),
     );
-    epsilon_crypto::Zeroizing::new(hex::encode(&*raw))
+    Ok(epsilon_crypto::Zeroizing::new(hex::encode(&*raw)))
 }
 
 /// Maximum permitted validity window for any issued Personal Mesh node certificate (5 years).
@@ -624,6 +716,8 @@ impl DaemonState {
             .len()
             .max(peer_store.revoked_cert_ids().len());
         let node_cert_json = serde_json::to_value(&node_cert).map_err(map_serde_err)?;
+        let relay_summary = self.relay_summary().await;
+        let relay_summary_json = serde_json::to_value(&relay_summary).map_err(map_serde_err)?;
 
         Ok(json!({
             "peer_id": peer_id,
@@ -637,6 +731,7 @@ impl DaemonState {
             "iroh_listening": iroh_listening,
             "iroh_relay_mode": self.config().iroh_relay_config.mode_str(),
             "relay_url": relay_url,
+            "relay": relay_summary_json,
             "bound_addrs": bound_addrs,
             "peer_count": peer_count,
             "revoked_count": revoked_count,
@@ -1536,6 +1631,48 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
         Ok(epsilon_crypto::X25519KeyPair::from_secret_bytes(*secret))
+    }
+
+    /// Strictly read-only loader for `<home>/mesh/tunnel_x25519.key`.
+    ///
+    /// Returns `Ok(None)` when the key file does not exist yet without creating directories or
+    /// writing any files (preserving read-only purity for `mesh.relay.get` and `epsilon doctor`).
+    pub async fn load_existing_tunnel_x25519_key(
+        &self,
+    ) -> Result<Option<epsilon_crypto::X25519KeyPair>, RpcError> {
+        let key_path = self.mesh_tunnel_x25519_key_path();
+        let key_path_str = key_path.to_str().ok_or_else(|| {
+            map_core_err(CoreError::InvalidState(
+                "tunnel_x25519.key path is not valid UTF-8".to_owned(),
+            ))
+        })?;
+        if !self.fs().exists(key_path_str).await.map_err(map_core_err)? {
+            return Ok(None);
+        }
+        let raw = epsilon_crypto::Zeroizing::new(
+            self.fs()
+                .read_to_string(key_path_str)
+                .await
+                .map_err(map_core_err)?,
+        );
+        let trimmed = raw.trim();
+        let decoded = epsilon_crypto::Zeroizing::new(hex::decode(trimmed).map_err(|err| {
+            map_core_err(CoreError::InvalidState(format!(
+                "corrupt tunnel_x25519.key (invalid hex): {err}"
+            )))
+        })?);
+        if decoded.len() != epsilon_crypto::X25519_KEY_LEN {
+            return Err(map_core_err(CoreError::InvalidState(format!(
+                "corrupt tunnel_x25519.key (expected {} bytes, got {})",
+                epsilon_crypto::X25519_KEY_LEN,
+                decoded.len()
+            ))));
+        }
+        let mut secret = epsilon_crypto::Zeroizing::new([0u8; epsilon_crypto::X25519_KEY_LEN]);
+        secret.copy_from_slice(&decoded);
+        Ok(Some(epsilon_crypto::X25519KeyPair::from_secret_bytes(
+            *secret,
+        )))
     }
 
     pub(crate) async fn ensure_live_iroh_transport(

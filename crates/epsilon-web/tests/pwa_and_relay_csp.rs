@@ -176,3 +176,74 @@ async fn invalid_allow_relay_origin_fails_web_server_bind_closed() {
         );
     }
 }
+
+#[test]
+fn app_js_scrubs_pair_fragment_synchronously_preserves_csp_and_never_persists_pin() {
+    let app_js = include_str!("../assets/app.js");
+
+    // 1. `#pair=` scrub MUST happen synchronously via `history.replaceState` BEFORE
+    //    `initialBootHash` and BEFORE `async function boot()`.
+    let pair_idx = app_js
+        .find(r##"rawBootHash.startsWith("#pair=")"##)
+        .expect("app.js must parse #pair= at boot");
+    let replace_idx = app_js[pair_idx..]
+        .find("window.history.replaceState")
+        .map(|off| pair_idx + off)
+        .expect("app.js must immediately scrub #pair= via history.replaceState");
+    let initial_hash_idx = app_js
+        .find("let initialBootHash = window.location.hash")
+        .expect("initialBootHash present");
+    let boot_fn_idx = app_js
+        .find("async function boot()")
+        .expect("boot() present");
+    assert!(
+        pair_idx < replace_idx && replace_idx < initial_hash_idx && initial_hash_idx < boot_fn_idx,
+        "#pair= scrub MUST run synchronously before initialBootHash and boot()"
+    );
+
+    // 2. Rejects trust-override keys in `#pair=` JSON payload fail-closed.
+    for forbidden in [
+        "mesh_ca_public_key_hex",
+        "release_pubkey_hex",
+        "bound_origin",
+        "rp_id",
+        "slot_claim_token",
+    ] {
+        assert!(
+            app_js.contains(forbidden),
+            "app.js #pair= parser must explicitly guard against '{forbidden}'"
+        );
+    }
+
+    // 3. Hard Browser CSP invariant: ZERO `/.well-known` cross-origin fetches in app.js!
+    assert!(
+        !app_js.contains(".well-known"),
+        "Hosted PWA app.js MUST NEVER fetch /.well-known (connect-src 'self' invariant)"
+    );
+
+    // 4. MUST-5: `bootPairInvite` / `ephemeralBootInvite` NEVER passed to localStorage or sessionStorage!
+    assert!(
+        !app_js.contains("localStorage.setItem(\"bootPair")
+            && !app_js.contains("sessionStorage.setItem")
+            && !app_js.contains("JSON.stringify(bootPairInvite")
+            && !app_js.contains("JSON.stringify(ephemeralBootInvite"),
+        "app.js MUST NEVER persist #pair= payload or PIN in Web Storage"
+    );
+
+    // 5. MUST-FIX #3: Browser SPAKE2 pairing client is wired end-to-end to live transport,
+    //    displays SAS, verifies host X25519 key binding, and persists issued peer bundle!
+    for required_symbol in [
+        "runBrowserWebPairHandshake",
+        "wasm.spake2_begin_web_pair",
+        "wasm.spake2_finish_web_pair",
+        "step1.sas_display",
+        "host_x25519_pubkey_hex",
+        "persistPairedPeerBundle",
+        "E2EE_PEERS_STORAGE_KEY",
+    ] {
+        assert!(
+            app_js.contains(required_symbol),
+            "app.js must wire live SPAKE2 web pairing symbol '{required_symbol}'"
+        );
+    }
+}

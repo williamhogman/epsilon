@@ -5392,6 +5392,7 @@ mod tests {
             ],
             budgets: vec![],
             pending_approvals_count: 0,
+            relay: None,
         };
 
         let _ = model.apply_wire(UiWireInput::ServerFrame {

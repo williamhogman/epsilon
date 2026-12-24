@@ -3143,6 +3143,7 @@ fn mesh_node_pills_status_bar_counts_and_cross_node_budget_render() {
             ],
         }],
         pending_approvals_count: 2,
+        relay: None,
     };
     state.apply_gateway_snapshot(gateway);
 
@@ -3520,6 +3521,7 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
         }],
         budgets: vec![],
         pending_approvals_count: 0,
+        relay: None,
     });
     // Inject logical clock `now_ms = 50_000` (distinct from stale `snapshot.generated_at_ms = 1_000`)
     // to verify Bug #8 snooze fix uses `ui_model`'s logical clock rather than stale snapshot timestamps.
@@ -4245,6 +4247,7 @@ async fn writable_peer_enforcement_fails_closed_for_ephemeral_offline_revoked_an
         ],
         budgets: vec![],
         pending_approvals_count: 0,
+        relay: None,
     });
 
     assert!(!state.is_peer_writable(&PeerId::from("peer-ephemeral")));
@@ -4366,6 +4369,7 @@ fn unified_active_agents_count_deduplicates_across_rosters_and_solo_sessions_bug
         }],
         budgets: vec![],
         pending_approvals_count: 0,
+        relay: None,
     });
 
     // Add 1 active solo session + 1 idle solo session.

@@ -2339,6 +2339,7 @@ fn status_report_formats_canonical_inbox_projection_and_local_remote_flywheel() 
         ],
         budgets: vec![],
         pending_approvals_count: 1,
+        relay: None,
     };
     let proj = InboxProjectionSnapshot::from_items(
         vec![

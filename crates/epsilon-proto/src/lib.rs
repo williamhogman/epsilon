@@ -97,10 +97,11 @@ pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTra
 pub use mesh::{
     CosSummary, CrossNodeBudgetSummary, DaemonRpcMethod, GatewayNodeSnapshot, MAX_NODE_LABEL_LEN,
     MESH_INVITE_TOKEN_VERSION, MeshErrorKind, MeshGatewaySnapshot, MeshInviteToken,
-    NodeCapabilities, NodeCertClaims, NodeHealthState, NodeTrustTier, PeerRecord,
-    ProjectSpendReport, ReadOnlyProxyMethod, RpcAccessClass, RpcProxyRequest, RpcProxyResponse,
-    RpcProxyWireFrame, SignedNodeCert, SignedPeerEndpointRecord, StreamScope, TransportPath,
-    TunnelOpenResponse, WebAuthnApprovalAssertion, WebAuthnCredentialRecord,
+    MeshRelaySummary, NodeCapabilities, NodeCertClaims, NodeHealthState, NodeTrustTier, PeerRecord,
+    ProjectSpendReport, ReadOnlyProxyMethod, RelayTunnelStatusSummary, RpcAccessClass,
+    RpcProxyRequest, RpcProxyResponse, RpcProxyWireFrame, SignedNodeCert, SignedPeerEndpointRecord,
+    StreamScope, TransportPath, TunnelOpenResponse, WebAuthnApprovalAssertion,
+    WebAuthnCredentialRecord,
 };
 pub use model::{
     ModelConfig, ModelProvider, PromptMode, ProviderErrorMeta, StreamWatchdogPhase, ThinkingLevel,

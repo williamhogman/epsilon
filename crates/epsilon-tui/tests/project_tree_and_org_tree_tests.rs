@@ -292,6 +292,7 @@ fn build_rich_multi_project_state() -> AppState {
         ],
         budgets: Vec::<CrossNodeBudgetSummary>::new(),
         pending_approvals_count: 1,
+        relay: None,
     });
 
     // 4. Hydrate Chief of Staff (User Agent) + Direct project session under `epsilon`.

@@ -19,6 +19,7 @@ pub mod loopback_ws;
 pub mod mesh_authz;
 pub mod mesh_dispatch;
 pub mod mesh_gateway;
+pub mod mesh_infra;
 pub mod mesh_rpc;
 pub mod mesh_sync;
 pub mod noise_tunnel;
@@ -68,9 +69,14 @@ pub use mesh_dispatch::DEFAULT_REMOTE_KILL_ACK_TIMEOUT_MS;
 pub use mesh_gateway::{
     DEFAULT_GATEWAY_SNAPSHOT_TIMEOUT_MS, DEFAULT_RPC_PROXY_TIMEOUT_MS, MAX_RPC_PROXY_TIMEOUT_MS,
 };
+pub use mesh_infra::{
+    MAX_MESH_INFRA_JSON_BYTES, MESH_INFRA_FILENAME, MESH_INFRA_VERSION, MeshInfraConfig,
+    coord_origin_to_daemon_ws_url, load_mesh_infra_config, mesh_infra_path,
+    remove_mesh_infra_config, save_mesh_infra_config,
+};
 pub use mesh_rpc::{
     DEFAULT_ROOT_NODE_CERT_TTL_MS, EncryptedCaRecovery, MAX_NODE_CERT_TTL_MS,
-    derive_daemon_relay_claim_token, derive_daemon_relay_slot_id,
+    canonicalize_relay_claim_origin, derive_daemon_relay_claim_token, derive_daemon_relay_slot_id,
 };
 pub use mesh_sync::{
     DEFAULT_SYNC_POLL_INTERVAL_MS, MAX_SYNC_POLL_INTERVAL_MS, MIN_SYNC_POLL_INTERVAL_MS,
@@ -93,7 +99,8 @@ pub use provider::{
 };
 pub use relay_tunnel::{
     RelayClient, RelayTunnelConfig, RelayTunnelHandle, RelayVirtualStream,
-    build_rustls_client_config, connect_ws_with_rustls,
+    build_rustls_client_config, connect_ws_with_rustls, connect_ws_with_rustls_with_policy,
+    connect_ws_with_rustls_with_policy_and_timeout,
 };
 pub use rendezvous_service::{
     DEFAULT_CONTACT_CARD_TTL_MS, DEFAULT_CONTACT_KEEPALIVE_INTERVAL_MS,

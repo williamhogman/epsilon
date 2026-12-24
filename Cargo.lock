@@ -1069,9 +1069,11 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "n0-dns-resolver",
  "rand 0.9.5",
  "rand_chacha",
  "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1083,6 +1085,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "webpki-roots",
  "zeroize",
 ]
 
@@ -1298,8 +1301,11 @@ dependencies = [
 name = "epsilon-web"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
+ "epsilon-crypto",
  "epsilon-proto",
+ "epsilon-web-ui",
  "futures",
  "http",
  "http-body-util",

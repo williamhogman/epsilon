@@ -9,7 +9,9 @@ pub mod auth;
 pub mod client;
 pub mod config;
 pub mod directory;
+pub mod discovery;
 pub mod error;
+pub mod http_hardening;
 pub mod mailbox;
 pub mod multiplayer;
 pub mod pairing;
@@ -41,7 +43,19 @@ pub use directory::{
     DirectoryEpochTracker, DirectoryStore, NodeAnnouncement, blinded_directory_key,
     canonical_announcement_bytes, validate_blinded_key,
 };
+pub use discovery::{
+    DiscoveredCoord, DiscoveryConfig, DiscoveryResult, DiscoverySource, MAX_DISCOVERED_COORDS,
+    N0DnsTxtLookup, TxtLookup, WELL_KNOWN_EPSILON_PATH, WELL_KNOWN_EPSILON_VERSION,
+    WellKnownEpsilonDoc, discover_domain, parse_epsilon_txt_records, parse_well_known_epsilon_json,
+    validate_bare_domain, validate_discovered_coord_origin,
+};
 pub use error::{CoordError, CoordResult};
+pub use http_hardening::{
+    COORD_DEFAULT_TIMEOUT, COORD_JSON_MAX_BODY_BYTES, DISCOVERY_MAX_BODY_BYTES, DISCOVERY_TIMEOUT,
+    DnsLookupFn, SafeDnsResolver, build_hardened_http_client, connect_hardened_ws_tcp,
+    is_explicit_loopback_literal_url, is_forbidden_ssrf_ip, read_bounded_response_body,
+    validate_http_target_url, validate_ws_target_url,
+};
 pub use mailbox::{
     HeadChainVerifier, MailboxEnvelopePayload, MailboxHeadsResponse, MailboxPayloadKind,
     MailboxPollResponse, MailboxPushResponse, MailboxStore, SealedMailboxEnvelope,

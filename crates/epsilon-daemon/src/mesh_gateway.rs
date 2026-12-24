@@ -653,11 +653,13 @@ impl DaemonState {
             &remote_reports,
         );
 
+        let relay = self.relay_summary().await;
         let snapshot = MeshGatewaySnapshot {
             local_peer_id,
             nodes,
             budgets,
             pending_approvals_count,
+            relay,
         };
         serde_json::to_value(snapshot).map_err(map_serde_err)
     }

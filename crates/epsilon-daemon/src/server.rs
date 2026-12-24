@@ -237,6 +237,8 @@ impl DaemonServer {
             }
         }
 
+        state.start_configured_relay_tunnels().await;
+
         Ok(Self {
             config,
             listener,

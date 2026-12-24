@@ -77,6 +77,28 @@ let
     && !(builtins.hasContext origin)
     && builtins.match "^(https|wss)://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+])(:[0-9]{1,5})?$" origin != null;
 
+  # Strict bare ASCII DNS hostname for --public-domain (no scheme, port, path, quotes, semicolons, whitespace, or control chars; max 253 chars).
+  isValidPublicDomain = domain:
+    let
+      labels = lib.splitString "." domain;
+      isLabel = l:
+        let
+          len = builtins.stringLength l;
+        in
+        len >= 1
+        && len <= 63
+        && builtins.match "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$" l != null;
+      tld = if labels != [ ] then lib.last labels else "";
+    in
+    builtins.isString domain
+    && !(builtins.hasContext domain)
+    && builtins.stringLength domain >= 3
+    && builtins.stringLength domain <= 253
+    && builtins.match ".*[[:space:][:cntrl:]\"'\\\\;/:%?#@].*" domain == null
+    && builtins.length labels >= 2
+    && builtins.all isLabel labels
+    && builtins.match ".*[A-Za-z].*" tld != null;
+
   # Canonical single-line absolute directory path for --serve-ui (read-only; may live in /nix/store or /srv).
   isSafeUiDirPath = p:
     let
@@ -159,6 +181,7 @@ let
     ]
     ++ lib.optionals cfg.trustForwardedFor [ "--trust-forwarded-for" ]
     ++ lib.optionals (cfg.relayUrl != null) [ "--relay-url" cfg.relayUrl ]
+    ++ lib.optionals (cfg.publicDomain != null) [ "--public-domain" cfg.publicDomain ]
     ++ lib.concatMap (node: [ "--allow-node" node ]) cfg.allowNodes
     ++ lib.concatMap (ca: [ "--allow-ca" ca ]) cfg.allowCas
     ++ lib.optionals cfg.serveUi.enable (
@@ -269,6 +292,12 @@ in
       description = "Optional `http://` or `https://` `iroh-relay` URL advertised via `/v1/info`.";
     };
 
+    publicDomain = lib.mkOption {
+      type = lib.types.nullOr lib.types.nonEmptyStr;
+      default = null;
+      description = "Optional bare public DNS hostname (e.g. `coord.example.com`) served at `GET /.well-known/epsilon.json` (`--public-domain`).";
+    };
+
     maxConnections = lib.mkOption {
       type = lib.types.ints.positive;
       default = 256;
@@ -332,6 +361,10 @@ in
       {
         assertion = cfg.relayUrl == null || isValidRelayUrl cfg.relayUrl;
         message = "services.epsilon-coord.relayUrl must be a valid single-line http(s):// URL.";
+      }
+      {
+        assertion = cfg.publicDomain == null || isValidPublicDomain cfg.publicDomain;
+        message = "services.epsilon-coord.publicDomain must be a valid bare ASCII DNS hostname (max 253 chars, no scheme, port, path, whitespace, quotes, semicolons, or control characters).";
       }
       {
         assertion = builtins.all isSafeToken cfg.allowNodes;
