@@ -1,0 +1,6 @@
+id = "visual-tui-budget-activity-no-clip"
+suite = "visual"
+category = "tui-layout"
+cost = "zero-cost"
+scenario = "tui-budget-activity-no-clip"
+description = "Ratatui TestBackend (80x24 & 120x30) renders model, thinking, token usage, and activity without clipping"

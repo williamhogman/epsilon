@@ -1,0 +1,6 @@
+id = "visual-tui-wide-char-caret"
+suite = "visual"
+category = "tui-layout"
+cost = "zero-cost"
+scenario = "tui-wide-char-caret"
+description = "Ratatui TestBackend (80x24 & 120x30) places prompt caret at true Unicode display width for wide chars"

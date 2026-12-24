@@ -1,0 +1,6 @@
+id = "visual-webui-strict-csp-no-inline-style"
+suite = "visual"
+category = "webui-security"
+cost = "zero-cost"
+scenario = "webui-strict-csp-no-inline-style"
+description = "live WebServer enforces strict CSP (style-src 'self', no unsafe-inline) and WebUI emits zero inline style="

@@ -1,0 +1,6 @@
+id = "contract-http-503-retry-and-persistent-no-repost"
+suite = "contract"
+category = "retry-discipline"
+cost = "zero-cost"
+scenario = "http-503-retry-and-persistent-no-repost"
+description = "transient 503 retries normal turns while Persistent background creation never blindly reposts"

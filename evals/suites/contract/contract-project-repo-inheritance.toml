@@ -1,0 +1,6 @@
+id = "contract-project-repo-inheritance"
+suite = "contract"
+category = "project-boundaries"
+cost = "zero-cost"
+scenario = "project-repo-inheritance"
+description = "swarm create --project inherits canonical registered repository path regardless of caller cwd"

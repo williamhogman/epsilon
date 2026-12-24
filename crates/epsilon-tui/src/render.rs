@@ -1068,7 +1068,7 @@ fn render_swarm_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             Span::raw(state.swarm_overlay.board_composer.text().to_owned()),
         ]);
         frame.render_widget(Paragraph::new(line), compose_area);
-        let (_, col) = state.swarm_overlay.board_composer.cursor_row_col();
+        let col = Line::from(state.swarm_overlay.board_composer.cursor_line_prefix()).width();
         let cx = compose_area
             .x
             .saturating_add(7)

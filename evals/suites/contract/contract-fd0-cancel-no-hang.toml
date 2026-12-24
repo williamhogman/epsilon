@@ -1,0 +1,6 @@
+id = "contract-fd0-cancel-no-hang"
+suite = "contract"
+category = "process-hygiene"
+cost = "zero-cost"
+scenario = "fd0-cancel-no-hang"
+description = "bash tool delivers immediate EOF on fd 0 so stdin-reading commands never hang"

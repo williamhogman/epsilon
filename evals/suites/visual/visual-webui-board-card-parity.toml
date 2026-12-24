@@ -1,0 +1,6 @@
+id = "visual-webui-board-card-parity"
+suite = "visual"
+category = "webui-cards"
+cost = "zero-cost"
+scenario = "webui-board-card-parity"
+description = "WebUI Board Card rendering preserves Question/Review titles, choices, verdicts, and author provenance"

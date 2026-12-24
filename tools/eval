@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Self-contained runnable Harness Eval entrypoint for epsilon.
+#
+# Usage:
+#   ./tools/eval list [--suite <contract|visual|trajectory>] [--json]
+#   ./tools/eval run [<case-id>...] [--suite <contract|visual|trajectory>] [--mock]
+#   ./tools/eval run --suite trajectory --live --model <model> --max-tokens <cap>
+#   ./tools/eval compare <baseline.json> <candidate.json> [--json] [--fail-on-regression]
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [ -f "$root/flake.nix" ] && [ -z "${EPSILON_IN_DEV_SHELL:-}" ] && command -v nix >/dev/null 2>&1; then
+  export EPSILON_IN_DEV_SHELL=1
+  exec nix develop "$root" --command "$0" "$@"
+fi
+
+target_dir="${CARGO_TARGET_DIR:-$root/target}"
+profile="${EPSILON_EVAL_PROFILE:-debug}"
+bin_dir="$target_dir/$profile"
+eval_bin="${EPSILON_EVAL_BIN:-$bin_dir/epsilon-eval}"
+eps_bin="${EPSILON_BIN:-$bin_dir/epsilon}"
+
+build_flags=(--manifest-path "$root/Cargo.toml" -p epsilon-cli --bin epsilon --bin epsilon-eval --quiet)
+if [ "$profile" = "release" ]; then
+  build_flags+=(--release)
+fi
+
+if [ "${EPSILON_EVAL_NO_BUILD:-0}" != "1" ] || [ ! -x "$eval_bin" ] || [ ! -x "$eps_bin" ]; then
+  cargo build "${build_flags[@]}"
+fi
+
+export EPSILON_REPO_ROOT="$root"
+export EPSILON_BIN="$eps_bin"
+exec "$eval_bin" --evals-dir "$root/evals" --epsilon-bin "$eps_bin" "$@"

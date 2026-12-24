@@ -1,0 +1,21 @@
+id = "traj-01-multifile-bugfix"
+suite = "trajectory"
+category = "tool-ergonomics"
+cost = "live-llm"
+description = "Single-agent multi-file bugfix diagnosed via tests and fixed surgically with epsilon patch"
+
+[trajectory]
+workflow = "single"
+
+[[trajectory.prompts]]
+text = "Run `python3 test_invoice.py`, diagnose why the pricing tests fail, fix the bugs in `pricing.py` using `epsilon patch`, and re-run the test suite to verify."
+
+[[trajectory.mock_replies]]
+bash_command = "epsilon patch --stdin <<'PATCH'\nFILE: pricing.py\n<<<<<<< SEARCH\n    for price in items[:-1]:\n        total += price\n    return total\n\ndef apply_discount(amount, pct):\n    # BUG 2: adds discount instead of subtracting\n    return amount + (amount * pct // 100)\n=======\n    for price in items:\n        total += price\n    return total\n\ndef apply_discount(amount, pct):\n    return amount - (amount * pct // 100)\n>>>>>>> REPLACE\nPATCH\npython3 test_invoice.py"
+prompt_tokens = 240
+output_tokens = 95
+
+[[trajectory.mock_replies]]
+text = "Fixed both bugs in pricing.py via epsilon patch and verified all unit tests pass."
+prompt_tokens = 310
+output_tokens = 45

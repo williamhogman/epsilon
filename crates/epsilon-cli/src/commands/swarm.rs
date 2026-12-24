@@ -43,30 +43,32 @@ pub(super) async fn run_swarm_command(
             stall_timeout_ms,
             direnv,
         } => {
-            let base_repo_path = if is_remote {
-                if let Some(remote_repo) = repo.as_deref() {
-                    remote_repo.to_string_lossy().into_owned()
-                } else if let Some(ref slug) = project {
-                    let proj_val = client.call("project.get", json!({ "slug": slug })).await?;
-                    proj_val
-                        .get("project")
-                        .and_then(|p| p.get("repo_path"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or_else(|| {
-                            CliError::Usage(format!(
-                                "remote project '{slug}' did not report a repo_path; pass explicit `--repo <path>`"
-                            ))
-                        })?
-                        .to_owned()
+            let base_repo_path = if let Some(explicit_repo) = repo.as_deref() {
+                if is_remote {
+                    explicit_repo.to_string_lossy().into_owned()
                 } else {
-                    return Err(CliError::Usage(
-                        "remote `swarm create` requires an explicit remote `--repo <path>` (or `--project <slug>`)"
-                            .to_owned(),
-                    ));
+                    resolve_local_workspace(Some(explicit_repo))?
                 }
+            } else if let Some(ref slug) = project {
+                let proj_val = client.call("project.get", json!({ "slug": slug })).await?;
+                proj_val
+                    .get("project")
+                    .and_then(|p| p.get("repo_path"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        CliError::Usage(format!(
+                            "project '{slug}' did not report a repo_path; pass explicit `--repo <path>`"
+                        ))
+                    })?
+                    .to_owned()
+            } else if is_remote {
+                return Err(CliError::Usage(
+                    "remote `swarm create` requires an explicit remote `--repo <path>` (or `--project <slug>`)"
+                        .to_owned(),
+                ));
             } else {
-                resolve_local_workspace(repo.as_deref())?
+                resolve_local_workspace(None)?
             };
             let mut params = json!({
                 "title": title,

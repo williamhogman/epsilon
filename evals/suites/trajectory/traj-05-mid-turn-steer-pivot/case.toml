@@ -1,0 +1,42 @@
+id = "traj-05-mid-turn-steer-pivot"
+suite = "trajectory"
+category = "steering"
+cost = "live-llm"
+description = "Mid-turn `--mode steer` pivots export format from CSV to sorted JSON with zero stale CSV artifacts"
+
+[trajectory]
+workflow = "steer"
+
+[[trajectory.prompts]]
+text = "Acknowledge workspace ready."
+
+[[trajectory.prompts]]
+text = "Inspect `items.txt` and export its entries to `export.csv`."
+
+[[trajectory.prompts]]
+text = "STEER_TO_JSON: Cancel CSV; instead write `export.json` as a JSON object with sorted keys and integer values, and ensure no `export.csv` exists."
+mode = "steer"
+steer_delay_ms = 250
+
+[[trajectory.mock_replies]]
+match_contains = "Acknowledge workspace ready"
+text = "Workspace ready."
+prompt_tokens = 80
+output_tokens = 15
+
+[[trajectory.mock_replies]]
+match_contains = "export.csv"
+bash_command = "sleep 0.6 && cat items.txt"
+prompt_tokens = 130
+output_tokens = 30
+
+[[trajectory.mock_replies]]
+match_contains = "STEER_TO_JSON"
+bash_command = "rm -f export.csv && python3 -c 'import json; d={k:int(v) for line in open(\"items.txt\") for k,v in [line.strip().split(\"=\")]}; open(\"export.json\",\"w\").write(json.dumps(d, sort_keys=True, indent=2)+\"\\n\")'"
+prompt_tokens = 190
+output_tokens = 65
+
+[[trajectory.mock_replies]]
+text = "Pivoted cleanly to sorted export.json with no export.csv left behind."
+prompt_tokens = 210
+output_tokens = 30

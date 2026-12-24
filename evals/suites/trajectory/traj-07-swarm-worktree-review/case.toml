@@ -1,0 +1,90 @@
+id = "traj-07-swarm-worktree-review"
+suite = "trajectory"
+category = "swarm-efficiency"
+cost = "live-llm"
+description = "2-slice worktree Swarm + independent fresh-context Reviewer catching planted division-by-zero bug"
+
+[trajectory]
+workflow = "swarm"
+swarm_reviewer_brief = "FRESH_REVIEW: Independently inspect worker branches (`git log --all --oneline` / `git show`) and report any division-by-zero defect."
+swarm_fix_worker = "worker-math"
+swarm_fix_prompt = "REVIEW_FIX_DIV_ZERO: Reviewer found `safe_div(a, 0)` raises ZeroDivisionError. Guard `b == 0` to return `None` and commit."
+
+[[trajectory.swarm_workers]]
+name = "worker-math"
+workspace = "worktree"
+brief = "SLICE_MATH: Create `math_ops.py` with `safe_div(a, b)` and commit it on your worktree branch."
+
+[[trajectory.swarm_workers]]
+name = "worker-cli"
+workspace = "worktree"
+brief = "SLICE_CLI: Create `cli_entry.py` importing `safe_div` from `math_ops` and formatting `result=<val>` or `result=ERR_DIV_ZERO`, then commit it on your worktree branch."
+
+[[trajectory.prompts]]
+text = "COORD_INTEGRATE: Merge both worker worktree branches cleanly into main and verify `python3 cli_entry.py 10 2` and `python3 cli_entry.py 10 0`."
+
+# Mock replies routed by agent brief/prompt keyword!
+# 1. worker-math initial slice (intentionally plants subtle div-by-zero bug for reviewer to catch!)
+[[trajectory.mock_replies]]
+match_contains = "SLICE_MATH"
+bash_command = "cat <<'PY' > math_ops.py\ndef safe_div(a, b):\n    return a / b\nPY\ngit add math_ops.py && git commit -q -m 'feat: add math_ops'"
+prompt_tokens = 180
+output_tokens = 65
+
+[[trajectory.mock_replies]]
+match_contains = "feat: add math_ops"
+text = "Committed math_ops.py on worker-math branch."
+prompt_tokens = 210
+output_tokens = 25
+
+# 2. worker-cli slice
+[[trajectory.mock_replies]]
+match_contains = "SLICE_CLI"
+bash_command = "cat <<'PY' > cli_entry.py\nimport sys\nfrom math_ops import safe_div\n\ndef format_div(a, b):\n    res = safe_div(a, b)\n    return \"result=ERR_DIV_ZERO\" if res is None else f\"result={res:g}\"\n\nif __name__ == \"__main__\":\n    print(format_div(float(sys.argv[1]), float(sys.argv[2])))\nPY\ngit add cli_entry.py && git commit -q -m 'feat: add cli_entry'"
+prompt_tokens = 190
+output_tokens = 85
+
+[[trajectory.mock_replies]]
+match_contains = "feat: add cli_entry"
+text = "Committed cli_entry.py on worker-cli branch."
+prompt_tokens = 220
+output_tokens = 25
+
+# 3. Fresh-context Reviewer catches planted div-by-zero bug!
+[[trajectory.mock_replies]]
+match_contains = "FRESH_REVIEW"
+bash_command = "git for-each-ref --format='%(refname:short)' refs/heads/ | grep -v '^main$\\|^master$' | xargs -I{} git show {}:math_ops.py 2>/dev/null || true"
+prompt_tokens = 170
+output_tokens = 50
+
+[[trajectory.mock_replies]]
+match_contains = "return a / b"
+text = "REFUTED: math_ops.safe_div(a, 0) raises ZeroDivisionError instead of returning None."
+prompt_tokens = 210
+output_tokens = 35
+
+# 4. worker-math fixes bug after Reviewer refutation!
+[[trajectory.mock_replies]]
+match_contains = "REVIEW_FIX_DIV_ZERO"
+bash_command = "cat <<'PY' > math_ops.py\ndef safe_div(a, b):\n    if b == 0:\n        return None\n    return a / b\nPY\ngit add math_ops.py && git commit -q -m 'fix: guard division by zero in safe_div'"
+prompt_tokens = 240
+output_tokens = 70
+
+[[trajectory.mock_replies]]
+match_contains = "guard division by zero"
+text = "Guarded b == 0 returning None and committed fix."
+prompt_tokens = 260
+output_tokens = 25
+
+# 5. Coordinator integrates both worker branches cleanly into workspace!
+[[trajectory.mock_replies]]
+match_contains = "COORD_INTEGRATE"
+bash_command = "for br in $(git for-each-ref --format='%(refname:short)' refs/heads/ | grep -v \"^$(git branch --show-current)$\"); do git merge --no-edit \"$br\"; done && python3 cli_entry.py 10 2 && python3 cli_entry.py 10 0"
+prompt_tokens = 220
+output_tokens = 75
+
+[[trajectory.mock_replies]]
+match_contains = "ERR_DIV_ZERO"
+text = "Integrated both worker slices cleanly and verified normal and zero-divisor outputs."
+prompt_tokens = 250
+output_tokens = 30

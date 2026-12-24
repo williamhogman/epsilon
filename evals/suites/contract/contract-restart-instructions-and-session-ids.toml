@@ -1,0 +1,6 @@
+id = "contract-restart-instructions-and-session-ids"
+suite = "contract"
+category = "restart-durability"
+cost = "zero-cost"
+scenario = "restart-instructions-and-session-ids"
+description = "daemon restart preserves AGENTS.md boot instructions and never emits duplicate session IDs"

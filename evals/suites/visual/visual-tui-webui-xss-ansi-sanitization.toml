@@ -1,0 +1,6 @@
+id = "visual-tui-webui-xss-ansi-sanitization"
+suite = "visual"
+category = "surface-security"
+cost = "zero-cost"
+scenario = "tui-webui-xss-ansi-sanitization"
+description = "hostile ANSI escapes and XSS <script>/javascript: payloads are neutralized across TUI and WebUI"

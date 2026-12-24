@@ -1,0 +1,6 @@
+id = "contract-mid-turn-steering"
+suite = "contract"
+category = "steering"
+cost = "zero-cost"
+scenario = "mid-turn-steering"
+description = "mid-turn --mode steer delivers guidance to active turn cleanly without corrupting session tree"

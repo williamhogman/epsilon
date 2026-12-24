@@ -1,0 +1,6 @@
+id = "contract-schedule-oneshot-durability"
+suite = "contract"
+category = "schedule-durability"
+cost = "zero-cost"
+scenario = "schedule-oneshot-durability"
+description = "one-shot schedule survives daemon restart and fires strictly once without duplicate wakeups"

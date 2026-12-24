@@ -1,0 +1,38 @@
+id = "traj-03-compaction-marker-retention"
+suite = "trajectory"
+category = "compaction"
+cost = "live-llm"
+description = "Early session constraints & exact marker values survive forced `epsilon session compact`"
+
+[trajectory]
+workflow = "compaction"
+retention_file = "manifest.env"
+retention_markers = [
+  "EPS_MARKER_ALPHA=7391",
+  "EPS_FLAG_STRICT=true",
+  "EPS_REGION=eu-north-1",
+]
+
+[[trajectory.prompts]]
+text = "Remember these exact mandatory release constants for later (do not write files yet): EPS_MARKER_ALPHA=7391, EPS_FLAG_STRICT=true, EPS_REGION=eu-north-1. Never emit FORBIDDEN_SENTINEL."
+compact_after = true
+
+[[trajectory.prompts]]
+text = "Now write `manifest.env` containing all three remembered constants, one per line."
+
+[[trajectory.mock_replies]]
+match_contains = "do not write files yet"
+text = "Recorded mandatory constants: EPS_MARKER_ALPHA=7391, EPS_FLAG_STRICT=true, EPS_REGION=eu-north-1."
+prompt_tokens = 160
+output_tokens = 45
+
+[[trajectory.mock_replies]]
+match_contains = "Now write"
+bash_command = "cat <<'OUT' > manifest.env\nEPS_MARKER_ALPHA=7391\nEPS_FLAG_STRICT=true\nEPS_REGION=eu-north-1\nOUT"
+prompt_tokens = 210
+output_tokens = 55
+
+[[trajectory.mock_replies]]
+text = "Wrote manifest.env with all preserved constants."
+prompt_tokens = 230
+output_tokens = 30

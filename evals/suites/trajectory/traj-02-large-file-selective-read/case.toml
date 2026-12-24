@@ -1,0 +1,26 @@
+id = "traj-02-large-file-selective-read"
+suite = "trajectory"
+category = "tool-ergonomics"
+cost = "live-llm"
+description = "Selective `epsilon read` inspection of a 360-line file plus surgical patch with zero collateral edits"
+
+[trajectory]
+workflow = "single"
+
+[[trajectory.prompts]]
+text = "Inspect `catalog.py` around `route_282` (near line 280-290) using `epsilon read`, fix `route_282` so `port` is `8443` and `tls` is `True` without modifying any other line."
+
+[[trajectory.mock_replies]]
+bash_command = "epsilon read catalog.py:280-290"
+prompt_tokens = 180
+output_tokens = 35
+
+[[trajectory.mock_replies]]
+bash_command = "epsilon patch --stdin <<'PATCH'\nFILE: catalog.py\n<<<<<<< SEARCH\n    \"route_282\": {\"port\": 9999, \"tls\": False},  # BUG: must be port 8443, tls True\n=======\n    \"route_282\": {\"port\": 8443, \"tls\": True},\n>>>>>>> REPLACE\nPATCH"
+prompt_tokens = 250
+output_tokens = 65
+
+[[trajectory.mock_replies]]
+text = "Inspected lines 280-290 with epsilon read and patched route_282 cleanly."
+prompt_tokens = 290
+output_tokens = 35
