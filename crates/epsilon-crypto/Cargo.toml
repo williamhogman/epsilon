@@ -12,6 +12,7 @@ transport = ["dep:async-trait"]
 async-trait = { workspace = true, optional = true }
 base64 = { workspace = true }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "digest", "precomputed-tables", "zeroize"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "zeroize"] }
 epsilon-proto = { workspace = true }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }

@@ -1260,7 +1260,12 @@ impl DaemonState {
         })?
         .map_err(map_core_err)?;
 
-        // Immediately propagate cascading revocations to the live IrohBusTransport!
+        // Always bump the daemon-wide revocation epoch immediately after persisting, even when
+        // no `IrohBusTransport` is active, so Noise_IK relay and in-process remote streams
+        // terminate immediately.
+        self.bump_mesh_revocation_epoch();
+
+        // Also propagate cascading revocations to the live IrohBusTransport if running.
         let transport_opt = self.iroh_transport_slot().lock().await.clone();
         if let Some(transport) = transport_opt {
             transport

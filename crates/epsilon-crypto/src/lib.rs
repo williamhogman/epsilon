@@ -12,11 +12,14 @@ pub mod authz;
 pub mod encoding;
 pub mod error;
 pub mod keys;
+pub mod noise_ik;
 pub mod pairing;
 pub mod rendezvous;
 pub mod rendezvous_v2;
+pub mod spake2;
 #[cfg(feature = "transport")]
 pub mod transport;
+pub mod x25519;
 
 pub use approval::{
     canonical_mobile_approval_payload, sign_mobile_approval_decision,
@@ -33,6 +36,16 @@ pub use keys::{
     CHACHA20_POLY1305_KEY_LEN, CHACHA20_POLY1305_NONCE_LEN, CHACHA20_POLY1305_TAG_LEN,
     ChaCha20Poly1305Cipher, ED25519_KEY_LEN, ED25519_SIGNATURE_LEN, Ed25519KeyPair,
     Ed25519Verifier, EnvelopeCipher, SignatureSigner, SignatureVerifier, SwarmKey,
+};
+pub use noise_ik::{
+    CipherState, DEFAULT_FLIGHT1_SKEW_MS, DEFAULT_REPLAY_WINDOW_MS, Flight1ReplayCache,
+    HkdfNoise3Outputs, MAX_FLIGHT1_BYTES, MAX_NOISE_MUX_PAYLOAD_BYTES, MIN_FLIGHT1_BYTES,
+    MIN_NOISE_IK_MSG1_BYTES, MIN_NOISE_IK_MSG2_BYTES, NOISE_IK_PROTOCOL_NAME,
+    NOISE_IK_SIGN_INPUT_LEN, NOISE_MUX_ALLOWED_FLAGS_MASK, NOISE_MUX_HEADER_LEN,
+    NoiseFlight1Payload, NoiseFlight1Received, NoiseFlight2Payload, NoiseIkInitiator,
+    NoiseIkResponder, NoiseLane, NoiseMuxFrame, NoiseTransport, SymmetricState, WIRE_TAG_NOISE_IK,
+    WIRE_TAG_PAIR_SPAKE2, hkdf_noise_2, hkdf_noise_3, hkdf_sha256, hkdf_sha256_expand,
+    hkdf_sha256_extract, noise_ik_c2s_sign_input, noise_ik_s2c_sign_input,
 };
 pub use pairing::{
     MAX_PAIR_V3_FAILED_ATTEMPTS, PairV3ConfirmOutcome, PairV3SessionConfig, PairV3SessionManager,
@@ -51,8 +64,16 @@ pub use rendezvous_v2::{
     seal_contact_card, seal_offline_note, sign_contact_card, sign_offline_note,
     verify_sealed_contact_write_signature,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use spake2::seal_pair_confirm_frame;
+pub use spake2::{
+    PairConfirmFrame, PairIdentityProof, PairRole, Spake2DerivedKeys, Spake2Host, Spake2Joiner,
+    canonicalize_pin, derive_pair_sas, open_pair_confirm_frame, seal_pair_confirm_frame_with_nonce,
+    validate_slot_id,
+};
 #[cfg(feature = "transport")]
 pub use transport::BusTransport;
+pub use x25519::{X25519_KEY_LEN, X25519KeyPair};
 pub use zeroize::{Zeroize, Zeroizing};
 
 /// Deterministic or wall-clock time source (`PR-01`, ADR 0021).

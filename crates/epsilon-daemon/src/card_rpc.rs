@@ -20,7 +20,8 @@ use epsilon_proto::{
     BoardEntryKind, BoardPayload, BoardResolution, BoardResolutionStatus, Card, CardChoice,
     CardKind, CardLifecycleState, CardPayload, CardRefRole, CardResponse, CardResponsePayload,
     CardTransitionParams, CardTriageOp, DaemonEvent, EventScope, FilePresentationRef,
-    NodeTrustTier, PeerId, RpcError, ScopeId, SessionId, SignedMobileApprovalDecision, SwarmId,
+    MeshErrorKind, NodeTrustTier, PeerId, ProjectSlug, RpcError, ScopeId, SessionId,
+    SignedMobileApprovalDecision, SwarmId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,7 +29,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::artifact_rpc::map_blob_store_err;
 use crate::mesh_authz::RpcCallerContext;
-use crate::state::params::CardTriageParams;
+use crate::mesh_dispatch::owner_cert_allows_project;
+use crate::state::params::{CardTriageParams, mesh_rpc_error};
 use crate::state::{
     DaemonState, error_codes, map_core_err, parse_optional_params, parse_params, validate_id_slug,
 };
@@ -498,11 +500,14 @@ impl DaemonState {
     }
 
     /// Compute the fail-closed set of trusted Personal Mesh owner Ed25519 public keys
-    /// (`{ Mesh Root CA pubkey } U { active non-revoked enrolled OwnerDevice peers }`), strictly
-    /// excluding `DevServer` and `EphemeralVm` peers (`OPP-04`, `[D68]`, `[D70]`, `PR-08`).
+    /// (`{ Mesh Root CA pubkey } U { active non-revoked enrolled OwnerDevice peers authorized for
+    /// target_project }`), strictly excluding `DevServer` and `EphemeralVm` peers and enforcing
+    /// project-scoped `OwnerDevice` `allowed_projects` fail-closed (`OPP-04`, `[D68]`, `[D70]`,
+    /// `PR-08`).
     async fn load_trusted_owner_ed25519_pubkeys(
         &self,
         local_peer_id: &PeerId,
+        target_project: Option<&str>,
         now_ms: u64,
     ) -> Result<BTreeSet<String>, RpcError> {
         let ca_hex = self
@@ -541,6 +546,7 @@ impl DaemonState {
                 if let Ok(authorized) =
                     authz.authorize(&rec.cert, &rec.peer_id, now_ms, &Ed25519Verifier)
                     && authorized.trust_tier == NodeTrustTier::OwnerDevice
+                    && owner_cert_allows_project(&authorized.allowed_projects, target_project)
                     && is_strict_64_lower_hex(rec.peer_id.as_str())
                 {
                     authorized_pubkeys.insert(rec.peer_id.as_str().to_owned());
@@ -552,6 +558,7 @@ impl DaemonState {
                 && let Ok(authorized) =
                     authz.authorize(&local_cert, local_peer_id, now_ms, &Ed25519Verifier)
                 && authorized.trust_tier == NodeTrustTier::OwnerDevice
+                && owner_cert_allows_project(&authorized.allowed_projects, target_project)
                 && is_strict_64_lower_hex(local_peer_id.as_str())
             {
                 authorized_pubkeys.insert(local_peer_id.as_str().to_owned());
@@ -892,6 +899,7 @@ impl DaemonState {
 
     pub(crate) async fn rpc_card_respond(
         self: &Arc<Self>,
+        caller: &RpcCallerContext,
         params: Value,
     ) -> Result<Value, RpcError> {
         let mut params: CardRespondParams = parse_params(params)?;
@@ -1058,6 +1066,39 @@ impl DaemonState {
                 expires_at_ms,
                 ..
             } => {
+                // Remote MeshPeer governance gate (`[D68]`/`[D70]`/`PR-08`):
+                // 1. ONLY `OwnerDevice` mesh peers may decide `CardKind::Approval` remotely;
+                //    `DevServer` and `EphemeralVm` MUST fail closed unconditionally.
+                // 2. Remote `MeshPeer` callers MUST supply a cryptographic Ed25519 owner
+                //    signature (`signed_decision` OR `owner_signature_hex` + `owner_pubkey_hex`)
+                //    for EVERY action (`approve_once`, `approve_swarm`, AND `deny`) and MUST
+                //    NEVER fall through to unsigned `rpc_inbox_approve` / `rpc_inbox_deny`.
+                if let RpcCallerContext::MeshPeer(peer) = caller {
+                    if peer.auth_node.trust_tier != NodeTrustTier::OwnerDevice {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "{} peer '{}' is not authorized to decide approval card '{}' ([D68]/[D70])",
+                                peer.auth_node.trust_tier,
+                                peer.auth_node.peer_id,
+                                target_card.card_id
+                            ),
+                        ));
+                    }
+                    let has_signed_decision = params.signed_decision.is_some();
+                    let has_owner_sig_pair =
+                        params.owner_signature_hex.is_some() && params.owner_pubkey_hex.is_some();
+                    if !has_signed_decision && !has_owner_sig_pair {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "remote owner_device peer '{}' must supply an Ed25519 owner signature ('signed_decision' or 'owner_signature_hex' + 'owner_pubkey_hex') to decide approval card '{}' ([D68]/[D70])",
+                                peer.auth_node.peer_id, target_card.card_id
+                            ),
+                        ));
+                    }
+                }
+
                 // Only the owner ("user") may decide receiver-side Approval cards ([D68]/[D70]).
                 if params.from != "user" {
                     return Err(RpcError::new(
@@ -1151,7 +1192,7 @@ impl DaemonState {
                 // Strictly verify against authoritative Layer-4 ApprovalStore fail-closed:
                 // unbacked, already-decided, expired, mismatched, or TTL-extended Approval cards
                 // MUST NEVER succeed ([D68], [D70], PR-08).
-                {
+                let target_project = {
                     let _guard = self.dispatch_lock().lock().await;
                     let store = self.load_approval_store().await.map_err(map_core_err)?;
                     let existing = store.get(approval_id).ok_or_else(|| {
@@ -1204,16 +1245,47 @@ impl DaemonState {
                             ),
                         ));
                     }
+                    if existing.project != existing.request.project {
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "approval '{}' has inconsistent project '{}' vs request project '{}'",
+                                existing.approval_id, existing.project, existing.request.project
+                            ),
+                        ));
+                    }
+                    ProjectSlug::is_valid(existing.project.as_str())
+                        .then_some(existing.project.as_str().to_owned())
+                };
+
+                if let RpcCallerContext::MeshPeer(peer) = caller
+                    && !owner_cert_allows_project(
+                        &peer.auth_node.allowed_projects,
+                        target_project.as_deref(),
+                    )
+                {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!(
+                            "project-scoped owner_device peer '{}' is not authorized to decide approval card '{}' for project {:?}",
+                            peer.auth_node.peer_id, target_card.card_id, target_project
+                        ),
+                    ));
                 }
 
-                // Route through Ed25519 owner-signature verification when supplied (`OPP-04`,
-                // `[D68]`, `[D70]`), preserving backwards-compatible local `inbox.approve` /
-                // `inbox.deny` behavior.
+                // Route through Ed25519 owner-signature verification (`OPP-04`, `[D68]`, `[D70]`):
+                // - Mandatory for all `RpcCallerContext::MeshPeer` callers (enforced above and below).
+                // - Optional for `RpcCallerContext::LocalUnix` (preserves backwards-compatible
+                //   unsigned local `daemon.sock` responses, while still verifying any signature
+                //   when supplied).
                 if let Some(ref signed) = params.signed_decision {
                     self.rpc_inbox_approve_signed(json!({ "decision": signed }))
                         .await?;
                 } else {
-                    if params.owner_signature_hex.is_some() || params.owner_pubkey_hex.is_some() {
+                    let require_signature = matches!(caller, RpcCallerContext::MeshPeer(_))
+                        || params.owner_signature_hex.is_some()
+                        || params.owner_pubkey_hex.is_some();
+                    if require_signature {
                         let sig = params.owner_signature_hex.as_deref().ok_or_else(|| {
                             RpcError::new(
                                 RpcError::INVALID_PARAMS,
@@ -1227,7 +1299,11 @@ impl DaemonState {
                             )
                         })?;
                         let authorized_pubkeys = self
-                            .load_trusted_owner_ed25519_pubkeys(&local_peer, now_ms)
+                            .load_trusted_owner_ed25519_pubkeys(
+                                &local_peer,
+                                target_project.as_deref(),
+                                now_ms,
+                            )
                             .await?;
                         verify_approval_card_response_signature(
                             &candidate_swarm_id,
@@ -1245,26 +1321,38 @@ impl DaemonState {
                         .map_err(map_core_err)?;
                     }
 
+                    // Ed25519 owner-signature verification above has already passed for remote
+                    // `MeshPeer(OwnerDevice)` callers (or caller is trusted `LocalUnix`), so
+                    // apply the verified local approval transition.
                     match action_str.as_str() {
                         "approve_once" => {
-                            self.rpc_inbox_approve(json!({
-                                "approval_id": approval_id,
-                                "mode": "once",
-                            }))
+                            self.rpc_inbox_approve(
+                                &RpcCallerContext::LocalUnix,
+                                json!({
+                                    "approval_id": approval_id,
+                                    "mode": "once",
+                                }),
+                            )
                             .await?;
                         }
                         "approve_swarm" => {
-                            self.rpc_inbox_approve(json!({
-                                "approval_id": approval_id,
-                                "mode": "swarm",
-                            }))
+                            self.rpc_inbox_approve(
+                                &RpcCallerContext::LocalUnix,
+                                json!({
+                                    "approval_id": approval_id,
+                                    "mode": "swarm",
+                                }),
+                            )
                             .await?;
                         }
                         "deny" => {
-                            self.rpc_inbox_deny(json!({
-                                "approval_id": approval_id,
-                                "reason": params.text.clone().unwrap_or_else(|| "denied via card".to_owned()),
-                            }))
+                            self.rpc_inbox_deny(
+                                &RpcCallerContext::LocalUnix,
+                                json!({
+                                    "approval_id": approval_id,
+                                    "reason": params.text.clone().unwrap_or_else(|| "denied via card".to_owned()),
+                                }),
+                            )
                             .await?;
                         }
                         _ => unreachable!(),

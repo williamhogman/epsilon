@@ -633,10 +633,15 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     // Initial live verification for remote mesh peers before serving any frame (`SEC-02`).
-    if let RpcCallerContext::MeshPeer(ref peer) = caller
-        && state.verify_mesh_peer_live(peer).await.is_err()
-    {
-        return Ok(());
+    if let RpcCallerContext::MeshPeer(ref peer) = caller {
+        // Subscribe strictly BEFORE verifying live peer status so any revocation racing
+        // between `verify_mesh_peer_live` and the select loop cannot be missed (`SEC-02`).
+        if revocation_rx.is_none() {
+            revocation_rx = Some(state.subscribe_mesh_revocations());
+        }
+        if state.verify_mesh_peer_live(peer).await.is_err() {
+            return Ok(());
+        }
     }
 
     let (frame_tx, mut frame_rx) = match caller {

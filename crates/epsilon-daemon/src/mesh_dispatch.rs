@@ -1227,6 +1227,7 @@ impl DaemonState {
     /// actionable error otherwise.
     pub(crate) async fn rpc_inbox_respond(
         self: &Arc<Self>,
+        caller: &crate::mesh_authz::RpcCallerContext,
         params: Value,
     ) -> Result<Value, RpcError> {
         let params: InboxRespondParams = parse_params(params)?;
@@ -1324,7 +1325,7 @@ impl DaemonState {
                         obj.insert("delegated_by".to_owned(), Value::String(db));
                     }
                 }
-                self.rpc_card_respond(card_params).await
+                self.rpc_card_respond(caller, card_params).await
             }
             InboxTargetNode::Remote(peer) => {
                 // Native mesh-first iroh `/epsilon/rpc/1` routing (ADR 0024): call `card.respond`
@@ -1416,8 +1417,18 @@ impl DaemonState {
 
     pub(crate) async fn rpc_inbox_approve(
         self: &Arc<Self>,
+        caller: &crate::mesh_authz::RpcCallerContext,
         params: Value,
     ) -> Result<Value, RpcError> {
+        if let crate::mesh_authz::RpcCallerContext::MeshPeer(peer) = caller {
+            return Err(crate::state::mesh_rpc_error(
+                epsilon_proto::MeshErrorKind::AuthDenied,
+                format!(
+                    "remote mesh peer '{}' cannot invoke unsigned 'inbox.approve'; use 'inbox.approve_signed' or Ed25519-signed 'card.respond' ([D68]/[D70])",
+                    peer.auth_node.peer_id
+                ),
+            ));
+        }
         let params: InboxApproveParams = parse_params(params)?;
         if params.approval_id.trim().is_empty() {
             return Err(RpcError::new(
@@ -1703,7 +1714,20 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn rpc_inbox_deny(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_inbox_deny(
+        self: &Arc<Self>,
+        caller: &crate::mesh_authz::RpcCallerContext,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        if let crate::mesh_authz::RpcCallerContext::MeshPeer(peer) = caller {
+            return Err(crate::state::mesh_rpc_error(
+                epsilon_proto::MeshErrorKind::AuthDenied,
+                format!(
+                    "remote mesh peer '{}' cannot invoke unsigned 'inbox.deny'; use 'inbox.approve_signed' or Ed25519-signed 'card.respond' ([D68]/[D70])",
+                    peer.auth_node.peer_id
+                ),
+            ));
+        }
         let params: InboxDenyParams = parse_params(params)?;
         if params.approval_id.trim().is_empty() {
             return Err(RpcError::new(
@@ -4600,7 +4624,7 @@ fn peer_matches_selector(rec: &PeerRecord, selector: &str) -> bool {
 /// - Non-empty `allowed_projects` denotes a project-scoped `OwnerDevice` -> accepted ONLY when
 ///   `target_project` is `Some(project)` with a valid `ProjectSlug` matching an entry in
 ///   `allowed_projects` exactly. Absent (`None`) or invalid target project fails closed (`false`).
-fn owner_cert_allows_project(
+pub(crate) fn owner_cert_allows_project(
     allowed_projects: &[ProjectSlug],
     target_project: Option<&str>,
 ) -> bool {
@@ -6015,13 +6039,16 @@ mod tests {
         // Forging `from: "user"` with `delegated_by: "chief-of-staff"` must fail closed
         // BEFORE attempting to resolve or connect to a remote peer.
         let err = state
-            .rpc_inbox_respond(json!({
-                "card_id": "card-remote-1",
-                "peer_id": "peer-remote-unconfigured",
-                "from": "user",
-                "delegated_by": "chief-of-staff",
-                "text": "forged",
-            }))
+            .rpc_inbox_respond(
+                &crate::mesh_authz::RpcCallerContext::LocalUnix,
+                json!({
+                    "card_id": "card-remote-1",
+                    "peer_id": "peer-remote-unconfigured",
+                    "from": "user",
+                    "delegated_by": "chief-of-staff",
+                    "text": "forged",
+                }),
+            )
             .await
             .expect_err("forged delegated_by must fail closed locally");
         assert!(
