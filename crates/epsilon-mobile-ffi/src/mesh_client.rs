@@ -559,8 +559,33 @@ impl MeshInner {
 
     /// Enqueue a callback event onto the bounded non-blocking callback channel.
     ///
+    /// Strictly acquires ONLY `self.cb_tx` (never `self.state` or `self.ui_attachment`) and
+    /// performs only a non-blocking `try_send`, enforcing the acyclic lock order `state -> cb_tx`
+    /// when called from [`Self::handle_incoming_event`].
+    ///
     /// Returns `false` if the bounded callback channel was `Full` and dropped the event (so
     /// callers must NOT advance `last_seen_seq` past a dropped terminal event).
+    fn try_send_callback_event(&self, event: MeshCallbackEvent) -> bool {
+        let guard = match self.cb_tx.lock() {
+            Ok(g) => g,
+            Err(_) => return true,
+        };
+        if let Some(ref tx) = *guard
+            && let Err(err) = tx.try_send(event)
+        {
+            let dropped_full = matches!(err, std::sync::mpsc::TrySendError::Full(_));
+            warn!("dropping mesh callback event (channel full or closed): {err}");
+            return !dropped_full;
+        }
+        true
+    }
+
+    /// Forward `ConnectionState` updates to any attached `UiModel` and enqueue `event` onto the
+    /// bounded non-blocking callback channel.
+    ///
+    /// Must NOT be called while holding `self.state` (acquires `self.ui_attachment` for
+    /// `ConnectionState` events). Callers holding `self.state` must call
+    /// [`Self::try_send_callback_event`] directly.
     fn emit_event(&self, event: MeshCallbackEvent) -> bool {
         if let MeshCallbackEvent::ConnectionState {
             peer_id,
@@ -576,18 +601,7 @@ impl MeshInner {
                 status,
             });
         }
-        let guard = match self.cb_tx.lock() {
-            Ok(g) => g,
-            Err(_) => return true,
-        };
-        if let Some(ref tx) = *guard
-            && let Err(err) = tx.try_send(event)
-        {
-            let dropped_full = matches!(err, std::sync::mpsc::TrySendError::Full(_));
-            warn!("dropping mesh callback event (channel full or closed): {err}");
-            return !dropped_full;
-        }
-        true
+        self.try_send_callback_event(event)
     }
 
     /// Process an incoming [`ServerFrame::Event`] envelope from `peer_id`, forwarding to callback
@@ -597,50 +611,64 @@ impl MeshInner {
     /// daemon restarts that lower sequence numbers never stall replay cursors.
     /// If the bounded callback channel is full and drops the event, `last_seen_seq` is NOT
     /// advanced past the dropped event.
+    ///
+    /// Callback enqueue (`try_send_callback_event`) and `peer.last_seen_seq` advancement run
+    /// atomically under a single `self.state` lock acquisition (strict lock order `state -> cb_tx`)
+    /// so any consumer woken by `DaemonEvent { seq }` immediately observes the updated cursor when
+    /// calling `unsubscribe_events`, `peer_telemetry`, or `suspend`.
     fn handle_incoming_event(&self, peer_id: &PeerId, env: Box<epsilon_proto::EventEnvelope>) {
         let catch_up_latest_seq = match &env.event {
             epsilon_proto::DaemonEvent::SnapshotCatchUp { latest_seq, .. } => Some(*latest_seq),
             _ => None,
         };
-        let should_forward = self
-            .state
-            .lock()
+        let event_type = serde_json::to_value(&env.event)
             .ok()
-            .and_then(|state| state.peers.get(peer_id).map(|p| p.subscribed))
-            .unwrap_or(false);
-        let mut delivered = true;
-        if should_forward {
-            let event_type = serde_json::to_value(&env.event)
-                .ok()
-                .and_then(|v| v.get("type").and_then(Value::as_str).map(ToOwned::to_owned))
-                .unwrap_or_else(|| "unknown".to_owned());
-            if let Ok(event_json) = serde_json::to_string(&*env) {
-                delivered = self.emit_event(MeshCallbackEvent::DaemonEvent {
-                    peer_id: peer_id.as_str().to_owned(),
-                    seq: env.seq,
-                    event_type,
-                    event_json,
-                });
-            }
-            if let Some(att) = self.current_ui_attachment() {
-                att.apply_wire(UiWireInput::ServerFrame {
-                    peer_id: Some(peer_id.clone()),
-                    frame: ServerFrame::Event(env.clone()),
-                });
-            }
-        }
-        if delivered
-            && let Ok(mut state) = self.state.lock()
-            && let Some(peer) = state.peers.get_mut(peer_id)
-        {
-            if let Some(latest_seq) = catch_up_latest_seq {
-                // Unconditionally reset cursor on SnapshotCatchUp (supports daemon
-                // restarts where sequence numbers reset below the previous cursor).
-                peer.last_seen_seq = Some(latest_seq);
+            .and_then(|v| v.get("type").and_then(Value::as_str).map(ToOwned::to_owned))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let event_json = serde_json::to_string(&*env).ok();
+
+        let should_forward = {
+            if let Ok(mut state) = self.state.lock()
+                && let Some(peer) = state.peers.get_mut(peer_id)
+            {
+                let subscribed = peer.subscribed;
+                let delivered = if subscribed {
+                    if let Some(event_json) = event_json {
+                        // Lock order: `state -> cb_tx` (`try_send_callback_event` never acquires
+                        // `state` or `ui_attachment` and performs only a non-blocking `try_send`).
+                        self.try_send_callback_event(MeshCallbackEvent::DaemonEvent {
+                            peer_id: peer_id.as_str().to_owned(),
+                            seq: env.seq,
+                            event_type,
+                            event_json,
+                        })
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                if delivered {
+                    if let Some(latest_seq) = catch_up_latest_seq {
+                        // Unconditionally reset cursor on SnapshotCatchUp (supports daemon
+                        // restarts where sequence numbers reset below the previous cursor).
+                        peer.last_seen_seq = Some(latest_seq);
+                    } else {
+                        peer.last_seen_seq =
+                            Some(peer.last_seen_seq.map_or(env.seq, |prev| prev.max(env.seq)));
+                    }
+                }
+                subscribed
             } else {
-                peer.last_seen_seq =
-                    Some(peer.last_seen_seq.map_or(env.seq, |prev| prev.max(env.seq)));
+                false
             }
+        };
+
+        if should_forward && let Some(att) = self.current_ui_attachment() {
+            att.apply_wire(UiWireInput::ServerFrame {
+                peer_id: Some(peer_id.clone()),
+                frame: ServerFrame::Event(env),
+            });
         }
     }
 
@@ -3396,8 +3424,14 @@ mod tests {
     };
     use serde_json::json;
 
-    #[test]
-    fn snapshot_catch_up_resets_peer_last_seen_seq_downward_and_full_channel_does_not_advance() {
+    fn make_test_mesh_inner(
+        initial_last_seen_seq: Option<u64>,
+        channel_cap: usize,
+    ) -> (
+        Arc<MeshInner>,
+        PeerId,
+        std_mpsc::Receiver<MeshCallbackEvent>,
+    ) {
         let ca = Ed25519KeyPair::from_secret_bytes(&[1u8; 32]);
         let owner = Ed25519KeyPair::from_secret_bytes(&[2u8; 32]);
         let peer_key = Ed25519KeyPair::from_secret_bytes(&[3u8; 32]);
@@ -3421,7 +3455,7 @@ mod tests {
         )
         .expect("issue cert");
 
-        let (cb_tx, cb_rx) = std_mpsc::sync_channel::<MeshCallbackEvent>(1);
+        let (cb_tx, cb_rx) = std_mpsc::sync_channel::<MeshCallbackEvent>(channel_cap);
         let mut peers = BTreeMap::new();
         peers.insert(
             peer_id.clone(),
@@ -3437,13 +3471,13 @@ mod tests {
                 },
                 cert_expires_at_ms: 9_999_999_999_999,
                 status: ConnectionStatus::Connected,
-                last_seen_seq: Some(500),
+                last_seen_seq: initial_last_seen_seq,
                 subscribed: true,
                 active: None,
             },
         );
 
-        let inner = MeshInner {
+        let inner = Arc::new(MeshInner {
             owner_key: owner,
             owner_peer_id,
             relay_config: RelayConfig::DisabledLocalOnly,
@@ -3464,7 +3498,14 @@ mod tests {
             next_req_id: AtomicU64::new(1),
             cb_tx: StdMutex::new(Some(cb_tx)),
             ui_attachment: StdMutex::new(None),
-        };
+        });
+
+        (inner, peer_id, cb_rx)
+    }
+
+    #[test]
+    fn snapshot_catch_up_resets_peer_last_seen_seq_downward_and_full_channel_does_not_advance() {
+        let (inner, peer_id, cb_rx) = make_test_mesh_inner(Some(500), 1);
 
         let sid = SessionId::from("sess-1");
         let scope = EventScope::Session(sid.clone());
@@ -3521,6 +3562,62 @@ mod tests {
             inner.state.lock().unwrap().peers[&peer_id].last_seen_seq,
             Some(13),
             "dropped event on full callback channel must not advance peer.last_seen_seq"
+        );
+    }
+
+    #[test]
+    fn daemon_event_callback_observes_updated_last_seen_seq_immediately() {
+        const TOTAL_EVENTS: u64 = 500;
+        let (inner, peer_id, cb_rx) = make_test_mesh_inner(None, 1);
+        let (ack_tx, ack_rx) = std_mpsc::sync_channel::<()>(1);
+
+        let inner_reader = Arc::clone(&inner);
+        let peer_id_reader = peer_id.clone();
+        let reader = std::thread::spawn(move || {
+            for expected_seq in 1..=TOTAL_EVENTS {
+                let ev = cb_rx.recv().expect("callback event");
+                match ev {
+                    MeshCallbackEvent::DaemonEvent { seq, .. } => {
+                        assert_eq!(seq, expected_seq);
+                        let observed =
+                            inner_reader.state.lock().unwrap().peers[&peer_id_reader].last_seen_seq;
+                        assert_eq!(
+                            observed,
+                            Some(seq),
+                            "consumer woken by DaemonEvent(seq={seq}) must immediately observe peer.last_seen_seq == Some({seq})"
+                        );
+                    }
+                    other => panic!("unexpected callback event: {other:?}"),
+                }
+                ack_tx.send(()).expect("ack");
+            }
+        });
+
+        let sid = SessionId::from("sess-race");
+        let scope = EventScope::Session(sid.clone());
+        for seq in 1..=TOTAL_EVENTS {
+            inner.handle_incoming_event(
+                &peer_id,
+                Box::new(EventEnvelope {
+                    seq,
+                    scope: scope.clone(),
+                    event: DaemonEvent::SessionStateChanged {
+                        session_id: sid.clone(),
+                        state: if seq % 2 == 0 {
+                            SessionState::Idle
+                        } else {
+                            SessionState::Streaming
+                        },
+                    },
+                }),
+            );
+            ack_rx.recv().expect("reader ack");
+        }
+
+        reader.join().expect("reader thread clean");
+        assert_eq!(
+            inner.state.lock().unwrap().peers[&peer_id].last_seen_seq,
+            Some(TOTAL_EVENTS)
         );
     }
 }
