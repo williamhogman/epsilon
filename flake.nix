@@ -673,6 +673,7 @@
           epsilonOverlay = final: prev: {
             epsilon = self.packages.${final.stdenv.hostPlatform.system}.epsilon;
             epsilon-coord = self.packages.${final.stdenv.hostPlatform.system}.epsilon-coord;
+            epsilon-web-pwa = self.packages.${final.stdenv.hostPlatform.system}.epsilon-web-pwa;
           } // lib.optionalAttrs ((self.packages.${prev.stdenv.hostPlatform.system} or { }) ? epsilon-macos) {
             epsilon-macos = self.packages.${final.stdenv.hostPlatform.system}.epsilon-macos;
           };
@@ -683,6 +684,118 @@
 
       packages = forAll (pkgs:
         let
+          epsilon-web-ui-wasm = pkgs.rustPlatform.buildRustPackage {
+            pname = "epsilon-web-ui-wasm";
+            version = "0.1.0";
+            src = ./.;
+
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+            };
+
+            nativeBuildInputs = [
+              pkgs.pkg-config
+              pkgs.lld
+            ];
+
+            buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+              pkgs.libiconv
+            ];
+
+            buildPhase = ''
+              runHook preBuild
+
+              cargo build \
+                -j "$NIX_BUILD_CORES" \
+                --offline \
+                --frozen \
+                -p epsilon-web-ui \
+                --target wasm32-unknown-unknown \
+                --release
+
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+
+              wasm="''${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/epsilon_web_ui.wasm"
+              if [ ! -f "$wasm" ]; then
+                echo "error: compiled WASM artifact not found at $wasm" >&2
+                exit 1
+              fi
+              install -Dm0644 "$wasm" "$out/epsilon_web_ui.wasm"
+
+              runHook postInstall
+            '';
+
+            doCheck = false;
+
+            meta = {
+              description = "WebAssembly UI kernel for epsilon web PWA";
+              license = with pkgs.lib.licenses; [ mit asl20 ];
+              platforms = systems;
+            };
+          };
+
+          epsilon-web-pwa =
+            let
+              assetsDir = ./crates/epsilon-web/assets;
+              faviconSvg = ''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="#e5e7eb" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="2.2" width="15.6" height="15.6" rx="4.5" fill="#111318"/><path d="M13.4 5.8H8.5a2.1 2.1 0 0 0 0 4.2h3.4M8.5 10a2.1 2.1 0 0 0 0 4.2h4.9"/></svg>'';
+              faviconIcoB64 = "AAABAAEAEBAAAAEAIACMAAAAFgAAAIlQTkcNChoKAAAADUlIRFIAAAAQAAAAEAgGAAAAH/P/YQAAAFNJREFUeNpjYIACE2uv/6RgBmQAEhAUliAJww0hRzOKIbgMePr8NVZMlAG4NKMbgtUAXLYR7QViNZPlBfoYQLEXKA5EiqORKgmJLvkBa44kJzsDAHn5wbY1gTPGAAAAAElFTkSuQmCC";
+            in
+            pkgs.runCommand "epsilon-web-pwa-0.1.0" {
+              pname = "epsilon-web-pwa";
+              version = "0.1.0";
+              meta = {
+                description = "Static PWA bundle for epsilon-coord --serve-ui";
+                license = with pkgs.lib.licenses; [ mit asl20 ];
+                platforms = systems;
+              };
+            } ''
+              mkdir -p "$out/icons"
+
+              install -Dm0644 "${assetsDir}/index.html" "$out/index.html"
+              install -Dm0644 "${assetsDir}/app.js" "$out/app.js"
+              install -Dm0644 "${assetsDir}/manifest.webmanifest" "$out/manifest.webmanifest"
+              install -Dm0644 "${assetsDir}/sw.js" "$out/sw.js"
+              install -Dm0644 "${assetsDir}/icons/icon-192.png" "$out/icons/icon-192.png"
+              install -Dm0644 "${assetsDir}/icons/icon-512.png" "$out/icons/icon-512.png"
+              install -Dm0644 "${assetsDir}/icons/apple-touch-icon.png" "$out/icons/apple-touch-icon.png"
+
+              {
+                cat "${assetsDir}/styles/tokens.css"
+                printf '\n'
+                cat "${assetsDir}/styles/layout.css"
+                printf '\n'
+                cat "${assetsDir}/styles/canvas.css"
+                printf '\n'
+                cat "${assetsDir}/styles/swarm_inbox.css"
+                printf '\n'
+                cat "${assetsDir}/styles/diagnostics.css"
+              } > "$out/style.css"
+              chmod 0644 "$out/style.css"
+
+              printf '%s' ${lib.escapeShellArg faviconSvg} > "$out/favicon.svg"
+              chmod 0644 "$out/favicon.svg"
+
+              printf '%s' ${lib.escapeShellArg faviconIcoB64} | base64 -d > "$out/favicon.ico"
+              chmod 0644 "$out/favicon.ico"
+              ico_size="$(wc -c < "$out/favicon.ico" | tr -d '[:space:]')"
+              ico_magic="$(od -An -tx1 -N4 "$out/favicon.ico" | tr -d ' \n')"
+              if [ "$ico_size" != "162" ] || [ "$ico_magic" != "00000100" ]; then
+                echo "error: favicon.ico invalid (size=$ico_size, magic=$ico_magic)" >&2
+                exit 1
+              fi
+
+              install -Dm0644 "${epsilon-web-ui-wasm}/epsilon_web_ui.wasm" "$out/epsilon_web_ui.wasm"
+              wasm_magic="$(od -An -tx1 -N4 "$out/epsilon_web_ui.wasm" | tr -d ' \n')"
+              if [ "$wasm_magic" != "0061736d" ]; then
+                echo "error: epsilon_web_ui.wasm missing \\0asm magic header (got: $wasm_magic)" >&2
+                exit 1
+              fi
+            '';
+
           epsilon = pkgs.rustPlatform.buildRustPackage {
             pname = "epsilon";
             version = "0.1.0";
@@ -703,19 +816,9 @@
 
             cargoBuildFlags = [ "-p" "epsilon-cli" "--bin" "epsilon" ];
 
-            postBuild = ''
-              cargo build \
-                -j "$NIX_BUILD_CORES" \
-                --offline \
-                --frozen \
-                -p epsilon-web-ui \
-                --target wasm32-unknown-unknown \
-                --release
-            '';
-
             postInstall = ''
               install -Dm0644 \
-                "''${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/epsilon_web_ui.wasm" \
+                "${epsilon-web-ui-wasm}/epsilon_web_ui.wasm" \
                 "$out/share/epsilon/epsilon_web_ui.wasm"
             '';
 
@@ -1219,7 +1322,7 @@ SH
             }
           );
         in {
-          inherit epsilon epsilon-coord;
+          inherit epsilon epsilon-coord epsilon-web-pwa;
           default = epsilon;
         } // darwinPackages);
 
@@ -1421,6 +1524,7 @@ SH
           epsilon = epsilonModule;
           epsilon-coord = import ./nix/epsilon-coord-module.nix {
             packageForSystem = system: self.packages.${system}.epsilon-coord;
+            pwaPackageForSystem = system: self.packages.${system}.epsilon-web-pwa;
           };
         };
 
@@ -1981,6 +2085,8 @@ SH
             exit 0
           '';
 
+          fakePwa = pkgs.writeTextDir "index.html" "<!doctype html>";
+
           evalNixos = serviceCfg:
             lib.nixosSystem {
               inherit system;
@@ -2034,6 +2140,7 @@ SH
               };
               expectedDrv = builtins.unsafeDiscardStringContext self.packages.${system}.epsilon.drvPath;
               expectedCoordDrv = builtins.unsafeDiscardStringContext self.packages.${system}.epsilon-coord.drvPath;
+              expectedPwaDrv = builtins.unsafeDiscardStringContext self.packages.${system}.epsilon-web-pwa.drvPath;
               macAppOverlayOk =
                 if pkgs.stdenv.hostPlatform.isDarwin then
                   let
@@ -2060,6 +2167,11 @@ SH
             && overlaidDefault.epsilon-coord.meta.mainProgram == "epsilon-coord"
             && builtins.unsafeDiscardStringContext overlaidDefault.epsilon-coord.drvPath == expectedCoordDrv
             && builtins.unsafeDiscardStringContext overlaidNamed.epsilon-coord.drvPath == expectedCoordDrv
+            && overlaidDefault ? epsilon-web-pwa
+            && overlaidNamed ? epsilon-web-pwa
+            && overlaidDefault.epsilon-web-pwa.pname == "epsilon-web-pwa"
+            && builtins.unsafeDiscardStringContext overlaidDefault.epsilon-web-pwa.drvPath == expectedPwaDrv
+            && builtins.unsafeDiscardStringContext overlaidNamed.epsilon-web-pwa.drvPath == expectedPwaDrv
             && macAppOverlayOk;
 
           # NixOS module evaluation check (Linux only).
@@ -2194,6 +2306,20 @@ SH
                 port = 8777;
                 powBits = 14;
               };
+              serveUiEval = evalNixosCoord {
+                mode = "open";
+                serveUi = {
+                  enable = true;
+                  package = fakePwa;
+                  loopbackPort = 29471;
+                  allowRelays = [ "https://relay-b.example.com" ];
+                  allowAnyWss = false;
+                };
+              };
+              serveUiDefaultPkgEval = evalNixosCoord {
+                mode = "open";
+                serveUi.enable = true;
+              };
               negCases = [
                 (evalNixosCoord { mode = "private"; accessTokenFile = "/nix/store/fake-token"; })
                 (evalNixosCoord { mode = "private"; accessTokenFile = contextSecret; })
@@ -2205,9 +2331,14 @@ SH
                 (evalNixosCoord { mode = "open"; listenAddress = "not-an-ip"; })
                 (evalNixosCoord { mode = "open"; listenAddress = "[::1]"; })
                 (evalNixosCoord { mode = "open"; relayUrl = "ftp://relay.example.com"; })
+                (evalNixosCoord { mode = "open"; serveUi = { enable = true; package = fakePwa; uiDir = "/srv/epsilon-ui"; }; })
+                (evalNixosCoord { mode = "open"; serveUi = { enable = true; package = null; uiDir = null; }; })
+                (evalNixosCoord { mode = "open"; serveUi = { enable = true; package = fakePwa; allowRelays = [ "https://a;b" ]; }; })
+                (evalNixosCoord { mode = "open"; serveUi = { enable = true; package = fakePwa; allowRelays = [ "https://*.evil.com" ]; }; })
               ];
               privSvc = privateEval.config.systemd.services.epsilon-coord.serviceConfig;
               openSvc = ipv6OpenEval.config.systemd.services.epsilon-coord.serviceConfig;
+              serveUiSvc = serveUiEval.config.systemd.services.epsilon-coord.serviceConfig;
             in
             failedAssertions privateEval == [ ]
             && privSvc.DynamicUser == true
@@ -2237,6 +2368,14 @@ SH
             && lib.hasInfix "\"--bind\" \"[::1]:8777\"" openSvc.ExecStart
             && lib.hasInfix "\"--mode\" \"open\"" openSvc.ExecStart
             && lib.hasInfix "\"--pow-bits\" \"14\"" openSvc.ExecStart
+            && failedAssertions serveUiEval == [ ]
+            && lib.hasInfix "\"--serve-ui\" \"${builtins.unsafeDiscardStringContext "${fakePwa}"}\"" serveUiSvc.ExecStart
+            && lib.hasInfix "\"--ui-loopback-port\" \"29471\"" serveUiSvc.ExecStart
+            && lib.hasInfix "\"--ui-allow-relay\" \"https://relay-b.example.com\"" serveUiSvc.ExecStart
+            && !(lib.hasInfix "--ui-allow-any-wss" serveUiSvc.ExecStart)
+            && failedAssertions serveUiDefaultPkgEval == [ ]
+            && builtins.unsafeDiscardStringContext serveUiDefaultPkgEval.config.services.epsilon-coord.serveUi.package.drvPath
+               == builtins.unsafeDiscardStringContext self.packages.${system}.epsilon-web-pwa.drvPath
             && builtins.all (e: failedAssertions e != [ ]) negCases;
 
           # nix-darwin module evaluation check (all systems).
