@@ -33,9 +33,9 @@ use super::params::{
     validate_id_slug, validate_model_config_rpc,
 };
 use super::{
-    CachedDiskSessionSummary, DEFAULT_COMPACT_KEEP_RECENT, DaemonState, DispatchState,
-    PendingSessionWork, SessionRecord, SessionSnapshot, SessionSummary, project_key_for_workspace,
-    sanitize_id_component,
+    CachedDiskSessionSummary, CallerIdentity, DEFAULT_COMPACT_KEEP_RECENT, DaemonState,
+    DispatchState, PendingSessionWork, SessionRecord, SessionSnapshot, SessionSummary,
+    project_key_for_workspace, sanitize_id_component,
 };
 
 /// Headroom reserved below `MAX_FRAME_BYTES` for JSON-RPC/event framing envelopes and metadata.
@@ -492,8 +492,26 @@ impl DaemonState {
             self.config.logs_dir.to_string_lossy().as_ref(),
             self.config.socket_path.to_string_lossy().as_ref(),
         );
+        let session_caller_scope = params
+            .swarm_id
+            .as_ref()
+            .map(|sid| ScopeId::from(sid.as_str()))
+            .unwrap_or_else(|| agent_scope_id.clone());
+        let session_caller_token = self.mint_session_caller_token(CallerIdentity {
+            session_id: session_id.clone(),
+            scope_id: session_caller_scope.clone(),
+            swarm_id: params.swarm_id.clone(),
+            member_name: Some(agent_name.clone()),
+            role_or_skill: if params.swarm_id.is_some() {
+                agent_name.clone()
+            } else {
+                "solo".to_owned()
+            },
+        });
         loop_cfg.agent_name = agent_name.clone();
         loop_cfg.swarm_id = params.swarm_id.clone();
+        loop_cfg.scope_id = Some(session_caller_scope);
+        loop_cfg.caller_token = Some(session_caller_token);
         loop_cfg.system_instruction = Some(system_instruction);
         loop_cfg.is_reflector = params.is_reflector.unwrap_or(false)
             || validated_provenance
@@ -916,6 +934,8 @@ impl DaemonState {
                 mode,
                 prompt_id: params.prompt_id,
                 expected_epoch: None,
+                from: None,
+                delegated_by: None,
                 done_tx,
             },
             mode == PromptMode::Steer,
@@ -2515,6 +2535,14 @@ impl DaemonState {
         if let Some(existing) = self.sessions.lock().await.get(&sid).cloned() {
             return Ok(existing);
         }
+        let swarm_token = self.mint_session_caller_token(CallerIdentity {
+            session_id: sid.clone(),
+            scope_id: ScopeId::from(swarm_id.as_str()),
+            swarm_id: Some(swarm_id.clone()),
+            member_name: Some(member_name.to_owned()),
+            role_or_skill: member_name.to_owned(),
+        });
+        agent.set_caller_token(Some(swarm_token));
         Ok(self.register_agent_loop(agent).await)
     }
 
@@ -2657,6 +2685,18 @@ impl DaemonState {
             Some(slug) => project_cos_agent_id(slug)?,
             None => USER_AGENT_AGENT_ID.to_owned(),
         };
+        let (caller_member_name, role_or_skill) = if cos_record.project.is_some() {
+            (agent_name.clone(), "project-cos".to_owned())
+        } else {
+            ("chief-of-staff".to_owned(), "chief-of-staff".to_owned())
+        };
+        let cos_caller_token = self.mint_session_caller_token(CallerIdentity {
+            session_id: cos_record.session_id.clone(),
+            scope_id: cos_record.cos_id.clone(),
+            swarm_id: None,
+            member_name: Some(caller_member_name),
+            role_or_skill,
+        });
         let mut loop_cfg = AgentLoopConfig::new(
             session_path,
             &cos_record.home_dir,
@@ -2665,6 +2705,8 @@ impl DaemonState {
         );
         loop_cfg.agent_name = agent_name;
         loop_cfg.swarm_id = None;
+        loop_cfg.scope_id = Some(cos_record.cos_id.clone());
+        loop_cfg.caller_token = Some(cos_caller_token);
         loop_cfg.system_instruction = Some(self.build_live_cos_system_prompt(cos_record).await);
         let agent = AgentLoop::load(self.agent_deps(), loop_cfg).await?;
         let sid = agent.session_id().clone();
@@ -2724,8 +2766,8 @@ impl DaemonState {
             self.config.logs_dir.to_string_lossy().as_ref(),
             self.config.socket_path.to_string_lossy().as_ref(),
         );
-        loop_cfg.agent_name = agent_name;
-        loop_cfg.swarm_id = meta.swarm_id;
+        loop_cfg.agent_name = agent_name.clone();
+        loop_cfg.swarm_id = meta.swarm_id.clone();
         loop_cfg.system_instruction = None;
         loop_cfg.is_reflector = meta.is_reflector;
         loop_cfg.direnv_mode = self
@@ -2762,6 +2804,23 @@ impl DaemonState {
                 }
             }
         }
+        let solo_scope = meta
+            .swarm_id
+            .as_ref()
+            .map(|sw| ScopeId::from(sw.as_str()))
+            .unwrap_or_else(|| ScopeId::from(sid.as_str()));
+        let solo_token = self.mint_session_caller_token(CallerIdentity {
+            session_id: sid.clone(),
+            scope_id: solo_scope,
+            swarm_id: meta.swarm_id.clone(),
+            member_name: Some(agent_name.clone()),
+            role_or_skill: if meta.swarm_id.is_some() {
+                agent_name
+            } else {
+                "solo".to_owned()
+            },
+        });
+        agent.set_caller_token(Some(solo_token));
         Ok(self.register_agent_loop(agent).await)
     }
 

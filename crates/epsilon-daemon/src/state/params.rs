@@ -581,6 +581,10 @@ pub(super) struct CosPromptParams {
     pub(super) mode: Option<PromptMode>,
     #[serde(default)]
     pub(super) wait: Option<bool>,
+    #[serde(default)]
+    pub(super) timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub(super) idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -832,6 +836,8 @@ pub(crate) struct CardTriageParams {
     pub(crate) snoozed_until_ms: Option<u64>,
     #[serde(default)]
     pub(crate) wake_on_activity: Option<bool>,
+    #[serde(default)]
+    pub(crate) recommendation: Option<String>,
     #[serde(default)]
     pub(crate) delegated_by: Option<String>,
 }

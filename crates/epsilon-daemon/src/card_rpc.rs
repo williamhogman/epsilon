@@ -490,7 +490,9 @@ impl DaemonState {
             attach_to_session: None,
             tool_call_id: None,
         };
-        let res = self.post_card_inner(params).await?;
+        let res = self
+            .post_card_inner(&crate::state::CallerKind::HumanOperator, params)
+            .await?;
         serde_json::from_value(res["card"].clone()).map_err(|err| {
             RpcError::new(
                 RpcError::INTERNAL_ERROR,
@@ -568,7 +570,11 @@ impl DaemonState {
         Ok(authorized_pubkeys)
     }
 
-    pub(crate) async fn rpc_card_ask(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_card_ask(
+        self: &Arc<Self>,
+        mut params: Value,
+    ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: CardAskParams = parse_params(params)?;
         let post = CardPostParams {
             swarm_id: params.swarm_id,
@@ -596,15 +602,23 @@ impl DaemonState {
             attach_to_session: params.attach_to_session,
             tool_call_id: params.tool_call_id,
         };
-        self.post_card_inner(post).await
+        self.post_card_inner(&caller, post).await
     }
 
-    pub(crate) async fn rpc_card_post(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_card_post(
+        self: &Arc<Self>,
+        mut params: Value,
+    ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: CardPostParams = parse_params(params)?;
-        self.post_card_inner(params).await
+        self.post_card_inner(&caller, params).await
     }
 
-    async fn post_card_inner(self: &Arc<Self>, params: CardPostParams) -> Result<Value, RpcError> {
+    async fn post_card_inner(
+        self: &Arc<Self>,
+        caller: &crate::state::CallerKind,
+        mut params: CardPostParams,
+    ) -> Result<Value, RpcError> {
         let (scope_id, explicit_swarm_id) = resolve_card_scope(params.swarm_id, params.scope_id)?;
         if params.from.trim().is_empty() {
             return Err(RpcError::new(
@@ -612,11 +626,28 @@ impl DaemonState {
                 "card.post 'from' must not be empty",
             ));
         }
-        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+        let target_project = self.scope_owning_project_including_cos(&scope_id).await;
+        let not_found_msg = if let Some(ref sw) = explicit_swarm_id {
+            format!("swarm '{sw}' not found")
+        } else {
+            format!("scope '{scope_id}' not found")
+        };
+        self.enforce_single_voice_and_project_boundary(
+            caller,
+            target_project.as_ref(),
+            true,
+            "card.post",
+            Some(&not_found_msg),
+        )
+        .await?;
+        let (bound_from, delegated_by) = self.authorize_and_bind_actor_and_delegation(
+            caller,
             &params.from,
             params.delegated_by.as_deref(),
-        )
-        .map_err(map_core_err)?;
+            target_project.as_ref(),
+            false,
+        )?;
+        params.from = bound_from;
 
         let mut to: Vec<String> = params
             .to
@@ -652,10 +683,12 @@ impl DaemonState {
         payload
             .validate()
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-        if matches!(payload.kind, CardKind::Approval { .. }) && delegated_by.is_some() {
+        if matches!(payload.kind, CardKind::Approval { .. })
+            && (delegated_by.is_some() || matches!(caller, crate::state::CallerKind::Agent(_)))
+        {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
-                "CardKind::Approval cannot be posted with 'delegated_by' ([D68]/[D70])",
+                "CardKind::Approval cannot be posted by delegated or agent callers ([D68]/[D70])",
             ));
         }
 
@@ -900,8 +933,9 @@ impl DaemonState {
     pub(crate) async fn rpc_card_respond(
         self: &Arc<Self>,
         caller: &RpcCallerContext,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller_kind = self.extract_caller_kind_from_params(&mut params)?;
         let mut params: CardRespondParams = parse_params(params)?;
         let (bare_card_id, inferred_scope) = parse_qualified_card_id(&params.card_id);
         if params.from.trim().is_empty() {
@@ -922,11 +956,31 @@ impl DaemonState {
                 Some(pair) => pair,
                 None => (self.find_local_scope_for_card(&params.card_id).await?, None),
             };
-        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+        let target_project = self.scope_owning_project_including_cos(&scope_id).await;
+        let not_found_msg = if let Some(ref sw) = explicit_swarm_id {
+            format!("swarm '{sw}' not found")
+        } else {
+            format!(
+                "card '{}' not found in any local swarm or scope",
+                params.card_id
+            )
+        };
+        self.enforce_single_voice_and_project_boundary(
+            &caller_kind,
+            target_project.as_ref(),
+            true,
+            "card.respond",
+            Some(&not_found_msg),
+        )
+        .await?;
+        let (bound_from, delegated_by) = self.authorize_and_bind_actor_and_delegation(
+            &caller_kind,
             &params.from,
             params.delegated_by.as_deref(),
-        )
-        .map_err(map_core_err)?;
+            target_project.as_ref(),
+            false,
+        )?;
+        params.from = bound_from;
         let data_json_commit = params.data_json.as_ref().and_then(|v| {
             v.get("commit_sha")
                 .or_else(|| v.get("fix_commit"))
@@ -1100,6 +1154,17 @@ impl DaemonState {
                 }
 
                 // Only the owner ("user") may decide receiver-side Approval cards ([D68]/[D70]).
+                if delegated_by.is_some()
+                    || matches!(caller_kind, crate::state::CallerKind::Agent(_))
+                {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "approval card '{}' is strictly owner-only and cannot be decided by delegated or agent callers ([D68]/[D70])",
+                            target_card.card_id
+                        ),
+                    ));
+                }
                 if params.from != "user" {
                     return Err(RpcError::new(
                         RpcError::INVALID_PARAMS,
@@ -1601,8 +1666,9 @@ impl DaemonState {
     /// (`OPP-06`, `[D83]`, `[D85]`, `PR-06`, `PR-08`, ADR 0021).
     pub(crate) async fn rpc_card_triage(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller_kind = self.extract_caller_kind_from_params(&mut params)?;
         let mut params: CardTriageParams = parse_params(params)?;
         let (bare_card_id, inferred_scope) = parse_qualified_card_id(&params.card_id);
         if params.actor.trim().is_empty() {
@@ -1623,17 +1689,46 @@ impl DaemonState {
                 Some(pair) => pair,
                 None => (self.find_local_scope_for_card(&params.card_id).await?, None),
             };
+        let target_project = self.scope_owning_project_including_cos(&scope_id).await;
+        let not_found_msg = if let Some(ref sw) = explicit_swarm_id {
+            format!("swarm '{sw}' not found")
+        } else {
+            format!(
+                "card '{}' not found in any local swarm or scope",
+                params.card_id
+            )
+        };
+        self.enforce_single_voice_and_project_boundary(
+            &caller_kind,
+            target_project.as_ref(),
+            true,
+            "card.triage",
+            Some(&not_found_msg),
+        )
+        .await?;
+        let (mut bound_actor, delegated_by) = self.authorize_and_bind_actor_and_delegation(
+            &caller_kind,
+            &params.actor,
+            params.delegated_by.as_deref(),
+            target_project.as_ref(),
+            true,
+        )?;
+        // Normalize `"cos.<slug>"` to canonical board actor `"cos/<slug>"` so SwarmManager
+        // validates project-scoped actor membership while inbox projects `"cos.<slug>"`.
+        if let Some(slug) = ScopeId::new(&bound_actor)
+            .ok()
+            .and_then(|sc| epsilon_core::parse_project_cos_scope_id(&sc))
+        {
+            bound_actor = format!("cos/{slug}");
+        }
+        params.actor = bound_actor;
+
         if params.snoozed_until_ms == Some(0) {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
                 "card.triage 'snoozed_until_ms' must be > 0 when set",
             ));
         }
-        let delegated_by = epsilon_core::swarm::validate_delegated_by(
-            &params.actor,
-            params.delegated_by.as_deref(),
-        )
-        .map_err(map_core_err)?;
 
         let candidate_swarm_id = SwarmId::from(scope_id.as_str());
         let existing_swarm = self
@@ -1650,16 +1745,31 @@ impl DaemonState {
         }
 
         let now_ms = self.clock().now_ms();
-        let wake_on_activity = params
-            .wake_on_activity
-            .unwrap_or(params.snoozed_until_ms.is_some());
-
-        let op = CardTriageOp {
-            card_id: params.card_id.clone(),
-            actor: params.actor.clone(),
-            snoozed_until_ms: params.snoozed_until_ms,
-            wake_on_activity,
-            updated_at_ms: now_ms,
+        let op = if let Some(ref rec) = params.recommendation {
+            if params.snoozed_until_ms.is_some() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "card.triage 'recommendation' cannot be combined with 'snoozed_until_ms'",
+                ));
+            }
+            CardTriageOp::recommend(
+                params.card_id.clone(),
+                params.actor.clone(),
+                rec.clone(),
+                now_ms,
+            )
+        } else {
+            let wake_on_activity = params
+                .wake_on_activity
+                .unwrap_or(params.snoozed_until_ms.is_some());
+            CardTriageOp {
+                card_id: params.card_id.clone(),
+                actor: params.actor.clone(),
+                snoozed_until_ms: params.snoozed_until_ms,
+                wake_on_activity,
+                updated_at_ms: now_ms,
+                recommendation: None,
+            }
         };
         op.validate()
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
@@ -1787,9 +1897,10 @@ impl DaemonState {
 
     async fn transition_card_state(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
         status: BoardResolutionStatus,
     ) -> Result<Value, RpcError> {
+        let caller_kind = self.extract_caller_kind_from_params(&mut params)?;
         let explicit_commit_sha = extract_optional_string_field(&params, "commit_sha")?;
         let explicit_fix_commit = extract_optional_string_field(&params, "fix_commit")?;
         let mut params: CardTransitionParams = parse_params(params)?;
@@ -1813,11 +1924,35 @@ impl DaemonState {
                 Some(pair) => pair,
                 None => (self.find_local_scope_for_card(&params.card_id).await?, None),
             };
-        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+        let target_project = self.scope_owning_project_including_cos(&scope_id).await;
+        let not_found_msg = if let Some(ref sw) = explicit_swarm_id {
+            format!("swarm '{sw}' not found")
+        } else {
+            format!(
+                "card '{}' not found in any local swarm or scope",
+                params.card_id
+            )
+        };
+        self.enforce_single_voice_and_project_boundary(
+            &caller_kind,
+            target_project.as_ref(),
+            true,
+            if status == BoardResolutionStatus::Dismissed {
+                "card.cancel"
+            } else {
+                "card.resolve"
+            },
+            Some(&not_found_msg),
+        )
+        .await?;
+        let (bound_from, delegated_by) = self.authorize_and_bind_actor_and_delegation(
+            &caller_kind,
             &params.from,
             params.delegated_by.as_deref(),
-        )
-        .map_err(map_core_err)?;
+            target_project.as_ref(),
+            false,
+        )?;
+        params.from = bound_from;
         let resolved_commit = resolve_optional_commit_param(
             explicit_commit_sha.as_deref(),
             explicit_fix_commit.as_deref(),
@@ -1846,12 +1981,24 @@ impl DaemonState {
             let author_peer = bus_kp.peer_id();
             let (entry, card, wake_ups, member_meta, wakeup_guards) = {
                 let mut swarm = swarm_arc.lock().await;
-                if swarm.project_card(&params.card_id, now_ms).is_none() {
+                let Some(existing_card) = swarm.project_card(&params.card_id, now_ms) else {
                     return Err(RpcError::new(
                         error_codes::NOT_FOUND,
                         format!(
                             "card '{}' not found in swarm '{}'",
                             params.card_id, candidate_swarm_id
+                        ),
+                    ));
+                };
+                if matches!(existing_card.kind, CardKind::Approval { .. })
+                    && (delegated_by.is_some()
+                        || matches!(caller_kind, crate::state::CallerKind::Agent(_)))
+                {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "approval card '{}' is strictly owner-only and cannot be resolved or cancelled by delegated or agent callers ([D68]/[D70])",
+                            existing_card.card_id
                         ),
                     ));
                 }
@@ -1931,12 +2078,24 @@ impl DaemonState {
             let _lock = self.scope_board_lock().lock().await;
             let mut entries = self.load_scope_board_entries(&scope_id).await?;
             let (cards, _) = project_scope_cards(&scope_id, &entries, now_ms);
-            if !cards.iter().any(|c| c.card_id == params.card_id) {
+            let Some(existing_card) = cards.iter().find(|c| c.card_id == params.card_id) else {
                 return Err(RpcError::new(
                     error_codes::NOT_FOUND,
                     format!(
                         "card '{}' not found in scope '{}'",
                         params.card_id, scope_id
+                    ),
+                ));
+            };
+            if matches!(existing_card.kind, CardKind::Approval { .. })
+                && (delegated_by.is_some()
+                    || matches!(caller_kind, crate::state::CallerKind::Agent(_)))
+            {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "approval card '{}' is strictly owner-only and cannot be resolved or cancelled by delegated or agent callers ([D68]/[D70])",
+                        existing_card.card_id
                     ),
                 ));
             }
@@ -2071,6 +2230,7 @@ impl DaemonState {
         let mut cards: Vec<Card> = Vec::new();
         let mut triage_map: BTreeMap<String, CardTriageState> = BTreeMap::new();
 
+        let caller_project_cos = Self::caller_project_cos_slug(&caller);
         let sealed_slugs = if caller_is_global_cos {
             self.sealed_project_slugs().await
         } else {
@@ -2079,6 +2239,22 @@ impl DaemonState {
 
         if let Some((ref scope_id, ref explicit_swarm_id)) = resolved_scope {
             let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+            if caller_project_cos.is_some() {
+                let target_project = self.scope_owning_project_including_cos(scope_id).await;
+                let not_found_msg = if explicit_swarm_id.is_some() {
+                    format!("swarm '{candidate_swarm_id}' not found")
+                } else {
+                    format!("scope '{scope_id}' not found")
+                };
+                self.enforce_single_voice_and_project_boundary(
+                    &caller,
+                    target_project.as_ref(),
+                    false,
+                    "card.list",
+                    Some(&not_found_msg),
+                )
+                .await?;
+            }
             if caller_is_global_cos && self.is_scope_in_sealed_project(scope_id).await {
                 if explicit_swarm_id.is_some() {
                     return Err(RpcError::new(
@@ -2115,6 +2291,11 @@ impl DaemonState {
                 self.swarms_map().lock().await.values().cloned().collect();
             for swarm_arc in swarm_arcs {
                 let swarm = swarm_arc.lock().await;
+                if let Some(ref owner_slug) = caller_project_cos
+                    && swarm.roster().project.as_ref() != Some(owner_slug)
+                {
+                    continue;
+                }
                 if caller_is_global_cos
                     && swarm
                         .roster()
@@ -2128,6 +2309,12 @@ impl DaemonState {
                 triage_map.extend(swarm.project_card_triage_map(now_ms));
             }
             for sc in self.list_all_non_swarm_scope_ids().await? {
+                if let Some(ref owner_slug) = caller_project_cos
+                    && self.scope_owning_project_including_cos(&sc).await.as_ref()
+                        != Some(owner_slug)
+                {
+                    continue;
+                }
                 if caller_is_global_cos && self.is_scope_in_sealed_project(&sc).await {
                     continue;
                 }
@@ -2230,8 +2417,25 @@ impl DaemonState {
             merge_qualified_scope(params.swarm_id, params.scope_id, inferred_scope)?;
         let now_ms = self.clock().now_ms();
 
+        let caller_project_cos = Self::caller_project_cos_slug(&caller);
         if let Some((ref scope_id, ref explicit_swarm_id)) = resolved_scope {
             let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+            if caller_project_cos.is_some() {
+                let target_project = self.scope_owning_project_including_cos(scope_id).await;
+                let not_found_msg = if explicit_swarm_id.is_some() {
+                    format!("swarm '{candidate_swarm_id}' not found")
+                } else {
+                    format!("card '{}' not found", params.card_id)
+                };
+                self.enforce_single_voice_and_project_boundary(
+                    &caller,
+                    target_project.as_ref(),
+                    false,
+                    "card.show",
+                    Some(&not_found_msg),
+                )
+                .await?;
+            }
             if caller_is_global_cos && self.is_scope_in_sealed_project(scope_id).await {
                 if explicit_swarm_id.is_some() {
                     return Err(RpcError::new(
@@ -2298,6 +2502,11 @@ impl DaemonState {
             self.swarms_map().lock().await.values().cloned().collect();
         for swarm_arc in swarm_arcs {
             let swarm = swarm_arc.lock().await;
+            if let Some(ref owner_slug) = caller_project_cos
+                && swarm.roster().project.as_ref() != Some(owner_slug)
+            {
+                continue;
+            }
             if caller_is_global_cos
                 && swarm
                     .roster()
@@ -2319,6 +2528,11 @@ impl DaemonState {
         }
 
         for sc in self.list_all_non_swarm_scope_ids().await? {
+            if let Some(ref owner_slug) = caller_project_cos
+                && self.scope_owning_project_including_cos(&sc).await.as_ref() != Some(owner_slug)
+            {
+                continue;
+            }
             if caller_is_global_cos && self.is_scope_in_sealed_project(&sc).await {
                 continue;
             }
@@ -2351,8 +2565,9 @@ impl DaemonState {
     pub(crate) async fn rpc_card_promote(
         self: &Arc<Self>,
         caller: &RpcCallerContext,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller_kind = self.extract_caller_kind_from_params(&mut params)?;
         let params: CardPromoteParams = parse_params(params)?;
         let _ = ScopeId::new(params.source_scope_id.as_str())
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
@@ -2371,15 +2586,36 @@ impl DaemonState {
             ));
         }
 
-        // Enforce `Sealed` boundary containment BEFORE finding or snapshotting `FilePresentationRef::Live`
-        // into CAS (`PR-08`): forbid promoting cards out of a `Sealed` scope into `user-agent` or
-        // any other/Standard scope.
+        // Enforce Single-Voice Delegation Gate, `[D58]` project containment, and `Sealed`
+        // anti-oracle BEFORE loading `source_card` or snapshotting `FilePresentationRef::Live`
+        // into CAS (`PR-08`).
         let source_project = self
             .scope_owning_project_including_cos(&params.source_scope_id)
             .await;
         let target_project = self
             .scope_owning_project_including_cos(&params.target_scope_id)
             .await;
+        let source_not_found = format!(
+            "card '{}' not found in source scope '{}'",
+            params.card_id, params.source_scope_id
+        );
+        self.enforce_single_voice_and_project_boundary(
+            &caller_kind,
+            source_project.as_ref(),
+            false,
+            "card.promote",
+            Some(&source_not_found),
+        )
+        .await?;
+        let target_not_found = format!("scope '{}' not found", params.target_scope_id);
+        self.enforce_single_voice_and_project_boundary(
+            &caller_kind,
+            target_project.as_ref(),
+            true,
+            "card.promote",
+            Some(&target_not_found),
+        )
+        .await?;
         if let Some(ref src_slug) = source_project
             && self.is_project_sealed(src_slug).await
             && target_project.as_ref() != Some(src_slug)
@@ -2482,7 +2718,7 @@ impl DaemonState {
             attach_to_session: params.attach_to_session,
             tool_call_id: None,
         };
-        let mut val = self.post_card_inner(post).await?;
+        let mut val = self.post_card_inner(&caller_kind, post).await?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("scope_id".to_owned(), json!(target_scope));
         }
@@ -2558,8 +2794,9 @@ impl DaemonState {
     pub(crate) async fn rpc_card_cite(
         self: &Arc<Self>,
         _caller: &RpcCallerContext,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let _caller_kind = self.extract_caller_kind_from_params(&mut params)?;
         let params: CardCiteParams = parse_params(params)?;
         validate_id_slug("session_id", params.session_id.as_str())?;
         let _ = ScopeId::new(params.scope_id.as_str())
@@ -2847,6 +3084,7 @@ pub(crate) fn project_scope_cards(
                 {
                     if let Some(dj) = data_json
                         && let Ok(op) = serde_json::from_value::<CardTriageOp>(dj.clone())
+                        && !op.is_recommend()
                     {
                         triage_ops.insert(op.card_id.clone(), op);
                     }

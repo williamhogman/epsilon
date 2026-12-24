@@ -1886,7 +1886,10 @@ impl OsProcessRunner {
             cmd.env(key, default_val);
         }
 
-        // 1. Base daemon env (strip inherited `DIRENV_*` when mode != `Off`).
+        // 1. Base daemon env (strip inherited `DIRENV_*` when mode != `Off`, and ALWAYS strip
+        //    ambient `EPSILON_CALLER_TOKEN` so only the daemon-minted session token in `req.env`
+        //    can ever reach a child process).
+        cmd.env_remove(crate::state::ENV_EPSILON_CALLER_TOKEN);
         if effective_mode != DirenvMode::Off {
             for (k, _) in std::env::vars_os() {
                 if k.to_str().is_some_and(|s| s.starts_with("DIRENV_")) {
@@ -1895,9 +1898,22 @@ impl OsProcessRunner {
             }
         }
 
-        // 2. Apply `DirenvDelta` (`Some(v)` -> `env`, `None` -> `env_remove`).
+        // 2. Apply `DirenvDelta` (`Some(v)` -> `env`, `None` -> `env_remove`), skipping protected
+        //    daemon identity env vars so `.envrc` can NEVER inject or clobber
+        //    `EPSILON_CALLER_TOKEN` (even when `req.env` omits it).
         if let Some(delta) = direnv_delta {
             for (k, v) in &delta.vars {
+                if matches!(
+                    k.as_str(),
+                    "EPSILON_CALLER_TOKEN"
+                        | "EPSILON_AGENT"
+                        | "EPSILON_SESSION"
+                        | "EPSILON_SCOPE"
+                        | "EPSILON_SWARM"
+                        | "EPSILON_SOCK"
+                ) {
+                    continue;
+                }
                 match v {
                     Some(val) => {
                         cmd.env(k, val);

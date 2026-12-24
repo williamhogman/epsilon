@@ -1777,6 +1777,8 @@ pub fn build_inbox_triage_request(request_json: &str) -> Result<BuiltInboxTriage
         snoozed_until_ms: req.snoozed_until_ms,
         wake_on_activity: req.wake_on_activity,
         updated_at_ms: req.updated_at_ms.unwrap_or(0),
+
+        recommendation: None,
     };
     op.validate()
         .map_err(|err| FfiError::InvalidInput(format!("invalid card triage op: {err}")))?;

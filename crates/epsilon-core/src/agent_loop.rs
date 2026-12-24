@@ -100,6 +100,10 @@ pub struct AgentLoopConfig {
     /// Optional scope ID injected into `bash` as `$EPSILON_SCOPE` (Spec §4.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_id: Option<ScopeId>,
+    /// Optional daemon-minted caller token injected into `bash` as `$EPSILON_CALLER_TOKEN`
+    /// (`#7 §3.2`, `F2-C4`, Slice A2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_token: Option<String>,
     /// Optional system instruction sent with every `ModelRequest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_instruction: Option<String>,
@@ -136,6 +140,7 @@ impl AgentLoopConfig {
             agent_name: "solo".to_owned(),
             swarm_id: None,
             scope_id: None,
+            caller_token: None,
             system_instruction: None,
             bash_tail_max_bytes: DEFAULT_BASH_TAIL_MAX_BYTES,
             view_image_max_bytes: DEFAULT_VIEW_IMAGE_MAX_BYTES,
@@ -149,6 +154,12 @@ impl AgentLoopConfig {
     /// Builder helper setting `scope_id` injected into `bash` as `$EPSILON_SCOPE`.
     pub fn with_scope_id(mut self, scope_id: ScopeId) -> Self {
         self.scope_id = Some(scope_id);
+        self
+    }
+
+    /// Builder helper setting `caller_token` injected into `bash` as `$EPSILON_CALLER_TOKEN`.
+    pub fn with_caller_token(mut self, token: impl Into<String>) -> Self {
+        self.caller_token = Some(token.into());
         self
     }
 }
@@ -1121,6 +1132,11 @@ impl AgentLoop {
             .await
     }
 
+    /// Set or replace the daemon-minted `$EPSILON_CALLER_TOKEN` injected into `bash` subprocesses.
+    pub fn set_caller_token(&mut self, token: Option<String>) {
+        self.config.caller_token = token;
+    }
+
     /// Submit a user prompt with an optional `idempotency_key` stamped onto the `UserMessage`
     /// entry so concurrent headless CLI callers can correlate their own turn events (`CLI-04`).
     pub async fn submit_prompt_with_key_into(
@@ -1130,10 +1146,27 @@ impl AgentLoop {
         idempotency_key: Option<String>,
         summary: &mut TurnRunSummary,
     ) -> CoreResult<()> {
+        self.submit_prompt_with_provenance_into(text, mode, idempotency_key, None, None, summary)
+            .await
+    }
+
+    /// Submit a user prompt with optional `idempotency_key` and explicit `UserMessage` provenance
+    /// (`from` / `delegated_by`, `PR-08` Slice A2).
+    pub async fn submit_prompt_with_provenance_into(
+        &mut self,
+        text: impl Into<String>,
+        mode: PromptMode,
+        idempotency_key: Option<String>,
+        from: Option<String>,
+        delegated_by: Option<String>,
+        summary: &mut TurnRunSummary,
+    ) -> CoreResult<()> {
         self.append_entry_with_key(
             EntryKind::UserMessage {
                 text: text.into(),
                 mode,
+                from,
+                delegated_by,
             },
             idempotency_key,
         )
@@ -1684,6 +1717,9 @@ impl AgentLoop {
         if let Some(scope_id) = &self.config.scope_id {
             env.insert("EPSILON_SCOPE".to_owned(), scope_id.as_str().to_owned());
         }
+        if let Some(token) = &self.config.caller_token {
+            env.insert("EPSILON_CALLER_TOKEN".to_owned(), token.clone());
+        }
         if let Some(mode) = self.config.sandbox_mode {
             let mode_str = match mode {
                 AttachmentMode::RemoteExec => "remote_exec",
@@ -2083,8 +2119,16 @@ impl AgentLoop {
                 mode,
                 idempotency_key,
             } => {
-                self.append_entry_with_key(EntryKind::UserMessage { text, mode }, idempotency_key)
-                    .await
+                self.append_entry_with_key(
+                    EntryKind::UserMessage {
+                        text,
+                        mode,
+                        from: None,
+                        delegated_by: None,
+                    },
+                    idempotency_key,
+                )
+                .await
             }
             QueuedInput::Notice(notice) => {
                 self.append_entry(EntryKind::SystemNotice {
@@ -2172,6 +2216,8 @@ impl AgentLoop {
             kind: EntryKind::UserMessage {
                 text: text.into(),
                 mode,
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: Some(key),
         };
@@ -3412,6 +3458,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: "run checks".to_owned(),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },
@@ -3478,6 +3527,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: "first".to_owned(),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },
@@ -3508,6 +3560,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: "continue".to_owned(),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },
@@ -3551,6 +3606,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: "hi".to_owned(),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },
@@ -3689,6 +3747,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: "hello".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })
@@ -3740,6 +3801,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: "run".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })
@@ -3896,6 +3960,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: "run tool".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })

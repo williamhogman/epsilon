@@ -2651,6 +2651,9 @@ mod tests {
                     kind: EntryKind::UserMessage {
                         text: "promoted history".to_owned(),
                         mode: epsilon_proto::PromptMode::Normal,
+
+                        from: None,
+                        delegated_by: None,
                     },
                     idempotency_key: None,
                 })
@@ -2739,6 +2742,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: "brand new post-migration turn".to_owned(),
                     mode: epsilon_proto::PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             };

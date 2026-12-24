@@ -1688,14 +1688,20 @@ async fn pr10_mid_turn_steer_skips_unstarted_batch_tools_and_followup_waits_for_
         EntryKind::UserMessage {
             mode: PromptMode::Steer,
             text,
-        } if text.contains("pivot to plan B")
+
+        from: None,
+        delegated_by: None,
+    } if text.contains("pivot to plan B")
     ));
     assert!(matches!(
         &branch[8].kind,
         EntryKind::UserMessage {
             mode: PromptMode::FollowUp,
             text,
-        } if text.contains("changelog")
+
+        from: None,
+        delegated_by: None,
+    } if text.contains("changelog")
     ));
 
     // Verify Turn 2's ModelRequest saw the steer message and NOT the follow-up message!
@@ -3014,7 +3020,10 @@ async fn p04_mid_stream_steer_after_thought_only_does_not_persist_partial_assist
         EntryKind::UserMessage {
             mode: PromptMode::Steer,
             text,
-        } if text == "Pivot immediately to plan B!"
+
+        from: None,
+        delegated_by: None,
+    } if text == "Pivot immediately to plan B!"
     ));
     assert!(matches!(
         &branch[3].kind,

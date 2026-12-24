@@ -1188,6 +1188,9 @@ async fn run_suite1_convergence_scenario(seed: u64) -> (String, Vec<String>, usi
             kind: EntryKind::UserMessage {
                 text: format!("dev-server turn {i} (seed {seed})"),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };
@@ -1223,6 +1226,9 @@ async fn run_suite1_convergence_scenario(seed: u64) -> (String, Vec<String>, usi
             kind: EntryKind::UserMessage {
                 text: format!("laptop offline draft turn {i} (seed {seed})"),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };
@@ -1318,6 +1324,8 @@ async fn run_suite1_convergence_scenario(seed: u64) -> (String, Vec<String>, usi
                 snoozed_until_ms: Some(clock.now_ms() + 3_600_000),
                 wake_on_activity: true,
                 updated_at_ms: clock.now_ms(),
+
+                recommendation: None,
             },
         },
     );
@@ -1829,6 +1837,9 @@ async fn suite3_mid_turn_crash_repair_torn_tail_and_interior_corruption() {
             kind: EntryKind::UserMessage {
                 text: "Run cargo test and check git status".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })
@@ -2165,6 +2176,9 @@ async fn suite4_vm_destruction_break_glass_takeover_and_tombstone_revocation() {
                     EntryKind::UserMessage {
                         text: format!("historical turn {step} authored before VM loss"),
                         mode: PromptMode::Normal,
+
+                        from: None,
+                        delegated_by: None,
                     }
                 },
                 idempotency_key: None,
@@ -2290,6 +2304,9 @@ async fn suite4_vm_destruction_break_glass_takeover_and_tombstone_revocation() {
                 kind: EntryKind::UserMessage {
                     text: format!("resumed turn {step} on freshly enrolled VM"),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             };
@@ -2345,6 +2362,9 @@ async fn suite4_vm_destruction_break_glass_takeover_and_tombstone_revocation() {
                     kind: EntryKind::UserMessage {
                         text: "zombie post after revocation".to_owned(),
                         mode: PromptMode::Normal,
+
+                        from: None,
+                        delegated_by: None,
                     },
                     idempotency_key: None,
                 }),
@@ -2926,6 +2946,9 @@ async fn adr0021_native_scopesynclog_convergence_tombstone_break_glass_and_lease
             kind: EntryKind::UserMessage {
                 text: "root turn".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };
@@ -2959,6 +2982,9 @@ async fn adr0021_native_scopesynclog_convergence_tombstone_break_glass_and_lease
                     kind: EntryKind::UserMessage {
                         text: "branch A".to_owned(),
                         mode: PromptMode::Normal,
+
+                        from: None,
+                        delegated_by: None,
                     },
                     idempotency_key: None,
                 },
@@ -2997,6 +3023,9 @@ async fn adr0021_native_scopesynclog_convergence_tombstone_break_glass_and_lease
                     kind: EntryKind::UserMessage {
                         text: "branch B".to_owned(),
                         mode: PromptMode::Normal,
+
+                        from: None,
+                        delegated_by: None,
                     },
                     idempotency_key: None,
                 },
@@ -3031,6 +3060,8 @@ async fn adr0021_native_scopesynclog_convergence_tombstone_break_glass_and_lease
                 wake_on_activity: true,
                 updated_at_ms: clock.now_ms(),
                 actor: "user".to_owned(),
+
+                recommendation: None,
             }),
             &peer_b,
         );
@@ -3204,6 +3235,9 @@ async fn adr0021_native_scopesynclog_convergence_tombstone_break_glass_and_lease
                     kind: EntryKind::UserMessage {
                         text: "post-revoke".to_owned(),
                         mode: PromptMode::Normal,
+
+                        from: None,
+                        delegated_by: None,
                     },
                     idempotency_key: None,
                 },

@@ -3298,6 +3298,9 @@ async fn p10_drain_restart_cas_recovery_and_mismatched_session_fail_closed_on_st
         kind: EntryKind::UserMessage {
             text: "p10-precommitted-stale-epoch1-prompt".to_owned(),
             mode: PromptMode::Steer,
+
+            from: None,
+            delegated_by: None,
         },
         idempotency_key: Some(precommitted_key.clone()),
     };

@@ -5691,6 +5691,8 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: format!("msg {i}"),
                     mode: PromptMode::Normal,
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             });

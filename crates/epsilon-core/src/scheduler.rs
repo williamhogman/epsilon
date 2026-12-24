@@ -943,6 +943,8 @@ mod tests {
             snoozed_until_ms: Some(99_000),
             wake_on_activity: true,
             updated_at_ms: 1_500,
+
+            recommendation: None,
         };
         let triage_entry = BoardEntry {
             seq: 1,

@@ -747,6 +747,9 @@ async fn promote_solo_session_preserves_multibranch_tree_verbatim_and_fails_clos
         kind: EntryKind::UserMessage {
             text: "Investigate gateway".to_owned(),
             mode: PromptMode::Normal,
+
+            from: None,
+            delegated_by: None,
         },
         idempotency_key: None,
     })
@@ -791,6 +794,9 @@ async fn promote_solo_session_preserves_multibranch_tree_verbatim_and_fails_clos
         kind: EntryKind::UserMessage {
             text: "Branch A idea".to_owned(),
             mode: PromptMode::Normal,
+
+            from: None,
+            delegated_by: None,
         },
         idempotency_key: None,
     })

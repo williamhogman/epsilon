@@ -87,6 +87,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: "Run cargo test".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })
@@ -174,6 +177,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: "Summarize results.".to_owned(),
                 mode: PromptMode::FollowUp,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })
@@ -621,6 +627,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: text.to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         }

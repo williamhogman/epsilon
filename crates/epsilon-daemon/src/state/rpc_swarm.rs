@@ -31,7 +31,7 @@ use super::params::{
     validate_model_config_rpc,
 };
 use super::rpc_session::build_summary_from_agent;
-use super::{DaemonState, PendingSessionWork, SessionRecord};
+use super::{CallerKind, DaemonState, PendingSessionWork, SessionRecord};
 use crate::mesh_dispatch::{RemoteKillDispatchParams, RemoteSpawnDispatchParams};
 
 /// Bounded wait for `record.agent.lock()` after requesting turn cancellation and killing the
@@ -119,9 +119,18 @@ pub(crate) fn map_board_sender_core_err(
 impl DaemonState {
     pub(crate) async fn rpc_swarm_create(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: SwarmCreateParams = parse_params(params)?;
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            params.project.as_ref(),
+            true,
+            "swarm.create",
+            None,
+        )
+        .await?;
         if params.title.trim().is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
@@ -268,6 +277,19 @@ impl DaemonState {
             validate_project_slug(slug.as_str()).map_err(map_core_err)?;
         }
         let caller_is_global_cos = Self::is_global_cos_caller(&caller);
+        let caller_project_cos = Self::caller_project_cos_slug(&caller);
+        if let Some(ref requested_project) = params.project
+            && caller_project_cos.is_some()
+        {
+            self.enforce_single_voice_and_project_boundary(
+                &caller,
+                Some(requested_project),
+                false,
+                "swarm.list",
+                None,
+            )
+            .await?;
+        }
         let sealed_slugs = if caller_is_global_cos {
             self.sealed_project_slugs().await
         } else {
@@ -279,6 +301,11 @@ impl DaemonState {
         for swarm_arc in arcs {
             let roster = swarm_arc.lock().await.roster().clone();
             if !params.include_archived && roster.archived {
+                continue;
+            }
+            if let Some(ref owner_slug) = caller_project_cos
+                && roster.project.as_ref() != Some(owner_slug)
+            {
                 continue;
             }
             if caller_is_global_cos
@@ -300,9 +327,20 @@ impl DaemonState {
         Ok(json!({ "swarms": rosters }))
     }
 
-    pub(super) async fn rpc_swarm_archive(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_swarm_archive(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: SwarmArchiveParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let target_project = self.swarm_owning_project(&params.swarm_id).await;
+        let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            true,
+            "swarm.archive",
+            Some(&not_found_msg),
+        )
+        .await?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
 
         // Collect loaded `SessionRecord`s for current members BEFORE acquiring `swarm_arc` for the
@@ -401,9 +439,20 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_swarm_status(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_swarm_status(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: SwarmIdParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let target_project = self.swarm_owning_project(&params.swarm_id).await;
+        let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            false,
+            "swarm.status",
+            Some(&not_found_msg),
+        )
+        .await?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let (roster, last_board_seq, shared_cached_content) = {
             let swarm = swarm_arc.lock().await;
@@ -427,9 +476,20 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_swarm_tree(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_swarm_tree(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: SwarmIdParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let target_project = self.swarm_owning_project(&params.swarm_id).await;
+        let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            false,
+            "swarm.tree",
+            Some(&not_found_msg),
+        )
+        .await?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let swarm = swarm_arc.lock().await;
         let tree = swarm.build_tree();
@@ -449,6 +509,27 @@ impl DaemonState {
     pub(crate) async fn rpc_swarm_add(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SwarmAddParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let caller_kind = if let Some(ref raw_token) = params.caller_token {
+            let caller = self.authenticate_caller_token(raw_token).ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "invalid or expired 'caller_token' on swarm.spawn/swarm.add (F2-C4)",
+                )
+            })?;
+            CallerKind::Agent(caller)
+        } else {
+            CallerKind::HumanOperator
+        };
+        let target_project = self.swarm_owning_project(&params.swarm_id).await;
+        let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
+        self.enforce_single_voice_and_project_boundary(
+            &caller_kind,
+            target_project.as_ref(),
+            true,
+            "swarm.spawn",
+            Some(&not_found_msg),
+        )
+        .await?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
 
         let compute_provider = if let Some(ref raw_provider) = params.provider {
@@ -1030,10 +1111,21 @@ impl DaemonState {
 
     pub(super) async fn rpc_swarm_model(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: SwarmModelParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let target_project = self.swarm_owning_project(&params.swarm_id).await;
+        let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            true,
+            "swarm.model",
+            Some(&not_found_msg),
+        )
+        .await?;
         if params.model.is_none()
             && params.google_search.is_none()
             && params.url_context.is_none()
@@ -1197,9 +1289,23 @@ impl DaemonState {
         Ok(json!({ "member": updated }))
     }
 
-    pub(crate) async fn rpc_swarm_kill(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_swarm_kill(
+        self: &Arc<Self>,
+        mut params: Value,
+    ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: SwarmKillParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let target_project = self.swarm_owning_project(&params.swarm_id).await;
+        let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            true,
+            "swarm.kill",
+            Some(&not_found_msg),
+        )
+        .await?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let requester = params
             .requester
@@ -2888,9 +2994,20 @@ impl DaemonState {
         .await
     }
 
-    pub(crate) async fn rpc_board_tail(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_board_tail(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: BoardTailParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let target_project = self.swarm_owning_project(&params.swarm_id).await;
+        let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            false,
+            "board.tail",
+            Some(&not_found_msg),
+        )
+        .await?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let swarm = swarm_arc.lock().await;
         let since_seq = params.since_seq.unwrap_or(0);

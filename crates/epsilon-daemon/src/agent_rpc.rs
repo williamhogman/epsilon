@@ -387,6 +387,24 @@ impl DaemonState {
 
         match resolved_kind {
             AgentKind::Solo => {
+                // Enforce Single-Voice Delegation Gate & `[D58]` project containment when spawning
+                // a solo agent attached to a project `scope_id` or project workspace path.
+                let solo_target_project = if let Some(raw_scope) =
+                    map.get("scope_id").and_then(Value::as_str)
+                    && let Ok(sc) = ScopeId::new(raw_scope)
+                {
+                    self.scope_owning_project_including_cos(&sc).await
+                } else {
+                    None
+                };
+                self.enforce_single_voice_and_project_boundary(
+                    &caller,
+                    solo_target_project.as_ref(),
+                    true,
+                    "agent.spawn",
+                    Some("target scope not found"),
+                )
+                .await?;
                 let agent_authored_prov = match &caller {
                     CallerKind::Agent(id) => {
                         // F2-C4: strictly IGNORE any client-supplied provenance!
@@ -623,6 +641,15 @@ impl DaemonState {
                     }
                     None => (self.config().home_dir.to_string_lossy().into_owned(), None),
                 };
+                let not_found_msg = format!("swarm '{swid}' not found");
+                self.enforce_single_voice_and_project_boundary(
+                    &caller,
+                    project_opt.as_ref(),
+                    true,
+                    "agent.spawn",
+                    Some(&not_found_msg),
+                )
+                .await?;
                 let (policy, kind) = {
                     let scopes = self.scope_store().lock().await;
                     if let Some(ref proj) = project_opt

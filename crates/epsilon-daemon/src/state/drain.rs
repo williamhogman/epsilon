@@ -2600,7 +2600,7 @@ impl DaemonState {
                             // payload cannot establish either recovery or rejection of this
                             // head. An identical but ambiguous stale prompt stays fenced.
                             if !matches!(agent.tree().get(&existing_id).map(|e| &e.kind),
-                                Some(EntryKind::UserMessage { text: prior, mode: prior_mode })
+                                Some(EntryKind::UserMessage { text: prior, mode: prior_mode, .. })
                                     if prior == &text && *prior_mode == mode
                             ) {
                                 warn!(session_id = %entry.session_id, revive_op_id = %key,

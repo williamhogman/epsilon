@@ -381,7 +381,11 @@ pub async fn connect_local_daemon_with_launch_options(
 }
 
 async fn try_connect_and_ping(socket_path: &Path) -> Result<RpcClient, RpcClientError> {
-    let client = RpcClient::connect_unix(socket_path).await?;
+    let client = RpcClient::connect_unix(socket_path)
+        .await?
+        .with_default_caller_token(
+            std::env::var(epsilon_daemon::state::ENV_EPSILON_CALLER_TOKEN).ok(),
+        );
     client.call("daemon.ping", json!({})).await?;
     Ok(client)
 }

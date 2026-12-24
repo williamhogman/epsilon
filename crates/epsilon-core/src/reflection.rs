@@ -3007,6 +3007,9 @@ mod tests {
                 EntryKind::UserMessage {
                     text: "run tests".to_owned(),
                     mode: Default::default(),
+
+                    from: None,
+                    delegated_by: None,
                 },
             ),
             entry(

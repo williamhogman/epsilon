@@ -440,6 +440,8 @@ mod tail_tests {
                 kind: EntryKind::UserMessage {
                     text: format!("msg {i}"),
                     mode: PromptMode::Normal,
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             })
@@ -489,6 +491,9 @@ mod tail_tests {
                 kind: EntryKind::UserMessage {
                     text: "x".repeat(i as usize * 10),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             })
@@ -546,6 +551,9 @@ mod tail_tests {
             kind: EntryKind::UserMessage {
                 text: "root".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })
@@ -557,6 +565,9 @@ mod tail_tests {
             kind: EntryKind::UserMessage {
                 text: "child".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })

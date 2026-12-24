@@ -63,6 +63,9 @@ fn write_large_session_jsonl(
             kind: EntryKind::UserMessage {
                 text,
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })
@@ -370,6 +373,9 @@ async fn session_open_clamping_validation_small_branched_compat_and_oversized_si
             kind: EntryKind::UserMessage {
                 text: "branch A".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })
@@ -383,6 +389,9 @@ async fn session_open_clamping_validation_small_branched_compat_and_oversized_si
             kind: EntryKind::UserMessage {
                 text: "branch B".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })

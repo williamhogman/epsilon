@@ -174,7 +174,11 @@ struct InboxTriageParams {
     #[serde(default)]
     wake_on_activity: Option<bool>,
     #[serde(default)]
+    recommendation: Option<String>,
+    #[serde(default, alias = "from")]
     actor: Option<String>,
+    #[serde(default)]
+    delegated_by: Option<String>,
     #[serde(default)]
     peer_id: Option<String>,
     #[serde(default)]
@@ -628,6 +632,7 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let exclude_sealed = Self::is_global_cos_caller(&caller);
+        let project_filter = Self::caller_project_cos_slug(&caller);
         let params: InboxListParams = parse_optional_params(params)?;
         let pending_only = params.pending_only.unwrap_or(true);
         let include_snoozed = params.include_snoozed.unwrap_or(true);
@@ -644,6 +649,7 @@ impl DaemonState {
                 include_snoozed,
                 include_resolved,
                 exclude_sealed,
+                project_filter.as_ref(),
             )
             .await?;
         let mut items = collected.items;
@@ -694,6 +700,7 @@ impl DaemonState {
         include_snoozed: bool,
         include_resolved: bool,
         exclude_sealed: bool,
+        project_filter: Option<&ProjectSlug>,
     ) -> Result<LocalInboxState, RpcError> {
         // Drain any newly arrived `ALPN_DISPATCH` frames so the inbox reflects live dispatches.
         let _ = self.poll_inbound_dispatch_frames().await;
@@ -708,13 +715,17 @@ impl DaemonState {
 
         // Acquire `dispatch_lock` in a tight scope and release it BEFORE acquiring `swarms_map`
         // locks to guarantee a strict lock order with zero inversion risk.
-        let (approvals, all_approvals, pending_count, triage_ops) = {
+        let (approvals, all_approvals, pending_count, mut triage_ops) = {
             let _guard = self.dispatch_lock().lock().await;
             let store = self.load_approval_store().await.map_err(map_core_err)?;
             let triage_store = self.load_card_triage_store().await.map_err(map_core_err)?;
             let now_ms = self.clock().now_ms();
             let mut approvals = store.list(pending_only, now_ms);
             let mut all_approvals = store.list(false, now_ms);
+            if let Some(only_proj) = project_filter {
+                approvals.retain(|r| &r.project == only_proj);
+                all_approvals.retain(|r| &r.project == only_proj);
+            }
             if exclude_sealed && !sealed_slugs.is_empty() {
                 approvals.retain(|r| !sealed_slugs.contains(&r.project));
                 all_approvals.retain(|r| !sealed_slugs.contains(&r.project));
@@ -754,6 +765,11 @@ impl DaemonState {
         for swarm_arc in swarm_arcs {
             let swarm = swarm_arc.lock().await;
             let roster = swarm.roster();
+            if let Some(only_proj) = project_filter
+                && roster.project.as_ref() != Some(only_proj)
+            {
+                continue;
+            }
             if exclude_sealed
                 && roster
                     .project
@@ -770,9 +786,15 @@ impl DaemonState {
 
             let swarm_cards = swarm.project_cards(now_ms);
             // Record causal activity timestamps for wake-on-activity from child cards,
-            // direct board replies (`reply_to`), and thread activity (`thread_id`).
+            // direct board replies (`reply_to`), and thread activity (`thread_id`), while
+            // replaying durable `CARD_TRIAGE_TYPE_TAG` ops (snooze + CoS recommendations)
+            // without counting triage ops as causal wake activity.
             let mut thread_latest_ts: BTreeMap<String, u64> = BTreeMap::new();
             for entry in swarm.board_entries(0) {
+                if let Some(op) = epsilon_core::extract_card_triage(&entry) {
+                    triage_ops.push(op);
+                    continue;
+                }
                 if let Some(ref reply_to) = entry.reply_to {
                     activity_timestamps
                         .entry(reply_to.clone())
@@ -833,6 +855,11 @@ impl DaemonState {
         // Also include standalone non-Swarm scoped Cards (`CARD-01`) so Questions and Cards posted
         // via `--scope <id>` appear in the Attention Inbox alongside Swarm-scoped Cards.
         for sc in self.list_all_non_swarm_scope_ids().await? {
+            if let Some(only_proj) = project_filter
+                && self.scope_owning_project_including_cos(&sc).await.as_ref() != Some(only_proj)
+            {
+                continue;
+            }
             if exclude_sealed && self.is_scope_in_sealed_project(&sc).await {
                 continue;
             }
@@ -842,6 +869,10 @@ impl DaemonState {
             let (sc_cards, _) = crate::card_rpc::project_scope_cards(&sc, &entries, now_ms);
             let mut thread_latest_ts: BTreeMap<String, u64> = BTreeMap::new();
             for entry in &entries {
+                if let Some(op) = epsilon_core::extract_card_triage(entry) {
+                    triage_ops.push(op);
+                    continue;
+                }
                 if let Some(ref reply_to) = entry.reply_to {
                     activity_timestamps
                         .entry(reply_to.clone())
@@ -972,9 +1003,11 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let exclude_sealed = Self::is_global_cos_caller(&caller);
+        let project_filter = Self::caller_project_cos_slug(&caller);
         let params: InboxListParams = parse_optional_params(params)?;
         let pending_only = params.pending_only.unwrap_or(true);
-        let include_remote = params.include_remote.unwrap_or(default_include_remote);
+        let include_remote =
+            params.include_remote.unwrap_or(default_include_remote) && project_filter.is_none();
         let include_snoozed = params.include_snoozed.unwrap_or(true);
         let include_resolved = params.include_resolved.unwrap_or(false);
         let remote_timeout_ms = params
@@ -1005,6 +1038,7 @@ impl DaemonState {
                 include_snoozed,
                 include_resolved,
                 exclude_sealed,
+                project_filter.as_ref(),
             )
             .await?;
 
@@ -1219,8 +1253,9 @@ impl DaemonState {
     /// paired peer with a configured SSH host.
     pub(crate) async fn rpc_inbox_triage(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: InboxTriageParams = parse_params(params)?;
         let card_id = params.card_id.trim().to_owned();
         if card_id.is_empty() {
@@ -1229,42 +1264,93 @@ impl DaemonState {
                 "inbox.triage requires non-empty 'card_id' (or 'item_id')",
             ));
         }
-        let actor = params
+        let default_actor = match &caller {
+            crate::state::CallerKind::Agent(id) => id
+                .member_name
+                .clone()
+                .unwrap_or_else(|| id.scope_id.as_str().to_owned()),
+            crate::state::CallerKind::HumanOperator => "user".to_owned(),
+        };
+        let raw_actor = params
             .actor
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("user")
+            .unwrap_or(&default_actor)
             .to_owned();
-        let wake_on_activity = params.wake_on_activity.unwrap_or(true);
         let updated_at_ms = self.clock().now_ms();
         let target_node = self
             .resolve_inbox_target_node(params.peer_id.as_deref(), params.node.as_deref())
             .await?;
 
-        // Fail closed when triaging a missing local Card / Inbox item (`CARD-05`).
-        if matches!(target_node, InboxTargetNode::Local)
-            && !self
-                .local_inbox_triage_target_exists(&card_id, updated_at_ms)
-                .await?
+        if matches!(target_node, InboxTargetNode::Remote(_))
+            && Self::caller_project_cos_slug(&caller).is_some()
         {
             return Err(RpcError::new(
-                error_codes::NOT_FOUND,
-                format!("card or inbox item '{card_id}' not found"),
+                error_codes::INVALID_STATE,
+                "project CoS cannot triage remote mesh inbox items ([D58])",
             ));
         }
 
-        // A past (or `<= now_ms`) deadline does not actively snooze the card (`CARD-05`).
-        let effective_snoozed_until_ms = params
-            .snoozed_until_ms
-            .filter(|&until| until > updated_at_ms);
+        // Fail closed when triaging a missing local Card / Inbox item (`CARD-05`) and enforce
+        // Single-Voice / project boundary / Sealed containment.
+        let target_project = if matches!(target_node, InboxTargetNode::Local) {
+            let not_found_msg = format!("card or inbox item '{card_id}' not found");
+            let Some(proj) = self
+                .local_inbox_triage_target_project(&card_id, updated_at_ms)
+                .await?
+            else {
+                return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+            };
+            self.enforce_single_voice_and_project_boundary(
+                &caller,
+                proj.as_ref(),
+                true,
+                "card.triage",
+                Some(&not_found_msg),
+            )
+            .await?;
+            proj
+        } else {
+            None
+        };
 
-        let op = CardTriageOp {
-            card_id,
-            actor,
-            snoozed_until_ms: effective_snoozed_until_ms,
-            wake_on_activity,
-            updated_at_ms,
+        let (mut actor, _delegated_by) = self.authorize_and_bind_actor_and_delegation(
+            &caller,
+            &raw_actor,
+            params.delegated_by.as_deref(),
+            target_project.as_ref(),
+            true,
+        )?;
+        if let Some(slug) = epsilon_proto::ScopeId::new(&actor)
+            .ok()
+            .and_then(|sc| epsilon_core::parse_project_cos_scope_id(&sc))
+        {
+            actor = format!("cos/{slug}");
+        }
+
+        let op = if let Some(ref rec) = params.recommendation {
+            if params.snoozed_until_ms.is_some() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "card.triage 'recommendation' cannot be combined with 'snoozed_until_ms'",
+                ));
+            }
+            CardTriageOp::recommend(card_id, actor, rec.clone(), updated_at_ms)
+        } else {
+            let wake_on_activity = params.wake_on_activity.unwrap_or(true);
+            // A past (or `<= now_ms`) deadline does not actively snooze the card (`CARD-05`).
+            let effective_snoozed_until_ms = params
+                .snoozed_until_ms
+                .filter(|&until| until > updated_at_ms);
+            CardTriageOp {
+                card_id,
+                actor,
+                snoozed_until_ms: effective_snoozed_until_ms,
+                wake_on_activity,
+                updated_at_ms,
+                recommendation: None,
+            }
         };
         op.validate()
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
@@ -1355,8 +1441,13 @@ impl DaemonState {
     pub(crate) async fn rpc_inbox_respond(
         self: &Arc<Self>,
         caller: &crate::mesh_authz::RpcCallerContext,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let raw_caller_token = params
+            .get("caller_token")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let caller_kind = self.extract_caller_kind_from_params(&mut params)?;
         let params: InboxRespondParams = parse_params(params)?;
         let raw_card_id = params.card_id.trim().to_owned();
         if raw_card_id.is_empty() {
@@ -1451,10 +1542,19 @@ impl DaemonState {
                     if let Some(db) = delegated_by {
                         obj.insert("delegated_by".to_owned(), Value::String(db));
                     }
+                    if let Some(tok) = raw_caller_token {
+                        obj.insert("caller_token".to_owned(), Value::String(tok));
+                    }
                 }
                 self.rpc_card_respond(caller, card_params).await
             }
             InboxTargetNode::Remote(peer) => {
+                if Self::caller_project_cos_slug(&caller_kind).is_some() {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        "project CoS cannot route inbox.respond to remote mesh peers ([D58])",
+                    ));
+                }
                 // Native mesh-first iroh `/epsilon/rpc/1` routing (ADR 0024): call `card.respond`
                 // directly when `swarm_id` is known, or local `inbox.respond` (with `peer_id`/`node`
                 // omitted — `SEC-10` anti-hop) when the remote node must resolve `swarm_id`.
@@ -1545,8 +1645,15 @@ impl DaemonState {
     pub(crate) async fn rpc_inbox_approve(
         self: &Arc<Self>,
         caller: &crate::mesh_authz::RpcCallerContext,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller_kind = self.extract_caller_kind_from_params(&mut params)?;
+        if matches!(caller_kind, crate::state::CallerKind::Agent(_)) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                "inbox.approve is strictly owner-only and cannot be invoked by agent callers ([D68]/[D70])",
+            ));
+        }
         if let crate::mesh_authz::RpcCallerContext::MeshPeer(peer) = caller {
             return Err(crate::state::mesh_rpc_error(
                 epsilon_proto::MeshErrorKind::AuthDenied,
@@ -1844,8 +1951,15 @@ impl DaemonState {
     pub(crate) async fn rpc_inbox_deny(
         self: &Arc<Self>,
         caller: &crate::mesh_authz::RpcCallerContext,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller_kind = self.extract_caller_kind_from_params(&mut params)?;
+        if matches!(caller_kind, crate::state::CallerKind::Agent(_)) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                "inbox.deny is strictly owner-only and cannot be invoked by agent callers ([D68]/[D70])",
+            ));
+        }
         if let crate::mesh_authz::RpcCallerContext::MeshPeer(peer) = caller {
             return Err(crate::state::mesh_rpc_error(
                 epsilon_proto::MeshErrorKind::AuthDenied,
@@ -4093,11 +4207,11 @@ impl DaemonState {
         Ok(InboxTargetNode::Remote(Box::new(peer)))
     }
 
-    async fn local_inbox_triage_target_exists(
+    async fn local_inbox_triage_target_project(
         &self,
         raw_id: &str,
         now_ms: u64,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<Option<Option<ProjectSlug>>, RpcError> {
         let trimmed = raw_id.trim();
         let (bare_card_id, inferred_scope) = crate::card_rpc::parse_qualified_card_id(trimmed);
 
@@ -4107,25 +4221,26 @@ impl DaemonState {
         for swarm_arc in swarm_arcs {
             let swarm = swarm_arc.lock().await;
             let sw_id = swarm.roster().swarm_id.as_str();
+            let sw_proj = swarm.roster().project.clone();
             let scope_matches = inferred_scope
                 .as_ref()
                 .is_none_or(|sc| sc.as_str() == sw_id);
             if scope_matches && swarm.project_card(&bare_card_id, now_ms).is_some() {
-                return Ok(true);
+                return Ok(Some(sw_proj));
             }
             if inferred_scope.is_none() {
                 for dec in swarm.open_decisions() {
                     let op_key = dec.op_id.as_deref().unwrap_or("");
                     let item_key = format!("decision:{sw_id}:{op_key}");
                     if trimmed == op_key || trimmed == item_key {
-                        return Ok(true);
+                        return Ok(Some(sw_proj));
                     }
                 }
                 for alert in swarm.open_system_alerts() {
                     let op_key = alert.op_id.as_deref().unwrap_or("");
                     let item_key = format!("alert:{sw_id}:{op_key}");
                     if trimmed == op_key || trimmed == item_key {
-                        return Ok(true);
+                        return Ok(Some(sw_proj));
                     }
                 }
             }
@@ -4142,7 +4257,8 @@ impl DaemonState {
             if let Ok(entries) = self.load_scope_board_entries(&sc).await {
                 let (cards, _) = crate::card_rpc::project_scope_cards(&sc, &entries, now_ms);
                 if cards.iter().any(|c| c.card_id == bare_card_id) {
-                    return Ok(true);
+                    let proj = self.scope_owning_project_including_cos(&sc).await;
+                    return Ok(Some(proj));
                 }
             }
         }
@@ -4152,12 +4268,12 @@ impl DaemonState {
             let approval_key = trimmed.strip_prefix("approval:").unwrap_or(trimmed);
             let _guard = self.dispatch_lock().lock().await;
             let store = self.load_approval_store().await.map_err(map_core_err)?;
-            if store.get(approval_key).is_some() {
-                return Ok(true);
+            if let Some(rec) = store.get(approval_key) {
+                return Ok(Some(Some(rec.project.clone())));
             }
         }
 
-        Ok(false)
+        Ok(None)
     }
 
     async fn fetch_remote_peer_inbox(
@@ -6103,6 +6219,7 @@ mod tests {
             snoozed_until_ms: Some(1_700_000_060_000),
             wake_on_activity: false,
             updated_at_ms: 1_700_000_000_000,
+            recommendation: None,
         })
         .expect("build snooze cmd");
         assert_eq!(
@@ -6115,6 +6232,7 @@ mod tests {
             snoozed_until_ms: None,
             wake_on_activity: true,
             updated_at_ms: 1_700_000_000_000,
+            recommendation: None,
         })
         .expect("build unsnooze cmd");
         assert_eq!(

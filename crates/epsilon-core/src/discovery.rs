@@ -1610,11 +1610,8 @@ mod tests {
                 .prompt_text
                 .contains("# Project / Area Chief of Staff Meta-Agent")
         );
-        assert!(
-            skill
-                .prompt_text
-                .contains("--from cos/<slug> --delegated-by user")
-        );
+        assert!(skill.prompt_text.contains("--from cos/<slug>"));
+        assert!(skill.prompt_text.contains("user->chief-of-staff"));
         assert!(skill.prompt_text.contains("CardKind::Approval"));
         assert!(skill.prompt_text.contains("0 active swarms"));
         assert!(skill.prompt_text.contains("memory/MEMORY.md"));
