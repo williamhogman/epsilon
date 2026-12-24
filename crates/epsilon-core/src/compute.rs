@@ -788,34 +788,7 @@ impl BudgetedSandboxManager {
                 .salvage(id, &handle.workspace_path, format)
                 .await?;
             if report.dirty {
-                let raw_b64 = report.artifact_b64.as_deref().map(str::trim).unwrap_or("");
-                if raw_b64.is_empty() {
-                    return Err(CoreError::DirtyWorkspace {
-                        path: handle.workspace_path,
-                        reason: if report.summary.trim().is_empty() {
-                            "sandbox reported dirty workspace without returning salvage artifact"
-                                .to_owned()
-                        } else {
-                            report.summary
-                        },
-                    });
-                }
-                let decoded = crate::base64::decode_base64(raw_b64).map_err(|err| {
-                    CoreError::DirtyWorkspace {
-                        path: handle.workspace_path.clone(),
-                        reason: format!(
-                            "sandbox salvage returned malformed base64 artifact: {err}"
-                        ),
-                    }
-                })?;
-                if decoded.is_empty() {
-                    return Err(CoreError::DirtyWorkspace {
-                        path: handle.workspace_path,
-                        reason:
-                            "sandbox salvage returned empty decoded artifact for dirty workspace"
-                                .to_owned(),
-                    });
-                }
+                let _decoded = decode_verified_salvage_artifact(&handle.workspace_path, &report)?;
                 verified_dirty_salvage = true;
             }
             Some(report)
@@ -904,6 +877,47 @@ impl BudgetedSandboxManager {
     pub fn orphan_ids(&self) -> Vec<String> {
         self.budget.orphan_ids_for(self.provider.provider_name())
     }
+}
+
+/// Fail-closed validation and base64 decoding of a dirty sandbox salvage artifact (`PR-09`, `BOX-01`).
+///
+/// Rejects missing, malformed base64, empty decoded payloads, and filename-only status placeholders
+/// (`# untracked files...`) so callers never destroy a dirty sandbox without recoverable bytes.
+pub fn decode_verified_salvage_artifact(
+    workspace_path: &str,
+    report: &SandboxSalvageResult,
+) -> CoreResult<Vec<u8>> {
+    let raw_b64 = report.artifact_b64.as_deref().map(str::trim).unwrap_or("");
+    if raw_b64.is_empty() {
+        return Err(CoreError::DirtyWorkspace {
+            path: workspace_path.to_owned(),
+            reason: if report.summary.trim().is_empty() {
+                "sandbox reported dirty workspace without returning salvage artifact".to_owned()
+            } else {
+                report.summary.clone()
+            },
+        });
+    }
+    let decoded =
+        crate::base64::decode_base64(raw_b64).map_err(|err| CoreError::DirtyWorkspace {
+            path: workspace_path.to_owned(),
+            reason: format!("sandbox salvage returned malformed base64 artifact: {err}"),
+        })?;
+    if decoded.is_empty() {
+        return Err(CoreError::DirtyWorkspace {
+            path: workspace_path.to_owned(),
+            reason: "sandbox salvage returned empty decoded artifact for dirty workspace"
+                .to_owned(),
+        });
+    }
+    if decoded.starts_with(b"# untracked files") {
+        return Err(CoreError::DirtyWorkspace {
+            path: workspace_path.to_owned(),
+            reason: "sandbox salvage returned a filename-only status placeholder instead of recoverable file bytes"
+                .to_owned(),
+        });
+    }
+    Ok(decoded)
 }
 
 /// Strictly validate a sandbox slug matching `[a-z0-9][a-z0-9_-]{0,62}` (`PR-08`).

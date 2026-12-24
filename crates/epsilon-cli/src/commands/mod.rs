@@ -284,7 +284,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         }
         Some(Commands::Compute(args)) => {
             let conn = transport.connect().await?;
-            run_compute_command(conn.client(), args).await
+            run_compute_command(conn.client(), &endpoints.home_dir, args).await
         }
         Some(Commands::Cache(args)) => {
             let conn = transport.connect().await?;

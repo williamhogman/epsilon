@@ -3546,6 +3546,16 @@ impl ProcessRunner for OsProcessRunner {
         .await;
         Ok(true)
     }
+
+    async fn list_tasks(&self, session_id: Option<&SessionId>) -> Vec<TaskInfo> {
+        OsProcessRunner::list_tasks(self, session_id)
+    }
+
+    fn has_running_tasks_sync(&self, session_id: Option<&SessionId>) -> bool {
+        OsProcessRunner::list_tasks(self, session_id)
+            .iter()
+            .any(|t| t.state == TaskState::Running)
+    }
 }
 
 fn default_exe_dir() -> Option<PathBuf> {

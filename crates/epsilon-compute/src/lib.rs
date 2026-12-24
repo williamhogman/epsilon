@@ -23,12 +23,12 @@ pub use config::{
     DEFAULT_HELLO_TIMEOUT_MS, DEFAULT_PROVISION_TIMEOUT_MS, DEFAULT_STATUS_TIMEOUT_MS,
     MAX_COMPUTE_CONFIG_BYTES, ProviderEntry, ProviderKind,
 };
-pub use local::LocalComputeProvider;
+pub use local::{LocalComputeProvider, seed_local_sandbox_workspace};
 pub use protocol::{
     IncomingProviderFrame, MAX_FRAME_LINE_BYTES, MAX_JSON_DEPTH, ProviderRpcError,
     ProviderRpcRequest, check_json_depth, map_provider_rpc_error, parse_incoming_frame,
 };
 pub use registry::ComputeRegistry;
-pub use remote_exec::RemoteProcessRunner;
+pub use remote_exec::{RemoteProcessRunner, TaskExitCallback};
 pub use remote_fs::{DEFAULT_REMOTE_READ_MAX_BYTES, DEFAULT_REMOTE_WRITE_MODE, RemoteWorkspaceFs};
 pub use stdio::ExternalComputeProvider;

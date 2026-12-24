@@ -593,6 +593,17 @@ pub trait ProcessRunner: Send + Sync {
     async fn send_input(&self, task_id: &TaskId, input: &str) -> CoreResult<()>;
     async fn kill_task(&self, task_id: &TaskId) -> CoreResult<()>;
     async fn cancel_foreground(&self, session_id: &SessionId) -> CoreResult<bool>;
+
+    /// List daemon-supervised background tasks managed by this runner (optionally filtered by session).
+    async fn list_tasks(&self, _session_id: Option<&SessionId>) -> Vec<TaskInfo> {
+        Vec::new()
+    }
+
+    /// Synchronously check whether this runner currently has any `TaskState::Running` background
+    /// task for `session_id` (or any session when `session_id` is `None`).
+    fn has_running_tasks_sync(&self, _session_id: Option<&SessionId>) -> bool {
+        false
+    }
 }
 
 /// Message role in a projected Gemini conversation request.

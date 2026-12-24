@@ -1886,32 +1886,10 @@ impl AgentLoop {
         let (spilled_log_path, bounded_output, used_head_tail) = if use_streamed
             && streamed.dropped_middle()
         {
-            let spilled_log_path = match res.spilled_log_path {
-                Some(existing) => Some(existing),
-                None => {
-                    let safe_session = sanitize_filename_component(self.session_id.as_str());
-                    let safe_call = sanitize_filename_component(&call.id);
-                    let path = join_posix_path(
-                        &self.config.spilled_log_dir,
-                        &format!("{safe_session}-{safe_call}.log"),
-                    );
-                    let (fallback_body, _) = streamed
-                        .format_head_tail(streamed.buffered_bytes().saturating_add(128), None);
-                    self.deps
-                        .fs
-                        .write_bytes(&path, fallback_body.as_bytes())
-                        .await?;
-                    if self.config.sandbox_mode == Some(AttachmentMode::RemoteExec) {
-                        let mirror_path =
-                            format!("/tmp/epsilon-logs/{safe_session}-{safe_call}.log");
-                        let _ = self
-                            .workspace_fs
-                            .write_bytes(&mirror_path, fallback_body.as_bytes())
-                            .await;
-                    }
-                    Some(path)
-                }
-            };
+            // Never fabricate a truncated head+tail file and advertise it as a "full log"
+            // (`BOX-07`, `PR-03`): rely on the runner's untruncated spill file when present, and
+            // omit the `full log:` pointer otherwise so callers are never misled.
+            let spilled_log_path = res.spilled_log_path;
             let (bounded, used_ht) = streamed
                 .format_head_tail(self.config.bash_tail_max_bytes, spilled_log_path.as_deref());
             (spilled_log_path, bounded, used_ht)
@@ -2729,6 +2707,7 @@ impl BoundedStreamAccumulator {
         self.total_bytes
     }
 
+    #[cfg(test)]
     fn buffered_bytes(&self) -> usize {
         self.head.len().saturating_add(self.tail.len())
     }
