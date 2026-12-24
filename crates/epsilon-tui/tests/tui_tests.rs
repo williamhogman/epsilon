@@ -4813,3 +4813,316 @@ fn tui_composer_horizontally_scrolls_long_input_so_tail_and_cursor_stay_visible(
         }]
     );
 }
+
+#[test]
+fn slice_b_tui_slash_cos_status_badges_inbox_scope_triage_and_sealed_discuss_guard() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let sealed_proj: ProjectRecord = serde_json::from_value(json!({
+        "slug": "finances",
+        "title": "Finances",
+        "kind": "area",
+        "repo_path": "",
+        "area_uuid": "area-fin",
+        "inherit_global_mcp": false,
+        "cos": {
+            "enabled": true,
+            "boundary": "sealed",
+            "replication_scope": "owner_devices_only",
+            "pinned_node": "peer-offline"
+        },
+        "created_at_ms": 1,
+        "updated_at_ms": 1
+    }))
+    .expect("sealed proj");
+    state
+        .ui_model
+        .state_mut()
+        .projects
+        .push(sealed_proj.clone());
+    state.projects.push(sealed_proj);
+    state.ui_model.state_mut().cos_instances.insert(
+        epsilon_proto::ScopeId::from("cos.finances"),
+        epsilon_proto::CosSummary {
+            cos_id: epsilon_proto::ScopeId::from("cos.finances"),
+            project: Some(ProjectSlug::from("finances")),
+            label: "Finances CoS".to_owned(),
+            boundary: epsilon_proto::CosBoundaryPolicy::Sealed,
+            replication_scope: epsilon_proto::ReplicationScope::OwnerDevicesOnly,
+            enabled: true,
+            session_id: SessionId::from("sess-cos-fin"),
+            pinned_node: Some(PeerId::from("peer-offline")),
+            epoch: 1,
+        },
+    );
+    state
+        .ui_model
+        .state_mut()
+        .peer_labels
+        .insert(PeerId::from("peer-offline"), "Studio".to_owned());
+
+    // 1. `/cos finances` routes strictly through ui_model and status bar shows badges!
+    state.composer.set_text("/cos finances".to_owned());
+    let _ = state.handle_key(key(KeyCode::Enter));
+    let rendered = render_to_string(&state, 120, 30);
+    assert!(
+        rendered.contains("[cos.finances]"),
+        "status bar missing [cos.finances]:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("[Sealed]"),
+        "status bar missing [Sealed]:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("[Studio · offline RO]"),
+        "status bar missing offline RO badge:\n{rendered}"
+    );
+
+    // 2. InboxOverlay renders advisory pre-triage, `p` toggles project scope, and `c` fails closed on Sealed!
+    let mut fin_meta = std::collections::BTreeMap::new();
+    fin_meta.insert("project".to_owned(), "finances".to_owned());
+    fin_meta.insert("cos_triage_by".to_owned(), "cos.finances".to_owned());
+    fin_meta.insert(
+        "cos_triage_recommendation".to_owned(),
+        "Verify invoice before approving.".to_owned(),
+    );
+    state.inbox_overlay.apply_projection(
+        serde_json::from_value(json!({
+            "generated_at_ms": 10,
+            "revision": 1,
+            "counts": { "needs_approval": 1 },
+            "items": [{
+                "id": "appr-fin",
+                "tier": "needs_approval",
+                "item_kind": "approval",
+                "card_id": "card-fin",
+                "approval_id": "appr-fin",
+                "project_slug": "finances",
+                "card_kind": "approval",
+                "title": "Wire Approval",
+                "summary": "Wire funds",
+                "from": "cos/finances",
+                "delegated_by": "user->chief-of-staff",
+                "status": "pending",
+                "created_at_ms": 1,
+                "updated_at_ms": 1,
+                "metadata": fin_meta
+            }]
+        }))
+        .expect("projection"),
+        vec![],
+    );
+    state.active_view = ActiveView::InboxOverlay;
+    let inbox_frame = render_to_string(&state, 120, 30);
+    assert!(inbox_frame.contains("[All Projects]"));
+    assert!(inbox_frame.contains("cos.finances recommends: Verify invoice before approving."));
+
+    // Press `p` -> scopes to Project: finances
+    let _ = state.handle_key(key(KeyCode::Char('p')));
+    assert_eq!(
+        state.inbox_overlay.project_scope,
+        Some(ProjectSlug::from("finances"))
+    );
+    let scoped_frame = render_to_string(&state, 120, 30);
+    assert!(scoped_frame.contains("[Project: finances]"));
+
+    // Press `c` ("Discuss") on Sealed offline-pinned card -> MUST fail closed and stay in InboxOverlay!
+    let _ = state.handle_key(key(KeyCode::Char('c')));
+    assert_eq!(state.active_view, ActiveView::InboxOverlay);
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("offline") || m.contains("Sealed"))
+    );
+}
+
+#[test]
+fn tui_project_scoped_inbox_overlay_actions_target_filtered_card_not_unfiltered_index_zero() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let beta = ProjectSlug::from("beta");
+    let projects: Vec<epsilon_proto::ProjectRecord> = serde_json::from_value(serde_json::json!([
+        {
+            "slug": "alpha",
+            "title": "Alpha",
+            "kind": "repo",
+            "repo_path": "/tmp/alpha",
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        },
+        {
+            "slug": "beta",
+            "title": "Beta",
+            "kind": "repo",
+            "repo_path": "/tmp/beta",
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        }
+    ]))
+    .expect("projects");
+    state.projects = projects.clone();
+    state.ui_model.state_mut().projects = projects;
+    let snap: epsilon_proto::InboxProjectionSnapshot = serde_json::from_value(serde_json::json!({
+        "items": [
+            {
+                "id": "appr-alpha-0",
+                "approval_id": "appr-alpha-0",
+                "project_slug": "alpha",
+                "tier": "needs_approval",
+                "item_kind": "approval",
+                "title": "Alpha approval at unfiltered index 0",
+                "summary": "Must NOT be touched when scoped to beta",
+                "status": "pending",
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            },
+            {
+                "id": "appr-beta-1",
+                "approval_id": "appr-beta-1",
+                "project_slug": "beta",
+                "tier": "needs_approval",
+                "item_kind": "approval",
+                "title": "Beta approval at unfiltered index 1",
+                "summary": "Only visible card when scoped to beta",
+                "status": "pending",
+                "created_at_ms": 2,
+                "updated_at_ms": 2
+            }
+        ]
+    }))
+    .expect("projection");
+    state.apply_inbox_projection(snap, vec![], vec![], 2);
+    state.active_view = ActiveView::InboxOverlay;
+    state.inbox_overlay.project_scope = Some(beta);
+    state.inbox_overlay.selected = 0;
+
+    // Pressing `a` MUST approve `appr-beta-1` and NEVER `appr-alpha-0`!
+    let approve_actions = state.handle_key(key(KeyCode::Char('a')));
+    assert!(
+        approve_actions.iter().any(|a| matches!(
+            a,
+            TuiAction::ApproveInbox { approval_id, .. } if approval_id == "appr-beta-1"
+        )),
+        "expected ApproveInbox for appr-beta-1, got: {approve_actions:?}"
+    );
+    assert!(
+        !approve_actions.iter().any(|a| matches!(
+            a,
+            TuiAction::ApproveInbox { approval_id, .. } if approval_id == "appr-alpha-0"
+        )),
+        "must NEVER approve unfiltered index 0 appr-alpha-0"
+    );
+
+    // Pressing `d` MUST deny `appr-beta-1` and NEVER `appr-alpha-0`!
+    let deny_actions = state.handle_key(key(KeyCode::Char('d')));
+    assert!(
+        deny_actions.iter().any(|a| matches!(
+            a,
+            TuiAction::DenyInbox { approval_id, .. } if approval_id == "appr-beta-1"
+        )),
+        "expected DenyInbox for appr-beta-1, got: {deny_actions:?}"
+    );
+}
+
+#[test]
+fn tui_disabled_sealed_cos_and_offline_pinned_cos_fail_closed_on_submit_composer() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let projects: Vec<epsilon_proto::ProjectRecord> = serde_json::from_value(serde_json::json!([
+        {
+            "slug": "vault",
+            "title": "Vault",
+            "kind": "area",
+            "repo_path": "",
+            "area_uuid": "area-vault",
+            "inherit_global_mcp": false,
+            "cos": {
+                "enabled": false,
+                "boundary": "sealed",
+                "replication_scope": "owner_devices_only"
+            },
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        },
+        {
+            "slug": "lab",
+            "title": "Lab",
+            "kind": "repo",
+            "repo_path": "/tmp/lab",
+            "cos": {
+                "enabled": true,
+                "boundary": "standard",
+                "replication_scope": "mesh_wide"
+            },
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        }
+    ]))
+    .expect("projects");
+    state.projects = projects.clone();
+    state.ui_model.state_mut().projects = projects;
+    state.ui_model.state_mut().cos_instances.insert(
+        epsilon_proto::ScopeId::from("cos.lab"),
+        serde_json::from_value(serde_json::json!({
+            "cos_id": "cos.lab",
+            "project": "lab",
+            "label": "Lab CoS",
+            "boundary": "standard",
+            "replication_scope": "mesh_wide",
+            "enabled": true,
+            "session_id": "sess-cos-lab",
+            "pinned_node": "peer-lab",
+            "epoch": 1
+        }))
+        .expect("cos summary"),
+    );
+    state.ui_model.state_mut().mesh_nodes = serde_json::from_value(serde_json::json!([{
+        "peer_id": "peer-lab",
+        "label": "Lab Box",
+        "trust_tier": "owner_device",
+        "is_local": false,
+        "online": false
+    }]))
+    .expect("mesh nodes");
+
+    // 1. Start with a stale Global CoS session, then run `/cos vault` (disabled Sealed project).
+    state.active_session_id = Some(SessionId::from("sess-global-cos"));
+    state.composer.set_text("/cos vault");
+    let _ = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        state.active_session_id, None,
+        "/cos <disabled> must clear stale active_session_id"
+    );
+
+    // Submitting a Sealed prompt MUST fail closed: preserve draft, emit ZERO actions
+    // (never LaunchChiefOfStaff or SendPrompt!).
+    state.composer.set_text("Private vault secret");
+    let vault_actions = state.handle_key(key(KeyCode::Enter));
+    assert!(
+        vault_actions.is_empty(),
+        "disabled Sealed project must fail closed with zero actions, got: {vault_actions:?}"
+    );
+    assert_eq!(state.composer.text(), "Private vault secret");
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("/cos vault enable"))
+    );
+
+    // 2. Switch to `/cos lab` (enabled, pinned to offline Lab Box) and submit ->
+    //    MUST preserve draft and emit ZERO SendPrompt actions!
+    state.composer.set_text("/cos lab");
+    let _ = state.handle_key(key(KeyCode::Enter));
+    state.composer.set_text("Unsent offline lab draft");
+    let lab_actions = state.handle_key(key(KeyCode::Enter));
+    assert!(
+        lab_actions.is_empty(),
+        "offline pinned cos.lab must emit zero SendPrompt actions, got: {lab_actions:?}"
+    );
+    assert_eq!(state.composer.text(), "Unsent offline lab draft");
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("offline") || m.contains("read-only"))
+    );
+}

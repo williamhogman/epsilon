@@ -27,7 +27,7 @@ use crate::icons;
 use crate::iui_render;
 use crate::markdown::escape_html_attr;
 use crate::state::WebUiState;
-use crate::transport::{ActiveModal, ConnectionStatus, SwarmTab, ThemeMode, WebView};
+use crate::transport::{ActiveModal, ConnectionStatus, ProjectTab, SwarmTab, ThemeMode, WebView};
 
 pub use crate::markdown::escape_html;
 
@@ -286,6 +286,21 @@ fn render_region_html_with_views(
             let view = match state.active_view {
                 WebView::Transcript => "transcript",
                 WebView::Inbox => "inbox",
+                WebView::Project => match state.project_tab {
+                    ProjectTab::Chat => {
+                        let is_optin = state.active_project_slug.as_ref().is_some_and(|slug| {
+                            state.project_cos(slug).is_none_or(|c| !c.enabled)
+                                && state.active_session_id.is_none()
+                                && !state.session_loading
+                        });
+                        if is_optin {
+                            "project_optin"
+                        } else {
+                            "project_chat"
+                        }
+                    }
+                    ProjectTab::Inbox => "project_inbox",
+                },
                 WebView::Swarm => match state.swarm_tab {
                     SwarmTab::Chat => "transcript",
                     SwarmTab::Board => "board",

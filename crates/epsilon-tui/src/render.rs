@@ -851,6 +851,33 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     segments.push(format_connection_badge(&state.connection_status));
     segments.push(format!("bg:{}", state.running_task_count()));
 
+    // Multi-CoS status bar badges driven strictly by `state.ui_model`:
+    // `[cos.<slug>]`, `[Sealed]`, `[<node> · offline RO]`.
+    let ui_state = state.ui_model.state();
+    let active_cos_slug = if ui_state.active_view == epsilon_ui_model::WebView::Project {
+        ui_state.active_project_slug.clone()
+    } else {
+        ui_state.active_session_id.as_ref().and_then(|sid| {
+            ui_state
+                .cos_instances
+                .values()
+                .find(|c| &c.session_id == sid)
+                .and_then(|c| c.project.clone())
+        })
+    };
+    if let Some(ref slug) = active_cos_slug {
+        segments.push(format!("[cos.{}]", slug.as_str()));
+        if ui_state.is_project_sealed(slug) {
+            segments.push("[Sealed]".to_owned());
+        }
+        if let epsilon_ui_model::WritabilityCheck::ReadOnly {
+            reason: epsilon_ui_model::ReadOnlyReason::PinnedNodeOffline { node_label },
+        } = ui_state.active_project_cos_writability()
+        {
+            segments.push(format!("[{node_label} · offline RO]"));
+        }
+    }
+
     if let Some(project) = &state.active_project {
         segments.push(format!("[proj:{}]", project.slug));
         let cross_budget = state.cross_node_budget(&project.slug);
@@ -1615,6 +1642,7 @@ fn render_project_tree_row(
             }
         }
         ProjectTreeNavRow::ProjectHeader {
+            slug,
             name,
             active_agent_count,
             total_agent_count,
@@ -1622,6 +1650,11 @@ fn render_project_tree_row(
             is_remote_only,
             host_label,
             collapsed,
+            cos_enabled,
+            boundary,
+            pinned_node_label,
+            pinned_node_online,
+            inbox_badge_count,
             ..
         } => {
             let chevron = if *collapsed { "▸" } else { "▾" };
@@ -1634,6 +1667,29 @@ fn render_project_tree_row(
             } else {
                 format!(" ({active_agent_count} active)")
             };
+            let cos_badge = if *cos_enabled {
+                format!(" [cos.{}]", slug.as_str())
+            } else {
+                String::new()
+            };
+            let sealed_badge = if *boundary == epsilon_proto::CosBoundaryPolicy::Sealed {
+                " [Sealed]"
+            } else {
+                ""
+            };
+            let offline_badge = if *cos_enabled && !*pinned_node_online {
+                pinned_node_label
+                    .as_deref()
+                    .map(|lbl| format!(" [{} · offline]", sanitize_tui_single_line(lbl)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let inbox_badge = if *inbox_badge_count > 0 {
+                format!(" [inbox:{inbox_badge_count}]")
+            } else {
+                String::new()
+            };
             let remote_badge = match (is_remote_only, host_label) {
                 (_, Some(host)) => format!(" [{}]", sanitize_tui_single_line(host)),
                 (true, None) => " [remote]".to_owned(),
@@ -1642,7 +1698,9 @@ fn render_project_tree_row(
             let clean_name = sanitize_tui_single_line(name);
             if is_selected {
                 Line::from(Span::styled(
-                    format!("{cursor}{chevron} 📁 {clean_name}{count_badge}{remote_badge}"),
+                    format!(
+                        "{cursor}{chevron} 📁 {clean_name}{count_badge}{cos_badge}{sealed_badge}{offline_badge}{inbox_badge}{remote_badge}"
+                    ),
                     selected_style,
                 ))
             } else {
@@ -1663,6 +1721,24 @@ fn render_project_tree_row(
                     Span::styled(format!("{chevron} 📁 {clean_name}"), name_style),
                     Span::styled(count_badge, count_style),
                 ];
+                if !cos_badge.is_empty() {
+                    spans.push(Span::styled(cos_badge, Style::default().fg(Color::Blue)));
+                }
+                if !sealed_badge.is_empty() {
+                    spans.push(Span::styled(
+                        sealed_badge,
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                if !offline_badge.is_empty() {
+                    spans.push(Span::styled(
+                        offline_badge,
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                if !inbox_badge.is_empty() {
+                    spans.push(Span::styled(inbox_badge, Style::default().fg(Color::Cyan)));
+                }
                 if !remote_badge.is_empty() {
                     spans.push(Span::styled(
                         remote_badge,
@@ -2016,8 +2092,15 @@ fn render_inbox_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
     frame.render_widget(Clear, modal);
 
+    let scope_label = match &state.inbox_overlay.project_scope {
+        Some(slug) => format!("Project: {}", slug.as_str()),
+        None => "All Projects".to_owned(),
+    };
+    let title = format!(
+        " Attention Inbox [{scope_label}] — a: approve | d: deny | c: discuss | p: scope | r/Enter: reply | s: snooze | R: refresh | Esc: close "
+    );
     let block = Block::default()
-        .title(" Attention Inbox — a: approve | d: deny | r/Enter: reply | s: snooze | R: refresh | Esc: close ")
+        .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(modal);
@@ -2080,7 +2163,8 @@ fn render_inbox_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let list_area = chunks[idx];
     idx += 1;
 
-    let visible = state.inbox_overlay.visible_items();
+    let visible_owned = state.visible_inbox_overlay_items();
+    let visible: Vec<&epsilon_proto::InboxProjectionItem> = visible_owned.iter().collect();
     if visible.is_empty() {
         let active = state.active_agents_count();
         let onboarding = state.ui_model.onboarding_view();
@@ -2136,7 +2220,16 @@ fn render_inbox_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     .delegated_by
                     .as_deref()
                     .filter(|d| !d.is_empty())
-                    .map(|d| format!(" (delegated by {d})"))
+                    .map(|d| {
+                        if d.contains("->") {
+                            format!(
+                                " ({})",
+                                epsilon_ui_model::format_delegation_chain_display(d)
+                            )
+                        } else {
+                            format!(" (delegated by {d})")
+                        }
+                    })
                     .unwrap_or_default();
                 let snooze_badge = item
                     .snoozed_until_ms
@@ -2158,6 +2251,16 @@ fn render_inbox_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     Style::default().fg(Color::White)
                 };
                 lines.push(Line::from(Span::styled(text, style)));
+                if let Some(triage) = epsilon_ui_model::extract_cos_triage(&item.metadata) {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "    {} recommends: {}",
+                            sanitize_tui_single_line(&triage.by),
+                            sanitize_tui_single_line(&triage.recommendation)
+                        ),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
                 flat_idx += 1;
             }
         }

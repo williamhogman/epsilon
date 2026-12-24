@@ -3642,3 +3642,67 @@ ol.eps-pair-steps li:not(:has(.eps-pair-step-num))::before {
   margin: 0;
   color: var(--text-muted, #9ca3af);
 }
+
+/* Split Project Header Row (chevron fold + direct Project CoS navigation) */
+.eps-project-chevron-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs, 4px);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+
+.eps-project-chevron-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-active);
+}
+
+.eps-project-row {
+  flex: 1 1 0;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.008em;
+  cursor: pointer;
+  text-align: left;
+  min-height: 30px;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.eps-project-row:hover {
+  background: var(--bg-hover);
+}
+
+.eps-project-row.is-active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.eps-project-lock {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.eps-project-offline-dot,
+.eps-project-cos-dot {
+  flex-shrink: 0;
+}

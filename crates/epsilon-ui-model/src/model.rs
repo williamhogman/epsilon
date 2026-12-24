@@ -12,11 +12,12 @@ use epsilon_iui::{HostAction, HostBridgeValidator};
 use epsilon_proto::artifact::{EpsilonUri, parse_epsilon_uri};
 use epsilon_proto::card::CardKind;
 use epsilon_proto::{
-    ApprovalDecisionKind, BoardMessage, CrossNodeBudgetSummary, DaemonEvent, EventScope,
-    InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts,
-    ModelConfig, PeerId, ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest,
-    ServerFrame, SessionId, SessionState, SignedMobileApprovalDecision, SwarmId, SwarmMember,
-    SwarmRoster, TaskInfo, TokenUsage, TransportPath, UserAgentRecord,
+    ApprovalDecisionKind, BoardMessage, CosBoundaryPolicy, CrossNodeBudgetSummary, DaemonEvent,
+    EventScope, InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier,
+    InboxTierCounts, ModelConfig, PeerId, ProjectKind, ProjectRecord, ProjectSlug, PromptMode,
+    RpcId, RpcOutcome, RpcRequest, ServerFrame, SessionId, SessionState,
+    SignedMobileApprovalDecision, SwarmId, SwarmMember, SwarmRoster, TaskInfo, TokenUsage,
+    TransportPath, UserAgentRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -450,6 +451,22 @@ pub struct SidebarSwarmNode {
     pub board_seq: u64,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_default_project_kind(k: &ProjectKind) -> bool {
+    *k == ProjectKind::Repo
+}
+
+fn is_default_boundary(b: &CosBoundaryPolicy) -> bool {
+    *b == CosBoundaryPolicy::Standard
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SidebarProjectGroup {
     pub slug: ProjectSlug,
@@ -484,6 +501,22 @@ pub struct SidebarProjectGroup {
     pub collapsed: bool,
     #[serde(default)]
     pub show_idle_swarms: bool,
+    #[serde(default, skip_serializing_if = "is_default_project_kind")]
+    pub kind: ProjectKind,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cos_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cos_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cos_active: bool,
+    #[serde(default, skip_serializing_if = "is_default_boundary")]
+    pub boundary: CosBoundaryPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_node_label: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned_node_online: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub inbox_badge_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1063,7 +1096,7 @@ impl UiModel {
                     .state
                     .check_writability(&target_node, RpcAccessClass::LocalOrWritablePeer)
                 {
-                    self.state.status_banner = Some(reason.user_message().to_owned());
+                    self.state.status_banner = Some(reason.user_message().into_owned());
                     self.state.status_banner_is_error = true;
                     return self.finish_update(
                         DirtySections::VOICE_BAR.union(DirtySections::TOASTS),
@@ -1155,7 +1188,7 @@ impl UiModel {
                     .state
                     .check_writability(&target_node, RpcAccessClass::LocalOrWritablePeer)
                 {
-                    self.state.status_banner = Some(reason.user_message().to_owned());
+                    self.state.status_banner = Some(reason.user_message().into_owned());
                     self.state.status_banner_is_error = true;
                     return self.finish_update(
                         DirtySections::INBOX.union(DirtySections::TOASTS),
@@ -1189,7 +1222,7 @@ impl UiModel {
                     .state
                     .check_writability(&target_node, RpcAccessClass::LocalOrWritablePeer)
                 {
-                    self.state.status_banner = Some(reason.user_message().to_owned());
+                    self.state.status_banner = Some(reason.user_message().into_owned());
                     self.state.status_banner_is_error = true;
                     return self.finish_update(
                         DirtySections::INBOX.union(DirtySections::TOASTS),
@@ -2082,6 +2115,20 @@ impl UiModel {
     pub fn current_route(&self) -> UiRoute {
         match self.state.active_view {
             WebView::Inbox => UiRoute::Inbox,
+            WebView::Project => {
+                if let Some(slug) = &self.state.active_project_slug {
+                    UiRoute::Project {
+                        peer_id: self
+                            .state
+                            .remote_session_view
+                            .as_ref()
+                            .map(|r| r.peer_id.clone()),
+                        slug: slug.clone(),
+                    }
+                } else {
+                    UiRoute::ChiefOfStaff { peer_id: None }
+                }
+            }
             WebView::Swarm => {
                 if let Some(key) = self.state.active_swarm_key() {
                     UiRoute::Swarm {
@@ -2281,9 +2328,14 @@ impl UiModel {
 
         // Partition direct sessions: assign project-matched direct sessions into their
         // `SidebarProjectGroup.sessions`, leaving ONLY unassigned direct sessions in `solo_sessions`.
+        // Deduplicate every known CoS session (`user-agent` + all `cos.<slug>`) so Project CoS
+        // NEVER creates a duplicate row or extra tree level.
         let mut worker_sids: BTreeSet<&str> = BTreeSet::new();
         if let Some(ua) = &self.state.user_agent {
             worker_sids.insert(ua.session_id.as_str());
+        }
+        for cos in self.state.cos_instances.values() {
+            worker_sids.insert(cos.session_id.as_str());
         }
         for roster in self.state.swarm_rosters.values() {
             for m in roster.members.values() {
@@ -2310,7 +2362,10 @@ impl UiModel {
         let mut solo_sessions = Vec::new();
         let mut reflection_sessions = Vec::new();
         for s in &self.state.sessions {
-            if s.swarm_id.is_some() || worker_sids.contains(s.session_id.as_str()) {
+            let is_cos_agent = s.agent_name.as_deref().is_some_and(|a| {
+                a == "user-agent" || a.starts_with("cos/") || a.starts_with("cos.")
+            });
+            if s.swarm_id.is_some() || worker_sids.contains(s.session_id.as_str()) || is_cos_agent {
                 continue;
             }
             if is_reflection_session(s) {
@@ -2386,8 +2441,42 @@ impl UiModel {
                 .map(|sw| sw.total_member_count)
                 .sum::<usize>()
                 + sessions.len();
-            let is_idle =
-                active_agent_count == 0 && active_swarm_count == 0 && active_session_count == 0;
+            let proj_rec = self.state.project_record(&slug);
+            let kind = proj_rec.map(|p| p.kind).unwrap_or(ProjectKind::Repo);
+            let cos_summary = self.state.project_cos(&slug);
+            let cos_enabled = cos_summary
+                .map(|c| c.enabled)
+                .or_else(|| proj_rec.and_then(|p| p.cos.as_ref().map(|c| c.enabled)))
+                .unwrap_or(false);
+            let cos_session_id = cos_summary.map(|c| c.session_id.clone());
+            let cos_active = cos_enabled
+                && cos_session_id.as_ref().is_some_and(|sid| {
+                    (self.state.active_session_id.as_ref() == Some(sid)
+                        && self.state.is_session_busy())
+                        || self
+                            .state
+                            .sessions
+                            .iter()
+                            .any(|s| &s.session_id == sid && is_session_active(s.state))
+                });
+            let boundary = cos_summary
+                .map(|c| c.boundary)
+                .or_else(|| proj_rec.and_then(|p| p.cos.as_ref().map(|c| c.boundary)))
+                .unwrap_or(CosBoundaryPolicy::Standard);
+            let (pinned_node_label, pinned_node_online) = if let Some(cos) = cos_summary {
+                self.state.cos_pinned_node_status(cos)
+            } else {
+                (None, false)
+            };
+            let inbox_badge_count = self.state.project_inbox_open_count(&slug);
+            let is_selected_project = self.state.active_project_slug.as_ref() == Some(&slug);
+            // A project with an active/busy `cos.<slug>` OR currently selected `active_project_slug`
+            // is treated as active (never hidden under Idle Projects).
+            let is_idle = active_agent_count == 0
+                && active_swarm_count == 0
+                && active_session_count == 0
+                && !cos_active
+                && !is_selected_project;
             // All projects default to EXPANDED (regardless of idle/active); only explicit user
             // collapse hides a project's children.
             let collapsed = self.state.collapsed_projects.contains(&slug);
@@ -2412,6 +2501,14 @@ impl UiModel {
                 is_idle,
                 collapsed,
                 show_idle_swarms,
+                kind,
+                cos_enabled,
+                cos_session_id,
+                cos_active,
+                boundary,
+                pinned_node_label,
+                pinned_node_online,
+                inbox_badge_count,
             }
         };
 
@@ -2705,9 +2802,12 @@ impl UiModel {
 
     pub fn conversation_header_view(&self) -> ConversationHeaderView {
         let target_node = self.state.active_target_node();
-        let writability = self
-            .state
-            .check_writability(&target_node, RpcAccessClass::LocalOrWritablePeer);
+        let writability = match self.state.active_project_cos_writability() {
+            ro @ WritabilityCheck::ReadOnly { .. } => ro,
+            WritabilityCheck::Writable => self
+                .state
+                .check_writability(&target_node, RpcAccessClass::LocalOrWritablePeer),
+        };
         let (transport_path, rtt_ms) = match &target_node {
             TargetNode::Local => (TransportPath::Local, Some(0)),
             TargetNode::Remote(pid) => {
@@ -2838,14 +2938,18 @@ impl UiModel {
 
     pub fn composer_view(&self) -> ComposerView {
         let target_node = self.state.active_target_node();
+        let writability = match self.state.active_project_cos_writability() {
+            ro @ WritabilityCheck::ReadOnly { .. } => ro,
+            WritabilityCheck::Writable => self
+                .state
+                .check_writability(&target_node, RpcAccessClass::LocalOrWritablePeer),
+        };
         ComposerView {
             text: self.state.composer_text.clone(),
             text_version: self.state.composer_text_version,
             mode: self.state.composer_mode,
             busy: self.state.is_session_busy(),
-            writability: self
-                .state
-                .check_writability(&target_node, RpcAccessClass::LocalOrWritablePeer),
+            writability,
             queued_prompts: self.state.queued_prompts.clone(),
             board_urgent: self.state.board_urgent,
         }
@@ -3625,8 +3729,9 @@ impl UiModel {
                 self.state
                     .handle_ui_event(UiEvent::OpenUserAgent, transport);
             }
-            UiRoute::Project { .. } => {
-                self.state.active_view = WebView::Swarm;
+            UiRoute::Project { slug, .. } => {
+                self.state
+                    .handle_ui_event(UiEvent::OpenProject { slug }, transport);
             }
             UiRoute::Swarm { key, tab } => {
                 self.state.swarm_tab = tab;

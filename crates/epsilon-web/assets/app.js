@@ -90,6 +90,59 @@
   let pendingOlderAnchor = null;
   let pendingBoardLoadMoreAnchor = null;
   let pendingTraceAnchor = null;
+  let pendingFocusEntryId = null;
+  let appliedFocusKey = "";
+  let focusHighlightTimer = null;
+
+  function isTranscriptLikeView(view) {
+    return view === "transcript" || view === "project_chat";
+  }
+
+  function applyPendingFocusEntry(sessionId) {
+    const transcriptEl = root.querySelector(".eps-transcript");
+    if (!transcriptEl) return;
+    const focusId = pendingFocusEntryId || transcriptEl.dataset.focusEntryId || "";
+    if (!focusId) return;
+    const focusKey = `${sessionId || ""}:${focusId}`;
+    if (!pendingFocusEntryId && appliedFocusKey === focusKey) {
+      delete transcriptEl.dataset.focusEntryId;
+      return;
+    }
+    const items = transcriptEl.querySelectorAll("[data-item-id]");
+    let target = null;
+    for (const el of items) {
+      if (el.dataset.itemId === focusId) {
+        target = el;
+        break;
+      }
+    }
+    if (!target) return;
+    pendingFocusEntryId = null;
+    appliedFocusKey = focusKey;
+    delete transcriptEl.dataset.focusEntryId;
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({
+        block: "center",
+        behavior: reducedMotion ? "auto" : "smooth",
+      });
+    }
+    if (focusHighlightTimer) {
+      window.clearTimeout(focusHighlightTimer);
+      focusHighlightTimer = null;
+    }
+    for (const prev of transcriptEl.querySelectorAll(".is-highlighted")) {
+      prev.classList.remove("is-highlighted");
+    }
+    target.classList.add("is-highlighted");
+    focusHighlightTimer = window.setTimeout(() => {
+      target.classList.remove("is-highlighted");
+      focusHighlightTimer = null;
+    }, 1600);
+  }
   let olderScrollIdleTimer = null;
   let prefetchTimerId = null;
   let lastPrefetchHoverSid = null;
@@ -1770,7 +1823,7 @@
 
     // Let Rust reconcile placeholders and activity pills when a turn starts.
     // Once there is a live prose node, update only that node per token.
-    if (mask === DIRTY_STREAM_TAIL && currentView === "transcript") {
+    if (mask === DIRTY_STREAM_TAIL && isTranscriptLikeView(currentView)) {
       if (currentSessionId) transcriptDomCache.delete(currentSessionId);
       const scroller = root.querySelector('[data-scroll-key="transcript"]');
       const prevDist = scroller
@@ -1857,7 +1910,7 @@
     if (slashApplied && !prevSessionId) chatViewState.delete(null);
 
     // Save chat view state when switching sessions OR navigating away from transcript (WUI-P1-12)
-    if (sessionChanged || (prevView === "transcript" && nextView !== "transcript")) {
+    if (sessionChanged || (isTranscriptLikeView(prevView) && !isTranscriptLikeView(nextView))) {
       saveCurrentChatViewState(slashApplied);
       if (sessionChanged && prevSessionId) {
         pendingOlderAnchor = null;
@@ -1945,8 +1998,12 @@
     const hdrSlot = root.querySelector('[data-region="header"]');
     const artifactDrawerNeedsWorkspacePatch =
       artifactDrawerChanged || (nextArtifactDrawerOpen && Boolean(mask & DIRTY_WORKSPACE));
+    const composerSlot = root.querySelector('[data-region="composer"]');
     const stayInTranscript = Boolean(
-      txSlot && hdrSlot && nextView === "transcript" && !artifactDrawerNeedsWorkspacePatch
+      txSlot &&
+        hdrSlot &&
+        (nextView === "transcript" || (nextView === "project_chat" && composerSlot)) &&
+        !artifactDrawerNeedsWorkspacePatch
     );
 
     if (mask & DIRTY_WORKSPACE && !stayInTranscript) {
@@ -2245,9 +2302,17 @@
       }
     }
 
+    if (sessionChanged) {
+      appliedFocusKey = "";
+    }
+
+    if (isTranscriptLikeView(nextView)) {
+      applyPendingFocusEntry(nextSessionId);
+    }
+
     // A delayed Card handoff can finish in the same frame as a different
-    // navigation. Only the confirmed Chief of Staff can receive that prefill.
-    if (nextView === "transcript" && (sessionChanged || viewChanged)) {
+    // navigation. Only the confirmed Chief of Staff (Global or Project CoS) can receive that prefill.
+    if (isTranscriptLikeView(nextView) && (sessionChanged || viewChanged)) {
       const ta = root.querySelector('textarea[name="prompt"]');
       if (ta) {
         const home = chatViewState.get(null);
@@ -2255,6 +2320,14 @@
         const localPinned = meta.is_cos && nextSessionId === root.querySelector(
           '[data-region="sidebar"] [data-action="open-user-agent"][aria-current="true"]'
         )?.dataset.sessionId;
+        const localProjectCos =
+          nextView === "project_chat" &&
+          Boolean(nextSessionId) &&
+          Boolean(
+            root.querySelector(
+              '[data-region="sidebar"] [data-action="open-project"][aria-current="true"]'
+            )
+          );
         const canRestore = nextSessionId ? !meta.is_cos || localPinned : isHomeRecipient(ta);
         const saved = canRestore ? chatViewState.get(nextSessionId) : null;
         let draft = saved?.draft ?? "";
@@ -2263,7 +2336,7 @@
           chatViewState.set(nextSessionId, { ...saved, draft });
           chatViewState.delete(null);
         }
-        if (composerChanged && localPinned && ta.value) {
+        if (composerChanged && (localPinned || localProjectCos) && ta.value) {
           // A leading slash would make the brief command arguments on Enter.
           const brief = ta.value;
           if (draft.trimStart().startsWith("/")) {
@@ -3317,6 +3390,53 @@
           { type: "toggle_project_group", slug: btn.dataset.projectSlug },
           true
         );
+      }
+    } else if (action === "open-project") {
+      if (btn.dataset.projectSlug) {
+        saveCurrentChatViewState();
+        pendingFocusEntryId = null;
+        dispatchUiEvent(
+          { type: "open_project", slug: btn.dataset.projectSlug },
+          true
+        );
+        autoCloseCompactSidebar();
+      }
+    } else if (action === "switch-project-tab") {
+      if (btn.dataset.tab) {
+        saveCurrentChatViewState();
+        dispatchUiEvent(
+          { type: "switch_project_tab", tab: btn.dataset.tab },
+          true
+        );
+      }
+    } else if (action === "enable-project-cos") {
+      if (btn.dataset.projectSlug) {
+        const sealedBox = root.querySelector("#eps-enable-cos-sealed");
+        const boundary = sealedBox && sealedBox.checked ? "sealed" : "standard";
+        dispatchUiEvent(
+          {
+            type: "enable_project_cos",
+            slug: btn.dataset.projectSlug,
+            boundary,
+          },
+          true
+        );
+      }
+    } else if (action === "open-project-cos") {
+      if (btn.dataset.projectSlug) {
+        saveCurrentChatViewState();
+        const focusId = btn.dataset.focusEntryId || null;
+        pendingFocusEntryId = focusId;
+        appliedFocusKey = "";
+        dispatchUiEvent(
+          {
+            type: "open_project_cos",
+            slug: btn.dataset.projectSlug,
+            focus_entry_id: focusId,
+          },
+          true
+        );
+        autoCloseCompactSidebar();
       }
     } else if (action === "toggle-idle-projects") {
       dispatchUiEvent({ type: "toggle_idle_projects" }, true);

@@ -989,6 +989,36 @@ function renderModalHtml() {
   return "";
 }
 
+let currentView = "transcript";
+let currentSessionId = "s1";
+let currentFocusId = "";
+let composerVersion = 1;
+
+function renderTranscriptHtml() {
+  const focusAttr = currentFocusId ? ` data-focus-entry-id="${currentFocusId}"` : "";
+  return `<section class="eps-transcript"${focusAttr}><article class="eps-item eps-user" data-item-id="e-99">Delegated brief</article></section>`;
+}
+
+function renderComposerHtml() {
+  return `<form class="eps-composer" data-action="submit-prompt"><textarea name="prompt" class="eps-composer-input"></textarea><button type="submit" class="eps-send-btn">Send</button></form>`;
+}
+
+function renderHeaderHtml() {
+  return `<header class="eps-header">
+    <button class="eps-view-tab" data-action="switch-project-tab" data-tab="chat">Chat</button>
+    <button class="eps-view-tab" data-action="switch-project-tab" data-tab="inbox">Inbox</button>
+  </header>`;
+}
+
+function renderWorkspaceInnerHtml() {
+  return `<div data-region="header">${renderHeaderHtml()}</div>
+    <div class="eps-scroll-area" data-scroll-key="transcript"><main class="eps-stream" data-region="transcript">${renderTranscriptHtml()}</main></div>
+    <button class="eps-delegation-pill" data-action="open-project-cos" data-project-slug="atlas" data-focus-entry-id="e-99">Delegated to cos.atlas</button>
+    <input type="checkbox" id="eps-enable-cos-sealed" checked />
+    <button class="eps-btn" data-action="enable-project-cos" data-project-slug="sandbox">Enable cos.sandbox</button>
+    <div data-region="composer">${renderComposerHtml()}</div>`;
+}
+
 function renderShell() {
   return `<div class="eps-shell theme-dark has-sidebar">
     <div data-region="sidebar">
@@ -997,14 +1027,11 @@ function renderShell() {
           <button class="eps-active-filter-btn" data-action="toggle-active-only" data-mode="active">Active only</button>
           <button class="eps-active-filter-btn" data-action="toggle-active-only" data-mode="all">All</button>
         </div>
+        <button class="eps-project-row" data-action="open-project" data-project-slug="atlas">Atlas</button>
         <button class="eps-project-add-btn" data-action="open-modal" data-modal="new_swarm" data-project-slug="atlas">+</button>
       </aside>
     </div>
-    <div data-region="workspace">
-      <div data-region="header"><header class="eps-header"></header></div>
-      <div data-region="main"><main id="eps-main-content"></main></div>
-      <div data-region="composer"></div>
-    </div>
+    <div data-region="workspace">${renderWorkspaceInnerHtml()}</div>
     <div data-region="modal">${renderModalHtml()}</div>
     <div data-region="diagnostics"></div>
     <div data-region="artifact-drawer"></div>
@@ -1028,11 +1055,15 @@ const wasmExports = {
     if (id === 10) {
       str = JSON.stringify({
         theme: "dark", sidebar_open: true, diagnostics_open: false, artifact_drawer_open: false,
-        active_modal_kind: activeModal, active_view: "transcript", active_session_id: "s1",
-        is_cos: false, transcript_version: 1, composer_text_version: 1, show_trace: false,
+        active_modal_kind: activeModal, active_view: currentView, active_session_id: currentSessionId,
+        is_cos: false, transcript_version: 1, composer_text_version: composerVersion, show_trace: false,
         has_older_entries: false, is_empty: false,
       });
-    } else if (id === 4) str = renderModalHtml();
+    } else if (id === 2) str = renderWorkspaceInnerHtml();
+    else if (id === 8) str = renderTranscriptHtml();
+    else if (id === 9) str = renderHeaderHtml();
+    else if (id === 12) str = renderComposerHtml();
+    else if (id === 4) str = renderModalHtml();
     else if (id === 5) str = `<ul class="eps-palette-list"><li><button class="eps-palette-item" data-action="palette-select" data-index="0">One</button></li><li><button class="eps-palette-item is-selected" data-action="palette-select" data-index="1">Two</button></li></ul>`;
     const { ptr, len } = writeStr(str);
     lastHtmlPtr = ptr;
@@ -1045,6 +1076,10 @@ const wasmExports = {
     if (evt.type === "open_modal") { activeModal = evt.modal; dirtyMask |= (1 << 7); }
     else if (evt.type === "close_modal") { activeModal = null; dirtyMask |= (1 << 7); }
     else if (evt.type === "palette_move") { dirtyMask |= (1 << 1); }
+    else if (evt.type === "open_project") { currentView = "project_chat"; currentSessionId = "cos-atlas"; dirtyMask |= (1 << 4) | (1 << 5); }
+    else if (evt.type === "switch_project_tab") { currentView = evt.tab === "inbox" ? "project_inbox" : "project_chat"; dirtyMask |= (1 << 4) | (1 << 5); }
+    else if (evt.type === "open_project_cos") { currentView = "project_chat"; currentSessionId = "cos-atlas"; currentFocusId = evt.focus_entry_id || ""; dirtyMask |= (1 << 3) | (1 << 4); }
+    else if (evt.type === "submit_prompt") { composerVersion += 1; dirtyMask |= (1 << 9); }
     return 0;
   },
   handle_server_frame() { return 0; },
@@ -1187,6 +1222,50 @@ const sandbox = {
   // Pressing Cmd+K while palette is open toggles it closed cleanly
   paletteInput.dispatchEvent({ type: "keydown", key: "k", metaKey: true, ctrlKey: false, bubbles: true });
   assert.deepEqual(uiEventsSeen.at(-1), { type: "close_modal" });
+
+  // 7. Slice B: open-project, switch-project-tab, enable-project-cos, open-project-cos + focus highlight, consecutive cos.<slug> prompts!
+  const lastActionEvent = () => uiEventsSeen.filter((e) => e.type !== "update_composer").at(-1);
+
+  appRoot.querySelector('[data-action="open-project"][data-project-slug="atlas"]').dispatchEvent({ type: "click", bubbles: true });
+  assert.deepEqual(lastActionEvent(), { type: "open_project", slug: "atlas" });
+
+  appRoot.querySelector('[data-action="switch-project-tab"][data-tab="inbox"]').dispatchEvent({ type: "click", bubbles: true });
+  assert.deepEqual(lastActionEvent(), { type: "switch_project_tab", tab: "inbox" });
+
+  appRoot.querySelector('[data-action="switch-project-tab"][data-tab="chat"]').dispatchEvent({ type: "click", bubbles: true });
+  assert.deepEqual(lastActionEvent(), { type: "switch_project_tab", tab: "chat" });
+
+  appRoot.querySelector('#eps-enable-cos-sealed').checked = true;
+  appRoot.querySelector('[data-action="enable-project-cos"][data-project-slug="sandbox"]').dispatchEvent({ type: "click", bubbles: true });
+  assert.deepEqual(lastActionEvent(), { type: "enable_project_cos", slug: "sandbox", boundary: "sealed" });
+
+  scrolledIntoViewCalls.length = 0;
+  appRoot.querySelector('[data-action="open-project-cos"][data-project-slug="atlas"]').dispatchEvent({ type: "click", bubbles: true });
+  assert.deepEqual(lastActionEvent(), { type: "open_project_cos", slug: "atlas", focus_entry_id: "e-99" });
+  const focusedItem = appRoot.querySelector('[data-item-id="e-99"]');
+  assert.ok(focusedItem.classList.contains("is-highlighted"), "focus entry must receive .is-highlighted pulse");
+  assert.ok(scrolledIntoViewCalls.length > 0, "focus entry must scrollIntoView");
+
+  // Focus entry must be consumed ONCE: subsequent renders / keystrokes must NOT scroll-yank or re-flash!
+  focusedItem.classList.remove("is-highlighted");
+  scrolledIntoViewCalls.length = 0;
+  const txTa = appRoot.querySelector('textarea[name="prompt"]');
+  txTa.value = "Keystroke after focus";
+  txTa.dispatchEvent({ type: "input", bubbles: true });
+  assert.equal(scrolledIntoViewCalls.length, 0, "subsequent keystroke/render must NOT scroll-yank back to e-99");
+  assert.ok(!focusedItem.classList.contains("is-highlighted"), "subsequent keystroke/render must NOT re-flash .is-highlighted");
+
+  // Consecutive prompts inside cos.atlas (project_chat)
+  const cosForm = appRoot.querySelector('form[data-action="submit-prompt"]');
+  const cosTa = cosForm.querySelector('textarea[name="prompt"]');
+  cosTa.value = "First cos.atlas prompt";
+  cosForm.dispatchEvent({ type: "submit", bubbles: true });
+  assert.deepEqual(lastActionEvent(), { type: "submit_prompt", text: "First cos.atlas prompt", mode: "normal" });
+  const cosForm2 = appRoot.querySelector('form[data-action="submit-prompt"]');
+  const cosTa2 = cosForm2.querySelector('textarea[name="prompt"]');
+  cosTa2.value = "Second cos.atlas prompt";
+  cosForm2.dispatchEvent({ type: "submit", bubbles: true });
+  assert.deepEqual(lastActionEvent(), { type: "submit_prompt", text: "Second cos.atlas prompt", mode: "normal" });
 
   console.log("CALM_REDESIGN_APP_JS_OK");
 })().catch((err) => {

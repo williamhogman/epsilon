@@ -32,8 +32,11 @@ pub use artifact_state::{
     validate_artifact_rel_path,
 };
 pub use calm_mode::{
-    ActivityPillView, ActivitySummary, UserPromptKind, build_turn_artifact_map,
-    classify_user_prompt, has_trace_items, is_internal_wakeup_prompt, item_entry_id,
+    ActivityPillView, ActivitySummary, DelegationHandoffPill, DelegationPillStatus, UserPromptKind,
+    build_turn_artifact_map, classify_user_message, classify_user_prompt,
+    extract_delegation_pill_from_bash, extract_delegation_pill_from_notice,
+    format_delegation_chain_display, has_trace_items, is_internal_wakeup_prompt, item_entry_id,
+    push_dedup_delegation_pill,
 };
 pub use capabilities::{CompactTab, LayoutMode, SurfaceCapabilities, SurfaceKind};
 pub use commands::{
@@ -75,23 +78,24 @@ pub use sanitize::{
 };
 pub use state::{
     ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, BoardMessageView, BudgetSummarySnapshot,
-    DEFAULT_MODEL_NAME, DIRTY_AGENTS_ROSTER, DIRTY_ALL, DIRTY_ALL_SECTIONS, DIRTY_COMPOSER,
-    DIRTY_DIAGNOSTICS, DIRTY_FILE_DRAWER, DIRTY_HEADER, DIRTY_INBOX, DIRTY_INSPECTOR, DIRTY_IUI,
-    DIRTY_MODAL, DIRTY_NONE, DIRTY_ONBOARDING, DIRTY_PALETTE_LIST, DIRTY_SHELL, DIRTY_SIDEBAR,
-    DIRTY_SLASH_MENU, DIRTY_STREAM_TAIL, DIRTY_TOASTS, DIRTY_TRANSCRIPT, DIRTY_VOICE_BAR,
-    DIRTY_WORKSPACE, DaemonInfoSnapshot, DaemonProvidersSnapshot, DiagnosticErrorEntry,
-    DivergentBranchNotice, FALLBACK_MODELS, ImageMarkerView, InboundPolicySnapshot,
-    InboxFilterCounts, MAX_DIAGNOSTIC_ERRORS, MeshStatusSnapshot, ProviderReadinessSnapshot,
-    QueuedPromptChip, RemoteInboxNodeStatus, RemoteSessionContext, RendezvousPairingView, SwarmKey,
-    SwarmTreeRow, ThoughtBlockState, TreeNodeRow, UiTrustMode, WebCardChoice, WebCardKind,
-    WebCardStatus, WebCardView, WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState,
+    CosTriageNote, DEFAULT_MODEL_NAME, DIRTY_AGENTS_ROSTER, DIRTY_ALL, DIRTY_ALL_SECTIONS,
+    DIRTY_COMPOSER, DIRTY_DIAGNOSTICS, DIRTY_FILE_DRAWER, DIRTY_HEADER, DIRTY_INBOX,
+    DIRTY_INSPECTOR, DIRTY_IUI, DIRTY_MODAL, DIRTY_NONE, DIRTY_ONBOARDING, DIRTY_PALETTE_LIST,
+    DIRTY_SHELL, DIRTY_SIDEBAR, DIRTY_SLASH_MENU, DIRTY_STREAM_TAIL, DIRTY_TOASTS,
+    DIRTY_TRANSCRIPT, DIRTY_VOICE_BAR, DIRTY_WORKSPACE, DaemonInfoSnapshot,
+    DaemonProvidersSnapshot, DiagnosticErrorEntry, DivergentBranchNotice, FALLBACK_MODELS,
+    ImageMarkerView, InboundPolicySnapshot, InboxFilterCounts, MAX_DIAGNOSTIC_ERRORS,
+    MeshStatusSnapshot, ProviderReadinessSnapshot, QueuedPromptChip, RemoteInboxNodeStatus,
+    RemoteSessionContext, RendezvousPairingView, SwarmKey, SwarmTreeRow, ThoughtBlockState,
+    TreeNodeRow, UiTrustMode, WebCardChoice, WebCardKind, WebCardStatus, WebCardView,
+    WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState, extract_cos_triage,
     extract_mentions, finalize_visible_tree_topology, is_session_active, match_session_to_project,
     model_badges, thinking_level_label, truncate_single_line,
 };
 pub use transport::{
     ActiveModal, ConnectionStatus, EnvelopeCodec, InboxFilter, InspectorTab, PlaintextJsonCodec,
-    QueueTransport, SidebarFilterMode, SwarmTab, ThemeMode, TransportError, TransportKind, UiEvent,
-    WebAction, WebTransport, WebView,
+    ProjectTab, QueueTransport, SidebarFilterMode, SwarmTab, ThemeMode, TransportError,
+    TransportKind, UiEvent, WebAction, WebTransport, WebView,
 };
 pub use voice::{
     VoiceBarState, VoiceBarView, VoiceEffect, VoiceHostEvent, VoiceSessionPhase, VoiceTarget,
