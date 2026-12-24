@@ -190,23 +190,60 @@ impl DaemonState {
         Ok(view.list_agents())
     }
 
-    pub(crate) async fn rpc_agent_list(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_agent_list(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: AgentListParams = parse_optional_params(params)?;
         if let Some(ref swarm_id) = params.swarm_id {
             validate_id_slug("swarm_id", swarm_id.as_str())?;
+            let sw_proj = self.swarm_owning_project(swarm_id).await;
+            let not_found_msg = format!("swarm '{swarm_id}' not found");
+            self.enforce_single_voice_and_project_boundary(
+                &caller,
+                sw_proj.as_ref(),
+                false,
+                "agent.list",
+                Some(&not_found_msg),
+            )
+            .await?;
         }
         let project_filter = match params.project {
-            Some(ref raw) => Some(
-                ProjectSlug::parse(raw)
-                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?,
-            ),
+            Some(ref raw) => {
+                let slug = ProjectSlug::parse(raw)
+                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                self.enforce_single_voice_and_project_boundary(
+                    &caller,
+                    Some(&slug),
+                    false,
+                    "agent.list",
+                    None,
+                )
+                .await?;
+                Some(slug)
+            }
             None => None,
+        };
+
+        let caller_is_global_cos = Self::is_global_cos_caller(&caller);
+        let caller_project_cos = Self::caller_project_cos_slug(&caller);
+        let sealed = if caller_is_global_cos {
+            self.sealed_project_slugs().await
+        } else {
+            BTreeSet::new()
         };
 
         let agents: Vec<AgentRecord> = self
             .collect_all_agents()
             .await?
             .into_iter()
+            .filter(|agent| {
+                if let Some(ref cos_slug) = caller_project_cos {
+                    agent.project.as_ref() == Some(cos_slug)
+                } else if caller_is_global_cos {
+                    !agent.project.as_ref().is_some_and(|p| sealed.contains(p))
+                } else {
+                    true
+                }
+            })
             .filter(|agent| params.kind.is_none_or(|kind| agent.kind == kind))
             .filter(|agent| {
                 params
@@ -228,7 +265,8 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn rpc_agent_get(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_agent_get(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: AgentGetParams = parse_optional_params(params)?;
         if params.agent_id.is_none() && params.session_id.is_none() {
             return Err(RpcError::new(
@@ -253,6 +291,13 @@ impl DaemonState {
             ));
         }
 
+        let target = params
+            .agent_id
+            .as_deref()
+            .or_else(|| params.session_id.as_ref().map(SessionId::as_str))
+            .unwrap_or("unknown");
+        let not_found_msg = format!("agent '{target}' not found");
+
         let agents = self.collect_all_agents().await?;
         let found = agents.into_iter().find(|agent| {
             params
@@ -267,6 +312,14 @@ impl DaemonState {
 
         match found {
             Some(agent) => {
+                self.enforce_single_voice_and_project_boundary(
+                    &caller,
+                    agent.project.as_ref(),
+                    false,
+                    "agent.get",
+                    Some(&not_found_msg),
+                )
+                .await?;
                 let (boot_skills, provenance, scope_id) = {
                     let scopes = self.scope_store().lock().await;
                     (
@@ -297,27 +350,49 @@ impl DaemonState {
                 }
                 Ok(Value::Object(payload))
             }
-            None => {
-                let target = params
-                    .agent_id
-                    .as_deref()
-                    .or_else(|| params.session_id.as_ref().map(SessionId::as_str))
-                    .unwrap_or("unknown");
-                Err(RpcError::new(
-                    error_codes::NOT_FOUND,
-                    format!("agent '{target}' not found"),
-                ))
-            }
+            None => Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg)),
         }
     }
 
-    pub(crate) async fn rpc_agent_tree(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_agent_tree(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: AgentTreeParams = parse_optional_params(params)?;
         if let Some(ref swarm_id) = params.swarm_id {
             validate_id_slug("swarm_id", swarm_id.as_str())?;
+            let sw_proj = self.swarm_owning_project(swarm_id).await;
+            let not_found_msg = format!("swarm '{swarm_id}' not found");
+            self.enforce_single_voice_and_project_boundary(
+                &caller,
+                sw_proj.as_ref(),
+                false,
+                "agent.tree",
+                Some(&not_found_msg),
+            )
+            .await?;
         }
 
-        let agents = self.collect_all_agents().await?;
+        let caller_is_global_cos = Self::is_global_cos_caller(&caller);
+        let caller_project_cos = Self::caller_project_cos_slug(&caller);
+        let sealed = if caller_is_global_cos {
+            self.sealed_project_slugs().await
+        } else {
+            BTreeSet::new()
+        };
+
+        let agents: Vec<AgentRecord> = self
+            .collect_all_agents()
+            .await?
+            .into_iter()
+            .filter(|agent| {
+                if let Some(ref cos_slug) = caller_project_cos {
+                    agent.project.as_ref() == Some(cos_slug)
+                } else if caller_is_global_cos {
+                    !agent.project.as_ref().is_some_and(|p| sealed.contains(p))
+                } else {
+                    true
+                }
+            })
+            .collect();
         let roots = build_agent_tree_from_records(agents, params.swarm_id.as_ref());
         let total = count_tree_nodes(&roots);
 
@@ -389,7 +464,7 @@ impl DaemonState {
             AgentKind::Solo => {
                 // Enforce Single-Voice Delegation Gate & `[D58]` project containment when spawning
                 // a solo agent attached to a project `scope_id` or project workspace path.
-                let solo_target_project = if let Some(raw_scope) =
+                let mut solo_target_project = if let Some(raw_scope) =
                     map.get("scope_id").and_then(Value::as_str)
                     && let Ok(sc) = ScopeId::new(raw_scope)
                 {
@@ -397,6 +472,17 @@ impl DaemonState {
                 } else {
                     None
                 };
+                // Must-Fix #4 (`PR-08`): also resolve `workspace_path` against registered projects
+                // so CoS callers cannot bypass Single-Voice / `[D58]` / `Sealed` containment by
+                // spawning a solo agent with `workspace_path` and no `scope_id`.
+                if solo_target_project.is_none()
+                    && let Some(raw_ws) = map.get("workspace_path").and_then(Value::as_str)
+                    && !raw_ws.trim().is_empty()
+                    && let Ok((proj, _)) =
+                        self.resolve_project_for_canonical_path(raw_ws, None).await
+                {
+                    solo_target_project = Some(proj);
+                }
                 self.enforce_single_voice_and_project_boundary(
                     &caller,
                     solo_target_project.as_ref(),

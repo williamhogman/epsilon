@@ -1390,27 +1390,38 @@ impl DaemonState {
             {
                 obj.insert("snoozed_until_ms".to_owned(), json!(until));
             }
-            match self
-                .call_remote_mesh_rpc(&peer.peer_id, "inbox.triage", remote_triage_params)
+            if let Err(err) = self
+                .attach_mesh_cos_provenance(&mut remote_triage_params, &caller)
                 .await
             {
-                Ok(_) => remote_forwarded = true,
-                Err(iroh_err) => {
-                    if crate::mesh_gateway::is_mesh_transport_fallback_error(&iroh_err)
-                        && let Some(ssh_host) =
-                            resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
-                    {
-                        match build_remote_card_triage_ssh_cmd(&recorded) {
-                            Ok(remote_cmd) => {
-                                match run_remote_ssh_json_command(&ssh_host, &remote_cmd).await {
-                                    Ok(_) => remote_forwarded = true,
-                                    Err(err) => remote_forward_error = Some(err.message),
+                remote_forward_error = Some(err.message);
+            } else {
+                match self
+                    .call_remote_mesh_rpc(&peer.peer_id, "inbox.triage", remote_triage_params)
+                    .await
+                {
+                    Ok(_) => remote_forwarded = true,
+                    Err(iroh_err) => {
+                        // Never fall back to unauthenticated SSH when forwarding on behalf of an
+                        // agent/CoS caller (PR-08 fail-closed).
+                        if matches!(caller, crate::state::CallerKind::HumanOperator)
+                            && crate::mesh_gateway::is_mesh_transport_fallback_error(&iroh_err)
+                            && let Some(ssh_host) =
+                                resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
+                        {
+                            match build_remote_card_triage_ssh_cmd(&recorded) {
+                                Ok(remote_cmd) => {
+                                    match run_remote_ssh_json_command(&ssh_host, &remote_cmd).await
+                                    {
+                                        Ok(_) => remote_forwarded = true,
+                                        Err(err) => remote_forward_error = Some(err.message),
+                                    }
                                 }
+                                Err(err) => remote_forward_error = Some(err.message),
                             }
-                            Err(err) => remote_forward_error = Some(err.message),
+                        } else {
+                            remote_forward_error = Some(iroh_err.message);
                         }
-                    } else {
-                        remote_forward_error = Some(iroh_err.message);
                     }
                 }
             }
@@ -1599,6 +1610,9 @@ impl DaemonState {
                     }
                 }
 
+                self.attach_mesh_cos_provenance(&mut remote_params, &caller_kind)
+                    .await?;
+
                 match self
                     .call_remote_mesh_rpc(&peer.peer_id, remote_method, remote_params)
                     .await
@@ -1610,7 +1624,10 @@ impl DaemonState {
                         "remote_result": remote_val,
                     })),
                     Err(iroh_err) => {
-                        if crate::mesh_gateway::is_mesh_transport_fallback_error(&iroh_err)
+                        // Never fall back to unauthenticated SSH when forwarding on behalf of an
+                        // agent/CoS caller (PR-08 fail-closed).
+                        if matches!(caller_kind, crate::state::CallerKind::HumanOperator)
+                            && crate::mesh_gateway::is_mesh_transport_fallback_error(&iroh_err)
                             && let Some(ssh_host) =
                                 resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
                         {
@@ -2090,8 +2107,15 @@ impl DaemonState {
 
     pub(crate) async fn rpc_inbox_approve_signed(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller_kind = self.extract_caller_kind_from_params(&mut params)?;
+        if matches!(caller_kind, crate::state::CallerKind::Agent(_)) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                "inbox.approve_signed is strictly owner-only and cannot be invoked by agent callers ([D68]/[D70])",
+            ));
+        }
         let params: InboxApproveSignedParams = parse_params(params)?;
         let (decided, ack) = self
             .apply_signed_mobile_approval(&params.decision, None)

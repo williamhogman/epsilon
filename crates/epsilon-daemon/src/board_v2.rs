@@ -155,6 +155,7 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: BoardPostV2Params = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let _ = self.get_swarm(&params.swarm_id).await?;
         let target_project = self.swarm_owning_project(&params.swarm_id).await;
         let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
         self.enforce_single_voice_and_project_boundary(
@@ -402,6 +403,7 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: BoardListParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let _ = self.get_swarm(&params.swarm_id).await?;
         let target_project = self.swarm_owning_project(&params.swarm_id).await;
         let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
         self.enforce_single_voice_and_project_boundary(
@@ -495,6 +497,7 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: BoardResolveParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let _ = self.get_swarm(&params.swarm_id).await?;
         let target_project = self.swarm_owning_project(&params.swarm_id).await;
         let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
         self.enforce_single_voice_and_project_boundary(
@@ -659,6 +662,7 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: BoardThreadsParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let target_project = self.swarm_owning_project(&params.swarm_id).await;
         let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
         self.enforce_single_voice_and_project_boundary(
@@ -669,8 +673,6 @@ impl DaemonState {
             Some(&not_found_msg),
         )
         .await?;
-
-        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let swarm = swarm_arc.lock().await;
         let threads = swarm.list_threads(params.open_only.unwrap_or(false));
         Ok(json!({

@@ -1890,6 +1890,15 @@ pub(super) async fn run_user_agent_command(
             };
             if json_out {
                 print_json(&val)?;
+            } else if let Some(cos_val) = val.get("cos")
+                && let Some(cos_id) = cos_val.get("cos_id").and_then(Value::as_str)
+                && let Some(epoch) = cos_val.get("epoch").and_then(Value::as_u64)
+                && let Some(server_id) = cos_val
+                    .get("placement")
+                    .and_then(|p| p.get("server_id"))
+                    .and_then(Value::as_str)
+            {
+                println!("migrated {cos_id} -> server={server_id} epoch={epoch}");
             } else if let Some(rec) = val
                 .get("user_agent")
                 .and_then(|v| serde_json::from_value::<UserAgentRecord>(v.clone()).ok())

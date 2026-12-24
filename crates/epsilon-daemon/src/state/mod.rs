@@ -38,11 +38,11 @@ use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
     AgentDisposition, BoardMessage, CardRefRole, CausalProvenance, CosBoundaryPolicy, CosRecord,
     DEFAULT_MAX_ARTIFACT_BYTES, DaemonEvent, DaemonRpcMethod, DirenvMode, DispatchAck, EntryId,
-    EntryKind, EventEnvelope, EventScope, FaultClass, GatewayNodeSnapshot, McpServerInfo,
-    MemberState, ModelConfig, PeerId, ProjectRecord, ProjectSlug, ProjectSpendReport, PromptMode,
-    RpcError, RpcProxyResponse, RpcRequest, RpcResponse, ScheduleId, ScopeId, SessionId,
-    SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, UserAgentPlacement,
-    WaitReason,
+    EntryKind, EventEnvelope, EventScope, FaultClass, GatewayNodeSnapshot,
+    MESH_COS_PROVENANCE_PARAM_KEY, McpServerInfo, MemberState, MeshCosCallerProvenance,
+    ModelConfig, PeerId, ProjectRecord, ProjectSlug, ProjectSpendReport, PromptMode, RpcError,
+    RpcProxyResponse, RpcRequest, RpcResponse, ScheduleId, ScopeId, SessionId, SessionState,
+    SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, UserAgentPlacement, WaitReason,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use rand::RngCore;
@@ -130,8 +130,79 @@ pub struct CallerIdentity {
 pub enum CallerKind {
     /// Authenticated local Unix socket UID or `[D70]` mTLS human operator.
     HumanOperator,
-    /// Authenticated agent subprocess presenting a valid daemon-minted `EPSILON_CALLER_TOKEN`.
+    /// Authenticated agent subprocess presenting a valid daemon-minted `EPSILON_CALLER_TOKEN`
+    /// or receiver-verified cross-node Chief of Staff mTLS provenance.
     Agent(CallerIdentity),
+}
+
+/// Receiver-verified cross-node Chief of Staff caller provenance scoped strictly to one
+/// authenticated mTLS `/epsilon/rpc/1` RPC dispatch (`PR-08`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedRemoteCosCaller {
+    pub identity: CallerIdentity,
+    pub delegation_chain: Option<Vec<String>>,
+}
+
+tokio::task_local! {
+    pub(crate) static VERIFIED_MESH_COS_CALLER: Option<VerifiedRemoteCosCaller>;
+}
+
+pub(crate) fn current_verified_mesh_cos_caller() -> Option<VerifiedRemoteCosCaller> {
+    VERIFIED_MESH_COS_CALLER
+        .try_with(|opt| opt.clone())
+        .ok()
+        .flatten()
+}
+
+/// Inject daemon-verified [`MeshCosCallerProvenance`] and merge `"_mesh_cos_provenance"` into
+/// `"_must_understand"` on an outbound JSON-RPC params object (`PR-08`, ADR 0024).
+pub(crate) fn inject_mesh_cos_provenance_into_params(
+    params: &mut Value,
+    provenance: &MeshCosCallerProvenance,
+) -> Result<(), RpcError> {
+    if params.is_null() {
+        *params = json!({});
+    }
+    let Some(map) = params.as_object_mut() else {
+        return Err(RpcError::new(
+            error_codes::INVALID_STATE,
+            "mesh CoS provenance requires a JSON object RPC params payload",
+        ));
+    };
+    let prov_val = serde_json::to_value(provenance)
+        .map_err(|err| RpcError::new(RpcError::INTERNAL_ERROR, err.to_string()))?;
+    map.insert(MESH_COS_PROVENANCE_PARAM_KEY.to_owned(), prov_val);
+
+    let mut must_understand: Vec<String> = match map.get("_must_understand") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut keys = Vec::with_capacity(arr.len() + 1);
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        "invalid '_must_understand': expected array of strings",
+                    ));
+                };
+                keys.push(s.to_owned());
+            }
+            keys
+        }
+        Some(_) => {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                "invalid '_must_understand': expected array of strings",
+            ));
+        }
+    };
+    if !must_understand
+        .iter()
+        .any(|k| k == MESH_COS_PROVENANCE_PARAM_KEY)
+    {
+        must_understand.push(MESH_COS_PROVENANCE_PARAM_KEY.to_owned());
+    }
+    map.insert("_must_understand".to_owned(), json!(must_understand));
+    Ok(())
 }
 
 /// Daemon-tracked armed barrier subscription record (`#7 §1.2–§1.4`, `§2.2`).
@@ -2617,6 +2688,41 @@ impl DaemonState {
     /// or `card_id` rather than an explicit project slug), `Sealed` rejections return `msg` so
     /// confidential `Sealed` project slugs are NEVER leaked and the error is indistinguishable
     /// from a missing target resource.
+    /// Return true if a project with `slug` is currently registered in `project_store`.
+    pub(crate) async fn project_exists(&self, slug: &ProjectSlug) -> bool {
+        self.project_store
+            .lock()
+            .await
+            .get(slug.as_str())
+            .await
+            .is_ok()
+    }
+
+    /// Return true if `session_id` exists in memory, in any swarm roster, in `cos_registry`, or
+    /// on disk (`<sessions_dir>/<session_id>.jsonl`). Used to eliminate missing-vs-Sealed
+    /// existence oracles (`PR-08`).
+    pub(crate) async fn session_exists(&self, session_id: &SessionId) -> bool {
+        if self.sessions.lock().await.contains_key(session_id) {
+            return true;
+        }
+        if self.session_workspace_path(session_id).await.is_some() {
+            return true;
+        }
+        let session_path = join_posix_path(
+            self.config.sessions_dir.to_string_lossy().as_ref(),
+            &format!("{}.jsonl", session_id.as_str()),
+        );
+        if self.fs.exists(&session_path).await.unwrap_or(false) {
+            return true;
+        }
+        if let Ok(records) = self.cos_registry.lock().await.list().await
+            && records.iter().any(|r| &r.session_id == session_id)
+        {
+            return true;
+        }
+        false
+    }
+
     pub(crate) async fn enforce_single_voice_and_project_boundary(
         &self,
         caller: &CallerKind,
@@ -2653,8 +2759,12 @@ impl DaemonState {
                 if let Some(owner_slug) = epsilon_core::parse_project_cos_scope_id(&id.scope_id) {
                     let matches_owner = target_project == Some(&owner_slug);
                     if !matches_owner {
+                        // Must-Fix #3 (anti-oracle): missing and `Sealed` projects MUST both
+                        // return uniform `NOT_FOUND`, while existing non-Sealed other projects
+                        // return `INVALID_STATE` (`-32010`).
                         if let Some(slug) = target_project
-                            && self.is_project_sealed(slug).await
+                            && (self.is_project_sealed(slug).await
+                                || !self.project_exists(slug).await)
                         {
                             return Err(sealed_not_found(slug));
                         }
@@ -2805,6 +2915,11 @@ impl DaemonState {
 
     /// Return the active server-derived delegation hop chain for `session_id`, if any.
     pub fn active_turn_delegation_chain(&self, session_id: &SessionId) -> Option<Vec<String>> {
+        if let Some(remote) = current_verified_mesh_cos_caller()
+            && remote.identity.session_id == *session_id
+        {
+            return remote.delegation_chain;
+        }
         self.active_turn_delegation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2844,8 +2959,139 @@ impl DaemonState {
     ) -> Result<CallerKind, RpcError> {
         match params {
             Value::Object(map) => self.resolve_caller_kind(map),
-            _ => Ok(CallerKind::HumanOperator),
+            _ => {
+                if let Some(remote) = current_verified_mesh_cos_caller() {
+                    Ok(CallerKind::Agent(remote.identity))
+                } else {
+                    Ok(CallerKind::HumanOperator)
+                }
+            }
         }
+    }
+
+    /// Resolve the owning [`ProjectSlug`] for `session_id`, checking Project CoS sessions first
+    /// and falling back to [`Self::session_project_for`] for swarm/workspace sessions.
+    pub(crate) async fn resolve_session_owning_project_including_cos(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<ProjectSlug> {
+        if let Ok(records) = self.cos_registry.lock().await.list().await {
+            for rec in records {
+                if &rec.session_id == session_id {
+                    return rec.project;
+                }
+            }
+        }
+        self.session_project_for(session_id).await
+    }
+
+    /// Build authoritative sender-side [`MeshCosCallerProvenance`] for a local active pinned CoS
+    /// (`"user-agent"` or `"cos.<slug>"`). Fails closed with `INVALID_STATE` (`-32010`) for any
+    /// non-CoS worker agent, disabled CoS, or non-home/fenced CoS (`PR-08`).
+    pub(crate) async fn build_local_cos_mesh_provenance(
+        &self,
+        identity: &CallerIdentity,
+    ) -> Result<MeshCosCallerProvenance, RpcError> {
+        let (expected_member, expected_role) = if identity.scope_id.as_str() == USER_AGENT_SCOPE_ID
+        {
+            ("chief-of-staff".to_owned(), "chief-of-staff".to_owned())
+        } else if let Some(slug) = parse_project_cos_scope_id(&identity.scope_id) {
+            (format!("cos/{slug}"), "project-cos".to_owned())
+        } else {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "non-CoS agent '{}' is forbidden from opening remote mesh CoS provenance channels (PR-08)",
+                    identity.scope_id
+                ),
+            ));
+        };
+
+        if identity.member_name.as_deref() != Some(expected_member.as_str())
+            || identity.role_or_skill != expected_role
+        {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "CoS caller identity '{}' has non-canonical member/role binding (expected '{expected_member}'/'{expected_role}')",
+                    identity.scope_id
+                ),
+            ));
+        }
+
+        let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
+        let record = self
+            .cos_registry
+            .lock()
+            .await
+            .get(&identity.scope_id)
+            .await
+            .map_err(map_core_err)?
+            .ok_or_else(|| {
+                RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "CoS '{}' is not initialized on local peer '{local_peer}'",
+                        identity.scope_id
+                    ),
+                )
+            })?;
+
+        if !record.enabled {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "CoS '{}' is disabled on local peer '{local_peer}' and cannot coordinate remotely",
+                    identity.scope_id
+                ),
+            ));
+        }
+
+        if record.session_id != identity.session_id {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "caller session '{}' does not match active CoS '{}' session '{}'",
+                    identity.session_id, identity.scope_id, record.session_id
+                ),
+            ));
+        }
+
+        let UserAgentPlacement::Pinned { ref server_id } = record.placement;
+        if server_id != local_peer.as_str() {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "CoS '{}' is fenced on local peer '{local_peer}' (active pinned home is '{server_id}' at epoch {})",
+                    identity.scope_id, record.epoch
+                ),
+            ));
+        }
+
+        let delegation_chain = self.active_turn_delegation_chain(&identity.session_id);
+        Ok(MeshCosCallerProvenance {
+            cos_id: identity.scope_id.clone(),
+            session_id: identity.session_id.clone(),
+            home_peer_id: local_peer,
+            epoch: record.epoch,
+            member_name: expected_member,
+            role_or_skill: expected_role,
+            delegation_chain,
+        })
+    }
+
+    /// Attach authoritative `_mesh_cos_provenance` + `_must_understand` to outbound daemon-to-daemon
+    /// RPC params whenever `caller` is a `CallerKind::Agent(_)` (`PR-08`).
+    pub(crate) async fn attach_mesh_cos_provenance(
+        &self,
+        params: &mut Value,
+        caller: &CallerKind,
+    ) -> Result<(), RpcError> {
+        let CallerKind::Agent(identity) = caller else {
+            return Ok(());
+        };
+        let prov = self.build_local_cos_mesh_provenance(identity).await?;
+        inject_mesh_cos_provenance_into_params(params, &prov)
     }
 
     pub(crate) fn scope_store(&self) -> &AsyncMutex<ScopeStore> {
@@ -4705,11 +4951,30 @@ impl DaemonState {
     }
 
     /// Extract optional `"caller_token"` from an RPC param map and resolve [`CallerKind`]
-    /// fail-closed (`#7 §3.2`, `F2-C4`).
+    /// fail-closed (`#7 §3.2`, `F2-C4`, cross-node CoS provenance).
     pub(crate) fn resolve_caller_kind(
         &self,
         map: &mut serde_json::Map<String, Value>,
     ) -> Result<CallerKind, RpcError> {
+        if map.contains_key(MESH_COS_PROVENANCE_PARAM_KEY) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "unexpected unverified '{MESH_COS_PROVENANCE_PARAM_KEY}' reached RPC handler (PR-08 fail-closed)"
+                ),
+            ));
+        }
+        if let Some(remote) = current_verified_mesh_cos_caller() {
+            if let Some(val) = map.remove("caller_token")
+                && !val.is_null()
+            {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    "cannot combine remote mesh CoS provenance with local 'caller_token' (PR-08 fail-closed)",
+                ));
+            }
+            return Ok(CallerKind::Agent(remote.identity));
+        }
         let Some(val) = map.remove("caller_token") else {
             return Ok(CallerKind::HumanOperator);
         };

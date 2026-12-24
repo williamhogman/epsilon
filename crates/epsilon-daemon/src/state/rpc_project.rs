@@ -13,15 +13,16 @@ use epsilon_core::{
     cos_to_agent_record, cos_to_scope_node, cos_to_summary, extract_cos_memory_digest,
     is_ed25519_peer_id_hex, load_effective_project_config, normalize_posix_path,
     parse_project_cos_scope_id, project_cos_agent_id, project_cos_boot_snapshot,
-    project_cos_scope_id, resolve_cross_node_project_slug, sign_backup_snapshot, sign_epoch_fence,
+    project_cos_scope_id, resolve_cross_node_project_slug, sign_cos_epoch_fence,
     validate_project_cos_invariants, validate_project_slug,
 };
 use epsilon_proto::{
-    AgentDisposition, AgentLifecycleState, ApprovalStatus, CardKind, CardLifecycleState,
-    CosBoundaryPolicy, CosDigestSnapshot, CosRecord, EpochFenceNotice, MemberState, NodeTrustTier,
-    PeerId, ProjectCosConfig, ProjectCosDigest, ProjectKind, ProjectRecord, ProjectSlug,
-    PromptMode, ReplicationScope, RpcError, ScopeId, ScopeKind, ScopeNode, SwarmId, TokenBudget,
-    TokenUsage, UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
+    ALPN_MESH_CTRL, AgentDisposition, AgentLifecycleState, ApprovalStatus, CardKind,
+    CardLifecycleState, CosBoundaryPolicy, CosDigestSnapshot, CosRecord, EpochFenceNotice,
+    MemberState, NodeTrustTier, PeerId, ProjectCosConfig, ProjectCosDigest, ProjectKind,
+    ProjectRecord, ProjectSlug, PromptMode, ReplicationScope, RpcError, ScopeId, ScopeKind,
+    ScopeNode, StreamScope, SwarmId, TokenBudget, TokenUsage, UserAgentBackupSnapshot,
+    UserAgentPlacement, WorkspaceMode,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
@@ -256,44 +257,51 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: ProjectGetParams = parse_params(params)?;
         validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
-        self.enforce_single_voice_and_project_boundary(
-            &caller,
-            Some(&params.slug),
-            false,
-            "project.get",
-            None,
-        )
-        .await?;
+        // Must-Fix #3 (anti-oracle): look up existence first so missing and `Sealed` projects
+        // produce byte-for-byte identical `NOT_FOUND` responses while existing non-Sealed other
+        // projects return `INVALID_STATE`.
+        let not_found_msg = format!("project '{}' not found", params.slug);
         let project = self
             .project_store
             .lock()
             .await
             .get(params.slug.as_str())
             .await
-            .map_err(map_core_err)?;
+            .map_err(|err| match err {
+                CoreError::NotFound(_) => RpcError::new(error_codes::NOT_FOUND, &not_found_msg),
+                other => map_core_err(other),
+            })?;
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            Some(&project.slug),
+            false,
+            "project.get",
+            Some(&not_found_msg),
+        )
+        .await?;
         if Self::is_global_cos_caller(&caller)
             && (project.is_sealed() || self.is_project_sealed(&project.slug).await)
         {
-            return Err(map_core_err(CoreError::NotFound(format!(
-                "project '{}'",
-                params.slug
-            ))));
+            return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
         }
         Ok(json!({ "project": project }))
     }
 
     pub(super) async fn rpc_project_update(&self, mut params: Value) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
+        // Must-Fix #4 (`PR-08`): `project.update` mutates security policy (`cos.boundary`,
+        // `replication_scope`, budgets, `repo_path`, MCP/skills config) and is strictly owner-only.
+        if let CallerKind::Agent(id) = caller {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "agent '{}' cannot invoke owner-only 'project.update' (PR-08)",
+                    id.scope_id
+                ),
+            ));
+        }
         let params: ProjectUpdateParams = parse_params(params)?;
         validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
-        self.enforce_single_voice_and_project_boundary(
-            &caller,
-            Some(&params.slug),
-            true,
-            "project.update",
-            None,
-        )
-        .await?;
         let default_model = match params.default_model {
             Some(Some(m)) => {
                 let cfg = m.into_config();
@@ -659,7 +667,18 @@ impl DaemonState {
         &self,
         mut params: Value,
     ) -> Result<Value, RpcError> {
-        let _caller = self.extract_caller_kind_from_params(&mut params)?;
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        // Must-Fix #3.3 (anti-oracle): `project.resolve_slug` enumerates local/peer project
+        // catalog metadata and is strictly owner-only.
+        if let CallerKind::Agent(id) = caller {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "agent '{}' cannot invoke owner-only 'project.resolve_slug' (PR-08)",
+                    id.scope_id
+                ),
+            ));
+        }
         let params: ProjectResolveSlugParams = parse_params(params)?;
         if params.repo_path.trim().is_empty() {
             return Err(RpcError::new(
@@ -769,40 +788,165 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_user_agent_migrate(
-        self: &Arc<Self>,
-        mut params: Value,
-    ) -> Result<Value, RpcError> {
-        let caller = self.extract_caller_kind_from_params(&mut params)?;
-        Self::require_human_operator_for_cos_lifecycle(&caller, "user_agent.migrate")?;
-        let params: UserAgentMigrateParams = parse_params(params)?;
+    /// Sync `project.json`'s `cos` metadata (`pinned_node`, `enabled`, `boundary`, `replication_scope`,
+    /// `model`) when a Project CoS (`cos.<slug>`) is migrated, fenced, or updated via backup apply.
+    ///
+    /// NEVER call while holding `self.cos_registry` lock!
+    async fn sync_project_cos_metadata_if_present(&self, cos_record: &CosRecord) {
+        let Some(ref slug) = cos_record.project else {
+            return;
+        };
+        let existing_project = match self.project_store.lock().await.get(slug.as_str()).await {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let pinned_node = match &cos_record.placement {
+            UserAgentPlacement::Pinned { server_id } => PeerId::parse(server_id.clone()).ok(),
+        };
+        let next_cos_cfg = ProjectCosConfig {
+            enabled: cos_record.enabled,
+            boundary: cos_record.boundary,
+            replication_scope: cos_record.replication_scope,
+            pinned_node,
+            model: Some(cos_record.model.clone()),
+            schedule_model: existing_project
+                .cos
+                .as_ref()
+                .and_then(|c| c.schedule_model.clone()),
+        };
+        if let Ok(updated_project) = self
+            .project_store
+            .lock()
+            .await
+            .update(
+                slug.as_str(),
+                UpdateProjectRequest {
+                    cos: Some(Some(next_cos_cfg)),
+                    ..UpdateProjectRequest::default()
+                },
+            )
+            .await
+        {
+            let _ = self.mirror_project_to_scope_store(&updated_project).await;
+        }
+    }
 
-        // Serialize only against cold loads of the User Agent session via its per-session load
-        // mutex (`per_session_load_lock`) rather than holding global `session_load_lock.write()`
-        // across `rec.agent.lock().await`.
-        // Strict lock hierarchy: `per_session_load_lock(ua_sid)` -> `record.agent` -> `cos_registry`.
-        let current_sid = self
+    /// Canonical `(agent_name, member_name, role_or_skill)` tuple for reloading a CoS `AgentLoop`
+    /// and minting its `caller_token`.
+    fn cos_canonical_identity_fields(cos: &CosRecord) -> CoreResult<(String, String, String)> {
+        match &cos.project {
+            Some(slug) => {
+                let agent_name = project_cos_agent_id(slug)?;
+                Ok((agent_name.clone(), agent_name, "project-cos".to_owned()))
+            }
+            None => Ok((
+                USER_AGENT_AGENT_ID.to_owned(),
+                "chief-of-staff".to_owned(),
+                "chief-of-staff".to_owned(),
+            )),
+        }
+    }
+
+    /// Generalized CoS migration handler backing both `user_agent.migrate` (`"user-agent"`) and
+    /// `cos.migrate` (`"user-agent"` or `"cos.<slug>"`), including target peer trust-tier safety
+    /// checks, durable `session.jsonl` + `memory/MEMORY.md` backup handover, monotonic epoch
+    /// fencing, and immediate caller-token revocation on the old home peer (`[D56]`, `[D71]`,
+    /// `PR-02`, `PR-08`).
+    async fn migrate_cos_instance(
+        self: &Arc<Self>,
+        target_cos_id: ScopeId,
+        params: UserAgentMigrateParams,
+    ) -> Result<Value, RpcError> {
+        let initial_record = self
             .cos_registry
             .lock()
             .await
-            .mesh_cos()
-            .status()
-            .await
+            .instance(&target_cos_id)
             .map_err(map_core_err)?
-            .map(|r| r.session_id);
+            .require_record()
+            .await
+            .map_err(map_core_err)?;
 
-        let per_session_lock = current_sid
-            .as_ref()
-            .map(|sid| self.per_session_load_lock(sid));
-        let _load_guard = match per_session_lock.as_ref() {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
+        if !initial_record.is_mesh_cos() && !initial_record.enabled {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("project CoS '{target_cos_id}' is disabled; enable it before migrating"),
+            ));
+        }
+
+        let new_server_id = params.server_id.clone();
+
+        // Target Peer Trust-Tier Safety Check when a Personal Mesh PeerStore is configured.
+        let peer_store_opt = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(map_core_err)?;
+        let local_peer_opt = if peer_store_opt.is_some()
+            || PeerId::is_valid(&new_server_id)
+            || is_ed25519_peer_id_hex(&new_server_id)
+        {
+            Some(self.load_or_generate_bus_identity_key().await?.peer_id())
+        } else {
+            self.resolve_local_peer_id_if_available().await
         };
 
-        let existing_record = match current_sid {
-            Some(ref sid) => self.sessions.lock().await.get(sid).cloned(),
-            None => None,
+        let target_project_sealed = match initial_record.project.as_ref() {
+            Some(slug) => self.is_project_sealed(slug).await,
+            None => false,
         };
+        let requires_owner_device = initial_record.boundary == CosBoundaryPolicy::Sealed
+            || initial_record.replication_scope == ReplicationScope::OwnerDevicesOnly
+            || target_project_sealed;
+
+        if let Some(ref ps) = peer_store_opt
+            && let Ok(target_peer) = PeerId::parse(new_server_id.clone())
+            && local_peer_opt.as_ref() != Some(&target_peer)
+        {
+            let rec = ps.peers().get(&target_peer).ok_or_else(|| {
+                RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "cannot migrate CoS '{target_cos_id}' to unknown/un-enrolled mesh peer '{target_peer}'"
+                    ),
+                )
+            })?;
+            if rec.revoked || ps.is_peer_revoked(&target_peer) {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "cannot migrate CoS '{target_cos_id}' to revoked mesh peer '{target_peer}'"
+                    ),
+                ));
+            }
+            if rec.trust_tier == NodeTrustTier::EphemeralVm {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "cannot migrate CoS '{target_cos_id}' to ephemeral_vm peer '{target_peer}'"
+                    ),
+                ));
+            }
+            if requires_owner_device && rec.trust_tier != NodeTrustTier::OwnerDevice {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "cannot migrate Sealed/OwnerDevicesOnly CoS '{target_cos_id}' to {} peer '{target_peer}' (requires OwnerDevice)",
+                        rec.trust_tier
+                    ),
+                ));
+            }
+        }
+
+        // Strict lock hierarchy: `per_session_load_lock(sid)` -> `record.agent` -> `cos_registry`.
+        let per_session_lock = self.per_session_load_lock(&initial_record.session_id);
+        let _load_guard = per_session_lock.lock().await;
+
+        let existing_record = self
+            .sessions
+            .lock()
+            .await
+            .get(&initial_record.session_id)
+            .cloned();
 
         let mut agent_guard = if let Some(ref rec) = existing_record {
             Some(rec.agent.lock().await)
@@ -810,9 +954,130 @@ impl DaemonState {
             None
         };
 
-        let new_server_id = params.server_id.clone();
+        // Re-check enabled & expected_epoch under locks and export signed backup snapshot
+        // (covering BOTH `session.jsonl` AND `memory/MEMORY.md`) BEFORE bumping epoch.
+        let bus_kp_opt = if PeerId::is_valid(&new_server_id) || peer_store_opt.is_some() {
+            Some(self.load_or_generate_bus_identity_key().await?)
+        } else {
+            None
+        };
+
+        let backup_snapshot: Option<UserAgentBackupSnapshot> = {
+            let store = self
+                .cos_registry
+                .lock()
+                .await
+                .instance(&target_cos_id)
+                .map_err(map_core_err)?;
+            let current = store.require_record().await.map_err(map_core_err)?;
+            if !current.is_mesh_cos() && !current.enabled {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "project CoS '{target_cos_id}' is disabled; enable it before migrating"
+                    ),
+                ));
+            }
+            store
+                .assert_epoch(params.expected_epoch)
+                .await
+                .map_err(map_core_err)?;
+            if let Some(ref bus_kp) = bus_kp_opt {
+                let local_peer = bus_kp.peer_id();
+                if store
+                    .assert_active_home_writer(local_peer.as_str())
+                    .await
+                    .is_ok()
+                {
+                    match store.export_backup_snapshot(local_peer, bus_kp).await {
+                        Ok(snap) => Some(snap),
+                        Err(err) => {
+                            warn!("cos.migrate backup export skipped for '{target_cos_id}': {err}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        // Attempt bounded pre-migration backup handover to the remote target peer BEFORE bumping
+        // local epoch so the target peer has BOTH `backup.jsonl` and `backup-memory.md` staged.
+        let remote_target_peer: Option<PeerId> = PeerId::parse(new_server_id.clone())
+            .ok()
+            .filter(|tp| local_peer_opt.as_ref() != Some(tp));
+
+        let mut backup_pushed_via_rpc = false;
+        if let (Some(target_peer), Some(snapshot)) =
+            (remote_target_peer.as_ref(), backup_snapshot.as_ref())
+            && let Some(transport) = self.iroh_transport().await
+        {
+            let apply_params = json!({
+                "cos_id": target_cos_id,
+                "snapshot": snapshot,
+            });
+            let rpc_res = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.call_remote_mesh_rpc(target_peer, "cos.backup.apply", apply_params),
+            )
+            .await;
+            match rpc_res {
+                Ok(Ok(_)) => {
+                    backup_pushed_via_rpc = true;
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        "cos.migrate remote cos.backup.apply to '{target_peer}' failed ({}), falling back to ALPN_MESH_CTRL",
+                        err.message
+                    );
+                    // Fall back to `MeshControlFrame::CosBackup` over `ALPN_MESH_CTRL` (for
+                    // example when migrating `DevServer -> OwnerDevice` where `cos.backup.apply`
+                    // RPC requires `OwnerAdmin`, or when remote RPC supervisor is disabled).
+                    let frame = crate::mesh_sync::MeshControlFrame::CosBackup {
+                        snapshot: snapshot.clone(),
+                    };
+                    if let Ok(wire) = serde_json::to_vec(&frame) {
+                        let _ = transport
+                            .send_scoped_frame(
+                                target_peer,
+                                ALPN_MESH_CTRL,
+                                StreamScope::MeshControl,
+                                &wire,
+                            )
+                            .await;
+                    }
+                }
+                Err(_) => {
+                    warn!(
+                        "cos.migrate remote cos.backup.apply to '{target_peer}' timed out, falling back to ALPN_MESH_CTRL"
+                    );
+                    let frame = crate::mesh_sync::MeshControlFrame::CosBackup {
+                        snapshot: snapshot.clone(),
+                    };
+                    if let Ok(wire) = serde_json::to_vec(&frame) {
+                        let _ = transport
+                            .send_scoped_frame(
+                                target_peer,
+                                ALPN_MESH_CTRL,
+                                StreamScope::MeshControl,
+                                &wire,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+
         let (updated_cos, session_path) = {
-            let store = self.cos_registry.lock().await.mesh_cos();
+            let store = self
+                .cos_registry
+                .lock()
+                .await
+                .instance(&target_cos_id)
+                .map_err(map_core_err)?;
             let rec = store
                 .migrate_home(params.expected_epoch, params.server_id)
                 .await
@@ -820,24 +1085,39 @@ impl DaemonState {
             (rec, store.session_path())
         };
 
-        if let (Some(rec), Some(agent)) = (existing_record.as_ref(), agent_guard.as_mut()) {
-            let cos_token = self.mint_session_caller_token(CallerIdentity {
-                session_id: updated_cos.session_id.clone(),
-                scope_id: updated_cos.cos_id.clone(),
-                swarm_id: None,
-                member_name: Some("chief-of-staff".to_owned()),
-                role_or_skill: "chief-of-staff".to_owned(),
-            });
+        // ALWAYS revoke active caller tokens on migration; only mint a fresh token if this local
+        // daemon is the new active home (leave tokens revoked on the fenced old home!).
+        self.revoke_caller_tokens_for_session(&updated_cos.session_id);
+        let is_local_new_home = !is_ed25519_peer_id_hex(&new_server_id)
+            || local_peer_opt
+                .as_ref()
+                .is_some_and(|lp| lp.as_str() == new_server_id.as_str());
+
+        if let (Some(rec), Some(agent)) = (existing_record.as_ref(), agent_guard.as_mut())
+            && self.fs.exists(&session_path).await.unwrap_or(false)
+        {
+            let (agent_name, member_name, role_or_skill) =
+                Self::cos_canonical_identity_fields(&updated_cos).map_err(map_core_err)?;
             let mut loop_cfg = AgentLoopConfig::new(
                 &session_path,
                 &updated_cos.home_dir,
                 self.config.logs_dir.to_string_lossy().as_ref(),
                 self.config.socket_path.to_string_lossy().as_ref(),
             );
-            loop_cfg.agent_name = USER_AGENT_AGENT_ID.to_owned();
+            loop_cfg.agent_name = agent_name;
             loop_cfg.swarm_id = None;
             loop_cfg.scope_id = Some(updated_cos.cos_id.clone());
-            loop_cfg.caller_token = Some(cos_token);
+            loop_cfg.caller_token = if is_local_new_home {
+                Some(self.mint_session_caller_token(CallerIdentity {
+                    session_id: updated_cos.session_id.clone(),
+                    scope_id: updated_cos.cos_id.clone(),
+                    swarm_id: None,
+                    member_name: Some(member_name),
+                    role_or_skill,
+                }))
+            } else {
+                None
+            };
             loop_cfg.system_instruction =
                 Some(self.build_live_cos_system_prompt(&updated_cos).await);
             loop_cfg.auto_compact_prompt_tokens = self.config.auto_compact_prompt_tokens;
@@ -857,43 +1137,111 @@ impl DaemonState {
         }
         drop(agent_guard);
         drop(_load_guard);
+
+        // Sync `project.json`'s `cos.pinned_node` AFTER dropping `cos_registry` lock.
+        self.sync_project_cos_metadata_if_present(&updated_cos)
+            .await;
         self.mirror_cos_to_scope_store(&updated_cos)
             .await
             .map_err(map_core_err)?;
-        let updated = updated_cos.to_user_agent_record();
 
+        let mut handover_applied = false;
         let (fence_notice, broadcast_peers) = if PeerId::is_valid(&new_server_id) {
-            let bus_kp = self.load_or_generate_bus_identity_key().await?;
-            let notice = sign_epoch_fence(
-                updated.session_id.clone(),
-                PeerId::from(new_server_id),
-                updated.epoch,
+            let bus_kp = match bus_kp_opt {
+                Some(kp) => kp,
+                None => self.load_or_generate_bus_identity_key().await?,
+            };
+            let notice = sign_cos_epoch_fence(
+                updated_cos.cos_id.clone(),
+                updated_cos.session_id.clone(),
+                PeerId::from(new_server_id.clone()),
+                updated_cos.epoch,
                 params.expected_epoch,
-                updated.updated_at_ms,
+                updated_cos.updated_at_ms,
                 &bus_kp,
             )
             .map_err(map_core_err)?;
+            // Push `cos.fence` synchronously over `/epsilon/rpc/1` to the target peer BEFORE
+            // asynchronous `ALPN_MESH_CTRL` broadcast so the target applies the fence once without
+            // racing our own `broadcast_epoch_fence` delivery.
+            if backup_pushed_via_rpc && let Some(ref target_peer) = remote_target_peer {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    self.call_remote_mesh_rpc(
+                        target_peer,
+                        "cos.fence",
+                        json!({
+                            "cos_id": updated_cos.cos_id,
+                            "notice": notice,
+                        }),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        handover_applied = true;
+                    }
+                    Ok(Err(err)) => {
+                        warn!(
+                            "cos.migrate remote cos.fence to '{target_peer}' failed: {}",
+                            err.message
+                        );
+                    }
+                    Err(_) => {
+                        warn!("cos.migrate remote cos.fence to '{target_peer}' timed out");
+                    }
+                }
+            }
             let peers = self.broadcast_epoch_fence(&notice).await;
             (Some(notice), peers)
         } else {
             (None, Vec::new())
         };
 
-        Ok(json!({
-            "user_agent": updated,
+        let mut resp = json!({
+            "cos": updated_cos,
             "fence_notice": fence_notice,
             "broadcast_peers": broadcast_peers,
-        }))
+            "handover_applied": handover_applied,
+        });
+        if let Some(obj) = resp.as_object_mut() {
+            if let Some(snap) = backup_snapshot {
+                obj.insert(
+                    "backup_snapshot".to_owned(),
+                    serde_json::to_value(snap).unwrap_or(Value::Null),
+                );
+            }
+            if updated_cos.is_mesh_cos() {
+                obj.insert(
+                    "user_agent".to_owned(),
+                    serde_json::to_value(updated_cos.to_user_agent_record()).unwrap_or(Value::Null),
+                );
+            }
+        }
+        Ok(resp)
+    }
+
+    pub(super) async fn rpc_user_agent_migrate(
+        self: &Arc<Self>,
+        mut params: Value,
+    ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        Self::require_human_operator_for_cos_lifecycle(&caller, "user_agent.migrate")?;
+        let params: UserAgentMigrateParams = parse_params(params)?;
+        self.migrate_cos_instance(ScopeId::from(USER_AGENT_SCOPE_ID), params)
+            .await
     }
 
     /// Build the strict fail-closed issuer public-key allowlist for [`EpochFenceNotice`] (`PR-08`):
     /// `{ local daemon bus PeerId, Mesh Root CA public key, active non-revoked enrolled OwnerDevice
-    /// peers, current pinned 64-hex home_peer (if active non-revoked non-EphemeralVm) }`.
+    /// peers, current pinned 64-hex home_peer (if active non-revoked non-EphemeralVm and allowed by
+    /// `Sealed`/`OwnerDevicesOnly` policy) }`.
     /// Unknown/un-enrolled keys and `EphemeralVm` peers are ALWAYS excluded.
     async fn allowed_epoch_fence_issuers(
         &self,
-        current: &UserAgentRecord,
+        current: &CosRecord,
         local_peer: &PeerId,
+        requires_owner_device: bool,
     ) -> Result<BTreeSet<String>, RpcError> {
         let mut allowed = BTreeSet::new();
         allowed.insert(local_peer.as_str().to_owned());
@@ -925,13 +1273,15 @@ impl DaemonState {
                     allowed.insert(rec.peer_id.as_str().to_owned());
                 }
             }
-            // Allow current pinned 64-hex home_peer ONLY if active, non-revoked, and not EphemeralVm.
+            // Allow current pinned 64-hex home_peer ONLY if active, non-revoked, not EphemeralVm,
+            // and OwnerDevice when Sealed/OwnerDevicesOnly.
             if is_ed25519_peer_id_hex(pinned_server) {
                 let pinned_peer = PeerId::from(pinned_server);
                 if let Some(rec) = ps.peers().get(&pinned_peer)
                     && !rec.revoked
                     && !ps.is_peer_revoked(&pinned_peer)
                     && rec.trust_tier != NodeTrustTier::EphemeralVm
+                    && (!requires_owner_device || rec.trust_tier == NodeTrustTier::OwnerDevice)
                 {
                     allowed.insert(pinned_server.to_owned());
                 }
@@ -945,11 +1295,15 @@ impl DaemonState {
 
     /// Fail-closed allowlist check for [`UserAgentBackupSnapshot`] issuers (`PR-08`).
     ///
-    /// Rejects un-enrolled keypairs, revoked peers, and `EphemeralVm` peers — including on
-    /// uninitialized backup nodes (`status() == None`) and non-hex logical `home_peer` strings.
+    /// Rejects un-enrolled keypairs, revoked peers, `EphemeralVm` peers, and non-`OwnerDevice`
+    /// issuers for `Sealed`/`OwnerDevicesOnly` CoS — including on uninitialized backup nodes
+    /// (`status() == None`) and non-hex logical `home_peer` strings.
     async fn authorize_backup_snapshot_issuer(
         &self,
         snapshot: &UserAgentBackupSnapshot,
+        target_cos_id: &ScopeId,
+        cold_start_boundary: CosBoundaryPolicy,
+        cold_start_replication_scope: ReplicationScope,
     ) -> Result<(), RpcError> {
         let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
         let peer_store_opt = self
@@ -960,11 +1314,18 @@ impl DaemonState {
             .cos_registry
             .lock()
             .await
-            .mesh_cos()
+            .instance(target_cos_id)
+            .map_err(map_core_err)?
             .status()
             .await
-            .map_err(map_core_err)?
-            .map(|r| r.to_user_agent_record());
+            .map_err(map_core_err)?;
+
+        let requires_owner_device = cold_start_boundary == CosBoundaryPolicy::Sealed
+            || cold_start_replication_scope == ReplicationScope::OwnerDevicesOnly
+            || current_opt.as_ref().is_some_and(|c| {
+                c.boundary == CosBoundaryPolicy::Sealed
+                    || c.replication_scope == ReplicationScope::OwnerDevicesOnly
+            });
 
         if let Some(ref ps) = peer_store_opt {
             if !is_ed25519_peer_id_hex(snapshot.home_peer.as_str()) {
@@ -980,6 +1341,15 @@ impl DaemonState {
                 return Err(map_core_err(CoreError::InvalidState(format!(
                     "backup snapshot issuer '{}' does not match pinned home_peer '{}'",
                     snapshot.issuer_public_key_hex, snapshot.home_peer
+                ))));
+            }
+            if requires_owner_device
+                && let Ok(Some(local_cert)) = self.load_local_node_cert().await
+                && local_cert.claims.trust_tier != NodeTrustTier::OwnerDevice
+            {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "non-OwnerDevice node ({}) cannot store Sealed/OwnerDevicesOnly backup for '{target_cos_id}'",
+                    local_cert.claims.trust_tier
                 ))));
             }
             let is_local = constant_time_eq(
@@ -1001,8 +1371,14 @@ impl DaemonState {
                 }
                 if rec.trust_tier == NodeTrustTier::EphemeralVm {
                     return Err(map_core_err(CoreError::InvalidState(format!(
-                        "ephemeral_vm peer '{}' is not authorized to replicate UserAgent backups",
+                        "ephemeral_vm peer '{}' is not authorized to replicate CoS backups",
                         snapshot.issuer_public_key_hex
+                    ))));
+                }
+                if requires_owner_device && rec.trust_tier != NodeTrustTier::OwnerDevice {
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "{} peer '{}' is not authorized to replicate Sealed/OwnerDevicesOnly backup for '{target_cos_id}'",
+                        rec.trust_tier, snapshot.issuer_public_key_hex
                     ))));
                 }
             }
@@ -1035,16 +1411,29 @@ impl DaemonState {
         self: &Arc<Self>,
         notice: EpochFenceNotice,
     ) -> Result<Value, RpcError> {
+        let target_cos_id = ScopeId::new(notice.effective_cos_id()).map_err(|msg| {
+            RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("invalid epoch fence cos_id: {msg}"),
+            )
+        })?;
+        if !epsilon_core::is_cos_scope_id(&target_cos_id) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("invalid epoch fence cos_id '{target_cos_id}'"),
+            ));
+        }
         let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
 
-        // Serialize via the User Agent's `per_session_load_lock` (never global
+        // Serialize via the target CoS's `per_session_load_lock` (never global
         // `session_load_lock.write()` across `rec.agent.lock().await`) to eliminate AB-BA
         // deadlocks with child RPCs while preventing cold loads from observing stale epochs.
         let initial_record = self
             .cos_registry
             .lock()
             .await
-            .mesh_cos()
+            .instance(&target_cos_id)
+            .map_err(map_core_err)?
             .require_record()
             .await
             .map_err(map_core_err)?;
@@ -1057,13 +1446,90 @@ impl DaemonState {
             .cos_registry
             .lock()
             .await
-            .mesh_cos()
+            .instance(&target_cos_id)
+            .map_err(map_core_err)?
             .require_record()
             .await
             .map_err(map_core_err)?;
 
+        let target_project_sealed = match current_record.project.as_ref() {
+            Some(slug) => self.is_project_sealed(slug).await,
+            None => false,
+        };
+        let requires_owner_device = current_record.boundary == CosBoundaryPolicy::Sealed
+            || current_record.replication_scope == ReplicationScope::OwnerDevicesOnly
+            || target_project_sealed;
+
+        // Must-Fix #5 (`PR-08`): fail closed on target peer validation whenever a Personal Mesh
+        // peer store is configured — reject unknown/un-enrolled, revoked, `EphemeralVm`, and
+        // (for `Sealed`/`OwnerDevicesOnly`) non-`OwnerDevice` target home peers.
+        if let Some(ps) = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(map_core_err)?
+        {
+            if notice.new_home_peer == local_peer {
+                if let Ok(Some(local_cert)) = self.load_local_node_cert().await {
+                    if local_cert.claims.trust_tier == NodeTrustTier::EphemeralVm {
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!("ephemeral_vm node cannot become home for '{target_cos_id}'"),
+                        ));
+                    }
+                    if requires_owner_device
+                        && local_cert.claims.trust_tier != NodeTrustTier::OwnerDevice
+                    {
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "non-OwnerDevice node ({}) cannot become home for Sealed/OwnerDevicesOnly '{target_cos_id}'",
+                                local_cert.claims.trust_tier
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                let target_rec = ps.peers().get(&notice.new_home_peer).ok_or_else(|| {
+                    RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "cannot fence '{target_cos_id}' to unknown/un-enrolled peer '{}'",
+                            notice.new_home_peer
+                        ),
+                    )
+                })?;
+                if target_rec.revoked || ps.is_peer_revoked(&notice.new_home_peer) {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "cannot fence '{target_cos_id}' to revoked peer '{}'",
+                            notice.new_home_peer
+                        ),
+                    ));
+                }
+                if target_rec.trust_tier == NodeTrustTier::EphemeralVm {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "cannot fence '{target_cos_id}' to ephemeral_vm peer '{}'",
+                            notice.new_home_peer
+                        ),
+                    ));
+                }
+                if requires_owner_device && target_rec.trust_tier != NodeTrustTier::OwnerDevice {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "cannot fence Sealed/OwnerDevicesOnly '{target_cos_id}' to {} peer '{}'",
+                            target_rec.trust_tier, notice.new_home_peer
+                        ),
+                    ));
+                }
+            }
+        }
+
         let allowed_issuers = self
-            .allowed_epoch_fence_issuers(&current_record.to_user_agent_record(), &local_peer)
+            .allowed_epoch_fence_issuers(&current_record, &local_peer, requires_owner_device)
             .await?;
 
         let existing_record = self
@@ -1079,7 +1545,12 @@ impl DaemonState {
         };
 
         let (updated_cos, session_path) = {
-            let mut store = self.cos_registry.lock().await.mesh_cos();
+            let mut store = self
+                .cos_registry
+                .lock()
+                .await
+                .instance(&target_cos_id)
+                .map_err(map_core_err)?;
             let rec = store
                 .apply_epoch_fence_with_allowlist(
                     &notice,
@@ -1092,26 +1563,35 @@ impl DaemonState {
             (rec, store.session_path())
         };
 
+        // Always revoke stale caller tokens; only mint fresh token if local peer IS the new home.
+        self.revoke_caller_tokens_for_session(&updated_cos.session_id);
+        let local_is_new_home = local_peer == notice.new_home_peer;
+
         if let (Some(rec), Some(agent)) = (existing_record.as_ref(), agent_guard.as_mut())
             && self.fs.exists(&session_path).await.unwrap_or(false)
         {
-            let cos_token = self.mint_session_caller_token(CallerIdentity {
-                session_id: updated_cos.session_id.clone(),
-                scope_id: updated_cos.cos_id.clone(),
-                swarm_id: None,
-                member_name: Some("chief-of-staff".to_owned()),
-                role_or_skill: "chief-of-staff".to_owned(),
-            });
+            let (agent_name, member_name, role_or_skill) =
+                Self::cos_canonical_identity_fields(&updated_cos).map_err(map_core_err)?;
             let mut loop_cfg = AgentLoopConfig::new(
                 &session_path,
                 &updated_cos.home_dir,
                 self.config.logs_dir.to_string_lossy().as_ref(),
                 self.config.socket_path.to_string_lossy().as_ref(),
             );
-            loop_cfg.agent_name = USER_AGENT_AGENT_ID.to_owned();
+            loop_cfg.agent_name = agent_name;
             loop_cfg.swarm_id = None;
             loop_cfg.scope_id = Some(updated_cos.cos_id.clone());
-            loop_cfg.caller_token = Some(cos_token);
+            loop_cfg.caller_token = if local_is_new_home {
+                Some(self.mint_session_caller_token(CallerIdentity {
+                    session_id: updated_cos.session_id.clone(),
+                    scope_id: updated_cos.cos_id.clone(),
+                    swarm_id: None,
+                    member_name: Some(member_name),
+                    role_or_skill,
+                }))
+            } else {
+                None
+            };
             loop_cfg.system_instruction =
                 Some(self.build_live_cos_system_prompt(&updated_cos).await);
             loop_cfg.auto_compact_prompt_tokens = self.config.auto_compact_prompt_tokens;
@@ -1131,15 +1611,27 @@ impl DaemonState {
         }
         drop(agent_guard);
         drop(_load_guard);
+
+        self.sync_project_cos_metadata_if_present(&updated_cos)
+            .await;
         self.mirror_cos_to_scope_store(&updated_cos)
             .await
             .map_err(map_core_err)?;
 
-        Ok(json!({
-            "user_agent": updated_cos.to_user_agent_record(),
+        let mut resp = json!({
+            "cos": updated_cos,
             "fenced": true,
             "new_epoch": updated_cos.epoch,
-        }))
+        });
+        if updated_cos.is_mesh_cos()
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert(
+                "user_agent".to_owned(),
+                serde_json::to_value(updated_cos.to_user_agent_record()).unwrap_or(Value::Null),
+            );
+        }
+        Ok(resp)
     }
 
     pub(super) async fn rpc_user_agent_fence(
@@ -1149,7 +1641,43 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         Self::require_human_operator_for_cos_lifecycle(&caller, "user_agent.fence")?;
         let params: UserAgentFenceParams = parse_params(params)?;
+        if params.notice.effective_cos_id() != USER_AGENT_SCOPE_ID {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "user_agent.fence expects notice for '{USER_AGENT_SCOPE_ID}', got '{}'; use 'cos.fence'",
+                    params.notice.effective_cos_id()
+                ),
+            ));
+        }
         self.apply_epoch_fence_notice(params.notice).await
+    }
+
+    async fn export_cos_backup_snapshot(
+        &self,
+        target_cos_id: ScopeId,
+        params: UserAgentBackupExportParams,
+    ) -> Result<Value, RpcError> {
+        let bus_kp = self.load_or_generate_bus_identity_key().await?;
+        let local_server_id = params
+            .local_server_id
+            .unwrap_or_else(|| bus_kp.peer_id().as_str().to_owned());
+        let local_peer = PeerId::parse(local_server_id)
+            .map_err(|err| map_core_err(CoreError::InvalidEntry(err)))?;
+
+        let snapshot = {
+            let store = self
+                .cos_registry
+                .lock()
+                .await
+                .instance(&target_cos_id)
+                .map_err(map_core_err)?;
+            store
+                .export_backup_snapshot(local_peer, &bus_kp)
+                .await
+                .map_err(map_core_err)?
+        };
+        Ok(json!({ "snapshot": snapshot }))
     }
 
     pub(super) async fn rpc_user_agent_backup_export(
@@ -1159,46 +1687,133 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         Self::require_human_operator_for_cos_lifecycle(&caller, "user_agent.backup.export")?;
         let params: UserAgentBackupExportParams = parse_optional_params(params)?;
-        let bus_kp = self.load_or_generate_bus_identity_key().await?;
-        let local_server_id = params
-            .local_server_id
-            .unwrap_or_else(|| bus_kp.peer_id().as_str().to_owned());
+        self.export_cos_backup_snapshot(ScopeId::from(USER_AGENT_SCOPE_ID), params)
+            .await
+    }
 
-        let (record, tree) = {
-            let store = self.cos_registry.lock().await.mesh_cos();
-            store
-                .assert_active_home_writer(&local_server_id)
+    pub(crate) async fn apply_cos_backup_snapshot(
+        &self,
+        snapshot: UserAgentBackupSnapshot,
+        allow_owner_rpc_cold_start: bool,
+    ) -> Result<Value, RpcError> {
+        let target_cos_id = ScopeId::new(snapshot.effective_cos_id()).map_err(|msg| {
+            RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("invalid backup snapshot cos_id: {msg}"),
+            )
+        })?;
+        if !epsilon_core::is_cos_scope_id(&target_cos_id) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("invalid backup snapshot cos_id '{target_cos_id}'"),
+            ));
+        }
+
+        // Resolve cold-start policy from local `project_store` if project exists; fail closed to
+        // `Sealed` + `OwnerDevicesOnly` when unknown so a Sealed CoS can never be downgraded.
+        // Must-Fix #5 (`PR-08`): when `project.json` exists locally for `cos.<slug>`, require
+        // `proj.cos.enabled == true` and, if `proj.cos.pinned_node` is set to a PeerId, require
+        // `snapshot.home_peer` to match `pinned_node`.
+        let (cold_boundary, cold_repl) = if target_cos_id.as_str() == USER_AGENT_SCOPE_ID {
+            (CosBoundaryPolicy::Standard, ReplicationScope::MeshWide)
+        } else if let Some(slug) = parse_project_cos_scope_id(&target_cos_id) {
+            match self.project_store.lock().await.get(slug.as_str()).await {
+                Ok(proj) => {
+                    if !allow_owner_rpc_cold_start && !proj.cos.as_ref().is_some_and(|c| c.enabled)
+                    {
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "cannot apply backup snapshot for '{target_cos_id}': project '{slug}' does not have CoS enabled"
+                            ),
+                        ));
+                    }
+                    if let Some(ref cos_cfg) = proj.cos
+                        && let Some(ref expected_home) = cos_cfg.pinned_node
+                        && PeerId::is_valid(expected_home.as_str())
+                        && snapshot.home_peer != *expected_home
+                    {
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "cannot apply backup snapshot for '{target_cos_id}': snapshot home_peer '{}' does not match project pinned_node '{expected_home}'",
+                                snapshot.home_peer
+                            ),
+                        ));
+                    }
+                    let boundary = proj
+                        .cos
+                        .as_ref()
+                        .map(|c| c.boundary)
+                        .unwrap_or(CosBoundaryPolicy::Standard);
+                    let repl = proj.cos.as_ref().map(|c| c.replication_scope).unwrap_or(
+                        if boundary == CosBoundaryPolicy::Sealed {
+                            ReplicationScope::OwnerDevicesOnly
+                        } else {
+                            ReplicationScope::MeshWide
+                        },
+                    );
+                    (boundary, repl)
+                }
+                Err(_) => (
+                    CosBoundaryPolicy::Sealed,
+                    ReplicationScope::OwnerDevicesOnly,
+                ),
+            }
+        } else {
+            (
+                CosBoundaryPolicy::Sealed,
+                ReplicationScope::OwnerDevicesOnly,
+            )
+        };
+
+        self.authorize_backup_snapshot_issuer(&snapshot, &target_cos_id, cold_boundary, cold_repl)
+            .await?;
+
+        let entries_count = snapshot.entries.len();
+        let (applied_epoch, backup_path, cos_rec) = {
+            let mut store = self
+                .cos_registry
+                .lock()
+                .await
+                .instance(&target_cos_id)
+                .map_err(map_core_err)?;
+            let epoch = store
+                .apply_backup_snapshot_with_policy(
+                    &snapshot,
+                    cold_boundary,
+                    cold_repl,
+                    &Ed25519Verifier,
+                )
                 .await
                 .map_err(map_core_err)?;
-            let rec = store
-                .require_record()
-                .await
-                .map_err(map_core_err)?
-                .to_user_agent_record();
-            let tree = store.load_session_tree().await.map_err(map_core_err)?;
-            (rec, tree)
+            let backup_path = store.backup_session_path();
+            let rec = store.require_record().await.map_err(map_core_err)?;
+            (epoch, backup_path, rec)
         };
 
-        let entries: Vec<_> = tree
-            .entry_ids()
-            .iter()
-            .filter_map(|id| tree.get(id).cloned())
-            .collect();
-        let home_peer = match &record.placement {
-            UserAgentPlacement::Pinned { server_id } => PeerId::parse(server_id.clone())
-                .map_err(|err| map_core_err(CoreError::InvalidEntry(err)))?,
-        };
-        let now_ms = self.clock.now_ms();
-        let snapshot = sign_backup_snapshot(
-            record.session_id,
-            home_peer,
-            record.epoch,
-            entries,
-            now_ms,
-            &bus_kp,
-        )
-        .map_err(map_core_err)?;
-        Ok(json!({ "snapshot": snapshot }))
+        self.sync_project_cos_metadata_if_present(&cos_rec).await;
+        self.mirror_cos_to_scope_store(&cos_rec)
+            .await
+            .map_err(map_core_err)?;
+
+        let mut resp = json!({
+            "applied": true,
+            "cos_id": cos_rec.cos_id,
+            "epoch": applied_epoch,
+            "entries_count": entries_count,
+            "backup_path": backup_path,
+            "cos": cos_rec,
+        });
+        if cos_rec.is_mesh_cos()
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert(
+                "user_agent".to_owned(),
+                serde_json::to_value(cos_rec.to_user_agent_record()).unwrap_or(Value::Null),
+            );
+        }
+        Ok(resp)
     }
 
     pub(super) async fn rpc_user_agent_backup_apply(
@@ -1208,30 +1823,16 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         Self::require_human_operator_for_cos_lifecycle(&caller, "user_agent.backup.apply")?;
         let params: UserAgentBackupApplyParams = parse_params(params)?;
-        self.authorize_backup_snapshot_issuer(&params.snapshot)
-            .await?;
-
-        let entries_count = params.snapshot.entries.len();
-        let (applied_epoch, backup_path, cos_rec) = {
-            let mut store = self.cos_registry.lock().await.mesh_cos();
-            let epoch = store
-                .apply_backup_snapshot(&params.snapshot, &Ed25519Verifier)
-                .await
-                .map_err(map_core_err)?;
-            let backup_path = store.backup_session_path();
-            let rec = store.require_record().await.map_err(map_core_err)?;
-            (epoch, backup_path, rec)
-        };
-        self.mirror_cos_to_scope_store(&cos_rec)
-            .await
-            .map_err(map_core_err)?;
-        Ok(json!({
-            "applied": true,
-            "epoch": applied_epoch,
-            "entries_count": entries_count,
-            "backup_path": backup_path,
-            "user_agent": cos_rec.to_user_agent_record(),
-        }))
+        if params.snapshot.effective_cos_id() != USER_AGENT_SCOPE_ID {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "user_agent.backup.apply expects snapshot for '{USER_AGENT_SCOPE_ID}', got '{}'; use 'cos.backup.apply'",
+                    params.snapshot.effective_cos_id()
+                ),
+            ));
+        }
+        self.apply_cos_backup_snapshot(params.snapshot, true).await
     }
 
     pub(super) async fn rpc_user_agent_prompt(
@@ -2339,10 +2940,10 @@ impl DaemonState {
         }))
     }
 
-    fn strip_cos_target_and_require_mesh_cos(
+    fn strip_cos_target_and_resolve(
         params: Value,
         op_name: &str,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<(ScopeId, Value), RpcError> {
         let mut map = match params {
             Value::Null => serde_json::Map::new(),
             Value::Object(m) => m,
@@ -2353,13 +2954,13 @@ impl DaemonState {
                 ));
             }
         };
-        let cos_id: Option<ScopeId> = match map.remove("cos_id") {
+        let explicit_cos_id: Option<ScopeId> = match map.remove("cos_id") {
             None | Some(Value::Null) => None,
             Some(v) => Some(serde_json::from_value(v).map_err(|err| {
                 RpcError::new(RpcError::INVALID_PARAMS, format!("invalid 'cos_id': {err}"))
             })?),
         };
-        let project: Option<ProjectSlug> = match map.remove("project") {
+        let explicit_project: Option<ProjectSlug> = match map.remove("project") {
             None | Some(Value::Null) => None,
             Some(v) => Some(serde_json::from_value(v).map_err(|err| {
                 RpcError::new(
@@ -2368,32 +2969,51 @@ impl DaemonState {
                 )
             })?),
         };
-        let target = Self::resolve_cos_target_id(cos_id, project)?;
-        if target.as_str() != USER_AGENT_SCOPE_ID {
-            return Err(RpcError::new(
-                error_codes::INVALID_STATE,
-                format!(
-                    "project CoS migration/fencing/backup is not yet enabled in v1 ('{op_name}' on '{target}')"
-                ),
-            ));
-        }
-        // Also check embedded `notice.cos_id` / `snapshot.cos_id` if present.
+        let has_explicit_target = explicit_cos_id.is_some() || explicit_project.is_some();
+
+        let mut nested_cos_id: Option<ScopeId> = None;
         for nested_key in ["notice", "snapshot"] {
-            if let Some(nested_cid) = map
+            if let Some(raw_cid) = map
                 .get(nested_key)
                 .and_then(|v| v.get("cos_id"))
                 .and_then(Value::as_str)
-                && nested_cid != USER_AGENT_SCOPE_ID
+            {
+                let parsed = ScopeId::new(raw_cid).map_err(|msg| {
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!("invalid '{nested_key}.cos_id': {msg}"),
+                    )
+                })?;
+                if !epsilon_core::is_cos_scope_id(&parsed) {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!("invalid '{nested_key}.cos_id': '{parsed}'"),
+                    ));
+                }
+                nested_cos_id = Some(parsed);
+            }
+        }
+
+        let target = if has_explicit_target {
+            let resolved = Self::resolve_cos_target_id(explicit_cos_id, explicit_project)?;
+            if let Some(ref nested) = nested_cos_id
+                && nested != &resolved
             {
                 return Err(RpcError::new(
-                    error_codes::INVALID_STATE,
+                    RpcError::INVALID_PARAMS,
                     format!(
-                        "project CoS migration/fencing/backup is not yet enabled in v1 ('{op_name}' on '{nested_cid}')"
+                        "{op_name} target '{resolved}' does not match nested payload cos_id '{nested}'"
                     ),
                 ));
             }
-        }
-        Ok(Value::Object(map))
+            resolved
+        } else if let Some(nested) = nested_cos_id {
+            nested
+        } else {
+            ScopeId::from(USER_AGENT_SCOPE_ID)
+        };
+
+        Ok((target, Value::Object(map)))
     }
 
     pub(super) async fn rpc_cos_migrate(
@@ -2402,8 +3022,9 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         Self::require_human_operator_for_cos_lifecycle(&caller, "cos.migrate")?;
-        let forwarded = Self::strip_cos_target_and_require_mesh_cos(params, "cos.migrate")?;
-        self.rpc_user_agent_migrate(forwarded).await
+        let (target_cos_id, inner) = Self::strip_cos_target_and_resolve(params, "cos.migrate")?;
+        let params: UserAgentMigrateParams = parse_params(inner)?;
+        self.migrate_cos_instance(target_cos_id, params).await
     }
 
     pub(super) async fn rpc_cos_fence(
@@ -2412,22 +3033,45 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         Self::require_human_operator_for_cos_lifecycle(&caller, "cos.fence")?;
-        let forwarded = Self::strip_cos_target_and_require_mesh_cos(params, "cos.fence")?;
-        self.rpc_user_agent_fence(forwarded).await
+        let (target_cos_id, inner) = Self::strip_cos_target_and_resolve(params, "cos.fence")?;
+        let params: UserAgentFenceParams = parse_params(inner)?;
+        if params.notice.effective_cos_id() != target_cos_id.as_str() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "cos.fence target '{target_cos_id}' does not match notice cos_id '{}'",
+                    params.notice.effective_cos_id()
+                ),
+            ));
+        }
+        self.apply_epoch_fence_notice(params.notice).await
     }
 
     pub(super) async fn rpc_cos_backup_export(&self, mut params: Value) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         Self::require_human_operator_for_cos_lifecycle(&caller, "cos.backup.export")?;
-        let forwarded = Self::strip_cos_target_and_require_mesh_cos(params, "cos.backup.export")?;
-        self.rpc_user_agent_backup_export(forwarded).await
+        let (target_cos_id, inner) =
+            Self::strip_cos_target_and_resolve(params, "cos.backup.export")?;
+        let params: UserAgentBackupExportParams = parse_optional_params(inner)?;
+        self.export_cos_backup_snapshot(target_cos_id, params).await
     }
 
     pub(super) async fn rpc_cos_backup_apply(&self, mut params: Value) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         Self::require_human_operator_for_cos_lifecycle(&caller, "cos.backup.apply")?;
-        let forwarded = Self::strip_cos_target_and_require_mesh_cos(params, "cos.backup.apply")?;
-        self.rpc_user_agent_backup_apply(forwarded).await
+        let (target_cos_id, inner) =
+            Self::strip_cos_target_and_resolve(params, "cos.backup.apply")?;
+        let params: UserAgentBackupApplyParams = parse_params(inner)?;
+        if params.snapshot.effective_cos_id() != target_cos_id.as_str() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "cos.backup.apply target '{target_cos_id}' does not match snapshot cos_id '{}'",
+                    params.snapshot.effective_cos_id()
+                ),
+            ));
+        }
+        self.apply_cos_backup_snapshot(params.snapshot, true).await
     }
 
     /// Build the live system prompt for ANY Chief of Staff instance (Global CoS or `cos.<slug>`)

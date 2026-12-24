@@ -162,6 +162,7 @@ pub use tool::{
     BashArgs, CoreTool, ImageAttachment, ToolCall, ToolDefinition, ToolResult, ViewImageArgs,
 };
 pub use user_agent::{
-    CosBackupSnapshot, CosDigestSnapshot, CosRecord, EpochFenceNotice, MESH_COS_SCOPE_ID,
-    ProjectCosDigest, UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord,
+    CosBackupSnapshot, CosDigestSnapshot, CosRecord, EpochFenceNotice,
+    MESH_COS_PROVENANCE_PARAM_KEY, MESH_COS_SCOPE_ID, MeshCosCallerProvenance, ProjectCosDigest,
+    UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord,
 };

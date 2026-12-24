@@ -7,19 +7,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use epsilon_core::{
-    AuthorizedNode, CoreError, USER_AGENT_SCOPE_ID, is_cos_agent_id, is_cos_scope_id,
+    AuthorizedNode, CoreError, DelegationChain, USER_AGENT_SCOPE_ID, is_cos_agent_id,
+    is_cos_scope_id, parse_project_cos_scope_id,
 };
 use epsilon_proto::{
-    CardKind, DaemonEvent, DaemonRpcMethod, EventEnvelope, EventScope, FileRootRef,
-    InboundPolicyMode, InboxProjectionSnapshot, InboxTier, InboxTierCounts, MeshErrorKind,
-    NodeTrustTier, PeerId, ProjectSlug, RpcAccessClass, RpcError, RpcRequest, RpcResponse,
-    ScheduleId, ScopeId, SessionId, Sha256Digest, SwarmId, TaskId,
+    CardKind, CosBoundaryPolicy, DaemonEvent, DaemonRpcMethod, EventEnvelope, EventScope,
+    FileRootRef, InboundPolicyMode, InboxProjectionSnapshot, InboxTier, InboxTierCounts,
+    MESH_COS_PROVENANCE_PARAM_KEY, MeshCosCallerProvenance, MeshErrorKind, NodeTrustTier, PeerId,
+    ProjectSlug, ReplicationScope, RpcAccessClass, RpcError, RpcRequest, RpcResponse, ScheduleId,
+    ScopeId, SessionId, Sha256Digest, SwarmId, TaskId, UserAgentPlacement,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::state::params::mesh_rpc_error;
-use crate::state::{DaemonState, map_core_err, validate_id_slug};
+use crate::state::{
+    CallerIdentity, DaemonState, VERIFIED_MESH_COS_CALLER, VerifiedRemoteCosCaller, error_codes,
+    map_core_err, validate_id_slug,
+};
 
 /// Maximum concurrent remote `events.subscribe` streams allowed per remote peer (`SEC-12`).
 pub const MAX_REMOTE_SUBS_PER_PEER: usize = 16;
@@ -137,8 +142,9 @@ pub struct EventFilterPolicy {
 /// Validate `_must_understand` modifier keys on an incoming RPC params object (`SEC-01`, ADR 0024).
 ///
 /// Fails closed with structured [`MeshErrorKind::VersionSkew`] (`-32044`) on malformed
-/// `_must_understand` values or any unrecognized modifier key. Removes an empty
-/// `_must_understand: []` array so strict `deny_unknown_fields` handlers succeed cleanly.
+/// `_must_understand` values or any unrecognized modifier key. Recognizes strictly
+/// `"_mesh_cos_provenance"` as a known modifier (verifying the corresponding non-null param is
+/// present). Removes `"_must_understand"` so strict `deny_unknown_fields` handlers succeed cleanly.
 pub(crate) fn check_and_strip_must_understand(params: &mut Value) -> Result<(), RpcError> {
     let synthetic_req = RpcRequest::new(0u64, "", params.clone());
     let keys = synthetic_req.must_understand().map_err(|err| {
@@ -147,14 +153,36 @@ pub(crate) fn check_and_strip_must_understand(params: &mut Value) -> Result<(), 
             format!("invalid _must_understand modifier: {err}"),
         )
     })?;
-    if !keys.is_empty() {
+    let unknown: Vec<String> = keys
+        .iter()
+        .filter(|k| k.as_str() != MESH_COS_PROVENANCE_PARAM_KEY)
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
         return Err(mesh_rpc_error(
             MeshErrorKind::VersionSkew,
             format!(
                 "unsupported _must_understand modifier key(s): {}",
-                keys.join(", ")
+                unknown.join(", ")
             ),
         ));
+    }
+    if keys
+        .iter()
+        .any(|k| k.as_str() == MESH_COS_PROVENANCE_PARAM_KEY)
+    {
+        let present = params
+            .as_object()
+            .and_then(|map| map.get(MESH_COS_PROVENANCE_PARAM_KEY))
+            .is_some_and(|v| !v.is_null());
+        if !present {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::VersionSkew,
+                format!(
+                    "_must_understand lists '{MESH_COS_PROVENANCE_PARAM_KEY}' but param is missing or null"
+                ),
+            ));
+        }
     }
     if let Some(map) = params.as_object_mut() {
         map.remove("_must_understand");
@@ -307,6 +335,49 @@ impl DaemonState {
         // Record legacy shim usage uniformly on every incoming RPC.
         self.legacy_shim_counters().record(method);
 
+        // Reject raw `_mesh_cos_provenance` over local Unix RPC BEFORE `_must_understand` check
+        // so local Unix forgery always fails closed with `INVALID_STATE` (`-32010`, `PR-08`).
+        if matches!(caller, RpcCallerContext::LocalUnix)
+            && params
+                .as_object()
+                .is_some_and(|map| map.contains_key(MESH_COS_PROVENANCE_PARAM_KEY))
+        {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "local Unix RPC cannot supply '{MESH_COS_PROVENANCE_PARAM_KEY}'; use daemon-minted 'caller_token' (PR-08)"
+                ),
+            ));
+        }
+
+        // Must-Fix #6 (`PR-08`, ADR 0024): on `MeshPeer`, any request carrying
+        // `_mesh_cos_provenance` MUST pair it with `_must_understand` containing
+        // `_mesh_cos_provenance` so downgrade/stripping by older receivers always fails closed.
+        if matches!(caller, RpcCallerContext::MeshPeer(_))
+            && params
+                .as_object()
+                .is_some_and(|map| map.contains_key(MESH_COS_PROVENANCE_PARAM_KEY))
+        {
+            let synthetic_req = RpcRequest::new(0u64, "", params.clone());
+            let mu_keys = synthetic_req.must_understand().map_err(|err| {
+                mesh_rpc_error(
+                    MeshErrorKind::VersionSkew,
+                    format!("invalid _must_understand modifier: {err}"),
+                )
+            })?;
+            if !mu_keys
+                .iter()
+                .any(|k| k.as_str() == MESH_COS_PROVENANCE_PARAM_KEY)
+            {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::VersionSkew,
+                    format!(
+                        "'{MESH_COS_PROVENANCE_PARAM_KEY}' must be listed in '_must_understand' (PR-08 fail-closed)"
+                    ),
+                ));
+            }
+        }
+
         // Enforce `_must_understand` fail-closed before method dispatch (`SEC-01`).
         check_and_strip_must_understand(&mut params)?;
 
@@ -318,7 +389,11 @@ impl DaemonState {
                         format!("unknown RPC method '{method}'"),
                     )
                 })?;
-                self.dispatch_parsed_rpc_method(caller, parsed, params, None, None)
+                VERIFIED_MESH_COS_CALLER
+                    .scope(
+                        None,
+                        self.dispatch_parsed_rpc_method(caller, parsed, params, None, None),
+                    )
                     .await
             }
             RpcCallerContext::MeshPeer(peer) => {
@@ -333,10 +408,52 @@ impl DaemonState {
                     )
                 })?;
 
+                // Zero-trust receiver-side verification of optional cross-node CoS provenance
+                // BEFORE method PEP and dispatch (`PR-08`).
+                let verified_remote_cos = self
+                    .extract_and_verify_mesh_cos_provenance(peer, &mut params)
+                    .await?;
+
+                let remote_cos_project_slug: Option<ProjectSlug> = verified_remote_cos
+                    .as_ref()
+                    .and_then(|c| parse_project_cos_scope_id(&c.identity.scope_id));
+                let remote_is_global_cos = verified_remote_cos
+                    .as_ref()
+                    .is_some_and(|c| c.identity.scope_id.as_str() == USER_AGENT_SCOPE_ID);
+
+                // Must-Fix #1 (`PR-08`, `[D4]`, `[D58]`, `[D68]`): for verified remote CoS callers,
+                // hard-deny ALL `OwnerAdmin` methods EXCEPT the explicit CoS-permitted subset.
+                if verified_remote_cos.is_some()
+                    && parsed.access_class() == RpcAccessClass::OwnerAdmin
+                {
+                    let cos_allowed_owner_admin = matches!(
+                        parsed,
+                        DaemonRpcMethod::InboxTriage
+                            | DaemonRpcMethod::InboxRespond
+                            | DaemonRpcMethod::CosList
+                            | DaemonRpcMethod::CosStatus
+                            | DaemonRpcMethod::CosDigest
+                            | DaemonRpcMethod::CosPrompt
+                            | DaemonRpcMethod::AgentNudge
+                            | DaemonRpcMethod::AgentUnstick
+                            | DaemonRpcMethod::AgentSalvage
+                    ) || (remote_is_global_cos
+                        && parsed == DaemonRpcMethod::UserAgentStatus);
+                    if !cos_allowed_owner_admin {
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "remote CoS caller cannot invoke owner-only method '{}' ([D4], [D58], [D68])",
+                                parsed.as_method_name()
+                            ),
+                        ));
+                    }
+                }
+
                 let auth = &peer.auth_node;
                 let tier = auth.trust_tier;
                 let caller_peer = &auth.peer_id;
-                let allowed_scope: Option<BTreeSet<ProjectSlug>> =
+                let peer_allowed_scope: Option<BTreeSet<ProjectSlug>> =
                     if tier == NodeTrustTier::EphemeralVm || !auth.allowed_projects.is_empty() {
                         let set: BTreeSet<ProjectSlug> =
                             auth.allowed_projects.iter().cloned().collect();
@@ -350,7 +467,29 @@ impl DaemonState {
                     } else {
                         None
                     };
+                // Must-Fix #1: clamp `allowed_scope` for remote Project CoS (`cos.<slug>`) strictly
+                // to `{slug}` even when the transport peer is an unscoped `OwnerDevice`.
+                let allowed_scope: Option<BTreeSet<ProjectSlug>> = if let Some(ref slug) =
+                    remote_cos_project_slug
+                {
+                    if let Some(ref peer_set) = peer_allowed_scope
+                        && !peer_set.contains(slug)
+                    {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "scoped peer '{caller_peer}' is not authorized for project '{slug}'"
+                            ),
+                        ));
+                    }
+                    Some(BTreeSet::from([slug.clone()]))
+                } else {
+                    peer_allowed_scope
+                };
 
+                let verified_cos_for_policy = verified_remote_cos.clone();
+                VERIFIED_MESH_COS_CALLER
+                    .scope(verified_remote_cos, async move {
                 match parsed.access_class() {
                     // SEC-03: LocalOnly hard block for ALL remote tiers.
                     RpcAccessClass::LocalOnly => Err(mesh_rpc_error(
@@ -366,16 +505,48 @@ impl DaemonState {
                         "events.subscribe requires a full-duplex RPC stream",
                     )),
 
-                    // SEC-05: OwnerAdmin — OwnerDevice only, scoped when allowed_projects is set.
+                    // SEC-05: OwnerAdmin — OwnerDevice only (plus verified remote `cos.<slug>` on
+                    // DevServer strictly for `inbox.triage` gated on `inbound-policy.json`).
                     RpcAccessClass::OwnerAdmin => {
                         if tier != NodeTrustTier::OwnerDevice {
-                            return Err(mesh_rpc_error(
-                                MeshErrorKind::AuthDenied,
-                                format!(
-                                    "{tier} peer '{caller_peer}' is not authorized for owner_admin method '{}'",
-                                    parsed.as_method_name()
-                                ),
-                            ));
+                            let dev_cos_slug = if tier == NodeTrustTier::DevServer
+                                && parsed == DaemonRpcMethod::InboxTriage
+                            {
+                                verified_cos_for_policy
+                                    .as_ref()
+                                    .and_then(|c| parse_project_cos_scope_id(&c.identity.scope_id))
+                            } else {
+                                None
+                            };
+                            let Some(cos_slug) = dev_cos_slug else {
+                                return Err(mesh_rpc_error(
+                                    MeshErrorKind::AuthDenied,
+                                    format!(
+                                        "{tier} peer '{caller_peer}' is not authorized for owner_admin method '{}'",
+                                        parsed.as_method_name()
+                                    ),
+                                ));
+                            };
+                            reject_remote_forwarding_params(parsed, &params)?;
+                            let policy =
+                                self.load_inbound_policy_config().await.map_err(|err| {
+                                    mesh_rpc_error(
+                                        MeshErrorKind::PolicyDenied,
+                                        format!("failed to load inbound policy: {err}"),
+                                    )
+                                })?;
+                            if policy.per_peer.get(caller_peer) == Some(&InboundPolicyMode::Off) {
+                                return Err(mesh_rpc_error(
+                                    MeshErrorKind::PolicyDenied,
+                                    format!(
+                                        "dev_server peer '{caller_peer}' is set to 'off' in inbound-policy.json"
+                                    ),
+                                ));
+                            }
+                            evaluate_dev_server_inbound_policy(&policy, caller_peer, &cos_slug)?;
+                            return self
+                                .dispatch_parsed_rpc_method(caller, parsed, params, None, None)
+                                .await;
                         }
 
                         // SEC-10: remote `mesh.gateway.snapshot` MUST NOT fan out remotely.
@@ -421,7 +592,10 @@ impl DaemonState {
                         if parsed == DaemonRpcMethod::AgentSpawn
                             && params.get("kind").and_then(Value::as_str) == Some("user_agent")
                         {
-                            if tier != NodeTrustTier::OwnerDevice || allowed_scope.is_some() {
+                            if verified_cos_for_policy.is_some()
+                                || tier != NodeTrustTier::OwnerDevice
+                                || allowed_scope.is_some()
+                            {
                                 return Err(mesh_rpc_error(
                                     MeshErrorKind::AuthDenied,
                                     format!(
@@ -445,12 +619,45 @@ impl DaemonState {
                             && params.get("scope_id").and_then(Value::as_str).is_none()
                         {
                             if tier != NodeTrustTier::OwnerDevice {
-                                return Err(mesh_rpc_error(
-                                    MeshErrorKind::AuthDenied,
-                                    format!(
-                                        "{tier} peer '{caller_peer}' is not authorized for inbox triage"
-                                    ),
-                                ));
+                                let dev_cos_slug = if tier == NodeTrustTier::DevServer {
+                                    verified_cos_for_policy.as_ref().and_then(|c| {
+                                        parse_project_cos_scope_id(&c.identity.scope_id)
+                                    })
+                                } else {
+                                    None
+                                };
+                                let Some(cos_slug) = dev_cos_slug else {
+                                    return Err(mesh_rpc_error(
+                                        MeshErrorKind::AuthDenied,
+                                        format!(
+                                            "{tier} peer '{caller_peer}' is not authorized for inbox triage"
+                                        ),
+                                    ));
+                                };
+                                let policy =
+                                    self.load_inbound_policy_config().await.map_err(|err| {
+                                        mesh_rpc_error(
+                                            MeshErrorKind::PolicyDenied,
+                                            format!("failed to load inbound policy: {err}"),
+                                        )
+                                    })?;
+                                if policy.per_peer.get(caller_peer) == Some(&InboundPolicyMode::Off)
+                                {
+                                    return Err(mesh_rpc_error(
+                                        MeshErrorKind::PolicyDenied,
+                                        format!(
+                                            "dev_server peer '{caller_peer}' is set to 'off' in inbound-policy.json"
+                                        ),
+                                    ));
+                                }
+                                evaluate_dev_server_inbound_policy(
+                                    &policy,
+                                    caller_peer,
+                                    &cos_slug,
+                                )?;
+                                return self
+                                    .dispatch_parsed_rpc_method(caller, parsed, params, None, None)
+                                    .await;
                             }
                             if let Some(ref allowed) = allowed_scope {
                                 self.enforce_scoped_owner_admin(
@@ -577,6 +784,35 @@ impl DaemonState {
                             NodeTrustTier::EphemeralVm => unreachable!("checked above"),
                         }
 
+                        // Must-Fix #1: enforce Single-Voice + Sealed containment for remote Global
+                        // CoS (`user-agent`) across ALL `ProjectMutate` methods (including
+                        // `session.*`, `task.*`, `schedule.*`, `artifact.*`, `transfer.*`).
+                        if remote_is_global_cos
+                            && let Some(ref cos) = verified_cos_for_policy
+                        {
+                            let target_proj = if let Some(ref p) = transfer_project {
+                                Some(p.clone())
+                            } else {
+                                self.resolve_and_check_mutate_project(
+                                    caller_peer,
+                                    tier,
+                                    parsed,
+                                    &params,
+                                    None,
+                                )
+                                .await
+                                .ok()
+                            };
+                            self.enforce_single_voice_and_project_boundary(
+                                &crate::state::CallerKind::Agent(cos.identity.clone()),
+                                target_proj.as_ref(),
+                                true,
+                                parsed.as_method_name(),
+                                Some("resource not found"),
+                            )
+                            .await?;
+                        }
+
                         self.dispatch_parsed_rpc_method(
                             caller,
                             parsed,
@@ -600,6 +836,35 @@ impl DaemonState {
                         }
                         if tier == NodeTrustTier::DevServer {
                             self.enforce_dev_server_not_off(caller_peer).await?;
+                        }
+                        if remote_cos_project_slug.is_some()
+                            && parsed != DaemonRpcMethod::DaemonPing
+                        {
+                            return Err(RpcError::new(
+                                error_codes::INVALID_STATE,
+                                format!(
+                                    "remote project CoS cannot invoke unscoped node_read method '{}' ([D58])",
+                                    parsed.as_method_name()
+                                ),
+                            ));
+                        }
+                        if remote_is_global_cos
+                            && matches!(
+                                parsed,
+                                DaemonRpcMethod::SessionList
+                                    | DaemonRpcMethod::TaskList
+                                    | DaemonRpcMethod::ScheduleList
+                                    | DaemonRpcMethod::MeshNodeSummary
+                                    | DaemonRpcMethod::PolicyGet
+                            )
+                        {
+                            return Err(RpcError::new(
+                                error_codes::INVALID_STATE,
+                                format!(
+                                    "remote Global CoS cannot invoke node_read method '{}' (PR-08 Sealed isolation)",
+                                    parsed.as_method_name()
+                                ),
+                            ));
                         }
                         if allowed_scope.is_some() && parsed != DaemonRpcMethod::DaemonPing {
                             return Err(mesh_rpc_error(
@@ -728,10 +993,31 @@ impl DaemonState {
                             }
                         }
 
-                        // SEC-06 / SEC-11: Deny DevServer & EphemeralVm from reading pinned
-                        // UserAgent sessions even when unscoped.
-                        if tier != NodeTrustTier::OwnerDevice {
+                        // SEC-06 / SEC-11: Deny DevServer, EphemeralVm, AND remote Project CoS
+                        // (`cos.<slug>`) from reading pinned UserAgent sessions even on OwnerDevice.
+                        let deny_user_agent_reads =
+                            tier != NodeTrustTier::OwnerDevice || remote_cos_project_slug.is_some();
+                        if deny_user_agent_reads {
                             self.enforce_non_user_agent_read(parsed, &params).await?;
+                        }
+
+                        // Must-Fix #1: enforce Sealed project boundary for remote Global CoS
+                        // (`user-agent`) across ALL `ScopedRead` methods (`session.*`, `task.*`,
+                        // `schedule.*`, `file.*`, `artifact.*`, `mcp.*`, `telemetry.*`, etc.).
+                        if remote_is_global_cos
+                            && let Some(ref cos) = verified_cos_for_policy
+                        {
+                            let target_proj = self
+                                .infer_scoped_read_target_project(parsed, &params)
+                                .await;
+                            self.enforce_single_voice_and_project_boundary(
+                                &crate::state::CallerKind::Agent(cos.identity.clone()),
+                                target_proj.as_ref(),
+                                false,
+                                parsed.as_method_name(),
+                                Some("resource not found"),
+                            )
+                            .await?;
                         }
 
                         if let Some(ref allowed) = allowed_scope {
@@ -746,10 +1032,18 @@ impl DaemonState {
                                 .await?
                         };
 
-                        if tier != NodeTrustTier::OwnerDevice {
-                            self.enforce_non_user_agent_scoped_read_result(parsed, &value)
-                                .await?;
+                        if deny_user_agent_reads {
+                            self.enforce_non_user_agent_scoped_read_result(
+                                parsed,
+                                &value,
+                                verified_cos_for_policy.as_ref(),
+                            )
+                            .await?;
                             self.redact_user_agent_from_scoped_read(parsed, &mut value)
+                                .await;
+                        }
+                        if remote_is_global_cos {
+                            self.redact_sealed_projects_from_scoped_read(parsed, &mut value)
                                 .await;
                         }
                         if let Some(ref allowed) = allowed_scope {
@@ -759,8 +1053,199 @@ impl DaemonState {
                         Ok(value)
                     }
                 }
+                    })
+                    .await
             }
         }
+    }
+
+    /// Zero-trust receiver-side verification of optional `"_mesh_cos_provenance"` on an
+    /// authenticated mTLS `/epsilon/rpc/1` peer request (`PR-08`, `[D58]`, `[D68]`).
+    async fn extract_and_verify_mesh_cos_provenance(
+        &self,
+        peer: &VerifiedMeshPeer,
+        params: &mut Value,
+    ) -> Result<Option<VerifiedRemoteCosCaller>, RpcError> {
+        let Some(map) = params.as_object_mut() else {
+            return Ok(None);
+        };
+        let Some(raw_prov) = map.remove(MESH_COS_PROVENANCE_PARAM_KEY) else {
+            return Ok(None);
+        };
+        if raw_prov.is_null() {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("'{MESH_COS_PROVENANCE_PARAM_KEY}' must not be null (PR-08 fail-closed)"),
+            ));
+        }
+        if map.get("caller_token").is_some_and(|v| !v.is_null()) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "cannot supply both '{MESH_COS_PROVENANCE_PARAM_KEY}' and 'caller_token' (PR-08 fail-closed)"
+                ),
+            ));
+        }
+
+        let prov: MeshCosCallerProvenance = serde_json::from_value(raw_prov).map_err(|err| {
+            RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("invalid '{MESH_COS_PROVENANCE_PARAM_KEY}': {err}"),
+            )
+        })?;
+
+        let auth = &peer.auth_node;
+        if auth.trust_tier == NodeTrustTier::EphemeralVm {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "ephemeral_vm peer '{}' cannot present cross-node CoS provenance",
+                    auth.peer_id
+                ),
+            ));
+        }
+        if prov.home_peer_id != auth.peer_id {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "mesh CoS provenance home_peer_id '{}' does not match verified mTLS peer '{}'",
+                    prov.home_peer_id, auth.peer_id
+                ),
+            ));
+        }
+
+        let (project_slug, expected_member, expected_role) =
+            if prov.cos_id.as_str() == USER_AGENT_SCOPE_ID {
+                (
+                    None,
+                    "chief-of-staff".to_owned(),
+                    "chief-of-staff".to_owned(),
+                )
+            } else if let Some(slug) = parse_project_cos_scope_id(&prov.cos_id) {
+                let member = format!("cos/{slug}");
+                (Some(slug), member, "project-cos".to_owned())
+            } else {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "invalid cos_id '{}' in '{MESH_COS_PROVENANCE_PARAM_KEY}'",
+                        prov.cos_id
+                    ),
+                ));
+            };
+
+        if prov.member_name != expected_member || prov.role_or_skill != expected_role {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "mesh CoS provenance for '{}' has non-canonical member/role ('{}'/'{}', expected '{expected_member}'/'{expected_role}')",
+                    prov.cos_id, prov.member_name, prov.role_or_skill
+                ),
+            ));
+        }
+
+        // Peer `allowed_projects` scope check: scoped peers cannot assert unscoped Global CoS
+        // provenance or out-of-scope Project CoS provenance.
+        if !auth.allowed_projects.is_empty() {
+            match project_slug.as_ref() {
+                None => {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "scoped peer '{}' cannot assert unscoped Global CoS provenance",
+                            auth.peer_id
+                        ),
+                    ));
+                }
+                Some(slug) if !auth.allowed_projects.contains(slug) => {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "scoped peer '{}' is not authorized for project CoS 'cos.{slug}'",
+                            auth.peer_id
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+
+        // Authoritative local `CosRecord` check on receiver.
+        // Must-Fix #3.2 (anti-oracle): return a single opaque error message for unregistered,
+        // disabled, wrong-home, wrong-epoch, wrong-session, or tier-ineligible CoS records so
+        // remote peers cannot probe `cos.<slug>` existence or pinned `PeerId`s.
+        let opaque_reject =
+            || RpcError::new(error_codes::INVALID_STATE, "mesh CoS provenance rejected");
+
+        let record = self
+            .cos_registry()
+            .lock()
+            .await
+            .get(&prov.cos_id)
+            .await
+            .map_err(map_core_err)?
+            .ok_or_else(opaque_reject)?;
+
+        if !record.enabled {
+            return Err(opaque_reject());
+        }
+
+        let UserAgentPlacement::Pinned { ref server_id } = record.placement;
+        if server_id != auth.peer_id.as_str() {
+            return Err(opaque_reject());
+        }
+
+        if prov.epoch != record.epoch {
+            return Err(opaque_reject());
+        }
+
+        if prov.session_id != record.session_id {
+            return Err(opaque_reject());
+        }
+
+        // Sealed / OwnerDevicesOnly trust-tier requirement.
+        let project_is_sealed = match project_slug.as_ref() {
+            Some(slug) => self.is_project_sealed(slug).await,
+            None => false,
+        };
+        if (record.boundary == CosBoundaryPolicy::Sealed
+            || record.replication_scope == ReplicationScope::OwnerDevicesOnly
+            || project_is_sealed)
+            && auth.trust_tier != NodeTrustTier::OwnerDevice
+        {
+            return Err(opaque_reject());
+        }
+
+        // Delegation chain structural validation.
+        if let Some(ref hops) = prov.delegation_chain {
+            let chain = DelegationChain::from_hops(hops.clone()).map_err(|err| {
+                RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!("invalid delegation_chain in '{MESH_COS_PROVENANCE_PARAM_KEY}': {err}"),
+                )
+            })?;
+            DelegationChain::validate_for_sender(&prov.member_name, &chain.to_canonical_string())
+                .map_err(|err| {
+                RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "invalid delegation_chain for '{}' in '{MESH_COS_PROVENANCE_PARAM_KEY}': {err}",
+                        prov.member_name
+                    ),
+                )
+            })?;
+        }
+
+        Ok(Some(VerifiedRemoteCosCaller {
+            identity: CallerIdentity {
+                session_id: prov.session_id,
+                scope_id: prov.cos_id,
+                swarm_id: None,
+                member_name: Some(prov.member_name),
+                role_or_skill: prov.role_or_skill,
+            },
+            delegation_chain: prov.delegation_chain,
+        }))
     }
 
     /// Authorize an incoming `events.subscribe` scope for `caller` (`SEC-04`, `SEC-06`, `SEC-07`,
@@ -1187,13 +1672,61 @@ impl DaemonState {
                     }
                     return Ok(());
                 }
+                if let Some(raw_card_id) = params
+                    .get("card_id")
+                    .or_else(|| params.get("item_id"))
+                    .and_then(Value::as_str)
+                {
+                    let (bare_card_id, inferred_scope) =
+                        crate::card_rpc::parse_qualified_card_id(raw_card_id);
+                    let scope_opt = match inferred_scope {
+                        Some(sc) => Some(sc),
+                        None => self.find_local_scope_for_card(&bare_card_id).await.ok(),
+                    };
+                    if let Some(scope_id) = scope_opt
+                        && self
+                            .scope_owning_project_including_cos(&scope_id)
+                            .await
+                            .is_some_and(|p| allowed.contains(&p))
+                    {
+                        return Ok(());
+                    }
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!("scoped owner_device is not authorized for card '{raw_card_id}'"),
+                    ));
+                }
                 Err(mesh_rpc_error(
                     MeshErrorKind::AuthDenied,
                     format!(
-                        "scoped owner_device requires target approval_id or swarm_id within allowed_projects for '{}'",
+                        "scoped owner_device requires target approval_id, swarm_id, or card_id within allowed_projects for '{}'",
                         method.as_method_name()
                     ),
                 ))
+            }
+            DaemonRpcMethod::CosList => Ok(()),
+            DaemonRpcMethod::CosStatus
+            | DaemonRpcMethod::CosDigest
+            | DaemonRpcMethod::CosPrompt => {
+                let target_slug = if let Some(p) = params.get("project").and_then(Value::as_str) {
+                    ProjectSlug::parse(p).ok()
+                } else if let Some(cid) = params.get("cos_id").and_then(Value::as_str) {
+                    ScopeId::new(cid)
+                        .ok()
+                        .and_then(|sc| parse_project_cos_scope_id(&sc))
+                } else {
+                    None
+                };
+                if !target_slug.as_ref().is_some_and(|p| allowed.contains(p)) {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!(
+                            "scoped caller is not authorized for '{}'",
+                            method.as_method_name()
+                        ),
+                    ));
+                }
+                Ok(())
             }
             DaemonRpcMethod::InboxApproveSigned => {
                 let approval_id = params
@@ -2721,6 +3254,7 @@ impl DaemonState {
         &self,
         method: DaemonRpcMethod,
         value: &Value,
+        verified_remote_cos: Option<&VerifiedRemoteCosCaller>,
     ) -> Result<(), RpcError> {
         if !matches!(method, DaemonRpcMethod::CardShow | DaemonRpcMethod::CardGet) {
             return Ok(());
@@ -2750,15 +3284,19 @@ impl DaemonState {
                 "non-owner peers are forbidden from reading Chief of Staff cards (SEC-11)",
             ));
         }
-        if card
-            .get("from")
-            .and_then(Value::as_str)
-            .is_some_and(is_cos_agent_id)
+        if let Some(from_str) = card.get("from").and_then(Value::as_str)
+            && is_cos_agent_id(from_str)
         {
-            return Err(mesh_rpc_error(
-                MeshErrorKind::AuthDenied,
-                "non-owner peers are forbidden from reading Chief of Staff cards (SEC-11)",
-            ));
+            let self_authored_project_cos = verified_remote_cos.is_some_and(|cos| {
+                parse_project_cos_scope_id(&cos.identity.scope_id).is_some()
+                    && cos.identity.member_name.as_deref() == Some(from_str)
+            });
+            if !self_authored_project_cos {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::AuthDenied,
+                    "non-owner peers are forbidden from reading Chief of Staff cards (SEC-11)",
+                ));
+            }
         }
         if let Ok(sc) = ScopeId::new(scope_str)
             && self.is_scope_in_sealed_project(&sc).await
@@ -2769,6 +3307,203 @@ impl DaemonState {
             ));
         }
         Ok(())
+    }
+
+    /// Infer the target project for a `ScopedRead` RPC so remote Global CoS (`user-agent`)
+    /// requests are uniformly checked against `Sealed` project boundaries (`PR-08`).
+    async fn infer_scoped_read_target_project(
+        &self,
+        method: DaemonRpcMethod,
+        params: &Value,
+    ) -> Option<ProjectSlug> {
+        if let Some(raw) = params
+            .get("project")
+            .or_else(|| params.get("slug"))
+            .and_then(Value::as_str)
+            && let Ok(slug) = ProjectSlug::parse(raw)
+        {
+            return Some(slug);
+        }
+        if let Some(sw) = params.get("swarm_id").and_then(Value::as_str) {
+            let swarm_id = SwarmId::from(sw);
+            if let Some(proj) = self.swarm_project_for(&swarm_id).await {
+                return Some(proj);
+            }
+        }
+        if let Some(sc_str) = params.get("scope_id").and_then(Value::as_str)
+            && let Ok(sc) = ScopeId::new(sc_str)
+            && let Some(proj) = self.scope_owning_project_including_cos(&sc).await
+        {
+            return Some(proj);
+        }
+        if let Some(sid_str) = params.get("session_id").and_then(Value::as_str) {
+            let sid = SessionId::from(sid_str);
+            if let Some(proj) = self
+                .resolve_session_owning_project_including_cos(&sid)
+                .await
+            {
+                return Some(proj);
+            }
+        }
+        if let Some(tid_str) = params.get("task_id").and_then(Value::as_str) {
+            let tid = TaskId::from(tid_str);
+            if let Ok(info) = self.lookup_task_status(&tid).await
+                && let Some(proj) = self
+                    .resolve_session_owning_project_including_cos(&info.session_id)
+                    .await
+            {
+                return Some(proj);
+            }
+        }
+        if let Some(sched_id) = params.get("schedule_id").and_then(Value::as_str)
+            && let Some(sid) = self.schedule_session_id(&ScheduleId::from(sched_id)).await
+            && let Some(proj) = self
+                .resolve_session_owning_project_including_cos(&sid)
+                .await
+        {
+            return Some(proj);
+        }
+        if let Some(raw_card_id) = params
+            .get("card_id")
+            .or_else(|| params.get("item_id"))
+            .and_then(Value::as_str)
+        {
+            let (bare_card_id, inferred_scope) =
+                crate::card_rpc::parse_qualified_card_id(raw_card_id);
+            let scope_opt = match inferred_scope {
+                Some(sc) => Some(sc),
+                None => self.find_local_scope_for_card(&bare_card_id).await.ok(),
+            };
+            if let Some(scope_id) = scope_opt
+                && let Some(proj) = self.scope_owning_project_including_cos(&scope_id).await
+            {
+                return Some(proj);
+            }
+        }
+        if let Some(ws) = params.get("workspace_path").and_then(Value::as_str)
+            && let Ok((proj, _)) = self.resolve_project_for_canonical_path(ws, None).await
+        {
+            return Some(proj);
+        }
+        if matches!(
+            method,
+            DaemonRpcMethod::FileStat | DaemonRpcMethod::FileRead | DaemonRpcMethod::FileDiff
+        ) && let Some(root) = params
+            .get("file")
+            .and_then(|f| f.get("root"))
+            .or_else(|| params.get("root"))
+            && let Ok(parsed_root) =
+                serde_json::from_value::<epsilon_proto::FileRootRef>(root.clone())
+            && let Ok(resolved) = self.resolve_file_root(&parsed_root).await
+        {
+            return resolved.project;
+        }
+        None
+    }
+
+    /// Filter out `Sealed` project entries from `ScopedRead` list responses returned to remote
+    /// Global CoS (`user-agent`) callers (`PR-08`, `[D58]`).
+    async fn redact_sealed_projects_from_scoped_read(
+        &self,
+        method: DaemonRpcMethod,
+        value: &mut Value,
+    ) {
+        let sealed = self.sealed_project_slugs().await;
+        if sealed.is_empty() {
+            return;
+        }
+        let (sealed_swarms, sealed_sessions) = self.sealed_swarms_and_sessions(&sealed).await;
+        match method {
+            DaemonRpcMethod::ProjectList => {
+                if let Some(arr) = value.get_mut("projects").and_then(Value::as_array_mut) {
+                    arr.retain(|p| {
+                        p.get("slug")
+                            .and_then(Value::as_str)
+                            .and_then(|s| ProjectSlug::parse(s).ok())
+                            .is_none_or(|slug| !sealed.contains(&slug))
+                    });
+                }
+            }
+            DaemonRpcMethod::SwarmList => {
+                if let Some(arr) = value.get_mut("swarms").and_then(Value::as_array_mut) {
+                    arr.retain(|s| {
+                        let proj_sealed = s
+                            .get("project")
+                            .and_then(Value::as_str)
+                            .and_then(|p| ProjectSlug::parse(p).ok())
+                            .is_some_and(|slug| sealed.contains(&slug));
+                        let sw_sealed = s
+                            .get("swarm_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| sealed_swarms.contains(&SwarmId::from(id)));
+                        !proj_sealed && !sw_sealed
+                    });
+                }
+            }
+            DaemonRpcMethod::AgentList => {
+                if let Some(arr) = value.get_mut("agents").and_then(Value::as_array_mut) {
+                    let mut kept = Vec::with_capacity(arr.len());
+                    for item in arr.drain(..) {
+                        if !self
+                            .is_sealed_session_value(
+                                &item,
+                                &sealed,
+                                &sealed_swarms,
+                                &sealed_sessions,
+                            )
+                            .await
+                        {
+                            kept.push(item);
+                        }
+                    }
+                    *arr = kept;
+                    let count = arr.len();
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("count".to_owned(), Value::from(count));
+                    }
+                }
+            }
+            DaemonRpcMethod::AgentHealth => {
+                if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
+                    let mut kept = Vec::with_capacity(arr.len());
+                    for item in arr.drain(..) {
+                        if !self
+                            .is_sealed_session_value(
+                                &item,
+                                &sealed,
+                                &sealed_swarms,
+                                &sealed_sessions,
+                            )
+                            .await
+                        {
+                            kept.push(item);
+                        }
+                    }
+                    *arr = kept;
+                }
+            }
+            DaemonRpcMethod::InboxList => {
+                if let Some(arr) = value
+                    .get_mut("projection")
+                    .and_then(|p| p.get_mut("items"))
+                    .and_then(Value::as_array_mut)
+                {
+                    arr.retain(|item| {
+                        let proj_sealed = item
+                            .get("project")
+                            .and_then(Value::as_str)
+                            .and_then(|p| ProjectSlug::parse(p).ok())
+                            .is_some_and(|slug| sealed.contains(&slug));
+                        let sw_sealed = item
+                            .get("swarm_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| sealed_swarms.contains(&SwarmId::from(id)));
+                        !proj_sealed && !sw_sealed
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 
     async fn redact_user_agent_from_scoped_read(&self, method: DaemonRpcMethod, value: &mut Value) {

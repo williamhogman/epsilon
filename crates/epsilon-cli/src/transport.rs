@@ -439,7 +439,10 @@ impl DaemonTransport {
                 let stream =
                     open_iroh_mesh_tunnel_stream(endpoints, *autostart, node_selector, *source)
                         .await?;
-                let client = RpcClient::connect_io(stream.reader, stream.writer);
+                let caller_token =
+                    std::env::var(epsilon_daemon::state::ENV_EPSILON_CALLER_TOKEN).ok();
+                let client = RpcClient::connect_io(stream.reader, stream.writer)
+                    .with_default_caller_token(caller_token);
                 let connected = match stream.guard {
                     Some(g) => ConnectedClient::with_guard(client, g),
                     None => ConnectedClient::new(client),
@@ -475,7 +478,14 @@ async fn open_iroh_mesh_tunnel_stream(
     let stream = connect_local_unix_stream(endpoints, autostart).await?;
     let (read_half, mut write_half) = stream.into_split();
 
-    let req = RpcRequest::new(1u64, "mesh.tunnel.open", json!({ "node": node_selector }));
+    let mut params = json!({ "node": node_selector });
+    if let Ok(token) = std::env::var(epsilon_daemon::state::ENV_EPSILON_CALLER_TOKEN)
+        && !token.trim().is_empty()
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("caller_token".to_owned(), serde_json::Value::String(token));
+    }
+    let req = RpcRequest::new(1u64, "mesh.tunnel.open", params);
     let mut line = serde_json::to_string(&req)?;
     line.push('\n');
     write_half.write_all(line.as_bytes()).await?;

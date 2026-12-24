@@ -633,12 +633,18 @@ impl DaemonState {
                 "card.post 'from' must not be empty",
             ));
         }
-        let target_project = self.scope_owning_project_including_cos(&scope_id).await;
         let not_found_msg = if let Some(ref sw) = explicit_swarm_id {
+            if !self.swarms_map().lock().await.contains_key(sw) {
+                return Err(RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!("swarm '{sw}' not found"),
+                ));
+            }
             format!("swarm '{sw}' not found")
         } else {
             format!("scope '{scope_id}' not found")
         };
+        let target_project = self.scope_owning_project_including_cos(&scope_id).await;
         self.enforce_single_voice_and_project_boundary(
             caller,
             target_project.as_ref(),
@@ -963,8 +969,13 @@ impl DaemonState {
                 Some(pair) => pair,
                 None => (self.find_local_scope_for_card(&params.card_id).await?, None),
             };
-        let target_project = self.scope_owning_project_including_cos(&scope_id).await;
         let not_found_msg = if let Some(ref sw) = explicit_swarm_id {
+            if !self.swarms_map().lock().await.contains_key(sw) {
+                return Err(RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!("swarm '{sw}' not found"),
+                ));
+            }
             format!("swarm '{sw}' not found")
         } else {
             format!(
@@ -972,6 +983,7 @@ impl DaemonState {
                 params.card_id
             )
         };
+        let target_project = self.scope_owning_project_including_cos(&scope_id).await;
         self.enforce_single_voice_and_project_boundary(
             &caller_kind,
             target_project.as_ref(),
@@ -1779,8 +1791,13 @@ impl DaemonState {
                 Some(pair) => pair,
                 None => (self.find_local_scope_for_card(&params.card_id).await?, None),
             };
-        let target_project = self.scope_owning_project_including_cos(&scope_id).await;
         let not_found_msg = if let Some(ref sw) = explicit_swarm_id {
+            if !self.swarms_map().lock().await.contains_key(sw) {
+                return Err(RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!("swarm '{sw}' not found"),
+                ));
+            }
             format!("swarm '{sw}' not found")
         } else {
             format!(
@@ -1788,6 +1805,7 @@ impl DaemonState {
                 params.card_id
             )
         };
+        let target_project = self.scope_owning_project_including_cos(&scope_id).await;
         self.enforce_single_voice_and_project_boundary(
             &caller_kind,
             target_project.as_ref(),
@@ -2014,8 +2032,13 @@ impl DaemonState {
                 Some(pair) => pair,
                 None => (self.find_local_scope_for_card(&params.card_id).await?, None),
             };
-        let target_project = self.scope_owning_project_including_cos(&scope_id).await;
         let not_found_msg = if let Some(ref sw) = explicit_swarm_id {
+            if !self.swarms_map().lock().await.contains_key(sw) {
+                return Err(RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!("swarm '{sw}' not found"),
+                ));
+            }
             format!("swarm '{sw}' not found")
         } else {
             format!(
@@ -2023,6 +2046,7 @@ impl DaemonState {
                 params.card_id
             )
         };
+        let target_project = self.scope_owning_project_including_cos(&scope_id).await;
         self.enforce_single_voice_and_project_boundary(
             &caller_kind,
             target_project.as_ref(),
@@ -2329,6 +2353,14 @@ impl DaemonState {
 
         if let Some((ref scope_id, ref explicit_swarm_id)) = resolved_scope {
             let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+            if let Some(sw) = explicit_swarm_id
+                && !self.swarms_map().lock().await.contains_key(sw)
+            {
+                return Err(RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!("swarm '{sw}' not found"),
+                ));
+            }
             if caller_project_cos.is_some() {
                 let target_project = self.scope_owning_project_including_cos(scope_id).await;
                 let not_found_msg = if explicit_swarm_id.is_some() {
@@ -2865,7 +2897,8 @@ impl DaemonState {
                     .await
                     .map_err(map_blob_store_err)?
                 {
-                    self.check_blob_acl(caller, &meta)?;
+                    self.check_blob_acl(caller, &meta, false, "card.show")
+                        .await?;
                     if should_pin {
                         let _ = self
                             .blob_store()
@@ -2886,7 +2919,7 @@ impl DaemonState {
         _caller: &RpcCallerContext,
         mut params: Value,
     ) -> Result<Value, RpcError> {
-        let _caller_kind = self.extract_caller_kind_from_params(&mut params)?;
+        let caller_kind = self.extract_caller_kind_from_params(&mut params)?;
         let params: CardCiteParams = parse_params(params)?;
         validate_id_slug("session_id", params.session_id.as_str())?;
         let _ = ScopeId::new(params.scope_id.as_str())
@@ -2897,6 +2930,21 @@ impl DaemonState {
                 "card.cite 'card_id' must not be empty",
             ));
         }
+        let target_project = self
+            .scope_owning_project_including_cos(&params.scope_id)
+            .await;
+        let not_found_msg = format!(
+            "card '{}' not found in scope '{}'",
+            params.card_id, params.scope_id
+        );
+        self.enforce_single_voice_and_project_boundary(
+            &caller_kind,
+            target_project.as_ref(),
+            true,
+            "card.cite",
+            Some(&not_found_msg),
+        )
+        .await?;
 
         let card = self
             .find_card_in_scopes(&params.card_id, Some(&params.scope_id))

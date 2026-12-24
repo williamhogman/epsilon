@@ -9,6 +9,25 @@ use crate::session::{SessionEntry, SessionId};
 /// Wire scope identifier for the Mesh-scoped Chief of Staff (`PR-02` compatible).
 pub const MESH_COS_SCOPE_ID: &str = "user-agent";
 
+/// JSON-RPC parameter key carrying daemon-verified cross-node Chief of Staff caller provenance
+/// paired with `"_must_understand": ["_mesh_cos_provenance"]` (`PR-08`, ADR 0024).
+pub const MESH_COS_PROVENANCE_PARAM_KEY: &str = "_mesh_cos_provenance";
+
+/// Authenticated cross-node Chief of Staff caller provenance stamped by the authoritative pinned
+/// home daemon over mTLS `/epsilon/rpc/1` and verified zero-trust by the receiving daemon (`PR-08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshCosCallerProvenance {
+    pub cos_id: ScopeId,
+    pub session_id: SessionId,
+    pub home_peer_id: PeerId,
+    pub epoch: u64,
+    pub member_name: String,
+    pub role_or_skill: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_chain: Option<Vec<String>>,
+}
+
 fn default_cos_enabled() -> bool {
     true
 }
