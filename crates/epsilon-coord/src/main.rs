@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 use epsilon_coord::{
-    CoordServerConfig, CoordServerHandle, DEFAULT_MAX_CONNECTIONS, HostingMode, MAX_PAIR_ATTEMPTS,
-    MailboxLimits, OpenModeConfig, PairingLimits, PrivateModeConfig, RelayConfig, SystemClock,
-    resolve_access_token, resolve_storage_path,
+    CoordServerConfig, CoordServerHandle, DEFAULT_MAX_CONNECTIONS, DEFAULT_UI_LOOPBACK_PORT,
+    HostingMode, MAX_PAIR_ATTEMPTS, MailboxLimits, OpenModeConfig, PairingLimits,
+    PrivateModeConfig, RelayConfig, SystemClock, UiServeConfig, resolve_access_token,
+    resolve_storage_path,
 };
 use epsilon_proto::PeerId;
 use tracing::info;
@@ -97,6 +98,26 @@ struct Args {
     /// Maximum concurrent TCP/WebSocket connections enforced on the accept loop (`>= 1`).
     #[arg(long, default_value_t = DEFAULT_MAX_CONNECTIONS)]
     max_connections: usize,
+
+    /// Optional directory containing pre-built static PWA WebUI assets (`index.html`, `app.js`,
+    /// `style.css`, `epsilon_web_ui.wasm`, etc.). Default: disabled (`404` outside `/v1/*`).
+    #[arg(long = "serve-ui", value_name = "DIR")]
+    serve_ui: Option<PathBuf>,
+
+    /// Base loopback WebSocket port allowed in hosted UI CSP `connect-src` (`P`, `P+1`, `P+2`;
+    /// `0` omits loopback WebSocket origins).
+    #[arg(long = "ui-loopback-port", default_value_t = DEFAULT_UI_LOOPBACK_PORT, value_name = "PORT")]
+    ui_loopback_port: u16,
+
+    /// Additional explicitly allowed `https://` or `wss://` relay origin emitted in hosted UI
+    /// CSP `connect-src`. Repeatable.
+    #[arg(long = "ui-allow-relay", value_name = "ORIGIN")]
+    ui_allow_relays: Vec<String>,
+
+    /// Opt-in flag emitting `wss:` in hosted UI CSP `connect-src` for universal launchers /
+    /// Blind-Relay-Only hosts.
+    #[arg(long = "ui-allow-any-wss", default_value_t = false)]
+    ui_allow_any_wss: bool,
 }
 
 #[tokio::main]
@@ -157,6 +178,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         storage_path,
         trust_forwarded_for: args.trust_forwarded_for,
         max_connections: args.max_connections,
+        ui_serve: UiServeConfig {
+            dir: args.serve_ui,
+            loopback_port: args.ui_loopback_port,
+            allow_relays: args.ui_allow_relays,
+            allow_any_wss: args.ui_allow_any_wss,
+        },
         ..CoordServerConfig::default()
     };
 

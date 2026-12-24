@@ -14,6 +14,7 @@ pub mod html;
 pub mod icons;
 pub mod iui_render;
 pub mod markdown;
+pub mod noise_client;
 pub mod org;
 pub mod rendezvous_crypto;
 pub mod state;
@@ -46,6 +47,13 @@ pub use markdown::{
     MAX_INLINE_IMAGE_BASE64_BYTES, allowlisted_raster_mime, build_safe_image_data_uri,
     highlight_code, is_bidi_control, is_safe_href, render_markdown, sanitize_inline_image_base64,
 };
+pub use noise_client::{
+    NoiseBeginHandshakeRequest, NoiseBeginHandshakeResponse, NoiseClientManager,
+    NoiseDecryptFrameRequest, NoiseDecryptFrameResponse, NoiseEncryptRpcRequest,
+    NoiseEncryptRpcResponse, NoiseFinishHandshakeRequest, NoiseFinishHandshakeResponse,
+    PeerRouteKind, PromotionScopeWatermark, Spake2BeginWebPairRequest, Spake2BeginWebPairResponse,
+    Spake2FinishWebPairRequest, Spake2FinishWebPairResponse, WebPairIssuedBundle,
+};
 pub use org::{MAX_ORG_LINES, render_org};
 pub use rendezvous_crypto::{
     AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadRendezvousCodec, ED25519_KEY_LEN, ED25519_SIGNATURE_LEN,
@@ -59,9 +67,9 @@ pub use state::{
     FALLBACK_MODELS, ImageMarkerView, InboundPolicySnapshot, InboxFilterCounts,
     MAX_DIAGNOSTIC_ERRORS, MeshStatusSnapshot, QueuedPromptChip, RemoteInboxNodeStatus,
     RemoteSessionContext, RendezvousPairingView, SwarmKey, SwarmTreeRow, ThoughtBlockState,
-    TreeNodeRow, WebCardChoice, WebCardKind, WebCardStatus, WebCardView, WebSessionSummary,
-    WebSwarmSummary, WebTranscriptItem, WebUiState, extract_mentions, model_badges,
-    thinking_level_label,
+    TreeNodeRow, UiTrustMode, WebCardChoice, WebCardKind, WebCardStatus, WebCardView,
+    WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState, extract_mentions,
+    model_badges, thinking_level_label,
 };
 pub use transport::{
     ActiveModal, ConnectionStatus, EnvelopeCodec, InboxFilter, InspectorTab, PlaintextJsonCodec,
@@ -69,7 +77,8 @@ pub use transport::{
     WebTransport, WebView,
 };
 pub use wasm_abi::{
-    ABI_ERR_CRYPTO, ABI_ERR_JSON, ABI_ERR_UNINITIALIZED, ABI_ERR_UTF8, ABI_OK, WasmHostBridge,
+    ABI_ERR_CRYPTO, ABI_ERR_JSON, ABI_ERR_UNINITIALIZED, ABI_ERR_UTF8, ABI_OK, RoutedOutgoingRpc,
+    WasmHostBridge,
 };
 
 #[cfg(test)]

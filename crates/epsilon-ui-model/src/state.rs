@@ -959,6 +959,106 @@ pub struct DiagnosticErrorEntry {
     pub message: String,
 }
 
+/// Honest client-visible security & transport trust posture (`PR-08`, ADR 0027).
+///
+/// Surfaces the exact active code-delivery and transport trust model persistently in shell
+/// chrome, diagnostics, and pairing modals with zero silent downgrade or hidden trust assumptions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum UiTrustMode {
+    /// Served locally on loopback (`epsilon web` or localhost) over direct loopback transport.
+    LocalDirectLoopback,
+    /// Local / self-hosted UI communicating strictly via a blind E2EE WSS relay.
+    BlindRelayOnly {
+        #[serde(default)]
+        relay_label: String,
+    },
+    /// Hosted on a remote HTTPS origin (`epsilon-coord --serve-ui` or external static host) where
+    /// the browser trusts the serving origin for HTML/JS/WASM code delivery while RPC traffic is
+    /// E2EE (`Noise_IK`) end-to-end to paired daemons.
+    HostedOriginTrusted {
+        #[serde(default)]
+        origin: String,
+    },
+}
+
+impl UiTrustMode {
+    /// Concise human-readable badge text displayed in shell chrome & diagnostics.
+    pub fn badge_label(&self) -> String {
+        match self {
+            Self::LocalDirectLoopback => "Local UI · Direct Loopback".to_owned(),
+            Self::BlindRelayOnly { relay_label } => {
+                let trimmed = relay_label.trim();
+                if trimmed.is_empty() {
+                    "Local / Self-Hosted UI · Blind Relay Only".to_owned()
+                } else {
+                    format!("Local / Self-Hosted UI · Blind Relay Only ({trimmed})")
+                }
+            }
+            Self::HostedOriginTrusted { origin } => {
+                let trimmed = origin.trim();
+                if trimmed.is_empty() {
+                    "Hosted UI · Origin-Trusted".to_owned()
+                } else {
+                    format!("Hosted UI · Origin-Trusted ({trimmed})")
+                }
+            }
+        }
+    }
+
+    /// Stable machine-readable CSS modifier class name (`style-src 'self'` compliant).
+    pub fn css_modifier(&self) -> &'static str {
+        match self {
+            Self::LocalDirectLoopback => "is-local-direct",
+            Self::BlindRelayOnly { .. } => "is-blind-relay",
+            Self::HostedOriginTrusted { .. } => "is-hosted-origin",
+        }
+    }
+
+    /// Stable machine-readable `data-trust-mode` attribute value.
+    pub fn slug(&self) -> &'static str {
+        match self {
+            Self::LocalDirectLoopback => "local_direct_loopback",
+            Self::BlindRelayOnly { .. } => "blind_relay_only",
+            Self::HostedOriginTrusted { .. } => "hosted_origin_trusted",
+        }
+    }
+
+    /// True when the UI assets are delivered from a remote HTTPS origin rather than local loopback.
+    pub fn is_hosted_origin_trusted(&self) -> bool {
+        matches!(self, Self::HostedOriginTrusted { .. })
+    }
+
+    /// Honest, plain-language security disclosure shown in Diagnostics and pairing modals.
+    pub fn disclosure_text(&self) -> String {
+        match self {
+            Self::LocalDirectLoopback => {
+                "UI code is served locally over loopback and communicates directly with your local daemon.".to_owned()
+            }
+            Self::BlindRelayOnly { relay_label } => {
+                let target = if relay_label.trim().is_empty() {
+                    "your configured blind relay".to_owned()
+                } else {
+                    relay_label.trim().to_owned()
+                };
+                format!(
+                    "UI code is local/self-hosted. All RPC traffic is end-to-end encrypted (Noise_IK) through {target}, which sees only opaque ciphertext."
+                )
+            }
+            Self::HostedOriginTrusted { origin } => {
+                let host = if origin.trim().is_empty() {
+                    "the serving origin".to_owned()
+                } else {
+                    origin.trim().to_owned()
+                };
+                format!(
+                    "Origin code trust: your browser executes HTML/JS/WASM served by {host}. RPC frames are end-to-end encrypted (Noise_IK) directly to paired daemons, and pairing binds browser credentials strictly to {host}."
+                )
+            }
+        }
+    }
+}
+
 /// Non-secret metadata for an active zero-knowledge mobile/browser rendezvous pairing (`[D49]`, `[D52]`).
 ///
 /// Strictly omits `SwarmKey` bytes so no secret material can ever leak into rendered DOM or logs.
@@ -1510,6 +1610,19 @@ pub struct WebUiState {
     pub voice_bar: VoiceBarState,
     /// Multi-node event stream watermarks keyed by `(Option<PeerId>, EventScope)` (`ADR 0024`, `PR-05`).
     pub peer_subscriptions: BTreeMap<PeerSubscriptionKey, PeerSubscriptionRecord>,
+    /// Honest active trust posture (default `None` -> renders as `LocalDirectLoopback` without
+    /// altering legacy serialized ViewModel fixtures).
+    pub trust_mode: Option<UiTrustMode>,
+    /// When `true`, browser/client connects directly per-peer over E2EE `Noise_IK` tunnels:
+    /// fans out `inbox.list { include_remote: false }` and `mesh.gateway.snapshot { refresh_remote: false }`
+    /// per connected peer and dispatches remote RPCs directly with `target_peer: Some(peer_id)`
+    /// (zero `LocalOnly` `mesh.gateway.proxy` or forwarding params, `SEC-10`).
+    pub direct_multi_peer_mode: bool,
+    /// Connected direct per-peer `Noise_IK` transports and their live [`TransportPath`].
+    pub connected_direct_peers: BTreeMap<PeerId, TransportPath>,
+    /// Per-request explicit peer routing targets populated in `direct_multi_peer_mode` and drained
+    /// into [`crate::model::UiEffect::RpcCall::target_peer`].
+    pub(crate) pending_request_targets: BTreeMap<u64, PeerId>,
     /// Coalesced 60fps streaming deltas awaiting native surface drain (`ADR 0025`).
     pub(crate) pending_hot_patches: Vec<crate::model::UiHotPatch>,
     /// Monotonic hot-patch sequence number.
@@ -1662,10 +1775,27 @@ impl WebUiState {
             board_artifact_filter: ArtifactBoardFilter::All,
             voice_bar: VoiceBarState::default(),
             peer_subscriptions: BTreeMap::new(),
+            trust_mode: None,
+            direct_multi_peer_mode: false,
+            connected_direct_peers: BTreeMap::new(),
+            pending_request_targets: BTreeMap::new(),
             pending_hot_patches: Vec::new(),
             next_hot_patch_seq: 1,
             now_ms: 0,
         }
+    }
+
+    /// Return the effective [`UiTrustMode`] (defaulting to [`UiTrustMode::LocalDirectLoopback`]).
+    pub fn effective_trust_mode(&self) -> UiTrustMode {
+        self.trust_mode
+            .clone()
+            .unwrap_or(UiTrustMode::LocalDirectLoopback)
+    }
+
+    /// Return the first connected direct peer ID (if any) for single-target fallback routing
+    /// when `direct_multi_peer_mode` is active.
+    pub fn primary_direct_peer(&self) -> Option<PeerId> {
+        self.connected_direct_peers.keys().next().cloned()
     }
 
     fn bump_drawer_request_gen(&mut self) -> u64 {
@@ -2197,6 +2327,12 @@ impl WebUiState {
 
     /// Live transport path + RTT telemetry for a remote peer, if known.
     pub fn peer_transport_telemetry(&self, peer_id: &PeerId) -> (TransportPath, Option<u32>, bool) {
+        if let Some(&direct_path) = self.connected_direct_peers.get(peer_id) {
+            let is_local = direct_path == TransportPath::Local
+                || self.mesh_node(peer_id).is_some_and(|n| n.is_local);
+            let rtt_ms = self.mesh_node(peer_id).and_then(|n| n.rtt_ms);
+            return (direct_path, rtt_ms, is_local);
+        }
         if let Some(node) = self.mesh_node(peer_id) {
             (node.transport_path, node.rtt_ms, node.is_local)
         } else {
@@ -4901,12 +5037,36 @@ impl WebUiState {
                 transport.enqueue_request(req)?;
             }
             WebAction::RefreshGateway { refresh_remote } => {
-                let req = self.alloc_request(
-                    "mesh.gateway.snapshot",
-                    json!({ "refresh_remote": refresh_remote }),
-                    PendingRequest::GatewaySnapshot,
-                );
-                transport.enqueue_request(req)?;
+                if self.direct_multi_peer_mode {
+                    let peers: Vec<PeerId> = self.connected_direct_peers.keys().cloned().collect();
+                    if peers.is_empty() {
+                        let req = self.alloc_request(
+                            "mesh.gateway.snapshot",
+                            json!({ "refresh_remote": false }),
+                            PendingRequest::GatewaySnapshot,
+                        );
+                        transport.enqueue_request(req)?;
+                    } else {
+                        for pid in peers {
+                            let req = self.alloc_request(
+                                "mesh.gateway.snapshot",
+                                json!({ "refresh_remote": false }),
+                                PendingRequest::GatewaySnapshot,
+                            );
+                            if let RpcId::Number(id) = req.id {
+                                self.pending_request_targets.insert(id, pid);
+                            }
+                            transport.enqueue_request(req)?;
+                        }
+                    }
+                } else {
+                    let req = self.alloc_request(
+                        "mesh.gateway.snapshot",
+                        json!({ "refresh_remote": refresh_remote }),
+                        PendingRequest::GatewaySnapshot,
+                    );
+                    transport.enqueue_request(req)?;
+                }
             }
             WebAction::ListMeshPeers => {
                 let req = self.alloc_request("mesh.list", json!({}), PendingRequest::MeshList);
@@ -4925,35 +5085,89 @@ impl WebUiState {
                     .get("swarm_id")
                     .and_then(Value::as_str)
                     .map(SwarmId::from);
-                let req = self.alloc_request(
-                    "mesh.gateway.proxy",
-                    json!({
-                        "peer_id": peer_id,
-                        "method": method,
-                        "params": params,
-                    }),
-                    PendingRequest::ProxyRemoteRpc {
-                        peer_id,
-                        method,
-                        target_session_id,
-                        target_swarm_id,
-                        req_seq: self.session_open_seq,
-                    },
-                );
-                transport.enqueue_request(req)?;
+                if self.direct_multi_peer_mode {
+                    // Direct per-peer Noise_IK dispatch: NEVER wrap inside LocalOnly `mesh.gateway.proxy`.
+                    let method_name = method.clone();
+                    let req = self.alloc_request(
+                        &method_name,
+                        params,
+                        PendingRequest::ProxyRemoteRpc {
+                            peer_id: peer_id.clone(),
+                            method,
+                            target_session_id,
+                            target_swarm_id,
+                            req_seq: self.session_open_seq,
+                        },
+                    );
+                    if let RpcId::Number(id) = req.id {
+                        self.pending_request_targets.insert(id, peer_id);
+                    }
+                    transport.enqueue_request(req)?;
+                } else {
+                    let req = self.alloc_request(
+                        "mesh.gateway.proxy",
+                        json!({
+                            "peer_id": peer_id,
+                            "method": method,
+                            "params": params,
+                        }),
+                        PendingRequest::ProxyRemoteRpc {
+                            peer_id,
+                            method,
+                            target_session_id,
+                            target_swarm_id,
+                            req_seq: self.session_open_seq,
+                        },
+                    );
+                    transport.enqueue_request(req)?;
+                }
             }
             WebAction::RefreshInbox => {
-                let req = self.alloc_request(
-                    "inbox.list",
-                    json!({
-                        "pending_only": false,
-                        "include_remote": true,
-                        "include_snoozed": true,
-                        "include_resolved": true,
-                    }),
-                    PendingRequest::InboxList,
-                );
-                transport.enqueue_request(req)?;
+                if self.direct_multi_peer_mode {
+                    let peers: Vec<PeerId> = self.connected_direct_peers.keys().cloned().collect();
+                    if peers.is_empty() {
+                        let req = self.alloc_request(
+                            "inbox.list",
+                            json!({
+                                "pending_only": false,
+                                "include_remote": false,
+                                "include_snoozed": true,
+                                "include_resolved": true,
+                            }),
+                            PendingRequest::InboxList,
+                        );
+                        transport.enqueue_request(req)?;
+                    } else {
+                        for pid in peers {
+                            let req = self.alloc_request(
+                                "inbox.list",
+                                json!({
+                                    "pending_only": false,
+                                    "include_remote": false,
+                                    "include_snoozed": true,
+                                    "include_resolved": true,
+                                }),
+                                PendingRequest::InboxList,
+                            );
+                            if let RpcId::Number(id) = req.id {
+                                self.pending_request_targets.insert(id, pid);
+                            }
+                            transport.enqueue_request(req)?;
+                        }
+                    }
+                } else {
+                    let req = self.alloc_request(
+                        "inbox.list",
+                        json!({
+                            "pending_only": false,
+                            "include_remote": true,
+                            "include_snoozed": true,
+                            "include_resolved": true,
+                        }),
+                        PendingRequest::InboxList,
+                    );
+                    transport.enqueue_request(req)?;
+                }
             }
             WebAction::ApproveInbox {
                 approval_id,
@@ -4966,7 +5180,8 @@ impl WebUiState {
                     "approval_id": approval_id,
                     "mode": mode,
                 });
-                if let Some(peer) = peer_id
+                if !self.direct_multi_peer_mode
+                    && let Some(peer) = peer_id.as_ref()
                     && let Some(obj) = params.as_object_mut()
                 {
                     obj.insert(
@@ -4979,6 +5194,12 @@ impl WebUiState {
                     params,
                     PendingRequest::InboxApprove { approval_id },
                 );
+                if self.direct_multi_peer_mode
+                    && let RpcId::Number(id) = req.id
+                    && let Some(pid) = peer_id.or_else(|| self.primary_direct_peer())
+                {
+                    self.pending_request_targets.insert(id, pid);
+                }
                 transport.enqueue_request(req)?;
             }
             WebAction::DenyInbox {
@@ -4992,7 +5213,9 @@ impl WebUiState {
                     if let Some(r) = reason {
                         obj.insert("reason".to_owned(), Value::String(r));
                     }
-                    if let Some(peer) = peer_id {
+                    if !self.direct_multi_peer_mode
+                        && let Some(peer) = peer_id.as_ref()
+                    {
                         obj.insert(
                             "peer_id".to_owned(),
                             Value::String(peer.as_str().to_owned()),
@@ -5004,6 +5227,12 @@ impl WebUiState {
                     params,
                     PendingRequest::InboxDeny { approval_id },
                 );
+                if self.direct_multi_peer_mode
+                    && let RpcId::Number(id) = req.id
+                    && let Some(pid) = peer_id.or_else(|| self.primary_direct_peer())
+                {
+                    self.pending_request_targets.insert(id, pid);
+                }
                 transport.enqueue_request(req)?;
             }
             WebAction::PromoteSession {
@@ -5071,7 +5300,11 @@ impl WebUiState {
                     if let Some(sw) = &swarm_id {
                         obj.insert("swarm_id".to_owned(), json!(sw));
                     }
-                    if let Some(peer) = &peer_id {
+                    // SEC-10 anti-hop: in direct_multi_peer_mode, route via target_peer with ZERO
+                    // forwarding `peer_id` parameter in the RPC payload.
+                    if !self.direct_multi_peer_mode
+                        && let Some(peer) = &peer_id
+                    {
                         obj.insert("peer_id".to_owned(), json!(peer));
                     }
                     if let Some(c) = &choice {
@@ -5088,8 +5321,13 @@ impl WebUiState {
                         obj.insert("delegated_by".to_owned(), Value::String(del.clone()));
                     }
                 }
+                let method = if self.direct_multi_peer_mode {
+                    "card.respond"
+                } else {
+                    "inbox.respond"
+                };
                 let req = self.alloc_request(
-                    "inbox.respond",
+                    method,
                     params,
                     PendingRequest::RespondCard {
                         card_id,
@@ -5100,6 +5338,12 @@ impl WebUiState {
                         is_legacy_fallback: false,
                     },
                 );
+                if self.direct_multi_peer_mode
+                    && let RpcId::Number(id) = req.id
+                    && let Some(pid) = peer_id.or_else(|| self.primary_direct_peer())
+                {
+                    self.pending_request_targets.insert(id, pid);
+                }
                 transport.enqueue_request(req)?;
             }
             WebAction::TriageInbox {
@@ -5115,7 +5359,8 @@ impl WebUiState {
                     "wake_on_activity": wake_on_activity,
                     "actor": "user",
                 });
-                if let Some(peer) = peer_id
+                if !self.direct_multi_peer_mode
+                    && let Some(peer) = peer_id.as_ref()
                     && let Some(obj) = params.as_object_mut()
                 {
                     obj.insert("peer_id".to_owned(), json!(peer));
@@ -5129,6 +5374,12 @@ impl WebUiState {
                         wake_on_activity,
                     },
                 );
+                if self.direct_multi_peer_mode
+                    && let RpcId::Number(id) = req.id
+                    && let Some(pid) = peer_id.or_else(|| self.primary_direct_peer())
+                {
+                    self.pending_request_targets.insert(id, pid);
+                }
                 transport.enqueue_request(req)?;
             }
             WebAction::ListAgents { swarm_id } => {

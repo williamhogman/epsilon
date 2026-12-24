@@ -83,8 +83,8 @@ pub use state::{
     DivergentBranchNotice, FALLBACK_MODELS, ImageMarkerView, InboundPolicySnapshot,
     InboxFilterCounts, MAX_DIAGNOSTIC_ERRORS, MeshStatusSnapshot, ProviderReadinessSnapshot,
     QueuedPromptChip, RemoteInboxNodeStatus, RemoteSessionContext, RendezvousPairingView, SwarmKey,
-    SwarmTreeRow, ThoughtBlockState, TreeNodeRow, WebCardChoice, WebCardKind, WebCardStatus,
-    WebCardView, WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState,
+    SwarmTreeRow, ThoughtBlockState, TreeNodeRow, UiTrustMode, WebCardChoice, WebCardKind,
+    WebCardStatus, WebCardView, WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState,
     extract_mentions, finalize_visible_tree_topology, is_session_active, match_session_to_project,
     model_badges, thinking_level_label, truncate_single_line,
 };

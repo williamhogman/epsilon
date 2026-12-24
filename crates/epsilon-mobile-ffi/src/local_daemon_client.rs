@@ -117,6 +117,7 @@ mod unix_impl {
                 att.apply_wire(UiWireInput::ConnectionChanged {
                     peer_id: None,
                     status: ConnectionStatus::Disconnected { reason },
+                    transport_path: None,
                 });
             }
         }
@@ -487,6 +488,7 @@ mod unix_impl {
                 att.apply_wire(UiWireInput::ConnectionChanged {
                     peer_id: None,
                     status,
+                    transport_path: None,
                 });
             }
 

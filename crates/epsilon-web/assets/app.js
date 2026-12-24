@@ -62,6 +62,7 @@
   let ws = null;
   let wsAbort = null;
   let reconnectTimerId = null;
+  let hostedE2eeMode = false;
   let reconnectAttempt = 0;
   let wsAuthBlocked = false;
   let wsAuthErrorReason = "";
@@ -2315,7 +2316,11 @@
   }
 
   function flushOutgoing() {
-    if (!wasm || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!wasm) return;
+    const e2eeActive = Boolean(e2eeCarrier && e2eeCarrier.isActive());
+    if (e2eeActive && !e2eeCarrier.hasReadyPeer()) return;
+    const legacyOpen = Boolean(ws && ws.readyState === WebSocket.OPEN);
+    if (!e2eeActive && !legacyOpen) return;
     if (typeof wasm.has_outgoing === "function" && wasm.has_outgoing() === 0) return;
     const len = wasm.take_outgoing_json();
     const ptr = wasm.last_outgoing_ptr();
@@ -2325,7 +2330,16 @@
     }
     const requests = JSON.parse(raw);
     for (const req of requests) {
-      ws.send(JSON.stringify(req));
+      const targetPeer = req && typeof req.target_peer === "string" ? req.target_peer : null;
+      if (e2eeActive) {
+        const inner = Object.assign({}, req);
+        delete inner.target_peer;
+        e2eeCarrier.sendRpc(targetPeer, inner);
+      } else if (legacyOpen) {
+        const inner = targetPeer ? Object.assign({}, req) : req;
+        if (targetPeer) delete inner.target_peer;
+        ws.send(JSON.stringify(inner));
+      }
     }
   }
 
@@ -2767,6 +2781,7 @@
   }
 
   function scheduleReconnect(immediate) {
+    if (hostedE2eeMode || (e2eeCarrier && e2eeCarrier.isActive())) return;
     if (wsAuthBlocked) return;
     if (reconnectTimerId !== null) {
       if (!immediate) return;
@@ -2789,6 +2804,7 @@
   }
 
   function connectWs() {
+    if (hostedE2eeMode || (e2eeCarrier && e2eeCarrier.isActive())) return;
     if (wsAuthBlocked) return;
     if (reconnectTimerId !== null) {
       window.clearTimeout(reconnectTimerId);
@@ -4289,13 +4305,681 @@
     return mod.instance.exports;
   }
 
+  // ---------------------------------------------------------------------------
+  // Phase 2: Local-First / Blind-Relay-Fallback E2EE Noise_IK Browser Carrier
+  // ---------------------------------------------------------------------------
+
+  const RELAY_OP_OPEN = 0x01;
+  const RELAY_OP_DATA = 0x02;
+  const RELAY_OP_CLOSE = 0x03;
+  const RELAY_OP_CREDIT = 0x04;
+  const RELAY_OP_ERROR = 0x05;
+  const RELAY_OP_AUTH = 0x06;
+  const RELAY_INITIAL_CREDIT = 32;
+  const RELAY_CREDIT_REPLENISH_BATCH = 16;
+  const DEFAULT_LOOPBACK_PORTS = [29471, 29472, 29473];
+  const E2EE_PEERS_STORAGE_KEY = "eps_e2ee_paired_peers_v1";
+  const E2EE_LAST_ROUTE_KEY = "eps_e2ee_last_route_v1";
+  const LOOPBACK_PREF_KEY = "eps_loopback_pref";
+
+  let e2eeCarrier = null;
+
+  function bytesToBase64(bytes) {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return window.btoa(bin);
+  }
+
+  function base64ToBytes(b64) {
+    const bin = window.atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function encodeRelayFrame(streamId, op, payloadBytes) {
+    const body = payloadBytes || new Uint8Array(0);
+    const out = new Uint8Array(5 + body.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, streamId >>> 0, false);
+    out[4] = op & 0xff;
+    out.set(body, 5);
+    return out;
+  }
+
+  function encodeRelayOpenPayload(slotId, initialPayloadBytes) {
+    const slotBytes = enc.encode(slotId);
+    const init = initialPayloadBytes || new Uint8Array(0);
+    const out = new Uint8Array(2 + slotBytes.length + init.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint16(0, slotBytes.length, false);
+    out.set(slotBytes, 2);
+    out.set(init, 2 + slotBytes.length);
+    return out;
+  }
+
+  function pushFreshEphemeralSeed() {
+    if (!wasm || typeof wasm.push_ephemeral_seed !== "function") return false;
+    const seed = new Uint8Array(32);
+    window.crypto.getRandomValues(seed);
+    try {
+      return callWithBytes(wasm.push_ephemeral_seed, seed) === 0;
+    } finally {
+      seed.fill(0);
+    }
+  }
+
+  function callNoiseCrypto(fn, payloadObj) {
+    if (!wasm || typeof fn !== "function") return null;
+    const len = callWithSecretString(fn, JSON.stringify(payloadObj));
+    if (!len || len <= 0) return null;
+    const ptr = wasm.last_crypto_result_ptr();
+    const raw = readBuffer(ptr, len);
+    if (typeof wasm.clear_last_crypto_result === "function") {
+      wasm.clear_last_crypto_result();
+    }
+    return JSON.parse(raw);
+  }
+
+  function setPeerConnStateInWasm(peerId, statusObj, transportPath) {
+    if (!wasm || typeof wasm.set_peer_connection_state !== "function") return;
+    const peerBytes = enc.encode(peerId || "");
+    const stateBytes = enc.encode(
+      JSON.stringify({ status: statusObj, transport_path: transportPath || null })
+    );
+    const peerPtr = peerBytes.length > 0 ? wasm.wasm_alloc(peerBytes.length) >>> 0 : 0;
+    const statePtr = wasm.wasm_alloc(stateBytes.length) >>> 0;
+    if (peerBytes.length > 0) {
+      new Uint8Array(wasm.memory.buffer, peerPtr, peerBytes.length).set(peerBytes);
+    }
+    new Uint8Array(wasm.memory.buffer, statePtr, stateBytes.length).set(stateBytes);
+    try {
+      wasm.set_peer_connection_state(peerPtr, peerBytes.length, statePtr, stateBytes.length);
+    } finally {
+      if (peerBytes.length > 0) wasm.wasm_free(peerPtr, peerBytes.length);
+      wasm.wasm_free(statePtr, stateBytes.length);
+    }
+  }
+
+  function isLoopbackHost(hostname) {
+    return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1" || hostname === "[::1]";
+  }
+
+  function isMobileUserAgent() {
+    const ua = typeof navigator !== "undefined" && navigator && navigator.userAgent ? navigator.userAgent : "";
+    return /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  }
+
+  function createE2eeCarrier(hostedInfo) {
+    let active = false;
+    let loopbackBlockedThisSession = false;
+    let nextRelayStreamId = 1;
+    let relayWs = null;
+    let relayReady = false;
+    let relayUrl = null;
+    const pairedPeers = new Map();
+    const relayStreamToPeer = new Map();
+    const peerToRelayStream = new Map();
+    const loopbackSockets = new Map();
+    const loopbackProbingPeers = new Set();
+    const peerRoute = new Map();
+    const lastRouteMap = loadJsonStorage(E2EE_LAST_ROUTE_KEY) || {};
+
+    function loadJsonStorage(key) {
+      try {
+        const raw = window.localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function saveLastRoute(peerId, routeName) {
+      lastRouteMap[peerId] = routeName;
+      try {
+        window.localStorage.setItem(E2EE_LAST_ROUTE_KEY, JSON.stringify(lastRouteMap));
+      } catch (_) {}
+    }
+
+    function loadPairedPeers() {
+      const stored = loadJsonStorage(E2EE_PEERS_STORAGE_KEY);
+      if (!Array.isArray(stored)) return [];
+      const list = [];
+      for (const p of stored) {
+        if (p && typeof p.peer_id === "string" && p.peer_id.length > 0) {
+          pairedPeers.set(p.peer_id, p);
+          list.push(p);
+        }
+      }
+      return list;
+    }
+
+    // Opt-in Local-First probe guard: ZERO unsolicited Local Network Access (LNA) prompts!
+    async function shouldProbeLoopback() {
+      if (pairedPeers.size < 1) return false;
+      if (isMobileUserAgent()) return false;
+      try {
+        if (window.localStorage.getItem(LOOPBACK_PREF_KEY) !== "enabled") return false;
+      } catch (_) {
+        return false;
+      }
+      if (loopbackBlockedThisSession) return false;
+      if (
+        typeof navigator !== "undefined" &&
+        navigator &&
+        navigator.permissions &&
+        typeof navigator.permissions.query === "function"
+      ) {
+        try {
+          const perm = await navigator.permissions.query({ name: "local-network-access" });
+          if (perm && perm.state === "denied") {
+            loopbackBlockedThisSession = true;
+            return false;
+          }
+        } catch (_) {
+          // Permissions API name not supported on this browser; proceed safely with circuit-breaker.
+        }
+      }
+      return true;
+    }
+
+    function sendBinaryOnRelayStream(streamId, op, payload) {
+      if (!relayWs || relayWs.readyState !== WebSocket.OPEN) return false;
+      relayWs.send(encodeRelayFrame(streamId, op, payload));
+      return true;
+    }
+
+    function closePeerRelayVirtualStream(peerId) {
+      const sid = peerToRelayStream.get(peerId);
+      if (typeof sid !== "number") return;
+      sendBinaryOnRelayStream(sid, RELAY_OP_CLOSE, new Uint8Array(0));
+      peerToRelayStream.delete(peerId);
+      relayStreamToPeer.delete(sid);
+    }
+
+    function sendRpc(targetPeer, rpcObj) {
+      const peerId = targetPeer || pairedPeers.keys().next().value;
+      if (!peerId || !pairedPeers.has(peerId)) return false;
+      const rpcId = typeof rpcObj.id === "number" ? rpcObj.id : null;
+      const res = callNoiseCrypto(wasm.noise_encrypt_rpc, {
+        peer_id: peerId,
+        rpc_json: JSON.stringify(rpcObj),
+        rpc_id: rpcId,
+      });
+      if (!res || !Array.isArray(res.frames_b64)) return false;
+      for (const b64 of res.frames_b64) {
+        const bytes = base64ToBytes(b64);
+        if (res.route === "loopback_ws") {
+          const sock = loopbackSockets.get(peerId);
+          if (sock && sock.readyState === WebSocket.OPEN) {
+            sock.send(bytes);
+          }
+        } else {
+          const sid = peerToRelayStream.get(peerId);
+          if (typeof sid === "number") {
+            sendBinaryOnRelayStream(sid, RELAY_OP_DATA, bytes);
+          }
+        }
+      }
+      return true;
+    }
+
+    function handleDecryptedTransportFrame(peerId, fromRoute, bytes) {
+      const res = callNoiseCrypto(wasm.noise_decrypt_frame, {
+        peer_id: peerId,
+        ciphertext_b64: bytesToBase64(bytes),
+        from_route: fromRoute,
+      });
+      if (!res) return;
+      if (Array.isArray(res.control_replies_b64)) {
+        for (const replyB64 of res.control_replies_b64) {
+          const replyBytes = base64ToBytes(replyB64);
+          if (fromRoute === "loopback_ws") {
+            const sock = loopbackSockets.get(peerId);
+            if (sock && sock.readyState === WebSocket.OPEN) sock.send(replyBytes);
+          } else {
+            const sid = peerToRelayStream.get(peerId);
+            if (typeof sid === "number") sendBinaryOnRelayStream(sid, RELAY_OP_DATA, replyBytes);
+          }
+        }
+      }
+      if (res.relay_stream_can_close) {
+        // Close ONLY this peer's relay virtual stream; keep shared relay WSS alive for remote peers!
+        closePeerRelayVirtualStream(peerId);
+        peerRoute.set(peerId, "loopback_ws");
+        saveLastRoute(peerId, "loopback");
+      }
+      if (res.closed) {
+        setPeerConnStateInWasm(
+          peerId,
+          { state: "disconnected", reason: "peer closed Noise tunnel" },
+          fromRoute === "loopback_ws" ? "local" : "relay"
+        );
+      }
+      flushOutgoing();
+      scheduleRender();
+    }
+
+    function encodeRelayCreditPayload(count) {
+      const buf = new Uint8Array(4);
+      new DataView(buf.buffer).setUint32(0, count >>> 0, false);
+      return buf;
+    }
+
+    function beginNoiseOnRelay(peer) {
+      if (!relayReady || !peer.relay_slot_id) return;
+      if (peerToRelayStream.has(peer.peer_id)) return;
+      if (peerRoute.get(peer.peer_id) === "loopback_ws" && loopbackSockets.has(peer.peer_id)) {
+        return;
+      }
+      if (!pushFreshEphemeralSeed()) return;
+      const begin = callNoiseCrypto(wasm.noise_begin_handshake, {
+        peer_id: peer.peer_id,
+        client_static_secret_hex: peer.client_static_secret_hex,
+        client_ed25519_secret_hex: peer.client_ed25519_secret_hex,
+        client_cert: peer.client_cert,
+        root_ca_pubkey_hex: peer.root_ca_pubkey_hex,
+        daemon_static_pub_hex: peer.daemon_static_pub_hex,
+        relay_slot_id: peer.relay_slot_id,
+        route: "relay_wss",
+        now_ms: Date.now(),
+        client_version: "epsilon-web-pwa/2",
+      });
+      if (!begin || !begin.flight1_b64) return;
+      const streamId = nextRelayStreamId++;
+      peerToRelayStream.set(peer.peer_id, streamId);
+      relayStreamToPeer.set(streamId, {
+        peerId: peer.peer_id,
+        handshakeDone: false,
+        rxSinceCredit: 0,
+      });
+      const openPayload = encodeRelayOpenPayload(peer.relay_slot_id, base64ToBytes(begin.flight1_b64));
+      sendBinaryOnRelayStream(streamId, RELAY_OP_OPEN, openPayload);
+      sendBinaryOnRelayStream(
+        streamId,
+        RELAY_OP_CREDIT,
+        encodeRelayCreditPayload(RELAY_INITIAL_CREDIT)
+      );
+    }
+
+    function fallbackPeerToRelay(peer) {
+      loopbackProbingPeers.delete(peer.peer_id);
+      beginNoiseOnRelay(peer);
+    }
+
+    function fallbackAllPendingLoopbackPeersToRelay() {
+      for (const peerId of Array.from(loopbackProbingPeers)) {
+        const peer = pairedPeers.get(peerId);
+        loopbackProbingPeers.delete(peerId);
+        if (peer) {
+          beginNoiseOnRelay(peer);
+        }
+      }
+    }
+
+    function probeLoopbackForPeer(peer, portIndex) {
+      if (loopbackBlockedThisSession) {
+        fallbackPeerToRelay(peer);
+        return;
+      }
+      const ports =
+        typeof peer.loopback_ws_port === "number" && peer.loopback_ws_port > 0
+          ? [peer.loopback_ws_port]
+          : DEFAULT_LOOPBACK_PORTS;
+      if (portIndex >= ports.length) {
+        fallbackPeerToRelay(peer);
+        return;
+      }
+      loopbackProbingPeers.add(peer.peer_id);
+      const port = ports[portIndex];
+      const url = `ws://127.0.0.1:${port}/ws`;
+      const startedAt = Date.now();
+      let opened = false;
+      let handshakeDone = false;
+      let sock = null;
+      try {
+        // Wrapped in try/catch to silently handle Safari synchronous SecurityError!
+        sock = new WebSocket(url);
+      } catch (_) {
+        loopbackBlockedThisSession = true;
+        fallbackAllPendingLoopbackPeersToRelay();
+        return;
+      }
+      sock.binaryType = "arraybuffer";
+      sock.addEventListener("open", () => {
+        opened = true;
+        if (!pushFreshEphemeralSeed()) {
+          try { sock.close(); } catch (_) {}
+          return;
+        }
+        const begin = callNoiseCrypto(wasm.noise_begin_handshake, {
+          peer_id: peer.peer_id,
+          client_static_secret_hex: peer.client_static_secret_hex,
+          client_ed25519_secret_hex: peer.client_ed25519_secret_hex,
+          client_cert: peer.client_cert,
+          root_ca_pubkey_hex: peer.root_ca_pubkey_hex,
+          daemon_static_pub_hex: peer.daemon_static_pub_hex,
+          relay_slot_id: peer.relay_slot_id || "",
+          route: "loopback_ws",
+          now_ms: Date.now(),
+          client_version: "epsilon-web-pwa/2",
+        });
+        if (!begin || !begin.flight1_b64) {
+          try { sock.close(); } catch (_) {}
+          return;
+        }
+        sock.send(base64ToBytes(begin.flight1_b64));
+      });
+      sock.addEventListener("message", (ev) => {
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        const bytes = new Uint8Array(ev.data);
+        if (!handshakeDone) {
+          const fin = callNoiseCrypto(wasm.noise_finish_handshake, {
+            peer_id: peer.peer_id,
+            flight2_b64: bytesToBase64(bytes),
+            now_ms: Date.now(),
+            route: "loopback_ws",
+          });
+          if (!fin) {
+            try { sock.close(); } catch (_) {}
+            return;
+          }
+          handshakeDone = true;
+          loopbackProbingPeers.delete(peer.peer_id);
+          loopbackSockets.set(peer.peer_id, sock);
+          peerRoute.set(peer.peer_id, "loopback_ws");
+          saveLastRoute(peer.peer_id, "loopback");
+          // Lossless Relay -> Loopback promotion (PR-05): re-subscribe with after_seq on loopback!
+          if (fin.promoted_from_relay && Array.isArray(fin.resubscribe_scopes)) {
+            const promoteTs = Date.now();
+            fin.resubscribe_scopes.forEach((wm, idx) => {
+              try {
+                const scopeObj = JSON.parse(wm.scope_key);
+                sendRpc(peer.peer_id, {
+                  id: `promote-sub-${promoteTs}-${idx}`,
+                  method: "events.subscribe",
+                  params: { scope: scopeObj, after_seq: wm.after_seq },
+                });
+              } catch (_) {}
+            });
+          }
+          if (fin.promoted_from_relay && fin.relay_stream_can_close) {
+            closePeerRelayVirtualStream(peer.peer_id);
+          }
+          flushOutgoing();
+          scheduleRender();
+          return;
+        }
+        handleDecryptedTransportFrame(peer.peer_id, "loopback_ws", bytes);
+      });
+      sock.addEventListener("close", (ev) => {
+        if (!opened) {
+          // Circuit-breaker for Brave / LNA-Block immediate 1006 rejection: zero error toast!
+          if (ev.code === 1006 && Date.now() - startedAt < 1500) {
+            loopbackBlockedThisSession = true;
+            fallbackAllPendingLoopbackPeersToRelay();
+            return;
+          }
+          probeLoopbackForPeer(peer, portIndex + 1);
+          return;
+        }
+        if (!handshakeDone) {
+          // Socket opened but Noise Flight 2 failed or closed mid-handshake: fall back to relay!
+          fallbackPeerToRelay(peer);
+          return;
+        }
+        if (loopbackSockets.get(peer.peer_id) === sock) {
+          loopbackSockets.delete(peer.peer_id);
+          if (peerRoute.get(peer.peer_id) === "loopback_ws") {
+            peerRoute.delete(peer.peer_id);
+          }
+          setPeerConnStateInWasm(
+            peer.peer_id,
+            { state: "reconnecting", attempt: 1 },
+            "local"
+          );
+          // Automatic fallback to blind relay if loopback drops.
+          fallbackPeerToRelay(peer);
+          scheduleRender();
+        }
+      });
+    }
+
+    function connectSharedRelay(wsUrl, authFrameObj) {
+      relayUrl = wsUrl;
+      const sock = new WebSocket(wsUrl);
+      sock.binaryType = "arraybuffer";
+      relayWs = sock;
+
+      sock.addEventListener("open", () => {
+        relayReady = true;
+        if (authFrameObj) {
+          sendBinaryOnRelayStream(0, RELAY_OP_AUTH, enc.encode(JSON.stringify(authFrameObj)));
+        }
+        for (const peer of pairedPeers.values()) {
+          // Only defer relay dial when an active loopback probe is currently in flight for a
+          // peer whose last known good route was loopback; every other peer dials relay now.
+          const deferForLoopbackProbe =
+            loopbackProbingPeers.has(peer.peer_id) && lastRouteMap[peer.peer_id] === "loopback";
+          if (!deferForLoopbackProbe) {
+            beginNoiseOnRelay(peer);
+          }
+        }
+      });
+
+      sock.addEventListener("message", (ev) => {
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        const buf = new Uint8Array(ev.data);
+        if (buf.length < 5) return;
+        const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        const streamId = dv.getUint32(0, false);
+        const op = buf[4];
+        const payload = buf.subarray(5);
+        const meta = relayStreamToPeer.get(streamId);
+        if (!meta) return;
+
+        if (op === RELAY_OP_DATA) {
+          if (!meta.handshakeDone) {
+            const fin = callNoiseCrypto(wasm.noise_finish_handshake, {
+              peer_id: meta.peerId,
+              flight2_b64: bytesToBase64(payload),
+              now_ms: Date.now(),
+              route: "relay_wss",
+            });
+            if (!fin) {
+              closePeerRelayVirtualStream(meta.peerId);
+              return;
+            }
+            meta.handshakeDone = true;
+            if (fin.relay_stream_can_close) {
+              closePeerRelayVirtualStream(meta.peerId);
+              return;
+            }
+            peerRoute.set(meta.peerId, "relay_wss");
+            flushOutgoing();
+            scheduleRender();
+          } else {
+            handleDecryptedTransportFrame(meta.peerId, "relay_wss", payload);
+          }
+          // Replenish bounded relay stream credits in batches so active streams never starve.
+          if (relayStreamToPeer.has(streamId)) {
+            meta.rxSinceCredit = (meta.rxSinceCredit || 0) + 1;
+            if (meta.rxSinceCredit >= RELAY_CREDIT_REPLENISH_BATCH) {
+              const grant = meta.rxSinceCredit;
+              meta.rxSinceCredit = 0;
+              sendBinaryOnRelayStream(
+                streamId,
+                RELAY_OP_CREDIT,
+                encodeRelayCreditPayload(grant)
+              );
+            }
+          }
+        } else if (op === RELAY_OP_CLOSE || op === RELAY_OP_ERROR) {
+          peerToRelayStream.delete(meta.peerId);
+          relayStreamToPeer.delete(streamId);
+          if (peerRoute.get(meta.peerId) === "relay_wss") {
+            peerRoute.delete(meta.peerId);
+          }
+          if (peerRoute.get(meta.peerId) !== "loopback_ws") {
+            setPeerConnStateInWasm(
+              meta.peerId,
+              { state: "disconnected", reason: "relay stream closed" },
+              "relay"
+            );
+            scheduleRender();
+          }
+        }
+      });
+
+      sock.addEventListener("close", () => {
+        if (relayWs !== sock) return;
+        relayReady = false;
+        relayStreamToPeer.clear();
+        peerToRelayStream.clear();
+        for (const [peerId, route] of Array.from(peerRoute.entries())) {
+          if (route === "relay_wss") {
+            peerRoute.delete(peerId);
+            setPeerConnStateInWasm(
+              peerId,
+              { state: "disconnected", reason: "relay socket closed" },
+              "relay"
+            );
+          }
+        }
+        scheduleRender();
+      });
+    }
+
+    async function start() {
+      active = true;
+      const peers = loadPairedPeers();
+      const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const defaultRelayPath =
+        (hostedInfo && hostedInfo.relay_ws_path) || "/v1/relay/client/ws";
+      const wsUrl = `${wsProto}//${window.location.host}${defaultRelayPath}`;
+      if (peers.length > 0) {
+        const willProbeLoopback = await shouldProbeLoopback();
+        if (willProbeLoopback) {
+          for (const peer of peers) {
+            loopbackProbingPeers.add(peer.peer_id);
+          }
+        }
+        connectSharedRelay(wsUrl, null);
+        if (willProbeLoopback) {
+          for (const peer of peers) {
+            probeLoopbackForPeer(peer, 0);
+          }
+        }
+      }
+    }
+
+    return {
+      isActive: () => active,
+      hasReadyPeer: () => peerRoute.size > 0,
+      start,
+      sendRpc,
+      shouldProbeLoopback,
+    };
+  }
+
+  function registerPwaServiceWorker() {
+    if (typeof navigator === "undefined" || !navigator || !("serviceWorker" in navigator)) return;
+    if (window.location.protocol !== "https:" && !isLoopbackHost(window.location.hostname)) {
+      return;
+    }
+    try {
+      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+    } catch (_) {}
+  }
+
+  async function detectHostedCoordInfo() {
+    if (token) return null;
+    try {
+      const resp = await fetch("/v1/info", { cache: "no-store" });
+      if (!resp.ok) return null;
+      const info = await resp.json();
+      if (info && info.ui_hosted === true) return info;
+    } catch (_) {}
+    return null;
+  }
+
+  function applyTrustModeToWasm(hostedInfo) {
+    if (!wasm || typeof wasm.set_trust_mode !== "function") return;
+    const isLocal = isLoopbackHost(window.location.hostname);
+    let payload;
+    if (hostedInfo && !isLocal) {
+      payload = {
+        trust_mode: {
+          mode: "hosted_origin_trusted",
+          origin: window.location.origin,
+        },
+        direct_multi_peer_mode: true,
+      };
+    } else if (hostedInfo && isLocal) {
+      payload = {
+        trust_mode: {
+          mode: "blind_relay_only",
+          relay_label: window.location.host,
+        },
+        direct_multi_peer_mode: true,
+      };
+    } else {
+      payload = {
+        trust_mode: { mode: "local_direct_loopback" },
+        direct_multi_peer_mode: false,
+      };
+    }
+    callWithString(wasm.set_trust_mode, JSON.stringify(payload));
+  }
+
   async function boot() {
-    // Overlap WebSocket handshake with WASM streaming compilation (DOM-9 / UX-9).
-    connectWs();
+    const localOrToken = Boolean(token) || isLoopbackHost(window.location.hostname);
+    // Preserve immediate WebSocket/WASM overlap on local `epsilon web` (DOM-9 / UX-9).
+    if (localOrToken) {
+      connectWs();
+    }
+    const hostedInfoPromise = token ? Promise.resolve(null) : detectHostedCoordInfo();
     wasm = await instantiateWasm();
     wasm.init_state();
+    const hostedInfo = await hostedInfoPromise;
+    applyTrustModeToWasm(hostedInfo);
     hydratePersistedPrefs();
     mountFullShell();
+
+    if (hostedInfo && !token) {
+      // Lock out legacy `/ws` connect/reconnect handlers before tearing down any early loopback socket.
+      hostedE2eeMode = true;
+      if (reconnectTimerId !== null) {
+        window.clearTimeout(reconnectTimerId);
+        reconnectTimerId = null;
+      }
+      if (wsAbort) {
+        try {
+          wsAbort.abort();
+        } catch (_) {}
+        wsAbort = null;
+      }
+      if (ws) {
+        try {
+          ws.close();
+        } catch (_) {}
+        ws = null;
+      }
+      // Only register the offline PWA service worker for hosted `--serve-ui` mode,
+      // never interfering with legacy local `epsilon web` capability-token auth.
+      registerPwaServiceWorker();
+      e2eeCarrier = createE2eeCarrier(hostedInfo);
+      await e2eeCarrier.start();
+      scheduleRender();
+      return;
+    }
+    if (!localOrToken) {
+      connectWs();
+    }
 
     if (earlyWsOpen || (ws && ws.readyState === WebSocket.OPEN)) {
       earlyWsOpen = false;

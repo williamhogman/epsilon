@@ -15,8 +15,8 @@ use epsilon_proto::{
     ApprovalDecisionKind, BoardMessage, CrossNodeBudgetSummary, DaemonEvent, EventScope,
     InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts,
     ModelConfig, PeerId, ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest,
-    ServerFrame, SessionId, SessionState, SwarmId, SwarmMember, SwarmRoster, TaskInfo, TokenUsage,
-    TransportPath, UserAgentRecord,
+    ServerFrame, SessionId, SessionState, SignedMobileApprovalDecision, SwarmId, SwarmMember,
+    SwarmRoster, TaskInfo, TokenUsage, TransportPath, UserAgentRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -48,8 +48,8 @@ use crate::state::{
     DIRTY_TOASTS, DIRTY_TRANSCRIPT, DIRTY_VOICE_BAR, DIRTY_WORKSPACE, DaemonInfoSnapshot,
     DaemonProvidersSnapshot, DiagnosticErrorEntry, DivergentBranchNotice, InboundPolicySnapshot,
     InboxFilterCounts, MeshStatusSnapshot, ProviderReadinessSnapshot, QueuedPromptChip,
-    RemoteInboxNodeStatus, SwarmKey, SwarmTreeRow, TreeNodeRow, WebCardKind, WebCardView,
-    WebSessionSummary, WebTranscriptItem, WebUiState, finalize_visible_tree_topology,
+    RemoteInboxNodeStatus, SwarmKey, SwarmTreeRow, TreeNodeRow, UiTrustMode, WebCardKind,
+    WebCardView, WebSessionSummary, WebTranscriptItem, WebUiState, finalize_visible_tree_topology,
     is_session_active, match_session_to_project,
 };
 use crate::transport::{
@@ -271,6 +271,18 @@ pub enum UiIntent {
         host_peer: Option<PeerId>,
         member_name: String,
     },
+    /// Set the active honest trust posture (and optionally enable direct per-peer `Noise_IK` mode).
+    SetTrustMode {
+        trust_mode: UiTrustMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_multi_peer_mode: Option<bool>,
+    },
+    /// Submit an Ed25519-signed approval decision (`inbox.approve_signed`) directly to `target_peer`
+    /// with zero forwarding parameters (`[D68]`/`[D70]`/`SEC-10`).
+    SubmitSignedApproval {
+        target_peer: PeerId,
+        decision: SignedMobileApprovalDecision,
+    },
 }
 
 /// Typed wire / host input fed into [`UiModel::apply_wire`].
@@ -296,6 +308,8 @@ pub enum UiWireInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_id: Option<PeerId>,
         status: ConnectionStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport_path: Option<TransportPath>,
     },
     /// Monotonic logical clock tick injected by the platform shell (`PR-01`, ADR 0011).
     Tick { now_ms: u64 },
@@ -396,6 +410,8 @@ pub struct ShellChromeView {
     pub inbox_badge_count: usize,
     pub active_agents_count: usize,
     pub total_unread_mentions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_mode: Option<UiTrustMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -771,6 +787,8 @@ pub struct DiagnosticsView {
     pub peers: Vec<JoinedPeerSummary>,
     pub recent_errors: Vec<DiagnosticErrorEntry>,
     pub snapshot_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_mode: Option<UiTrustMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -890,7 +908,7 @@ impl UiModel {
     pub fn bootstrap(&mut self) -> UiUpdate {
         let mut transport = QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
         self.state.bootstrap(&mut transport);
-        let mut effects = drain_transport_effects(&mut transport, None);
+        let mut effects = drain_transport_effects(&mut self.state, &mut transport, None);
         // Ensure canonical Global subscription is tracked in multi-node watermark map.
         let global_key = PeerSubscriptionKey {
             peer_id: None,
@@ -976,7 +994,7 @@ impl UiModel {
                     }
                     CompactTab::Voice => {}
                 }
-                let effects = drain_transport_effects(&mut transport, None);
+                let effects = drain_transport_effects(&mut self.state, &mut transport, None);
                 let raw_dirty = self.state.take_dirty_mask();
                 let dirty = Self::expand_dirty_mask(raw_dirty)
                     .union(DirtySections::SHELL_CHROME)
@@ -989,7 +1007,7 @@ impl UiModel {
                 if let Some(prev) = self.compact_nav_stack.pop() {
                     self.apply_route(prev, &mut transport);
                 }
-                let effects = drain_transport_effects(&mut transport, None);
+                let effects = drain_transport_effects(&mut self.state, &mut transport, None);
                 let raw_dirty = self.state.take_dirty_mask();
                 let dirty = Self::expand_dirty_mask(raw_dirty).union(DirtySections::SHELL_CHROME);
                 self.finish_update(dirty, effects)
@@ -1155,7 +1173,7 @@ impl UiModel {
                     },
                     &mut transport,
                 );
-                let effects = drain_transport_effects(&mut transport, None);
+                let effects = drain_transport_effects(&mut self.state, &mut transport, None);
                 let raw_dirty = self.state.take_dirty_mask();
                 let dirty = Self::expand_dirty_mask(raw_dirty)
                     .union(DirtySections::INBOX)
@@ -1182,7 +1200,7 @@ impl UiModel {
                     QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
                 self.state
                     .handle_ui_event(UiEvent::UnsnoozeCard { card_id, peer_id }, &mut transport);
-                let effects = drain_transport_effects(&mut transport, None);
+                let effects = drain_transport_effects(&mut self.state, &mut transport, None);
                 let raw_dirty = self.state.take_dirty_mask();
                 let dirty = Self::expand_dirty_mask(raw_dirty)
                     .union(DirtySections::INBOX)
@@ -1194,7 +1212,7 @@ impl UiModel {
                     QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
                 self.state.connection = ConnectionStatus::Connected;
                 self.state.resubscribe_after_reconnect(&mut transport);
-                let effects = drain_transport_effects(&mut transport, None);
+                let effects = drain_transport_effects(&mut self.state, &mut transport, None);
                 let raw_dirty = self.state.take_dirty_mask();
                 let dirty = Self::expand_dirty_mask(raw_dirty)
                     .union(DirtySections::SHELL_CHROME)
@@ -1477,7 +1495,7 @@ impl UiModel {
                         );
                     }
                 }
-                let effects = drain_transport_effects(&mut transport, None);
+                let effects = drain_transport_effects(&mut self.state, &mut transport, None);
                 let raw_dirty = self.state.take_dirty_mask();
                 let dirty = Self::expand_dirty_mask(raw_dirty)
                     .union(DirtySections::SHELL_CHROME)
@@ -1503,10 +1521,123 @@ impl UiModel {
                     Vec::new(),
                 )
             }
+            UiIntent::SetTrustMode {
+                trust_mode,
+                direct_multi_peer_mode,
+            } => {
+                self.state.trust_mode = Some(trust_mode);
+                if let Some(enabled) = direct_multi_peer_mode {
+                    self.state.direct_multi_peer_mode = enabled;
+                }
+                self.finish_update(
+                    DirtySections::SHELL_CHROME
+                        .union(DirtySections::CONVERSATION_HEADER)
+                        .union(DirtySections::DIAGNOSTICS)
+                        .union(DirtySections::MODAL),
+                    Vec::new(),
+                )
+            }
+            UiIntent::SubmitSignedApproval {
+                target_peer,
+                decision,
+            } => {
+                let id = self.state.alloc_ui_model_rpc_id();
+                self.finish_update(
+                    DirtySections::INBOX,
+                    vec![UiEffect::RpcCall {
+                        id,
+                        target_peer: Some(target_peer),
+                        method: "inbox.approve_signed".to_owned(),
+                        params: json!({ "decision": decision }),
+                        timeout_ms: None,
+                    }],
+                )
+            }
         }
     }
 
+    /// Set the active honest [`UiTrustMode`] programmatically.
+    pub fn set_trust_mode(&mut self, trust_mode: UiTrustMode) -> UiUpdate {
+        self.dispatch(UiIntent::SetTrustMode {
+            trust_mode,
+            direct_multi_peer_mode: None,
+        })
+    }
+
+    /// Enable or disable direct per-peer `Noise_IK` multi-peer fan-out mode.
+    pub fn set_direct_multi_peer_mode(&mut self, enabled: bool) {
+        self.state.direct_multi_peer_mode = enabled;
+    }
+
     fn dispatch_ui_event(&mut self, ev: UiEvent) -> UiUpdate {
+        // In direct_multi_peer_mode, route approval decisions via Ed25519 signing
+        // (`UiEffect::SignApprovalDecision`) whenever the approval record is present locally,
+        // avoiding unsigned `inbox.approve` / `inbox.deny` on MeshPeer transports ([D68]/[D70]).
+        if self.state.direct_multi_peer_mode {
+            match &ev {
+                UiEvent::ApproveInbox {
+                    approval_id,
+                    for_swarm,
+                    peer_id,
+                    ..
+                } => {
+                    if let Some(rec) = self
+                        .state
+                        .inbox_approvals
+                        .iter()
+                        .find(|a| a.approval_id == *approval_id)
+                        && let Some(target_peer) =
+                            peer_id.clone().or_else(|| self.state.primary_direct_peer())
+                    {
+                        let decision = if *for_swarm {
+                            ApprovalDecisionKind::ApproveForSwarm
+                        } else {
+                            ApprovalDecisionKind::ApproveOnce
+                        };
+                        return self.finish_update(
+                            DirtySections::INBOX,
+                            vec![UiEffect::SignApprovalDecision {
+                                approval_id: rec.approval_id.clone(),
+                                dispatch_id: rec.dispatch_id.clone(),
+                                payload_sha256_hex: rec.payload_sha256_hex.clone(),
+                                target_peer,
+                                decision,
+                                reason: None,
+                            }],
+                        );
+                    }
+                }
+                UiEvent::DenyInbox {
+                    approval_id,
+                    reason,
+                    peer_id,
+                    ..
+                } => {
+                    if let Some(rec) = self
+                        .state
+                        .inbox_approvals
+                        .iter()
+                        .find(|a| a.approval_id == *approval_id)
+                        && let Some(target_peer) =
+                            peer_id.clone().or_else(|| self.state.primary_direct_peer())
+                    {
+                        return self.finish_update(
+                            DirtySections::INBOX,
+                            vec![UiEffect::SignApprovalDecision {
+                                approval_id: rec.approval_id.clone(),
+                                dispatch_id: rec.dispatch_id.clone(),
+                                payload_sha256_hex: rec.payload_sha256_hex.clone(),
+                                target_peer,
+                                decision: ApprovalDecisionKind::Deny,
+                                reason: reason.clone(),
+                            }],
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let before_route = self.current_route();
         let mut transport = QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
         self.state.handle_ui_event(ev, &mut transport);
@@ -1518,7 +1649,7 @@ impl UiModel {
             }
             self.compact_tab = Self::compact_tab_for_route(&after_route);
         }
-        let effects = drain_transport_effects(&mut transport, None);
+        let effects = drain_transport_effects(&mut self.state, &mut transport, None);
         let raw_dirty = self.state.take_dirty_mask();
         let dirty = Self::expand_dirty_mask(raw_dirty);
         self.finish_update(dirty, effects)
@@ -1538,10 +1669,14 @@ impl UiModel {
 
                 // Multi-node watermark deduplication (`PR-05`, ADR 0024):
                 if let ServerFrame::Event(env) = &frame {
-                    let transport_path = if peer_id.is_some() {
-                        TransportPath::DirectQuic
-                    } else {
-                        TransportPath::Local
+                    let transport_path = match &peer_id {
+                        Some(pid) => self
+                            .state
+                            .connected_direct_peers
+                            .get(pid)
+                            .copied()
+                            .unwrap_or(TransportPath::DirectQuic),
+                        None => TransportPath::Local,
                     };
                     if let DaemonEvent::SnapshotCatchUp {
                         scope, latest_seq, ..
@@ -1641,7 +1776,7 @@ impl UiModel {
                     QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
                 let frame_applied = self.state.apply_server_frame(frame);
                 self.state.flush_followups(&mut transport);
-                let mut effects = drain_transport_effects(&mut transport, peer_id);
+                let mut effects = drain_transport_effects(&mut self.state, &mut transport, peer_id);
 
                 let mut extra_dirty = DirtySections::NONE;
                 if frame_applied
@@ -1736,7 +1871,11 @@ impl UiModel {
                     frame,
                 })
             }
-            UiWireInput::ConnectionChanged { peer_id, status } => {
+            UiWireInput::ConnectionChanged {
+                peer_id,
+                status,
+                transport_path,
+            } => {
                 let mut effects = Vec::new();
                 if peer_id.is_none() {
                     let prev = self.state.connection.clone();
@@ -1760,14 +1899,48 @@ impl UiModel {
                         let mut transport =
                             QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
                         self.state.resubscribe_after_reconnect(&mut transport);
-                        effects.extend(drain_transport_effects(&mut transport, None));
+                        effects.extend(drain_transport_effects(
+                            &mut self.state,
+                            &mut transport,
+                            None,
+                        ));
                     }
                 } else if let Some(pid) = peer_id {
+                    let resolved_path = transport_path.unwrap_or_else(|| {
+                        self.state
+                            .connected_direct_peers
+                            .get(&pid)
+                            .copied()
+                            .unwrap_or(TransportPath::DirectQuic)
+                    });
+                    match &status {
+                        ConnectionStatus::Connected => {
+                            self.state
+                                .connected_direct_peers
+                                .insert(pid.clone(), resolved_path);
+                            if self.state.direct_multi_peer_mode {
+                                self.state.connection = ConnectionStatus::Connected;
+                            }
+                        }
+                        ConnectionStatus::Disconnected { .. } => {
+                            self.state.connected_direct_peers.remove(&pid);
+                            if self.state.direct_multi_peer_mode
+                                && self.state.connected_direct_peers.is_empty()
+                            {
+                                self.state.connection = status.clone();
+                            }
+                        }
+                        ConnectionStatus::Connecting | ConnectionStatus::Reconnecting { .. } => {
+                            if let Some(tp) = transport_path {
+                                self.state.connected_direct_peers.insert(pid.clone(), tp);
+                            }
+                        }
+                    }
                     for (k, rec) in &mut self.state.peer_subscriptions {
                         if k.peer_id.as_ref() == Some(&pid) {
                             rec.phase = match &status {
                                 ConnectionStatus::Connected => PeerStreamPhase::Live {
-                                    transport_path: TransportPath::DirectQuic,
+                                    transport_path: resolved_path,
                                     rtt_ms: None,
                                     last_seen_seq: rec.last_seen_seq,
                                 },
@@ -1997,6 +2170,7 @@ impl UiModel {
             inbox_badge_count: self.state.inbox_projection.counts.all_open(),
             active_agents_count: self.state.total_active_agents_count(),
             total_unread_mentions,
+            trust_mode: self.state.trust_mode.clone(),
         }
     }
 
@@ -2892,6 +3066,7 @@ impl UiModel {
             peers,
             recent_errors: self.state.recent_rpc_errors.iter().cloned().collect(),
             snapshot_json: self.state.format_diagnostic_snapshot(),
+            trust_mode: self.state.trust_mode.clone(),
         }
     }
 
@@ -3378,7 +3553,7 @@ impl UiModel {
                 }
             },
         }
-        let effects = drain_transport_effects(&mut transport, None);
+        let effects = drain_transport_effects(&mut self.state, &mut transport, None);
         let raw_dirty = self.state.take_dirty_mask();
         self.finish_update(Self::expand_dirty_mask(raw_dirty).union(dirty), effects)
     }
@@ -3506,12 +3681,20 @@ impl UiModel {
 
 /// Convert queued [`RpcRequest`] frames emitted by `WebUiState` into typed [`UiEffect`]s.
 fn drain_transport_effects(
+    state: &mut WebUiState,
     transport: &mut QueueTransport<PlaintextJsonCodec>,
     default_peer: Option<PeerId>,
 ) -> Vec<UiEffect> {
     let mut effects = Vec::new();
     for raw in transport.drain_outgoing_wire().unwrap_or_default() {
         if let Ok(req) = serde_json::from_str::<RpcRequest>(&raw) {
+            let id_opt = match req.id {
+                epsilon_proto::RpcId::Number(n) => Some(n),
+                epsilon_proto::RpcId::String(_) => None,
+            };
+            let explicit_peer = id_opt.and_then(|id| state.pending_request_targets.remove(&id));
+            let target_peer = explicit_peer.or_else(|| default_peer.clone());
+
             if req.method == "events.subscribe" {
                 if let Some(scope) = req
                     .params
@@ -3524,7 +3707,7 @@ fn drain_transport_effects(
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     effects.push(UiEffect::SubscribeEvents {
-                        target_peer: default_peer.clone(),
+                        target_peer,
                         scope,
                         after_seq,
                     });
@@ -3535,19 +3718,12 @@ fn drain_transport_effects(
                     .get("scope")
                     .and_then(|v| serde_json::from_value::<EventScope>(v.clone()).ok())
                 {
-                    effects.push(UiEffect::UnsubscribeEvents {
-                        target_peer: default_peer.clone(),
-                        scope,
-                    });
+                    effects.push(UiEffect::UnsubscribeEvents { target_peer, scope });
                 }
             } else {
-                let id = match req.id {
-                    epsilon_proto::RpcId::Number(n) => n,
-                    epsilon_proto::RpcId::String(_) => 0,
-                };
                 effects.push(UiEffect::RpcCall {
-                    id,
-                    target_peer: default_peer.clone(),
+                    id: id_opt.unwrap_or(0),
+                    target_peer,
                     method: req.method,
                     params: req.params,
                     timeout_ms: None,
@@ -4633,6 +4809,7 @@ mod tests {
             status: ConnectionStatus::Disconnected {
                 reason: "daemon restarted".to_owned(),
             },
+            transport_path: None,
         });
         assert!(m_disc.state().pending_cos_prompts.is_empty());
         assert!(!m_disc.onboarding_view().readiness.reload_in_flight);
@@ -4643,6 +4820,7 @@ mod tests {
         let _ = m_disc.apply_wire(UiWireInput::ConnectionChanged {
             peer_id: None,
             status: ConnectionStatus::Connected,
+            transport_path: None,
         });
         let after_reconn = m_disc.dispatch(UiIntent::Ui(UiEvent::SubmitPrompt {
             text: "After reconnect".to_owned(),
@@ -5828,5 +6006,188 @@ mod tests {
         );
         assert!(!state.has_older_entries);
         assert_eq!(state.oldest_entry_id, None);
+    }
+
+    #[test]
+    fn direct_multi_peer_mode_fans_out_directly_without_gateway_proxy_or_forwarding_params() {
+        let mut model = UiModel::new(SurfaceCapabilities::web(), 10_000);
+        model.set_direct_multi_peer_mode(true);
+        let peer_local = PeerId::from("peer_local_mac");
+        let peer_remote = PeerId::from("peer_remote_linux");
+
+        // Connect peer_local over TransportPath::Local and peer_remote over TransportPath::Relay.
+        let _ = model.apply_wire(UiWireInput::ConnectionChanged {
+            peer_id: Some(peer_local.clone()),
+            status: ConnectionStatus::Connected,
+            transport_path: Some(TransportPath::Local),
+        });
+        let _ = model.apply_wire(UiWireInput::ConnectionChanged {
+            peer_id: Some(peer_remote.clone()),
+            status: ConnectionStatus::Connected,
+            transport_path: Some(TransportPath::Relay),
+        });
+
+        // Verify accurate per-peer TransportPath telemetry (NOT hardcoded DirectQuic!).
+        assert_eq!(
+            model.state().peer_transport_telemetry(&peer_local).0,
+            TransportPath::Local
+        );
+        assert_eq!(
+            model.state().peer_transport_telemetry(&peer_remote).0,
+            TransportPath::Relay
+        );
+
+        // Verify ServerFrame event watermark also records peer_remote's actual Relay path!
+        let _ = model.apply_wire(UiWireInput::ServerFrame {
+            peer_id: Some(peer_remote.clone()),
+            frame: ServerFrame::event(epsilon_proto::EventEnvelope {
+                seq: 3,
+                scope: EventScope::Global,
+                event: DaemonEvent::SnapshotCatchUp {
+                    scope: EventScope::Global,
+                    latest_seq: 3,
+                    snapshot: json!({}),
+                },
+            }),
+        });
+        let sub_rec = model
+            .state()
+            .peer_subscriptions
+            .get(&PeerSubscriptionKey {
+                peer_id: Some(peer_remote.clone()),
+                scope: EventScope::Global,
+            })
+            .expect("remote sub watermark");
+        assert!(matches!(
+            sub_rec.phase,
+            PeerStreamPhase::Live {
+                transport_path: TransportPath::Relay,
+                ..
+            }
+        ));
+
+        // 1. RefreshInbox fans out inbox.list { include_remote: false } per connected peer.
+        let inbox_upd = model.dispatch(UiIntent::Ui(UiEvent::RefreshInbox));
+        let inbox_calls: Vec<_> = inbox_upd
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                UiEffect::RpcCall {
+                    target_peer,
+                    method,
+                    params,
+                    ..
+                } if method == "inbox.list" => Some((target_peer.clone(), params.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inbox_calls.len(), 2);
+        for (tp, params) in &inbox_calls {
+            assert!(tp.is_some());
+            assert_eq!(params["include_remote"], json!(false));
+        }
+
+        // 2. RefreshGateway fans out mesh.gateway.snapshot { refresh_remote: false } per connected peer.
+        let gw_upd = model.dispatch(UiIntent::Ui(UiEvent::RefreshGateway {
+            refresh_remote: true,
+        }));
+        let gw_calls: Vec<_> = gw_upd
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                UiEffect::RpcCall {
+                    target_peer,
+                    method,
+                    params,
+                    ..
+                } if method == "mesh.gateway.snapshot" => {
+                    Some((target_peer.clone(), params.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gw_calls.len(), 2);
+        for (tp, params) in &gw_calls {
+            assert!(tp.is_some());
+            assert_eq!(params["refresh_remote"], json!(false));
+        }
+
+        // 3. ProxyRemoteRpc dispatches directly to target_peer WITHOUT mesh.gateway.proxy!
+        let rpc_upd = model.dispatch(UiIntent::Ui(UiEvent::ProxyRemoteRpc {
+            peer_id: peer_remote.clone(),
+            method: "session.open".to_owned(),
+            params: json!({ "session_id": "sess-remote-1" }),
+        }));
+        assert!(
+            rpc_upd.effects.iter().all(
+                |e| !matches!(e, UiEffect::RpcCall { method, .. } if method == "mesh.gateway.proxy")
+            ),
+            "direct_multi_peer_mode MUST NEVER emit mesh.gateway.proxy"
+        );
+        assert!(rpc_upd.effects.iter().any(|e| matches!(
+            e,
+            UiEffect::RpcCall {
+                target_peer: Some(tp),
+                method,
+                ..
+            } if tp == &peer_remote && method == "session.open"
+        )));
+
+        // 4. RespondCard sends card.respond directly to target_peer with ZERO peer_id forwarding param!
+        let card_upd = model.dispatch(UiIntent::Ui(UiEvent::RespondCard {
+            card_id: "card-1".to_owned(),
+            swarm_id: Some("sw-1".to_owned()),
+            peer_id: Some(peer_remote.clone()),
+            choice: Some("approve".to_owned()),
+            action: None,
+            text: None,
+        }));
+        let card_rpc = card_upd
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                UiEffect::RpcCall {
+                    target_peer,
+                    method,
+                    params,
+                    ..
+                } => Some((target_peer.clone(), method.clone(), params.clone())),
+                _ => None,
+            })
+            .expect("card.respond effect");
+        assert_eq!(card_rpc.0, Some(peer_remote.clone()));
+        assert_eq!(card_rpc.1, "card.respond");
+        assert!(
+            card_rpc.2.get("peer_id").is_none(),
+            "SEC-10: card.respond MUST NOT carry forwarding peer_id param"
+        );
+
+        // 5. SubmitSignedApproval sends inbox.approve_signed directly to target_peer with ZERO forwarding params!
+        let signed_upd = model.dispatch(UiIntent::SubmitSignedApproval {
+            target_peer: peer_remote.clone(),
+            decision: epsilon_proto::SignedMobileApprovalDecision {
+                approval_id: "appr-1".to_owned(),
+                dispatch_id: "disp-1".to_owned(),
+                payload_sha256_hex: "00".repeat(32),
+                target_peer_id: peer_remote.clone(),
+                decision: ApprovalDecisionKind::ApproveOnce,
+                reason: None,
+                issued_at_ms: 10_000,
+                expires_at_ms: 70_000,
+                owner_public_key_hex: "11".repeat(32),
+                signature_hex: "22".repeat(64),
+            },
+        });
+        assert!(signed_upd.effects.iter().any(|e| matches!(
+            e,
+            UiEffect::RpcCall {
+                target_peer: Some(tp),
+                method,
+                params,
+                ..
+            } if tp == &peer_remote
+                && method == "inbox.approve_signed"
+                && params.get("peer_id").is_none()
+        )));
     }
 }

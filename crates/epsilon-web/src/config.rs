@@ -55,6 +55,10 @@ pub enum WebServerError {
     NonLoopbackBindForbidden(SocketAddr),
     #[error("max_frame_bytes must be greater than zero")]
     InvalidMaxFrameBytes,
+    #[error(
+        "invalid relay origin '{0}' (expected strict https:// or wss:// origin without path, whitespace, or semicolons)"
+    )]
+    InvalidRelayOrigin(String),
     #[error("failed to bind TCP listener on {addr}: {source}")]
     BindFailed {
         addr: SocketAddr,
@@ -83,6 +87,11 @@ pub struct WebServerConfig {
     pub wasm_source: WasmAssetSource,
     /// Maximum allowed WebSocket / daemon JSON-RPC frame size (`PR-08`).
     pub max_frame_bytes: usize,
+    /// Additional explicitly allowed `https://` or `wss://` relay origins emitted in CSP
+    /// `connect-src` (enables local `epsilon web` in Blind-Relay-Only mode).
+    pub allow_relays: Vec<String>,
+    /// Opt-in flag emitting `wss:` in CSP `connect-src` for Blind-Relay-Only hosts.
+    pub allow_any_wss: bool,
 }
 
 impl fmt::Debug for WebServerConfig {
@@ -99,6 +108,8 @@ impl fmt::Debug for WebServerConfig {
             .field("token", &self.token)
             .field("wasm_source", &self.wasm_source)
             .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("allow_relays", &self.allow_relays)
+            .field("allow_any_wss", &self.allow_any_wss)
             .finish()
     }
 }
@@ -116,7 +127,21 @@ impl WebServerConfig {
             token: CapabilityToken::generate(),
             wasm_source: resolve_default_wasm_source(),
             max_frame_bytes: MAX_FRAME_BYTES,
+            allow_relays: Vec::new(),
+            allow_any_wss: false,
         }
+    }
+
+    /// Add explicitly allowed `https://` or `wss://` relay origins to CSP `connect-src`.
+    pub fn with_allow_relays(mut self, relays: Vec<String>) -> Self {
+        self.allow_relays = relays;
+        self
+    }
+
+    /// Allow arbitrary `wss:` destinations in CSP `connect-src` for Blind-Relay-Only usage.
+    pub fn with_allow_any_wss(mut self, allow: bool) -> Self {
+        self.allow_any_wss = allow;
+        self
     }
 
     /// Supply a custom transport-agnostic [`DaemonStreamConnector`] (e.g. iroh QUIC tunnel
@@ -176,8 +201,74 @@ impl WebServerConfig {
         if self.max_frame_bytes == 0 {
             return Err(WebServerError::InvalidMaxFrameBytes);
         }
+        for raw in &self.allow_relays {
+            validate_relay_origin(raw)?;
+        }
         Ok(())
     }
+}
+
+fn is_valid_relay_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || domain.starts_with('.') || domain.ends_with('.') {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn contains_forbidden_csp_chars(s: &str) -> bool {
+    s.bytes().any(|b| {
+        b <= 0x20
+            || b == 0x7f
+            || matches!(
+                b,
+                b';' | b',' | b'"' | b'\'' | b'\\' | b'?' | b'#' | b'%' | b'*'
+            )
+    })
+}
+
+/// Validate a `--allow-relay <ORIGIN>` value fail-closed (strict `https://` or `wss://` origin
+/// with valid IPv4/IPv6/RFC-1123 ASCII domain host, zero whitespace, `%`, `*`, semicolons,
+/// commas, quotes, control chars, userinfo, path, query, or fragment).
+pub fn validate_relay_origin(raw: &str) -> Result<String, WebServerError> {
+    if raw.is_empty() || raw.ends_with('/') || contains_forbidden_csp_chars(raw) {
+        return Err(WebServerError::InvalidRelayOrigin(raw.to_owned()));
+    }
+    let parsed =
+        url::Url::parse(raw).map_err(|_| WebServerError::InvalidRelayOrigin(raw.to_owned()))?;
+    let scheme = parsed.scheme();
+    if (scheme != "https" && scheme != "wss")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+    {
+        return Err(WebServerError::InvalidRelayOrigin(raw.to_owned()));
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => {}
+        Some(url::Host::Domain(domain)) if is_valid_relay_domain(domain) => {}
+        _ => return Err(WebServerError::InvalidRelayOrigin(raw.to_owned())),
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(WebServerError::InvalidRelayOrigin(raw.to_owned()));
+    };
+    let canonical = match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    };
+    if contains_forbidden_csp_chars(&canonical) {
+        return Err(WebServerError::InvalidRelayOrigin(raw.to_owned()));
+    }
+    Ok(canonical)
 }
 
 /// Attempt to locate a pre-built `epsilon_web_ui.wasm` next to the running binary.

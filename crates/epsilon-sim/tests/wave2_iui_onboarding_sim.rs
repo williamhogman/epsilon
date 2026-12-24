@@ -64,6 +64,7 @@ fn run_wave2_scenario(caps: SurfaceCapabilities) -> (BTreeMap<u32, String>, UiMo
         status: ConnectionStatus::Disconnected {
             reason: "daemon socket not running".to_owned(),
         },
+        transport_path: None,
     });
     let s0 = model.onboarding_view();
     assert_eq!(s0.stage, OnboardingStage::Stage0ConnectionHealth);
@@ -78,6 +79,7 @@ fn run_wave2_scenario(caps: SurfaceCapabilities) -> (BTreeMap<u32, String>, UiMo
     let conn_u = model.apply_wire(UiWireInput::ConnectionChanged {
         peer_id: None,
         status: ConnectionStatus::Connected,
+        transport_path: None,
     });
     // If iOS has 0 paired peers, Stage 0 persists with DeviceUnpaired (NEVER "All clear")!
     if caps.surface == epsilon_ui_model::SurfaceKind::Ios {

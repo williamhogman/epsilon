@@ -9,19 +9,58 @@ use std::sync::Arc;
 use epsilon_crypto::Zeroize;
 use epsilon_proto::{
     ApprovalDecisionKind, EventScope, MOBILE_PAIRING_BUNDLE_VERSION, MobilePairingBundle,
-    MobileRendezvousMessage, PeerId, RpcId, RpcRequest, ServerFrame, SwarmId,
+    MobileRendezvousMessage, PeerId, RpcId, RpcRequest, ServerFrame, SwarmId, TransportPath,
 };
 use epsilon_ui_model::{
-    ArtifactSource, SurfaceCapabilities, UiEffect, UiIntent, UiModel, UiUpdate, UiWireInput,
+    ArtifactSource, SurfaceCapabilities, UiEffect, UiIntent, UiModel, UiTrustMode, UiUpdate,
+    UiWireInput,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::noise_client::{
+    NoiseBeginHandshakeRequest, NoiseClientManager, NoiseDecryptFrameRequest,
+    NoiseEncryptRpcRequest, NoiseFinishHandshakeRequest, Spake2BeginWebPairRequest,
+    Spake2FinishWebPairRequest,
+};
 use crate::rendezvous_crypto::{
     AEAD_NONCE_LEN, AeadRendezvousCodec, QueuedNonceProvider, WasmOwnerKeyPair, hash_swarm_id,
 };
 use crate::state::RendezvousPairingView;
-use crate::transport::{ActiveModal, PlaintextJsonCodec, QueueTransport, UiEvent};
+use crate::transport::{
+    ActiveModal, ConnectionStatus, PlaintextJsonCodec, QueueTransport, UiEvent,
+};
+
+/// Outgoing JSON-RPC request emitted from WASM ABI with optional explicit multi-peer target.
+///
+/// When `target_peer` is `None` (legacy local `epsilon web` daemon bridge), `target_peer` is
+/// omitted via `skip_serializing_if` so the serialized JSON matches bare [`RpcRequest`] 100%.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoutedOutgoingRpc {
+    #[serde(flatten)]
+    pub request: RpcRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_peer: Option<PeerId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerConnectionStateInput {
+    status: ConnectionStatus,
+    #[serde(default)]
+    transport_path: Option<TransportPath>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SetTrustModeInput {
+    Wrapped {
+        trust_mode: UiTrustMode,
+        #[serde(default)]
+        direct_multi_peer_mode: Option<bool>,
+    },
+    Direct(UiTrustMode),
+}
 
 /// Error codes returned by ABI entry points.
 pub const ABI_OK: i32 = 0;
@@ -87,16 +126,18 @@ impl Drop for SealMobileApprovalInput {
 #[derive(Debug)]
 pub struct WasmHostBridge {
     pub model: UiModel,
-    outgoing_requests: Vec<RpcRequest>,
+    outgoing_requests: Vec<RoutedOutgoingRpc>,
     host_effects: Vec<serde_json::Value>,
     dirty_mask: u32,
     next_sub_rpc_id: u64,
     nonces: Arc<QueuedNonceProvider>,
     rendezvous_codec: Option<AeadRendezvousCodec<Arc<QueuedNonceProvider>>>,
+    noise: NoiseClientManager,
     last_html: String,
     last_outgoing: String,
     last_host_effects: String,
     last_sealed: String,
+    last_crypto_result: String,
 }
 
 impl Default for WasmHostBridge {
@@ -109,10 +150,12 @@ impl Default for WasmHostBridge {
             next_sub_rpc_id: 1,
             nonces: Arc::new(QueuedNonceProvider::new()),
             rendezvous_codec: None,
+            noise: NoiseClientManager::new(),
             last_html: String::new(),
             last_outgoing: String::new(),
             last_host_effects: String::new(),
             last_sealed: String::new(),
+            last_crypto_result: String::new(),
         }
     }
 }
@@ -137,28 +180,38 @@ impl WasmHostBridge {
         self.next_sub_rpc_id = 1;
         self.nonces = Arc::new(QueuedNonceProvider::new());
         self.rendezvous_codec = None;
+        self.noise = NoiseClientManager::new();
         let update = self.model.bootstrap();
         self.absorb_update(update);
         self.last_html.clear();
         self.last_outgoing.zeroize();
         self.last_host_effects.clear();
         self.last_sealed.clear();
+        self.last_crypto_result.zeroize();
     }
 
     /// Absorb a [`UiUpdate`] emitted by [`UiModel`]: accumulate dirty section bits and
     /// translate [`UiEffect`] commands into WebSocket JSON-RPC requests or host effects.
-    fn absorb_update(&mut self, update: UiUpdate) {
+    pub fn absorb_update(&mut self, update: UiUpdate) {
         self.dirty_mask |= update.dirty.bits();
         for effect in update.effects {
             match effect {
                 UiEffect::RpcCall {
-                    id, method, params, ..
+                    id,
+                    target_peer,
+                    method,
+                    params,
+                    ..
                 } => {
-                    self.outgoing_requests
-                        .push(RpcRequest::new(RpcId::Number(id), method, params));
+                    self.outgoing_requests.push(RoutedOutgoingRpc {
+                        request: RpcRequest::new(RpcId::Number(id), method, params),
+                        target_peer,
+                    });
                 }
                 UiEffect::SubscribeEvents {
-                    scope, after_seq, ..
+                    target_peer,
+                    scope,
+                    after_seq,
                 } => {
                     let sub_id = format!("sub-{}", self.next_sub_rpc_id);
                     self.next_sub_rpc_id = self.next_sub_rpc_id.saturating_add(1);
@@ -174,20 +227,22 @@ impl WasmHostBridge {
                             "after_seq": after_seq,
                         })
                     };
-                    self.outgoing_requests.push(RpcRequest::new(
-                        RpcId::String(sub_id),
-                        "events.subscribe",
-                        params,
-                    ));
+                    self.outgoing_requests.push(RoutedOutgoingRpc {
+                        request: RpcRequest::new(RpcId::String(sub_id), "events.subscribe", params),
+                        target_peer,
+                    });
                 }
-                UiEffect::UnsubscribeEvents { scope, .. } => {
+                UiEffect::UnsubscribeEvents { target_peer, scope } => {
                     let sub_id = format!("unsub-{}", self.next_sub_rpc_id);
                     self.next_sub_rpc_id = self.next_sub_rpc_id.saturating_add(1);
-                    self.outgoing_requests.push(RpcRequest::new(
-                        RpcId::String(sub_id),
-                        "events.unsubscribe",
-                        json!({ "scope": scope }),
-                    ));
+                    self.outgoing_requests.push(RoutedOutgoingRpc {
+                        request: RpcRequest::new(
+                            RpcId::String(sub_id),
+                            "events.unsubscribe",
+                            json!({ "scope": scope }),
+                        ),
+                        target_peer,
+                    });
                 }
                 UiEffect::CopyToClipboard { text } => {
                     self.host_effects.push(json!({
@@ -219,13 +274,37 @@ impl WasmHostBridge {
                             UiEvent::OpenFileRef { uri: u, title },
                             &mut transport,
                         );
-                        self.outgoing_requests
-                            .extend(transport.drain_outgoing_requests());
+                        self.outgoing_requests.extend(
+                            transport
+                                .drain_outgoing_requests()
+                                .into_iter()
+                                .map(|request| RoutedOutgoingRpc {
+                                    request,
+                                    target_peer: None,
+                                }),
+                        );
                         self.dirty_mask |= self.model.state_mut().take_dirty_mask();
                     }
                 }
-                UiEffect::SignApprovalDecision { .. }
-                | UiEffect::PersistPref { .. }
+                UiEffect::SignApprovalDecision {
+                    approval_id,
+                    dispatch_id,
+                    payload_sha256_hex,
+                    target_peer,
+                    decision,
+                    reason,
+                } => {
+                    self.host_effects.push(json!({
+                        "effect": "sign_approval_decision",
+                        "approval_id": approval_id,
+                        "dispatch_id": dispatch_id,
+                        "payload_sha256_hex": payload_sha256_hex,
+                        "target_peer": target_peer,
+                        "decision": decision,
+                        "reason": reason,
+                    }));
+                }
+                UiEffect::PersistPref { .. }
                 | UiEffect::NotifyUser { .. }
                 | UiEffect::HapticFeedback { .. }
                 | UiEffect::Voice { .. } => {}
@@ -233,15 +312,189 @@ impl WasmHostBridge {
         }
     }
 
-    /// Feed a raw UTF-8 JSON `ServerFrame` into [`UiModel::apply_wire`].
+    /// Feed a raw UTF-8 JSON `ServerFrame` into [`UiModel::apply_wire`] for the local daemon (`peer_id: None`).
     pub fn handle_server_frame_str(&mut self, json_str: &str) -> Result<(), i32> {
+        self.handle_server_frame_for_peer_str(None, json_str)
+    }
+
+    /// Feed a raw UTF-8 JSON `ServerFrame` into [`UiModel::apply_wire`] tagged with an optional `PeerId`.
+    pub fn handle_server_frame_for_peer_str(
+        &mut self,
+        peer_id: Option<&str>,
+        json_str: &str,
+    ) -> Result<(), i32> {
+        let parsed_peer = match peer_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(PeerId::parse(raw).map_err(|_| ABI_ERR_JSON)?),
+            None => None,
+        };
         let frame: ServerFrame = serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
         let update = self.model.apply_wire(UiWireInput::ServerFrame {
-            peer_id: None,
+            peer_id: parsed_peer,
             frame,
         });
         self.absorb_update(update);
         Ok(())
+    }
+
+    /// Update per-peer (or local) connection lifecycle and live [`TransportPath`] inside [`UiModel`].
+    pub fn set_peer_connection_state_str(
+        &mut self,
+        peer_id: Option<&str>,
+        state_json: &str,
+    ) -> Result<(), i32> {
+        let parsed_peer = match peer_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(PeerId::parse(raw).map_err(|_| ABI_ERR_JSON)?),
+            None => None,
+        };
+        let parsed: PeerConnectionStateInput =
+            serde_json::from_str(state_json).map_err(|_| ABI_ERR_JSON)?;
+        if matches!(
+            parsed.status,
+            ConnectionStatus::Disconnected { .. } | ConnectionStatus::Reconnecting { .. }
+        ) && let Some(ref pid) = parsed_peer
+        {
+            let route = match parsed.transport_path {
+                Some(TransportPath::Local) => Some(crate::noise_client::PeerRouteKind::LoopbackWs),
+                Some(TransportPath::Relay) => Some(crate::noise_client::PeerRouteKind::RelayWss),
+                _ => None,
+            };
+            self.noise.drop_route(pid, route);
+        }
+        let update = self.model.apply_wire(UiWireInput::ConnectionChanged {
+            peer_id: parsed_peer,
+            status: parsed.status,
+            transport_path: parsed.transport_path,
+        });
+        self.absorb_update(update);
+        Ok(())
+    }
+
+    /// Set the honest active [`UiTrustMode`] (and optional `direct_multi_peer_mode`) from JSON.
+    pub fn set_trust_mode_str(&mut self, json_str: &str) -> Result<(), i32> {
+        let parsed: SetTrustModeInput = serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let (trust_mode, direct_multi_peer_mode) = match parsed {
+            SetTrustModeInput::Wrapped {
+                trust_mode,
+                direct_multi_peer_mode,
+            } => (trust_mode, direct_multi_peer_mode),
+            SetTrustModeInput::Direct(trust_mode) => (trust_mode, None),
+        };
+        let update = self.model.dispatch(UiIntent::SetTrustMode {
+            trust_mode,
+            direct_multi_peer_mode,
+        });
+        self.absorb_update(update);
+        Ok(())
+    }
+
+    /// Push one fresh 32-byte CSPRNG seed (from `window.crypto.getRandomValues`) into WASM memory
+    /// for `Noise_IK` or SPAKE2 ephemeral key generation.
+    pub fn push_ephemeral_seed(&mut self, seed_bytes: &[u8]) -> Result<(), i32> {
+        self.noise
+            .push_ephemeral_seed(seed_bytes)
+            .map_err(|_| ABI_ERR_CRYPTO)
+    }
+
+    /// Begin a `Noise_IK` handshake for a paired peer and store JSON output in `last_crypto_result`.
+    pub fn noise_begin_handshake_str(&mut self, json_str: &str) -> Result<&str, i32> {
+        self.last_crypto_result.zeroize();
+        let req: NoiseBeginHandshakeRequest =
+            serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let resp = self
+            .noise
+            .begin_handshake(req)
+            .map_err(|_| ABI_ERR_CRYPTO)?;
+        self.last_crypto_result = serde_json::to_string(&resp).map_err(|_| ABI_ERR_JSON)?;
+        Ok(&self.last_crypto_result)
+    }
+
+    /// Complete a `Noise_IK` handshake, verifying daemon cert & Ed25519 signature, updating
+    /// `UiModel`'s per-peer `TransportPath`, and storing JSON output in `last_crypto_result`.
+    pub fn noise_finish_handshake_str(&mut self, json_str: &str) -> Result<&str, i32> {
+        self.last_crypto_result.zeroize();
+        let req: NoiseFinishHandshakeRequest =
+            serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let resp = self
+            .noise
+            .finish_handshake(req)
+            .map_err(|_| ABI_ERR_CRYPTO)?;
+        // Only emit ConnectionChanged when this completion actually installs/promotes a route;
+        // a late RelayWss superseded by an active LoopbackWs never downgrades UiModel.
+        if !(resp.relay_stream_can_close && !resp.promoted_from_relay) {
+            let update = self.model.apply_wire(UiWireInput::ConnectionChanged {
+                peer_id: Some(resp.peer_id.clone()),
+                status: ConnectionStatus::Connected,
+                transport_path: Some(resp.transport_path),
+            });
+            self.absorb_update(update);
+        }
+        self.last_crypto_result = serde_json::to_string(&resp).map_err(|_| ABI_ERR_JSON)?;
+        Ok(&self.last_crypto_result)
+    }
+
+    /// Encrypt one outbound JSON-RPC line into 3-lane `NoiseLane::RpcNdjson` ciphertext frame(s).
+    pub fn noise_encrypt_rpc_str(&mut self, json_str: &str) -> Result<&str, i32> {
+        self.last_crypto_result.zeroize();
+        let req: NoiseEncryptRpcRequest =
+            serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let resp = self.noise.encrypt_rpc(req).map_err(|_| ABI_ERR_CRYPTO)?;
+        self.last_crypto_result = serde_json::to_string(&resp).map_err(|_| ABI_ERR_JSON)?;
+        Ok(&self.last_crypto_result)
+    }
+
+    /// Decrypt an inbound `NoiseTransport` frame, automatically feeding decoded `ServerFrame`s
+    /// into [`UiModel::apply_wire`] tagged with `Some(peer_id)`.
+    pub fn noise_decrypt_frame_str(&mut self, json_str: &str) -> Result<&str, i32> {
+        self.last_crypto_result.zeroize();
+        let req: NoiseDecryptFrameRequest =
+            serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let resp = self.noise.decrypt_frame(req).map_err(|_| ABI_ERR_CRYPTO)?;
+        for frame_json in &resp.rpc_frames {
+            let _ = self.handle_server_frame_for_peer_str(Some(resp.peer_id.as_str()), frame_json);
+        }
+        self.last_crypto_result = serde_json::to_string(&resp).map_err(|_| ABI_ERR_JSON)?;
+        Ok(&self.last_crypto_result)
+    }
+
+    /// Begin SPAKE2 web browser pairing (`0x02` Frame 1).
+    pub fn spake2_begin_web_pair_str(&mut self, json_str: &str) -> Result<&str, i32> {
+        self.last_crypto_result.zeroize();
+        let req: Spake2BeginWebPairRequest =
+            serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let resp = self
+            .noise
+            .spake2_begin_web_pair(req)
+            .map_err(|_| ABI_ERR_CRYPTO)?;
+        self.last_crypto_result = serde_json::to_string(&resp).map_err(|_| ABI_ERR_JSON)?;
+        Ok(&self.last_crypto_result)
+    }
+
+    /// Advance or complete SPAKE2 web browser pairing (Frame 2 -> Frame 3 + SAS, or Frame 4 -> bundle).
+    pub fn spake2_finish_web_pair_str(&mut self, json_str: &str) -> Result<&str, i32> {
+        self.last_crypto_result.zeroize();
+        let req: Spake2FinishWebPairRequest =
+            serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let resp = self
+            .noise
+            .spake2_finish_web_pair(req, &self.nonces)
+            .map_err(|_| ABI_ERR_CRYPTO)?;
+        self.last_crypto_result = serde_json::to_string(&resp).map_err(|_| ABI_ERR_JSON)?;
+        Ok(&self.last_crypto_result)
+    }
+
+    /// Read bytes of the most recent Noise_IK / SPAKE2 crypto result buffer.
+    pub fn last_crypto_result_bytes(&self) -> &[u8] {
+        self.last_crypto_result.as_bytes()
+    }
+
+    /// Zeroize and clear the buffered crypto result immediately after host copy-out.
+    pub fn clear_last_crypto_result(&mut self) {
+        self.last_crypto_result.zeroize();
+    }
+
+    /// Borrow the underlying [`NoiseClientManager`] (useful for deterministic unit tests).
+    pub fn noise_manager(&self) -> &NoiseClientManager {
+        &self.noise
     }
 
     /// Feed a raw UTF-8 JSON [`UiEvent`] into [`UiModel`].
@@ -262,6 +515,7 @@ impl WasmHostBridge {
                 let u2 = self.model.apply_wire(UiWireInput::ConnectionChanged {
                     peer_id: None,
                     status,
+                    transport_path: None,
                 });
                 self.absorb_update(u2);
             }
@@ -740,11 +994,272 @@ mod exports {
     pub extern "C" fn last_sealed_ptr() -> *const u8 {
         with_bridge(|b| b.last_sealed_bytes().as_ptr())
     }
+
+    /// Feed a UTF-8 JSON `ServerFrame` tagged with an explicit `PeerId` into `UiModel`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn handle_server_frame_for_peer(
+        peer_ptr: *const u8,
+        peer_len: usize,
+        frame_ptr: *const u8,
+        frame_len: usize,
+    ) -> i32 {
+        if (peer_ptr.is_null() && peer_len > 0) || (frame_ptr.is_null() && frame_len > 0) {
+            return ABI_ERR_UNINITIALIZED;
+        }
+        // SAFETY: host guarantees slices point to valid initialized WASM memory.
+        let peer_slice = if peer_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(peer_ptr, peer_len) }
+        };
+        let frame_slice = if frame_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(frame_ptr, frame_len) }
+        };
+        let Ok(peer_str) = std::str::from_utf8(peer_slice) else {
+            return ABI_ERR_UTF8;
+        };
+        let Ok(frame_str) = std::str::from_utf8(frame_slice) else {
+            return ABI_ERR_UTF8;
+        };
+        let peer_opt = if peer_str.is_empty() {
+            None
+        } else {
+            Some(peer_str)
+        };
+        with_bridge(
+            |b| match b.handle_server_frame_for_peer_str(peer_opt, frame_str) {
+                Ok(()) => ABI_OK,
+                Err(code) => code,
+            },
+        )
+    }
+
+    /// Update per-peer (or local) connection state and live `TransportPath` inside `UiModel`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn set_peer_connection_state(
+        peer_ptr: *const u8,
+        peer_len: usize,
+        state_ptr: *const u8,
+        state_len: usize,
+    ) -> i32 {
+        if (peer_ptr.is_null() && peer_len > 0) || (state_ptr.is_null() && state_len > 0) {
+            return ABI_ERR_UNINITIALIZED;
+        }
+        // SAFETY: host guarantees slices point to valid initialized WASM memory.
+        let peer_slice = if peer_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(peer_ptr, peer_len) }
+        };
+        let state_slice = if state_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(state_ptr, state_len) }
+        };
+        let Ok(peer_str) = std::str::from_utf8(peer_slice) else {
+            return ABI_ERR_UTF8;
+        };
+        let Ok(state_str) = std::str::from_utf8(state_slice) else {
+            return ABI_ERR_UTF8;
+        };
+        let peer_opt = if peer_str.is_empty() {
+            None
+        } else {
+            Some(peer_str)
+        };
+        with_bridge(
+            |b| match b.set_peer_connection_state_str(peer_opt, state_str) {
+                Ok(()) => ABI_OK,
+                Err(code) => code,
+            },
+        )
+    }
+
+    /// Set the honest active `UiTrustMode` (and optional `direct_multi_peer_mode`) from JSON.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn set_trust_mode(ptr: *const u8, len: usize) -> i32 {
+        if ptr.is_null() && len > 0 {
+            return ABI_ERR_UNINITIALIZED;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return ABI_ERR_UTF8;
+        };
+        with_bridge(|b| match b.set_trust_mode_str(text) {
+            Ok(()) => ABI_OK,
+            Err(code) => code,
+        })
+    }
+
+    /// Push one fresh 32-byte CSPRNG ephemeral seed (`crypto.getRandomValues(new Uint8Array(32))`)
+    /// into WASM linear memory for `Noise_IK` or SPAKE2 handshakes.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn push_ephemeral_seed(ptr: *const u8, len: usize) -> i32 {
+        if ptr.is_null() && len > 0 {
+            return ABI_ERR_UNINITIALIZED;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        with_bridge(|b| match b.push_ephemeral_seed(slice) {
+            Ok(()) => ABI_OK,
+            Err(code) => code,
+        })
+    }
+
+    /// Begin a `Noise_IK` initiator handshake; returns UTF-8 JSON byte length (`0` on error).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn noise_begin_handshake(ptr: *const u8, len: usize) -> usize {
+        if ptr.is_null() && len > 0 {
+            return 0;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return 0;
+        };
+        with_bridge(|b| match b.noise_begin_handshake_str(text) {
+            Ok(out) => out.len(),
+            Err(_) => 0,
+        })
+    }
+
+    /// Finish a `Noise_IK` handshake; returns UTF-8 JSON byte length (`0` on error).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn noise_finish_handshake(ptr: *const u8, len: usize) -> usize {
+        if ptr.is_null() && len > 0 {
+            return 0;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return 0;
+        };
+        with_bridge(|b| match b.noise_finish_handshake_str(text) {
+            Ok(out) => out.len(),
+            Err(_) => 0,
+        })
+    }
+
+    /// Encrypt an outbound JSON-RPC line into 3-lane `Noise_IK` frame(s); returns JSON byte length.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn noise_encrypt_rpc(ptr: *const u8, len: usize) -> usize {
+        if ptr.is_null() && len > 0 {
+            return 0;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return 0;
+        };
+        with_bridge(|b| match b.noise_encrypt_rpc_str(text) {
+            Ok(out) => out.len(),
+            Err(_) => 0,
+        })
+    }
+
+    /// Decrypt an inbound `Noise_IK` frame and feed decoded RPC frames into `UiModel`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn noise_decrypt_frame(ptr: *const u8, len: usize) -> usize {
+        if ptr.is_null() && len > 0 {
+            return 0;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return 0;
+        };
+        with_bridge(|b| match b.noise_decrypt_frame_str(text) {
+            Ok(out) => out.len(),
+            Err(_) => 0,
+        })
+    }
+
+    /// Begin SPAKE2 web browser pairing; returns UTF-8 JSON byte length (`0` on error).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn spake2_begin_web_pair(ptr: *const u8, len: usize) -> usize {
+        if ptr.is_null() && len > 0 {
+            return 0;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return 0;
+        };
+        with_bridge(|b| match b.spake2_begin_web_pair_str(text) {
+            Ok(out) => out.len(),
+            Err(_) => 0,
+        })
+    }
+
+    /// Advance or complete SPAKE2 web browser pairing; returns UTF-8 JSON byte length (`0` on error).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn spake2_finish_web_pair(ptr: *const u8, len: usize) -> usize {
+        if ptr.is_null() && len > 0 {
+            return 0;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return 0;
+        };
+        with_bridge(|b| match b.spake2_finish_web_pair_str(text) {
+            Ok(out) => out.len(),
+            Err(_) => 0,
+        })
+    }
+
+    /// Pointer to the UTF-8 JSON bytes produced by the most recent Noise_IK / SPAKE2 ABI call.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn last_crypto_result_ptr() -> *const u8 {
+        with_bridge(|b| b.last_crypto_result_bytes().as_ptr())
+    }
+
+    /// Zeroize and clear the buffered Noise_IK / SPAKE2 result immediately after host copy-out.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn clear_last_crypto_result() {
+        with_bridge(|b| b.clear_last_crypto_result());
+    }
 }
 
 impl Drop for WasmHostBridge {
     fn drop(&mut self) {
         self.last_outgoing.zeroize();
+        self.last_crypto_result.zeroize();
     }
 }
 
@@ -868,5 +1383,372 @@ mod tests {
 
         bridge.clear_last_outgoing();
         assert!(bridge.last_outgoing_bytes().is_empty());
+    }
+
+    #[test]
+    fn wasm_abi_preserves_target_peer_roundtrip_and_peer_connection_paths() {
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+        let _ = bridge.take_outgoing_json_buf();
+
+        let peer_a = PeerId::from("peer_alpha");
+        let peer_b = PeerId::from("peer_beta");
+
+        bridge
+            .set_trust_mode_str(
+                &json!({
+                    "trust_mode": {
+                        "mode": "hosted_origin_trusted",
+                        "origin": "https://coord.example.com"
+                    },
+                    "direct_multi_peer_mode": true
+                })
+                .to_string(),
+            )
+            .expect("set trust mode");
+        bridge
+            .set_peer_connection_state_str(
+                Some(peer_a.as_str()),
+                r#"{"status":{"state":"connected"},"transport_path":"local"}"#,
+            )
+            .expect("connect peer_a");
+        bridge
+            .set_peer_connection_state_str(
+                Some(peer_b.as_str()),
+                r#"{"status":{"state":"connected"},"transport_path":"relay"}"#,
+            )
+            .expect("connect peer_b");
+
+        assert_eq!(
+            bridge.state().peer_transport_telemetry(&peer_a).0,
+            TransportPath::Local
+        );
+        assert_eq!(
+            bridge.state().peer_transport_telemetry(&peer_b).0,
+            TransportPath::Relay
+        );
+
+        // Emit explicit RpcCall, SubscribeEvents, and UnsubscribeEvents with target_peer.
+        bridge.absorb_update(UiUpdate {
+            dirty: epsilon_ui_model::DirtySections::default(),
+            patches: Vec::new(),
+            effects: vec![
+                UiEffect::RpcCall {
+                    id: 77,
+                    target_peer: Some(peer_a.clone()),
+                    method: "daemon.info".to_owned(),
+                    params: json!({}),
+                    timeout_ms: None,
+                },
+                UiEffect::SubscribeEvents {
+                    target_peer: Some(peer_b.clone()),
+                    scope: EventScope::Global,
+                    after_seq: 9,
+                },
+                UiEffect::UnsubscribeEvents {
+                    target_peer: Some(peer_b.clone()),
+                    scope: EventScope::Session(SessionId::from("sess-9")),
+                },
+            ],
+        });
+
+        let routed: Vec<RoutedOutgoingRpc> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).expect("parse routed");
+        assert_eq!(routed.len(), 3);
+        assert_eq!(routed[0].target_peer, Some(peer_a));
+        assert_eq!(routed[0].request.method, "daemon.info");
+        assert_eq!(routed[1].target_peer, Some(peer_b.clone()));
+        assert_eq!(routed[1].request.method, "events.subscribe");
+        assert_eq!(routed[2].target_peer, Some(peer_b.clone()));
+        assert_eq!(routed[2].request.method, "events.unsubscribe");
+
+        // Feed a peer-tagged ServerFrame via handle_server_frame_for_peer_str.
+        let frame_json = serde_json::to_string(&ServerFrame::event(epsilon_proto::EventEnvelope {
+            seq: 11,
+            scope: EventScope::Global,
+            event: epsilon_proto::DaemonEvent::SnapshotCatchUp {
+                scope: EventScope::Global,
+                latest_seq: 11,
+                snapshot: json!({}),
+            },
+        }))
+        .unwrap();
+        bridge
+            .handle_server_frame_for_peer_str(Some(peer_b.as_str()), &frame_json)
+            .expect("peer frame ok");
+    }
+
+    #[test]
+    fn honest_trust_mode_badge_renders_all_three_modes_with_zero_inline_style() {
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+        bridge.state_mut().diagnostics_open = true;
+
+        let cases = [
+            (
+                UiTrustMode::LocalDirectLoopback,
+                "Local UI · Direct Loopback",
+                "is-local-direct",
+                false,
+            ),
+            (
+                UiTrustMode::BlindRelayOnly {
+                    relay_label: "relay.example.com".to_owned(),
+                },
+                "Local / Self-Hosted UI · Blind Relay Only (relay.example.com)",
+                "is-blind-relay",
+                false,
+            ),
+            (
+                UiTrustMode::HostedOriginTrusted {
+                    origin: "https://app.example.com".to_owned(),
+                },
+                "Hosted UI · Origin-Trusted (https://app.example.com)",
+                "is-hosted-origin",
+                true,
+            ),
+        ];
+
+        for (mode, expected_label, expected_cls, expect_pairing_disclosure) in cases {
+            bridge
+                .set_trust_mode_str(&serde_json::to_string(&mode).unwrap())
+                .expect("set trust mode");
+            bridge.state_mut().active_modal = ActiveModal::PairMobile;
+            let html = bridge.render_html_buf().to_owned();
+            assert!(
+                html.contains(expected_label),
+                "HTML missing trust badge label '{expected_label}'"
+            );
+            assert!(
+                html.contains(expected_cls),
+                "HTML missing trust badge CSS class '{expected_cls}'"
+            );
+            assert!(
+                !html.contains("style=\""),
+                "CSP style-src 'self' violation: inline style attribute found in rendered HTML!"
+            );
+            if expect_pairing_disclosure {
+                assert!(
+                    html.contains("Origin code trust:"),
+                    "HostedOriginTrusted pairing modal MUST explicitly disclose origin code trust"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wasm_bridge_late_relay_never_downgrades_local_and_disconnect_enables_relay_fallback() {
+        use crate::noise_client::NOISE_TUNNEL_PROTOCOL_VERSION;
+        use epsilon_crypto::{
+            DEFAULT_FLIGHT1_SKEW_MS, Ed25519KeyPair, NoiseFlight1Payload, NoiseFlight2Payload,
+            NoiseIkResponder, X25519KeyPair, issue_root_node_cert,
+        };
+        use epsilon_proto::{NodeCertClaims, NodeTrustTier};
+
+        let now_ms = 70_000u64;
+        let ca = Ed25519KeyPair::from_secret_bytes(&[91u8; 32]);
+        let client_ed = Ed25519KeyPair::from_secret_bytes(&[92u8; 32]);
+        let daemon_ed = Ed25519KeyPair::from_secret_bytes(&[93u8; 32]);
+        let client_x_secret = [94u8; 32];
+        let daemon_x = X25519KeyPair::from_secret_bytes([95u8; 32]);
+        let daemon_peer = daemon_ed.peer_id();
+
+        let make_cert = |ed: &Ed25519KeyPair, id: &str| {
+            issue_root_node_cert(
+                NodeCertClaims {
+                    cert_id: id.to_owned(),
+                    peer_id: ed.peer_id(),
+                    label: id.to_owned(),
+                    trust_tier: NodeTrustTier::OwnerDevice,
+                    can_enroll_ephemeral: false,
+                    allowed_projects: Vec::new(),
+                    delegation_depth: 0,
+                    issuer_cert_id: None,
+                    issued_at_ms: 1_000,
+                    expires_at_ms: 1_000_000_000,
+                },
+                &ca,
+            )
+            .unwrap()
+        };
+        let client_cert = make_cert(&client_ed, "abi-client");
+        let daemon_cert = make_cert(&daemon_ed, "abi-daemon");
+
+        let respond = |f1_b64: &str, seed: [u8; 32], ts: u64| -> String {
+            let f1 = epsilon_crypto::decode_base64(f1_b64).unwrap();
+            let mut resp = NoiseIkResponder::new(daemon_x.clone(), &[]);
+            let recv = resp.read_message_1(&f1[1..]).unwrap();
+            let p1: NoiseFlight1Payload = serde_json::from_slice(&recv.payload).unwrap();
+            p1.verify_signature(
+                &recv.h_before_payload1,
+                &daemon_x.public_key_bytes(),
+                ts,
+                DEFAULT_FLIGHT1_SKEW_MS,
+            )
+            .unwrap();
+            let (f2_raw, _, _) = resp
+                .write_message_2_with(seed, |h2| {
+                    let p2 = NoiseFlight2Payload::sign(
+                        daemon_cert.clone(),
+                        &daemon_ed,
+                        h2,
+                        &recv.remote_static_pub,
+                        ts,
+                        NOISE_TUNNEL_PROTOCOL_VERSION,
+                        Some("0.1.0-test".to_owned()),
+                    );
+                    serde_json::to_vec(&p2)
+                        .map_err(|e| epsilon_crypto::CryptoError::InvalidEntry(e.to_string()))
+                })
+                .unwrap();
+            let mut wire = vec![0x01u8];
+            wire.extend_from_slice(&f2_raw);
+            epsilon_crypto::encode_base64(&wire)
+        };
+
+        let hex32 = |b: &[u8; 32]| -> String {
+            let mut s = String::with_capacity(64);
+            for byte in b {
+                use std::fmt::Write as _;
+                let _ = write!(&mut s, "{byte:02x}");
+            }
+            s
+        };
+
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+        bridge
+            .set_trust_mode_str(
+                &serde_json::to_string(&json!({
+                    "trust_mode": UiTrustMode::HostedOriginTrusted {
+                        origin: "https://coord.test".to_owned(),
+                    },
+                    "direct_multi_peer_mode": true,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        let begin_req = |route: &str, ts: u64| {
+            serde_json::to_string(&json!({
+                "peer_id": daemon_peer.as_str(),
+                "client_static_secret_hex": hex32(&client_x_secret),
+                "client_ed25519_secret_hex": hex32(&[92u8; 32]),
+                "client_cert": client_cert,
+                "root_ca_pubkey_hex": ca.public_key_hex(),
+                "daemon_static_pub_hex": daemon_x.public_key_hex(),
+                "relay_slot_id": "0123456789abcdef0123456789abcdef",
+                "route": route,
+                "now_ms": ts,
+                "client_version": "web-test"
+            }))
+            .unwrap()
+        };
+
+        // Concurrent LoopbackWs + RelayWss: LoopbackWs wins first, late RelayWss finishes second.
+        bridge.push_ephemeral_seed(&[101u8; 32]).unwrap();
+        let b_lb: serde_json::Value = serde_json::from_str(
+            bridge
+                .noise_begin_handshake_str(&begin_req("loopback_ws", now_ms))
+                .unwrap(),
+        )
+        .unwrap();
+        bridge.push_ephemeral_seed(&[102u8; 32]).unwrap();
+        let b_relay: serde_json::Value = serde_json::from_str(
+            bridge
+                .noise_begin_handshake_str(&begin_req("relay_wss", now_ms + 1))
+                .unwrap(),
+        )
+        .unwrap();
+
+        let f2_lb = respond(
+            b_lb["flight1_b64"].as_str().unwrap(),
+            [103u8; 32],
+            now_ms + 2,
+        );
+        let f2_relay = respond(
+            b_relay["flight1_b64"].as_str().unwrap(),
+            [104u8; 32],
+            now_ms + 3,
+        );
+
+        let fin_lb_json = bridge
+            .noise_finish_handshake_str(
+                &serde_json::to_string(&json!({
+                    "peer_id": daemon_peer.as_str(),
+                    "flight2_b64": f2_lb,
+                    "now_ms": now_ms + 4,
+                    "route": "loopback_ws"
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+            .to_owned();
+        let fin_lb: serde_json::Value = serde_json::from_str(&fin_lb_json).unwrap();
+        assert_eq!(fin_lb["transport_path"], "local");
+        assert_eq!(
+            bridge.state().connected_direct_peers.get(&daemon_peer),
+            Some(&TransportPath::Local)
+        );
+
+        let fin_late_relay_json = bridge
+            .noise_finish_handshake_str(
+                &serde_json::to_string(&json!({
+                    "peer_id": daemon_peer.as_str(),
+                    "flight2_b64": f2_relay,
+                    "now_ms": now_ms + 5,
+                    "route": "relay_wss"
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+            .to_owned();
+        let fin_late_relay: serde_json::Value = serde_json::from_str(&fin_late_relay_json).unwrap();
+        assert_eq!(fin_late_relay["relay_stream_can_close"], true);
+        assert_eq!(fin_late_relay["transport_path"], "local");
+        assert_eq!(
+            bridge.state().connected_direct_peers.get(&daemon_peer),
+            Some(&TransportPath::Local),
+            "UiModel connected_direct_peers MUST stay Local when late RelayWss finishes"
+        );
+
+        // Now drop Local via set_peer_connection_state_str(Reconnecting) and verify fallback RelayWss succeeds!
+        bridge
+            .set_peer_connection_state_str(
+                Some(daemon_peer.as_str()),
+                r#"{"status":{"state":"reconnecting","attempt":1},"transport_path":"local"}"#,
+            )
+            .unwrap();
+        bridge.push_ephemeral_seed(&[105u8; 32]).unwrap();
+        let b_fallback: serde_json::Value = serde_json::from_str(
+            bridge
+                .noise_begin_handshake_str(&begin_req("relay_wss", now_ms + 10))
+                .unwrap(),
+        )
+        .unwrap();
+        let f2_fallback = respond(
+            b_fallback["flight1_b64"].as_str().unwrap(),
+            [106u8; 32],
+            now_ms + 11,
+        );
+        let fin_fallback_json = bridge
+            .noise_finish_handshake_str(
+                &serde_json::to_string(&json!({
+                    "peer_id": daemon_peer.as_str(),
+                    "flight2_b64": f2_fallback,
+                    "now_ms": now_ms + 12,
+                    "route": "relay_wss"
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+            .to_owned();
+        let fin_fallback: serde_json::Value = serde_json::from_str(&fin_fallback_json).unwrap();
+        assert_eq!(fin_fallback["relay_stream_can_close"], false);
+        assert_eq!(fin_fallback["transport_path"], "relay");
+        assert_eq!(
+            bridge.state().connected_direct_peers.get(&daemon_peer),
+            Some(&TransportPath::Relay)
+        );
     }
 }
