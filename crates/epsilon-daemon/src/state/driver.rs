@@ -25,8 +25,8 @@ use super::rpc_session::{
 };
 use super::rpc_swarm::WakeupGuard;
 use super::{
-    DaemonState, MAX_TRANSIENT_TURN_RETRIES, PendingSessionWork, SessionRecord, SettledTurnOutcome,
-    TurnWaitOutcome, clone_core_error,
+    DEFAULT_COMPACT_KEEP_RECENT, DaemonState, MAX_TRANSIENT_TURN_RETRIES, PendingSessionWork,
+    SessionRecord, SettledTurnOutcome, TurnWaitOutcome, clone_core_error,
 };
 
 /// Panic-safe RAII guard ensuring every `run_session_driver` exit path (normal return,
@@ -90,6 +90,7 @@ impl Drop for PanicCleanupGuard {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if !self.released_running {
+                    dispatch.pending_turn = false;
                     dispatch.in_turn = false;
                     dispatch.in_compact = false;
                     dispatch.running = false;
@@ -131,6 +132,7 @@ impl Drop for SessionDriverGuard {
                     .dispatch
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                dispatch.pending_turn = false;
                 dispatch.in_turn = false;
                 dispatch.in_compact = false;
                 dispatch.pending_cancel_reason = None;
@@ -288,6 +290,7 @@ impl Drop for SessionDriverGuard {
                     .dispatch
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                dispatch.pending_turn = false;
                 dispatch.in_turn = false;
                 dispatch.in_compact = false;
                 dispatch.running = false;
@@ -417,27 +420,33 @@ impl DaemonState {
                         from,
                         delegated_by,
                         done_tx,
+                        idempotency_key,
                     } => {
                         if !draining
                             && dispatch.in_turn
                             && expected_epoch.is_none()
                             && from.is_none()
                             && delegated_by.is_none()
+                            && idempotency_key.is_none()
                         {
                             record.control().enqueue_steer_with_key(text, prompt_id);
                             if let Some(tx) = done_tx {
                                 dispatch.control_waiters.push(tx);
                             }
                         } else {
-                            dispatch.inbox.push_front(PendingSessionWork::Prompt {
-                                text,
-                                mode: PromptMode::Steer,
-                                prompt_id,
-                                expected_epoch,
-                                from,
-                                delegated_by,
-                                done_tx,
-                            });
+                            insert_queued_steer(
+                                &mut dispatch.inbox,
+                                PendingSessionWork::Prompt {
+                                    text,
+                                    mode: PromptMode::Steer,
+                                    prompt_id,
+                                    expected_epoch,
+                                    from,
+                                    delegated_by,
+                                    done_tx,
+                                    idempotency_key,
+                                },
+                            );
                         }
                     }
                     PendingSessionWork::Prompt {
@@ -448,10 +457,11 @@ impl DaemonState {
                         from,
                         delegated_by,
                         done_tx,
+                        idempotency_key,
                     } => {
                         // Queue non-urgent prompts (`Normal` / `FollowUp`) onto `dispatch.inbox` so
                         // they execute right after the active turn settles to `Idle` AND `done_tx`
-                        // receives the real `TurnRunSummary`!
+                        // receives the real `TurnWaitOutcome`!
                         dispatch.inbox.push_back(PendingSessionWork::Prompt {
                             text,
                             mode,
@@ -460,22 +470,34 @@ impl DaemonState {
                             from,
                             delegated_by,
                             done_tx,
+                            idempotency_key,
                         });
                     }
-                    PendingSessionWork::Notice { notice, done_tx } => {
-                        if !draining && urgent && dispatch.in_turn {
+                    PendingSessionWork::Notice {
+                        notice,
+                        done_tx,
+                        idempotency_key,
+                    } => {
+                        if !draining && urgent && dispatch.in_turn && idempotency_key.is_none() {
                             record.control().enqueue_system_notice(notice, true);
                             if let Some(tx) = done_tx {
                                 dispatch.control_waiters.push(tx);
                             }
                         } else if urgent {
-                            dispatch
-                                .inbox
-                                .push_front(PendingSessionWork::Notice { notice, done_tx });
+                            insert_queued_urgent(
+                                &mut dispatch.inbox,
+                                PendingSessionWork::Notice {
+                                    notice,
+                                    done_tx,
+                                    idempotency_key,
+                                },
+                            );
                         } else {
-                            dispatch
-                                .inbox
-                                .push_back(PendingSessionWork::Notice { notice, done_tx });
+                            dispatch.inbox.push_back(PendingSessionWork::Notice {
+                                notice,
+                                done_tx,
+                                idempotency_key,
+                            });
                         }
                     }
                     PendingSessionWork::SwarmMention {
@@ -483,8 +505,9 @@ impl DaemonState {
                         from,
                         board_seq,
                         unread_messages,
+                        idempotency_key,
                     } => {
-                        if !draining && urgent && dispatch.in_turn {
+                        if !draining && urgent && dispatch.in_turn && idempotency_key.is_none() {
                             let notice = build_swarm_mention_notice(
                                 &swarm_id,
                                 &from,
@@ -494,25 +517,34 @@ impl DaemonState {
                             );
                             record.control().enqueue_system_notice(notice, true);
                         } else if urgent {
-                            dispatch.inbox.push_front(PendingSessionWork::SwarmMention {
-                                swarm_id,
-                                from,
-                                board_seq,
-                                unread_messages,
-                            });
+                            insert_queued_urgent(
+                                &mut dispatch.inbox,
+                                PendingSessionWork::SwarmMention {
+                                    swarm_id,
+                                    from,
+                                    board_seq,
+                                    unread_messages,
+                                    idempotency_key,
+                                },
+                            );
                         } else {
                             dispatch.inbox.push_back(PendingSessionWork::SwarmMention {
                                 swarm_id,
                                 from,
                                 board_seq,
                                 unread_messages,
+                                idempotency_key,
                             });
                         }
                     }
-                    PendingSessionWork::TaskCompleted(task) => {
-                        dispatch
-                            .inbox
-                            .push_back(PendingSessionWork::TaskCompleted(task));
+                    PendingSessionWork::TaskCompleted {
+                        task,
+                        idempotency_key,
+                    } => {
+                        dispatch.inbox.push_back(PendingSessionWork::TaskCompleted {
+                            task,
+                            idempotency_key,
+                        });
                     }
                     PendingSessionWork::TaskCompletedBatch(tasks) => {
                         dispatch
@@ -538,20 +570,12 @@ impl DaemonState {
             } else if dispatch.terminating || draining {
                 // Hold work cleanly in `dispatch.inbox` without starting new LLM turns while
                 // `rpc_swarm_kill` is stopping the worker OR while daemon drain mode is active.
-                if urgent {
-                    dispatch.inbox.push_front(work);
-                } else {
-                    dispatch.inbox.push_back(work);
-                }
+                enqueue_work_into_inbox(&mut dispatch.inbox, work, urgent);
                 drop(wakeup_guard);
                 return false;
             } else {
                 dispatch.begin_driver();
-                if urgent {
-                    dispatch.inbox.push_front(work);
-                } else {
-                    dispatch.inbox.push_back(work);
-                }
+                enqueue_work_into_inbox(&mut dispatch.inbox, work, urgent);
                 drop(wakeup_guard);
                 true
             }
@@ -561,6 +585,90 @@ impl DaemonState {
             self.spawn_session_driver(record);
         }
         false
+    }
+
+    /// Atomically enqueue an ordered batch of revived work items from `drain_revive.json`
+    /// (`QUEUE-06`), preserving exact relative order and handing off any [`WakeupGuard`]
+    /// under `record.dispatch` without racing a newly spawned driver.
+    pub(super) fn enqueue_revived_work_batch_with_wakeup(
+        self: &Arc<Self>,
+        record: Arc<SessionRecord>,
+        mut items: Vec<(PendingSessionWork, bool)>,
+        mut wakeup_guard: Option<WakeupGuard>,
+    ) -> bool {
+        if items.is_empty() {
+            drop(wakeup_guard);
+            return false;
+        }
+        for (work, _) in &mut items {
+            if let PendingSessionWork::Prompt {
+                ref mut text,
+                mode: PromptMode::Steer,
+                ..
+            } = *work
+            {
+                let suspended =
+                    self.suspend_barriers_for_steer(&record.session_id, self.clock.now_ms());
+                if !suspended.is_empty() {
+                    let mut notice = String::from(
+                        "\n[System Notice: Suspended armed one-shot barrier(s) due to urgent steer — explicitly call wait.resume or wait.cancel:\n",
+                    );
+                    for (sub_id, remaining) in suspended {
+                        notice.push_str(&format!(
+                            "- barrier '{sub_id}' remaining branches: [{}]\n",
+                            remaining.join(", ")
+                        ));
+                    }
+                    notice.push(']');
+                    text.push_str(&notice);
+                }
+            }
+        }
+
+        let draining = self.is_draining();
+        let (should_spawn, fallback_items) = {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if dispatch.killed || self.is_session_killed(&record.session_id) {
+                dispatch.killed = true;
+                drop(wakeup_guard);
+                let msg = format!(
+                    "session '{}' is killed and cannot run new turns",
+                    record.session_id
+                );
+                for (work, _) in items {
+                    fail_pending_work(work, CoreError::InvalidState(msg.clone()));
+                }
+                return false;
+            }
+            if !dispatch.running && !dispatch.terminating && !draining {
+                dispatch.begin_driver();
+                for (work, _) in items {
+                    dispatch.inbox.push_back(work);
+                }
+                drop(wakeup_guard.take());
+                (true, Vec::new())
+            } else {
+                (false, items)
+            }
+        };
+
+        if should_spawn {
+            self.spawn_session_driver(record);
+            return true;
+        }
+        for (work, urgent) in fallback_items {
+            self.enqueue_session_work_with_wakeup(
+                Arc::clone(&record),
+                work,
+                urgent,
+                wakeup_guard.take(),
+            );
+        }
+        drop(wakeup_guard);
+        true
     }
 
     pub(crate) fn enqueue_session_work_pub(
@@ -604,7 +712,7 @@ impl DaemonState {
                     driver_guard.mark_loop_exited();
                     break;
                 }
-                match dispatch.inbox.pop_front() {
+                let next_work = match dispatch.inbox.pop_front() {
                     Some(item) => coalesce_next_work(item, &mut dispatch.inbox),
                     None => {
                         let ctrl = record.control();
@@ -620,20 +728,65 @@ impl DaemonState {
                             break;
                         }
                     }
-                }
+                };
+                dispatch.pending_turn = !matches!(
+                    next_work,
+                    PendingSessionWork::ConsumeCancel | PendingSessionWork::Compact { .. }
+                );
+                next_work
             };
 
             let mut agent = record.agent.lock().await;
             agent.set_token_budget_hook(self.make_session_budget_hook(&record));
 
-            {
+            enum PreTurnDecision {
+                Proceed,
+                BreakKilled,
+                BreakPaused,
+                InterceptedCancel {
+                    reason: Option<String>,
+                    waiters: Vec<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
+                },
+            }
+
+            let pre_turn = {
                 let mut dispatch = record
                     .dispatch
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                dispatch.pending_turn = false;
                 if dispatch.killed {
                     dispatch.running = false;
                     driver_guard.mark_loop_exited();
+                    PreTurnDecision::BreakKilled
+                } else if dispatch.terminating || self.is_draining() {
+                    dispatch.running = false;
+                    driver_guard.mark_loop_exited();
+                    PreTurnDecision::BreakPaused
+                } else {
+                    let ctrl = record.control();
+                    if ctrl.is_cancel_requested()
+                        && !ctrl.is_drain_interrupt_requested()
+                        && !matches!(
+                            next_work,
+                            PendingSessionWork::ConsumeCancel | PendingSessionWork::Compact { .. }
+                        )
+                    {
+                        let reason = dispatch.pending_cancel_reason.take();
+                        let waiters = std::mem::take(&mut dispatch.control_waiters);
+                        PreTurnDecision::InterceptedCancel { reason, waiters }
+                    } else {
+                        if !matches!(next_work, PendingSessionWork::Compact { .. }) {
+                            dispatch.in_turn = true;
+                        }
+                        PreTurnDecision::Proceed
+                    }
+                }
+            };
+
+            match pre_turn {
+                PreTurnDecision::Proceed => {}
+                PreTurnDecision::BreakKilled => {
                     fail_pending_work(
                         next_work,
                         CoreError::InvalidState(format!(
@@ -643,14 +796,68 @@ impl DaemonState {
                     );
                     break;
                 }
-                if dispatch.terminating || self.is_draining() {
+                PreTurnDecision::BreakPaused => {
+                    let mut dispatch = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     dispatch.inbox.push_front(next_work);
-                    dispatch.running = false;
-                    driver_guard.mark_loop_exited();
                     break;
                 }
-                if !matches!(next_work, PendingSessionWork::Compact { .. }) {
-                    dispatch.in_turn = true;
+                PreTurnDecision::InterceptedCancel { reason, waiters } => {
+                    // Window B (`QUEUE-02`): explicit cancel arrived after popping `next_work`
+                    // from `dispatch.inbox` and before entering the turn. Consume cancel BEFORE
+                    // appending `UserMessage` or invoking the model so the cancelled prompt never
+                    // executes and JSONL never records `Cancelled` before `UserMessage`.
+                    let _ = agent.cancel(reason).await;
+                    self.flush_session_events(&record).await;
+                    let cancelled_outcome = TurnWaitOutcome {
+                        summary: TurnRunSummary {
+                            cancelled: true,
+                            final_state: agent.state(),
+                            ..TurnRunSummary::default()
+                        },
+                        end_entry_id: None,
+                        reply: String::new(),
+                    };
+                    let done_tx = match next_work {
+                        PendingSessionWork::Prompt { done_tx, .. }
+                        | PendingSessionWork::Notice { done_tx, .. } => done_tx,
+                        _ => None,
+                    };
+                    resolve_turn_waiters(waiters, done_tx, Ok(cancelled_outcome), None);
+                    drop(agent);
+                    let (dropped_followups, exiting) = {
+                        let mut dispatch = record
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let dropped = if !self.is_draining() {
+                            record.control().clear_pending_follow_ups();
+                            pop_leading_follow_up_waiters(&mut dispatch.inbox)
+                        } else {
+                            Vec::new()
+                        };
+                        let ctrl = record.control();
+                        let has_more_work = !dispatch.inbox.is_empty()
+                            || ctrl.has_pending_steer()
+                            || ctrl.has_pending_follow_up()
+                            || ctrl.is_cancel_requested();
+                        let exiting = dispatch.terminating
+                            || dispatch.killed
+                            || self.is_draining()
+                            || !has_more_work;
+                        if exiting {
+                            dispatch.running = false;
+                            driver_guard.mark_loop_exited();
+                        }
+                        (dropped, exiting)
+                    };
+                    resolve_dropped_follow_ups(dropped_followups, true);
+                    if exiting {
+                        break;
+                    }
+                    continue;
                 }
             }
 
@@ -660,22 +867,57 @@ impl DaemonState {
                 focus,
             } = next_work
             {
-                if let Err(err) = self
-                    .append_lossless_compaction(
+                struct InCompactGuard<'a>(&'a SessionRecord);
+                impl Drop for InCompactGuard<'_> {
+                    fn drop(&mut self) {
+                        let mut dispatch = self
+                            .0
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        dispatch.in_compact = false;
+                    }
+                }
+
+                let _in_compact_guard = {
+                    let mut dispatch = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    dispatch.in_compact = true;
+                    InCompactGuard(&record)
+                };
+
+                // Mirror the idle `session.compact` semantics (`COMPACT-03`): when neither
+                // `summary` nor `keep_recent` was specified, run model-backed `agent.compact`
+                // rather than silently substituting `keep_recent = DEFAULT_COMPACT_KEEP_RECENT`.
+                let compact_res: CoreResult<()> = if summary.is_none() && keep_recent.is_none() {
+                    match agent.compact(focus.as_deref()).await {
+                        Ok(_) => {
+                            self.flush_session_events(&record).await;
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    self.append_lossless_compaction(
                         &record,
                         &mut agent,
                         summary.as_deref(),
-                        keep_recent,
+                        keep_recent.unwrap_or(DEFAULT_COMPACT_KEEP_RECENT),
                         focus.as_deref(),
                         false,
                     )
                     .await
-                {
+                    .map(|_| ())
+                };
+                if let Err(err) = compact_res {
                     warn!(
                         "deferred compaction failed for session '{}': {err}",
                         record.session_id
                     );
                 }
+                drop(_in_compact_guard);
                 drop(agent);
                 let exiting = {
                     let mut dispatch = record
@@ -768,8 +1010,8 @@ impl DaemonState {
                 .resolve_turn_causal_provenance(&next_work, record.swarm_id.as_ref())
                 .await;
             let turn_started_ms = self.clock.now_ms();
-            let preflight = if was_consume_cancel {
-                Ok(())
+            let (preflight, preflight_epoch_failed) = if was_consume_cancel {
+                (Ok(()), false)
             } else {
                 // Re-verify monotonic CoS epoch fence against THIS session's OWN `CosInstanceStore`
                 // AFTER acquiring `record.agent` and BEFORE executing the prompt so a concurrent
@@ -823,8 +1065,11 @@ impl DaemonState {
                     }
                 };
                 match cos_preflight {
-                    Ok(()) => self.check_session_project_budget(&record).await.map(|_| ()),
-                    Err(err) => Err(err),
+                    Ok(()) => (
+                        self.check_session_project_budget(&record).await.map(|_| ()),
+                        false,
+                    ),
+                    Err(err) => (Err(err), true),
                 }
             };
 
@@ -866,6 +1111,30 @@ impl DaemonState {
                     driver_guard.set_active_done_tx(done_tx);
                     Err(preflight_err)
                 }
+                Ok(())
+                    if !was_consume_cancel
+                        && record.control().is_cancel_requested()
+                        && !record.control().is_drain_interrupt_requested() =>
+                {
+                    let done_tx = match next_work {
+                        PendingSessionWork::Prompt { done_tx, .. }
+                        | PendingSessionWork::Notice { done_tx, .. } => done_tx,
+                        _ => None,
+                    };
+                    driver_guard.set_active_done_tx(done_tx);
+                    let reason = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pending_cancel_reason
+                        .take();
+                    let _ = agent.cancel(reason).await;
+                    Ok(TurnRunSummary {
+                        cancelled: true,
+                        final_state: agent.state(),
+                        ..TurnRunSummary::default()
+                    })
+                }
                 Ok(()) => match next_work {
                     PendingSessionWork::Prompt {
                         text,
@@ -875,6 +1144,7 @@ impl DaemonState {
                         from,
                         delegated_by,
                         done_tx,
+                        idempotency_key,
                     } => {
                         driver_guard.set_active_done_tx(done_tx);
                         let _delegation_guard = if record.cos_id.is_some() {
@@ -902,34 +1172,66 @@ impl DaemonState {
                             None
                         };
                         let mut summary = TurnRunSummary::default();
-                        let initial = agent
-                            .submit_prompt_with_provenance_into(
-                                text,
-                                mode,
-                                prompt_id,
-                                from,
-                                delegated_by,
-                                &mut summary,
-                            )
-                            .await;
+                        let initial = match idempotency_key {
+                            Some(key) => {
+                                match agent.append_idempotent_user_message(text, mode, &key).await {
+                                    Ok(Some(_)) => agent.run_pending_into(&mut summary).await,
+                                    Ok(None) => {
+                                        summary.final_state = agent.state();
+                                        Ok(())
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                            None => {
+                                agent
+                                    .submit_prompt_with_provenance_into(
+                                        text,
+                                        mode,
+                                        prompt_id,
+                                        from,
+                                        delegated_by,
+                                        &mut summary,
+                                    )
+                                    .await
+                            }
+                        };
                         let (res, aborted_by_drain) = self
                             .finish_or_retry_transient_turn(&record, &mut agent, summary, initial)
                             .await;
                         retry_aborted_by_drain |= aborted_by_drain;
                         res
                     }
-                    PendingSessionWork::Notice { notice, done_tx } => {
+                    PendingSessionWork::Notice {
+                        notice,
+                        done_tx,
+                        idempotency_key,
+                    } => {
                         driver_guard.set_active_done_tx(done_tx);
-                        match agent
-                            .deliver_system_notice(
-                                notice.kind,
-                                notice.source,
-                                notice.body,
-                                notice.metadata,
-                            )
-                            .await
-                        {
-                            Ok(_) => {
+                        let append_res = match idempotency_key {
+                            Some(key) => {
+                                agent
+                                    .append_idempotent_system_notice(
+                                        notice.kind,
+                                        notice.source,
+                                        notice.body,
+                                        notice.metadata,
+                                        &key,
+                                    )
+                                    .await
+                            }
+                            None => agent
+                                .deliver_system_notice(
+                                    notice.kind,
+                                    notice.source,
+                                    notice.body,
+                                    notice.metadata,
+                                )
+                                .await
+                                .map(Some),
+                        };
+                        match append_res {
+                            Ok(Some(_)) => {
                                 let mut summary = TurnRunSummary::default();
                                 let initial = agent.run_pending_into(&mut summary).await;
                                 let (res, aborted_by_drain) = self
@@ -940,6 +1242,10 @@ impl DaemonState {
                                 retry_aborted_by_drain |= aborted_by_drain;
                                 res
                             }
+                            Ok(None) => Ok(TurnRunSummary {
+                                final_state: agent.state(),
+                                ..TurnRunSummary::default()
+                            }),
                             Err(err) => Err(err),
                         }
                     }
@@ -948,6 +1254,7 @@ impl DaemonState {
                         from,
                         board_seq,
                         unread_messages,
+                        idempotency_key,
                     } => {
                         let notice = build_swarm_mention_notice(
                             &swarm_id,
@@ -956,16 +1263,30 @@ impl DaemonState {
                             &unread_messages,
                             unread_messages.len().max(1),
                         );
-                        match agent
-                            .deliver_system_notice(
-                                notice.kind,
-                                notice.source,
-                                notice.body,
-                                notice.metadata,
-                            )
-                            .await
-                        {
-                            Ok(_) => {
+                        let append_res = match idempotency_key {
+                            Some(key) => {
+                                agent
+                                    .append_idempotent_system_notice(
+                                        notice.kind,
+                                        notice.source,
+                                        notice.body,
+                                        notice.metadata,
+                                        &key,
+                                    )
+                                    .await
+                            }
+                            None => agent
+                                .deliver_system_notice(
+                                    notice.kind,
+                                    notice.source,
+                                    notice.body,
+                                    notice.metadata,
+                                )
+                                .await
+                                .map(Some),
+                        };
+                        match append_res {
+                            Ok(Some(_)) => {
                                 let mut summary = TurnRunSummary::default();
                                 let initial = agent.run_pending_into(&mut summary).await;
                                 let (res, aborted_by_drain) = self
@@ -976,12 +1297,23 @@ impl DaemonState {
                                 retry_aborted_by_drain |= aborted_by_drain;
                                 res
                             }
+                            Ok(None) => Ok(TurnRunSummary {
+                                final_state: agent.state(),
+                                ..TurnRunSummary::default()
+                            }),
                             Err(err) => Err(err),
                         }
                     }
-                    PendingSessionWork::TaskCompleted(task) => {
-                        match agent.deliver_task_completed(&task).await {
-                            Ok(_) => {
+                    PendingSessionWork::TaskCompleted {
+                        task,
+                        idempotency_key,
+                    } => {
+                        let append_res = match idempotency_key {
+                            Some(key) => agent.deliver_idempotent_task_completed(&task, &key).await,
+                            None => agent.deliver_task_completed(&task).await.map(Some),
+                        };
+                        match append_res {
+                            Ok(Some(_)) => {
                                 let mut summary = TurnRunSummary::default();
                                 let initial = agent.run_pending_into(&mut summary).await;
                                 let (res, aborted_by_drain) = self
@@ -992,6 +1324,10 @@ impl DaemonState {
                                 retry_aborted_by_drain |= aborted_by_drain;
                                 res
                             }
+                            Ok(None) => Ok(TurnRunSummary {
+                                final_state: agent.state(),
+                                ..TurnRunSummary::default()
+                            }),
                             Err(err) => Err(err),
                         }
                     }
@@ -1087,6 +1423,22 @@ impl DaemonState {
             // Per-turn token usage is persisted immediately inside `AgentLoop` via the attached
             // `TokenBudgetHook` (`CAP-01`, `CAP-03`, `[D62]`) before returning to this loop.
 
+            // Track whether the prerequisite turn completed cleanly (`QUEUE-03`, `[D14]`):
+            // follow-up turns run ONLY after clean completion, never after model errors or
+            // explicit user cancellation (while preserving queued follow-ups on graceful drain
+            // so `drain_revive.json` retains them for `QUEUE-06`).
+            // A stale `expected_epoch` preflight rejection never executed a turn; let any
+            // subsequent queued prompts evaluate their own `expected_epoch` fence independently.
+            let mut prerequisite_outcome = if preflight_epoch_failed {
+                PrerequisiteOutcome::Clean
+            } else {
+                classify_prerequisite_outcome(
+                    &primary_result,
+                    retry_aborted_by_drain || consume_cancel_was_drain,
+                    self.is_draining(),
+                )
+            };
+
             // Attribute caller A's own reply and end_entry_id (plus any in-loop steer/notice
             // drained inside `agent_loop.rs` after A completed) IMMEDIATELY BEFORE entering the
             // control drain loop so neither overlapping steers/follow-ups nor late cancels can
@@ -1121,8 +1473,13 @@ impl DaemonState {
                         .take();
                     if is_drain_cancel {
                         agent.cancel_for_drain_without_entry().await;
+                        prerequisite_outcome = PrerequisiteOutcome::DrainInterrupted;
                     } else {
                         let _ = agent.cancel(reason).await;
+                        if !self.is_draining() {
+                            prerequisite_outcome = PrerequisiteOutcome::UserCancelled;
+                            ctrl.clear_pending_follow_ups();
+                        }
                     }
                     let final_state = agent.state();
                     // Never clobber an already cleanly completed turn (`model_turns > 0 && !cancelled`)
@@ -1149,11 +1506,23 @@ impl DaemonState {
                     }
                     continue;
                 }
-                if ctrl.has_pending_steer() || ctrl.has_pending_follow_up() {
+                if matches!(
+                    prerequisite_outcome,
+                    PrerequisiteOutcome::Failed | PrerequisiteOutcome::UserCancelled
+                ) && !self.is_draining()
+                {
+                    ctrl.clear_pending_follow_ups();
+                }
+                let allow_follow_up = prerequisite_outcome == PrerequisiteOutcome::Clean;
+                if ctrl.has_pending_steer() || (allow_follow_up && ctrl.has_pending_follow_up()) {
                     if let Err(budget_err) = self.check_session_project_budget(&record).await {
                         budget_blocked_control = true;
                         control_turn_error = Some((budget_err.to_string(), false));
                         control_outcome = Some(Err(budget_err));
+                        if !self.is_draining() {
+                            prerequisite_outcome = PrerequisiteOutcome::Failed;
+                            ctrl.clear_pending_follow_ups();
+                        }
                         let mut dispatch = record
                             .dispatch
                             .lock()
@@ -1173,6 +1542,11 @@ impl DaemonState {
                             extra_initial,
                         )
                         .await;
+                    prerequisite_outcome = classify_prerequisite_outcome(
+                        &extra_res,
+                        extra_aborted_by_drain,
+                        self.is_draining(),
+                    );
                     match extra_res {
                         Ok(extra) => {
                             let ctrl_out = build_latest_turn_wait_outcome(
@@ -1198,6 +1572,9 @@ impl DaemonState {
                         Err(err) => {
                             control_turn_error = Some((err.to_string(), extra_aborted_by_drain));
                             control_outcome = Some(Err(err));
+                            if !extra_aborted_by_drain && !self.is_draining() {
+                                ctrl.clear_pending_follow_ups();
+                            }
                             let mut dispatch = record
                                 .dispatch
                                 .lock()
@@ -1217,9 +1594,17 @@ impl DaemonState {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let ctrl_again = record.control();
+                if matches!(
+                    prerequisite_outcome,
+                    PrerequisiteOutcome::Failed | PrerequisiteOutcome::UserCancelled
+                ) && !self.is_draining()
+                {
+                    ctrl_again.clear_pending_follow_ups();
+                }
+                let allow_follow_up_again = prerequisite_outcome == PrerequisiteOutcome::Clean;
                 if ctrl_again.is_cancel_requested()
                     || ctrl_again.has_pending_steer()
-                    || ctrl_again.has_pending_follow_up()
+                    || (allow_follow_up_again && ctrl_again.has_pending_follow_up())
                 {
                     continue;
                 }
@@ -1527,13 +1912,26 @@ impl DaemonState {
                 }
             }
 
-            let (control_waiters, exiting) = {
+            let (control_waiters, dropped_followups, dropped_due_to_cancel, exiting) = {
                 let mut dispatch = record
                     .dispatch
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let waiters = std::mem::take(&mut dispatch.control_waiters);
                 let ctrl = record.control();
+                let (dropped_followups, dropped_due_to_cancel) = if !self.is_draining()
+                    && matches!(
+                        prerequisite_outcome,
+                        PrerequisiteOutcome::Failed | PrerequisiteOutcome::UserCancelled
+                    ) {
+                    ctrl.clear_pending_follow_ups();
+                    (
+                        pop_leading_follow_up_waiters(&mut dispatch.inbox),
+                        prerequisite_outcome == PrerequisiteOutcome::UserCancelled,
+                    )
+                } else {
+                    (Vec::new(), false)
+                };
                 let has_more_work = !dispatch.inbox.is_empty()
                     || (!budget_blocked_control
                         && (ctrl.has_pending_steer() || ctrl.has_pending_follow_up()))
@@ -1544,8 +1942,9 @@ impl DaemonState {
                     dispatch.running = false;
                     driver_guard.mark_loop_exited();
                 }
-                (waiters, exiting)
+                (waiters, dropped_followups, dropped_due_to_cancel, exiting)
             };
+            resolve_dropped_follow_ups(dropped_followups, dropped_due_to_cancel);
             let done_tx = driver_guard.take_active_done_tx();
             if exiting {
                 final_had_turn_error = had_turn_error;
@@ -2727,23 +3126,31 @@ pub(super) fn coalesce_next_work(
     inbox: &mut VecDeque<PendingSessionWork>,
 ) -> PendingSessionWork {
     match first {
-        PendingSessionWork::TaskCompleted(first_task) => {
+        PendingSessionWork::TaskCompleted {
+            task: first_task,
+            idempotency_key: None,
+        } => {
             let mut batch = vec![first_task];
             while matches!(
                 inbox.front(),
                 Some(
-                    PendingSessionWork::TaskCompleted(_)
-                        | PendingSessionWork::TaskCompletedBatch(_)
+                    PendingSessionWork::TaskCompleted {
+                        idempotency_key: None,
+                        ..
+                    } | PendingSessionWork::TaskCompletedBatch(_)
                 )
             ) {
                 match inbox.pop_front() {
-                    Some(PendingSessionWork::TaskCompleted(task)) => batch.push(task),
+                    Some(PendingSessionWork::TaskCompleted { task, .. }) => batch.push(task),
                     Some(PendingSessionWork::TaskCompletedBatch(tasks)) => batch.extend(tasks),
                     _ => break,
                 }
             }
             if batch.len() == 1 {
-                PendingSessionWork::TaskCompleted(batch.pop().expect("single task"))
+                PendingSessionWork::TaskCompleted {
+                    task: batch.pop().expect("single task"),
+                    idempotency_key: None,
+                }
             } else {
                 PendingSessionWork::TaskCompletedBatch(batch)
             }
@@ -2752,18 +3159,23 @@ pub(super) fn coalesce_next_work(
             while matches!(
                 inbox.front(),
                 Some(
-                    PendingSessionWork::TaskCompleted(_)
-                        | PendingSessionWork::TaskCompletedBatch(_)
+                    PendingSessionWork::TaskCompleted {
+                        idempotency_key: None,
+                        ..
+                    } | PendingSessionWork::TaskCompletedBatch(_)
                 )
             ) {
                 match inbox.pop_front() {
-                    Some(PendingSessionWork::TaskCompleted(task)) => batch.push(task),
+                    Some(PendingSessionWork::TaskCompleted { task, .. }) => batch.push(task),
                     Some(PendingSessionWork::TaskCompletedBatch(tasks)) => batch.extend(tasks),
                     _ => break,
                 }
             }
             if batch.len() == 1 {
-                PendingSessionWork::TaskCompleted(batch.pop().expect("single task"))
+                PendingSessionWork::TaskCompleted {
+                    task: batch.pop().expect("single task"),
+                    idempotency_key: None,
+                }
             } else {
                 PendingSessionWork::TaskCompletedBatch(batch)
             }
@@ -2773,6 +3185,7 @@ pub(super) fn coalesce_next_work(
             mut from,
             mut board_seq,
             unread_messages,
+            idempotency_key: None,
         } => {
             let mut by_seq: BTreeMap<u64, BoardMessage> = BTreeMap::new();
             for msg in unread_messages {
@@ -2781,6 +3194,7 @@ pub(super) fn coalesce_next_work(
             let mut senders: Vec<String> = vec![from.clone()];
             while let Some(PendingSessionWork::SwarmMention {
                 swarm_id: next_swarm,
+                idempotency_key: None,
                 ..
             }) = inbox.front()
             {
@@ -2819,6 +3233,7 @@ pub(super) fn coalesce_next_work(
                 from,
                 board_seq,
                 unread_messages: merged_unread,
+                idempotency_key: None,
             }
         }
         other => other,
@@ -3162,6 +3577,156 @@ pub(super) fn fail_pending_work(work: PendingSessionWork, err: CoreError) {
             let _ = tx.send(Err(err));
         }
         _ => {}
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrerequisiteOutcome {
+    Clean,
+    Failed,
+    UserCancelled,
+    DrainInterrupted,
+}
+
+fn classify_prerequisite_outcome(
+    res: &CoreResult<TurnRunSummary>,
+    aborted_by_drain: bool,
+    is_draining: bool,
+) -> PrerequisiteOutcome {
+    if aborted_by_drain
+        || is_draining
+        || matches!(res, Ok(summary) if summary.drain_interrupt_phase.is_some())
+    {
+        return PrerequisiteOutcome::DrainInterrupted;
+    }
+    match res {
+        Err(_) => PrerequisiteOutcome::Failed,
+        Ok(summary) if summary.cancelled => PrerequisiteOutcome::UserCancelled,
+        Ok(_) => PrerequisiteOutcome::Clean,
+    }
+}
+
+fn pop_leading_follow_up_waiters(
+    inbox: &mut VecDeque<PendingSessionWork>,
+) -> Vec<oneshot::Sender<CoreResult<TurnWaitOutcome>>> {
+    let mut waiters = Vec::new();
+    while matches!(
+        inbox.front(),
+        Some(PendingSessionWork::Prompt {
+            mode: PromptMode::FollowUp,
+            ..
+        })
+    ) {
+        if let Some(PendingSessionWork::Prompt {
+            done_tx: Some(tx), ..
+        }) = inbox.pop_front()
+        {
+            waiters.push(tx);
+        }
+    }
+    waiters
+}
+
+fn resolve_dropped_follow_ups(
+    waiters: Vec<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
+    cancelled: bool,
+) {
+    for tx in waiters {
+        if cancelled {
+            let _ = tx.send(Ok(TurnWaitOutcome {
+                summary: TurnRunSummary {
+                    cancelled: true,
+                    final_state: SessionState::Idle,
+                    ..TurnRunSummary::default()
+                },
+                end_entry_id: None,
+                reply: String::new(),
+            }));
+        } else {
+            let _ = tx.send(Err(CoreError::InvalidState(
+                "follow-up cancelled: prerequisite turn failed".to_owned(),
+            )));
+        }
+    }
+}
+
+fn is_queued_steer_target(item: &PendingSessionWork) -> bool {
+    matches!(
+        item,
+        PendingSessionWork::Prompt {
+            mode: PromptMode::Normal,
+            ..
+        } | PendingSessionWork::RunExistingHead { .. }
+            | PendingSessionWork::Notice { .. }
+            | PendingSessionWork::SwarmMention { .. }
+            | PendingSessionWork::TaskCompleted { .. }
+            | PendingSessionWork::TaskCompletedBatch(_)
+    )
+}
+
+/// Insert a queued `PromptMode::Steer` outside an active turn without reversing arrival order
+/// or jumping ahead of a not-yet-started target turn (`QUEUE-04`).
+fn insert_queued_steer(inbox: &mut VecDeque<PendingSessionWork>, work: PendingSessionWork) {
+    let mut pos = 0;
+    while pos < inbox.len() && matches!(inbox[pos], PendingSessionWork::ConsumeCancel) {
+        pos += 1;
+    }
+    if inbox.get(pos).is_some_and(is_queued_steer_target) {
+        pos += 1;
+    }
+    while pos < inbox.len()
+        && matches!(
+            inbox[pos],
+            PendingSessionWork::Prompt {
+                mode: PromptMode::Steer,
+                ..
+            }
+        )
+    {
+        pos += 1;
+    }
+    inbox.insert(pos, work);
+}
+
+/// Insert an urgent `Notice`/`SwarmMention` outside an active turn while preserving FIFO arrival
+/// order among consecutive urgent items (`QUEUE-04`).
+fn insert_queued_urgent(inbox: &mut VecDeque<PendingSessionWork>, work: PendingSessionWork) {
+    let mut pos = 0;
+    while pos < inbox.len() && matches!(inbox[pos], PendingSessionWork::ConsumeCancel) {
+        pos += 1;
+    }
+    while pos < inbox.len()
+        && matches!(
+            inbox[pos],
+            PendingSessionWork::Prompt {
+                mode: PromptMode::Steer,
+                ..
+            } | PendingSessionWork::Notice { .. }
+                | PendingSessionWork::SwarmMention { .. }
+        )
+    {
+        pos += 1;
+    }
+    inbox.insert(pos, work);
+}
+
+fn enqueue_work_into_inbox(
+    inbox: &mut VecDeque<PendingSessionWork>,
+    work: PendingSessionWork,
+    urgent: bool,
+) {
+    if matches!(
+        work,
+        PendingSessionWork::Prompt {
+            mode: PromptMode::Steer,
+            ..
+        }
+    ) {
+        insert_queued_steer(inbox, work);
+    } else if urgent {
+        insert_queued_urgent(inbox, work);
+    } else {
+        inbox.push_back(work);
     }
 }
 

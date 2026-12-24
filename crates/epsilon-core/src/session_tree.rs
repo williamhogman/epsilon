@@ -1,8 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use epsilon_proto::{EntryId, EntryKind, ModelConfig, SessionEntry, SessionMeta};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
+
+/// Strictly validated internal append-only metadata record in `session.jsonl` (`TREE-01`, `PR-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum SessionLogMetaRecord {
+    BranchHead { head_id: EntryId },
+}
+
+/// Parsed non-empty line from an append-only `session.jsonl` log.
+#[derive(Debug, Clone)]
+pub(crate) enum ParsedJsonlLine {
+    Entry(Box<SessionEntry>),
+    BranchHead(EntryId),
+}
 
 /// Tail-first window slice of a session's active branch for paginated RPC reads.
 #[derive(Debug, Clone)]
@@ -30,6 +45,48 @@ impl SessionTree {
         Self::default()
     }
 
+    /// Encode a durable branch-head selection metadata line for append-only `session.jsonl`
+    /// (`TREE-01`, `PR-02`).
+    pub fn encode_branch_head_line(head_id: &EntryId) -> CoreResult<String> {
+        serde_json::to_string(&SessionLogMetaRecord::BranchHead {
+            head_id: head_id.clone(),
+        })
+        .map_err(|err| CoreError::InvalidEntry(err.to_string()))
+    }
+
+    pub(crate) fn parse_jsonl_line(trimmed: &str) -> Result<ParsedJsonlLine, serde_json::Error> {
+        match serde_json::from_str::<SessionEntry>(trimmed) {
+            Ok(entry) => Ok(ParsedJsonlLine::Entry(Box::new(entry))),
+            Err(entry_err) => match serde_json::from_str::<SessionLogMetaRecord>(trimmed) {
+                Ok(SessionLogMetaRecord::BranchHead { head_id }) => {
+                    Ok(ParsedJsonlLine::BranchHead(head_id))
+                }
+                Err(_) => Err(entry_err),
+            },
+        }
+    }
+
+    pub(crate) fn apply_parsed_jsonl_line(&mut self, record: ParsedJsonlLine) -> CoreResult<()> {
+        match record {
+            ParsedJsonlLine::Entry(entry) => {
+                self.append(*entry)?;
+                Ok(())
+            }
+            ParsedJsonlLine::BranchHead(head_id) => {
+                self.switch_branch(&head_id)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Parse and apply a single trimmed non-empty JSONL line to this tree, failing closed on
+    /// unknown/malformed JSON or invalid structural references (`TREE-01`, `PR-08`).
+    pub fn apply_jsonl_line(&mut self, trimmed: &str) -> CoreResult<()> {
+        let parsed = Self::parse_jsonl_line(trimmed)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        self.apply_parsed_jsonl_line(parsed)
+    }
+
     /// Parse a session tree from append-only JSONL lines, failing closed on any corrupt line (`PR-08`).
     pub fn from_jsonl(content: &str) -> CoreResult<Self> {
         let mut tree = Self::new();
@@ -39,12 +96,12 @@ impl SessionTree {
             if trimmed.is_empty() {
                 continue;
             }
-            let entry: SessionEntry =
-                serde_json::from_str(trimmed).map_err(|err| CoreError::CorruptSessionLog {
+            let parsed =
+                Self::parse_jsonl_line(trimmed).map_err(|err| CoreError::CorruptSessionLog {
                     line: line_no,
                     message: err.to_string(),
                 })?;
-            tree.append(entry)
+            tree.apply_parsed_jsonl_line(parsed)
                 .map_err(|err| CoreError::CorruptSessionLog {
                     line: line_no,
                     message: err.to_string(),
@@ -63,6 +120,13 @@ impl SessionTree {
                 .ok_or_else(|| CoreError::EntryNotFound(id.clone()))?;
             let line = serde_json::to_string(entry)
                 .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+            out.push_str(&line);
+            out.push('\n');
+        }
+        if let Some(head) = self.head_id.as_ref()
+            && self.order.last() != Some(head)
+        {
+            let line = Self::encode_branch_head_line(head)?;
             out.push_str(&line);
             out.push('\n');
         }
@@ -288,6 +352,17 @@ impl SessionTree {
     where
         F: FnMut(&SessionEntry, usize) -> CoreResult<bool>,
     {
+        if let Some(before_id) = before_entry_id {
+            if !self.entries.contains_key(before_id) {
+                return Err(CoreError::EntryNotFound(before_id.clone()));
+            }
+            if !self.is_on_ancestor_chain(self.head_id.as_ref(), before_id)? {
+                return Err(CoreError::InvalidState(format!(
+                    "pagination cursor '{before_id}' is not on the active branch"
+                )));
+            }
+        }
+
         let start_cursor = match before_entry_id {
             Some(before_id) => {
                 let anchor = self
@@ -609,5 +684,103 @@ mod tail_tests {
         assert!(at_root_zero.entries.is_empty());
         assert!(!at_root_zero.has_more);
         assert_eq!(at_root_zero.next_before_id, None);
+    }
+
+    #[test]
+    fn tree01_branch_head_record_round_trips_and_fails_closed_on_invalid_records() {
+        let mut tree = SessionTree::new();
+        let mut prev: Option<EntryId> = None;
+        for i in 1..=3 {
+            let id = EntryId::from(format!("e{i}"));
+            tree.append(SessionEntry {
+                id: id.clone(),
+                parent_id: prev.clone(),
+                ts_ms: i,
+                kind: EntryKind::UserMessage {
+                    text: format!("msg {i}"),
+                    mode: PromptMode::Normal,
+                    from: None,
+                    delegated_by: None,
+                },
+                idempotency_key: None,
+            })
+            .expect("append");
+            prev = Some(id);
+        }
+
+        // Unswitched tree does NOT emit a trailing branch_head line.
+        let unswitched = tree.to_jsonl().expect("to_jsonl");
+        assert!(!unswitched.contains("branch_head"));
+        assert_eq!(unswitched.lines().count(), 3);
+
+        // Switched tree emits one branch_head line and round-trips losslessly.
+        tree.switch_branch(&EntryId::from("e1")).expect("switch");
+        let switched = tree.to_jsonl().expect("to_jsonl switched");
+        assert_eq!(switched.lines().count(), 4);
+        assert!(switched.contains(r#"{"type":"branch_head","head_id":"e1"}"#));
+        let reloaded = SessionTree::from_jsonl(&switched).expect("from_jsonl");
+        assert_eq!(reloaded, tree);
+        assert_eq!(reloaded.head_id(), Some(&EntryId::from("e1")));
+        assert_eq!(reloaded.len(), 3);
+
+        // Nonexistent head_id fails closed.
+        let bad_missing =
+            format!("{unswitched}{{\"type\":\"branch_head\",\"head_id\":\"ghost\"}}\n");
+        let err = SessionTree::from_jsonl(&bad_missing).unwrap_err();
+        assert!(matches!(err, CoreError::CorruptSessionLog { line: 4, .. }));
+
+        // Unknown field fails closed (deny_unknown_fields).
+        let bad_extra =
+            format!("{unswitched}{{\"type\":\"branch_head\",\"head_id\":\"e1\",\"extra\":true}}\n");
+        let err = SessionTree::from_jsonl(&bad_extra).unwrap_err();
+        assert!(matches!(err, CoreError::CorruptSessionLog { line: 4, .. }));
+    }
+
+    #[test]
+    fn tree02_active_branch_tail_rejects_cursors_outside_active_ancestry() {
+        let mut tree = SessionTree::new();
+        let make = |id: &str, parent: Option<&str>, ts: u64| SessionEntry {
+            id: EntryId::from(id),
+            parent_id: parent.map(EntryId::from),
+            ts_ms: ts,
+            kind: EntryKind::UserMessage {
+                text: id.to_owned(),
+                mode: PromptMode::Normal,
+                from: None,
+                delegated_by: None,
+            },
+            idempotency_key: None,
+        };
+        tree.append(make("e1", None, 1)).unwrap();
+        tree.append(make("e2", Some("e1"), 2)).unwrap();
+        tree.append(make("e3", Some("e2"), 3)).unwrap();
+        tree.append(make("e4", Some("e3"), 4)).unwrap();
+
+        let page1 = tree.active_branch_tail(None, 2).expect("page1");
+        let saved_cursor = page1.next_before_id.expect("cursor");
+        assert_eq!(saved_cursor.as_str(), "e3");
+
+        // Switch back to e2 without appending: e3 is now a descendant of head, not an ancestor.
+        tree.switch_branch(&EntryId::from("e2")).unwrap();
+        let err_desc = tree.active_branch_tail(Some(&saved_cursor), 2).unwrap_err();
+        assert!(
+            matches!(err_desc, CoreError::InvalidState(ref m) if m.contains("not on the active branch"))
+        );
+        let err_desc_zero = tree.active_branch_tail(Some(&saved_cursor), 0).unwrap_err();
+        assert!(matches!(err_desc_zero, CoreError::InvalidState(_)));
+
+        // Append sibling branch e5 off e2: e3 is now on an abandoned sibling branch.
+        tree.append(make("e5", Some("e2"), 5)).unwrap();
+        let err_sib = tree.active_branch_tail(Some(&saved_cursor), 2).unwrap_err();
+        assert!(
+            matches!(err_sib, CoreError::InvalidState(ref m) if m.contains("not on the active branch"))
+        );
+
+        // Valid cursor on the new active branch still works.
+        let valid_page = tree
+            .active_branch_tail(Some(&EntryId::from("e5")), 2)
+            .expect("valid cursor");
+        let ids: Vec<&str> = valid_page.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["e1", "e2"]);
     }
 }

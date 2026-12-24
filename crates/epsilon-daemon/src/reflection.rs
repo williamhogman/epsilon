@@ -961,7 +961,7 @@ impl DaemonState {
                 }
                 Some(format!("notice:{}", notice.source))
             }
-            PendingSessionWork::TaskCompleted(task) => {
+            PendingSessionWork::TaskCompleted { task, .. } => {
                 let trig = format!("task_completed:{}", task.id.as_str());
                 let parent = self
                     .resolve_authoritative_provenance(&task.session_id)
@@ -1383,6 +1383,8 @@ impl DaemonState {
         loop_cfg.max_turn_iterations = DEFAULT_REFLECTOR_MAX_TURN_ITERATIONS;
         // PR-02 wire projection of `child_provenance.no_recurse_inherited` onto `SessionMeta`.
         loop_cfg.is_reflector = child_provenance.no_recurse_inherited;
+        loop_cfg.auto_compact_prompt_tokens = self.config().auto_compact_prompt_tokens;
+        loop_cfg.auto_compact_keep_recent = self.config().auto_compact_keep_recent;
         loop_cfg.direnv_mode = Some(DirenvMode::Off);
 
         let title = Some(format!("self-reflect: {}", source_meta.session_id));
@@ -1446,6 +1448,7 @@ impl DaemonState {
                 from: None,
                 delegated_by: None,
                 done_tx: Some(done_tx),
+                idempotency_key: None,
             },
             false,
         );
@@ -1733,6 +1736,8 @@ impl DaemonState {
         loop_cfg.max_turn_iterations = DEFAULT_REFLECTOR_MAX_TURN_ITERATIONS;
         // PR-02 wire projection of `child_provenance.no_recurse_inherited` onto `SessionMeta`.
         loop_cfg.is_reflector = child_provenance.no_recurse_inherited;
+        loop_cfg.auto_compact_prompt_tokens = self.config().auto_compact_prompt_tokens;
+        loop_cfg.auto_compact_keep_recent = self.config().auto_compact_keep_recent;
         loop_cfg.direnv_mode = Some(DirenvMode::Off);
 
         let title = Some(format!("self-reflect-synthesis: {schedule_id}"));
@@ -1788,6 +1793,7 @@ impl DaemonState {
                 from: None,
                 delegated_by: None,
                 done_tx: Some(done_tx),
+                idempotency_key: None,
             },
             false,
         );

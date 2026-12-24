@@ -337,22 +337,28 @@ pub(crate) enum PendingSessionWork {
         from: Option<String>,
         delegated_by: Option<String>,
         done_tx: Option<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
+        idempotency_key: Option<String>,
     },
     Notice {
         notice: QueuedSystemNotice,
         done_tx: Option<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
+        idempotency_key: Option<String>,
     },
     SwarmMention {
         swarm_id: SwarmId,
         from: String,
         board_seq: u64,
         unread_messages: Vec<BoardMessage>,
+        idempotency_key: Option<String>,
     },
-    TaskCompleted(TaskInfo),
+    TaskCompleted {
+        task: TaskInfo,
+        idempotency_key: Option<String>,
+    },
     TaskCompletedBatch(Vec<TaskInfo>),
     Compact {
         summary: Option<String>,
-        keep_recent: usize,
+        keep_recent: Option<usize>,
         focus: Option<String>,
     },
     RunExistingHead {
@@ -365,6 +371,7 @@ pub(crate) enum PendingSessionWork {
 #[derive(Default)]
 struct DispatchState {
     running: bool,
+    pending_turn: bool,
     in_turn: bool,
     in_compact: bool,
     /// Count of live `run_session_driver` tasks for this session (including post-loop
@@ -3238,6 +3245,7 @@ impl DaemonState {
                                 PendingSessionWork::Notice {
                                     notice,
                                     done_tx: None,
+                                    idempotency_key: None,
                                 },
                                 false,
                             );
@@ -3314,6 +3322,7 @@ impl DaemonState {
                             PendingSessionWork::Notice {
                                 notice,
                                 done_tx: None,
+                                idempotency_key: None,
                             },
                             false,
                             Some(wakeup),
@@ -3375,7 +3384,10 @@ impl DaemonState {
                 Ok(record) => {
                     self.enqueue_session_work_with_wakeup(
                         record,
-                        PendingSessionWork::TaskCompleted(task),
+                        PendingSessionWork::TaskCompleted {
+                            task,
+                            idempotency_key: None,
+                        },
                         false,
                         wakeup_guard,
                     );

@@ -1,15 +1,16 @@
 //! Session, task, and schedule JSON-RPC handlers plus on-disk session loading and loop registration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, COORDINATOR_NAME, CoreError, CoreResult, CreateSwarmConfig,
     DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, DiscoveryConfig, SessionTree, SwarmManager,
-    SwarmPromptContext, SystemPromptInput, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID,
-    build_system_prompt, discover_context, format_boot_skills_prompt, is_ed25519_peer_id_hex,
-    join_posix_path, normalize_posix_path, parse_project_cos_agent_id, project_cos_agent_id,
-    project_cos_scope_id, resolve_boot_skills, validate_project_slug, validate_spawn_provenance,
+    SwarmPromptContext, SystemPromptInput, TurnRunSummary, USER_AGENT_AGENT_ID,
+    USER_AGENT_SCOPE_ID, build_system_prompt, discover_context, format_boot_skills_prompt,
+    is_ed25519_peer_id_hex, join_posix_path, normalize_posix_path, parse_project_cos_agent_id,
+    project_cos_agent_id, project_cos_scope_id, resolve_boot_skills, validate_project_slug,
+    validate_spawn_provenance,
 };
 use epsilon_proto::{
     AgentKind, AgentLifecycleState, AgentRecord, AssistantPart, BootSkillSnapshot,
@@ -35,7 +36,7 @@ use super::params::{
 use super::{
     CachedDiskSessionSummary, CallerIdentity, DEFAULT_COMPACT_KEEP_RECENT, DaemonState,
     DispatchState, PendingSessionWork, SessionRecord, SessionSnapshot, SessionSummary,
-    project_key_for_workspace, sanitize_id_component,
+    TurnWaitOutcome, project_key_for_workspace, sanitize_id_component,
 };
 
 /// Headroom reserved below `MAX_FRAME_BYTES` for JSON-RPC/event framing envelopes and metadata.
@@ -517,6 +518,8 @@ impl DaemonState {
             || validated_provenance
                 .as_ref()
                 .is_some_and(|p| p.no_recurse_inherited);
+        loop_cfg.auto_compact_prompt_tokens = self.config.auto_compact_prompt_tokens;
+        loop_cfg.auto_compact_keep_recent = self.config.auto_compact_keep_recent;
         let swarm_direnv = if let Some(ref sid) = params.swarm_id {
             if let Some(swarm_arc) = self.swarms.lock().await.get(sid).cloned() {
                 swarm_arc.lock().await.direnv_mode()
@@ -937,6 +940,7 @@ impl DaemonState {
                 from: None,
                 delegated_by: None,
                 done_tx,
+                idempotency_key: None,
             },
             mode == PromptMode::Steer,
         );
@@ -986,23 +990,74 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
-        // Arm `control.request_cancel` ONLY while a turn or model-backed compaction is genuinely
-        // executing (`in_turn || in_compact`) under the dispatch lock so an unconsumed cancel can
-        // never poison a future prompt while still waking hung `session.compact` streams.
-        let armed_in_turn = {
+        // Cover all active/queued windows under the dispatch lock (`QUEUE-02`):
+        // - Active turn, active compaction, or popped work awaiting `record.agent.lock()`
+        //   (`in_turn || in_compact || pending_turn`): arm `control.request_cancel` so the
+        //   in-flight driver/compaction consumes the cancel before executing any prompt.
+        // - Spawned driver not yet holding popped work (`running` only, Window A): drain queued
+        //   prompts and enqueue `ConsumeCancel` at the front of `inbox` instead of arming
+        //   `control.request_cancel` on an empty inbox so any subsequent prompt submitted after
+        //   `session.cancel` executes cleanly after `ConsumeCancel`.
+        // - Genuinely idle (`!running && !in_turn && !in_compact && !pending_turn`): never arm
+        //   `control.request_cancel` so future prompts are never poisoned.
+        let (armed_driver, drained_prompt_waiters) = {
             let mut dispatch = record
                 .dispatch
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if dispatch.in_turn || dispatch.in_compact {
+            let mut drained_prompt_waiters = Vec::new();
+            if dispatch.in_turn
+                || dispatch.in_compact
+                || dispatch.pending_turn
+                || dispatch.running
+                || !dispatch.inbox.is_empty()
+            {
+                let mut retained = VecDeque::with_capacity(dispatch.inbox.len());
+                while let Some(item) = dispatch.inbox.pop_front() {
+                    match item {
+                        PendingSessionWork::Prompt { done_tx, .. } => {
+                            if let Some(tx) = done_tx {
+                                drained_prompt_waiters.push(tx);
+                            }
+                        }
+                        PendingSessionWork::RunExistingHead { .. } => {}
+                        other => retained.push_back(other),
+                    }
+                }
+                dispatch.inbox = retained;
+                record.control().clear_pending_queues();
+            }
+
+            let armed = if dispatch.in_turn || dispatch.in_compact || dispatch.pending_turn {
                 record.control().request_cancel(params.reason.clone());
                 dispatch.pending_cancel_reason = params.reason.clone();
                 true
+            } else if dispatch.running {
+                dispatch.pending_cancel_reason = params.reason.clone();
+                if !matches!(
+                    dispatch.inbox.front(),
+                    Some(PendingSessionWork::ConsumeCancel)
+                ) {
+                    dispatch.inbox.push_front(PendingSessionWork::ConsumeCancel);
+                }
+                true
             } else {
                 false
-            }
+            };
+            (armed, drained_prompt_waiters)
         };
-        if armed_in_turn {
+        for tx in drained_prompt_waiters {
+            let _ = tx.send(Ok(TurnWaitOutcome {
+                summary: TurnRunSummary {
+                    cancelled: true,
+                    final_state: SessionState::Idle,
+                    ..TurnRunSummary::default()
+                },
+                end_entry_id: None,
+                reply: String::new(),
+            }));
+        }
+        if armed_driver {
             record.cancel_notify.notify_waiters();
         }
 
@@ -1011,7 +1066,7 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
-        if !armed_in_turn {
+        if !armed_driver {
             let mut agent = record.agent.lock().await;
             agent.cancel(params.reason).await.map_err(map_core_err)?;
             self.flush_session_events(&record).await;
@@ -1253,7 +1308,7 @@ impl DaemonState {
             if dispatch.in_turn || dispatch.running || self.is_draining() {
                 dispatch.inbox.push_back(PendingSessionWork::Compact {
                     summary: explicit_summary.take(),
-                    keep_recent: keep_recent_opt.unwrap_or(DEFAULT_COMPACT_KEEP_RECENT),
+                    keep_recent: keep_recent_opt,
                     focus: focus.take(),
                 });
                 (true, None)
@@ -2524,6 +2579,8 @@ impl DaemonState {
         loop_cfg.agent_name = member_name.to_owned();
         loop_cfg.swarm_id = Some(swarm_id.clone());
         loop_cfg.system_instruction = Some(system_instruction);
+        loop_cfg.auto_compact_prompt_tokens = self.config.auto_compact_prompt_tokens;
+        loop_cfg.auto_compact_keep_recent = self.config.auto_compact_keep_recent;
         loop_cfg.direnv_mode = self
             .resolve_effective_direnv_mode(
                 None,
@@ -2735,6 +2792,8 @@ impl DaemonState {
         loop_cfg.scope_id = Some(cos_record.cos_id.clone());
         loop_cfg.caller_token = Some(cos_caller_token);
         loop_cfg.system_instruction = Some(self.build_live_cos_system_prompt(cos_record).await);
+        loop_cfg.auto_compact_prompt_tokens = self.config.auto_compact_prompt_tokens;
+        loop_cfg.auto_compact_keep_recent = self.config.auto_compact_keep_recent;
         let agent = AgentLoop::load(self.agent_deps(), loop_cfg).await?;
         let sid = agent.session_id().clone();
         if let Some(existing) = self.sessions.lock().await.get(&sid).cloned() {
@@ -2797,6 +2856,8 @@ impl DaemonState {
         loop_cfg.swarm_id = meta.swarm_id.clone();
         loop_cfg.system_instruction = None;
         loop_cfg.is_reflector = meta.is_reflector;
+        loop_cfg.auto_compact_prompt_tokens = self.config.auto_compact_prompt_tokens;
+        loop_cfg.auto_compact_keep_recent = self.config.auto_compact_keep_recent;
         loop_cfg.direnv_mode = self
             .resolve_effective_direnv_mode(
                 meta.direnv_mode,

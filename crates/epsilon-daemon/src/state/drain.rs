@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use epsilon_core::{
-    ActiveWriterLease, CoreError, CoreResult, ScopeSyncOpKind, USER_AGENT_AGENT_ID,
-    WorkspaceHandle, project_cos_agent_id,
+    ActiveWriterLease, CoreError, CoreResult, QueuedSystemNotice, ScopeSyncOpKind,
+    USER_AGENT_AGENT_ID, WorkspaceHandle, project_cos_agent_id,
 };
 use epsilon_proto::{
     AgentDisposition, BlockReason, BoardMessage, DrainInterruptPhase, DrainPhase, DrainPolicy,
@@ -125,7 +125,8 @@ pub enum DrainReviveWork {
         revive_op_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
-        keep_recent: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_recent: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         focus: Option<String>,
     },
@@ -1741,30 +1742,45 @@ impl DaemonState {
                             text,
                             mode,
                             expected_epoch,
+                            idempotency_key,
                             ..
                         } => {
                             prompts.push(text.clone());
-                            let boot_id = self
-                                .drain
-                                .prompt_boot_id
-                                .get_or_init(|| self.rng.next_id("boot"));
+                            let revive_op_id = match idempotency_key {
+                                Some(existing_key) => existing_key.clone(),
+                                None => {
+                                    let boot_id = self
+                                        .drain
+                                        .prompt_boot_id
+                                        .get_or_init(|| self.rng.next_id("boot"));
+                                    format!(
+                                        "revive:{drain_id}-{boot_id}:{}:prompt:{op_seq}",
+                                        record.session_id
+                                    )
+                                }
+                            };
                             work_items.push(DrainReviveWork::Prompt {
-                                revive_op_id: format!(
-                                    "revive:{drain_id}-{boot_id}:{}:prompt:{op_seq}",
-                                    record.session_id
-                                ),
+                                revive_op_id,
                                 text: text.clone(),
                                 mode: *mode,
                                 expected_epoch: *expected_epoch,
                             });
                         }
-                        PendingSessionWork::Notice { notice, .. } => {
+                        PendingSessionWork::Notice {
+                            notice,
+                            idempotency_key,
+                            ..
+                        } => {
                             prompts.push(notice.body.clone());
-                            work_items.push(DrainReviveWork::Notice {
-                                revive_op_id: format!(
+                            let revive_op_id = match idempotency_key {
+                                Some(existing_key) => existing_key.clone(),
+                                None => format!(
                                     "revive:{drain_id}:{}:notice:{op_seq}",
                                     record.session_id
                                 ),
+                            };
+                            work_items.push(DrainReviveWork::Notice {
+                                revive_op_id,
                                 notice_kind: notice.kind,
                                 source: notice.source.clone(),
                                 body: notice.body.clone(),
@@ -1776,6 +1792,7 @@ impl DaemonState {
                             from,
                             board_seq,
                             unread_messages,
+                            idempotency_key,
                         } => {
                             let notice = build_swarm_mention_notice(
                                 swarm_id,
@@ -1785,24 +1802,35 @@ impl DaemonState {
                                 1,
                             );
                             prompts.push(notice.body);
-                            work_items.push(DrainReviveWork::SwarmMention {
-                                revive_op_id: format!(
+                            let revive_op_id = match idempotency_key {
+                                Some(existing_key) => existing_key.clone(),
+                                None => format!(
                                     "revive:{drain_id}:{}:mention:{swarm_id}:{board_seq}:{op_seq}",
                                     record.session_id
                                 ),
+                            };
+                            work_items.push(DrainReviveWork::SwarmMention {
+                                revive_op_id,
                                 swarm_id: swarm_id.clone(),
                                 from: from.clone(),
                                 board_seq: *board_seq,
                                 unread_messages: unread_messages.clone(),
                             });
                         }
-                        PendingSessionWork::TaskCompleted(task) => {
+                        PendingSessionWork::TaskCompleted {
+                            task,
+                            idempotency_key,
+                        } => {
                             prompts.push(format!("task:{}", task.id));
-                            work_items.push(DrainReviveWork::TaskCompleted {
-                                revive_op_id: format!(
+                            let revive_op_id = match idempotency_key {
+                                Some(existing_key) => existing_key.clone(),
+                                None => format!(
                                     "revive:{drain_id}:{}:task:{}:{op_seq}",
                                     record.session_id, task.id
                                 ),
+                            };
+                            work_items.push(DrainReviveWork::TaskCompleted {
+                                revive_op_id,
                                 task: task.clone(),
                             });
                         }
@@ -2497,12 +2525,36 @@ impl DaemonState {
         };
 
         // Step 4: Single-truth `session.jsonl` CAS (`expected_head_id`) / `idempotency_key`
-        // commit + fsync BEFORE spawning the turn driver (`#7 §4.2 #4`, `F2-C8`, `INT-F2-08`).
-        let mut run_head_cas: Option<EntryId> = None;
+        // commit + fsync BEFORE spawning the turn driver (`#7 §4.2 #4`, `F2-C8`, `INT-F2-08`,
+        // `QUEUE-06`). Strict single invariant: pre-commit an uncommitted `DrainReviveWork` item
+        // to `session.jsonl` ONLY when `queued_work.is_empty()`. Once `queued_work` is non-empty
+        // (whether due to a prior `RunExistingHead`, `Prompt`, `Compact`, or notice/task), NEVER
+        // mutate `session.jsonl` here; defer subsequent uncommitted items onto `queued_work` in
+        // exact FIFO order with their deterministic `idempotency_key` preserved so no earlier
+        // `RunExistingHead` CAS is invalidated and no follow-up turns merge.
+        let mut queued_work: Vec<(PendingSessionWork, bool)> = Vec::new();
         let mut rejected_prompt_head_ids: BTreeSet<EntryId> = BTreeSet::new();
-        let mut pending_compacts: Vec<(Option<String>, usize, Option<String>)> = Vec::new();
         let mut committed_mesh_entries: Vec<SessionEntry> = Vec::new();
-        let mut urgent_run = false;
+        let push_run_head =
+            |queued_work: &mut Vec<(PendingSessionWork, bool)>, head_id: EntryId, urgent: bool| {
+                if let Some((
+                    PendingSessionWork::RunExistingHead {
+                        expected_head_id: Some(prev_id),
+                    },
+                    prev_urgent,
+                )) = queued_work.last_mut()
+                {
+                    *prev_id = head_id;
+                    *prev_urgent |= urgent;
+                } else if queued_work.is_empty() {
+                    queued_work.push((
+                        PendingSessionWork::RunExistingHead {
+                            expected_head_id: Some(head_id),
+                        },
+                        urgent,
+                    ));
+                }
+            };
 
         {
             let mut agent = record.agent.lock().await;
@@ -2574,10 +2626,10 @@ impl DaemonState {
                             // `AssistantTurn` committed 1ms before drain cancel OR a prior boot
                             // already ran this head, CAS fails safely (0 duplicate turns!).
                             if agent.tree().head_id() == Some(&expected) {
-                                run_head_cas = Some(expected);
+                                push_run_head(&mut queued_work, expected, false);
                             }
                         } else if let Some(head) = agent.tree().head_id().cloned() {
-                            run_head_cas = Some(head);
+                            push_run_head(&mut queued_work, head, false);
                         }
                     }
                     DrainReviveWork::Prompt {
@@ -2593,10 +2645,10 @@ impl DaemonState {
                             idx,
                             &text,
                         );
-                        // Re-verify monotonic User Agent epoch fence under `record.agent` BEFORE
-                        // setting `urgent_run`, checking pre-committed `idempotency_key` CAS
-                        // recovery, or appending to `session.jsonl`. Fail closed on mismatch or
-                        // missing/unreadable User Agent metadata (`P10`).
+                        // Re-verify monotonic CoS epoch fence under `record.agent` BEFORE
+                        // checking pre-committed `idempotency_key` CAS recovery, committing to
+                        // `session.jsonl`, or queueing subsequent turns. Fail closed on mismatch
+                        // or missing/unreadable CoS metadata (`P10`).
                         let fence = match expected_epoch {
                             Some(expected) => {
                                 self.verify_revive_prompt_epoch_fence(&entry.session_id, expected)
@@ -2635,27 +2687,47 @@ impl DaemonState {
                             // Resume ONLY if this entry is still the unanswered head (i.e. prior
                             // boot crashed after JSONL fsync before completing the model turn).
                             if agent.tree().head_id() == Some(&existing_id) {
-                                if mode == PromptMode::Steer {
-                                    urgent_run = true;
-                                }
-                                run_head_cas = Some(existing_id);
+                                push_run_head(
+                                    &mut queued_work,
+                                    existing_id,
+                                    mode == PromptMode::Steer,
+                                );
                             }
                         } else if fence.is_ok() {
-                            match agent.append_idempotent_user_message(text, mode, &key).await {
-                                Ok(Some(committed)) => {
-                                    if mode == PromptMode::Steer {
-                                        urgent_run = true;
+                            if queued_work.is_empty() {
+                                match agent.append_idempotent_user_message(text, mode, &key).await {
+                                    Ok(Some(committed)) => {
+                                        push_run_head(
+                                            &mut queued_work,
+                                            committed.id.clone(),
+                                            mode == PromptMode::Steer,
+                                        );
+                                        committed_mesh_entries.push(committed);
                                     }
-                                    run_head_cas = Some(committed.id.clone());
-                                    committed_mesh_entries.push(committed);
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        warn!(
+                                            "failed to commit revived Prompt for '{}': {err}",
+                                            entry.session_id
+                                        );
+                                    }
                                 }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    warn!(
-                                        "failed to commit revived Prompt for '{}': {err}",
-                                        entry.session_id
-                                    );
-                                }
+                            } else {
+                                // Earlier work (turn or compaction) is already queued: defer
+                                // committing this prompt until prior items execute (`QUEUE-06`).
+                                queued_work.push((
+                                    PendingSessionWork::Prompt {
+                                        text,
+                                        mode,
+                                        prompt_id: None,
+                                        expected_epoch,
+                                        from: None,
+                                        delegated_by: None,
+                                        done_tx: None,
+                                        idempotency_key: Some(key),
+                                    },
+                                    mode == PromptMode::Steer,
+                                ));
                             }
                         }
                     }
@@ -2676,7 +2748,7 @@ impl DaemonState {
                             agent.tree().entry_id_by_idempotency_key(&key).cloned()
                         {
                             if agent.tree().head_id() == Some(&existing_id) {
-                                run_head_cas = Some(existing_id);
+                                push_run_head(&mut queued_work, existing_id, false);
                             }
                         } else {
                             let mut metadata = BTreeMap::new();
@@ -2690,27 +2762,47 @@ impl DaemonState {
                             if let Some(sref) = salvage_ref {
                                 metadata.insert("salvage_ref".to_owned(), sref);
                             }
-                            match agent
-                                .append_idempotent_system_notice(
-                                    SystemNoticeKind::DrainResumed,
-                                    "daemon:drain",
-                                    summary,
-                                    metadata,
-                                    &key,
-                                )
-                                .await
-                            {
-                                Ok(Some(committed)) => {
-                                    run_head_cas = Some(committed.id.clone());
-                                    committed_mesh_entries.push(committed);
+                            if queued_work.is_empty() {
+                                match agent
+                                    .append_idempotent_system_notice(
+                                        SystemNoticeKind::DrainResumed,
+                                        "daemon:drain",
+                                        summary,
+                                        metadata,
+                                        &key,
+                                    )
+                                    .await
+                                {
+                                    Ok(Some(committed)) => {
+                                        push_run_head(
+                                            &mut queued_work,
+                                            committed.id.clone(),
+                                            false,
+                                        );
+                                        committed_mesh_entries.push(committed);
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        warn!(
+                                            "failed to commit revived DrainResumed for '{}': {err}",
+                                            entry.session_id
+                                        );
+                                    }
                                 }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    warn!(
-                                        "failed to commit revived DrainResumed for '{}': {err}",
-                                        entry.session_id
-                                    );
-                                }
+                            } else {
+                                queued_work.push((
+                                    PendingSessionWork::Notice {
+                                        notice: QueuedSystemNotice {
+                                            kind: SystemNoticeKind::DrainResumed,
+                                            source: "daemon:drain".to_owned(),
+                                            body: summary,
+                                            metadata,
+                                        },
+                                        done_tx: None,
+                                        idempotency_key: Some(key),
+                                    },
+                                    false,
+                                ));
                             }
                         }
                     }
@@ -2732,9 +2824,9 @@ impl DaemonState {
                             agent.tree().entry_id_by_idempotency_key(&key).cloned()
                         {
                             if agent.tree().head_id() == Some(&existing_id) {
-                                run_head_cas = Some(existing_id);
+                                push_run_head(&mut queued_work, existing_id, false);
                             }
-                        } else {
+                        } else if queued_work.is_empty() {
                             match agent
                                 .append_idempotent_system_notice(
                                     notice_kind,
@@ -2746,7 +2838,7 @@ impl DaemonState {
                                 .await
                             {
                                 Ok(Some(committed)) => {
-                                    run_head_cas = Some(committed.id.clone());
+                                    push_run_head(&mut queued_work, committed.id.clone(), false);
                                     committed_mesh_entries.push(committed);
                                 }
                                 Ok(None) => {}
@@ -2757,6 +2849,20 @@ impl DaemonState {
                                     );
                                 }
                             }
+                        } else {
+                            queued_work.push((
+                                PendingSessionWork::Notice {
+                                    notice: QueuedSystemNotice {
+                                        kind: notice_kind,
+                                        source,
+                                        body,
+                                        metadata,
+                                    },
+                                    done_tx: None,
+                                    idempotency_key: Some(key),
+                                },
+                                false,
+                            ));
                         }
                     }
                     DrainReviveWork::SwarmMention {
@@ -2766,13 +2872,6 @@ impl DaemonState {
                         board_seq,
                         unread_messages,
                     } => {
-                        let notice = build_swarm_mention_notice(
-                            &swarm_id,
-                            &from,
-                            board_seq,
-                            &unread_messages,
-                            1,
-                        );
                         let key = normalize_revive_op_id(
                             revive_op_id,
                             &entry.session_id,
@@ -2784,9 +2883,16 @@ impl DaemonState {
                             agent.tree().entry_id_by_idempotency_key(&key).cloned()
                         {
                             if agent.tree().head_id() == Some(&existing_id) {
-                                run_head_cas = Some(existing_id);
+                                push_run_head(&mut queued_work, existing_id, false);
                             }
-                        } else {
+                        } else if queued_work.is_empty() {
+                            let notice = build_swarm_mention_notice(
+                                &swarm_id,
+                                &from,
+                                board_seq,
+                                &unread_messages,
+                                1,
+                            );
                             match agent
                                 .append_idempotent_system_notice(
                                     notice.kind,
@@ -2798,7 +2904,7 @@ impl DaemonState {
                                 .await
                             {
                                 Ok(Some(committed)) => {
-                                    run_head_cas = Some(committed.id.clone());
+                                    push_run_head(&mut queued_work, committed.id.clone(), false);
                                     committed_mesh_entries.push(committed);
                                 }
                                 Ok(None) => {}
@@ -2809,6 +2915,17 @@ impl DaemonState {
                                     );
                                 }
                             }
+                        } else {
+                            queued_work.push((
+                                PendingSessionWork::SwarmMention {
+                                    swarm_id,
+                                    from,
+                                    board_seq,
+                                    unread_messages,
+                                    idempotency_key: Some(key),
+                                },
+                                false,
+                            ));
                         }
                     }
                     DrainReviveWork::TaskCompleted { revive_op_id, task } => {
@@ -2823,12 +2940,12 @@ impl DaemonState {
                             agent.tree().entry_id_by_idempotency_key(&key).cloned()
                         {
                             if agent.tree().head_id() == Some(&existing_id) {
-                                run_head_cas = Some(existing_id);
+                                push_run_head(&mut queued_work, existing_id, false);
                             }
-                        } else {
+                        } else if queued_work.is_empty() {
                             match agent.deliver_idempotent_task_completed(&task, &key).await {
                                 Ok(Some(committed)) => {
-                                    run_head_cas = Some(committed.id.clone());
+                                    push_run_head(&mut queued_work, committed.id.clone(), false);
                                     committed_mesh_entries.push(committed);
                                 }
                                 Ok(None) => {}
@@ -2839,6 +2956,14 @@ impl DaemonState {
                                     );
                                 }
                             }
+                        } else {
+                            queued_work.push((
+                                PendingSessionWork::TaskCompleted {
+                                    task,
+                                    idempotency_key: Some(key),
+                                },
+                                false,
+                            ));
                         }
                     }
                     DrainReviveWork::Compact {
@@ -2855,7 +2980,14 @@ impl DaemonState {
                             focus.as_deref().unwrap_or(""),
                         );
                         if !agent.tree().contains_idempotency_key(&key) {
-                            pending_compacts.push((summary, keep_recent, focus));
+                            queued_work.push((
+                                PendingSessionWork::Compact {
+                                    summary,
+                                    keep_recent,
+                                    focus,
+                                },
+                                false,
+                            ));
                         }
                     }
                 }
@@ -2887,8 +3019,13 @@ impl DaemonState {
 
         // Apply the veto after considering every work item so neither ordering
         // of a paired RunExistingHead can resume a rejected pre-committed prompt.
-        let run_head_cas = run_head_cas.filter(|id| !rejected_prompt_head_ids.contains(id));
-        let will_dispatch = run_head_cas.is_some() || !pending_compacts.is_empty();
+        queued_work.retain(|(work, _)| match work {
+            PendingSessionWork::RunExistingHead {
+                expected_head_id: Some(id),
+            } => !rejected_prompt_head_ids.contains(id),
+            _ => true,
+        });
+        let will_dispatch = !queued_work.is_empty();
         let mut wakeup_guard = None;
         if will_dispatch {
             if let Some((swarm_arc, member_name)) = swarm_member_ref {
@@ -2912,34 +3049,7 @@ impl DaemonState {
             .await;
         }
 
-        let mut dispatched = false;
-        if let Some(head_id) = run_head_cas {
-            self.enqueue_session_work_with_wakeup(
-                Arc::clone(&record),
-                PendingSessionWork::RunExistingHead {
-                    expected_head_id: Some(head_id),
-                },
-                urgent_run,
-                wakeup_guard.take(),
-            );
-            dispatched = true;
-        }
-        for (summary, keep_recent, focus) in pending_compacts {
-            self.enqueue_session_work_with_wakeup(
-                Arc::clone(&record),
-                PendingSessionWork::Compact {
-                    summary,
-                    keep_recent,
-                    focus,
-                },
-                false,
-                wakeup_guard.take(),
-            );
-            dispatched = true;
-        }
-
-        drop(wakeup_guard);
-        dispatched
+        self.enqueue_revived_work_batch_with_wakeup(Arc::clone(&record), queued_work, wakeup_guard)
     }
 
     pub(super) async fn quarantine_corrupt_revive_manifest(&self, path: &Path) {
