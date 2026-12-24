@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub use epsilon_proto::cmp_inbox_projection_items;
 use epsilon_proto::{
-    AlertSeverity, ApprovalRecord, ApprovalStatus, BoardEntry, BoardPayload, Card, CardKind,
-    CardLifecycleState, CardTriageOp, InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot,
-    InboxTier, PeerId, ProjectSlug, ReviewOutcome, ScopeId, SwarmId,
+    AlertSeverity, ApprovalRecord, ApprovalStatus, BoardEntry, BoardPayload, Card,
+    CardAnswerDeliveryStatus, CardKind, CardLifecycleState, CardTriageOp, InboxItemKind,
+    InboxProjectionItem, InboxProjectionSnapshot, InboxTier, PeerId, ProjectSlug, ReviewOutcome,
+    ScopeId, SwarmId,
 };
 
 use crate::error::{CoreError, CoreResult};
@@ -20,6 +21,13 @@ use crate::seams::WorkspaceFs;
 pub const META_COS_TRIAGE_BY: &str = "cos_triage_by";
 pub const META_COS_TRIAGE_RECOMMENDATION: &str = "cos_triage_recommendation";
 pub const META_COS_TRIAGE_TS_MS: &str = "cos_triage_ts_ms";
+
+/// Locked `InboxProjectionItem.metadata` keys for Phase-1 Upward Escalation (`PR-02`, `[D58]`).
+pub const META_PROJECT_SEALED: &str = "project_sealed";
+pub const META_DEDUP_KEY: &str = "dedup_key";
+pub const META_ANSWER_DELIVERY_STATUS: &str = "answer_delivery_status";
+pub const META_ANSWER_RESUMED_TARGETS: &str = "answer_resumed_targets";
+pub const META_QUIET_HANDOFF: &str = "quiet_handoff";
 
 /// Normalize a CoS triage actor (`"cos/<slug>"` -> `"cos.<slug>"`) for `cos_triage_by`.
 pub fn canonical_cos_triage_by(actor: &str) -> String {
@@ -42,6 +50,11 @@ pub struct InboxProjectionInput {
     pub triage_ops: Vec<CardTriageOp>,
     /// Optional `SwarmId -> ProjectSlug` lookup for enriching Cards and legacy Board entries.
     pub swarm_projects: BTreeMap<SwarmId, ProjectSlug>,
+    /// Optional `ScopeId -> ProjectSlug` lookup for standalone non-swarm scoped Cards.
+    pub scope_projects: BTreeMap<ScopeId, ProjectSlug>,
+    /// Optional set of locally known `Sealed` project slugs so owner clients receive
+    /// `META_PROJECT_SEALED = "true"` deterministically on `Sealed` items (`SEC-11`, `[D58]`).
+    pub sealed_projects: BTreeSet<ProjectSlug>,
     /// Optional `SwarmId -> ScopeId` lookup for enriching items with scope provenance.
     pub swarm_scopes: BTreeMap<SwarmId, ScopeId>,
     /// Optional causal activity timestamps (`card_id` or item `id` -> latest activity `ts_ms`)
@@ -649,6 +662,9 @@ fn project_approval_record(
     if let Some(card) = matched_card {
         metadata.insert("card_id".to_owned(), card.card_id.clone());
     }
+    if input.sealed_projects.contains(&record.project) {
+        metadata.insert(META_PROJECT_SEALED.to_owned(), "true".to_owned());
+    }
 
     let updated_at_ms = record.decided_at_ms.unwrap_or(record.created_at_ms);
 
@@ -706,7 +722,14 @@ fn project_card(card: &Card, input: &InboxProjectionInput) -> Option<InboxProjec
         return None;
     }
 
-    let tier = if effective_state != CardLifecycleState::Open {
+    let latest_response = card.responses.last();
+    let has_undelivered_answer = matches!(
+        effective_state,
+        CardLifecycleState::Responded | CardLifecycleState::Resolved
+    ) && latest_response.and_then(|r| r.delivery_status)
+        == Some(CardAnswerDeliveryStatus::Recorded);
+
+    let tier = if effective_state != CardLifecycleState::Open && !has_undelivered_answer {
         InboxTier::Resolved
     } else {
         match &card.kind {
@@ -727,11 +750,28 @@ fn project_card(card: &Card, input: &InboxProjectionInput) -> Option<InboxProjec
     if let Some(ref scope_id) = card.scope_id {
         metadata.insert("scope_id".to_owned(), scope_id.as_str().to_owned());
     }
+    if let Some(ref dedup_key) = card.dedup_key {
+        metadata.insert(META_DEDUP_KEY.to_owned(), dedup_key.clone());
+    }
     if !card.responses.is_empty() {
         metadata.insert(
             "responses_count".to_owned(),
             card.responses.len().to_string(),
         );
+    }
+    if let Some(resp) = latest_response {
+        if let Some(status) = resp.delivery_status {
+            metadata.insert(
+                META_ANSWER_DELIVERY_STATUS.to_owned(),
+                status.as_str().to_owned(),
+            );
+        }
+        if !resp.resumed_targets.is_empty() {
+            metadata.insert(
+                META_ANSWER_RESUMED_TARGETS.to_owned(),
+                resp.resumed_targets.join(","),
+            );
+        }
     }
     if let Some(ref parent) = card.parent_card_id {
         metadata.insert("parent_card_id".to_owned(), parent.clone());
@@ -794,6 +834,7 @@ fn project_card(card: &Card, input: &InboxProjectionInput) -> Option<InboxProjec
             checks,
             ..
         } => {
+            metadata.insert(META_QUIET_HANDOFF.to_owned(), "true".to_owned());
             if let Some(b) = branch {
                 metadata.insert("branch".to_owned(), b.clone());
             }
@@ -885,6 +926,23 @@ fn project_card(card: &Card, input: &InboxProjectionInput) -> Option<InboxProjec
                 .unwrap_or(0),
         );
 
+    let project_slug = input
+        .swarm_projects
+        .get(&card.swarm_id)
+        .cloned()
+        .or_else(|| {
+            card.scope_id
+                .as_ref()
+                .and_then(|sc| input.scope_projects.get(sc))
+                .cloned()
+        });
+    if project_slug
+        .as_ref()
+        .is_some_and(|slug| input.sealed_projects.contains(slug))
+    {
+        metadata.insert(META_PROJECT_SEALED.to_owned(), "true".to_owned());
+    }
+
     Some(InboxProjectionItem {
         id: card_item_id,
         card_id: Some(card.card_id.clone()),
@@ -897,7 +955,7 @@ fn project_card(card: &Card, input: &InboxProjectionInput) -> Option<InboxProjec
             .clone()
             .or_else(|| input.swarm_scopes.get(&card.swarm_id).cloned()),
         swarm_id: (!card.swarm_id.as_str().is_empty()).then(|| card.swarm_id.clone()),
-        project_slug: input.swarm_projects.get(&card.swarm_id).cloned(),
+        project_slug,
         peer_id: input.peer_id.clone(),
         node_label: input.node_label.clone(),
         title,
@@ -960,6 +1018,14 @@ fn project_legacy_decision(
         ),
     };
 
+    let project_slug = input.swarm_projects.get(&entry.swarm_id).cloned();
+    if project_slug
+        .as_ref()
+        .is_some_and(|slug| input.sealed_projects.contains(slug))
+    {
+        metadata.insert(META_PROJECT_SEALED.to_owned(), "true".to_owned());
+    }
+
     InboxProjectionItem {
         id: format!("decision:{}:{}", entry.swarm_id, id_suffix),
         card_id: None,
@@ -969,7 +1035,7 @@ fn project_legacy_decision(
         card_kind: None,
         scope_id: input.swarm_scopes.get(&entry.swarm_id).cloned(),
         swarm_id: Some(entry.swarm_id.clone()),
-        project_slug: input.swarm_projects.get(&entry.swarm_id).cloned(),
+        project_slug,
         peer_id: input.peer_id.clone().or_else(|| entry.origin_peer.clone()),
         node_label: input.node_label.clone(),
         title,
@@ -1023,6 +1089,14 @@ fn project_legacy_alert(entry: &BoardEntry, input: &InboxProjectionInput) -> Inb
         ),
     };
 
+    let project_slug = input.swarm_projects.get(&entry.swarm_id).cloned();
+    if project_slug
+        .as_ref()
+        .is_some_and(|slug| input.sealed_projects.contains(slug))
+    {
+        metadata.insert(META_PROJECT_SEALED.to_owned(), "true".to_owned());
+    }
+
     InboxProjectionItem {
         id: format!("alert:{}:{}", entry.swarm_id, id_suffix),
         card_id: None,
@@ -1032,7 +1106,7 @@ fn project_legacy_alert(entry: &BoardEntry, input: &InboxProjectionInput) -> Inb
         card_kind: None,
         scope_id: input.swarm_scopes.get(&entry.swarm_id).cloned(),
         swarm_id: Some(entry.swarm_id.clone()),
-        project_slug: input.swarm_projects.get(&entry.swarm_id).cloned(),
+        project_slug,
         peer_id: input.peer_id.clone().or_else(|| entry.origin_peer.clone()),
         node_label: input.node_label.clone(),
         title,
@@ -1169,6 +1243,8 @@ mod tests {
             state,
             created_at_ms,
             expires_at_ms,
+            dedup_key: None,
+            reply_to_member: None,
             responses: Vec::new(),
         }
     }
@@ -1390,6 +1466,8 @@ mod tests {
             text: Some("looks good".to_owned()),
             data_json: None,
             next_state: Some(CardLifecycleState::Resolved),
+            delivery_status: None,
+            resumed_targets: Vec::new(),
             created_at_ms: 12_000,
         });
 
@@ -1437,6 +1515,8 @@ mod tests {
                 SwarmId::from("sw-alpha"),
                 ProjectSlug::from("epsilon"),
             )]),
+            scope_projects: BTreeMap::new(),
+            sealed_projects: BTreeSet::new(),
             swarm_scopes: BTreeMap::new(),
             activity_timestamps: BTreeMap::new(),
             peer_id: Some(PeerId::from("peer-local")),
@@ -1648,6 +1728,8 @@ mod tests {
             text: Some("added more context".to_owned()),
             data_json: None,
             next_state: None,
+            delivery_status: None,
+            resumed_targets: Vec::new(),
             created_at_ms: 5_000,
         });
 
@@ -1988,6 +2070,8 @@ mod tests {
             state,
             created_at_ms: 1_000,
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             responses: Vec::new(),
         }
     }
@@ -2182,5 +2266,178 @@ mod tests {
             );
             assert_eq!(reloaded.latest_ops().len(), 2);
         });
+    }
+
+    #[test]
+    fn phase1_metadata_undelivered_answer_visibility_quiet_handoff_and_sealed_tag() {
+        let mut recorded_q = sample_card(
+            "q-undelivered",
+            CardKind::Question {
+                prompt: "Pick rollout strategy?".to_owned(),
+                choices: vec![],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            CardLifecycleState::Responded,
+            1_000,
+            None,
+        );
+        recorded_q.dedup_key = Some("ask:sw-alpha:rollout".to_owned());
+        recorded_q.responses.push(CardResponse {
+            response_id: "resp-rec".to_owned(),
+            card_id: "q-undelivered".to_owned(),
+            from: "user".to_owned(),
+            delegated_by: None,
+            selected_choices: vec![],
+            action: None,
+            text: Some("Use canary".to_owned()),
+            data_json: None,
+            next_state: Some(CardLifecycleState::Responded),
+            delivery_status: Some(CardAnswerDeliveryStatus::Recorded),
+            resumed_targets: Vec::new(),
+            created_at_ms: 2_000,
+        });
+
+        let mut resumed_q = sample_card(
+            "q-resumed",
+            CardKind::Question {
+                prompt: "Already resumed?".to_owned(),
+                choices: vec![],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            CardLifecycleState::Responded,
+            1_100,
+            None,
+        );
+        resumed_q.responses.push(CardResponse {
+            response_id: "resp-res".to_owned(),
+            card_id: "q-resumed".to_owned(),
+            from: "user".to_owned(),
+            delegated_by: None,
+            selected_choices: vec![],
+            action: None,
+            text: Some("Ship it".to_owned()),
+            data_json: None,
+            next_state: Some(CardLifecycleState::Responded),
+            delivery_status: Some(CardAnswerDeliveryStatus::Resumed),
+            resumed_targets: vec!["coordinator".to_owned()],
+            created_at_ms: 2_100,
+        });
+
+        let handoff = sample_card(
+            "handoff-1",
+            CardKind::Handoff {
+                branch: Some("feat/p1".to_owned()),
+                commit: Some("abc1234".to_owned()),
+                tree: None,
+                checks: vec!["nextest".to_owned()],
+                summary: "Phase 1 ready for review".to_owned(),
+            },
+            CardLifecycleState::Open,
+            1_200,
+            None,
+        );
+
+        let snap = project_inbox(InboxProjectionInput {
+            cards: vec![recorded_q, resumed_q, handoff],
+            swarm_projects: BTreeMap::from([(
+                SwarmId::from("sw-alpha"),
+                ProjectSlug::from("vault"),
+            )]),
+            sealed_projects: BTreeSet::from([ProjectSlug::from("vault")]),
+            now_ms: 3_000,
+            include_snoozed: true,
+            include_resolved: false,
+            ..InboxProjectionInput::default()
+        });
+
+        // `q-undelivered` stays visible in active Questions tier; `q-resumed` is in Resolved (filtered out).
+        let ids: Vec<&str> = snap
+            .items
+            .iter()
+            .filter_map(|i| i.card_id.as_deref())
+            .collect();
+        assert_eq!(ids, vec!["q-undelivered", "handoff-1"]);
+
+        let q_item = &snap.items[0];
+        assert_eq!(q_item.tier, InboxTier::Questions);
+        assert_eq!(
+            q_item.metadata.get(META_DEDUP_KEY).map(String::as_str),
+            Some("ask:sw-alpha:rollout")
+        );
+        assert_eq!(
+            q_item
+                .metadata
+                .get(META_ANSWER_DELIVERY_STATUS)
+                .map(String::as_str),
+            Some("recorded")
+        );
+        assert_eq!(
+            q_item.metadata.get(META_PROJECT_SEALED).map(String::as_str),
+            Some("true")
+        );
+
+        let h_item = &snap.items[1];
+        assert_eq!(h_item.tier, InboxTier::AlertsAndUpdates);
+        assert_eq!(
+            h_item.metadata.get(META_QUIET_HANDOFF).map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            h_item.metadata.get(META_PROJECT_SEALED).map(String::as_str),
+            Some("true")
+        );
+
+        // With include_resolved=true, `q-resumed` exposes delivery metadata cleanly.
+        let snap_all = project_inbox(InboxProjectionInput {
+            cards: vec![{
+                let mut c = sample_card(
+                    "q-resumed",
+                    CardKind::Question {
+                        prompt: "Already resumed?".to_owned(),
+                        choices: vec![],
+                        multi_select: false,
+                        allow_freeform: true,
+                    },
+                    CardLifecycleState::Responded,
+                    1_100,
+                    None,
+                );
+                c.responses.push(CardResponse {
+                    response_id: "resp-res".to_owned(),
+                    card_id: "q-resumed".to_owned(),
+                    from: "user".to_owned(),
+                    delegated_by: None,
+                    selected_choices: vec![],
+                    action: None,
+                    text: Some("Ship it".to_owned()),
+                    data_json: None,
+                    next_state: Some(CardLifecycleState::Responded),
+                    delivery_status: Some(CardAnswerDeliveryStatus::Resumed),
+                    resumed_targets: vec!["coordinator".to_owned()],
+                    created_at_ms: 2_100,
+                });
+                c
+            }],
+            now_ms: 3_000,
+            include_resolved: true,
+            ..InboxProjectionInput::default()
+        });
+        assert_eq!(snap_all.items[0].tier, InboxTier::Resolved);
+        assert_eq!(
+            snap_all.items[0]
+                .metadata
+                .get(META_ANSWER_DELIVERY_STATUS)
+                .map(String::as_str),
+            Some("resumed")
+        );
+        assert_eq!(
+            snap_all.items[0]
+                .metadata
+                .get(META_ANSWER_RESUMED_TARGETS)
+                .map(String::as_str),
+            Some("coordinator")
+        );
     }
 }

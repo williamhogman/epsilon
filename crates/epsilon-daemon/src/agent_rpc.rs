@@ -980,12 +980,39 @@ impl DaemonState {
         )
         .map_err(map_core_err)?;
 
-        self.check_and_record_scope_spawn_budget_n(
+        if let Err(err) = self.check_and_record_scope_spawn_budget_n(
             &caller.scope_id,
             spawn_count,
             &parent_prov.root_trigger_id,
-        )
-        .map_err(map_core_err)?;
+        ) {
+            if err.to_string().contains("recovery_budget_exhausted") {
+                let dedup_key =
+                    epsilon_core::bubble::loop_guard_alert_dedup_key(&parent_prov.root_trigger_id);
+                let mut details = BTreeMap::new();
+                details.insert("scope_id".to_owned(), caller.scope_id.as_str().to_owned());
+                details.insert(
+                    "root_trigger_id".to_owned(),
+                    parent_prov.root_trigger_id.clone(),
+                );
+                details.insert("spawn_count".to_owned(), spawn_count.to_string());
+                let _ = self
+                    .emit_deduplicated_escalation_card(
+                        &caller.scope_id,
+                        &dedup_key,
+                        "recovery_budget_exhausted",
+                        epsilon_proto::AlertSeverity::Critical,
+                        Some(format!(
+                            "Recovery/spawn budget exhausted in '{}'",
+                            caller.scope_id
+                        )),
+                        err.to_string(),
+                        details,
+                        Some(epsilon_core::COORDINATOR_NAME.to_owned()),
+                    )
+                    .await;
+            }
+            return Err(map_core_err(err));
+        }
 
         Ok(child_prov)
     }
@@ -1497,6 +1524,48 @@ impl DaemonState {
             ));
         }
         self.set_session_disposition(session_id, disposition.clone());
+        // Phase 1 hard-blocker surfacing: when a structured owner-requiring `AgentDisposition::Blocked`
+        // (rewind budget exhausted, rewind recovery needs owner, or model loop/cap) is set on a
+        // swarm coordinator or unparented session, emit 1 canonical deduplicated `@user` Alert Card
+        // (zero prose inference, zero invented thresholds, zero automatic LLM wakes).
+        if let AgentDisposition::Blocked { reason } = &disposition
+            && matches!(
+                reason,
+                epsilon_proto::BlockReason::RewindBudgetExhausted
+                    | epsilon_proto::BlockReason::RewindRecoveryNeedsOwner
+                    | epsilon_proto::BlockReason::ModelLoopOrCap
+            )
+            && let Some((scope_id, reply_to)) =
+                self.top_level_session_escalation_target(session_id).await
+        {
+            let reason_slug = match reason {
+                epsilon_proto::BlockReason::RewindBudgetExhausted => "rewind_budget_exhausted",
+                epsilon_proto::BlockReason::RewindRecoveryNeedsOwner => {
+                    "rewind_recovery_needs_owner"
+                }
+                epsilon_proto::BlockReason::ModelLoopOrCap => "model_loop_or_cap",
+                _ => "blocked",
+            };
+            let dedup_key = format!("blocker:{scope_id}:{session_id}:{reason_slug}");
+            let mut details = BTreeMap::new();
+            details.insert("scope_id".to_owned(), scope_id.as_str().to_owned());
+            details.insert("session_id".to_owned(), session_id.as_str().to_owned());
+            details.insert("block_reason".to_owned(), reason_slug.to_owned());
+            let _ = self
+                .emit_deduplicated_escalation_card(
+                    &scope_id,
+                    &dedup_key,
+                    "hard_blocker_needs_owner",
+                    epsilon_proto::AlertSeverity::Error,
+                    Some(format!("Hard blocker in '{scope_id}' ({reason_slug})")),
+                    format!(
+                        "Session '{session_id}' in '{scope_id}' entered Blocked({reason_slug}) and requires owner intervention."
+                    ),
+                    details,
+                    reply_to,
+                )
+                .await;
+        }
         Ok(json!({
             "session_id": session_id,
             "disposition": disposition,

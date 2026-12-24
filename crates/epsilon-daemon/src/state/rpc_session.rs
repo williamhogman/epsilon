@@ -2262,14 +2262,78 @@ impl DaemonState {
 
     pub(super) async fn rpc_schedule_create(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: ScheduleCreateParams = parse_params(params)?;
         validate_id_slug("session_id", params.session_id.as_str())?;
+        let not_found_msg = format!("session '{}' not found", params.session_id);
         if !epsilon_core::reflection::is_synthesis_trigger_id(params.session_id.as_str()) {
-            self.ensure_session_loaded(&params.session_id)
+            let record = self
+                .ensure_session_loaded(&params.session_id)
                 .await
                 .map_err(map_core_err)?;
+            // Phase 1 policy: agent callers MUST NOT create schedules targeting `user-agent`
+            // (Global CoS); HumanOperator owner paths remain preserved.
+            if matches!(caller, super::CallerKind::Agent(_)) {
+                let ua_session_matches = {
+                    let ua_scope = ScopeId::from(USER_AGENT_SCOPE_ID);
+                    match self.cos_registry.lock().await.instance(&ua_scope) {
+                        Ok(store) => store
+                            .status()
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|ua| ua.session_id == params.session_id),
+                        Err(_) => false,
+                    }
+                };
+                let targets_user_agent = ua_session_matches
+                    || params.session_id.as_str() == USER_AGENT_SCOPE_ID
+                    || record
+                        .cos_id
+                        .as_ref()
+                        .is_some_and(|cid| cid.as_str() == USER_AGENT_SCOPE_ID);
+                if targets_user_agent {
+                    return Err(RpcError::new(
+                        error_codes::SECURITY_DENIED,
+                        "agent callers cannot create schedules targeting user-agent (Global CoS)",
+                    ));
+                }
+            }
+            let target_project = if let Some(slug) = record.project_slug.clone() {
+                Some(slug)
+            } else if let Some(ref swid) = record.swarm_id {
+                self.swarm_owning_project(swid).await
+            } else if let Some(ref cid) = record.cos_id {
+                self.scope_owning_project_including_cos(cid).await
+            } else if let Ok(sc) = ScopeId::new(params.session_id.as_str()) {
+                self.scope_owning_project_including_cos(&sc).await
+            } else {
+                None
+            };
+            self.enforce_single_voice_and_project_boundary(
+                &caller,
+                target_project.as_ref(),
+                true,
+                "schedule.create",
+                Some(&not_found_msg),
+            )
+            .await?;
+        } else if matches!(caller, super::CallerKind::Agent(_)) {
+            let target_project = ScopeId::new(params.session_id.as_str()).ok();
+            let owning_project = match target_project {
+                Some(ref sc) => self.scope_owning_project_including_cos(sc).await,
+                None => None,
+            };
+            self.enforce_single_voice_and_project_boundary(
+                &caller,
+                owning_project.as_ref(),
+                true,
+                "schedule.create",
+                Some(&not_found_msg),
+            )
+            .await?;
         }
         let info = {
             let mut sched = self.scheduler.lock().await;

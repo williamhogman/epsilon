@@ -15,7 +15,9 @@ use epsilon_proto::{
 };
 
 use epsilon_ui_model::{
-    AgentsRosterView, OnboardingView, extract_cos_triage, format_delegation_chain_display,
+    AgentsRosterView, OnboardingView, ProjectBoundaryResolution, extract_answer_delivery,
+    extract_cos_triage, format_delegation_chain_display, is_quiet_handoff_item,
+    is_sealed_hint_metadata,
 };
 #[cfg(test)]
 use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
@@ -638,12 +640,19 @@ enum DiscussTarget {
     SealedUnavailable { tooltip: String },
 }
 
-fn resolve_discuss_target(state: &WebUiState, slug: Option<&ProjectSlug>) -> DiscussTarget {
-    let Some(proj_slug) = slug else {
-        return DiscussTarget::GlobalCos;
+fn resolve_discuss_target(
+    state: &WebUiState,
+    slug: Option<&ProjectSlug>,
+    sealed_hint: bool,
+    unverified_remote_scope: bool,
+) -> DiscussTarget {
+    let boundary = if slug.is_none() && unverified_remote_scope {
+        ProjectBoundaryResolution::UnknownProject
+    } else {
+        state.classify_project_slug_boundary(slug, sealed_hint)
     };
-    let is_sealed = state.is_project_sealed(proj_slug);
-    if let Some(cos) = state.project_cos(proj_slug)
+    if let Some(proj_slug) = slug
+        && let Some(cos) = state.project_cos(proj_slug)
         && cos.enabled
     {
         let (node_lbl, online) = state.cos_pinned_node_status(cos);
@@ -652,23 +661,45 @@ fn resolve_discuss_target(state: &WebUiState, slug: Option<&ProjectSlug>) -> Dis
                 slug: proj_slug.clone(),
             };
         }
-        if is_sealed {
-            let lbl = node_lbl.unwrap_or_else(|| "remote node".to_owned());
-            return DiscussTarget::SealedUnavailable {
-                tooltip: format!(
-                    "cos.{}'s pinned node ({lbl}) is offline, and Global Chief of Staff cannot view Sealed project items.",
-                    proj_slug.as_str()
-                ),
-            };
-        }
-    } else if is_sealed {
-        return DiscussTarget::SealedUnavailable {
-            tooltip: format!(
-                "Global Chief of Staff cannot view Sealed project '{}' items. Enable cos.{} to discuss privately.",
+        // Strict Single-Voice: offline enabled Project CoS ALWAYS blocks (ZERO Global CoS fallback!).
+        let lbl = node_lbl.unwrap_or_else(|| "remote node".to_owned());
+        let tooltip = if boundary.must_fail_closed() {
+            format!(
+                "cos.{}'s pinned node ({lbl}) is offline, and Global Chief of Staff cannot view Sealed project items.",
+                proj_slug.as_str()
+            )
+        } else {
+            format!(
+                "cos.{}'s pinned node ({lbl}) is offline. Reconnect {lbl} to discuss this project's items with cos.{}.",
                 proj_slug.as_str(),
                 proj_slug.as_str()
-            ),
+            )
         };
+        return DiscussTarget::SealedUnavailable { tooltip };
+    } else if boundary.must_fail_closed() {
+        let tooltip = match boundary {
+            ProjectBoundaryResolution::UnknownProject => {
+                let slug_lbl = slug.map(|s| s.as_str()).unwrap_or("unknown");
+                format!(
+                    "Cannot verify privacy boundary for project '{slug_lbl}' (project metadata not loaded). Global Chief of Staff handoff is blocked to protect Sealed items."
+                )
+            }
+            ProjectBoundaryResolution::Sealed => {
+                if let Some(proj_slug) = slug {
+                    format!(
+                        "Global Chief of Staff cannot view Sealed project '{}' items. Enable cos.{} to discuss privately.",
+                        proj_slug.as_str(),
+                        proj_slug.as_str()
+                    )
+                } else {
+                    "Global Chief of Staff cannot view Sealed project items.".to_owned()
+                }
+            }
+            ProjectBoundaryResolution::NoProject | ProjectBoundaryResolution::KnownStandard => {
+                String::new()
+            }
+        };
+        return DiscussTarget::SealedUnavailable { tooltip };
     }
     DiscussTarget::GlobalCos
 }
@@ -904,6 +935,9 @@ fn render_projection_item(
         r#"<span class="eps-chip {status_cls}">{}</span>"#,
         escape_html(status_lbl)
     );
+    if is_quiet_handoff_item(item) {
+        out.push_str(r#"<span class="eps-chip eps-chip-quiet-handoff">Quiet handoff</span>"#);
+    }
     let item_ts_ms = if item.updated_at_ms > 0 {
         item.updated_at_ms
     } else {
@@ -948,7 +982,7 @@ fn render_projection_item(
     if let Some(triage) = extract_cos_triage(&item.metadata) {
         let _ = write!(
             out,
-            r#"<div class="eps-cos-triage-strip" role="note" aria-label="Advisory Chief of Staff recommendation"><span class="eps-cos-triage-actor">{} recommends</span><span class="eps-cos-triage-sep" aria-hidden="true">·</span><span class="eps-cos-triage-text">{}</span></div>"#,
+            r#"<div class="eps-cos-triage-strip" role="note" aria-label="Advisory Chief of Staff recommendation"><span class="eps-cos-triage-actor">Advisory · {} recommends</span><span class="eps-cos-triage-sep" aria-hidden="true">·</span><span class="eps-cos-triage-text">{}</span></div>"#,
             escape_html(&triage.by),
             escape_html(&triage.recommendation)
         );
@@ -1003,9 +1037,39 @@ fn render_projection_item(
         );
     }
 
+    if let Some(delivery) = extract_answer_delivery(&item.metadata) {
+        if delivery.is_recorded_not_resumed() {
+            out.push_str(
+                r#"<div class="eps-card-delivery is-recorded" role="status">Answer recorded (target not resumed)</div>"#,
+            );
+        } else if delivery.is_resumed() {
+            if delivery.resumed_targets.is_empty() {
+                out.push_str(
+                    r#"<div class="eps-card-delivery is-resumed" role="status">Answer delivered</div>"#,
+                );
+            } else {
+                let targets = delivery
+                    .resumed_targets
+                    .iter()
+                    .map(|t| format!("@{}", t.trim_start_matches('@')))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = write!(
+                    out,
+                    r#"<div class="eps-card-delivery is-resumed" role="status">Answer delivered · resumed {}</div>"#,
+                    escape_html(&targets)
+                );
+            }
+        }
+    }
+
     render_card_error(card_error, out);
 
-    let discuss = resolve_discuss_target(state, item_project.as_ref());
+    let sealed_hint = is_sealed_hint_metadata(&item.metadata);
+    let unverified_scope = item_project.is_none()
+        && state.classify_item_boundary(item) == ProjectBoundaryResolution::UnknownProject;
+    let discuss =
+        resolve_discuss_target(state, item_project.as_ref(), sealed_hint, unverified_scope);
     render_snooze_footer(
         card_id,
         &peer_attr,
@@ -2667,7 +2731,13 @@ fn render_web_card(
             .project_slug
             .cloned()
             .or_else(|| state.resolve_card_project_slug(&card.card_id));
-        let discuss = resolve_discuss_target(state, card_project.as_ref());
+        let unverified_scope = card_project.is_none()
+            && (card
+                .swarm_id
+                .as_ref()
+                .is_some_and(|s| !s.as_str().trim().is_empty())
+                || state.is_remote_peer_id(card.peer_id.as_ref()));
+        let discuss = resolve_discuss_target(state, card_project.as_ref(), false, unverified_scope);
         render_snooze_footer(
             &card.card_id,
             &peer_attr,
@@ -2792,7 +2862,7 @@ fn render_approval_card(
             .cloned()
             .or_else(|| (!rec.project.as_str().trim().is_empty()).then_some(rec.project.clone()))
             .or_else(|| state.resolve_card_project_slug(&rec.approval_id));
-        let discuss = resolve_discuss_target(state, rec_project.as_ref());
+        let discuss = resolve_discuss_target(state, rec_project.as_ref(), false, false);
         render_snooze_footer(
             &rec.approval_id,
             &peer_attr,
@@ -3891,6 +3961,72 @@ mod tests {
         assert!(
             appr_html.contains("disabled") && appr_html.contains("cos.vault"),
             "Sealed ApprovalRecord must render disabled fail-closed Discuss button: {appr_html}"
+        );
+    }
+
+    #[test]
+    fn upward_p1_renders_advisory_pill_delivery_status_quiet_handoff_and_unknown_project_fail_closed()
+     {
+        let state = WebUiState::new();
+        let mut recorded_meta = BTreeMap::new();
+        recorded_meta.insert("cos_triage_by".to_owned(), "cos.atlas".to_owned());
+        recorded_meta.insert(
+            "cos_triage_recommendation".to_owned(),
+            "Verify checksums before approving.".to_owned(),
+        );
+        recorded_meta.insert("answer_delivery_status".to_owned(), "recorded".to_owned());
+
+        let recorded_item = InboxProjectionItem {
+            id: "c-rec".to_owned(),
+            card_id: Some("c-rec".to_owned()),
+            tier: InboxTier::Questions,
+            card_kind: Some("question".to_owned()),
+            project_slug: Some(ProjectSlug::from("unloaded-proj")),
+            title: "Deploy now?".to_owned(),
+            summary: "Needs confirmation.".to_owned(),
+            status: "responded".to_owned(),
+            metadata: recorded_meta,
+            ..InboxProjectionItem::default()
+        };
+
+        let mut html = String::new();
+        render_projection_item(&state, &recorded_item, false, &mut html);
+        assert!(
+            html.contains("Advisory · cos.atlas recommends"),
+            "html: {html}"
+        );
+        assert!(
+            html.contains("Answer recorded (target not resumed)"),
+            "html: {html}"
+        );
+        assert!(
+            html.contains("disabled") && html.contains("privacy boundary"),
+            "unknown project Discuss button must fail closed: {html}"
+        );
+
+        let mut resumed_meta = BTreeMap::new();
+        resumed_meta.insert("answer_delivery_status".to_owned(), "resumed".to_owned());
+        resumed_meta.insert(
+            "answer_resumed_targets".to_owned(),
+            "coordinator, maker-1".to_owned(),
+        );
+        resumed_meta.insert("quiet_handoff".to_owned(), "true".to_owned());
+        let resumed_item = InboxProjectionItem {
+            id: "c-res".to_owned(),
+            card_id: Some("c-res".to_owned()),
+            tier: InboxTier::AlertsAndUpdates,
+            card_kind: Some("handoff".to_owned()),
+            title: "Worker completed".to_owned(),
+            status: "open".to_owned(),
+            metadata: resumed_meta,
+            ..InboxProjectionItem::default()
+        };
+        let mut html2 = String::new();
+        render_projection_item(&state, &resumed_item, false, &mut html2);
+        assert!(html2.contains("Quiet handoff"), "html2: {html2}");
+        assert!(
+            html2.contains("Answer delivered · resumed @coordinator, @maker-1"),
+            "html2: {html2}"
         );
     }
 }

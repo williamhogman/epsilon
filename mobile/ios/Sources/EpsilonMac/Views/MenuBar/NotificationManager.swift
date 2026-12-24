@@ -46,7 +46,13 @@ final class NotificationManager {
             intentIdentifiers: [],
             options: []
         )
-        center.setNotificationCategories([approvalCategory, questionCategory])
+        let alertCategory = UNNotificationCategory(
+            identifier: "epsilon.inbox.alert",
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([approvalCategory, questionCategory, alertCategory])
 
         Task { @MainActor [weak self] in
             guard let self, self.isBundledApp else { return }
@@ -57,47 +63,45 @@ final class NotificationManager {
         }
     }
 
-    /// Posts local macOS notifications for active urgent Inbox items (Approvals
-    /// and blocking Questions), deduplicated by `item.actionTargetId`.
-    /// Safe no-op when unbundled.
-    func notifyUrgentItems(_ items: [InboxProjectionItem]) {
+    /// Posts local macOS notifications for active actionable Inbox items (Approvals,
+    /// Questions, non-quiet Alerts), suppressing quiet Handoffs, deduplicated by
+    /// `item.notificationDedupKey`, and fail-closed redacting `Sealed` or unknown-project
+    /// items. Safe no-op when unbundled.
+    func notifyUrgentItems(
+        _ items: [InboxProjectionItem],
+        knownStandardProjectSlugs: Set<String> = [],
+        knownSealedProjectSlugs: Set<String> = []
+    ) {
         guard isBundledApp else { return }
         if !isConfigured {
             configureIfBundled()
         }
 
-        let urgentItems = items.filter { item in
-            (item.isApproval && item.tier.isActive) || item.tier == .questions
-        }
-        guard !urgentItems.isEmpty else { return }
-
-        for item in urgentItems {
-            let key = item.actionTargetId
-            guard !key.isEmpty, !deliveredKeys.contains(key) else { continue }
-            recordDeliveredKey(key)
-
-            let identifier = "epsilon.inbox.\(key)"
-            let titlePrefix = item.isApproval ? "Approval Needed" : "Question"
-            let title = "\(titlePrefix) — \(item.displayTitle)"
-            let subtitle = provenanceSubtitle(for: item)
-            let body = conciseBody(for: item)
-            let threadIdentifier = item.swarmId ?? item.nodeLabel ?? "epsilon-inbox"
-            let categoryIdentifier = item.isApproval ? "epsilon.inbox.approval" : "epsilon.inbox.question"
+        for item in items {
+            guard let payload = InboxNotificationPolicy.buildLocalNotification(
+                for: item,
+                knownStandardProjectSlugs: knownStandardProjectSlugs,
+                knownSealedProjectSlugs: knownSealedProjectSlugs
+            ) else {
+                continue
+            }
+            guard !deliveredKeys.contains(payload.dedupKey) else { continue }
+            recordDeliveredKey(payload.dedupKey)
 
             Task { @MainActor [weak self] in
                 guard let self, self.isBundledApp else { return }
                 let content = UNMutableNotificationContent()
-                content.title = title
-                if !subtitle.isEmpty {
-                    content.subtitle = subtitle
+                content.title = payload.title
+                if !payload.subtitle.isEmpty {
+                    content.subtitle = payload.subtitle
                 }
-                content.body = body
-                content.sound = .default
-                content.threadIdentifier = threadIdentifier
-                content.categoryIdentifier = categoryIdentifier
+                content.body = payload.body
+                content.sound = payload.urgent ? .default : nil
+                content.threadIdentifier = payload.threadIdentifier
+                content.categoryIdentifier = payload.categoryIdentifier
 
                 let request = UNNotificationRequest(
-                    identifier: identifier,
+                    identifier: payload.identifier,
                     content: content,
                     trigger: nil
                 )
@@ -119,30 +123,6 @@ final class NotificationManager {
         }
         deliveredKeys.insert(key)
         deliveredOrder.append(key)
-    }
-
-    private func provenanceSubtitle(for item: InboxProjectionItem) -> String {
-        let parts: [String] = [item.nodeLabel, item.projectSlug, item.swarmId]
-            .compactMap { raw in
-                guard let raw else { return nil }
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed.isEmpty ? nil : trimmed
-            }
-        return parts.joined(separator: " · ")
-    }
-
-    private func conciseBody(for item: InboxProjectionItem) -> String {
-        let trimmedSummary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = trimmedSummary.isEmpty ? item.displayTitle : trimmedSummary
-        let singleLine = base
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        if singleLine.count > 240 {
-            return String(singleLine.prefix(239)) + "…"
-        }
-        return singleLine
     }
 }
 

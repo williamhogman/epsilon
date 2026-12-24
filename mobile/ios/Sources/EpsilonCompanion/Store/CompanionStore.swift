@@ -80,6 +80,9 @@ final class CompanionStore {
     private var lastAppliedComposerTextVersion: UInt64 = 0
     private var filePreviewRequestSeq: UInt64 = 0
     private var lastUiEffectTask: Task<Void, Never>?
+    let notificationManager = CompanionNotificationManager()
+    private(set) var knownProjectsBySlug: [String: ProjectRecord] = [:]
+    private(set) var projectCosBySlug: [String: CosSummary] = [:]
 
     // MARK: - Computed Properties
 
@@ -299,6 +302,7 @@ final class CompanionStore {
     func start() {
         guard !isPreviewMode, !hasStarted else { return }
         hasStarted = true
+        notificationManager.configureIfBundled()
         Task { @MainActor in
             if let uiModel {
                 await connectionManager.attachUiModel(uiModel) { [weak self] dirty, _ in
@@ -1409,6 +1413,12 @@ final class CompanionStore {
         feedBootstrap("user_agent.status", rawUA)
         pullUiModelSections([.onboarding])
 
+        if let rawProjects {
+            ingestProjectsPayload(rawProjects)
+        }
+        if let rawGateway {
+            ingestGatewayBoundariesPayload(rawGateway)
+        }
         if let rawInbox {
             reprojectInbox(from: rawInbox)
         }
@@ -2294,15 +2304,165 @@ final class CompanionStore {
         }
     }
 
+    var projectBoundarySets: (standard: Set<String>, sealed: Set<String>) {
+        InboxNotificationPolicy.partitionProjectBoundaries(
+            projects: Array(knownProjectsBySlug.values),
+            cosAgents: Array(projectCosBySlug.values)
+        )
+    }
+
+    /// Test & hydration helper to register loaded project and `cos.<slug>` privacy boundaries.
+    func setProjectBoundaries(projects: [ProjectRecord], cosAgents: [CosSummary] = []) {
+        var nextProjects: [String: ProjectRecord] = [:]
+        for p in projects {
+            nextProjects[p.slug] = p
+        }
+        var nextCos: [String: CosSummary] = [:]
+        for c in cosAgents {
+            if let slug = c.project?.trimmingCharacters(in: .whitespacesAndNewlines), !slug.isEmpty {
+                nextCos[slug] = c
+            } else if c.cosId.hasPrefix("cos.") {
+                nextCos[String(c.cosId.dropFirst(4))] = c
+            }
+        }
+        knownProjectsBySlug = nextProjects
+        projectCosBySlug = nextCos
+    }
+
+    private func ingestProjectsPayload(_ rawProjects: JSONValue) {
+        let projectsVal = rawProjects.objectValue?["projects"] ?? rawProjects
+        guard let data = try? JSONEncoder().encode(projectsVal),
+              let decoded = try? JSONDecoder().decode([ProjectRecord].self, from: data) else {
+            return
+        }
+        for p in decoded {
+            knownProjectsBySlug[p.slug] = p
+        }
+    }
+
+    private func ingestGatewayBoundariesPayload(_ rawGateway: JSONValue) {
+        guard let nodesVal = rawGateway.objectValue?["nodes"],
+              let data = try? JSONEncoder().encode(nodesVal),
+              let decodedNodes = try? JSONDecoder().decode([MeshGatewayNode].self, from: data) else {
+            return
+        }
+        for node in decodedNodes {
+            for p in node.projects {
+                knownProjectsBySlug[p.slug] = p
+            }
+            for c in node.cosAgents {
+                if let slug = c.project?.trimmingCharacters(in: .whitespacesAndNewlines), !slug.isEmpty {
+                    projectCosBySlug[slug] = c
+                } else if c.cosId.hasPrefix("cos.") {
+                    projectCosBySlug[String(c.cosId.dropFirst(4))] = c
+                }
+            }
+        }
+    }
+
+    private func resolvedProjectSlug(for item: MobileInboxItem) -> String? {
+        if let raw = item.projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        if let metaSlug = (item.metadata["project_slug"] ?? item.metadata["project"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !metaSlug.isEmpty {
+            return metaSlug
+        }
+        // Peer-qualified swarm lookup ONLY — NEVER cross-match a remote item's bare swarmId
+        // against another peer's swarm!
+        if !item.swarmId.isEmpty {
+            let itemPeer = item.peerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matched = pulse.swarms.first(where: { swarm in
+                guard swarm.swarmId == item.swarmId else { return false }
+                if let itemPeer, !itemPeer.isEmpty {
+                    return swarm.nodePeerId == itemPeer
+                }
+                return swarm.nodePeerId == nil || swarm.nodePeerId == effectiveActiveNodePeerId
+            })?.projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let matched, !matched.isEmpty {
+                return matched
+            }
+        }
+        return nil
+    }
+
+    /// Single-Voice & fail-closed Discuss routing (`Upward Escalation Phase 1`):
+    /// - Routes directly to enabled & reachable `cos.<slug>` when available.
+    /// - Fails closed with a calm banner on `Sealed`, `project_sealed=true`, or unknown project
+    ///   boundary (NEVER routes to Global CoS!).
+    @discardableResult
+    func discussItem(_ item: MobileInboxItem) -> DiscussRoutingDecision {
+        let projectSlug = resolvedProjectSlug(for: item)
+        let boundaries = projectBoundarySets
+        let cos = projectSlug.flatMap { projectCosBySlug[$0] }
+        let itemPeer = item.peerId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isRemotePeer = !itemPeer.isEmpty && itemPeer != "local"
+        let hasUnverifiedScope = (projectSlug == nil) && (!item.swarmId.isEmpty || isRemotePeer)
+
+        let decision = InboxNotificationPolicy.resolveDiscussRouting(
+            projectSlug: projectSlug,
+            isSealedHint: item.isSealedHint,
+            knownStandardProjectSlugs: boundaries.standard,
+            knownSealedProjectSlugs: boundaries.sealed,
+            projectCos: cos,
+            hasUnverifiedScope: hasUnverifiedScope,
+            isPinnedNodeOnline: { peerId in
+                let st = self.connectionManager.status(for: peerId)
+                switch st {
+                case .directQuic, .relayQuic:
+                    return true
+                default:
+                    return self.pulse.nodes
+                        .first(where: { $0.peerId == peerId })?
+                        .status
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased() == "online"
+                }
+            },
+            pinnedNodeLabel: { peerId in
+                self.knownNodes.first(where: { $0.peerId == peerId })?.label
+                    ?? self.pulse.nodes.first(where: { $0.peerId == peerId })?.label
+                    ?? peerId
+            }
+        )
+
+        switch decision {
+        case .failClosed(let banner):
+            // FAIL CLOSED: never switch to Global CoS and never attach Sealed/unknown card!
+            errorBanner = banner
+            errorTick += 1
+            return decision
+
+        case .routeToProjectCos(let slug, let sessionId, let pinnedPeerId):
+            let peerId = pinnedPeerId ?? item.peerId ?? effectiveActiveNodePeerId ?? "local"
+            let target = ChatTarget.agentSession(
+                nodePeerId: peerId,
+                swarmId: nil,
+                agentName: "cos.\(slug)",
+                sessionId: sessionId
+            )
+            let thread = chatThreads.thread(for: target)
+            thread.activeHandoffCard = item
+            selectChatTarget(target, switchToChatTab: true)
+            return decision
+
+        case .routeToGlobalCos:
+            let peerId = item.peerId ?? effectiveActiveNodePeerId ?? "local"
+            let target = ChatTarget.chiefOfStaff(nodePeerId: peerId)
+            let thread = chatThreads.thread(for: target)
+            thread.activeHandoffCard = item
+            selectChatTarget(target, switchToChatTab: true)
+            return decision
+        }
+    }
+
     func handoffToChiefOfStaff(_ item: MobileInboxItem) {
-        let peerId = item.peerId ?? effectiveActiveNodePeerId ?? "local"
-        let target = ChatTarget.chiefOfStaff(nodePeerId: peerId)
-        let thread = chatThreads.thread(for: target)
-        thread.activeHandoffCard = item
-        selectChatTarget(target, switchToChatTab: true)
+        _ = discussItem(item)
     }
 
     /// Jumps from an Inbox card directly to the originating Swarm Board or Agent session.
+    /// NEVER falls back to Global CoS for `Sealed` or unknown-boundary items!
     func openInSwarmContext(_ item: MobileInboxItem) {
         let peerId = item.peerId ?? effectiveActiveNodePeerId ?? "local"
         let swarmId = item.swarmId
@@ -2324,13 +2484,15 @@ final class CompanionStore {
         }
 
         if !swarmId.isEmpty {
-            let swarmLabel = pulse.swarms.first(where: { $0.swarmId == swarmId })?.label ?? swarmId
+            let swarmLabel = pulse.swarms.first(where: {
+                $0.swarmId == swarmId && ($0.nodePeerId == nil || $0.nodePeerId == peerId)
+            })?.label ?? swarmId
             selectChatTarget(
                 .swarmBoard(nodePeerId: peerId, swarmId: swarmId, label: swarmLabel),
                 switchToChatTab: true
             )
         } else {
-            handoffToChiefOfStaff(item)
+            _ = discussItem(item)
         }
     }
 
@@ -2425,6 +2587,14 @@ final class CompanionStore {
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         if let projected = try? EpsilonFFI.parseInboxSnapshot(rawJSON: json, nowMs: nowMs) {
             inbox = projected
+            if !isPreviewMode {
+                let boundaries = projectBoundarySets
+                notificationManager.notifyNewItems(
+                    projected.items,
+                    knownStandardProjectSlugs: boundaries.standard,
+                    knownSealedProjectSlugs: boundaries.sealed
+                )
+            }
         }
     }
 

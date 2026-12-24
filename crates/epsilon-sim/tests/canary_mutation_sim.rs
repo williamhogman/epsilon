@@ -2069,6 +2069,8 @@ impl WorkspaceBoardSut for RealWorkspaceBoardSut {
                 parent_card_id: None,
                 to: vec!["owner".to_owned()],
                 expires_at_ms: None,
+                dedup_key: None,
+                reply_to_member: None,
                 kind: CardKind::Question {
                     prompt: "Proceed with rollout?".to_owned(),
                     choices: vec![
@@ -2508,6 +2510,8 @@ async fn verify_workspace_and_board_invariants<S: WorkspaceBoardSut>(
             text: Some("Approved".to_owned()),
             data_json: None,
             next_state: Some(CardLifecycleState::Resolved),
+            delivery_status: None,
+            resumed_targets: Vec::new(),
         },
     )
     .await
@@ -2525,6 +2529,8 @@ async fn verify_workspace_and_board_invariants<S: WorkspaceBoardSut>(
                 text: Some("Try reopening terminal card".to_owned()),
                 data_json: None,
                 next_state: Some(CardLifecycleState::Open),
+                delivery_status: None,
+                resumed_targets: Vec::new(),
             },
         )
         .await;
@@ -2546,6 +2552,8 @@ async fn verify_workspace_and_board_invariants<S: WorkspaceBoardSut>(
             text: Some("Late response after Resolved".to_owned()),
             data_json: None,
             next_state: Some(CardLifecycleState::Responded),
+            delivery_status: None,
+            resumed_targets: Vec::new(),
         },
     )
     .await

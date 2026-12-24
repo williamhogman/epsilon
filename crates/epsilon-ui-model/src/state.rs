@@ -789,6 +789,130 @@ pub fn extract_cos_triage(metadata: &BTreeMap<String, String>) -> Option<CosTria
     })
 }
 
+/// Canonical redacted title for `Sealed` or unknown-boundary local notifications (`PR-08`).
+pub const REDACTED_NOTIFICATION_TITLE: &str = "Private item requires attention";
+
+/// Canonical redacted body for `Sealed` or unknown-boundary local notifications (`PR-08`).
+pub const REDACTED_NOTIFICATION_BODY: &str = "Open Epsilon to view details";
+
+/// Structured answer delivery status projected from `answer_delivery_status` and
+/// `answer_resumed_targets` metadata keys (`Upward Escalation Phase 1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerDeliveryInfo {
+    /// Canonical status string (`"recorded"` or `"resumed"`).
+    pub status: String,
+    /// Target agent names resumed by the answer (empty when `"recorded"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_targets: Vec<String>,
+}
+
+impl AnswerDeliveryInfo {
+    pub fn is_recorded_not_resumed(&self) -> bool {
+        self.status.eq_ignore_ascii_case("recorded")
+    }
+
+    pub fn is_resumed(&self) -> bool {
+        self.status.eq_ignore_ascii_case("resumed")
+    }
+}
+
+/// Extract structured answer delivery status from `InboxProjectionItem.metadata`.
+pub fn extract_answer_delivery(metadata: &BTreeMap<String, String>) -> Option<AnswerDeliveryInfo> {
+    let status = metadata
+        .get("answer_delivery_status")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_ascii_lowercase();
+    let resumed_targets = metadata
+        .get("answer_resumed_targets")
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(AnswerDeliveryInfo {
+        status,
+        resumed_targets,
+    })
+}
+
+/// Return `true` iff `metadata` carries the positive `project_sealed=true` hint.
+///
+/// NOTE: `false` is NEVER an affirmative signal that an item is `Standard`! Callers MUST also
+/// verify project boundary knowledge and fail closed on unknown projects.
+pub fn is_sealed_hint_metadata(metadata: &BTreeMap<String, String>) -> bool {
+    metadata
+        .get("project_sealed")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
+/// Return `true` iff `item` represents a quiet `CardKind::Handoff` completion that must NEVER
+/// emit noisy OS/browser notifications.
+pub fn is_quiet_handoff_item(item: &InboxProjectionItem) -> bool {
+    item.card_kind
+        .as_deref()
+        .is_some_and(|k| k.trim().eq_ignore_ascii_case("handoff"))
+        || item
+            .metadata
+            .get("quiet_handoff")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
+/// Deterministic notification deduplication key (`metadata["dedup_key"]` falling back to `item.id`).
+///
+/// NOTE: Keep raw dedup keys strictly internal! Never leak raw `dedup_key` (which may contain
+/// private swarm/project slugs) into OS or browser-facing identifiers for redacted notifications;
+/// use [`opaque_redacted_notification_id`] instead.
+pub fn notification_dedup_key(item: &InboxProjectionItem) -> String {
+    item.metadata
+        .get("dedup_key")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| item.id.clone())
+}
+
+/// Deterministic opaque OS/browser-facing notification identifier for redacted (`Sealed` or
+/// unknown-boundary) items: zero plaintext project slugs, swarm IDs, or card IDs!
+pub fn opaque_redacted_notification_id(internal_dedup_key: &str) -> String {
+    // 64-bit FNV-1a (domain-separated) -> 16 lowercase hex chars.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in b"epsilon-private-notify-v1:"
+        .iter()
+        .chain(internal_dedup_key.as_bytes())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("epsilon-private-{hash:016x}")
+}
+
+/// Fail-closed privacy boundary resolution for sensitive notifications and `DiscussCardWithCos`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectBoundaryResolution {
+    /// Item has no project scope and no `project_sealed=true` hint.
+    NoProject,
+    /// Project is loaded locally and affirmatively `Standard` (with `project_sealed != "true"`).
+    KnownStandard,
+    /// Project is known `Sealed` or carries `project_sealed=true`.
+    Sealed,
+    /// Item has a `project_slug` whose boundary is not yet loaded locally (offline/stale/older
+    /// daemon). Must fail closed!
+    UnknownProject,
+}
+
+impl ProjectBoundaryResolution {
+    /// Return `true` when callers MUST redact notifications and block Global CoS fallback.
+    pub const fn must_fail_closed(self) -> bool {
+        matches!(self, Self::Sealed | Self::UnknownProject)
+    }
+}
+
 /// One rendered item in the single-column streaming transcript.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "item", rename_all = "snake_case")]
@@ -4818,17 +4942,43 @@ impl WebUiState {
                     self.set_info_banner(format!("Inbox item '{card_id}' not found."));
                     return;
                 };
+                let proj_item = self.find_projection_item(&card_id).cloned();
                 let project_slug = self.resolve_card_project_slug(&card_id);
-                let is_sealed = project_slug
+                let sealed_hint = proj_item
                     .as_ref()
-                    .is_some_and(|s| self.is_project_sealed(s));
+                    .is_some_and(|it| is_sealed_hint_metadata(&it.metadata));
+                let boundary = if project_slug.is_some() {
+                    self.classify_project_slug_boundary(project_slug.as_ref(), sealed_hint)
+                } else if let Some(ref item) = proj_item {
+                    // Fail closed on ANY unverified remote, swarm-scoped, or scope-tagged item
+                    // identically to local notification redaction (`classify_item_boundary`).
+                    self.classify_item_boundary(item)
+                } else {
+                    let legacy_has_unverified_scope = self
+                        .inbox_cards
+                        .iter()
+                        .chain(self.board_cards.iter())
+                        .find(|c| c.card_id == card_id.trim())
+                        .is_some_and(|c| {
+                            c.swarm_id
+                                .as_ref()
+                                .is_some_and(|s| !s.as_str().trim().is_empty())
+                                || self.is_remote_peer_id(c.peer_id.as_ref())
+                        });
+                    if legacy_has_unverified_scope {
+                        ProjectBoundaryResolution::UnknownProject
+                    } else {
+                        self.classify_project_slug_boundary(None, sealed_hint)
+                    }
+                };
 
                 if let Some(slug) = project_slug.clone()
                     && let Some(cos) = self.project_cos(&slug).cloned()
                     && cos.enabled
                 {
                     let (node_lbl, node_online) = self.cos_pinned_node_status(&cos);
-                    if node_online {
+                    let has_session = !cos.session_id.as_str().trim().is_empty();
+                    if node_online && has_session {
                         // Strict Single-Voice Delegation: route directly to `cos.<slug>`.
                         self.open_project_workspace(
                             slug,
@@ -4839,24 +4989,60 @@ impl WebUiState {
                         );
                         return;
                     }
-                    if is_sealed {
-                        // FAIL CLOSED: NEVER route Sealed project items to Global CoS!
+                    // Strict Single-Voice: whenever an enabled Project CoS owns the route and its
+                    // pinned node is offline (or session missing), ALWAYS block with a calm visible
+                    // banner and NEVER fall back to Global CoS (for both Sealed AND Standard projects)!
+                    if !node_online {
                         let label = node_lbl.unwrap_or_else(|| "remote node".to_owned());
+                        if boundary.must_fail_closed() {
+                            self.set_info_banner(format!(
+                                "cos.{}'s pinned node ({label}) is offline, and Global Chief of Staff cannot view Sealed project items.",
+                                slug.as_str()
+                            ));
+                        } else {
+                            self.set_info_banner(format!(
+                                "cos.{}'s pinned node ({label}) is offline. Reconnect {label} to discuss this project's items with cos.{}.",
+                                slug.as_str(),
+                                slug.as_str()
+                            ));
+                        }
+                    } else {
                         self.set_info_banner(format!(
-                            "cos.{}'s pinned node ({label}) is offline, and Global Chief of Staff cannot view Sealed project items.",
+                            "cos.{}'s session is currently unavailable. Retry once cos.{} is ready.",
+                            slug.as_str(),
                             slug.as_str()
                         ));
-                        return;
                     }
-                } else if is_sealed {
-                    // FAIL CLOSED: Sealed project without an enabled cos.<slug> MUST NEVER route to Global CoS!
-                    let slug_lbl = project_slug
-                        .as_ref()
-                        .map(|s| s.as_str())
-                        .unwrap_or("sealed");
-                    self.set_info_banner(format!(
-                        "Global Chief of Staff cannot view Sealed project '{slug_lbl}' items. Enable cos.{slug_lbl} to discuss privately."
-                    ));
+                    return;
+                } else if boundary.must_fail_closed() {
+                    // FAIL CLOSED: Sealed or unknown-boundary project MUST NEVER route to Global CoS!
+                    match boundary {
+                        ProjectBoundaryResolution::UnknownProject => {
+                            let slug_lbl = project_slug
+                                .as_ref()
+                                .map(|s| s.as_str())
+                                .unwrap_or("unknown");
+                            self.set_info_banner(format!(
+                                "Cannot verify privacy boundary for project '{slug_lbl}' (project metadata not loaded). Global Chief of Staff handoff is blocked to protect Sealed items."
+                            ));
+                        }
+                        ProjectBoundaryResolution::Sealed => {
+                            if let Some(slug) = project_slug.as_ref() {
+                                self.set_info_banner(format!(
+                                    "Global Chief of Staff cannot view Sealed project '{}' items. Enable cos.{} to discuss privately.",
+                                    slug.as_str(),
+                                    slug.as_str()
+                                ));
+                            } else {
+                                self.set_info_banner(
+                                    "Global Chief of Staff cannot view Sealed project items."
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        ProjectBoundaryResolution::NoProject
+                        | ProjectBoundaryResolution::KnownStandard => {}
+                    }
                     return;
                 }
 
@@ -5933,6 +6119,14 @@ impl WebUiState {
         let _ = transport.enqueue_request(info_req);
     }
 
+    /// Returns `true` when `id` corresponds to an in-flight `inbox.list` RPC request.
+    pub(crate) fn is_pending_inbox_list(&self, id: &RpcId) -> bool {
+        matches!(
+            self.pending_requests.get(id),
+            Some(PendingRequest::InboxList)
+        )
+    }
+
     /// Apply a decoded [`ServerFrame`] (either an `RpcResponse` or a sequenced
     /// `EventEnvelope`). Returns `true` when the frame was processed and `false`
     /// when a duplicate or out-of-order event sequence was safely ignored (`PR-05`).
@@ -6556,24 +6750,10 @@ impl WebUiState {
                 return Some(ProjectSlug::from(slug));
             }
         }
-        if let Some(sw_id) = &item.swarm_id {
-            if let Some(sw) = self
-                .swarms
-                .iter()
-                .find(|s| &s.swarm_id == sw_id && s.project.is_some())
-                && let Some(p) = &sw.project
-            {
-                return Some(p.clone());
-            }
-            if let Some(roster) = self
-                .swarm_rosters
-                .values()
-                .chain(self.swarm_roster.iter())
-                .find(|r| &r.swarm_id == sw_id && r.project.is_some())
-                && let Some(p) = &roster.project
-            {
-                return Some(p.clone());
-            }
+        if let Some(sw_id) = &item.swarm_id
+            && let Some(p) = self.project_slug_for_swarm(sw_id, item.peer_id.as_ref())
+        {
+            return Some(p);
         }
         if let Some(aid) = item.approval_id.as_deref()
             && let Some(appr) = self
@@ -6638,20 +6818,46 @@ impl WebUiState {
         None
     }
 
-    fn project_slug_for_swarm(&self, sw_id: &SwarmId) -> Option<ProjectSlug> {
-        if let Some(sw) = self
-            .swarms
-            .iter()
-            .find(|s| &s.swarm_id == sw_id && s.project.is_some())
-            && let Some(p) = &sw.project
+    /// Peer-qualified swarm-to-project lookup ONLY — NEVER cross-match a remote item's bare
+    /// `swarm_id` against a local swarm or another peer's swarm!
+    fn project_slug_for_swarm(
+        &self,
+        sw_id: &SwarmId,
+        peer_id: Option<&PeerId>,
+    ) -> Option<ProjectSlug> {
+        let item_remote_peer = peer_id.filter(|pid| self.is_remote_peer_id(Some(pid)));
+        let peer_matches = |host_peer: Option<&PeerId>| -> bool {
+            match item_remote_peer {
+                Some(remote_pid) => host_peer == Some(remote_pid),
+                None => host_peer.is_none() || !self.is_remote_peer_id(host_peer),
+            }
+        };
+        if let Some(sw) = self.swarms.iter().find(|s| {
+            &s.swarm_id == sw_id && s.project.is_some() && peer_matches(s.host_peer.as_ref())
+        }) && let Some(p) = &sw.project
         {
             return Some(p.clone());
         }
-        if let Some(roster) = self
-            .swarm_rosters
-            .values()
-            .chain(self.swarm_roster.iter())
-            .find(|r| &r.swarm_id == sw_id && r.project.is_some())
+        if let Some((_, roster)) = self.swarm_rosters.iter().find(|(k, r)| {
+            &k.swarm_id == sw_id && r.project.is_some() && peer_matches(k.host_peer.as_ref())
+        }) && let Some(p) = &roster.project
+        {
+            return Some(p.clone());
+        }
+        if let Some(roster) = self.swarm_roster.as_ref().filter(|r| {
+            &r.swarm_id == sw_id
+                && r.project.is_some()
+                && peer_matches(self.active_swarm_host_peer.as_ref())
+        }) && let Some(p) = &roster.project
+        {
+            return Some(p.clone());
+        }
+        if let Some(remote_pid) = item_remote_peer
+            && let Some(node) = self.mesh_nodes.iter().find(|n| &n.peer_id == remote_pid)
+            && let Some(roster) = node
+                .swarms
+                .iter()
+                .find(|r| &r.swarm_id == sw_id && r.project.is_some())
             && let Some(p) = &roster.project
         {
             return Some(p.clone());
@@ -6666,7 +6872,8 @@ impl WebUiState {
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(item) = self.find_projection_item(trimmed)
+        let proj_item = self.find_projection_item(trimmed);
+        if let Some(item) = proj_item
             && let Some(slug) = self.inbox_item_project_slug(item)
         {
             return Some(slug);
@@ -6685,6 +6892,7 @@ impl WebUiState {
         {
             return Some(ProjectSlug::from(slug));
         }
+        let proj_peer = proj_item.and_then(|it| it.peer_id.as_ref());
         if let Some((card, is_board_card)) = self
             .inbox_cards
             .iter()
@@ -6692,15 +6900,19 @@ impl WebUiState {
             .chain(self.board_cards.iter().map(|c| (c, true)))
             .find(|(c, _)| c.card_id == trimmed)
         {
+            let effective_peer = proj_peer.or(card.peer_id.as_ref());
             if let Some(sw_id) = &card.swarm_id
-                && let Some(p) = self.project_slug_for_swarm(sw_id)
+                && let Some(p) = self.project_slug_for_swarm(sw_id, effective_peer)
             {
                 return Some(p);
             }
             if is_board_card
                 && card.swarm_id.is_none()
                 && let Some(sw_id) = &self.active_swarm_id
-                && let Some(p) = self.project_slug_for_swarm(sw_id)
+                && let Some(p) = self.project_slug_for_swarm(
+                    sw_id,
+                    effective_peer.or(self.active_swarm_host_peer.as_ref()),
+                )
             {
                 return Some(p);
             }
@@ -6855,6 +7067,83 @@ impl WebUiState {
             || self
                 .project_cos(slug)
                 .is_some_and(|c| c.boundary == CosBoundaryPolicy::Sealed)
+    }
+
+    /// Fail-closed privacy boundary classification for an optional [`ProjectSlug`] and positive
+    /// `project_sealed=true` hint.
+    ///
+    /// - Absent `project_sealed` is NEVER treated as affirmative `Standard`!
+    /// - Any item with `project_slug = Some(slug)` where `slug` is not loaded in `self.projects`
+    ///   or `self.cos_instances` resolves to [`ProjectBoundaryResolution::UnknownProject`] and
+    ///   MUST fail closed for notifications and Global CoS fallback.
+    pub fn classify_project_slug_boundary(
+        &self,
+        slug: Option<&ProjectSlug>,
+        sealed_hint: bool,
+    ) -> ProjectBoundaryResolution {
+        if sealed_hint {
+            return ProjectBoundaryResolution::Sealed;
+        }
+        let Some(proj_slug) = slug.filter(|s| !s.as_str().trim().is_empty()) else {
+            return ProjectBoundaryResolution::NoProject;
+        };
+        if self.is_project_sealed(proj_slug) {
+            return ProjectBoundaryResolution::Sealed;
+        }
+        if self.project_record(proj_slug).is_some() || self.project_cos(proj_slug).is_some() {
+            ProjectBoundaryResolution::KnownStandard
+        } else {
+            ProjectBoundaryResolution::UnknownProject
+        }
+    }
+
+    /// Return `true` iff `peer_id` refers to a remote paired peer (not `None`, not `"local"`,
+    /// and not equal to `self.local_peer_id`).
+    pub fn is_remote_peer_id(&self, peer_id: Option<&PeerId>) -> bool {
+        let Some(pid) = peer_id else {
+            return false;
+        };
+        let raw = pid.as_str().trim();
+        if raw.is_empty() || raw == "local" {
+            return false;
+        }
+        self.local_peer_id.as_ref().is_none_or(|local| local != pid)
+    }
+
+    /// Fail-closed privacy boundary classification for an [`InboxProjectionItem`].
+    ///
+    /// Treats any unverified remote or swarm-scoped item lacking a resolved `project_slug`
+    /// as [`ProjectBoundaryResolution::UnknownProject`] (fail closed / redact)!
+    pub fn classify_item_boundary(&self, item: &InboxProjectionItem) -> ProjectBoundaryResolution {
+        let sealed_hint = is_sealed_hint_metadata(&item.metadata);
+        let slug = self.inbox_item_project_slug(item);
+        let res = self.classify_project_slug_boundary(slug.as_ref(), sealed_hint);
+        if res == ProjectBoundaryResolution::NoProject {
+            let has_swarm = item
+                .swarm_id
+                .as_ref()
+                .is_some_and(|s| !s.as_str().trim().is_empty());
+            let has_remote_peer = self.is_remote_peer_id(item.peer_id.as_ref());
+            let has_unverified_node =
+                item.node_label
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|lbl| {
+                        !lbl.is_empty()
+                            && self
+                                .local_node_label
+                                .as_deref()
+                                .is_none_or(|local| local != lbl)
+                    });
+            let has_scope = item
+                .scope_id
+                .as_ref()
+                .is_some_and(|s| !s.as_str().trim().is_empty());
+            if has_swarm || has_remote_peer || has_unverified_node || has_scope {
+                return ProjectBoundaryResolution::UnknownProject;
+            }
+        }
+        res
     }
 
     /// Resolve `(remote_node_label, online)` for a [`CosSummary`]'s `pinned_node`.
@@ -10169,6 +10458,35 @@ impl WebUiState {
             .map(parse_card_status)
             .unwrap_or(WebCardStatus::Responded);
 
+        let delivery_status = val
+            .get("delivery_status")
+            .or_else(|| val.get("response").and_then(|r| r.get("delivery_status")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let resumed_targets: Vec<String> = val
+            .get("resumed_targets")
+            .or_else(|| val.get("response").and_then(|r| r.get("resumed_targets")))
+            .map(|v| match v {
+                Value::Array(arr) => arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                Value::String(s) => s
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        let is_recorded_not_resumed = delivery_status.as_deref() == Some("recorded");
+
         for card in self
             .inbox_cards
             .iter_mut()
@@ -10202,7 +10520,20 @@ impl WebUiState {
                     WebCardStatus::Cancelled => "cancelled",
                 }
                 .to_owned();
-                if next_status != WebCardStatus::Open {
+                if let Some(ref ds) = delivery_status {
+                    item.metadata
+                        .insert("answer_delivery_status".to_owned(), ds.clone());
+                }
+                if !resumed_targets.is_empty() {
+                    item.metadata.insert(
+                        "answer_resumed_targets".to_owned(),
+                        resumed_targets.join(","),
+                    );
+                }
+                // Keep cards whose answer was only recorded (target not resumed) visible in active Inbox!
+                let keep_active =
+                    is_recorded_not_resumed && next_status == WebCardStatus::Responded;
+                if next_status != WebCardStatus::Open && !keep_active {
                     item.tier = InboxTier::Resolved;
                     item.snoozed_until_ms = None;
                 }
@@ -10212,9 +10543,28 @@ impl WebUiState {
                 }
             }
         }
+        self.inbox_projection
+            .items
+            .sort_by(cmp_inbox_projection_items);
         self.recompute_inbox_pending_count();
         self.clamp_inbox_selection();
-        self.set_info_banner(format!("Response sent for card '{card_id}'."));
+        let banner = match delivery_status.as_deref() {
+            Some("recorded") => {
+                format!("Answer recorded for card '{card_id}' (target not resumed).")
+            }
+            Some("resumed") if !resumed_targets.is_empty() => {
+                let targets = resumed_targets
+                    .iter()
+                    .map(|t| format!("@{}", t.trim_start_matches('@')))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Answer delivered for card '{card_id}' · resumed {targets}.")
+            }
+            Some("resumed") => format!("Answer delivered for card '{card_id}'."),
+            _ => format!("Response sent for card '{card_id}'."),
+        };
+        self.set_info_banner(banner);
+        self.dirty_mask |= DIRTY_INBOX;
         self.pending_followups.push(WebAction::RefreshInbox);
     }
 
@@ -12065,7 +12415,374 @@ impl WebUiState {
             }
         }
 
+        self.upsert_card_into_inbox_projection(scope_id, card, &parsed, &val);
         self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_SHELL;
+    }
+
+    /// Live `CardUpserted` -> `inbox_projection` refresh (`Upward Escalation Phase 1`):
+    /// Immediately upserts/updates `self.inbox_projection` in-place for any card targeting `@user`
+    /// or matching an existing inbox projection item, preserving canonical tier/metadata and
+    /// marking `DIRTY_INBOX` so live frames update UI views and trigger `UiEffect::NotifyUser`
+    /// without waiting for a manual refresh.
+    fn upsert_card_into_inbox_projection(
+        &mut self,
+        scope_id: &str,
+        card: &epsilon_proto::Card,
+        parsed: &WebCardView,
+        raw_val: &Value,
+    ) {
+        let approval_id = match &card.kind {
+            epsilon_proto::CardKind::Approval { approval_id, .. } => Some(approval_id.clone()),
+            _ => None,
+        };
+        let existing_idx = self.inbox_projection.items.iter().position(|item| {
+            item.card_id.as_deref() == Some(card.card_id.as_str())
+                || item.id == card.card_id
+                || approval_id
+                    .as_deref()
+                    .is_some_and(|aid| item.approval_id.as_deref() == Some(aid) || item.id == aid)
+        });
+        let targets_user = card.to.iter().any(|recipient| {
+            recipient
+                .trim()
+                .trim_start_matches('@')
+                .eq_ignore_ascii_case("user")
+        });
+        if existing_idx.is_none() && !targets_user {
+            return;
+        }
+
+        let existing = existing_idx.map(|idx| self.inbox_projection.items[idx].clone());
+        let mut metadata = existing
+            .as_ref()
+            .map(|it| it.metadata.clone())
+            .unwrap_or_default();
+
+        match &card.kind {
+            epsilon_proto::CardKind::Handoff { .. } => {
+                metadata
+                    .entry("quiet_handoff".to_owned())
+                    .or_insert_with(|| "true".to_owned());
+            }
+            epsilon_proto::CardKind::Question { choices, .. } => {
+                if !choices.is_empty()
+                    && let Ok(serialized) = serde_json::to_string(choices)
+                {
+                    metadata.insert("choices_json".to_owned(), serialized);
+                }
+            }
+            epsilon_proto::CardKind::Custom { actions, .. } => {
+                if !actions.is_empty()
+                    && let Ok(serialized) = serde_json::to_string(actions)
+                {
+                    metadata.insert("actions_json".to_owned(), serialized);
+                }
+            }
+            epsilon_proto::CardKind::Alert {
+                severity, details, ..
+            } => {
+                let sev_str = match severity {
+                    epsilon_proto::AlertSeverity::Info => "info",
+                    epsilon_proto::AlertSeverity::Warning => "warning",
+                    epsilon_proto::AlertSeverity::Error => "error",
+                    epsilon_proto::AlertSeverity::Critical => "critical",
+                };
+                metadata.insert("alert_severity".to_owned(), sev_str.to_owned());
+                for key in ["dedup_key", "project_sealed", "quiet_handoff", "severity"] {
+                    if let Some(val) = details.get(key)
+                        && !val.trim().is_empty()
+                    {
+                        metadata.insert(key.to_owned(), val.trim().to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(dk) = card
+            .dedup_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            metadata.insert("dedup_key".to_owned(), dk.to_owned());
+        }
+
+        if let Some(resp_summary) = &parsed.response_summary
+            && !resp_summary.trim().is_empty()
+        {
+            metadata.insert("response_summary".to_owned(), resp_summary.clone());
+        }
+
+        // Extract optional delivery_status / resumed_targets from latest typed CardResponse
+        // (falling back to response.data_json / raw JSON for legacy payloads).
+        if let Some(last_resp) = card.responses.last() {
+            let last_resp_val = raw_val
+                .get("responses")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last());
+            let ds = last_resp
+                .delivery_status
+                .map(|s| s.as_str().to_owned())
+                .or_else(|| {
+                    last_resp
+                        .data_json
+                        .as_ref()
+                        .and_then(|d| d.get("delivery_status"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase)
+                })
+                .or_else(|| {
+                    last_resp_val
+                        .and_then(|v| {
+                            v.get("delivery_status").or_else(|| {
+                                v.get("data_json").and_then(|d| d.get("delivery_status"))
+                            })
+                        })
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase)
+                });
+            if let Some(ds) = ds {
+                metadata.insert("answer_delivery_status".to_owned(), ds);
+            }
+
+            let typed_targets: Vec<&str> = last_resp
+                .resumed_targets
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !typed_targets.is_empty() {
+                metadata.insert("answer_resumed_targets".to_owned(), typed_targets.join(","));
+            } else {
+                let rt = last_resp
+                    .data_json
+                    .as_ref()
+                    .and_then(|d| d.get("resumed_targets"))
+                    .or_else(|| {
+                        last_resp_val.and_then(|v| {
+                            v.get("resumed_targets").or_else(|| {
+                                v.get("data_json").and_then(|d| d.get("resumed_targets"))
+                            })
+                        })
+                    });
+                if let Some(rt_val) = rt {
+                    let joined = match rt_val {
+                        Value::Array(arr) => arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        Value::String(s) => s.trim().to_owned(),
+                        _ => String::new(),
+                    };
+                    if !joined.is_empty() {
+                        metadata.insert("answer_resumed_targets".to_owned(), joined);
+                    }
+                }
+            }
+        }
+
+        // Resolve owning project slug (preserve existing, else infer from swarm/scope/author).
+        let effective_peer_id = existing
+            .as_ref()
+            .and_then(|it| it.peer_id.as_ref())
+            .or(parsed.peer_id.as_ref());
+        let inferred_project = existing
+            .as_ref()
+            .and_then(|it| it.project_slug.clone())
+            .or_else(|| {
+                if !card.swarm_id.as_str().trim().is_empty() {
+                    self.project_slug_for_swarm(&card.swarm_id, effective_peer_id)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let sc = card
+                    .scope_id
+                    .as_ref()
+                    .map(ScopeId::as_str)
+                    .unwrap_or(scope_id)
+                    .trim();
+                sc.strip_prefix("cos.")
+                    .or_else(|| sc.strip_prefix("cos/"))
+                    .or_else(|| sc.strip_prefix("project:"))
+                    .filter(|s| !s.is_empty())
+                    .map(ProjectSlug::from)
+            })
+            .or_else(|| {
+                let author = card.from.trim();
+                author
+                    .strip_prefix("cos.")
+                    .or_else(|| author.strip_prefix("cos/"))
+                    .filter(|s| !s.is_empty())
+                    .map(ProjectSlug::from)
+            });
+
+        if let Some(ref slug) = inferred_project
+            && self.is_project_sealed(slug)
+        {
+            metadata.insert("project_sealed".to_owned(), "true".to_owned());
+        }
+
+        let active_tier_for_kind = match &card.kind {
+            epsilon_proto::CardKind::Approval { .. } => InboxTier::NeedsApproval,
+            epsilon_proto::CardKind::Question { .. } => InboxTier::Questions,
+            _ => InboxTier::AlertsAndUpdates,
+        };
+        let is_recorded_undelivered = metadata
+            .get("answer_delivery_status")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("recorded"));
+        let latest_resp_ms = card
+            .responses
+            .iter()
+            .map(|r| r.created_at_ms)
+            .max()
+            .unwrap_or(0);
+        let updated_at_ms = card
+            .created_at_ms
+            .max(latest_resp_ms)
+            .max(existing.as_ref().map_or(0, |it| it.updated_at_ms));
+
+        let (tier, snoozed_until_ms) = match card.state {
+            epsilon_proto::CardLifecycleState::Open => {
+                if let Some(ref prev) = existing
+                    && prev.tier == InboxTier::Snoozed
+                    && prev.snoozed_until_ms.is_some()
+                {
+                    let has_new_activity = latest_resp_ms > prev.updated_at_ms;
+                    if prev.wake_on_activity && has_new_activity {
+                        (active_tier_for_kind, None)
+                    } else {
+                        (InboxTier::Snoozed, prev.snoozed_until_ms)
+                    }
+                } else {
+                    (active_tier_for_kind, None)
+                }
+            }
+            epsilon_proto::CardLifecycleState::Responded if is_recorded_undelivered => {
+                // Keep recorded-but-not-resumed cards visible in active Inbox!
+                let active_tier = existing
+                    .as_ref()
+                    .map(|it| it.tier)
+                    .filter(|t| t.is_active())
+                    .unwrap_or(active_tier_for_kind);
+                (active_tier, None)
+            }
+            _ => (InboxTier::Resolved, None),
+        };
+
+        let item_kind = match &card.kind {
+            epsilon_proto::CardKind::Approval { .. } => InboxItemKind::Approval,
+            epsilon_proto::CardKind::Alert { .. } => InboxItemKind::Alert,
+            _ => InboxItemKind::Card,
+        };
+        let title = card
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let pt = parsed.title.trim();
+                (!pt.is_empty()).then(|| pt.to_owned())
+            })
+            .or_else(|| existing.as_ref().map(|it| it.title.clone()))
+            .unwrap_or_else(|| card.card_id.clone());
+        let summary = {
+            let s = card.kind.summary_text();
+            if s.trim().is_empty() {
+                existing
+                    .as_ref()
+                    .map(|it| it.summary.clone())
+                    .unwrap_or_default()
+            } else {
+                s.to_owned()
+            }
+        };
+        let effective_scope = card
+            .scope_id
+            .clone()
+            .or_else(|| (!scope_id.trim().is_empty()).then(|| ScopeId::from(scope_id)))
+            .or_else(|| existing.as_ref().and_then(|it| it.scope_id.clone()));
+        let effective_swarm = if !card.swarm_id.as_str().trim().is_empty() {
+            Some(card.swarm_id.clone())
+        } else {
+            existing.as_ref().and_then(|it| it.swarm_id.clone())
+        };
+
+        let updated_item = InboxProjectionItem {
+            id: existing
+                .as_ref()
+                .map(|it| it.id.clone())
+                .unwrap_or_else(|| card.card_id.clone()),
+            card_id: Some(card.card_id.clone()),
+            approval_id: approval_id
+                .or_else(|| existing.as_ref().and_then(|it| it.approval_id.clone())),
+            tier,
+            item_kind: Some(item_kind),
+            card_kind: Some(card.kind.kind_name().to_owned()),
+            scope_id: effective_scope,
+            swarm_id: effective_swarm,
+            project_slug: inferred_project,
+            peer_id: existing
+                .as_ref()
+                .and_then(|it| it.peer_id.clone())
+                .or_else(|| parsed.peer_id.clone())
+                .or_else(|| self.local_peer_id.clone()),
+            node_label: existing
+                .as_ref()
+                .and_then(|it| it.node_label.clone())
+                .or_else(|| parsed.node_label.clone())
+                .or_else(|| self.local_node_label.clone()),
+            title,
+            summary,
+            from: (!card.from.trim().is_empty())
+                .then(|| card.from.clone())
+                .or_else(|| existing.as_ref().and_then(|it| it.from.clone())),
+            delegated_by: card
+                .delegated_by
+                .clone()
+                .or_else(|| existing.as_ref().and_then(|it| it.delegated_by.clone())),
+            thread_id: card
+                .thread_id
+                .clone()
+                .or_else(|| existing.as_ref().and_then(|it| it.thread_id.clone())),
+            target_op_id: existing.as_ref().and_then(|it| it.target_op_id.clone()),
+            status: card.state.to_string(),
+            snoozed_until_ms,
+            wake_on_activity: existing.as_ref().is_some_and(|it| it.wake_on_activity),
+            created_at_ms: existing
+                .as_ref()
+                .map(|it| it.created_at_ms)
+                .filter(|&ts| ts > 0)
+                .unwrap_or(card.created_at_ms),
+            updated_at_ms,
+            expires_at_ms: card
+                .expires_at_ms
+                .or_else(|| existing.as_ref().and_then(|it| it.expires_at_ms)),
+            metadata,
+        };
+
+        if let Some(idx) = existing_idx {
+            self.inbox_projection.items[idx] = updated_item;
+        } else {
+            self.inbox_projection.items.push(updated_item);
+        }
+        self.inbox_projection
+            .items
+            .sort_by(cmp_inbox_projection_items);
+        self.inbox_projection.revision = self.inbox_projection.revision.saturating_add(1);
+        self.recompute_inbox_pending_count();
+        self.clamp_inbox_selection();
+        self.dirty_mask |= DIRTY_INBOX;
     }
 
     fn refresh_drawer_metadata_from_card(&mut self, card: &WebCardView, scope_id: Option<&str>) {
@@ -14979,6 +15696,8 @@ mod state_engine_tests {
             responses: Vec::new(),
             created_at_ms: 100,
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             delegated_by: None,
         };
 

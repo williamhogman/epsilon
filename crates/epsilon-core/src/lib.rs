@@ -131,9 +131,10 @@ pub use dispatch::{
 pub use epsilon_crypto::{CryptoError, CryptoResult};
 pub use error::{CoreError, CoreResult};
 pub use inbox::{
-    CardTriageStore, InboxProjectionInput, META_COS_TRIAGE_BY, META_COS_TRIAGE_RECOMMENDATION,
-    META_COS_TRIAGE_TS_MS, canonical_cos_triage_by, cmp_inbox_projection_items,
-    merge_inbox_snapshots, project_inbox,
+    CardTriageStore, InboxProjectionInput, META_ANSWER_DELIVERY_STATUS,
+    META_ANSWER_RESUMED_TARGETS, META_COS_TRIAGE_BY, META_COS_TRIAGE_RECOMMENDATION,
+    META_COS_TRIAGE_TS_MS, META_DEDUP_KEY, META_PROJECT_SEALED, META_QUIET_HANDOFF,
+    canonical_cos_triage_by, cmp_inbox_projection_items, merge_inbox_snapshots, project_inbox,
 };
 pub use liveness::{
     ExplicitWaitHint, ExternalUnixIpc, ExternalWaitReason, FileLockWait, LivenessClassification,
@@ -236,15 +237,16 @@ pub use subprocess_watchdog::{
 };
 pub use swarm::{
     AddWorkerRequest, AppliedSyncOutcome, BOARD_EVENT_TYPE_TAG, BROADCAST_TARGET_NAME,
-    BUILTIN_SCOPE_SKILL_ACTORS, BoardEventPayload, CARD_TRIAGE_TYPE_TAG, COORDINATOR_NAME,
-    CanonicalBoardKind, CardTriageState, CreateSwarmConfig, LEGACY_TASK_CARD_TYPE_TAG,
-    OWNER_ACTOR_NAME, RESERVED_SYSTEM_ACTORS, SYSTEM_ACTOR_NAME, SwarmDeps, SwarmManager,
-    SwarmStallAlert, WakeUpDelivery, WakeUpMode, canonical_approval_card_response_bytes,
-    canonical_board_kind, extract_board_event, extract_card_triage, is_authorized_system_actor,
-    is_authorized_system_actor_for_project, is_internal_board_meta_card, is_reserved_system_slug,
-    parse_mentions, sign_approval_card_response, upcast_board_entry,
-    upcast_legacy_entry_to_card_payload, validate_member_slug,
-    verify_approval_card_response_signature,
+    BUILTIN_SCOPE_SKILL_ACTORS, BoardEventPayload, CARD_DELIVERY_CONFIRM_TYPE_TAG,
+    CARD_TRIAGE_TYPE_TAG, COORDINATOR_NAME, CanonicalBoardKind, CardDeliveryConfirmOp,
+    CardTriageState, CreateSwarmConfig, LEGACY_TASK_CARD_TYPE_TAG, OWNER_ACTOR_NAME,
+    RESERVED_SYSTEM_ACTORS, SYSTEM_ACTOR_NAME, SwarmDeps, SwarmManager, SwarmStallAlert,
+    WakeUpDelivery, WakeUpMode, canonical_approval_card_response_bytes, canonical_board_kind,
+    card_matches_scoped_dedup, extract_board_event, extract_card_delivery_confirm,
+    extract_card_triage, is_authorized_system_actor, is_authorized_system_actor_for_project,
+    is_internal_board_meta_card, is_reserved_system_slug, parse_mentions,
+    sign_approval_card_response, upcast_board_entry, upcast_legacy_entry_to_card_payload,
+    validate_member_slug, verify_approval_card_response_signature,
 };
 pub use tools::ToolRegistry;
 pub use user_agent::{

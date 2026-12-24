@@ -63,6 +63,8 @@ fn make_artifact_card(card_id: &str, kind: CardKind) -> Card {
         state: CardLifecycleState::Open,
         created_at_ms: 1_700_000_000_000,
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         responses: Vec::new(),
     }
 }

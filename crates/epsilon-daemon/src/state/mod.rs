@@ -1141,6 +1141,7 @@ impl DaemonState {
                 }
             }
             let is_archived = manager.roster().archived;
+            let is_exempt = manager.is_stall_exempt();
             self.register_swarm_workspace_override(swarm_id.clone(), override_slot);
             self.wire_swarm_events(&mut manager, swarm_id.clone());
             self.swarms
@@ -1149,8 +1150,21 @@ impl DaemonState {
                 .insert(swarm_id.clone(), Arc::new(AsyncMutex::new(manager)));
             if is_archived {
                 self.scheduler.lock().await.remove_stall_monitor(&swarm_id);
+            } else {
+                // Crash/restart durability: preserve an in-flight unescalated 2nd-tier stall
+                // episode across daemon restart (unless the swarm is now exempt) so the next
+                // scheduler tick completes or idempotently dedupes the escalation Card instead
+                // of wiping `coordinator_notified_at_ms` when members reload as `Stopped`.
+                let preserve_pending = !is_exempt
+                    && self
+                        .scheduler
+                        .lock()
+                        .await
+                        .has_pending_stall_escalation(&swarm_id);
+                if !preserve_pending {
+                    self.sync_swarm_stall_status(&swarm_id).await;
+                }
             }
-            self.sync_swarm_stall_status(&swarm_id).await;
         }
         Ok(())
     }
@@ -1441,6 +1455,49 @@ impl DaemonState {
 
     pub(crate) fn is_session_killed_pub(&self, session_id: &SessionId) -> bool {
         self.is_session_killed(session_id)
+    }
+
+    /// Resolve `(scope_id, reply_to_member)` for a top-level session (swarm coordinator or
+    /// unparented/CoS session) when surfacing structured hard blockers via `agent.set_disposition`.
+    pub(crate) async fn top_level_session_escalation_target(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(ScopeId, Option<String>)> {
+        if let Some(rec) = self.sessions.lock().await.get(session_id).cloned() {
+            let is_top_level = rec
+                .agent_name
+                .as_deref()
+                .is_none_or(|n| n == epsilon_core::COORDINATOR_NAME);
+            if !is_top_level {
+                return None;
+            }
+            let target_scope = rec
+                .swarm_id
+                .as_ref()
+                .and_then(|sw| ScopeId::new(sw.as_str()).ok())
+                .or_else(|| rec.cos_id.clone());
+            return target_scope.map(|sc| (sc, rec.agent_name.clone()));
+        }
+        let swarm_arcs: Vec<(SwarmId, Arc<AsyncMutex<SwarmManager>>)> = self
+            .swarms
+            .lock()
+            .await
+            .iter()
+            .map(|(id, sw)| (id.clone(), Arc::clone(sw)))
+            .collect();
+        for (swarm_id, swarm_arc) in swarm_arcs {
+            let swarm = swarm_arc.lock().await;
+            if swarm.roster().archived {
+                continue;
+            }
+            if let Some(coord) = swarm.member(epsilon_core::COORDINATOR_NAME)
+                && &coord.session_id == session_id
+                && let Ok(sc) = ScopeId::new(swarm_id.as_str())
+            {
+                return Some((sc, Some(epsilon_core::COORDINATOR_NAME.to_owned())));
+            }
+        }
+        None
     }
 
     /// Return `true` iff a usable `direnv` executable is currently available to the daemon.
@@ -2605,6 +2662,21 @@ impl DaemonState {
         sealed
     }
 
+    /// Return the set of projects affirmatively verified in `project_store` as `Standard`
+    /// (non-`Sealed`), failing closed (empty set) if `project_store` cannot be read.
+    pub(crate) async fn standard_project_slugs(&self) -> BTreeSet<ProjectSlug> {
+        let sealed = self.sealed_project_slugs().await;
+        let mut standard = BTreeSet::new();
+        if let Ok(projects) = self.project_store.lock().await.list().await {
+            for proj in projects {
+                if !proj.is_sealed() && !sealed.contains(&proj.slug) {
+                    standard.insert(proj.slug);
+                }
+            }
+        }
+        standard
+    }
+
     /// Resolve the owning [`ProjectSlug`] for `scope_id`, INCLUDING `cos.<slug>` scopes, project
     /// scopes (`<slug>` / `project-<slug>`), swarm scopes, and CoS session IDs.
     ///
@@ -2663,6 +2735,305 @@ impl DaemonState {
             CallerKind::Agent(id) => epsilon_core::parse_project_cos_scope_id(&id.scope_id),
             CallerKind::HumanOperator => None,
         }
+    }
+
+    /// Resolve the owning [`ProjectSlug`] for ANY `CallerKind::Agent(id)` (via `cos.<slug>`,
+    /// `id.swarm_id`, `id.scope_id` via `scope_owning_project_including_cos`, or the loaded
+    /// `SessionRecord`'s `project_slug`).
+    ///
+    /// Returns `None` for `HumanOperator`, `user-agent`, or unscoped solo sessions (`SEC-11`, `[D58]`).
+    pub(crate) async fn caller_owning_project(&self, caller: &CallerKind) -> Option<ProjectSlug> {
+        let CallerKind::Agent(id) = caller else {
+            return None;
+        };
+        if id.scope_id.as_str() == USER_AGENT_SCOPE_ID {
+            return None;
+        }
+        if let Some(slug) = epsilon_core::parse_project_cos_scope_id(&id.scope_id) {
+            return Some(slug);
+        }
+        if let Some(ref swarm_id) = id.swarm_id
+            && let Some(slug) = self.swarm_owning_project(swarm_id).await
+        {
+            return Some(slug);
+        }
+        if let Some(slug) = self.scope_owning_project_including_cos(&id.scope_id).await {
+            return Some(slug);
+        }
+        let session_project = self
+            .sessions
+            .lock()
+            .await
+            .get(&id.session_id)
+            .and_then(|rec| rec.project_slug.clone());
+        if session_project.is_some() {
+            return session_project;
+        }
+        None
+    }
+
+    /// Return `true` iff `caller` is permitted to see or access `slug` given the daemon's
+    /// `sealed` project set (`SEC-11`, `[D58]`, `PR-08`):
+    /// - `HumanOperator`: `true`
+    /// - `cos.<owner>`: `slug == owner`
+    /// - Any other `CallerKind::Agent`: if `sealed.contains(slug)`, `true` ONLY iff
+    ///   `caller_owning_project(caller) == Some(slug)`.
+    pub(crate) async fn caller_can_access_project(
+        &self,
+        caller: &CallerKind,
+        slug: &ProjectSlug,
+        sealed: &BTreeSet<ProjectSlug>,
+    ) -> bool {
+        match caller {
+            CallerKind::HumanOperator => true,
+            CallerKind::Agent(id) => {
+                if let Some(owner) = epsilon_core::parse_project_cos_scope_id(&id.scope_id) {
+                    return slug == &owner;
+                }
+                if sealed.contains(slug) {
+                    return self.caller_owning_project(caller).await.as_ref() == Some(slug);
+                }
+                true
+            }
+        }
+    }
+
+    /// Enforce Phase-1 anti-suppression and authentic advisory-only CoS triage policy (`[D68]`,
+    /// `[D70]`, `[D58]`):
+    /// - Snooze (`has_snooze`) and unsnooze (`!has_recommendation`) are strictly human-only; ANY
+    ///   `CallerKind::Agent` fails closed with `INVALID_STATE`.
+    /// - Advisory `recommendation` (`has_recommendation`) from a `CallerKind::Agent` is permitted
+    ///   ONLY for:
+    ///   1. Authenticated owning `cos.<slug>` (`caller_project_cos_slug == target_project`, with
+    ///      `target_project.is_some()`), OR
+    ///   2. Authenticated `user-agent` (`is_global_cos_caller`) ONLY when `target_project` is NOT
+    ///      `Sealed` AND does NOT have an enabled `cos.<slug>`.
+    /// - `HumanOperator` remains permitted.
+    pub(crate) async fn enforce_card_triage_policy(
+        &self,
+        caller: &CallerKind,
+        target_project: Option<&ProjectSlug>,
+        has_recommendation: bool,
+        has_snooze: bool,
+        not_found_msg: &str,
+    ) -> Result<(), RpcError> {
+        let CallerKind::Agent(_) = caller else {
+            return Ok(());
+        };
+        if has_snooze || !has_recommendation {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                "agents cannot snooze or unsnooze owner attention items; only the human operator may snooze or unsnooze",
+            ));
+        }
+        if let Some(owner_slug) = Self::caller_project_cos_slug(caller) {
+            if target_project == Some(&owner_slug) {
+                return Ok(());
+            }
+            if let Some(slug) = target_project
+                && self.is_project_sealed(slug).await
+            {
+                return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+            }
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "project CoS 'cos.{owner_slug}' can only attach advisory recommendations within project '{owner_slug}' ([D58])"
+                ),
+            ));
+        }
+        if Self::is_global_cos_caller(caller) {
+            if let Some(slug) = target_project {
+                if self.is_project_sealed(slug).await {
+                    return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+                }
+                if self.is_project_cos_enabled(slug).await {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "project '{slug}' has an enabled Project CoS ('cos.{slug}'); Global CoS cannot attach advisory triage recommendations directly"
+                        ),
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        if let Some(slug) = target_project
+            && self.is_project_sealed(slug).await
+            && self.caller_owning_project(caller).await.as_ref() != Some(slug)
+        {
+            return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+        }
+        Err(RpcError::new(
+            error_codes::INVALID_STATE,
+            "only an authenticated owning Project CoS or eligible Global CoS may attach advisory triage recommendations",
+        ))
+    }
+
+    /// Deterministically emit 1 deduplicated `@user` `CardKind::Alert` on `scope_id` (swarm or
+    /// standalone scope) keyed by `dedup_key` (Phase 1 Upward Escalation — zero automatic upward
+    /// LLM wakes).
+    ///
+    /// Returns `Ok(Some((card, newly_emitted)))` (or `Ok(None)` if the swarm is archived).
+    /// If an `Open` Card with the same `dedup_key` already exists in `scope_id`, returns
+    /// `Ok(Some((existing, false)))` idempotently without creating a duplicate Card or emitting a
+    /// duplicate event. Never calls `notify_swarm_activity` so stall escalation cannot re-arm stall timers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn emit_deduplicated_escalation_card(
+        &self,
+        scope_id: &ScopeId,
+        dedup_key: &str,
+        code: &str,
+        severity: epsilon_proto::AlertSeverity,
+        title: Option<String>,
+        summary: String,
+        details: BTreeMap<String, String>,
+        reply_to_member: Option<String>,
+    ) -> Result<Option<(epsilon_proto::Card, bool)>, RpcError> {
+        let now_ms = self.clock.now_ms();
+        let payload = epsilon_proto::CardPayload {
+            title,
+            parent_card_id: None,
+            to: vec!["user".to_owned()],
+            expires_at_ms: None,
+            dedup_key: Some(dedup_key.to_owned()),
+            reply_to_member,
+            kind: epsilon_proto::CardKind::Alert {
+                severity,
+                code: code.to_owned(),
+                summary: summary.clone(),
+                details,
+            },
+        };
+        payload
+            .validate()
+            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+
+        let body = if let Some(ref t) = payload.title
+            && !t.trim().is_empty()
+        {
+            format!("[card:alert] {t} - {summary}")
+        } else {
+            format!("[card:alert] {summary}")
+        };
+
+        let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+        let existing_swarm = self.swarms.lock().await.get(&candidate_swarm_id).cloned();
+
+        if let Some(swarm_arc) = existing_swarm {
+            let bus_kp = self.load_or_generate_bus_identity_key().await?;
+            let author_peer = bus_kp.peer_id();
+            let card_opt = {
+                let mut swarm = swarm_arc.lock().await;
+                if swarm.roster().archived {
+                    return Ok(None);
+                }
+                if let Some(existing) = swarm.find_open_card_by_dedup_key(
+                    dedup_key,
+                    epsilon_core::SYSTEM_ACTOR_NAME,
+                    &payload.kind,
+                    &payload.to,
+                    now_ms,
+                ) {
+                    return Ok(Some((existing, false)));
+                }
+                let (entry, _env, _wakes) = swarm
+                    .post_board_v2_signed(
+                        epsilon_core::SYSTEM_ACTOR_NAME,
+                        body,
+                        &["user".to_owned()],
+                        false,
+                        epsilon_proto::BoardEntryKind::Card,
+                        None,
+                        None,
+                        Some(epsilon_proto::BoardPayload::Card(Box::new(payload))),
+                        author_peer,
+                        &bus_kp,
+                        &epsilon_bus::Ed25519Verifier,
+                    )
+                    .await
+                    .map_err(map_core_err)?;
+                let card_id = entry
+                    .op_id
+                    .clone()
+                    .unwrap_or_else(|| format!("seq-{}", entry.seq));
+                swarm.project_card(&card_id, now_ms)
+            };
+            if let Some(ref card) = card_opt {
+                self.events.publish(
+                    EventScope::Scope(scope_id.clone()),
+                    DaemonEvent::CardUpserted {
+                        scope_id: scope_id.clone(),
+                        card: Box::new(card.clone()),
+                    },
+                );
+            }
+            return Ok(card_opt.map(|c| (c, true)));
+        }
+
+        // Non-swarm scope board fallback.
+        let author_peer = self
+            .load_or_generate_bus_identity_key()
+            .await
+            .ok()
+            .map(|kp| kp.peer_id());
+        let card = {
+            let _lock = self.scope_board_lock().lock().await;
+            let mut entries = self.load_scope_board_entries(scope_id).await?;
+            let (existing_cards, _) =
+                crate::card_rpc::project_scope_cards(scope_id, &entries, now_ms);
+            if let Some(existing) = existing_cards.into_iter().find(|c| {
+                epsilon_core::card_matches_scoped_dedup(
+                    c,
+                    dedup_key,
+                    epsilon_core::SYSTEM_ACTOR_NAME,
+                    &payload.kind,
+                    &payload.to,
+                )
+            }) {
+                return Ok(Some((existing, false)));
+            }
+            let next_seq = entries
+                .iter()
+                .map(|e| e.seq)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let op_id = self.rng.next_id("card");
+            let entry = epsilon_proto::BoardEntry {
+                seq: next_seq,
+                swarm_id: SwarmId::default(),
+                from: epsilon_core::SYSTEM_ACTOR_NAME.to_owned(),
+                delegated_by: None,
+                mentions: vec!["user".to_owned()],
+                body,
+                ts_ms: now_ms,
+                op_id: Some(op_id.clone()),
+                origin_peer: author_peer,
+                lamport_ts: Some(next_seq),
+                kind: epsilon_proto::BoardEntryKind::Card,
+                thread_id: Some(op_id.clone()),
+                reply_to: None,
+                payload: Some(epsilon_proto::BoardPayload::Card(Box::new(payload))),
+                resolves_op_id: None,
+                resolution: None,
+            };
+            self.append_scope_board_entry_unlocked(scope_id, &entry)
+                .await?;
+            entries.push(entry);
+            let (cards, _) = crate::card_rpc::project_scope_cards(scope_id, &entries, now_ms);
+            cards.into_iter().find(|c| c.card_id == op_id)
+        };
+        if let Some(ref c) = card {
+            self.events.publish(
+                EventScope::Scope(scope_id.clone()),
+                DaemonEvent::CardUpserted {
+                    scope_id: scope_id.clone(),
+                    card: Box::new(c.clone()),
+                },
+            );
+        }
+        Ok(card.map(|c| (c, true)))
     }
 
     /// Return `true` iff `project` currently has an enabled Project CoS (`cos.<project>`).
@@ -2783,6 +3154,11 @@ impl DaemonState {
                             ),
                         ));
                     }
+                } else if let Some(slug) = target_project
+                    && self.is_project_sealed(slug).await
+                    && self.caller_owning_project(caller).await.as_ref() != Some(slug)
+                {
+                    return Err(sealed_not_found(slug));
                 }
                 Ok(())
             }
@@ -3238,7 +3614,15 @@ impl DaemonState {
                         .unwrap_or_else(|_| format!("cos/{}", slug.as_str())),
                     None => USER_AGENT_AGENT_ID.to_owned(),
                 };
-                let _ = scopes.upsert_scope(cos_to_scope_node(&cos));
+                let mut cos_node = cos_to_scope_node(&cos);
+                if let Some(existing) = scopes.get_scope(&cos.cos_id) {
+                    let mut merged = existing.policy.clone();
+                    merged.default_model = cos_node.policy.default_model;
+                    merged.allow_repo_skills = cos_node.policy.allow_repo_skills;
+                    merged.persistent = cos_node.policy.persistent;
+                    cos_node.policy = merged;
+                }
+                let _ = scopes.upsert_scope(cos_node);
                 let _ = scopes.upsert_agent(cos_to_agent_record(
                     &cos,
                     epsilon_proto::AgentLifecycleState::Idle,
@@ -3540,25 +3924,42 @@ impl DaemonState {
                     stalled_for_ms,
                     fired_at_ms,
                 } => {
-                    if self.is_session_killed(coordinator_session_id) {
-                        continue;
-                    }
-                    let wakeup = self.begin_session_wakeup(coordinator_session_id);
-                    // Transition coordinator back to Working if swarm is loaded.
+                    let waiting_since = fired_at_ms.saturating_sub(*stalled_for_ms);
                     let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
-                    if let Some(swarm_arc) = swarm_opt {
-                        let mut swarm = swarm_arc.lock().await;
-                        if swarm.roster().archived {
+                    if let Some(ref swarm_arc) = swarm_opt {
+                        let (still_stalled, has_active_workers) =
+                            swarm_arc.lock().await.stall_readiness();
+                        if !still_stalled {
+                            self.scheduler.lock().await.report_swarm_waiting(
+                                swarm_id,
+                                false,
+                                has_active_workers,
+                            );
                             continue;
                         }
-                        let _ = swarm
-                            .set_member_state(epsilon_core::COORDINATOR_NAME, MemberState::Working)
-                            .await;
                     }
-                    let (ev_kind, summary, details) = trigger.to_board_event();
-                    self.emit_swarm_board_event(swarm_id, ev_kind, summary, details)
-                        .await;
-                    if let Ok(record) = self.ensure_session_loaded(coordinator_session_id).await {
+                    let coordinator_record = if self.is_session_killed(coordinator_session_id) {
+                        None
+                    } else {
+                        self.ensure_session_loaded(coordinator_session_id)
+                            .await
+                            .ok()
+                    };
+                    if let Some(record) = coordinator_record {
+                        let wakeup = self.begin_session_wakeup(coordinator_session_id);
+                        if let Some(swarm_arc) = swarm_opt {
+                            let mut swarm = swarm_arc.lock().await;
+                            let _ = swarm
+                                .set_member_state(
+                                    epsilon_core::COORDINATOR_NAME,
+                                    MemberState::Working,
+                                )
+                                .await;
+                        }
+                        self.sync_swarm_stall_status(swarm_id).await;
+                        let (ev_kind, summary, details) = trigger.to_board_event();
+                        self.emit_swarm_board_event(swarm_id, ev_kind, summary, details)
+                            .await;
                         let mut metadata = BTreeMap::new();
                         metadata.insert("swarm_id".to_owned(), swarm_id.as_str().to_owned());
                         metadata.insert("stalled_for_ms".to_owned(), stalled_for_ms.to_string());
@@ -3581,6 +3982,167 @@ impl DaemonState {
                             false,
                             Some(wakeup),
                         );
+                    } else {
+                        // Coordinator session is killed/unavailable on 1st stall check: require
+                        // genuine unresolved work and non-exempt state (matching
+                        // `SwarmStallEscalation`) before emitting an `@user` Alert Card so
+                        // unstarted/idle workers never cause false-positive stall alerts.
+                        let should_escalate = if let Some(ref swarm_arc) = swarm_opt {
+                            let sw = swarm_arc.lock().await;
+                            !sw.is_stall_exempt() && sw.has_unresolved_work_for_escalation()
+                        } else {
+                            false
+                        };
+                        if !should_escalate {
+                            self.scheduler
+                                .lock()
+                                .await
+                                .report_swarm_waiting_with_escalation(
+                                    swarm_id, false, false, false,
+                                );
+                            continue;
+                        }
+                        // Append 1 durable deduplicated @user escalation Card FIRST, and ONLY
+                        // mark/persist escalated_to_user = true AFTER the durable Card append succeeds.
+                        if let Ok(scope_id) = ScopeId::new(swarm_id.as_str()) {
+                            let dedup_key = format!("stall:{swarm_id}:{waiting_since}");
+                            let mut details = BTreeMap::new();
+                            details.insert("swarm_id".to_owned(), swarm_id.as_str().to_owned());
+                            details.insert("stalled_for_ms".to_owned(), stalled_for_ms.to_string());
+                            details
+                                .insert("waiting_since_ms".to_owned(), waiting_since.to_string());
+                            details
+                                .insert("reason".to_owned(), "coordinator_unavailable".to_owned());
+                            match self
+                                .emit_deduplicated_escalation_card(
+                                    &scope_id,
+                                    &dedup_key,
+                                    "swarm_stall_unrecovered",
+                                    epsilon_proto::AlertSeverity::Warning,
+                                    Some(format!(
+                                        "Swarm '{swarm_id}' stalled (coordinator unavailable)"
+                                    )),
+                                    format!(
+                                        "Swarm '{swarm_id}' has been stalled for {stalled_for_ms}ms and coordinator session '{coordinator_session_id}' is unavailable."
+                                    ),
+                                    details,
+                                    Some(epsilon_core::COORDINATOR_NAME.to_owned()),
+                                )
+                                .await
+                            {
+                                Ok(Some((_card, newly_emitted))) => {
+                                    if newly_emitted {
+                                        let (ev_kind, summary, ev_details) =
+                                            trigger.to_board_event();
+                                        self.emit_swarm_board_event(
+                                            swarm_id, ev_kind, summary, ev_details,
+                                        )
+                                        .await;
+                                    }
+                                    let mut sched = self.scheduler.lock().await;
+                                    sched.mark_stall_escalated(swarm_id);
+                                    let path =
+                                        self.config.scheduler_path.to_string_lossy().into_owned();
+                                    if let Err(save_err) = sched.save(self.fs.as_ref(), &path).await
+                                    {
+                                        warn!(
+                                            "failed to persist stall escalation latch for '{swarm_id}': {save_err}"
+                                        );
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    warn!(
+                                        "failed to append durable stall escalation card for '{swarm_id}': {}",
+                                        err.message
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                SchedulerTrigger::SwarmStallEscalation {
+                    swarm_id,
+                    coordinator_session_id,
+                    waiting_since_ms,
+                    stalled_for_ms,
+                    fired_at_ms,
+                } => {
+                    let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
+                    if let Some(ref swarm_arc) = swarm_opt {
+                        let (is_exempt, has_work) = {
+                            let sw = swarm_arc.lock().await;
+                            (
+                                sw.is_stall_exempt(),
+                                sw.has_unresolved_work_for_escalation(),
+                            )
+                        };
+                        if is_exempt || !has_work {
+                            self.scheduler
+                                .lock()
+                                .await
+                                .report_swarm_waiting_with_escalation(
+                                    swarm_id, false, false, false,
+                                );
+                            continue;
+                        }
+                    }
+                    // Crash/restart ordering: append durable deduplicated @user Alert Card FIRST,
+                    // and ONLY mark/persist escalated_to_user = true AFTER durable append succeeds.
+                    if let Ok(scope_id) = ScopeId::new(swarm_id.as_str()) {
+                        let dedup_key = format!("stall:{swarm_id}:{waiting_since_ms}");
+                        let mut card_details = BTreeMap::new();
+                        card_details.insert("swarm_id".to_owned(), swarm_id.as_str().to_owned());
+                        card_details.insert(
+                            "coordinator_session_id".to_owned(),
+                            coordinator_session_id.as_str().to_owned(),
+                        );
+                        card_details
+                            .insert("waiting_since_ms".to_owned(), waiting_since_ms.to_string());
+                        card_details
+                            .insert("stalled_for_ms".to_owned(), stalled_for_ms.to_string());
+                        card_details.insert("fired_at_ms".to_owned(), fired_at_ms.to_string());
+                        match self
+                            .emit_deduplicated_escalation_card(
+                                &scope_id,
+                                &dedup_key,
+                                "swarm_stall_unrecovered",
+                                epsilon_proto::AlertSeverity::Warning,
+                                Some(format!("Swarm '{swarm_id}' unrecovered stall")),
+                                format!(
+                                    "Swarm '{swarm_id}' remained stalled for {stalled_for_ms}ms after coordinator recovery check; owner attention required."
+                                ),
+                                card_details,
+                                Some(epsilon_core::COORDINATOR_NAME.to_owned()),
+                            )
+                            .await
+                        {
+                            Ok(Some((_card, newly_emitted))) => {
+                                if newly_emitted {
+                                    let (ev_kind, summary, ev_details) = trigger.to_board_event();
+                                    self.emit_swarm_board_event(
+                                        swarm_id, ev_kind, summary, ev_details,
+                                    )
+                                    .await;
+                                }
+                                let mut sched = self.scheduler.lock().await;
+                                sched.mark_stall_escalated(swarm_id);
+                                let path =
+                                    self.config.scheduler_path.to_string_lossy().into_owned();
+                                if let Err(save_err) = sched.save(self.fs.as_ref(), &path).await {
+                                    warn!(
+                                        "failed to persist stall escalation latch for '{swarm_id}': {save_err}"
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                warn!(
+                                    "failed to append durable stall escalation card for '{swarm_id}': {}",
+                                    err.message
+                                );
+                            }
+                        }
                     }
                 }
             }

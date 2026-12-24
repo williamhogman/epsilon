@@ -276,10 +276,10 @@ impl DaemonState {
         if let Some(ref slug) = params.project {
             validate_project_slug(slug.as_str()).map_err(map_core_err)?;
         }
-        let caller_is_global_cos = Self::is_global_cos_caller(&caller);
+        let caller_is_agent = matches!(caller, CallerKind::Agent(_));
         let caller_project_cos = Self::caller_project_cos_slug(&caller);
         if let Some(ref requested_project) = params.project
-            && caller_project_cos.is_some()
+            && caller_is_agent
         {
             self.enforce_single_voice_and_project_boundary(
                 &caller,
@@ -290,7 +290,7 @@ impl DaemonState {
             )
             .await?;
         }
-        let sealed_slugs = if caller_is_global_cos {
+        let sealed_slugs = if caller_is_agent {
             self.sealed_project_slugs().await
         } else {
             BTreeSet::new()
@@ -308,11 +308,11 @@ impl DaemonState {
             {
                 continue;
             }
-            if caller_is_global_cos
-                && roster
-                    .project
-                    .as_ref()
-                    .is_some_and(|slug| sealed_slugs.contains(slug))
+            if caller_is_agent
+                && let Some(ref slug) = roster.project
+                && !self
+                    .caller_can_access_project(&caller, slug, &sealed_slugs)
+                    .await
             {
                 continue;
             }
@@ -3288,8 +3288,32 @@ impl DaemonState {
         message_seq: u64,
         wake_ups: &[WakeUpDelivery],
         member_meta: &BTreeMap<String, (String, String)>,
-        mut wakeup_guards: Vec<WakeupGuard>,
+        wakeup_guards: Vec<WakeupGuard>,
     ) -> CoreResult<()> {
+        self.deliver_board_wakeups_reporting(
+            swarm_id,
+            from,
+            message_seq,
+            wake_ups,
+            member_meta,
+            wakeup_guards,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Deliver local Board wake-ups and return the exact member names into whose live local
+    /// sessions work was **actually enqueued** (excluding remote proxies `host_peer.is_some()`,
+    /// concurrently killed sessions, and failed session loads).
+    pub(crate) async fn deliver_board_wakeups_reporting(
+        self: &Arc<Self>,
+        swarm_id: &SwarmId,
+        from: &str,
+        message_seq: u64,
+        wake_ups: &[WakeUpDelivery],
+        member_meta: &BTreeMap<String, (String, String)>,
+        mut wakeup_guards: Vec<WakeupGuard>,
+    ) -> CoreResult<Vec<String>> {
         let (board_entry, remote_proxies) =
             if let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() {
                 let swarm = swarm_arc.lock().await;
@@ -3309,6 +3333,7 @@ impl DaemonState {
                 (None, BTreeSet::new())
             };
 
+        let mut delivered: Vec<String> = Vec::new();
         let mut first_error: Option<CoreError> = None;
         for delivery in wake_ups {
             let wakeup_guard = wakeup_guards
@@ -3372,6 +3397,10 @@ impl DaemonState {
                 }
             };
 
+            if self.is_session_killed(&record.session_id) {
+                drop(wakeup_guard);
+                continue;
+            }
             self.enqueue_session_work_with_wakeup(
                 record,
                 PendingSessionWork::SwarmMention {
@@ -3384,11 +3413,12 @@ impl DaemonState {
                 delivery.delivery_mode == WakeUpMode::QueueSteer,
                 wakeup_guard,
             );
+            delivered.push(delivery.member.clone());
         }
         if let Some(err) = first_error {
             return Err(err);
         }
-        Ok(())
+        Ok(delivered)
     }
 
     fn roster_member_states(swarm: &SwarmManager) -> BTreeMap<String, MemberState> {
@@ -3715,14 +3745,29 @@ impl DaemonState {
         let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() else {
             return;
         };
-        let (all_waiting, has_active_workers) = {
+        let (all_waiting, has_active_workers, escalation_eligible) = {
             let swarm = swarm_arc.lock().await;
-            swarm.stall_readiness()
+            let (all_waiting, has_active_workers) = swarm.stall_readiness();
+            let escalation_eligible = swarm.has_unresolved_work_for_escalation();
+            (all_waiting, has_active_workers, escalation_eligible)
         };
-        self.scheduler
-            .lock()
-            .await
-            .report_swarm_waiting(swarm_id, all_waiting, has_active_workers);
+        let should_persist = {
+            let mut sched = self.scheduler.lock().await;
+            let was_pending = sched.has_pending_stall_escalation(swarm_id);
+            sched.report_swarm_waiting_with_escalation(
+                swarm_id,
+                all_waiting,
+                has_active_workers,
+                escalation_eligible,
+            );
+            let now_pending = sched.has_pending_stall_escalation(swarm_id);
+            was_pending != now_pending
+        };
+        if should_persist {
+            let sched = self.scheduler.lock().await;
+            let path = self.config.scheduler_path.to_string_lossy().into_owned();
+            let _ = sched.save(self.fs.as_ref(), &path).await;
+        }
     }
 
     pub(crate) async fn get_swarm(

@@ -1707,6 +1707,8 @@ async fn reviewer_refutation_six_security_containment_regressions() {
             text: None,
             data_json: None,
             next_state: None,
+            delivery_status: None,
+            resumed_targets: Vec::new(),
         }));
     assert_rpc_err(
         client
@@ -1730,6 +1732,8 @@ async fn reviewer_refutation_six_security_containment_regressions() {
         parent_card_id: None,
         to: vec!["user".to_owned()],
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         kind: CardKind::Approval {
             approval_id: approval_id.clone(),
             dispatch_id: dispatch_id.clone(),
