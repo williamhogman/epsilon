@@ -705,6 +705,8 @@ pub enum DaemonRpcMethod {
     CosDisable,
     #[serde(rename = "cos.status")]
     CosStatus,
+    #[serde(rename = "cos.digest")]
+    CosDigest,
     #[serde(rename = "cos.prompt")]
     CosPrompt,
     #[serde(rename = "cos.migrate")]
@@ -1041,6 +1043,7 @@ impl DaemonRpcMethod {
         Self::CosEnable,
         Self::CosDisable,
         Self::CosStatus,
+        Self::CosDigest,
         Self::CosPrompt,
         Self::CosMigrate,
         Self::CosFence,
@@ -1237,6 +1240,7 @@ impl DaemonRpcMethod {
             Self::CosEnable => "cos.enable",
             Self::CosDisable => "cos.disable",
             Self::CosStatus => "cos.status",
+            Self::CosDigest => "cos.digest",
             Self::CosPrompt => "cos.prompt",
             Self::CosMigrate => "cos.migrate",
             Self::CosFence => "cos.fence",
@@ -1434,6 +1438,7 @@ impl DaemonRpcMethod {
             "cos.enable" => Some(Self::CosEnable),
             "cos.disable" => Some(Self::CosDisable),
             "cos.status" => Some(Self::CosStatus),
+            "cos.digest" => Some(Self::CosDigest),
             "cos.prompt" => Some(Self::CosPrompt),
             "cos.migrate" => Some(Self::CosMigrate),
             "cos.fence" => Some(Self::CosFence),
@@ -1631,6 +1636,7 @@ impl DaemonRpcMethod {
             | Self::CosEnable
             | Self::CosDisable
             | Self::CosStatus
+            | Self::CosDigest
             | Self::CosPrompt
             | Self::CosMigrate
             | Self::CosFence
@@ -2298,7 +2304,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 185);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 186);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -2327,7 +2333,7 @@ mod tests {
         }
 
         assert_eq!(counts[&RpcAccessClass::LocalOnly], 33);
-        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 60);
+        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 61);
         assert_eq!(counts[&RpcAccessClass::ProjectMutate], 44);
         assert_eq!(counts[&RpcAccessClass::ScopedRead], 34);
         assert_eq!(counts[&RpcAccessClass::NodeRead], 13);
@@ -2339,6 +2345,7 @@ mod tests {
             DaemonRpcMethod::CosEnable,
             DaemonRpcMethod::CosDisable,
             DaemonRpcMethod::CosStatus,
+            DaemonRpcMethod::CosDigest,
             DaemonRpcMethod::CosPrompt,
             DaemonRpcMethod::CosMigrate,
             DaemonRpcMethod::CosFence,

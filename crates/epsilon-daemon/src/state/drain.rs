@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use epsilon_core::{
-    ActiveWriterLease, CoreError, CoreResult, ScopeSyncOpKind, USER_AGENT_AGENT_ID, WorkspaceHandle,
+    ActiveWriterLease, CoreError, CoreResult, ScopeSyncOpKind, USER_AGENT_AGENT_ID,
+    WorkspaceHandle, project_cos_agent_id,
 };
 use epsilon_proto::{
     AgentDisposition, BlockReason, BoardMessage, DrainInterruptPhase, DrainPhase, DrainPolicy,
@@ -2329,36 +2330,40 @@ impl DaemonState {
         false
     }
 
-    /// Validate a fenced revived `DrainReviveWork::Prompt` against persisted User Agent metadata
-    /// (`user_agent_store`), failing closed on missing/unreadable metadata, session mismatch, or
-    /// epoch mismatch. Caller MUST already hold `record.agent` to preserve the strict lock
-    /// hierarchy (`per_session_load_lock -> record.agent -> user_agent_store`).
+    /// Validate a fenced revived `DrainReviveWork::Prompt` against persisted CoS metadata
+    /// (`cos_registry`, covering BOTH `user-agent` and every `cos.<slug>`), failing closed on
+    /// missing/unreadable metadata, session mismatch, disabled CoS, or epoch mismatch.
+    /// Caller MUST already hold `record.agent` to preserve the strict lock hierarchy
+    /// (`per_session_load_lock -> record.agent -> cos_registry`).
     async fn verify_revive_prompt_epoch_fence(
         &self,
         session_id: &SessionId,
         expected_epoch: u64,
     ) -> Result<(), String> {
-        match self.user_agent_store.lock().await.status().await {
-            Ok(Some(ua_rec)) => {
-                if &ua_rec.session_id != session_id {
+        match self.cos_registry.lock().await.list().await {
+            Ok(records) => {
+                let Some(cos_rec) = records.into_iter().find(|r| &r.session_id == session_id)
+                else {
                     return Err(format!(
-                        "revived session '{session_id}' does not match active user agent session '{}' (current epoch {})",
-                        ua_rec.session_id, ua_rec.epoch
+                        "revived session '{session_id}' does not match any initialized CoS instance (expected epoch {expected_epoch})"
+                    ));
+                };
+                if !cos_rec.enabled {
+                    return Err(format!(
+                        "revived CoS '{}' is disabled (expected epoch {expected_epoch})",
+                        cos_rec.cos_id
                     ));
                 }
-                if ua_rec.epoch != expected_epoch {
+                if cos_rec.epoch != expected_epoch {
                     return Err(format!(
-                        "expected epoch {expected_epoch}, actual user agent epoch is {}",
-                        ua_rec.epoch
+                        "CoS '{}' expected epoch {expected_epoch}, actual epoch is {}",
+                        cos_rec.cos_id, cos_rec.epoch
                     ));
                 }
                 Ok(())
             }
-            Ok(None) => Err(format!(
-                "user agent metadata is missing/uninitialized (expected epoch {expected_epoch})"
-            )),
             Err(err) => Err(format!(
-                "user agent metadata is unreadable (expected epoch {expected_epoch}): {err}"
+                "CoS registry metadata is unreadable (expected epoch {expected_epoch}): {err}"
             )),
         }
     }
@@ -2493,25 +2498,48 @@ impl DaemonState {
                     }
                 )
             }) {
-                let session_path = self.user_agent_store.lock().await.session_path();
+                let cos_expected = {
+                    let reg = self.cos_registry.lock().await;
+                    reg.list()
+                        .await
+                        .ok()
+                        .and_then(|list| {
+                            list.into_iter().find(|r| r.session_id == entry.session_id)
+                        })
+                        .and_then(|rec| {
+                            let sess_path = reg.instance(&rec.cos_id).ok()?.session_path();
+                            let expected_agent_name = match &rec.project {
+                                Some(slug) => project_cos_agent_id(slug).ok()?,
+                                None => USER_AGENT_AGENT_ID.to_owned(),
+                            };
+                            Some((sess_path, expected_agent_name))
+                        })
+                };
                 let config = agent.config();
-                if record.session_id != entry.session_id
-                    || agent.session_id() != &entry.session_id
-                    || record.swarm_id.is_some()
-                    || record.agent_name.as_deref() != Some(USER_AGENT_AGENT_ID)
-                    || config.session_path != session_path
-                    || config.swarm_id.is_some()
-                    || config.agent_name != USER_AGENT_AGENT_ID
-                    || !agent.tree().root_meta().is_some_and(|meta| {
-                        meta.swarm_id.is_none()
-                            && meta.agent_name.as_deref() == Some(USER_AGENT_AGENT_ID)
-                    })
-                {
+                let matches_cos =
+                    cos_expected
+                        .as_ref()
+                        .is_some_and(|(session_path, expected_agent_name)| {
+                            record.session_id == entry.session_id
+                                && agent.session_id() == &entry.session_id
+                                && record.swarm_id.is_none()
+                                && record.agent_name.as_deref()
+                                    == Some(expected_agent_name.as_str())
+                                && config.session_path == *session_path
+                                && config.swarm_id.is_none()
+                                && config.agent_name == *expected_agent_name
+                                && agent.tree().root_meta().is_some_and(|meta| {
+                                    meta.swarm_id.is_none()
+                                        && meta.agent_name.as_deref()
+                                            == Some(expected_agent_name.as_str())
+                                })
+                        });
+                if !matches_cos {
                     warn!(
                         session_id = %entry.session_id,
                         record_session_id = %record.session_id,
                         loaded_session_id = %agent.session_id(),
-                        "skipping fenced drain entry: loaded session does not match the User Agent log"
+                        "skipping fenced drain entry: loaded session does not match any initialized CoS log"
                     );
                     work_items.clear();
                 }

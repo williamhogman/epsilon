@@ -624,8 +624,10 @@ impl DaemonState {
     /// can NEVER recursively fan out to paired peers (`#235`, `PR-08`).
     pub(crate) async fn rpc_inbox_list_local(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        let exclude_sealed = Self::is_global_cos_caller(&caller);
         let params: InboxListParams = parse_optional_params(params)?;
         let pending_only = params.pending_only.unwrap_or(true);
         let include_snoozed = params.include_snoozed.unwrap_or(true);
@@ -637,7 +639,12 @@ impl DaemonState {
             .transpose()?;
 
         let collected = self
-            .collect_local_inbox_state(pending_only, include_snoozed, include_resolved)
+            .collect_local_inbox_state(
+                pending_only,
+                include_snoozed,
+                include_resolved,
+                exclude_sealed,
+            )
             .await?;
         let mut items = collected.items;
         let mut projection = collected.local_snapshot;
@@ -686,9 +693,16 @@ impl DaemonState {
         pending_only: bool,
         include_snoozed: bool,
         include_resolved: bool,
+        exclude_sealed: bool,
     ) -> Result<LocalInboxState, RpcError> {
         // Drain any newly arrived `ALPN_DISPATCH` frames so the inbox reflects live dispatches.
         let _ = self.poll_inbound_dispatch_frames().await;
+
+        let sealed_slugs = if exclude_sealed {
+            self.sealed_project_slugs().await
+        } else {
+            BTreeSet::new()
+        };
 
         let (local_peer_id, local_node_label) = self.local_inbox_identity().await;
 
@@ -699,8 +713,12 @@ impl DaemonState {
             let store = self.load_approval_store().await.map_err(map_core_err)?;
             let triage_store = self.load_card_triage_store().await.map_err(map_core_err)?;
             let now_ms = self.clock().now_ms();
-            let approvals = store.list(pending_only, now_ms);
-            let all_approvals = store.list(false, now_ms);
+            let mut approvals = store.list(pending_only, now_ms);
+            let mut all_approvals = store.list(false, now_ms);
+            if exclude_sealed && !sealed_slugs.is_empty() {
+                approvals.retain(|r| !sealed_slugs.contains(&r.project));
+                all_approvals.retain(|r| !sealed_slugs.contains(&r.project));
+            }
             let pending_count = all_approvals
                 .iter()
                 .filter(|r| r.status == ApprovalStatus::Pending)
@@ -736,6 +754,14 @@ impl DaemonState {
         for swarm_arc in swarm_arcs {
             let swarm = swarm_arc.lock().await;
             let roster = swarm.roster();
+            if exclude_sealed
+                && roster
+                    .project
+                    .as_ref()
+                    .is_some_and(|slug| sealed_slugs.contains(slug))
+            {
+                continue;
+            }
             if let Some(project) = roster.project.clone() {
                 swarm_projects.insert(roster.swarm_id.clone(), project);
             }
@@ -807,6 +833,9 @@ impl DaemonState {
         // Also include standalone non-Swarm scoped Cards (`CARD-01`) so Questions and Cards posted
         // via `--scope <id>` appear in the Attention Inbox alongside Swarm-scoped Cards.
         for sc in self.list_all_non_swarm_scope_ids().await? {
+            if exclude_sealed && self.is_scope_in_sealed_project(&sc).await {
+                continue;
+            }
             let Ok(entries) = self.load_scope_board_entries(&sc).await else {
                 continue;
             };
@@ -938,9 +967,11 @@ impl DaemonState {
 
     async fn rpc_inbox_list_with_default(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
         default_include_remote: bool,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        let exclude_sealed = Self::is_global_cos_caller(&caller);
         let params: InboxListParams = parse_optional_params(params)?;
         let pending_only = params.pending_only.unwrap_or(true);
         let include_remote = params.include_remote.unwrap_or(default_include_remote);
@@ -969,7 +1000,12 @@ impl DaemonState {
             triage_ops,
             local_snapshot,
         } = self
-            .collect_local_inbox_state(pending_only, include_snoozed, include_resolved)
+            .collect_local_inbox_state(
+                pending_only,
+                include_snoozed,
+                include_resolved,
+                exclude_sealed,
+            )
             .await?;
 
         // Cross-node Personal Mesh inbox aggregation (#235): fan out read-only queries
@@ -1052,6 +1088,97 @@ impl DaemonState {
                 .then_with(|| a.item_id.cmp(&b.item_id))
                 .then_with(|| a.source_peer.cmp(&b.source_peer))
         });
+
+        if exclude_sealed {
+            let sealed_slugs = self.sealed_project_slugs().await;
+            if !sealed_slugs.is_empty() {
+                approvals.retain(|r| !sealed_slugs.contains(&r.project));
+                pending_count = approvals
+                    .iter()
+                    .filter(|r| r.status == ApprovalStatus::Pending)
+                    .count();
+
+                let mut dropped_card_ids: BTreeSet<String> = BTreeSet::new();
+                let mut dropped_scope_ids: BTreeSet<String> = BTreeSet::new();
+
+                let mut kept_items = Vec::with_capacity(items.len());
+                for item in items {
+                    if item
+                        .project
+                        .as_ref()
+                        .is_some_and(|slug| sealed_slugs.contains(slug))
+                    {
+                        dropped_card_ids.insert(item.item_id.clone());
+                        let (bare, _) = crate::card_rpc::parse_qualified_card_id(&item.item_id);
+                        if !bare.is_empty() {
+                            dropped_card_ids.insert(bare);
+                        }
+                        if let Some(ref sw) = item.swarm_id {
+                            dropped_scope_ids.insert(sw.as_str().to_owned());
+                        }
+                    } else {
+                        kept_items.push(item);
+                    }
+                }
+                items = kept_items;
+
+                let mut filtered_proj = Vec::with_capacity(projection.items.len());
+                for item in projection.items {
+                    if item
+                        .project_slug
+                        .as_ref()
+                        .is_some_and(|slug| sealed_slugs.contains(slug))
+                    {
+                        dropped_card_ids.insert(item.id.clone());
+                        let (bare, _) = crate::card_rpc::parse_qualified_card_id(&item.id);
+                        if !bare.is_empty() {
+                            dropped_card_ids.insert(bare);
+                        }
+                        if let Some(ref cid) = item.card_id {
+                            dropped_card_ids.insert(cid.clone());
+                        }
+                        if let Some(ref sc) = item.scope_id {
+                            dropped_scope_ids.insert(sc.as_str().to_owned());
+                        }
+                        if let Some(ref sw) = item.swarm_id {
+                            dropped_scope_ids.insert(sw.as_str().to_owned());
+                        }
+                    } else {
+                        filtered_proj.push(item);
+                    }
+                }
+                projection = InboxProjectionSnapshot::from_items(
+                    filtered_proj,
+                    projection.generated_at_ms,
+                    projection.revision,
+                    projection.cursor,
+                );
+
+                let mut kept_cards = Vec::with_capacity(open_cards.len());
+                for card in open_cards {
+                    let scope_str = card.effective_scope_id();
+                    let mut is_sealed_card = dropped_card_ids.contains(&card.card_id)
+                        || dropped_scope_ids.contains(scope_str);
+                    if !is_sealed_card && let Ok(sc) = epsilon_proto::ScopeId::new(scope_str) {
+                        is_sealed_card = epsilon_core::parse_project_cos_scope_id(&sc)
+                            .is_some_and(|s| sealed_slugs.contains(&s))
+                            || ProjectSlug::parse(sc.as_str())
+                                .ok()
+                                .is_some_and(|s| sealed_slugs.contains(&s))
+                            || sc
+                                .as_str()
+                                .strip_prefix("project-")
+                                .and_then(|s| ProjectSlug::parse(s).ok())
+                                .is_some_and(|s| sealed_slugs.contains(&s))
+                            || self.is_scope_in_sealed_project(&sc).await;
+                    }
+                    if !is_sealed_card {
+                        kept_cards.push(card);
+                    }
+                }
+                open_cards = kept_cards;
+            }
+        }
 
         if let Some(filter_kind) = kind_filter {
             items.retain(|item| item.kind == filter_kind);

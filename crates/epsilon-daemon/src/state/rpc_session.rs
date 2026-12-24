@@ -6,16 +6,17 @@ use std::sync::{Arc, Mutex as StdMutex};
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, COORDINATOR_NAME, CoreError, CoreResult, CreateSwarmConfig,
     DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, DiscoveryConfig, SessionTree, SwarmManager,
-    SwarmPromptContext, SystemPromptInput, build_system_prompt, discover_context,
-    format_boot_skills_prompt, is_ed25519_peer_id_hex, join_posix_path, normalize_posix_path,
-    resolve_boot_skills, validate_project_slug, validate_spawn_provenance,
+    SwarmPromptContext, SystemPromptInput, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID,
+    build_system_prompt, discover_context, format_boot_skills_prompt, is_ed25519_peer_id_hex,
+    join_posix_path, normalize_posix_path, parse_project_cos_agent_id, project_cos_agent_id,
+    project_cos_scope_id, resolve_boot_skills, validate_project_slug, validate_spawn_provenance,
 };
 use epsilon_proto::{
     AgentKind, AgentLifecycleState, AgentRecord, AssistantPart, BootSkillSnapshot,
-    CausalProvenance, DaemonEvent, EntryId, EntryKind, EventScope, McpServerInfo, MemberState,
-    ModelConfig, PeerId, PromptMode, RpcError, ScopeId, ScopeKind, ScopeNode, ScopePolicy,
-    SessionEntry, SessionId, SessionState, SkillNamespace, SkillRef, SwarmId, TaskId, TaskInfo,
-    TaskState, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
+    CausalProvenance, CosRecord, DaemonEvent, EntryId, EntryKind, EventScope, McpServerInfo,
+    MemberState, ModelConfig, PeerId, PromptMode, RpcError, ScopeId, ScopeKind, ScopeNode,
+    ScopePolicy, SessionEntry, SessionId, SessionState, SkillNamespace, SkillRef, SwarmId, TaskId,
+    TaskInfo, TaskState, UserAgentPlacement, WorkspaceMode,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -840,6 +841,45 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
+        // Fail closed if targeting a disabled or fenced remote CoS instance (`PR-08`).
+        if let Some(ref cos_id) = record.cos_id {
+            let cos_rec = self
+                .cos_registry
+                .lock()
+                .await
+                .get(cos_id)
+                .await
+                .map_err(map_core_err)?
+                .ok_or_else(|| {
+                    RpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!("CoS '{cos_id}' is not initialized"),
+                    )
+                })?;
+            if !cos_rec.enabled {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "CoS '{cos_id}' is disabled; enable it via cos.enable before prompting"
+                    ),
+                ));
+            }
+            let pinned_server = match &cos_rec.placement {
+                UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+            };
+            if is_ed25519_peer_id_hex(pinned_server) {
+                let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
+                self.cos_registry
+                    .lock()
+                    .await
+                    .instance(cos_id)
+                    .map_err(map_core_err)?
+                    .assert_active_home_writer(local_peer.as_str())
+                    .await
+                    .map_err(map_core_err)?;
+            }
+        }
+
         // Fail closed on exhausted project token budgets before enqueuing a turn ([D62]).
         self.check_session_project_budget(&record)
             .await
@@ -1107,8 +1147,8 @@ impl DaemonState {
             .map_err(map_core_err)?;
 
         let mut agent = self.try_acquire_idle_agent(&record, "switch branch")?;
-        let is_user_agent = self
-            .assert_user_agent_model_writable_locked(&params.session_id)
+        let cos_id_opt = self
+            .assert_cos_model_writable_locked(&params.session_id)
             .await?;
         let previous = agent
             .switch_branch(&params.target_id, params.summary)
@@ -1125,9 +1165,8 @@ impl DaemonState {
             snap.summary.head_id = new_head.clone();
             snap.summary.model = active_model.clone();
         }
-        if is_user_agent {
-            self.sync_user_agent_model_locked(&params.session_id, &active_model)
-                .await?;
+        if let Some(ref cos_id) = cos_id_opt {
+            self.sync_cos_model_locked(cos_id, &active_model).await?;
         }
         drop(agent);
 
@@ -1395,21 +1434,13 @@ impl DaemonState {
             ));
         }
 
-        // Reject persistent User Agent session.
-        if let Some(ua) = self
-            .user_agent_store
-            .lock()
-            .await
-            .status()
-            .await
-            .map_err(map_core_err)?
-            && ua.session_id == params.session_id
-        {
+        // Reject ANY persistent Chief of Staff session (`user-agent` or `cos.<slug>`).
+        if let Some(cos) = self.find_cos_by_session_id(&params.session_id).await {
             return Err(RpcError::new(
                 error_codes::INVALID_STATE,
                 format!(
-                    "session '{}' is the persistent User Agent session and cannot be promoted",
-                    params.session_id
+                    "session '{}' belongs to persistent CoS '{}' and cannot be promoted to a swarm",
+                    params.session_id, cos.cos_id
                 ),
             ));
         }
@@ -1824,14 +1855,13 @@ impl DaemonState {
             )?;
             self.validate_ephemeral_persistent_exclusion(&record, &model)
                 .await?;
-            let is_user_agent = self
-                .assert_user_agent_model_writable_locked(&params.session_id)
+            let cos_id_opt = self
+                .assert_cos_model_writable_locked(&params.session_id)
                 .await?;
             let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
             self.flush_session_events(&record).await;
-            if is_user_agent {
-                self.sync_user_agent_model_locked(&params.session_id, &model)
-                    .await?;
+            if let Some(ref cos_id) = cos_id_opt {
+                self.sync_cos_model_locked(cos_id, &model).await?;
             }
             (model, Some(entry))
         } else {
@@ -1900,8 +1930,8 @@ impl DaemonState {
         )?;
         self.validate_ephemeral_persistent_exclusion(&record, &model)
             .await?;
-        let is_user_agent = self
-            .assert_user_agent_model_writable_locked(&params.session_id)
+        let cos_id_opt = self
+            .assert_cos_model_writable_locked(&params.session_id)
             .await?;
         let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
         self.flush_session_events(&record).await;
@@ -1912,9 +1942,8 @@ impl DaemonState {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             snap.summary.model = model.clone();
         }
-        if is_user_agent {
-            self.sync_user_agent_model_locked(&params.session_id, &model)
-                .await?;
+        if let Some(ref cos_id) = cos_id_opt {
+            self.sync_cos_model_locked(cos_id, &model).await?;
         }
         drop(agent);
 
@@ -1925,70 +1954,67 @@ impl DaemonState {
         }))
     }
 
-    /// Return `Ok(true)` if `session_id` is the persistent User Agent session (enforcing active
-    /// home-writer fencing when pinned to a 64-hex Ed25519 PeerId, `PR-08`), or `Ok(false)` for
-    /// all other sessions.
+    /// Return `Ok(Some(cos_id))` if `session_id` belongs to ANY persistent CoS instance
+    /// (`user-agent` or `cos.<slug>`), enforcing active home-writer fencing when pinned to a
+    /// 64-hex Ed25519 PeerId (`PR-08`), or `Ok(None)` for all other sessions.
     ///
-    /// Caller MUST hold `record.agent` (strict lock hierarchy: `record.agent` -> `user_agent_store`).
-    async fn assert_user_agent_model_writable_locked(
+    /// Caller MUST hold `record.agent` (strict lock hierarchy: `record.agent` -> `cos_registry`).
+    async fn assert_cos_model_writable_locked(
         &self,
         session_id: &SessionId,
-    ) -> Result<bool, RpcError> {
-        let ua_opt = self
-            .user_agent_store
+    ) -> Result<Option<ScopeId>, RpcError> {
+        let records = self
+            .cos_registry
             .lock()
             .await
-            .status()
+            .list()
             .await
             .map_err(map_core_err)?;
-        let Some(ua_record) = ua_opt else {
-            return Ok(false);
+        let Some(cos_record) = records.into_iter().find(|r| &r.session_id == session_id) else {
+            return Ok(None);
         };
-        if &ua_record.session_id != session_id {
-            return Ok(false);
-        }
-        let pinned_server = match &ua_record.placement {
+        let pinned_server = match &cos_record.placement {
             UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
         };
         if is_ed25519_peer_id_hex(pinned_server) {
             let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
-            self.user_agent_store
+            self.cos_registry
                 .lock()
                 .await
+                .instance(&cos_record.cos_id)
+                .map_err(map_core_err)?
                 .assert_active_home_writer(local_peer.as_str())
                 .await
                 .map_err(map_core_err)?;
         }
-        Ok(true)
+        Ok(Some(cos_record.cos_id))
     }
 
-    /// Persist a model change on the User Agent session to `UserAgentStore` (`meta.json`) and
-    /// mirror it into `ScopeStore` (`scopes/store.json`).
+    /// Persist a model change on any CoS session to its `meta.json` and mirror it into
+    /// `ScopeStore` (`scopes/store.json`).
     ///
-    /// Caller MUST hold `record.agent` (strict lock hierarchy: `record.agent` -> `user_agent_store`,
+    /// Caller MUST hold `record.agent` (strict lock hierarchy: `record.agent` -> `cos_registry`,
     /// then `scope_store`).
-    async fn sync_user_agent_model_locked(
+    async fn sync_cos_model_locked(
         &self,
-        session_id: &SessionId,
+        cos_id: &ScopeId,
         model: &ModelConfig,
     ) -> Result<(), RpcError> {
-        let updated_opt = {
-            let store = self.user_agent_store.lock().await;
-            match store.status().await.map_err(map_core_err)? {
-                Some(rec) if &rec.session_id == session_id => Some(
-                    store
-                        .update_model(model.clone())
-                        .await
-                        .map_err(map_core_err)?,
-                ),
-                _ => None,
-            }
-        };
-        if let Some(updated) = updated_opt {
-            self.mirror_user_agent_to_scope_store(&updated)
+        let updated = {
+            let store = self
+                .cos_registry
+                .lock()
                 .await
+                .instance(cos_id)
                 .map_err(map_core_err)?;
-        }
+            store
+                .update_model(model.clone())
+                .await
+                .map_err(map_core_err)?
+        };
+        self.mirror_cos_to_scope_store(&updated)
+            .await
+            .map_err(map_core_err)?;
         Ok(())
     }
 
@@ -2288,6 +2314,18 @@ impl DaemonState {
         let summary = build_summary_from_agent(&agent);
         let swarm_id = summary.swarm_id.clone();
         let agent_name = summary.agent_name.clone();
+        let (project_slug, cos_id) = if swarm_id.is_none() {
+            if let Some(slug) = agent_name.as_deref().and_then(parse_project_cos_agent_id) {
+                let cid = project_cos_scope_id(&slug).ok();
+                (Some(slug), cid)
+            } else if agent_name.as_deref() == Some(USER_AGENT_AGENT_ID) {
+                (None, Some(ScopeId::from(USER_AGENT_SCOPE_ID)))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
 
         let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded::<DaemonEvent>();
         let (flush_tx, mut flush_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
@@ -2302,6 +2340,8 @@ impl DaemonState {
             session_id: session_id.clone(),
             swarm_id,
             agent_name,
+            project_slug,
+            cos_id,
             control: StdMutex::new(control),
             cancel_notify: Arc::new(tokio::sync::Notify::new()),
             event_tx: ev_tx,
@@ -2548,90 +2588,100 @@ impl DaemonState {
             }
         }
 
-        // Check persisted User Agent session under `<home>/user-agent/session.jsonl`.
-        let ua_match = {
-            let store = self.user_agent_store.lock().await;
-            match store.status().await? {
-                Some(rec) if &rec.session_id == session_id => Some((rec, store.session_path())),
-                _ => None,
+        // Check ALL persisted Chief of Staff sessions (`user-agent` and `cos.<slug>`).
+        let cos_match = {
+            let reg = self.cos_registry.lock().await;
+            let list = reg.list().await?;
+            match list.into_iter().find(|r| &r.session_id == session_id) {
+                Some(rec) => {
+                    let sess_path = reg.instance(&rec.cos_id)?.session_path();
+                    Some((rec, sess_path))
+                }
+                None => None,
             }
         };
-        if let Some((ua_rec, sess_path)) = ua_match {
-            return self
-                .load_user_agent_session_unlocked(&ua_rec, &sess_path)
-                .await;
+        if let Some((cos_rec, sess_path)) = cos_match {
+            return self.load_cos_session_unlocked(&cos_rec, &sess_path).await;
         }
 
         Err(CoreError::NotFound(format!("session '{session_id}'")))
     }
 
-    pub(super) async fn ensure_user_agent_session_loaded(
+    pub(super) async fn ensure_cos_session_loaded(
         self: &Arc<Self>,
-        ua_record: &UserAgentRecord,
+        cos_record: &CosRecord,
         _session_path: &str,
     ) -> CoreResult<Arc<SessionRecord>> {
         if let Some(record) = self
             .sessions
             .lock()
             .await
-            .get(&ua_record.session_id)
+            .get(&cos_record.session_id)
             .cloned()
         {
             return Ok(record);
         }
         let _barrier_guard = self.session_load_lock.read().await;
-        let per_session_lock = self.per_session_load_lock(&ua_record.session_id);
+        let per_session_lock = self.per_session_load_lock(&cos_record.session_id);
         let _load_guard = per_session_lock.lock().await;
         if let Some(record) = self
             .sessions
             .lock()
             .await
-            .get(&ua_record.session_id)
+            .get(&cos_record.session_id)
             .cloned()
         {
             return Ok(record);
         }
-        // Re-read the latest persisted `UserAgentRecord` under `session_load_lock` so a concurrent
-        // `user_agent.migrate` cannot leave us loading a stale pre-migration epoch system prompt.
-        let (fresh_ua, fresh_session_path) = {
-            let store = self.user_agent_store.lock().await;
+        // Re-read the latest persisted `CosRecord` under `session_load_lock` so a concurrent
+        // migration/update cannot leave us loading a stale epoch or system prompt.
+        let (fresh_cos, fresh_session_path) = {
+            let store = self
+                .cos_registry
+                .lock()
+                .await
+                .instance(&cos_record.cos_id)?;
             let rec = store.require_record().await?;
             (rec, store.session_path())
         };
-        self.load_user_agent_session_unlocked(&fresh_ua, &fresh_session_path)
+        self.load_cos_session_unlocked(&fresh_cos, &fresh_session_path)
             .await
     }
 
-    pub(super) async fn load_user_agent_session_unlocked(
+    pub(super) async fn load_cos_session_unlocked(
         self: &Arc<Self>,
-        ua_record: &UserAgentRecord,
+        cos_record: &CosRecord,
         session_path: &str,
     ) -> CoreResult<Arc<SessionRecord>> {
+        let agent_name = match &cos_record.project {
+            Some(slug) => project_cos_agent_id(slug)?,
+            None => USER_AGENT_AGENT_ID.to_owned(),
+        };
         let mut loop_cfg = AgentLoopConfig::new(
             session_path,
-            &ua_record.home_dir,
+            &cos_record.home_dir,
             self.config.logs_dir.to_string_lossy().as_ref(),
             self.config.socket_path.to_string_lossy().as_ref(),
         );
-        loop_cfg.agent_name = "user-agent".to_owned();
+        loop_cfg.agent_name = agent_name;
         loop_cfg.swarm_id = None;
-        loop_cfg.system_instruction =
-            Some(self.build_live_user_agent_system_prompt(ua_record).await);
+        loop_cfg.system_instruction = Some(self.build_live_cos_system_prompt(cos_record).await);
         let agent = AgentLoop::load(self.agent_deps(), loop_cfg).await?;
         let sid = agent.session_id().clone();
         if let Some(existing) = self.sessions.lock().await.get(&sid).cloned() {
             return Ok(existing);
         }
-        if agent.model_config() != &ua_record.model
-            && self.is_user_agent_local_home_for_reconcile(ua_record).await
+        if agent.model_config() != &cos_record.model
+            && self.is_cos_local_home_for_reconcile(cos_record).await
         {
             let reconciled = self
-                .user_agent_store
+                .cos_registry
                 .lock()
                 .await
+                .instance(&cos_record.cos_id)?
                 .update_model(agent.model_config().clone())
                 .await?;
-            self.mirror_user_agent_to_scope_store(&reconciled).await?;
+            self.mirror_cos_to_scope_store(&reconciled).await?;
         }
         Ok(self.register_agent_loop(agent).await)
     }
@@ -2856,6 +2906,64 @@ impl DaemonState {
                     by_id.insert(summary.session_id.clone(), summary);
                 }
             }
+        }
+
+        // 3. Discover any persisted CoS sessions (`user-agent` and `cos.<slug>`) not yet in memory.
+        let cos_list = self
+            .cos_registry
+            .lock()
+            .await
+            .list()
+            .await
+            .unwrap_or_default();
+        for cos_rec in cos_list {
+            if by_id.contains_key(&cos_rec.session_id) {
+                continue;
+            }
+            let Ok(store) = self.cos_registry.lock().await.instance(&cos_rec.cos_id) else {
+                continue;
+            };
+            let path = store.session_path();
+            let Ok(raw) = self.fs.read_to_string(&path).await else {
+                continue;
+            };
+            let Ok(tree) = SessionTree::from_jsonl(&raw) else {
+                continue;
+            };
+            let Ok(branch) = tree.active_branch() else {
+                continue;
+            };
+            let Some(EntryKind::SessionMeta(meta)) = branch.first().map(|e| &e.kind) else {
+                continue;
+            };
+            let mut active_model = meta.model.clone();
+            for entry in &branch {
+                if let EntryKind::ModelChange { model } = &entry.kind {
+                    active_model = model.clone();
+                }
+            }
+            if workspace_filter.is_some_and(|w| meta.workspace_path != w) {
+                continue;
+            }
+            by_id.insert(
+                meta.session_id.clone(),
+                SessionSummary {
+                    session_id: meta.session_id.clone(),
+                    project_key: meta.project_key.clone(),
+                    workspace_path: meta.workspace_path.clone(),
+                    session_path: path,
+                    title: meta.title.clone(),
+                    model: active_model,
+                    state: SessionState::Idle,
+                    head_id: tree.head_id().cloned(),
+                    swarm_id: None,
+                    agent_name: meta.agent_name.clone(),
+                    is_reflector: meta.is_reflector,
+                    direnv_mode: meta.direnv_mode,
+                    created_at_ms: meta.created_at_ms,
+                    entries_count: tree.len(),
+                },
+            );
         }
 
         Ok(by_id.into_values().collect())

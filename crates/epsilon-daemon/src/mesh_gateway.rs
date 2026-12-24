@@ -400,11 +400,19 @@ impl DaemonState {
         let daemon_info = self.rpc_daemon_info_with_shims(json!({})).await?;
         let (projects, swarms, sessions) =
             self.local_gateway_node_data().await.map_err(map_core_err)?;
+        let cos_agents = self
+            .cos_registry()
+            .lock()
+            .await
+            .list_summaries()
+            .await
+            .map_err(map_core_err)?;
         Ok(json!({
             "daemon_info": daemon_info,
             "projects": projects,
             "swarms": swarms,
             "sessions": sessions,
+            "cos_agents": cos_agents,
         }))
     }
 
@@ -505,6 +513,13 @@ impl DaemonState {
 
         let (local_projects, local_swarms, local_sessions) =
             self.local_gateway_node_data().await.map_err(map_core_err)?;
+        let local_cos_agents = self
+            .cos_registry()
+            .lock()
+            .await
+            .list_summaries()
+            .await
+            .map_err(map_core_err)?;
 
         let pending_approvals_count = self.local_pending_approvals_count().await;
 
@@ -525,7 +540,7 @@ impl DaemonState {
             projects: local_projects.clone(),
             swarms: local_swarms,
             sessions: local_sessions,
-            cos_agents: Vec::new(),
+            cos_agents: local_cos_agents,
             last_refreshed_ms: Some(now_ms),
             health_state: Some(NodeHealthState::Online),
             transport_path: TransportPath::Local,
@@ -1337,11 +1352,13 @@ impl DaemonState {
         let mut projects: Vec<ProjectRecord>;
         let mut swarms: Vec<SwarmRoster>;
         let sessions: Vec<Value>;
+        let mut cos_agents: Vec<epsilon_proto::CosSummary> = Vec::new();
 
         type SummaryPayload = (
             Vec<ProjectRecord>,
             Vec<SwarmRoster>,
             Vec<Value>,
+            Vec<epsilon_proto::CosSummary>,
             Option<String>,
             Option<u32>,
         );
@@ -1363,6 +1380,13 @@ impl DaemonState {
                                 .and_then(Value::as_array)
                                 .cloned()
                                 .unwrap_or_default();
+                            let remote_cos = val
+                                .get("cos_agents")
+                                .cloned()
+                                .and_then(|v| {
+                                    serde_json::from_value::<Vec<epsilon_proto::CosSummary>>(v).ok()
+                                })
+                                .unwrap_or_default();
                             let ver = val
                                 .get("daemon_info")
                                 .and_then(|di| di.get("daemon_version"))
@@ -1373,7 +1397,7 @@ impl DaemonState {
                                 .and_then(|di| di.get("rpc_protocol_version"))
                                 .and_then(Value::as_u64)
                                 .and_then(|v| u32::try_from(v).ok());
-                            summary_result = Some((p, s, sess, ver, proto));
+                            summary_result = Some((p, s, sess, remote_cos, ver, proto));
                         }
                         (Err(decode_err), _) | (_, Err(decode_err)) => {
                             let latest_tel = self.latest_peer_telemetry(&peer.peer_id).await;
@@ -1435,10 +1459,11 @@ impl DaemonState {
             }
         }
 
-        if let Some((p, s, sess, ver, proto)) = summary_result {
+        if let Some((p, s, sess, remote_cos, ver, proto)) = summary_result {
             projects = p;
             swarms = s;
             sessions = sess;
+            cos_agents = remote_cos;
             remote_daemon_version = ver;
             remote_protocol_version = proto;
         } else if summary_fallback {
@@ -1583,7 +1608,7 @@ impl DaemonState {
             projects,
             swarms,
             sessions,
-            cos_agents: Vec::new(),
+            cos_agents,
             last_refreshed_ms: Some(now_ms),
             health_state: Some(NodeHealthState::Online),
             transport_path,

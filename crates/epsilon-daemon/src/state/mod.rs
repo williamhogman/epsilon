@@ -22,24 +22,27 @@ use std::time::Duration;
 use epsilon_bus::{Ed25519KeyPair, Ed25519KeyPairExt, IrohBusTransport};
 use epsilon_core::{
     ActiveWriterLease, AgentControlHandle, AgentLoop, AgentRuntimeDeps, BarrierStatus, BranchKey,
-    BranchLatch, CausalSnapshot, Clock, CoreError, CoreResult, DEFAULT_MESH_SCOPE_ID,
-    JoinPredicate, McpClient, ModelClient, NonHumanWaitTimeoutPolicy, ProcessRunner, ProjectStore,
-    ProviderCircuitBreaker, QueuedSystemNotice, RngSource, RpcReplayCache, SafeFileReader,
-    Scheduler, SchedulerTrigger, ScopeRecoveryBudgetConfig, ScopeRecoveryBudgetState, ScopeStore,
-    ScopeSyncLog, SessionTree, StreamWatchdogConfig, SwarmManager, TurnRunSummary,
-    USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentStore, VictimRank, WorkspaceBackend,
-    WorkspaceFs, chief_of_staff_boot_snapshot, is_ed25519_peer_id_hex, join_posix_path,
-    normalize_posix_path, sha256_hex, user_agent_to_agent_record, user_agent_to_scope_node,
+    BranchLatch, CausalSnapshot, Clock, CoreError, CoreResult, CosRegistryStore,
+    DEFAULT_MESH_SCOPE_ID, JoinPredicate, McpClient, ModelClient, NonHumanWaitTimeoutPolicy,
+    ProcessRunner, ProjectStore, ProviderCircuitBreaker, QueuedSystemNotice, RngSource,
+    RpcReplayCache, SafeFileReader, Scheduler, SchedulerTrigger, ScopeRecoveryBudgetConfig,
+    ScopeRecoveryBudgetState, ScopeStore, ScopeSyncLog, SessionTree, StreamWatchdogConfig,
+    SwarmManager, TurnRunSummary, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, VictimRank,
+    WorkspaceBackend, WorkspaceFs, chief_of_staff_boot_snapshot, cos_to_agent_record,
+    cos_to_scope_node, is_cos_agent_id, is_ed25519_peer_id_hex, join_posix_path,
+    normalize_posix_path, parse_project_cos_scope_id, project_cos_agent_id,
+    project_cos_boot_snapshot, sha256_hex,
 };
 
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
-    AgentDisposition, BoardMessage, CardRefRole, CausalProvenance, DEFAULT_MAX_ARTIFACT_BYTES,
-    DaemonEvent, DaemonRpcMethod, DirenvMode, DispatchAck, EntryId, EntryKind, EventEnvelope,
-    EventScope, FaultClass, GatewayNodeSnapshot, McpServerInfo, MemberState, ModelConfig, PeerId,
-    ProjectRecord, ProjectSlug, ProjectSpendReport, PromptMode, RpcError, RpcProxyResponse,
-    RpcRequest, RpcResponse, ScheduleId, ScopeId, SessionId, SessionState, SwarmId, SwarmRoster,
-    SystemNoticeKind, TaskId, TaskInfo, UserAgentPlacement, UserAgentRecord, WaitReason,
+    AgentDisposition, BoardMessage, CardRefRole, CausalProvenance, CosBoundaryPolicy, CosRecord,
+    DEFAULT_MAX_ARTIFACT_BYTES, DaemonEvent, DaemonRpcMethod, DirenvMode, DispatchAck, EntryId,
+    EntryKind, EventEnvelope, EventScope, FaultClass, GatewayNodeSnapshot, McpServerInfo,
+    MemberState, ModelConfig, PeerId, ProjectRecord, ProjectSlug, ProjectSpendReport, PromptMode,
+    RpcError, RpcProxyResponse, RpcRequest, RpcResponse, ScheduleId, ScopeId, SessionId,
+    SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, UserAgentPlacement,
+    WaitReason,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use rand::RngCore;
@@ -353,6 +356,8 @@ pub(crate) struct SessionRecord {
     session_id: SessionId,
     swarm_id: Option<SwarmId>,
     agent_name: Option<String>,
+    project_slug: Option<ProjectSlug>,
+    cos_id: Option<ScopeId>,
     control: StdMutex<AgentControlHandle>,
     cancel_notify: Arc<Notify>,
     event_tx: futures::channel::mpsc::UnboundedSender<DaemonEvent>,
@@ -426,7 +431,11 @@ pub struct DaemonState {
     /// kept in sync with `project_store` so solo-session budget resolution does zero disk I/O
     /// or async yields on the `session.prompt` hot path.
     project_repo_index: StdMutex<BTreeMap<ProjectSlug, std::path::PathBuf>>,
-    user_agent_store: AsyncMutex<UserAgentStore<dyn WorkspaceFs>>,
+    cos_registry: AsyncMutex<CosRegistryStore<dyn WorkspaceFs>>,
+    /// Per-project-slug async mutex serializing `cos.enable`, `cos.disable`, `project.update` CoS
+    /// sync, and `project.delete` cleanup. Strict lock hierarchy:
+    /// `cos_init_lock(slug) -> per_session_load_lock -> record.agent -> cos_registry`.
+    cos_init_locks: StdMutex<BTreeMap<ProjectSlug, Arc<AsyncMutex<()>>>>,
     scope_store: AsyncMutex<ScopeStore>,
     swarms: AsyncMutex<BTreeMap<SwarmId, Arc<AsyncMutex<SwarmManager>>>>,
     swarm_event_flushers: StdMutex<BTreeMap<SwarmId, mpsc::UnboundedSender<oneshot::Sender<()>>>>,
@@ -733,7 +742,7 @@ impl DaemonState {
         let scope_store_path = ScopeStore::store_path(&home_str);
         let mut scope_store = ScopeStore::load_or_new(fs.as_ref(), &scope_store_path).await?;
         scope_store.ensure_mesh_root(clock.now_ms());
-        let user_agent_store = UserAgentStore::new(
+        let cos_registry = CosRegistryStore::new(
             home_str,
             Arc::clone(&fs),
             Arc::clone(&clock),
@@ -791,7 +800,8 @@ impl DaemonState {
             session_summary_cache: StdMutex::new(BTreeMap::new()),
             project_store: AsyncMutex::new(project_store),
             project_repo_index: StdMutex::new(initial_project_repo_index),
-            user_agent_store: AsyncMutex::new(user_agent_store),
+            cos_registry: AsyncMutex::new(cos_registry),
+            cos_init_locks: StdMutex::new(BTreeMap::new()),
             scope_store: AsyncMutex::new(scope_store),
             swarms: AsyncMutex::new(BTreeMap::new()),
             swarm_event_flushers: StdMutex::new(BTreeMap::new()),
@@ -1813,15 +1823,13 @@ impl DaemonState {
     }
 
     /// Return `true` iff `session_id` belongs strictly to a swarm whose registered `ProjectSlug` is
-    /// in `allowed` (and is NOT the persistent User Agent session).
+    /// in `allowed` (and is NOT any persistent Chief of Staff session, `SEC-11`).
     pub(crate) async fn is_session_in_allowed_projects(
         &self,
         session_id: &SessionId,
         allowed: &BTreeSet<ProjectSlug>,
     ) -> bool {
-        if let Ok(Some(ua)) = self.user_agent_store.lock().await.status().await
-            && &ua.session_id == session_id
-        {
+        if self.all_cos_session_ids().await.contains(session_id) {
             return false;
         }
         let arcs: Vec<Arc<AsyncMutex<SwarmManager>>> =
@@ -1946,8 +1954,171 @@ impl DaemonState {
         &self.project_store
     }
 
-    pub(crate) fn user_agent_store(&self) -> &AsyncMutex<UserAgentStore<dyn WorkspaceFs>> {
-        &self.user_agent_store
+    pub(crate) fn cos_registry(&self) -> &AsyncMutex<CosRegistryStore<dyn WorkspaceFs>> {
+        &self.cos_registry
+    }
+
+    pub(crate) fn cos_init_lock(&self, slug: &ProjectSlug) -> Arc<AsyncMutex<()>> {
+        let mut guard = self
+            .cos_init_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(slug.clone())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    /// Return all persisted CoS records (Mesh CoS + every live Project/Area CoS).
+    pub(crate) async fn all_cos_records(&self) -> Vec<CosRecord> {
+        self.cos_registry
+            .lock()
+            .await
+            .list()
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Return the set of ALL Chief of Staff `SessionId`s (both persisted in `CosRegistryStore`
+    /// and loaded in memory with a CoS `agent_name`), used for `SEC-11` containment.
+    pub(crate) async fn all_cos_session_ids(&self) -> BTreeSet<SessionId> {
+        let mut ids: BTreeSet<SessionId> = self
+            .all_cos_records()
+            .await
+            .into_iter()
+            .map(|rec| rec.session_id)
+            .collect();
+        {
+            let map = self.sessions.lock().await;
+            for (sid, rec) in map.iter() {
+                if rec.cos_id.is_some()
+                    || (rec.swarm_id.is_none()
+                        && rec.agent_name.as_deref().is_some_and(is_cos_agent_id))
+                {
+                    ids.insert(sid.clone());
+                }
+            }
+        }
+        ids
+    }
+
+    /// Look up the owning [`CosRecord`] for a given `session_id`, if any.
+    pub(crate) async fn find_cos_by_session_id(&self, session_id: &SessionId) -> Option<CosRecord> {
+        self.all_cos_records()
+            .await
+            .into_iter()
+            .find(|rec| &rec.session_id == session_id)
+    }
+
+    /// Resolve the owning CoS [`ScopeId`] for `session_id`, if any.
+    pub(crate) async fn cos_id_for_session(&self, session_id: &SessionId) -> Option<ScopeId> {
+        if let Some(rec) = self.sessions.lock().await.get(session_id)
+            && let Some(ref cid) = rec.cos_id
+        {
+            return Some(cid.clone());
+        }
+        self.find_cos_by_session_id(session_id)
+            .await
+            .map(|r| r.cos_id)
+    }
+
+    /// Return `true` iff `slug` belongs to a `Sealed` project boundary (`PR-08`).
+    pub(crate) async fn is_project_sealed(&self, slug: &ProjectSlug) -> bool {
+        if let Ok(proj) = self.project_store.lock().await.get(slug.as_str()).await
+            && proj.is_sealed()
+        {
+            return true;
+        }
+        if let Ok(cid) = epsilon_core::project_cos_scope_id(slug)
+            && let Ok(Some(cos)) = self.cos_registry.lock().await.get(&cid).await
+            && cos.boundary == CosBoundaryPolicy::Sealed
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Return the deterministic set of all `Sealed` project slugs registered on this daemon.
+    pub(crate) async fn sealed_project_slugs(&self) -> BTreeSet<ProjectSlug> {
+        let mut sealed = BTreeSet::new();
+        if let Ok(projects) = self.project_store.lock().await.list().await {
+            for proj in projects {
+                if proj.is_sealed() {
+                    sealed.insert(proj.slug);
+                }
+            }
+        }
+        for cos in self.all_cos_records().await {
+            if cos.boundary == CosBoundaryPolicy::Sealed
+                && let Some(slug) = cos.project
+            {
+                sealed.insert(slug);
+            }
+        }
+        sealed
+    }
+
+    /// Resolve the owning [`ProjectSlug`] for `scope_id`, INCLUDING `cos.<slug>` scopes, project
+    /// scopes (`<slug>` / `project-<slug>`), swarm scopes, and CoS session IDs.
+    ///
+    /// Note: unlike [`Self::scope_project_for`] (which returns `None` for CoS scopes so `DevServer`
+    /// peers can never access `cos.<slug>` even when `<slug>` is in `allowed_projects`), this
+    /// helper is used for `Sealed` boundary enforcement (`card.promote`, Global CoS isolation).
+    pub(crate) async fn scope_owning_project_including_cos(
+        &self,
+        scope_id: &ScopeId,
+    ) -> Option<ProjectSlug> {
+        if scope_id.as_str() == USER_AGENT_SCOPE_ID {
+            return None;
+        }
+        if let Some(slug) = parse_project_cos_scope_id(scope_id) {
+            return Some(slug);
+        }
+        let as_sid = SessionId::from(scope_id.as_str());
+        if let Some(cos_rec) = self.find_cos_by_session_id(&as_sid).await {
+            return cos_rec.project;
+        }
+        if let Some(slug) = self.scope_project_for(scope_id).await {
+            return Some(slug);
+        }
+        if let Ok(slug) = ProjectSlug::parse(scope_id.as_str())
+            && self
+                .project_store
+                .lock()
+                .await
+                .get(slug.as_str())
+                .await
+                .is_ok()
+        {
+            return Some(slug);
+        }
+        None
+    }
+
+    /// Return `true` iff `scope_id` belongs to a `Sealed` project boundary.
+    pub(crate) async fn is_scope_in_sealed_project(&self, scope_id: &ScopeId) -> bool {
+        if let Some(slug) = self.scope_owning_project_including_cos(scope_id).await {
+            return self.is_project_sealed(&slug).await;
+        }
+        false
+    }
+
+    /// Return `true` iff `caller` is the Global CoS (`"user-agent"`) authenticating via a
+    /// daemon-minted `caller_token`.
+    pub(crate) fn is_global_cos_caller(caller: &CallerKind) -> bool {
+        matches!(caller, CallerKind::Agent(id) if id.scope_id.as_str() == USER_AGENT_SCOPE_ID)
+    }
+
+    /// Extract optional `"caller_token"` from a JSON-RPC `Value` parameter payload before
+    /// `#[serde(deny_unknown_fields)]` deserialization (`F2-C4`, `Sealed` read isolation).
+    pub(crate) fn extract_caller_kind_from_params(
+        &self,
+        params: &mut Value,
+    ) -> Result<CallerKind, RpcError> {
+        match params {
+            Value::Object(map) => self.resolve_caller_kind(map),
+            _ => Ok(CallerKind::HumanOperator),
+        }
     }
 
     pub(crate) fn scope_store(&self) -> &AsyncMutex<ScopeStore> {
@@ -1961,17 +2132,14 @@ impl DaemonState {
         snapshot.save(self.fs.as_ref(), &path).await
     }
 
-    /// Return whether `ua` is locally owned as an active home writer for startup/cold-load model
+    /// Return whether `cos` is locally owned as an active home writer for startup/cold-load model
     /// reconciliation (`PR-08`):
     /// - Non-hex logical `server_id` (e.g. `"local"`, `"srv-a"`): locally writable (`true`).
     /// - 64-hex Ed25519 `PeerId`: `true` strictly if `<home>/bus.key` already exists on disk and
     ///   its `peer_id()` equals `server_id` (never generates a key during hydration, and never
     ///   reconciles a fenced standby's stale pre-fence `session.jsonl` over a newer backup).
-    pub(super) async fn is_user_agent_local_home_for_reconcile(
-        &self,
-        ua: &UserAgentRecord,
-    ) -> bool {
-        let pinned_server = match &ua.placement {
+    pub(super) async fn is_cos_local_home_for_reconcile(&self, cos: &CosRecord) -> bool {
+        let pinned_server = match &cos.placement {
             UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
         };
         if !is_ed25519_peer_id_hex(pinned_server) {
@@ -1987,18 +2155,74 @@ impl DaemonState {
     }
 
     pub(crate) async fn hydrate_scope_store(&self) -> CoreResult<()> {
-        let projects = self.project_store.lock().await.list().await?;
-        let mut ua_opt = self.user_agent_store.lock().await.status().await?;
-        if let Some(ref ua) = ua_opt
-            && self.is_user_agent_local_home_for_reconcile(ua).await
-        {
-            ua_opt = self
-                .user_agent_store
-                .lock()
-                .await
-                .reconcile_model_from_session()
-                .await?;
+        let mut projects = self.project_store.lock().await.list().await?;
+        let raw_cos_list = self.cos_registry.lock().await.list().await?;
+        let mut reconciled_cos: Vec<CosRecord> = Vec::with_capacity(raw_cos_list.len());
+        for cos in raw_cos_list {
+            let final_rec = if self.is_cos_local_home_for_reconcile(&cos).await {
+                self.cos_registry
+                    .lock()
+                    .await
+                    .instance(&cos.cos_id)?
+                    .reconcile_model_from_session()
+                    .await?
+                    .unwrap_or(cos)
+            } else {
+                cos
+            };
+            reconciled_cos.push(final_rec);
         }
+
+        // Crash-recovery reconciliation (`cos/meta.json` -> `project.json`):
+        // `cos/meta.json` is written first on `cos.enable` / `cos.disable` / `project.update`.
+        // Reconcile `project.json`'s `cos` block (and `inherit_global_mcp = Some(false)` when
+        // `Sealed`) from `cos/meta.json` on startup so an interrupted dual-write can never fail
+        // open on `Sealed` boundaries.
+        for cos in &reconciled_cos {
+            let Some(ref slug) = cos.project else {
+                continue;
+            };
+            let Some(proj) = projects.iter_mut().find(|p| &p.slug == slug) else {
+                continue;
+            };
+            let expected_cos = epsilon_proto::ProjectCosConfig {
+                enabled: cos.enabled,
+                boundary: cos.boundary,
+                replication_scope: cos.replication_scope,
+                pinned_node: match &cos.placement {
+                    epsilon_proto::UserAgentPlacement::Pinned { server_id } => {
+                        epsilon_proto::PeerId::parse(server_id.clone()).ok()
+                    }
+                },
+                model: Some(cos.model.clone()),
+                schedule_model: proj.cos.as_ref().and_then(|c| c.schedule_model.clone()),
+            };
+            let desired_inherit = if cos.boundary == epsilon_proto::CosBoundaryPolicy::Sealed
+                && proj.inherit_global_mcp != Some(false)
+            {
+                Some(Some(false))
+            } else {
+                None
+            };
+            if (proj.cos.as_ref() != Some(&expected_cos) || desired_inherit.is_some())
+                && let Ok(updated) = self
+                    .project_store
+                    .lock()
+                    .await
+                    .update(
+                        slug.as_str(),
+                        epsilon_core::UpdateProjectRequest {
+                            cos: Some(Some(expected_cos)),
+                            inherit_global_mcp: desired_inherit,
+                            ..epsilon_core::UpdateProjectRequest::default()
+                        },
+                    )
+                    .await
+            {
+                *proj = updated;
+            }
+        }
+
         let now_ms = self.clock.now_ms();
         {
             let mut scopes = self.scope_store.lock().await;
@@ -2027,21 +2251,25 @@ impl DaemonState {
                     created_at_ms: proj.created_at_ms,
                 });
             }
-            if let Some(ua) = ua_opt {
-                let _ = scopes.upsert_scope(user_agent_to_scope_node(&ua));
-                let _ = scopes.upsert_agent(user_agent_to_agent_record(
-                    &ua,
+            for cos in reconciled_cos {
+                let agent_id = match &cos.project {
+                    Some(slug) => project_cos_agent_id(slug)
+                        .unwrap_or_else(|_| format!("cos/{}", slug.as_str())),
+                    None => USER_AGENT_AGENT_ID.to_owned(),
+                };
+                let _ = scopes.upsert_scope(cos_to_scope_node(&cos));
+                let _ = scopes.upsert_agent(cos_to_agent_record(
+                    &cos,
                     epsilon_proto::AgentLifecycleState::Idle,
                 ));
-                let _ = scopes.set_agent_scope(
-                    USER_AGENT_AGENT_ID,
-                    epsilon_proto::ScopeId::from(USER_AGENT_SCOPE_ID),
-                );
-                if scopes.agent_boot_skills(USER_AGENT_AGENT_ID).is_empty() {
-                    let _ = scopes.set_agent_boot_skills(
-                        USER_AGENT_AGENT_ID,
-                        vec![chief_of_staff_boot_snapshot()],
-                    );
+                let _ = scopes.set_agent_scope(&agent_id, cos.cos_id.clone());
+                if scopes.agent_boot_skills(&agent_id).is_empty() {
+                    let boot = if cos.is_mesh_cos() {
+                        chief_of_staff_boot_snapshot()
+                    } else {
+                        project_cos_boot_snapshot()
+                    };
+                    let _ = scopes.set_agent_boot_skills(&agent_id, vec![boot]);
                 }
             }
         }
@@ -2766,6 +2994,7 @@ impl DaemonState {
                 | DaemonRpcMethod::CosEnable
                 | DaemonRpcMethod::CosDisable
                 | DaemonRpcMethod::CosStatus
+                | DaemonRpcMethod::CosDigest
                 | DaemonRpcMethod::CosPrompt
                 | DaemonRpcMethod::CosMigrate
                 | DaemonRpcMethod::CosFence
@@ -3045,6 +3274,16 @@ impl DaemonState {
             "user_agent.fence" => self.rpc_user_agent_fence(params).await,
             "user_agent.backup.export" => self.rpc_user_agent_backup_export(params).await,
             "user_agent.backup.apply" => self.rpc_user_agent_backup_apply(params).await,
+            "cos.list" => self.rpc_cos_list(params).await,
+            "cos.enable" => self.rpc_cos_enable(params).await,
+            "cos.disable" => self.rpc_cos_disable(params).await,
+            "cos.status" => self.rpc_cos_status(params).await,
+            "cos.digest" => self.rpc_cos_digest(params).await,
+            "cos.prompt" => Box::pin(self.rpc_cos_prompt(params)).await,
+            "cos.migrate" => Box::pin(self.rpc_cos_migrate(params)).await,
+            "cos.fence" => self.rpc_cos_fence(params).await,
+            "cos.backup.export" => self.rpc_cos_backup_export(params).await,
+            "cos.backup.apply" => self.rpc_cos_backup_apply(params).await,
             "mcp.servers" => self.rpc_mcp_servers(params).await,
             "mcp.tools" => self.rpc_mcp_tools(params).await,
             "mcp.call" => self.rpc_mcp_call(params).await,
@@ -3339,33 +3578,117 @@ impl DaemonState {
         }
     }
 
+    pub(super) fn project_cos_workspace_dir(&self, slug: &ProjectSlug) -> String {
+        let home_str = normalize_posix_path(self.config.home_dir.to_string_lossy().as_ref());
+        join_posix_path(
+            &join_posix_path(&join_posix_path(&home_str, "projects"), slug.as_str()),
+            "cos",
+        )
+    }
+
+    pub(super) async fn invalidate_workspace_mcp_pools_for_project(
+        &self,
+        slug: &ProjectSlug,
+        repo_path: &str,
+    ) {
+        self.invalidate_workspace_mcp_pools_for_repo(repo_path)
+            .await;
+        let cos_dir = self.project_cos_workspace_dir(slug);
+        self.invalidate_workspace_mcp_pools_for_repo(&cos_dir).await;
+        // Also invalidate any active swarm worktree pools belonging to this project (e.g.,
+        // `<parent>/.epsilon-worktrees/<repo>/<worker>` outside `repo_path`).
+        let swarm_arcs: Vec<_> = self.swarms.lock().await.values().cloned().collect();
+        let mut worktree_paths: Vec<String> = Vec::new();
+        for swarm_arc in swarm_arcs {
+            let swarm = swarm_arc.lock().await;
+            let roster = swarm.roster();
+            if roster.project.as_ref() == Some(slug) {
+                for member in roster.members.values() {
+                    if !member.workspace_path.trim().is_empty() {
+                        worktree_paths.push(member.workspace_path.clone());
+                    }
+                }
+            }
+        }
+        for wt_path in worktree_paths {
+            self.invalidate_workspace_mcp_pools_for_repo(&wt_path).await;
+        }
+    }
+
+    /// Resolve the registered [`ProjectRecord`] owning `norm_workspace`, matching:
+    /// 1. Isolated project CoS workspaces `<home>/projects/<slug>/cos` (and descendants),
+    /// 2. Active swarm member worktrees (`.epsilon-worktrees/...` or custom worktree roots)
+    ///    bound to `roster.project`, and
+    /// 3. Registered project `repo_path` (or Area `<home>/projects/<slug>/workspace`) by longest
+    ///    prefix match.
+    async fn resolve_workspace_project(&self, norm_workspace: &str) -> Option<ProjectRecord> {
+        let projects = self.project_store.lock().await.list().await.ok()?;
+        // 1. Direct match against `<home>/projects/<slug>/cos` so Sealed Project CoS workspaces
+        //    always enforce `effective_inherit_global_mcp()`.
+        for proj in &projects {
+            let cos_dir = self.project_cos_workspace_dir(&proj.slug);
+            if Self::workspace_matches_repo(norm_workspace, &cos_dir) {
+                return Some(proj.clone());
+            }
+        }
+        // 2. Active swarm member worktree match (worktrees live outside `proj.repo_path`, e.g.,
+        //    `<parent>/.epsilon-worktrees/<repo>/<worker>`).
+        let swarm_arcs: Vec<_> = self.swarms.lock().await.values().cloned().collect();
+        let mut best_swarm_match: Option<(usize, ProjectSlug)> = None;
+        for swarm_arc in swarm_arcs {
+            let swarm = swarm_arc.lock().await;
+            let roster = swarm.roster();
+            let Some(ref proj_slug) = roster.project else {
+                continue;
+            };
+            for member in roster.members.values() {
+                if !member.workspace_path.trim().is_empty()
+                    && Self::workspace_matches_repo(norm_workspace, &member.workspace_path)
+                {
+                    let len = normalize_posix_path(&member.workspace_path).len();
+                    if best_swarm_match
+                        .as_ref()
+                        .is_none_or(|(best_len, _)| len > *best_len)
+                    {
+                        best_swarm_match = Some((len, proj_slug.clone()));
+                    }
+                }
+            }
+        }
+        if let Some((_, matched_slug)) = best_swarm_match
+            && let Some(proj) = projects.iter().find(|p| p.slug == matched_slug)
+        {
+            return Some(proj.clone());
+        }
+        // 3. Longest ancestor `repo_path` match.
+        projects
+            .into_iter()
+            .filter(|p| Self::workspace_matches_repo(norm_workspace, &p.repo_path))
+            .max_by_key(|p| normalize_posix_path(&p.repo_path).len())
+    }
+
     async fn resolve_workspace_mcp_config_path(
         &self,
         norm_workspace: &str,
+        matched_project: Option<&ProjectRecord>,
     ) -> CoreResult<std::path::PathBuf> {
-        // 1. Check registered ProjectRecord matching this workspace (or ancestor repo_path).
-        if let Ok(projects) = self.project_store.lock().await.list().await {
-            let matched = projects
-                .into_iter()
-                .filter(|p| Self::workspace_matches_repo(norm_workspace, &p.repo_path))
-                .max_by_key(|p| normalize_posix_path(&p.repo_path).len());
-            if let Some(proj) = matched
-                && let Some(raw_mcp) = proj.mcp_config_path.as_deref()
-            {
-                let trimmed = raw_mcp.trim();
-                if !trimmed.is_empty() {
-                    let p = std::path::Path::new(trimmed);
-                    if p.is_absolute() {
-                        return Ok(p.to_path_buf());
-                    }
-                    let rel = epsilon_core::validate_repo_rel_path(trimmed, "mcp_config_path")?;
-                    return verify_repo_relative_path_contained(
-                        std::path::Path::new(&proj.repo_path),
-                        &rel,
-                        "mcp_config_path",
-                        false,
-                    );
+        // 1. Check registered ProjectRecord matching this workspace (including `<home>/projects/<slug>/cos`).
+        if let Some(proj) = matched_project
+            && let Some(raw_mcp) = proj.mcp_config_path.as_deref()
+        {
+            let trimmed = raw_mcp.trim();
+            if !trimmed.is_empty() {
+                let p = std::path::Path::new(trimmed);
+                if p.is_absolute() {
+                    return Ok(p.to_path_buf());
                 }
+                let rel = epsilon_core::validate_repo_rel_path(trimmed, "mcp_config_path")?;
+                return verify_repo_relative_path_contained(
+                    std::path::Path::new(&proj.repo_path),
+                    &rel,
+                    "mcp_config_path",
+                    false,
+                );
             }
         }
 
@@ -3405,13 +3728,25 @@ impl DaemonState {
                 let dyn_client: Arc<dyn McpClient> = existing;
                 return Ok(dyn_client);
             }
-            let global_path = self.config.global_config_dir.join("mcp.json");
-            let project_path = self.resolve_workspace_mcp_config_path(&norm).await?;
-            let cfg = McpConfig::load_merged_async(
-                Some(global_path.as_path()),
-                Some(project_path.as_path()),
-            )
-            .await?;
+            let matched_project = self.resolve_workspace_project(&norm).await;
+            let inherit_global = match matched_project.as_ref() {
+                Some(proj) => {
+                    if self.is_project_sealed(&proj.slug).await {
+                        proj.inherit_global_mcp.unwrap_or(false)
+                    } else {
+                        proj.effective_inherit_global_mcp()
+                    }
+                }
+                None => true,
+            };
+            let global_path =
+                inherit_global.then(|| self.config.global_config_dir.join("mcp.json"));
+            let project_path = self
+                .resolve_workspace_mcp_config_path(&norm, matched_project.as_ref())
+                .await?;
+            let cfg =
+                McpConfig::load_merged_async(global_path.as_deref(), Some(project_path.as_path()))
+                    .await?;
             let pool = Arc::new(McpPool::from_config_for_workspace(
                 cfg,
                 std::path::PathBuf::from(&norm),
@@ -3448,10 +3783,24 @@ impl DaemonState {
             let ws_lock = self.workspace_mcp_lock(&norm);
             let new_pool = {
                 let _ws_guard = ws_lock.lock().await;
-                let global_path = self.config.global_config_dir.join("mcp.json");
-                let project_path = self.resolve_workspace_mcp_config_path(&norm).await?;
+                let matched_project = self.resolve_workspace_project(&norm).await;
+                let inherit_global = match matched_project.as_ref() {
+                    Some(proj) => {
+                        if self.is_project_sealed(&proj.slug).await {
+                            proj.inherit_global_mcp.unwrap_or(false)
+                        } else {
+                            proj.effective_inherit_global_mcp()
+                        }
+                    }
+                    None => true,
+                };
+                let global_path =
+                    inherit_global.then(|| self.config.global_config_dir.join("mcp.json"));
+                let project_path = self
+                    .resolve_workspace_mcp_config_path(&norm, matched_project.as_ref())
+                    .await?;
                 let new_cfg = McpConfig::load_merged_async(
-                    Some(global_path.as_path()),
+                    global_path.as_deref(),
                     Some(project_path.as_path()),
                 )
                 .await?;

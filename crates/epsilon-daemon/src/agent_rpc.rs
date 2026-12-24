@@ -13,8 +13,8 @@ use epsilon_core::{
     BarrierEvaluation, BarrierStatus, BranchKey, BranchLatch, CausalSnapshot,
     DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, DisarmReason, DiscoveryConfig, JoinPredicate,
     ScopeStore, USER_AGENT_AGENT_ID, VictimRank, WaitRequirement, WfgNode,
-    build_agent_tree_from_records, detect_deadlocked_nodes, discover_context,
-    format_boot_skills_prompt, resolve_boot_skills, user_agent_to_agent_record,
+    build_agent_tree_from_records, cos_to_agent_record, detect_deadlocked_nodes, discover_context,
+    format_boot_skills_prompt, project_cos_agent_id, resolve_boot_skills,
     validate_non_human_wait_timeout, validate_reactive_hop, validate_spawn_provenance,
 };
 use epsilon_proto::{
@@ -72,11 +72,11 @@ impl DaemonState {
             .map(|summary| (summary.session_id.clone(), summary))
             .collect();
 
-        let user_agent_opt = self
-            .user_agent_store()
+        let cos_records = self
+            .cos_registry()
             .lock()
             .await
-            .status()
+            .list()
             .await
             .map_err(map_core_err)?;
 
@@ -90,25 +90,28 @@ impl DaemonState {
         }
 
         // Build a synchronized ScopeStore view combining persisted scope/agent metadata with live
-        // session states, swarm rosters, and the Mesh-scoped User Agent PR-02 shim.
+        // session states, swarm rosters, and ALL persistent Chief of Staff instances (`user-agent`
+        // + every opt-in `cos.<slug>`).
         let mut view: ScopeStore = self.scope_store().lock().await.clone();
         let mut owned_sessions: BTreeSet<SessionId> = BTreeSet::new();
         let mut active_agent_ids: BTreeSet<String> = BTreeSet::new();
 
-        // 1. Persistent Mesh-scoped User Agent (PR-02 shim backed by ScopeStore).
-        if let Some(rec) = user_agent_opt {
+        // 1. Persistent Chief of Staff instances (`user-agent` and `cos.<slug>`).
+        for rec in cos_records {
+            let agent_id = match &rec.project {
+                Some(slug) => {
+                    project_cos_agent_id(slug).unwrap_or_else(|_| format!("cos/{}", slug.as_str()))
+                }
+                None => USER_AGENT_AGENT_ID.to_owned(),
+            };
             owned_sessions.insert(rec.session_id.clone());
-            active_agent_ids.insert(USER_AGENT_AGENT_ID.to_owned());
+            active_agent_ids.insert(agent_id);
             let live_state = summaries
                 .get(&rec.session_id)
                 .map(|summary| AgentLifecycleState::from(summary.state))
                 .unwrap_or(AgentLifecycleState::Idle);
-            let mut ua_agent = user_agent_to_agent_record(&rec, live_state);
-            // Preserve legacy PR-02 projection field (`workspace_mode: None` if not explicitly set
-            // on legacy init) — `user_agent_to_agent_record` records `Some(WorkspaceMode::Isolated)`.
-            let _ = view.upsert_agent(ua_agent.clone());
-            // Keep `ua_agent` in live view even if parent check ever changed.
-            let _ = &mut ua_agent;
+            let cos_agent = cos_to_agent_record(&rec, live_state);
+            let _ = view.upsert_agent(cos_agent);
         }
 
         // 2. Swarm members (local and remote proxy members).

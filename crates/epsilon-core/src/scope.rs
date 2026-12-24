@@ -61,6 +61,19 @@ pub fn is_cos_scope_id(scope_id: &ScopeId) -> bool {
     scope_id.as_str() == MESH_COS_SCOPE_ID || parse_project_cos_scope_id(scope_id).is_some()
 }
 
+/// Parse a `"cos/<slug>"` agent identifier back into its validated [`ProjectSlug`], returning
+/// `None` if `agent_id` is not a valid Project/Area CoS agent identifier.
+pub fn parse_project_cos_agent_id(agent_id: &str) -> Option<ProjectSlug> {
+    let rest = agent_id.strip_prefix(PROJECT_COS_AGENT_PREFIX)?;
+    ProjectSlug::parse(rest).ok()
+}
+
+/// Return `true` iff `agent_id` identifies a Chief of Staff agent (`"user-agent"` or a valid
+/// `"cos/<slug>"`).
+pub fn is_cos_agent_id(agent_id: &str) -> bool {
+    agent_id == MESH_COS_SCOPE_ID || parse_project_cos_agent_id(agent_id).is_some()
+}
+
 /// Scope-derived authorization capability replacing hardcoded agent-name whitelists (`OPP-03`,
 /// `PR-08`, ADR 0021).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

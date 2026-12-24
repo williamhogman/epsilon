@@ -17,9 +17,10 @@ use epsilon_core::{
     validate_project_slug, verify_signed_peer_endpoint_record,
 };
 use epsilon_proto::{
-    ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, BoardEntry, BoardMessage, EpochFenceNotice,
-    NodeTrustTier, PeerId, ProjectSpendReport, RemoteProjectSummary, RpcError,
-    SignedPeerEndpointRecord, StreamScope, SwarmId, SyncEnvelope,
+    ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, BoardEntry, BoardMessage, CosBoundaryPolicy,
+    EpochFenceNotice, NodeTrustTier, PeerId, ProjectSpendReport, RemoteProjectSummary,
+    ReplicationScope, RpcError, ScopeId, SignedPeerEndpointRecord, StreamScope, SwarmId,
+    SyncEnvelope,
 };
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -1321,15 +1322,21 @@ impl DaemonState {
 
     /// Build [`RemoteProjectSummary`] entries for all locally registered projects tagged with this
     /// daemon's persistent Ed25519 `PeerId`.
+    /// Return non-`Sealed` local project summaries for `ProjectCatalogResponse` (`[D69]`, `PR-08`).
+    ///
+    /// `Sealed` projects (their slugs, titles, and `area_uuid`s) are NEVER advertised to paired
+    /// mesh peers.
     pub(crate) async fn local_project_summaries(&self) -> CoreResult<Vec<RemoteProjectSummary>> {
         let local_peer = self
             .load_or_generate_bus_identity_key()
             .await
             .map_err(|err| CoreError::InvalidState(err.message))?
             .peer_id();
+        let sealed = self.sealed_project_slugs().await;
         let projects = self.project_store().lock().await.list().await?;
         Ok(projects
             .into_iter()
+            .filter(|p| !p.is_sealed() && !sealed.contains(&p.slug))
             .map(|p| RemoteProjectSummary {
                 peer_id: local_peer.clone(),
                 slug: p.slug,
@@ -1340,15 +1347,57 @@ impl DaemonState {
             .collect())
     }
 
-    /// Broadcast a signed [`EpochFenceNotice`] to all active paired mesh peers over
-    /// `ALPN_MESH_CTRL` when the live `IrohBusTransport` listener is active (`[D56]`, `[D71]`).
+    /// Broadcast a signed [`EpochFenceNotice`] to active paired mesh peers over `ALPN_MESH_CTRL`
+    /// when the live `IrohBusTransport` listener is active (`[D56]`, `[D71]`, `PR-08`).
+    ///
+    /// Whenever the target CoS has `replication_scope == ReplicationScope::OwnerDevicesOnly` (or
+    /// `CosBoundaryPolicy::Sealed`), delivery is restricted strictly to active non-revoked
+    /// `NodeTrustTier::OwnerDevice` peers (never `DevServer` or `EphemeralVm`).
     pub(crate) async fn broadcast_epoch_fence(&self, notice: &EpochFenceNotice) -> Vec<PeerId> {
         let Some(transport) = self.iroh_transport().await else {
             return Vec::new();
         };
-        let Ok(peers) = self.active_paired_peer_ids().await else {
-            return Vec::new();
+        let target_cos_id = ScopeId::from(notice.effective_cos_id());
+        let is_project_cos = epsilon_core::parse_project_cos_scope_id(&target_cos_id).is_some();
+        let mut owner_devices_only =
+            match self.cos_registry().lock().await.get(&target_cos_id).await {
+                Ok(Some(cos_rec)) => {
+                    cos_rec.replication_scope == ReplicationScope::OwnerDevicesOnly
+                        || cos_rec.boundary == CosBoundaryPolicy::Sealed
+                }
+                // Fail closed on read error OR when a `cos.<slug>` record is absent locally so an
+                // unreadable/unknown Project CoS boundary can never leak to `DevServer`/`EphemeralVm`.
+                Ok(None) => is_project_cos,
+                Err(_) => true,
+            };
+        if !owner_devices_only
+            && let Some(slug) = epsilon_core::parse_project_cos_scope_id(&target_cos_id)
+            && self.is_project_sealed(&slug).await
+        {
+            owner_devices_only = true;
+        }
+
+        let peers: Vec<PeerId> = if owner_devices_only {
+            match self.load_persisted_peer_store().await {
+                Ok(Some(ps)) => ps
+                    .peers()
+                    .values()
+                    .filter(|rec| {
+                        !rec.revoked
+                            && !ps.is_peer_revoked(&rec.peer_id)
+                            && rec.trust_tier == NodeTrustTier::OwnerDevice
+                    })
+                    .map(|rec| rec.peer_id.clone())
+                    .collect(),
+                _ => return Vec::new(),
+            }
+        } else {
+            match self.active_paired_peer_ids().await {
+                Ok(peers) => peers,
+                Err(_) => return Vec::new(),
+            }
         };
+
         let local_peer = transport.local_peer_id().clone();
         let frame = MeshControlFrame::EpochFence {
             notice: notice.clone(),
@@ -1501,4 +1550,221 @@ fn zeroize_string(s: &mut String) {
     // SAFETY: zeroing every byte produces valid all-NUL UTF-8 before clearing.
     unsafe { zeroize_bytes(s.as_bytes_mut()) };
     s.clear();
+}
+
+#[cfg(test)]
+mod sealed_containment_tests {
+    use super::*;
+    use crate::state::DaemonConfig;
+    use epsilon_core::{sign_cos_epoch_fence, sign_epoch_fence};
+    use epsilon_proto::{SessionId, SignedNodeCert};
+    use tempfile::TempDir;
+
+    async fn call_local(state: &Arc<DaemonState>, method: &str, params: Value) -> Value {
+        state
+            .authorize_and_dispatch_rpc(
+                &crate::mesh_authz::RpcCallerContext::LocalUnix,
+                method,
+                params,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{method} failed: {e:?}"))
+    }
+
+    #[tokio::test]
+    async fn local_project_summaries_excludes_sealed_and_epoch_fence_restricts_owner_devices_only()
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let home_a = tmp.path().join("node-a");
+        let home_owner = tmp.path().join("node-owner");
+        let home_dev = tmp.path().join("node-dev");
+        let repo_std = tmp.path().join("repo-std");
+        std::fs::create_dir_all(&repo_std).unwrap();
+
+        let (state_a, _) = DaemonState::initialize(DaemonConfig::for_home_dir(&home_a))
+            .await
+            .expect("state_a");
+        let (state_owner, _) = DaemonState::initialize(DaemonConfig::for_home_dir(&home_owner))
+            .await
+            .expect("state_owner");
+        let (state_dev, _) = DaemonState::initialize(DaemonConfig::for_home_dir(&home_dev))
+            .await
+            .expect("state_dev");
+
+        // Pair OwnerDevice (`state_owner`) and DevServer (`state_dev`) with `state_a`.
+        call_local(&state_a, "mesh.init", json!({ "label": "node-a" })).await;
+
+        let owner_peer_id = PeerId::from(
+            call_local(&state_owner, "bus.id", json!({})).await["peer_id"]
+                .as_str()
+                .unwrap(),
+        );
+        let dev_peer_id = PeerId::from(
+            call_local(&state_dev, "bus.id", json!({})).await["peer_id"]
+                .as_str()
+                .unwrap(),
+        );
+
+        let inv_owner = call_local(
+            &state_a,
+            "mesh.invite",
+            json!({
+                "peer_id": owner_peer_id,
+                "label": "owner-mac",
+                "trust_tier": "owner_device",
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await;
+        let joined_owner = call_local(
+            &state_owner,
+            "mesh.join",
+            json!({ "token": inv_owner["token"] }),
+        )
+        .await;
+        let cert_owner: SignedNodeCert =
+            serde_json::from_value(inv_owner["token"]["issued_cert"].clone()).unwrap();
+        call_local(
+            &state_a,
+            "mesh.pair",
+            json!({
+                "cert": cert_owner,
+                "direct_addrs": joined_owner["bound_addrs"],
+            }),
+        )
+        .await;
+
+        let inv_dev = call_local(
+            &state_a,
+            "mesh.invite",
+            json!({
+                "peer_id": dev_peer_id,
+                "label": "dev-box",
+                "trust_tier": "dev_server",
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await;
+        let joined_dev = call_local(
+            &state_dev,
+            "mesh.join",
+            json!({ "token": inv_dev["token"] }),
+        )
+        .await;
+        let cert_dev: SignedNodeCert =
+            serde_json::from_value(inv_dev["token"]["issued_cert"].clone()).unwrap();
+        call_local(
+            &state_a,
+            "mesh.pair",
+            json!({
+                "cert": cert_dev,
+                "direct_addrs": joined_dev["bound_addrs"],
+            }),
+        )
+        .await;
+
+        // Create Standard project + Sealed Area project + enable CoS for Sealed project.
+        call_local(
+            &state_a,
+            "project.create",
+            json!({
+                "slug": "std-app",
+                "title": "Standard App",
+                "repo_path": repo_std.to_string_lossy(),
+            }),
+        )
+        .await;
+        call_local(
+            &state_a,
+            "project.create",
+            json!({
+                "slug": "sealed-vault",
+                "title": "Sealed Vault",
+                "kind": "area",
+                "cos": {
+                    "enabled": false,
+                    "boundary": "sealed",
+                    "replication_scope": "owner_devices_only",
+                }
+            }),
+        )
+        .await;
+        let sealed_cos = call_local(
+            &state_a,
+            "cos.enable",
+            json!({ "project": "sealed-vault", "server": "local" }),
+        )
+        .await;
+        let sealed_sid = SessionId::from(sealed_cos["cos"]["session_id"].as_str().unwrap());
+
+        // 1. local_project_summaries() MUST filter out Sealed projects!
+        let summaries = state_a.local_project_summaries().await.expect("summaries");
+        let slugs: Vec<&str> = summaries.iter().map(|p| p.slug.as_str()).collect();
+        assert_eq!(
+            slugs,
+            vec!["std-app"],
+            "ProjectCatalogResponse must never advertise Sealed projects"
+        );
+
+        // 2. broadcast_epoch_fence() for OwnerDevicesOnly / Sealed CoS MUST deliver ONLY to
+        //    OwnerDevice peer and NEVER to DevServer peer!
+        let kp_a = state_a.load_or_generate_bus_identity_key().await.unwrap();
+        let sealed_notice = sign_cos_epoch_fence(
+            ScopeId::from("cos.sealed-vault"),
+            sealed_sid,
+            owner_peer_id.clone(),
+            2,
+            1,
+            state_a.clock().now_ms(),
+            &kp_a,
+        )
+        .expect("sign sealed notice");
+
+        let delivered = state_a.broadcast_epoch_fence(&sealed_notice).await;
+        assert_eq!(
+            delivered,
+            vec![owner_peer_id.clone()],
+            "OwnerDevicesOnly EpochFenceNotice must be sent strictly to OwnerDevice peers (never DevServer)"
+        );
+
+        // 3. Contrast: MeshWide user-agent notice delivers to BOTH OwnerDevice and DevServer peers!
+        let ua_init =
+            call_local(&state_a, "user_agent.init", json!({ "server_id": "local" })).await;
+        let ua_sid = SessionId::from(ua_init["user_agent"]["session_id"].as_str().unwrap());
+        let mesh_notice = sign_epoch_fence(
+            ua_sid,
+            owner_peer_id.clone(),
+            2,
+            1,
+            state_a.clock().now_ms(),
+            &kp_a,
+        )
+        .expect("sign mesh notice");
+        let mesh_delivered: BTreeSet<PeerId> = state_a
+            .broadcast_epoch_fence(&mesh_notice)
+            .await
+            .into_iter()
+            .collect();
+        assert!(mesh_delivered.contains(&owner_peer_id));
+        assert!(mesh_delivered.contains(&dev_peer_id));
+
+        // 4. Regression (Finding #4): broadcast_epoch_fence MUST fail closed to OwnerDevicesOnly
+        //    when the target `cos.<slug>` record is absent locally (never broadcast to DevServer).
+        let ghost_notice = sign_cos_epoch_fence(
+            ScopeId::from("cos.ghost-project"),
+            SessionId::from("sess-ghost-cos"),
+            owner_peer_id.clone(),
+            3,
+            2,
+            state_a.clock().now_ms(),
+            &kp_a,
+        )
+        .expect("sign ghost notice");
+        let ghost_delivered = state_a.broadcast_epoch_fence(&ghost_notice).await;
+        assert_eq!(
+            ghost_delivered,
+            vec![owner_peer_id.clone()],
+            "missing cos.<slug> record must fail closed to OwnerDevicesOnly (never DevServer)"
+        );
+    }
 }

@@ -275,14 +275,15 @@ async fn try_git_head_rev(root_path: &str) -> Option<String> {
 }
 
 impl DaemonState {
-    /// Return `true` iff `scope_id` represents the persistent UserAgent (`SEC-11`).
+    /// Return `true` iff `scope_id` represents ANY persistent Chief of Staff scope or session
+    /// (`"user-agent"`, `"cos.<slug>"`, or any CoS `session_id`; `SEC-11`).
     pub(crate) async fn is_user_agent_scope(&self, scope_id: &ScopeId) -> bool {
-        if scope_id.as_str() == USER_AGENT_SCOPE_ID {
+        if epsilon_core::is_cos_scope_id(scope_id) {
             return true;
         }
-        self.user_agent_session_id()
+        self.all_cos_session_ids()
             .await
-            .is_some_and(|ua_sid| ua_sid.as_str() == scope_id.as_str())
+            .contains(&SessionId::from(scope_id.as_str()))
     }
 
     /// Resolve the owning registered [`ProjectSlug`] for a generalized [`ScopeId`], if any.
@@ -346,6 +347,7 @@ impl DaemonState {
                     .await
                     .map_err(map_core_err)?;
                 let scope_id = ScopeId::new(format!("project-{}", slug.as_str())).ok();
+                let is_sealed = self.is_project_sealed(slug).await;
                 Ok(ResolvedFileRoot {
                     root_path: rec.repo_path.clone(),
                     project: Some(slug.clone()),
@@ -353,7 +355,7 @@ impl DaemonState {
                     swarm_id: None,
                     session_id: None,
                     repo_path: Some(rec.repo_path),
-                    is_user_agent: false,
+                    is_user_agent: is_sealed,
                 })
             }
             FileRootRef::SwarmWorktree { swarm_id, member } => {
@@ -375,17 +377,15 @@ impl DaemonState {
                         roster.base_repo_path.clone(),
                     )
                 };
-                let repo_path = if let Some(ref slug) = project {
-                    self.project_store()
-                        .lock()
-                        .await
-                        .get(slug.as_str())
-                        .await
-                        .ok()
-                        .map(|p| p.repo_path)
-                        .or(Some(base_repo_path))
+                let (repo_path, is_sealed) = if let Some(ref slug) = project {
+                    let sealed = self.is_project_sealed(slug).await;
+                    let repo = match self.project_store().lock().await.get(slug.as_str()).await {
+                        Ok(p) => Some(p.repo_path.clone()),
+                        Err(_) => Some(base_repo_path),
+                    };
+                    (repo, sealed)
                 } else {
-                    Some(base_repo_path)
+                    (Some(base_repo_path), false)
                 };
                 Ok(ResolvedFileRoot {
                     root_path,
@@ -394,12 +394,12 @@ impl DaemonState {
                     swarm_id: Some(swarm_id.clone()),
                     session_id: Some(session_id),
                     repo_path,
-                    is_user_agent: false,
+                    is_user_agent: is_sealed,
                 })
             }
             FileRootRef::SessionWorkspace { session_id } => {
                 validate_id_slug("session_id", session_id.as_str())?;
-                let is_user_agent = self.is_user_agent_session(session_id).await;
+                let is_cos_session = self.is_user_agent_session(session_id).await;
                 let root_path = self
                     .session_workspace_path_for(session_id)
                     .await
@@ -410,6 +410,11 @@ impl DaemonState {
                         )
                     })?;
                 let project = self.session_project_for(session_id).await;
+                let is_sealed = if let Some(ref slug) = project {
+                    self.is_project_sealed(slug).await
+                } else {
+                    false
+                };
                 let repo_path = if let Some(ref slug) = project {
                     self.project_store()
                         .lock()
@@ -423,8 +428,15 @@ impl DaemonState {
                     Some(root_path.clone())
                 };
                 let swarm_id = self.swarm_id_for_session(session_id).await;
-                let scope_id = if is_user_agent {
-                    ScopeId::new(USER_AGENT_SCOPE_ID).ok()
+                let cos_scope_id = if is_cos_session {
+                    self.cos_id_for_session(session_id)
+                        .await
+                        .or_else(|| ScopeId::new(USER_AGENT_SCOPE_ID).ok())
+                } else {
+                    None
+                };
+                let scope_id = if let Some(cid) = cos_scope_id {
+                    Some(cid)
                 } else if let Some(ref sw) = swarm_id {
                     ScopeId::new(sw.as_str()).ok()
                 } else {
@@ -437,7 +449,7 @@ impl DaemonState {
                     swarm_id,
                     session_id: Some(session_id.clone()),
                     repo_path,
-                    is_user_agent,
+                    is_user_agent: is_cos_session || is_sealed,
                 })
             }
         }
@@ -547,6 +559,15 @@ impl DaemonState {
             } else if let Some(ref sid) = provenance.session_id {
                 provenance.project = self.session_project_for(sid).await;
             }
+        }
+
+        // Enforce `Sealed` project containment (`SEC-11`): artifacts belonging to a `Sealed`
+        // project are treated as owner-only (`is_user_agent = true`) so `DevServer`/`EphemeralVm`
+        // peers can neither publish nor read/list them.
+        if let Some(ref slug) = provenance.project
+            && self.is_project_sealed(slug).await
+        {
+            provenance.is_user_agent = true;
         }
 
         if provenance.is_user_agent && !caller_can_access_user_agent(caller) {
