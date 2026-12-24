@@ -484,18 +484,20 @@ async fn cos_lifecycle_enable_disable_reenable_idempotency_concurrency_and_user_
         json!("gemini-4-neon")
     );
 
-    // 7. v1 fail-closed project CoS migration/backup methods (cos.prompt enabled in Slice A2).
+    // 7. Mismatched-epoch project CoS migration and non-home backup export fail closed with INVALID_STATE.
     for (method, params) in [
         (
             "cos.migrate",
-            json!({ "project": "alpha", "expected_epoch": 1, "server_id": "srv-2" }),
+            json!({ "project": "alpha", "expected_epoch": 99, "server_id": "srv-2" }),
         ),
         ("cos.backup.export", json!({ "project": "alpha" })),
     ] {
         assert_rpc_code(
             client.call(method, params).await,
             error_codes::INVALID_STATE,
-            &format!("{method} on project CoS must fail closed in v1"),
+            &format!(
+                "{method} on project CoS must fail closed with INVALID_STATE for mismatched-epoch migration or non-home backup export"
+            ),
         );
     }
 
