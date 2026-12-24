@@ -418,8 +418,18 @@ impl DaemonState {
 
     pub(crate) async fn rpc_mesh_gateway_proxy(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        if let crate::state::CallerKind::Agent(id) = caller {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "agent '{}' cannot invoke 'mesh.gateway.proxy'; use daemon-mediated 'mesh.tunnel.open' (PR-08)",
+                    id.scope_id
+                ),
+            ));
+        }
         let params: MeshGatewayProxyParams = parse_params(params)?;
         PeerId::parse(params.peer_id.as_str())
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
@@ -460,6 +470,18 @@ impl DaemonState {
         } else {
             params.params
         };
+        if normalized_params
+            .as_object()
+            .is_some_and(|map| map.contains_key(epsilon_proto::MESH_COS_PROVENANCE_PARAM_KEY))
+        {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "mesh.gateway.proxy nested params cannot supply '{}' (PR-08)",
+                    epsilon_proto::MESH_COS_PROVENANCE_PARAM_KEY
+                ),
+            ));
+        }
 
         let result = self
             .send_rpc_proxy_call(

@@ -15,6 +15,7 @@ use epsilon_proto::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::error_codes;
 use crate::state::{DaemonState, map_core_err};
 
 #[derive(Debug, Default, Deserialize)]
@@ -104,7 +105,8 @@ pub(crate) async fn dispatch_liveness_rpc(
     }
 }
 
-async fn rpc_agent_health(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+async fn rpc_agent_health(state: &Arc<DaemonState>, mut params: Value) -> Result<Value, RpcError> {
+    let caller = state.extract_caller_kind_from_params(&mut params)?;
     let req: AgentHealthParams = parse_params(params, "agent.health")?;
     let now_ms = state.clock().now_ms();
     let registry = state.os_process().and_then(|p| p.watchdog_registry());
@@ -118,6 +120,19 @@ async fn rpc_agent_health(state: &Arc<DaemonState>, params: Value) -> Result<Val
 
     if let Some(sid_raw) = req.session_id {
         let sid = SessionId::from(sid_raw);
+        let target_project = state
+            .resolve_session_owning_project_including_cos(&sid)
+            .await;
+        let not_found_msg = format!("session '{sid}' not found");
+        state
+            .enforce_single_voice_and_project_boundary(
+                &caller,
+                target_project.as_ref(),
+                false,
+                "agent.health",
+                Some(&not_found_msg),
+            )
+            .await?;
         let snapshot = registry
             .as_ref()
             .and_then(|reg| reg.snapshot_health(&sid))
@@ -133,21 +148,39 @@ async fn rpc_agent_health(state: &Arc<DaemonState>, params: Value) -> Result<Val
         }));
     }
 
+    let caller_is_global_cos = DaemonState::is_global_cos_caller(&caller);
+    let caller_project_cos = DaemonState::caller_project_cos_slug(&caller);
+    let sealed = if caller_is_global_cos {
+        state.sealed_project_slugs().await
+    } else {
+        std::collections::BTreeSet::new()
+    };
+
     let snapshots = registry
         .as_ref()
         .map(|reg| reg.list_health())
         .unwrap_or_default();
-    let entries: Vec<Value> = snapshots
-        .into_iter()
-        .map(|snapshot| {
-            let badge = epsilon_core::project_agent_status_badge(&snapshot, now_ms);
-            json!({
-                "session_id": snapshot.session_id,
-                "health": snapshot,
-                "badge": badge,
-            })
-        })
-        .collect();
+    let mut entries: Vec<Value> = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        if caller_project_cos.is_some() || caller_is_global_cos {
+            let proj = state
+                .resolve_session_owning_project_including_cos(&snapshot.session_id)
+                .await;
+            if let Some(ref cos_slug) = caller_project_cos {
+                if proj.as_ref() != Some(cos_slug) {
+                    continue;
+                }
+            } else if caller_is_global_cos && proj.as_ref().is_some_and(|p| sealed.contains(p)) {
+                continue;
+            }
+        }
+        let badge = epsilon_core::project_agent_status_badge(&snapshot, now_ms);
+        entries.push(json!({
+            "session_id": snapshot.session_id,
+            "health": snapshot,
+            "badge": badge,
+        }));
+    }
     Ok(json!({
         "sessions": entries,
         "watchdog_mode": registry.as_ref().map(|r| r.watchdog_mode()).unwrap_or_default(),
@@ -156,9 +189,29 @@ async fn rpc_agent_health(state: &Arc<DaemonState>, params: Value) -> Result<Val
     }))
 }
 
-async fn rpc_agent_forensics(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+async fn rpc_agent_forensics(
+    state: &Arc<DaemonState>,
+    mut params: Value,
+) -> Result<Value, RpcError> {
+    let caller = state.extract_caller_kind_from_params(&mut params)?;
     let req: AgentForensicsParams = parse_params(params, "agent.forensics")?;
     let sid = SessionId::from(req.session_id);
+    let not_found_msg = format!("session '{sid}' not found");
+    if matches!(caller, crate::state::CallerKind::Agent(_)) && !state.session_exists(&sid).await {
+        return Err(RpcError::new(error_codes::NOT_FOUND, &not_found_msg));
+    }
+    let target_project = state
+        .resolve_session_owning_project_including_cos(&sid)
+        .await;
+    state
+        .enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            false,
+            "agent.forensics",
+            Some(&not_found_msg),
+        )
+        .await?;
     let Some(reg) = state.os_process().and_then(|p| p.watchdog_registry()) else {
         return Ok(json!({ "session_id": sid, "forensic": Value::Null }));
     };
@@ -201,10 +254,27 @@ async fn rpc_agent_forensics(state: &Arc<DaemonState>, params: Value) -> Result<
 
 async fn rpc_agent_snooze_grace(
     state: &Arc<DaemonState>,
-    params: Value,
+    mut params: Value,
 ) -> Result<Value, RpcError> {
+    let caller = state.extract_caller_kind_from_params(&mut params)?;
     let req: AgentSnoozeGraceParams = parse_params(params, "agent.snooze_grace")?;
     let sid = SessionId::from(req.session_id);
+    let not_found_msg = format!("session '{sid}' not found");
+    if matches!(caller, crate::state::CallerKind::Agent(_)) && !state.session_exists(&sid).await {
+        return Err(RpcError::new(error_codes::NOT_FOUND, &not_found_msg));
+    }
+    let target_project = state
+        .resolve_session_owning_project_including_cos(&sid)
+        .await;
+    state
+        .enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            true,
+            "agent.snooze_grace",
+            Some(&not_found_msg),
+        )
+        .await?;
     let now_ms = state.clock().now_ms();
     let Some(reg) = state.os_process().and_then(|p| p.watchdog_registry()) else {
         return Err(RpcError::new(
@@ -229,9 +299,26 @@ async fn rpc_agent_snooze_grace(
     }))
 }
 
-async fn rpc_agent_nudge(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+async fn rpc_agent_nudge(state: &Arc<DaemonState>, mut params: Value) -> Result<Value, RpcError> {
+    let caller = state.extract_caller_kind_from_params(&mut params)?;
     let req: AgentNudgeParams = parse_params(params, "agent.nudge")?;
     let sid = SessionId::from(req.session_id);
+    let not_found_msg = format!("session '{sid}' not found");
+    if matches!(caller, crate::state::CallerKind::Agent(_)) && !state.session_exists(&sid).await {
+        return Err(RpcError::new(error_codes::NOT_FOUND, &not_found_msg));
+    }
+    let target_project = state
+        .resolve_session_owning_project_including_cos(&sid)
+        .await;
+    state
+        .enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            true,
+            "agent.nudge",
+            Some(&not_found_msg),
+        )
+        .await?;
     let outcome = if let Some(reg) = state.os_process().and_then(|p| p.watchdog_registry()) {
         let reg_clone = Arc::clone(&reg);
         let sid_clone = sid.clone();
@@ -250,9 +337,26 @@ async fn rpc_agent_nudge(state: &Arc<DaemonState>, params: Value) -> Result<Valu
     }))
 }
 
-async fn rpc_agent_unstick(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+async fn rpc_agent_unstick(state: &Arc<DaemonState>, mut params: Value) -> Result<Value, RpcError> {
+    let caller = state.extract_caller_kind_from_params(&mut params)?;
     let req: AgentUnstickParams = parse_params(params, "agent.unstick")?;
     let sid = SessionId::from(req.session_id);
+    let not_found_msg = format!("session '{sid}' not found");
+    if matches!(caller, crate::state::CallerKind::Agent(_)) && !state.session_exists(&sid).await {
+        return Err(RpcError::new(error_codes::NOT_FOUND, &not_found_msg));
+    }
+    let target_project = state
+        .resolve_session_owning_project_including_cos(&sid)
+        .await;
+    state
+        .enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            true,
+            "agent.unstick",
+            Some(&not_found_msg),
+        )
+        .await?;
     let Some(os_runner) = state.os_process() else {
         return Err(RpcError::new(
             RpcError::INTERNAL_ERROR,
@@ -287,9 +391,26 @@ async fn rpc_agent_unstick(state: &Arc<DaemonState>, params: Value) -> Result<Va
     }))
 }
 
-async fn rpc_agent_salvage(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+async fn rpc_agent_salvage(state: &Arc<DaemonState>, mut params: Value) -> Result<Value, RpcError> {
+    let caller = state.extract_caller_kind_from_params(&mut params)?;
     let req: AgentSalvageParams = parse_params(params, "agent.salvage")?;
     let sid = SessionId::from(req.session_id);
+    let not_found_msg = format!("session '{sid}' not found");
+    if matches!(caller, crate::state::CallerKind::Agent(_)) && !state.session_exists(&sid).await {
+        return Err(RpcError::new(error_codes::NOT_FOUND, &not_found_msg));
+    }
+    let target_project = state
+        .resolve_session_owning_project_including_cos(&sid)
+        .await;
+    state
+        .enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            true,
+            "agent.salvage",
+            Some(&not_found_msg),
+        )
+        .await?;
     let session_ws = state.session_workspace_path(&sid).await.ok_or_else(|| {
         RpcError::new(
             RpcError::INVALID_PARAMS,

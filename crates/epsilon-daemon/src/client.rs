@@ -87,9 +87,10 @@ fn method_supports_caller_token(method: &str) -> bool {
         || method.starts_with("swarm.")
         || method.starts_with("project.")
         || method.starts_with("inbox.")
-        || method == "agent.spawn"
-        || method == "agent.set_disposition"
+        || method.starts_with("agent.")
         || method.starts_with("wait.")
+        || method == "mesh.tunnel.open"
+        || method == "mesh.gateway.proxy"
 }
 
 #[derive(Clone)]

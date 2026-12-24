@@ -143,16 +143,33 @@ fn caller_allowed_projects(caller: &RpcCallerContext) -> Option<BTreeSet<Project
     let RpcCallerContext::MeshPeer(peer) = caller else {
         return None;
     };
-    if peer.auth_node.trust_tier == NodeTrustTier::EphemeralVm
+    let peer_allowed: Option<BTreeSet<ProjectSlug>> = if peer.auth_node.trust_tier
+        == NodeTrustTier::EphemeralVm
         || !peer.auth_node.allowed_projects.is_empty()
     {
         Some(peer.auth_node.allowed_projects.iter().cloned().collect())
     } else {
         None
+    };
+    // Must-Fix #1 (`PR-08`): clamp remote Project CoS (`cos.<slug>`) strictly to `{slug}` even
+    // when the transport peer is an unscoped `OwnerDevice`.
+    if let Some(cos) = crate::state::current_verified_mesh_cos_caller()
+        && let Some(slug) = epsilon_core::parse_project_cos_scope_id(&cos.identity.scope_id)
+    {
+        return match peer_allowed {
+            Some(set) if !set.contains(&slug) => Some(BTreeSet::new()),
+            _ => Some(BTreeSet::from([slug])),
+        };
     }
+    peer_allowed
 }
 
 fn caller_can_access_user_agent(caller: &RpcCallerContext) -> bool {
+    if let Some(cos) = crate::state::current_verified_mesh_cos_caller()
+        && epsilon_core::parse_project_cos_scope_id(&cos.identity.scope_id).is_some()
+    {
+        return false;
+    }
     match caller {
         RpcCallerContext::LocalUnix => true,
         RpcCallerContext::MeshPeer(peer) => {
@@ -471,16 +488,48 @@ impl DaemonState {
     ///
     /// Returns uniform `NOT_FOUND` on unauthorized access so remote peers cannot probe blob
     /// existence across projects or UserAgent isolation boundaries.
-    pub(crate) fn check_blob_acl(
+    pub(crate) async fn check_blob_acl(
         &self,
         caller: &RpcCallerContext,
         meta: &ArtifactBlobMeta,
+        is_mutating: bool,
+        op_name: &str,
     ) -> Result<(), RpcError> {
-        if meta.provenance.is_user_agent && !caller_can_access_user_agent(caller) {
-            return Err(RpcError::new(
+        let not_found = || {
+            RpcError::new(
                 error_codes::NOT_FOUND,
                 format!("artifact '{}' not found", meta.sha256),
-            ));
+            )
+        };
+        let remote_cos = crate::state::current_verified_mesh_cos_caller();
+        if let Some(ref cos) = remote_cos {
+            if let Some(cos_slug) = epsilon_core::parse_project_cos_scope_id(&cos.identity.scope_id)
+            {
+                let owned_by_self = meta.provenance.project.as_ref() == Some(&cos_slug);
+                let pure_user_agent =
+                    meta.provenance.is_user_agent && meta.provenance.project.is_none();
+                if pure_user_agent || !owned_by_self {
+                    return Err(not_found());
+                }
+            } else if cos.identity.scope_id.as_str() == epsilon_core::USER_AGENT_SCOPE_ID {
+                if let Some(ref slug) = meta.provenance.project
+                    && self.is_project_sealed(slug).await
+                {
+                    return Err(not_found());
+                }
+                if is_mutating {
+                    self.enforce_single_voice_and_project_boundary(
+                        &crate::state::CallerKind::Agent(cos.identity.clone()),
+                        meta.provenance.project.as_ref(),
+                        true,
+                        op_name,
+                        Some(&format!("artifact '{}' not found", meta.sha256)),
+                    )
+                    .await?;
+                }
+            }
+        } else if meta.provenance.is_user_agent && !caller_can_access_user_agent(caller) {
+            return Err(not_found());
         }
         if let Some(allowed) = caller_allowed_projects(caller)
             && !meta
@@ -489,21 +538,52 @@ impl DaemonState {
                 .as_ref()
                 .is_some_and(|p| allowed.contains(p))
         {
-            return Err(RpcError::new(
-                error_codes::NOT_FOUND,
-                format!("artifact '{}' not found", meta.sha256),
-            ));
+            return Err(not_found());
         }
         Ok(())
     }
 
     /// Enforce `SEC-11` UserAgent isolation and `allowed_projects` scoping on a resolved root.
-    pub(crate) fn check_root_acl(
+    pub(crate) async fn check_root_acl(
         &self,
         caller: &RpcCallerContext,
         resolved: &ResolvedFileRoot,
+        is_mutating: bool,
+        op_name: &str,
     ) -> Result<(), RpcError> {
-        if resolved.is_user_agent && !caller_can_access_user_agent(caller) {
+        let remote_cos = crate::state::current_verified_mesh_cos_caller();
+        if let Some(ref cos) = remote_cos {
+            if let Some(cos_slug) = epsilon_core::parse_project_cos_scope_id(&cos.identity.scope_id)
+            {
+                let owned_by_self = resolved.project.as_ref() == Some(&cos_slug);
+                let pure_user_agent = resolved.is_user_agent && resolved.project.is_none();
+                if pure_user_agent || !owned_by_self {
+                    return Err(RpcError::new(
+                        error_codes::NOT_FOUND,
+                        "workspace root not found",
+                    ));
+                }
+            } else if cos.identity.scope_id.as_str() == epsilon_core::USER_AGENT_SCOPE_ID {
+                if let Some(ref slug) = resolved.project
+                    && self.is_project_sealed(slug).await
+                {
+                    return Err(RpcError::new(
+                        error_codes::NOT_FOUND,
+                        "workspace root not found",
+                    ));
+                }
+                if is_mutating {
+                    self.enforce_single_voice_and_project_boundary(
+                        &crate::state::CallerKind::Agent(cos.identity.clone()),
+                        resolved.project.as_ref(),
+                        true,
+                        op_name,
+                        Some("workspace root not found"),
+                    )
+                    .await?;
+                }
+            }
+        } else if resolved.is_user_agent && !caller_can_access_user_agent(caller) {
             return Err(RpcError::new(
                 error_codes::MESH_AUTH_DENIED,
                 "non-owner peers are forbidden from accessing UserAgent workspace files (SEC-11)",
@@ -570,7 +650,28 @@ impl DaemonState {
             provenance.is_user_agent = true;
         }
 
-        if provenance.is_user_agent && !caller_can_access_user_agent(caller) {
+        if let Some(cos) = crate::state::current_verified_mesh_cos_caller() {
+            if let Some(cos_slug) = epsilon_core::parse_project_cos_scope_id(&cos.identity.scope_id)
+            {
+                let owned_by_self = provenance.project.as_ref() == Some(&cos_slug);
+                let pure_user_agent = provenance.is_user_agent && provenance.project.is_none();
+                if pure_user_agent || !owned_by_self {
+                    return Err(RpcError::new(
+                        error_codes::MESH_AUTH_DENIED,
+                        "project CoS cannot publish artifacts outside its owning project ([D58])",
+                    ));
+                }
+            } else if cos.identity.scope_id.as_str() == epsilon_core::USER_AGENT_SCOPE_ID {
+                self.enforce_single_voice_and_project_boundary(
+                    &crate::state::CallerKind::Agent(cos.identity.clone()),
+                    provenance.project.as_ref(),
+                    true,
+                    "artifact.publish",
+                    Some("resource not found"),
+                )
+                .await?;
+            }
+        } else if provenance.is_user_agent && !caller_can_access_user_agent(caller) {
             return Err(RpcError::new(
                 error_codes::MESH_AUTH_DENIED,
                 "non-owner peers cannot publish or mutate UserAgent artifacts (SEC-11)",
@@ -616,7 +717,8 @@ impl DaemonState {
         file.validate()
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
         let resolved = self.resolve_file_root(&file.root).await?;
-        self.check_root_acl(caller, &resolved)?;
+        self.check_root_acl(caller, &resolved, true, "artifact.publish")
+            .await?;
 
         let filename = filename_override
             .map(str::to_owned)
@@ -937,7 +1039,8 @@ impl DaemonState {
             .await
             .map_err(map_blob_store_err)?
         {
-            self.check_blob_acl(caller, &meta)?;
+            self.check_blob_acl(caller, &meta, false, "artifact.stat")
+                .await?;
             let resp = ArtifactStatResponse {
                 present_locally: true,
                 meta,
@@ -1009,7 +1112,8 @@ impl DaemonState {
             .await
             .map_err(map_blob_store_err)?
         {
-            self.check_blob_acl(caller, &meta)?;
+            self.check_blob_acl(caller, &meta, false, "artifact.read")
+                .await?;
             let slice_res = self
                 .blob_store()
                 .read_slice(&params.sha256, &params.slice)
@@ -1152,7 +1256,7 @@ impl DaemonState {
         params: Value,
     ) -> Result<Value, RpcError> {
         let params: ArtifactListParams = parse_optional_params(params)?;
-        let mut items = self
+        let items = self
             .blob_store()
             .list(
                 params.scope_id.as_ref(),
@@ -1163,7 +1267,17 @@ impl DaemonState {
             .await
             .map_err(map_blob_store_err)?;
 
-        items.retain(|meta| self.check_blob_acl(caller, meta).is_ok());
+        let mut kept = Vec::with_capacity(items.len());
+        for meta in items {
+            if self
+                .check_blob_acl(caller, &meta, false, "artifact.list")
+                .await
+                .is_ok()
+            {
+                kept.push(meta);
+            }
+        }
+        let mut items = kept;
         if let Some(limit) = params.limit {
             items.truncate(limit);
         }
@@ -1193,7 +1307,8 @@ impl DaemonState {
                     format!("artifact '{}' not found", params.sha256),
                 )
             })?;
-        self.check_blob_acl(caller, &existing)?;
+        self.check_blob_acl(caller, &existing, true, "artifact.pin")
+            .await?;
 
         let meta = self
             .blob_store()
@@ -1224,7 +1339,8 @@ impl DaemonState {
                     format!("artifact '{}' not found", params.sha256),
                 )
             })?;
-        self.check_blob_acl(caller, &existing)?;
+        self.check_blob_acl(caller, &existing, true, "artifact.unpin")
+            .await?;
 
         let meta = self
             .blob_store()
@@ -1273,7 +1389,8 @@ impl DaemonState {
             }
             Err(err) => return Err(err),
         };
-        self.check_root_acl(caller, &resolved)?;
+        self.check_root_acl(caller, &resolved, false, "file.stat")
+            .await?;
 
         let expected_sha = params
             .file
@@ -1448,7 +1565,8 @@ impl DaemonState {
             }
             Err(err) => return Err(err),
         };
-        self.check_root_acl(caller, &resolved)?;
+        self.check_root_acl(caller, &resolved, false, "file.read")
+            .await?;
 
         let expected_sha = params
             .file
@@ -1772,7 +1890,8 @@ impl DaemonState {
         }
 
         let resolved = self.resolve_file_root(&params.file.root).await?;
-        self.check_root_acl(caller, &resolved)?;
+        self.check_root_acl(caller, &resolved, false, "file.diff")
+            .await?;
 
         let outer_tmpdir = crate::workspace_file::active_outer_session_tmpdir();
         let home_str = crate::workspace_file::normalize_path_for_tier0_check(

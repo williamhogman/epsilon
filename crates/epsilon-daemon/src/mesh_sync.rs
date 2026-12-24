@@ -20,7 +20,7 @@ use epsilon_proto::{
     ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, BoardEntry, BoardMessage, CosBoundaryPolicy,
     EpochFenceNotice, NodeTrustTier, PeerId, ProjectSpendReport, RemoteProjectSummary,
     ReplicationScope, RpcError, ScopeId, SignedPeerEndpointRecord, StreamScope, SwarmId,
-    SyncEnvelope,
+    SyncEnvelope, UserAgentBackupSnapshot,
 };
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -149,8 +149,10 @@ pub enum MeshControlFrame {
         request_id: String,
         projects: Vec<RemoteProjectSummary>,
     },
-    /// Broadcast of a signed monotonic [`EpochFenceNotice`] after persistent User Agent migration.
+    /// Broadcast of a signed monotonic [`EpochFenceNotice`] after persistent CoS / User Agent migration.
     EpochFence { notice: EpochFenceNotice },
+    /// Signed CoS backup snapshot (`session.jsonl` + `memory/MEMORY.md`) pushed during handover.
+    CosBackup { snapshot: UserAgentBackupSnapshot },
     /// Best-effort cross-node project token spend report (`[D71]`, ADR 0019).
     BudgetSpendReport { reports: Vec<ProjectSpendReport> },
     /// Layer-C signed peer endpoint gossip announcing updated direct addresses / relay URL
@@ -1216,7 +1218,80 @@ impl DaemonState {
                         "ephemeral_vm peer '{from_peer}' is not authorized to send EpochFence frames"
                     )));
                 }
-                self.apply_epoch_fence_notice(notice)
+                match self.apply_epoch_fence_notice(notice.clone()).await {
+                    Ok(_) => Ok(None),
+                    Err(err) => {
+                        if epsilon_core::verify_epoch_fence(&notice, &Ed25519Verifier).is_ok()
+                            && let Ok(target_cos_id) = ScopeId::new(notice.effective_cos_id())
+                            && let Ok(store) =
+                                self.cos_registry().lock().await.instance(&target_cos_id)
+                            && let Ok(raw_fence) =
+                                self.fs().read_to_string(&store.fence_path()).await
+                            && let Ok(persisted) =
+                                serde_json::from_str::<EpochFenceNotice>(&raw_fence)
+                            && persisted == notice
+                        {
+                            return Ok(None);
+                        }
+                        Err(CoreError::InvalidState(err.message))
+                    }
+                }
+            }
+            MeshControlFrame::CosBackup { snapshot } => {
+                let _ = sender_trust_tier;
+                let auth_node = self
+                    .authorize_rpc_proxy_peer(from_peer, self.clock().now_ms())
+                    .await?;
+                if auth_node.trust_tier == NodeTrustTier::EphemeralVm {
+                    return Err(CoreError::InvalidState(format!(
+                        "ephemeral_vm peer '{from_peer}' is not authorized to send CosBackup frames"
+                    )));
+                }
+                if snapshot.home_peer != *from_peer {
+                    return Err(CoreError::InvalidState(format!(
+                        "CosBackup frame from '{from_peer}' has mismatched home_peer '{}'",
+                        snapshot.home_peer
+                    )));
+                }
+                let target_cos_id =
+                    ScopeId::new(snapshot.effective_cos_id()).map_err(CoreError::InvalidEntry)?;
+                if !epsilon_core::is_cos_scope_id(&target_cos_id) {
+                    return Err(CoreError::InvalidState(format!(
+                        "invalid CosBackup cos_id '{target_cos_id}'"
+                    )));
+                }
+                if !auth_node.allowed_projects.is_empty() {
+                    let allowed_slug = epsilon_core::parse_project_cos_scope_id(&target_cos_id);
+                    match allowed_slug {
+                        None => {
+                            return Err(CoreError::InvalidState(format!(
+                                "scoped peer '{from_peer}' is not authorized to send Global CoS backup frames"
+                            )));
+                        }
+                        Some(slug) if !auth_node.allowed_projects.contains(&slug) => {
+                            return Err(CoreError::InvalidState(format!(
+                                "scoped peer '{from_peer}' is not authorized to send CosBackup for project '{slug}'"
+                            )));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                // Cold-start hijack prevention (`PR-08`): non-OwnerDevice peers MUST NOT
+                // bootstrap uninitialized `user-agent` or `cos.<slug>` records over `ALPN_MESH_CTRL`.
+                let existing_status = self
+                    .cos_registry()
+                    .lock()
+                    .await
+                    .instance(&target_cos_id)?
+                    .status()
+                    .await?;
+                if existing_status.is_none() && auth_node.trust_tier != NodeTrustTier::OwnerDevice {
+                    return Err(CoreError::InvalidState(format!(
+                        "{} peer '{from_peer}' cannot cold-start uninitialized CoS '{target_cos_id}' over ALPN_MESH_CTRL",
+                        auth_node.trust_tier
+                    )));
+                }
+                self.apply_cos_backup_snapshot(snapshot, false)
                     .await
                     .map_err(|err| CoreError::InvalidState(err.message))?;
                 Ok(None)

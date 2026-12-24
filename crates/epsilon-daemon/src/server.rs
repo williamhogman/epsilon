@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use epsilon_core::CoreError;
 use epsilon_proto::{
-    DaemonEvent, EventEnvelope, EventScope, PeerId, RpcError, RpcId, RpcRequest, RpcResponse,
-    ServerFrame,
+    DaemonEvent, EventEnvelope, EventScope, MESH_COS_PROVENANCE_PARAM_KEY, PeerId, RpcError, RpcId,
+    RpcRequest, RpcResponse, ServerFrame,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,7 +31,10 @@ use crate::mesh_authz::{
     check_and_strip_must_understand,
 };
 use crate::mesh_gateway::TunnelTarget;
-use crate::state::{DEFAULT_SHUTDOWN_DRAIN_BUDGET_MS, DaemonConfig, DaemonState, error_codes};
+use crate::state::{
+    CallerIdentity, CallerKind, DEFAULT_SHUTDOWN_DRAIN_BUDGET_MS, DaemonConfig, DaemonState,
+    error_codes, inject_mesh_cos_provenance_into_params,
+};
 
 /// Proposed maximum single JSON-RPC frame size (16 MiB) to fail closed against unbounded lines.
 pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -628,6 +631,279 @@ async fn wait_until_peer_revoked(
     }
 }
 
+/// Daemon-mediated JSON-RPC frame proxy for an authenticated active pinned Chief of Staff
+/// opening a remote `/epsilon/rpc/1` mesh tunnel (`PR-08`, `[D58]`, ADR 0024).
+///
+/// Unlike raw `copy_bidirectional` for `HumanOperator`, every outbound NDJSON frame is parsed,
+/// re-verified live against `caller_tokens` and `cos_registry`, stripped of any local
+/// `caller_token`, checked against client `_mesh_cos_provenance` forgery, and stamped with
+/// authoritative `_mesh_cos_provenance` + `_must_understand` before forwarding.
+#[allow(clippy::too_many_arguments)]
+async fn proxy_cos_mesh_tunnel<R, W>(
+    state: Arc<DaemonState>,
+    cos_identity: CallerIdentity,
+    raw_caller_token: String,
+    mut line_reader: BoundedLineReader<R>,
+    raw_writer: W,
+    mut rpc_stream: Box<epsilon_bus::AuthenticatedRpcStream>,
+    target_peer_id: PeerId,
+    mut local_rev_rx: watch::Receiver<u64>,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (local_out_tx, mut local_out_rx) =
+        mpsc::channel::<Vec<u8>>(REMOTE_STREAM_OUTBOUND_CAPACITY);
+    let local_writer_task: JoinHandle<io::Result<()>> = tokio::spawn(async move {
+        let mut writer = BufWriter::with_capacity(64 * 1024, raw_writer);
+        while let Some(frame_bytes) = local_out_rx.recv().await {
+            writer.write_all(&frame_bytes).await?;
+            while let Ok(more) = local_out_rx.try_recv() {
+                writer.write_all(&more).await?;
+            }
+            writer.flush().await?;
+        }
+        Ok(())
+    });
+
+    let (remote_closed_tx, mut remote_closed_rx) = watch::channel(false);
+    let inbound_tx = local_out_tx.clone();
+    let mut remote_recv = BoundedLineReader::new(rpc_stream.recv, MAX_FRAME_BYTES);
+    let inbound_task: JoinHandle<()> = tokio::spawn(async move {
+        while let Ok(BoundedLine::Line(mut line)) = remote_recv.next_line().await {
+            line.push(b'\n');
+            if inbound_tx.send(line).await.is_err() {
+                break;
+            }
+        }
+        let _ = remote_closed_tx.send(true);
+    });
+
+    let send_local_err = |tx: &mpsc::Sender<Vec<u8>>, id: RpcId, err: RpcError| {
+        let frame = ServerFrame::Response(RpcResponse::err(id, err));
+        let mut bytes = serde_json::to_vec(&frame).unwrap_or_default();
+        bytes.push(b'\n');
+        let tx = tx.clone();
+        async move { tx.send(bytes).await.is_ok() }
+    };
+
+    loop {
+        enum ProxyEvent {
+            LocalLine(io::Result<BoundedLine>),
+            PeerRevoked,
+            RemoteClosed,
+        }
+
+        let ev = tokio::select! {
+            biased;
+            _ = wait_until_peer_revoked(&state, &target_peer_id, &mut local_rev_rx) => ProxyEvent::PeerRevoked,
+            changed = remote_closed_rx.changed() => {
+                if changed.is_err() || *remote_closed_rx.borrow() {
+                    ProxyEvent::RemoteClosed
+                } else {
+                    continue;
+                }
+            }
+            res = line_reader.next_line() => ProxyEvent::LocalLine(res),
+        };
+
+        let line_buf = match ev {
+            ProxyEvent::PeerRevoked | ProxyEvent::RemoteClosed => break,
+            ProxyEvent::LocalLine(Ok(BoundedLine::Eof)) | ProxyEvent::LocalLine(Err(_)) => break,
+            ProxyEvent::LocalLine(Ok(BoundedLine::TooLarge)) => {
+                if !send_local_err(
+                    &local_out_tx,
+                    RpcId::Number(0),
+                    RpcError::new(
+                        RpcError::INVALID_REQUEST,
+                        format!("RPC frame exceeded maximum size ({MAX_FRAME_BYTES} bytes)"),
+                    ),
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
+            ProxyEvent::LocalLine(Ok(BoundedLine::Line(buf))) => buf,
+        };
+
+        let raw = match std::str::from_utf8(&line_buf) {
+            Ok(s) => s.trim(),
+            Err(err) => {
+                if !send_local_err(
+                    &local_out_tx,
+                    RpcId::Number(0),
+                    RpcError::new(RpcError::PARSE_ERROR, format!("invalid UTF-8 frame: {err}")),
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+        if raw.is_empty() {
+            continue;
+        }
+
+        let mut req = match parse_rpc_request_frame(raw) {
+            Ok(req) => req,
+            Err(err_resp) => {
+                let mut bytes =
+                    serde_json::to_vec(&ServerFrame::Response(err_resp)).unwrap_or_default();
+                bytes.push(b'\n');
+                if local_out_tx.send(bytes).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        if matches!(
+            req.method.as_str(),
+            "events.subscribe" | "events.unsubscribe" | "mesh.tunnel.open"
+        ) {
+            if !send_local_err(
+                &local_out_tx,
+                req.id,
+                RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "method '{}' is forbidden over a CoS-mediated mesh tunnel (PR-08)",
+                        req.method
+                    ),
+                ),
+            )
+            .await
+            {
+                break;
+            }
+            continue;
+        }
+
+        // Re-verify live that `raw_caller_token` is still active AND `CosRecord` is still enabled
+        // and pinned to this local peer (catches mid-tunnel `cos.disable` / `cos.migrate` / `cos.fence`).
+        let Some(live_id) = state
+            .authenticate_caller_token(&raw_caller_token)
+            .filter(|id| {
+                id.session_id == cos_identity.session_id && id.scope_id == cos_identity.scope_id
+            })
+        else {
+            let _ = send_local_err(
+                &local_out_tx,
+                req.id,
+                RpcError::new(
+                    error_codes::INVALID_STATE,
+                    "CoS caller_token revoked mid-tunnel; closing remote mesh tunnel (PR-08)",
+                ),
+            )
+            .await;
+            break;
+        };
+
+        let live_prov = match state.build_local_cos_mesh_provenance(&live_id).await {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = send_local_err(&local_out_tx, req.id, err).await;
+                break;
+            }
+        };
+
+        if req.params.is_null() {
+            req.params = json!({});
+        }
+        let Some(map) = req.params.as_object_mut() else {
+            if !send_local_err(
+                &local_out_tx,
+                req.id,
+                RpcError::new(
+                    error_codes::INVALID_STATE,
+                    "CoS mesh tunnel RPC params must be a JSON object",
+                ),
+            )
+            .await
+            {
+                break;
+            }
+            continue;
+        };
+
+        if let Some(tok_val) = map.remove("caller_token")
+            && !tok_val.is_null()
+            && tok_val.as_str().map(str::trim) != Some(raw_caller_token.trim())
+        {
+            if !send_local_err(
+                &local_out_tx,
+                req.id,
+                RpcError::new(
+                    error_codes::INVALID_STATE,
+                    "mismatched 'caller_token' supplied inside CoS-mediated mesh tunnel (PR-08)",
+                ),
+            )
+            .await
+            {
+                break;
+            }
+            continue;
+        }
+
+        if map.contains_key(MESH_COS_PROVENANCE_PARAM_KEY) {
+            if !send_local_err(
+                &local_out_tx,
+                req.id,
+                RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "client cannot forge '{MESH_COS_PROVENANCE_PARAM_KEY}' inside CoS-mediated mesh tunnel (PR-08)"
+                    ),
+                ),
+            )
+            .await
+            {
+                break;
+            }
+            continue;
+        }
+
+        if let Err(err) = inject_mesh_cos_provenance_into_params(&mut req.params, &live_prov) {
+            if !send_local_err(&local_out_tx, req.id, err).await {
+                break;
+            }
+            continue;
+        }
+
+        let mut stamped = match serde_json::to_vec(&req) {
+            Ok(b) => b,
+            Err(err) => {
+                if !send_local_err(
+                    &local_out_tx,
+                    req.id,
+                    RpcError::new(RpcError::INTERNAL_ERROR, err.to_string()),
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+        stamped.push(b'\n');
+        if rpc_stream.send.write_all(&stamped).await.is_err()
+            || rpc_stream.send.flush().await.is_err()
+        {
+            break;
+        }
+    }
+
+    inbound_task.abort();
+    let _ = inbound_task.await;
+    drop(local_out_tx);
+    let _ = local_writer_task.await;
+    Ok(())
+}
+
 /// Serve multiplexed newline-delimited JSON-RPC (`RpcRequest` -> `ServerFrame::{Response, Event}`)
 /// over any trusted local async stream (`UnixStream`, `epsilon attach --stdio`, or in-memory
 /// `tokio::io::duplex` in tests; ADR 0005, PR-05, PR-08).
@@ -886,6 +1162,55 @@ where
                 }
                 continue;
             }
+            if params_val
+                .as_object()
+                .is_some_and(|m| m.contains_key(MESH_COS_PROVENANCE_PARAM_KEY))
+            {
+                let err = RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "local mesh.tunnel.open cannot supply '{MESH_COS_PROVENANCE_PARAM_KEY}'; pass 'caller_token'"
+                    ),
+                );
+                if frame_tx
+                    .send(ServerFrame::Response(RpcResponse::err(req.id, err)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            let raw_caller_token = params_val
+                .as_object()
+                .and_then(|m| m.get("caller_token"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let tunnel_caller = match state.extract_caller_kind_from_params(&mut params_val) {
+                Ok(c) => c,
+                Err(err) => {
+                    if frame_tx
+                        .send(ServerFrame::Response(RpcResponse::err(req.id, err)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if let CallerKind::Agent(ref identity) = tunnel_caller
+                && let Err(err) = state.build_local_cos_mesh_provenance(identity).await
+            {
+                if frame_tx
+                    .send(ServerFrame::Response(RpcResponse::err(req.id, err)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
             sub_tasks.retain(|_, h| !h.is_finished());
             if !sub_tasks.is_empty() {
                 let err = RpcError::new(
@@ -953,33 +1278,53 @@ where
                     raw_writer.write_all(line.as_bytes()).await?;
                     raw_writer.flush().await?;
 
-                    // Forward any client bytes already buffered in `line_reader` before splicing.
-                    let (buffered, raw_reader) = line_reader.into_buffered_and_inner();
-                    if !buffered.is_empty() {
-                        rpc_stream
-                            .send
-                            .write_all(&buffered)
-                            .await
-                            .map_err(io::Error::other)?;
-                        rpc_stream.send.flush().await.map_err(io::Error::other)?;
-                    }
-
-                    let mut local_io = SplitIo {
-                        reader: raw_reader,
-                        writer: raw_writer,
-                    };
-                    let mut remote_io = SplitIo {
-                        reader: rpc_stream.recv,
-                        writer: rpc_stream.send,
-                    };
                     let mut local_rev_rx = transport.subscribe_revocations();
-                    tokio::select! {
-                        res = tokio::io::copy_bidirectional(&mut local_io, &mut remote_io) => {
-                            let _ = res;
+                    match tunnel_caller {
+                        CallerKind::HumanOperator => {
+                            // Forward any client bytes already buffered in `line_reader` before splicing.
+                            let (buffered, raw_reader) = line_reader.into_buffered_and_inner();
+                            if !buffered.is_empty() {
+                                rpc_stream
+                                    .send
+                                    .write_all(&buffered)
+                                    .await
+                                    .map_err(io::Error::other)?;
+                                rpc_stream.send.flush().await.map_err(io::Error::other)?;
+                            }
+
+                            let mut local_io = SplitIo {
+                                reader: raw_reader,
+                                writer: raw_writer,
+                            };
+                            let mut remote_io = SplitIo {
+                                reader: rpc_stream.recv,
+                                writer: rpc_stream.send,
+                            };
+                            tokio::select! {
+                                res = tokio::io::copy_bidirectional(&mut local_io, &mut remote_io) => {
+                                    let _ = res;
+                                }
+                                _ = wait_until_peer_revoked(&state, &target_peer_id, &mut local_rev_rx) => {}
+                            }
+                            return Ok(());
                         }
-                        _ = wait_until_peer_revoked(&state, &target_peer_id, &mut local_rev_rx) => {}
+                        CallerKind::Agent(cos_identity) => {
+                            let Some(raw_token) = raw_caller_token else {
+                                return Ok(());
+                            };
+                            return proxy_cos_mesh_tunnel(
+                                state,
+                                cos_identity,
+                                raw_token,
+                                line_reader,
+                                raw_writer,
+                                rpc_stream,
+                                target_peer_id,
+                                local_rev_rx,
+                            )
+                            .await;
+                        }
                     }
-                    return Ok(());
                 }
                 Err(rpc_err) => {
                     if frame_tx
@@ -1001,6 +1346,25 @@ where
                 req.params
             };
             if let Err(err) = check_and_strip_must_understand(&mut params_val) {
+                if frame_tx
+                    .send(ServerFrame::Response(RpcResponse::err(req.id, err)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            if params_val
+                .as_object()
+                .is_some_and(|m| m.contains_key(MESH_COS_PROVENANCE_PARAM_KEY))
+            {
+                let err = RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "events.subscribe does not permit '{MESH_COS_PROVENANCE_PARAM_KEY}' (PR-08)"
+                    ),
+                );
                 if frame_tx
                     .send(ServerFrame::Response(RpcResponse::err(req.id, err)))
                     .await
