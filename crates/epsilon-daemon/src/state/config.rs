@@ -25,6 +25,13 @@ use super::{
     MAX_GEMINI_FILE_UPLOAD_BYTES,
 };
 
+/// Default candidate loopback WebSocket listener ports tried in order on `127.0.0.1`
+/// (non-fatal fallback if busy so `daemon.sock` and relay never break).
+pub const DEFAULT_LOOPBACK_WS_PORTS: [u16; 3] = [29471, 29472, 29473];
+
+/// Default hard deadline for HTTP upgrade + Noise_IK Flight 1 arrival on the loopback WS listener.
+pub const DEFAULT_LOOPBACK_WS_HANDSHAKE_TIMEOUT_MS: u64 = 2_000;
+
 /// Configuration for the per-user Unix-socket daemon (`~/.epsilon/daemon.sock`, ADR 0005).
 ///
 /// Supports both real OS defaults and full seam injection for deterministic end-to-end tests.
@@ -60,6 +67,21 @@ pub struct DaemonConfig {
     pub iroh_relay_config: RelayConfig,
     pub iroh_bind_port: Option<u16>,
     pub iroh_bind_port_strict: bool,
+    /// Enable the loopback-only (`127.0.0.1`) WebSocket `Noise_IK` / SPAKE2 listener.
+    /// Defaults to `false` in `DaemonConfig::for_home_dir` so parallel unit tests never collide
+    /// on port `29471`; enabled by default in CLI `epsilon daemon` startup unless
+    /// `--loopback-ws-port 0` disables it.
+    pub enable_loopback_ws: bool,
+    /// Explicit loopback WS bind port:
+    /// - `None`: try [`DEFAULT_LOOPBACK_WS_PORTS`] (`[29471, 29472, 29473]`) in order (non-fatal
+    ///   warning if all three are `EADDRINUSE` unless `loopback_ws_strict == true`).
+    /// - `Some(0)`: bind an OS-assigned ephemeral port on `127.0.0.1:0` (useful in tests).
+    /// - `Some(port)`: bind `127.0.0.1:<port>`.
+    pub loopback_ws_port: Option<u16>,
+    /// When `true`, fail daemon startup if binding the loopback WS port(s) fails.
+    pub loopback_ws_strict: bool,
+    /// Hard upgrade + Flight-1 read deadline in milliseconds (default `2000ms`).
+    pub loopback_ws_handshake_timeout_ms: u64,
     pub direnv_mode: DirenvMode,
     pub model: Option<Arc<dyn ModelClient>>,
     pub gemini_client: Option<Arc<GeminiClient>>,
@@ -111,6 +133,13 @@ impl fmt::Debug for DaemonConfig {
             .field("iroh_relay_config", &self.iroh_relay_config)
             .field("iroh_bind_port", &self.iroh_bind_port)
             .field("iroh_bind_port_strict", &self.iroh_bind_port_strict)
+            .field("enable_loopback_ws", &self.enable_loopback_ws)
+            .field("loopback_ws_port", &self.loopback_ws_port)
+            .field("loopback_ws_strict", &self.loopback_ws_strict)
+            .field(
+                "loopback_ws_handshake_timeout_ms",
+                &self.loopback_ws_handshake_timeout_ms,
+            )
             .field("direnv_mode", &self.direnv_mode)
             .finish_non_exhaustive()
     }
@@ -166,6 +195,10 @@ impl DaemonConfig {
             iroh_relay_config: RelayConfig::DisabledLocalOnly,
             iroh_bind_port: None,
             iroh_bind_port_strict: false,
+            enable_loopback_ws: false,
+            loopback_ws_port: None,
+            loopback_ws_strict: false,
+            loopback_ws_handshake_timeout_ms: DEFAULT_LOOPBACK_WS_HANDSHAKE_TIMEOUT_MS,
             direnv_mode: DirenvMode::Auto,
             model: None,
             gemini_client: None,
@@ -255,6 +288,22 @@ impl DaemonConfig {
     pub fn with_iroh_bind_port(mut self, port: Option<u16>, strict: bool) -> Self {
         self.iroh_bind_port = port;
         self.iroh_bind_port_strict = strict;
+        self
+    }
+
+    pub fn with_enable_loopback_ws(mut self, enabled: bool) -> Self {
+        self.enable_loopback_ws = enabled;
+        self
+    }
+
+    pub fn with_loopback_ws_port(mut self, port: Option<u16>, strict: bool) -> Self {
+        self.loopback_ws_port = port;
+        self.loopback_ws_strict = strict;
+        self
+    }
+
+    pub fn with_loopback_ws_handshake_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.loopback_ws_handshake_timeout_ms = timeout_ms;
         self
     }
 
@@ -383,6 +432,11 @@ impl DaemonConfig {
         if self.iroh_bind_port == Some(0) {
             return Err(CoreError::InvalidState(
                 "daemon iroh_bind_port must be in 1..=65535 (0 is not allowed)".to_owned(),
+            ));
+        }
+        if self.loopback_ws_handshake_timeout_ms == 0 {
+            return Err(CoreError::InvalidState(
+                "daemon loopback_ws_handshake_timeout_ms must be >= 1".to_owned(),
             ));
         }
         Ok(())

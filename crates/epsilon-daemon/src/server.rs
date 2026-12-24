@@ -215,7 +215,27 @@ impl DaemonServer {
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let supervisors = state.start_background_supervisors(task_exit_rx, shutdown_rx.clone());
+        let mut supervisors = state.start_background_supervisors(task_exit_rx, shutdown_rx.clone());
+
+        match crate::loopback_ws::LoopbackWsHandle::bind_from_config(
+            Arc::clone(&state),
+            shutdown_rx.clone(),
+        )
+        .await
+        {
+            Ok(Some(ws_handle)) => {
+                supervisors.push(ws_handle.into_task());
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = shutdown_tx.send(true);
+                for h in supervisors {
+                    h.abort();
+                }
+                lock_guard.cleanup();
+                return Err(DaemonError::Io(err));
+            }
+        }
 
         Ok(Self {
             config,

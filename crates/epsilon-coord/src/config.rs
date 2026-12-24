@@ -39,6 +39,101 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// Default maximum HTTP request body size (256 KiB).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024;
 
+/// Default deadline for first-frame `RelayOp::Auth` on `/v1/relay/*` WebSockets (5 seconds).
+pub const DEFAULT_RELAY_AUTH_TIMEOUT_MS: u64 = 5_000;
+
+/// Default maximum payload bytes per blind-relay binary frame (256 KiB).
+pub const DEFAULT_MAX_RELAY_FRAME_BYTES: usize = 256 * 1024;
+
+/// Default maximum concurrent daemon slots registered on the blind WSS relay.
+pub const DEFAULT_MAX_RELAY_SLOTS: usize = 1_024;
+
+/// Default maximum concurrent multiplexed streams per relay client socket.
+pub const DEFAULT_MAX_STREAMS_PER_CLIENT: usize = 64;
+
+/// Default maximum concurrent multiplexed streams per relay daemon socket.
+pub const DEFAULT_MAX_STREAMS_PER_DAEMON: usize = 128;
+
+/// Default per-stream outbound queue bound (in frames).
+pub const DEFAULT_RELAY_PER_STREAM_QUEUE_FRAMES: usize = 64;
+
+/// Default initial per-stream directional credit window (in `Data` frames).
+pub const DEFAULT_RELAY_INITIAL_CREDITS: u32 = 32;
+
+/// Default maximum per-stream directional credit window cap (in `Data` frames).
+pub const DEFAULT_RELAY_MAX_CREDITS: u32 = 256;
+
+/// Bounded DoS and memory limits for the blind E2EE WSS stream relay (`/v1/relay/*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayStreamLimits {
+    pub max_relay_slots: usize,
+    pub max_streams_per_client: usize,
+    pub max_streams_per_daemon: usize,
+    pub max_relay_frame_bytes: usize,
+    pub per_stream_queue_frames: usize,
+    pub initial_stream_credits: u32,
+    pub max_stream_credits: u32,
+    pub auth_timeout_ms: u64,
+}
+
+impl Default for RelayStreamLimits {
+    fn default() -> Self {
+        Self {
+            max_relay_slots: DEFAULT_MAX_RELAY_SLOTS,
+            max_streams_per_client: DEFAULT_MAX_STREAMS_PER_CLIENT,
+            max_streams_per_daemon: DEFAULT_MAX_STREAMS_PER_DAEMON,
+            max_relay_frame_bytes: DEFAULT_MAX_RELAY_FRAME_BYTES,
+            per_stream_queue_frames: DEFAULT_RELAY_PER_STREAM_QUEUE_FRAMES,
+            initial_stream_credits: DEFAULT_RELAY_INITIAL_CREDITS,
+            max_stream_credits: DEFAULT_RELAY_MAX_CREDITS,
+            auth_timeout_ms: DEFAULT_RELAY_AUTH_TIMEOUT_MS,
+        }
+    }
+}
+
+impl RelayStreamLimits {
+    /// Validate blind-relay bounds fail-closed before binding.
+    pub fn validate(&self) -> CoordResult<()> {
+        if self.max_relay_slots == 0 {
+            return Err(CoordError::InvalidInput(
+                "relay max_relay_slots must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_streams_per_client == 0 {
+            return Err(CoordError::InvalidInput(
+                "relay max_streams_per_client must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_streams_per_daemon == 0 {
+            return Err(CoordError::InvalidInput(
+                "relay max_streams_per_daemon must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_relay_frame_bytes < 128 {
+            return Err(CoordError::InvalidInput(
+                "relay max_relay_frame_bytes must be >= 128".to_owned(),
+            ));
+        }
+        if self.per_stream_queue_frames == 0 {
+            return Err(CoordError::InvalidInput(
+                "relay per_stream_queue_frames must be >= 1".to_owned(),
+            ));
+        }
+        if self.initial_stream_credits == 0 || self.initial_stream_credits > self.max_stream_credits
+        {
+            return Err(CoordError::InvalidInput(
+                "relay initial_stream_credits must be in 1..=max_stream_credits".to_owned(),
+            ));
+        }
+        if self.auth_timeout_ms == 0 {
+            return Err(CoordError::InvalidInput(
+                "relay auth_timeout_ms must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Relay and NAT traversal configuration hook advertised to clients via `GET /v1/info`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,6 +358,7 @@ pub struct CoordServerConfig {
     pub directory_limits: DirectoryLimits,
     pub pairing_limits: PairingLimits,
     pub mailbox_limits: MailboxLimits,
+    pub relay_limits: RelayStreamLimits,
     /// Optional path for pure-Rust atomic snapshot persistence of unexpired encrypted mailbox state.
     pub storage_path: Option<PathBuf>,
     pub max_body_bytes: usize,
@@ -283,6 +379,7 @@ impl Default for CoordServerConfig {
             directory_limits: DirectoryLimits::default(),
             pairing_limits: PairingLimits::default(),
             mailbox_limits: MailboxLimits::default(),
+            relay_limits: RelayStreamLimits::default(),
             storage_path: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             trust_forwarded_for: false,
@@ -305,6 +402,7 @@ impl CoordServerConfig {
             ));
         }
         self.pairing_limits.validate()?;
+        self.relay_limits.validate()?;
         Ok(())
     }
 }

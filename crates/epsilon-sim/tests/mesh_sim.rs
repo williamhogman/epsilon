@@ -543,6 +543,8 @@ fn cascading_revocation_invalidates_all_delegated_ephemeral_vms() {
             enrolled_by_cert_id: None,
             paired_at_ms: 1_500,
             last_seen_ms: None,
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: None,
         })
         .expect("upsert dev");
     store
@@ -559,6 +561,8 @@ fn cascading_revocation_invalidates_all_delegated_ephemeral_vms() {
             enrolled_by_cert_id: Some("cert-dev".to_owned()),
             paired_at_ms: 2_100,
             last_seen_ms: None,
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: None,
         })
         .expect("upsert vm_known");
 
@@ -623,6 +627,8 @@ fn cascading_revocation_invalidates_all_delegated_ephemeral_vms() {
                 enrolled_by_cert_id: Some("cert-dev".to_owned()),
                 paired_at_ms: 5_000,
                 last_seen_ms: None,
+                bound_origin: None,
+                tunnel_x25519_pubkey_hex: None,
             })
             .is_err()
     );

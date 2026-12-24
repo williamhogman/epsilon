@@ -130,6 +130,8 @@ fn mk_peer_record(
         enrolled_by_cert_id: None,
         paired_at_ms: 1,
         last_seen_ms: Some(1_000_000),
+        bound_origin: None,
+        tunnel_x25519_pubkey_hex: None,
     }
 }
 

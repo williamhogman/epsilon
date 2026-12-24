@@ -7,23 +7,36 @@ license.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 base64 = { workspace = true }
+bytes = { workspace = true }
 dirs = { workspace = true }
 epsilon-bus = { workspace = true }
 epsilon-compute = { workspace = true }
+epsilon-coord = { workspace = true }
 epsilon-core = { workspace = true }
+epsilon-crypto = { workspace = true }
 epsilon-gemini = { workspace = true }
 epsilon-mcp = { workspace = true }
 epsilon-openai = { workspace = true }
 epsilon-proto = { workspace = true }
 epsilon-workspace = { workspace = true }
 futures = { workspace = true }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 libc = { workspace = true }
 rand = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { workspace = true, features = ["__rustls-tls"] }
 tracing = { workspace = true }
+url = { workspace = true }
+webpki-roots = "1.0"
 
 [dev-dependencies]
 tempfile = { workspace = true }

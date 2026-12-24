@@ -143,6 +143,8 @@ fn setup_mesh_peers(
             enrolled_by_cert_id: None,
             paired_at_ms: now_ms,
             last_seen_ms: Some(now_ms),
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: None,
         })
         .expect("upsert owner phone");
 
@@ -176,6 +178,8 @@ fn setup_mesh_peers(
             enrolled_by_cert_id: None,
             paired_at_ms: now_ms,
             last_seen_ms: Some(now_ms),
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: None,
         })
         .expect("upsert dev server");
 
@@ -213,6 +217,8 @@ fn setup_mesh_peers(
             enrolled_by_cert_id: Some("cert-dev-server".to_owned()),
             paired_at_ms: now_ms,
             last_seen_ms: Some(now_ms),
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: None,
         })
         .expect("upsert ephemeral vm");
 

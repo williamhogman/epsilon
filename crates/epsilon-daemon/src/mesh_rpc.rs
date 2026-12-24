@@ -53,6 +53,38 @@ use crate::state::{DaemonState, map_core_err, map_serde_err, parse_optional_para
 /// Default validity window for a root-issued node certificate when `ttl_ms` is omitted (365 days).
 pub const DEFAULT_ROOT_NODE_CERT_TTL_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 
+/// Derive a blinded 64-hex relay slot identifier from a daemon's static X25519 tunnel public key.
+/// Never exposes the raw `PeerId` or static key bytes to the blind relay coordinator.
+pub fn derive_daemon_relay_slot_id(
+    tunnel_x25519_pubkey: &[u8; epsilon_crypto::X25519_KEY_LEN],
+) -> String {
+    let mut preimage = Vec::with_capacity(18 + epsilon_crypto::X25519_KEY_LEN);
+    preimage.extend_from_slice(b"eps-relay-slot-v1\0");
+    preimage.extend_from_slice(tunnel_x25519_pubkey);
+    epsilon_crypto::sha256_hex(&preimage)
+}
+
+/// Derive a daemon-only 64-hex blind-relay slot ownership proof (`slot_claim_token`) via
+/// RFC 5869 `HKDF-SHA256(salt = slot_id, ikm = tunnel_x25519_secret, info = "eps-relay-slot-claim-v1")`.
+///
+/// The relay only hashes this opaque token (`SHA-256`) to authenticate slot ownership/reconnects
+/// and remains 100% blind to `PeerId` and `tunnel_x25519_pubkey`.
+pub fn derive_daemon_relay_claim_token(
+    tunnel_x25519_key: &epsilon_crypto::X25519KeyPair,
+    slot_id: &str,
+) -> epsilon_crypto::Zeroizing<String> {
+    let raw = epsilon_crypto::Zeroizing::new(
+        epsilon_crypto::hkdf_sha256(
+            slot_id.as_bytes(),
+            tunnel_x25519_key.secret_bytes(),
+            b"eps-relay-slot-claim-v1",
+            32,
+        )
+        .expect("32-byte HKDF-SHA256 output is always valid"),
+    );
+    epsilon_crypto::Zeroizing::new(hex::encode(&*raw))
+}
+
 /// Maximum permitted validity window for any issued Personal Mesh node certificate (5 years).
 pub const MAX_NODE_CERT_TTL_MS: u64 = 5 * 365 * 24 * 60 * 60 * 1000;
 
@@ -490,6 +522,11 @@ impl DaemonState {
         let bus_key = self.load_or_generate_bus_identity_key().await?;
         let peer_id = bus_key.peer_id();
         drop(bus_key);
+        let tunnel_key = self.load_or_generate_tunnel_x25519_key().await?;
+        let tunnel_x25519_pubkey_hex = tunnel_key.public_key_hex();
+        let relay_slot_id = derive_daemon_relay_slot_id(&tunnel_key.public_key_bytes());
+        drop(tunnel_key);
+        let loopback_ws_port = self.loopback_ws_port();
 
         let mesh_dir = self.mesh_dir();
         let ca_key_path = self.mesh_ca_key_path();
@@ -594,6 +631,9 @@ impl DaemonState {
             "has_root_ca": has_root_ca,
             "mesh_ca_public_key_hex": mesh_ca_public_key_hex,
             "node_cert": node_cert_json,
+            "tunnel_x25519_pubkey_hex": tunnel_x25519_pubkey_hex,
+            "relay_slot_id": relay_slot_id,
+            "loopback_ws_port": loopback_ws_port,
             "iroh_listening": iroh_listening,
             "iroh_relay_mode": self.config().iroh_relay_config.mode_str(),
             "relay_url": relay_url,
@@ -804,6 +844,8 @@ impl DaemonState {
                 enrolled_by_cert_id: issued_cert.claims.issuer_cert_id.clone(),
                 paired_at_ms: now_ms,
                 last_seen_ms: None,
+                bound_origin: None,
+                tunnel_x25519_pubkey_hex: None,
             };
             peer_store.upsert_peer(record).map_err(map_core_err)?;
             let store_to_save = peer_store.clone();
@@ -943,6 +985,8 @@ impl DaemonState {
                 enrolled_by_cert_id: token.inviter_cert.claims.issuer_cert_id.clone(),
                 paired_at_ms: now_ms,
                 last_seen_ms: Some(now_ms),
+                bound_origin: None,
+                tunnel_x25519_pubkey_hex: None,
             };
             peer_store
                 .upsert_peer(inviter_record)
@@ -1073,6 +1117,8 @@ impl DaemonState {
             enrolled_by_cert_id,
             paired_at_ms: prev_paired_at.unwrap_or(now_ms),
             last_seen_ms: Some(now_ms),
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: None,
         };
 
         peer_store
@@ -1423,6 +1469,70 @@ impl DaemonState {
                 )
             })?
             .map_err(map_core_err)
+    }
+
+    pub(crate) fn mesh_tunnel_x25519_key_path(&self) -> PathBuf {
+        self.mesh_dir().join("tunnel_x25519.key")
+    }
+
+    /// Load or atomically generate the daemon's persisted static X25519 `Noise_IK` tunnel key
+    /// (`<home>/mesh/tunnel_x25519.key`, mode `0600`) using the injected `fs()` and `rng()` seams.
+    pub async fn load_or_generate_tunnel_x25519_key(
+        &self,
+    ) -> Result<epsilon_crypto::X25519KeyPair, RpcError> {
+        let _guard = self.tunnel_key_lock().lock().await;
+        let mesh_dir = self.mesh_dir();
+        let key_path = self.mesh_tunnel_x25519_key_path();
+        let key_path_str = key_path.to_str().ok_or_else(|| {
+            map_core_err(CoreError::InvalidState(
+                "tunnel_x25519.key path is not valid UTF-8".to_owned(),
+            ))
+        })?;
+        let mesh_dir_str = mesh_dir.to_str().ok_or_else(|| {
+            map_core_err(CoreError::InvalidState(
+                "mesh directory path is not valid UTF-8".to_owned(),
+            ))
+        })?;
+
+        if self.fs().exists(key_path_str).await.map_err(map_core_err)? {
+            let raw = epsilon_crypto::Zeroizing::new(
+                self.fs()
+                    .read_to_string(key_path_str)
+                    .await
+                    .map_err(map_core_err)?,
+            );
+            let trimmed = raw.trim();
+            let decoded = epsilon_crypto::Zeroizing::new(hex::decode(trimmed).map_err(|err| {
+                map_core_err(CoreError::InvalidState(format!(
+                    "corrupt tunnel_x25519.key (invalid hex): {err}"
+                )))
+            })?);
+            if decoded.len() != epsilon_crypto::X25519_KEY_LEN {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "corrupt tunnel_x25519.key (expected {} bytes, got {})",
+                    epsilon_crypto::X25519_KEY_LEN,
+                    decoded.len()
+                ))));
+            }
+            let mut secret = epsilon_crypto::Zeroizing::new([0u8; epsilon_crypto::X25519_KEY_LEN]);
+            secret.copy_from_slice(&decoded);
+            return Ok(epsilon_crypto::X25519KeyPair::from_secret_bytes(*secret));
+        }
+
+        self.fs()
+            .create_dir_all(mesh_dir_str)
+            .await
+            .map_err(map_core_err)?;
+        let mut secret = epsilon_crypto::Zeroizing::new([0u8; epsilon_crypto::X25519_KEY_LEN]);
+        for chunk in secret.as_chunks_mut::<8>().0 {
+            *chunk = self.rng().next_u64().to_le_bytes();
+        }
+        let encoded = epsilon_crypto::Zeroizing::new(format!("{}\n", hex::encode(*secret)));
+        self.fs()
+            .write_bytes(key_path_str, encoded.as_bytes())
+            .await
+            .map_err(map_core_err)?;
+        Ok(epsilon_crypto::X25519KeyPair::from_secret_bytes(*secret))
     }
 
     pub(crate) async fn ensure_live_iroh_transport(

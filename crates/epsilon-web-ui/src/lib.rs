@@ -3590,6 +3590,8 @@ mod tests {
             enrolled_by_cert_id: None,
             paired_at_ms: 1_000,
             last_seen_ms: Some(2_000),
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: None,
         };
 
         // 1. Solo node (`mesh.list` returns 0 active peers) must NOT enqueue `refresh_remote: true`.
