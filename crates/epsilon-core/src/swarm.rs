@@ -1468,16 +1468,18 @@ impl SwarmManager {
 
     /// Spawn one named worker or a sharded group `<name>-1` .. `<name>-<n>` (`PR-06`, ADR 0007).
     pub async fn add_worker(&mut self, req: AddWorkerRequest) -> CoreResult<Vec<SwarmMember>> {
-        self.add_worker_with_cache_override(req, None).await
+        self.add_worker_with_cache_override(req, None, true).await
     }
 
     /// Spawn one named worker or a sharded group with an optional explicit `cached_content`
     /// override (`None` inherits the swarm's `shared_cached_content`, `Some(None)` explicitly
-    /// clears `cached_content`, `Some(Some(name))` overrides with `name`, `[D29]`).
+    /// clears `cached_content`, `Some(Some(name))` overrides with `name`, `[D29]`) and whether
+    /// an initial turn is being started (`start_turn == false` leaves the worker in `Waiting`).
     pub async fn add_worker_with_cache_override(
         &mut self,
         req: AddWorkerRequest,
         cached_content_override: Option<Option<String>>,
+        start_turn: bool,
     ) -> CoreResult<Vec<SwarmMember>> {
         let requester_member = self
             .roster
@@ -1693,7 +1695,7 @@ impl SwarmManager {
                 return Err(err);
             }
 
-            let initial_state = if req.brief.trim().is_empty() {
+            let initial_state = if !start_turn || req.brief.trim().is_empty() {
                 MemberState::Waiting
             } else {
                 MemberState::Working
@@ -2375,6 +2377,13 @@ impl SwarmManager {
         for name in names {
             let mut emit_stopped = false;
             if let Some(member) = self.roster.members.get_mut(&name) {
+                if member.host_peer.is_some() {
+                    // Remote proxy members execute on their authoritative `host_peer`; a local
+                    // initiator daemon restart did not crash or stop the remote host. Preserve
+                    // the proxy's persisted state/disposition without fabricating
+                    // `FaultClass::RuntimeDaemonCrash` or bumping `fault_epoch`.
+                    continue;
+                }
                 let is_reviving = reviving_sessions.contains(&member.session_id);
                 let persisted_was_stopped = member.state == MemberState::Stopped;
                 let recovered_disposition = match member.disposition.take() {
@@ -3321,12 +3330,16 @@ impl SwarmManager {
         // wake-up delivery so posting never skips unread messages from other members (`PR-06`),
         // while `entry.from != target` prevents self-echoes on subsequent wake-ups.
 
-        // Resolve recipients in deterministic sorted order.
+        // Resolve local recipients in deterministic sorted order.
+        // Remote proxy members (`host_peer.is_some()`) run on their authoritative host peer, not
+        // locally on this daemon; skip them for local wake-up delivery so they never mutate local
+        // proxy state or block local recipients (`PR-06`).
         let mut recipients = BTreeSet::new();
         let broadcast = mentions.iter().any(|m| m == "all");
         if broadcast {
             for (name, member) in &self.roster.members {
-                if name != from && member.state != MemberState::Killed {
+                if name != from && member.state != MemberState::Killed && member.host_peer.is_none()
+                {
                     recipients.insert(name.clone());
                 }
             }
@@ -3335,6 +3348,7 @@ impl SwarmManager {
                 if target != from
                     && let Some(member) = self.roster.members.get(target)
                     && member.state != MemberState::Killed
+                    && member.host_peer.is_none()
                 {
                     recipients.insert(target.clone());
                 }
@@ -7293,6 +7307,162 @@ mod tests {
                 !fs.exists(&sw.member_session_path("pair-1"))
                     .await
                     .expect("exists check")
+            );
+        });
+    }
+
+    #[test]
+    fn mesh_01_remote_proxy_before_local_worker_does_not_receive_local_wakeup() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(TestAtomicClock(std::sync::atomic::AtomicU64::new(1_000)));
+            let fs = Arc::new(TestFs::default());
+            let deps = SwarmDeps {
+                clock,
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(1))),
+                fs,
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw = SwarmManager::create(
+                deps,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-mesh01")),
+                    title: "Mesh 01".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-mesh01".to_owned(),
+                    coordinator_model: ModelConfig::new("gemini-4-neon"),
+                    stall_timeout_ms: None,
+                    project: Some(ProjectSlug::from("proj")),
+                },
+            )
+            .await
+            .expect("create swarm");
+
+            sw.register_remote_proxy_member(
+                COORDINATOR_NAME,
+                "a-remote",
+                PeerId::from("peer-remote-a"),
+                WorkspaceMode::Worktree,
+                None,
+                MemberState::Waiting,
+                None,
+            )
+            .await
+            .expect("register a-remote");
+
+            sw.add_worker(AddWorkerRequest {
+                requester: COORDINATOR_NAME.to_owned(),
+                name: "z-local".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: String::new(),
+                ephemeral: false,
+            })
+            .await
+            .expect("add z-local");
+
+            let (_msg, wake_ups) = sw
+                .post_board(COORDINATOR_NAME, "@all hello local workers", &[], false)
+                .await
+                .expect("post @all");
+
+            let members: Vec<&str> = wake_ups.iter().map(|w| w.member.as_str()).collect();
+            assert_eq!(
+                members,
+                vec!["z-local"],
+                "remote proxy a-remote must not receive a local wake-up or block z-local"
+            );
+            assert_eq!(sw.member("a-remote").unwrap().state, MemberState::Waiting);
+            assert_eq!(sw.member("z-local").unwrap().state, MemberState::Working);
+        });
+    }
+
+    #[test]
+    fn mesh_02_local_cold_load_preserves_remote_proxy_working_state_without_daemon_crash() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(TestAtomicClock(std::sync::atomic::AtomicU64::new(1_000)));
+            let fs = Arc::new(TestFs::default());
+            let deps = SwarmDeps {
+                clock,
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(1))),
+                fs,
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw = SwarmManager::create(
+                deps.clone(),
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-mesh02")),
+                    title: "Mesh 02".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-mesh02".to_owned(),
+                    coordinator_model: ModelConfig::new("gemini-4-neon"),
+                    stall_timeout_ms: None,
+                    project: Some(ProjectSlug::from("proj")),
+                },
+            )
+            .await
+            .expect("create swarm");
+
+            sw.add_worker(AddWorkerRequest {
+                requester: COORDINATOR_NAME.to_owned(),
+                name: "local-worker".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: "work locally".to_owned(),
+                ephemeral: false,
+            })
+            .await
+            .expect("add local-worker");
+
+            sw.register_remote_proxy_member(
+                COORDINATOR_NAME,
+                "remote-worker",
+                PeerId::from("peer-remote-b"),
+                WorkspaceMode::Worktree,
+                None,
+                MemberState::Working,
+                Some(SessionId::from("sess-remote-working")),
+            )
+            .await
+            .expect("register remote-worker");
+
+            let mut reloaded = SwarmManager::load(deps, "/sw-mesh02")
+                .await
+                .expect("cold load swarm");
+            reloaded
+                .reload_recover_dispositions()
+                .await
+                .expect("recover dispositions");
+
+            // Local worker was active when local daemon restarted -> Stopped + RuntimeDaemonCrash.
+            let local = reloaded.member("local-worker").unwrap();
+            assert_eq!(local.state, MemberState::Stopped);
+            assert_eq!(local.fault_counters.fault_epoch, 1);
+            assert!(matches!(
+                local.disposition,
+                Some(epsilon_proto::AgentDisposition::Faulted {
+                    class: epsilon_proto::FaultClass::RuntimeDaemonCrash,
+                    ..
+                })
+            ));
+
+            // Remote proxy ran on `peer-remote-b` -> local restart MUST NOT fabricate Stopped or RuntimeDaemonCrash.
+            let remote = reloaded.member("remote-worker").unwrap();
+            assert_eq!(remote.state, MemberState::Working);
+            assert_eq!(remote.fault_counters.fault_epoch, 0);
+            assert!(
+                !matches!(
+                    remote.disposition,
+                    Some(epsilon_proto::AgentDisposition::Faulted {
+                        class: epsilon_proto::FaultClass::RuntimeDaemonCrash,
+                        ..
+                    }) | Some(epsilon_proto::AgentDisposition::Stopped { .. })
+                ),
+                "remote proxy must not be marked Faulted(RuntimeDaemonCrash) or Stopped on local restart: {:?}",
+                remote.disposition
             );
         });
     }

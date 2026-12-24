@@ -1150,3 +1150,76 @@ async fn inbox_list_status_bar_never_shows_false_green_all_clear_when_unhealthy_
     drop(transport);
     server.await.expect("inbox server ok");
 }
+
+#[test]
+fn iui_state_key_targets_focused_control_not_first_block_slot() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let msg = r#":::ui id="flags" title="Feature Flags"
+---js
+const [alpha, setAlpha] = useState(false);
+const [beta, setBeta] = useState(false);
+---
+<Card title="Flags">
+  <Toggle label="Alpha" checked={alpha} stateKey="alpha" />
+  <Toggle label="Beta" checked={beta} stateKey="beta" />
+</Card>
+:::"#;
+
+    state.apply_session_snapshot(assistant_snapshot("sess-iui-keys", "e-iui-keys", msg));
+
+    // F6 enters IUI focus on Alpha, Tab moves to Beta, Space toggles Beta without onChange.
+    assert!(state.handle_key(key(KeyCode::F(6))).is_empty());
+    assert!(state.handle_key(key(KeyCode::Tab)).is_empty());
+    assert!(state.handle_key(key(KeyCode::Char(' '))).is_empty());
+
+    let iui_view = state.ui_model.iui_view();
+    assert_eq!(iui_view.blocks.len(), 1);
+    let block = iui_view.blocks.first().expect("flags IUI block present");
+    let snap = serde_json::to_value(&block.state_snapshot).expect("serialize state snapshot");
+    assert_eq!(
+        snap["alpha"],
+        json!({ "Bool": false }),
+        "Alpha must remain false when toggling Beta"
+    );
+    assert_eq!(
+        snap["beta"],
+        json!({ "Bool": true }),
+        "Beta must become true via its own stateKey"
+    );
+
+    let out = render_to_string(&state, 100, 24);
+    assert!(
+        out.contains("[○ OFF] Alpha"),
+        "Alpha must render as OFF:\n{out}"
+    );
+    assert!(
+        out.contains("[● ON ] Beta"),
+        "Beta must render as ON:\n{out}"
+    );
+
+    // Also verify Left/Right adjustment on a second Slider/Select with explicit stateKey
+    // targets that control's own stateKey rather than the alphabetically first slot.
+    let mut multi_state = AppState::new(ConnectionTarget::Local);
+    let multi_msg = r#":::ui id="multi" title="Multi"
+---js
+const [aaa, setAaa] = useState(10);
+const [zzz, setZzz] = useState("dev");
+---
+<Card title="Multi">
+  <Slider label="Rate" min={0} max={100} step={5} value={aaa} stateKey="aaa" />
+  <Select label="Env" options={["dev", "staging", "prod"]} value={zzz} stateKey="zzz" />
+</Card>
+:::"#;
+    multi_state.apply_session_snapshot(assistant_snapshot("sess-iui-multi", "e-iui-m", multi_msg));
+    assert!(multi_state.handle_key(key(KeyCode::F(6))).is_empty());
+    assert!(multi_state.handle_key(key(KeyCode::Tab)).is_empty());
+    assert!(multi_state.handle_key(key(KeyCode::Right)).is_empty());
+
+    let multi_view = multi_state.ui_model.iui_view();
+    assert_eq!(multi_view.blocks.len(), 1);
+    let multi_block = multi_view.blocks.first().expect("multi IUI block present");
+    let multi_snap =
+        serde_json::to_value(&multi_block.state_snapshot).expect("serialize multi state snapshot");
+    assert_eq!(multi_snap["aaa"], json!({ "Number": 10.0 }));
+    assert_eq!(multi_snap["zzz"], json!({ "String": "staging" }));
+}

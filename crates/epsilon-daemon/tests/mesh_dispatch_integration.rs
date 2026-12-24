@@ -1826,3 +1826,359 @@ async fn background_iroh_supervisor_delivers_dispatch_and_wakes_ack_without_manu
     assert!(!state_laptop.is_iroh_inbound_supervisor_active());
     assert!(!state_dev.is_iroh_inbound_supervisor_active());
 }
+
+#[tokio::test]
+async fn mesh_01_remote_proxy_before_local_worker_does_not_block_all_wakeup() {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let mut node = TestNode::start(Arc::clone(&clock), "z-local ack").await;
+    let rpc = node.client().await;
+
+    rpc.call(
+        "project.create",
+        json!({
+            "slug": "epsilon",
+            "title": "Epsilon",
+            "repo_path": node.repo_dir.to_string_lossy(),
+        }),
+    )
+    .await
+    .expect("project.create");
+    rpc.call(
+        "swarm.create",
+        json!({
+            "swarm_id": "sw-mesh-01",
+            "title": "MESH-01 Swarm",
+            "base_repo_path": node.repo_dir.to_string_lossy(),
+            "project": "epsilon",
+        }),
+    )
+    .await
+    .expect("swarm.create");
+
+    let z_added = rpc
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-mesh-01",
+                "name": "z-local",
+                "workspace_mode": "inherit",
+                "brief": "",
+                "start": false,
+            }),
+        )
+        .await
+        .expect("add z-local");
+    let z_sid = z_added["members"][0]["session_id"]
+        .as_str()
+        .expect("z-local session_id")
+        .to_owned();
+
+    // Persist a remote proxy `a-remote` (`host_peer: Some(...)`, NO local session file)
+    // alphabetically BEFORE `z-local` in `roster.json`, then restart so neither session is cached.
+    drop(rpc);
+    let roster_path = node.home_dir.join("swarms/sw-mesh-01/roster.json");
+    let mut roster_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&roster_path).expect("read roster"))
+            .expect("parse roster");
+    let remote_peer = "f".repeat(64);
+    roster_json["members"]["a-remote"] = json!({
+        "name": "a-remote",
+        "session_id": "sess-a-remote-nonexistent",
+        "state": "waiting",
+        "model": { "model": "gemini-4-neon" },
+        "workspace_mode": "worktree",
+        "workspace_path": format!("remote://{remote_peer}/epsilon/a-remote"),
+        "branch": null,
+        "spawned_by": "coordinator",
+        "parent": "coordinator",
+        "depth": 1,
+        "last_board_seq": 0,
+        "host_peer": remote_peer,
+    });
+    std::fs::write(
+        &roster_path,
+        serde_json::to_string_pretty(&roster_json).expect("serialize roster"),
+    )
+    .expect("write roster");
+
+    node.restart(Arc::clone(&clock)).await;
+    let rpc = node.client().await;
+
+    // Post `@all` — previously aborted in `deliver_board_wakeups` trying to load `a-remote`.
+    let post_val = rpc
+        .call(
+            "board.post",
+            json!({
+                "swarm_id": "sw-mesh-01",
+                "from": "coordinator",
+                "body": "@all ping every local worker",
+            }),
+        )
+        .await
+        .expect("board.post @all must succeed with remote proxy ahead of z-local");
+
+    let wake_members: Vec<&str> = post_val["wake_ups"]
+        .as_array()
+        .expect("wake_ups array")
+        .iter()
+        .filter_map(|w| w["member"].as_str())
+        .collect();
+    assert_eq!(wake_members, vec!["z-local"]);
+
+    // Wait briefly for `z-local`'s enqueued SwarmMention turn to complete and verify it received `@all`.
+    let mut saw_mention = false;
+    for _ in 0..50 {
+        let entries_val = rpc
+            .call("session.tree", json!({ "session_id": z_sid }))
+            .await
+            .expect("session.tree");
+        let text = entries_val.to_string();
+        if text.contains("ping every local worker") && text.contains("z-local ack") {
+            saw_mention = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_mention,
+        "z-local must receive and process the @all board entry despite a-remote preceding it"
+    );
+
+    drop(rpc);
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn mesh_04_remote_spawn_preserves_no_start_and_initial_proxy_state() {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let laptop = TestNode::start_with_default_supervisor(Arc::clone(&clock), "laptop done").await;
+    let dev = TestNode::start_with_default_supervisor(Arc::clone(&clock), "dev done").await;
+
+    let rpc_laptop = laptop.client().await;
+    let rpc_dev = dev.client().await;
+
+    // 1. Pair `dev-server` <-> `laptop`, enable `auto` policy for project `epsilon` on `laptop`.
+    let init_laptop = rpc_laptop
+        .call("mesh.init", json!({ "label": "laptop" }))
+        .await
+        .expect("mesh.init laptop");
+    let addrs_laptop: Vec<String> =
+        serde_json::from_value(init_laptop["bound_addrs"].clone()).unwrap();
+    let cert_laptop: SignedNodeCert =
+        serde_json::from_value(init_laptop["node_cert"].clone()).unwrap();
+
+    let peer_dev = PeerId::from(
+        rpc_dev.call("bus.id", json!({})).await.expect("bus.id dev")["peer_id"]
+            .as_str()
+            .unwrap(),
+    );
+    let invite_dev = rpc_laptop
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_dev,
+                "label": "dev-server",
+                "trust_tier": "dev_server",
+                "can_enroll_ephemeral": false,
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await
+        .expect("mesh.invite dev");
+    let join_dev = rpc_dev
+        .call("mesh.join", json!({ "token": invite_dev["token"] }))
+        .await
+        .expect("mesh.join dev");
+    let addrs_dev: Vec<String> = serde_json::from_value(join_dev["bound_addrs"].clone()).unwrap();
+    let cert_dev: SignedNodeCert =
+        serde_json::from_value(invite_dev["token"]["issued_cert"].clone()).unwrap();
+
+    rpc_laptop
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_dev, "direct_addrs": addrs_dev }),
+        )
+        .await
+        .expect("pair dev on laptop");
+    rpc_dev
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_laptop, "direct_addrs": addrs_laptop }),
+        )
+        .await
+        .expect("pair laptop on dev");
+
+    rpc_laptop
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon",
+                "repo_path": laptop.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("project.create laptop");
+    rpc_dev
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon",
+                "repo_path": dev.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("project.create dev");
+
+    rpc_laptop
+        .call(
+            "policy.set",
+            json!({
+                "project": {
+                    "slug": "epsilon",
+                    "mode": "auto",
+                }
+            }),
+        )
+        .await
+        .expect("policy.set auto");
+
+    rpc_dev
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-mesh-04",
+                "title": "MESH-04 Swarm",
+                "base_repo_path": dev.repo_dir.to_string_lossy(),
+                "project": "epsilon",
+            }),
+        )
+        .await
+        .expect("swarm.create dev");
+
+    // Variant 1: non-empty brief + `start: false` (`--no-start`).
+    let no_start_res = rpc_dev
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-mesh-04",
+                "name": "w-nostart",
+                "workspace_mode": "worktree",
+                "node": "laptop",
+                "brief": "hello but do not start turn",
+                "start": false,
+                "await_ack_ms": 5_000,
+            }),
+        )
+        .await
+        .expect("remote spawn --no-start");
+    let ack1: DispatchAck = serde_json::from_value(no_start_res["ack"].clone()).expect("ack1");
+    let sid_nostart = match ack1.status {
+        DispatchAckStatus::Admitted {
+            session_id,
+            initial_state,
+            ..
+        } => {
+            assert_eq!(initial_state, Some(MemberState::Waiting));
+            session_id.expect("session_id")
+        }
+        other => panic!("expected Admitted(Waiting), got {other:?}"),
+    };
+    assert_eq!(no_start_res["members"][0]["state"], json!("waiting"));
+
+    // Give receiver a brief window to prove NO turn was enqueued for `w-nostart`.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let laptop_roster = rpc_laptop
+        .call("swarm.status", json!({ "swarm_id": "sw-mesh-04" }))
+        .await
+        .expect("laptop swarm.status");
+    assert_eq!(
+        laptop_roster["roster"]["members"]["w-nostart"]["state"],
+        json!("waiting")
+    );
+    let nostart_entries = rpc_laptop
+        .call("session.tree", json!({ "session_id": sid_nostart }))
+        .await
+        .expect("nostart entries");
+    assert!(
+        !nostart_entries.to_string().contains("laptop done"),
+        "--no-start remote worker must NOT run an initial turn: {nostart_entries}"
+    );
+
+    // Variant 2: empty brief + default `start`.
+    let empty_res = rpc_dev
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-mesh-04",
+                "name": "w-empty",
+                "workspace_mode": "worktree",
+                "node": "laptop",
+                "brief": "",
+                "await_ack_ms": 5_000,
+            }),
+        )
+        .await
+        .expect("remote spawn empty brief");
+    let ack2: DispatchAck = serde_json::from_value(empty_res["ack"].clone()).expect("ack2");
+    match ack2.status {
+        DispatchAckStatus::Admitted { initial_state, .. } => {
+            assert_eq!(initial_state, Some(MemberState::Waiting));
+        }
+        other => panic!("expected Admitted(Waiting) for empty brief, got {other:?}"),
+    }
+    assert_eq!(empty_res["members"][0]["state"], json!("waiting"));
+
+    // Variant 3: non-empty brief + default `start` -> starts turn (`Working`).
+    let active_res = rpc_dev
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-mesh-04",
+                "name": "w-active",
+                "workspace_mode": "worktree",
+                "node": "laptop",
+                "brief": "start immediately",
+                "await_ack_ms": 5_000,
+            }),
+        )
+        .await
+        .expect("remote spawn active brief");
+    let ack3: DispatchAck = serde_json::from_value(active_res["ack"].clone()).expect("ack3");
+    let sid_active = match ack3.status {
+        DispatchAckStatus::Admitted {
+            session_id,
+            initial_state,
+            ..
+        } => {
+            assert_eq!(initial_state, Some(MemberState::Working));
+            session_id.expect("active session_id")
+        }
+        other => panic!("expected Admitted(Working) for active brief, got {other:?}"),
+    };
+    assert_eq!(active_res["members"][0]["state"], json!("working"));
+
+    // Confirm the active remote worker actually executed its turn on `laptop`.
+    let mut active_ran = false;
+    for _ in 0..50 {
+        let entries = rpc_laptop
+            .call("session.tree", json!({ "session_id": sid_active }))
+            .await
+            .expect("active entries");
+        if entries.to_string().contains("laptop done") {
+            active_ran = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        active_ran,
+        "active remote worker must execute its initial turn"
+    );
+
+    drop(rpc_laptop);
+    drop(rpc_dev);
+    dev.shutdown().await;
+    laptop.shutdown().await;
+}

@@ -17,7 +17,7 @@ use crate::model::{ModelConfig, ThinkingLevel};
 use crate::project::ProjectSlug;
 use crate::rpc::{RpcRequest, ServerFrame};
 use crate::session::SessionId;
-use crate::swarm::{SwarmId, WorkspaceMode};
+use crate::swarm::{MemberState, SwarmId, WorkspaceMode};
 
 /// Default maximum permitted TTL for a signed remote dispatch request (5 minutes, proposed).
 pub const DEFAULT_MAX_DISPATCH_TTL_MS: u64 = 300_000;
@@ -137,6 +137,20 @@ pub enum RemoteDispatchOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         git_ref: Option<String>,
     },
+    /// Spawn a remote worker without starting its initial turn (`--no-start` / `start: false`).
+    SpawnMemberNoStart {
+        swarm_id: SwarmId,
+        project: ProjectSlug,
+        member_name: String,
+        brief: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ModelConfig>,
+        workspace_mode: WorkspaceMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_bundle_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_ref: Option<String>,
+    },
     KillMember {
         swarm_id: SwarmId,
         member_name: String,
@@ -155,6 +169,7 @@ impl RemoteDispatchOp {
     pub fn swarm_id(&self) -> &SwarmId {
         match self {
             Self::SpawnMember { swarm_id, .. }
+            | Self::SpawnMemberNoStart { swarm_id, .. }
             | Self::KillMember { swarm_id, .. }
             | Self::CancelTurn { swarm_id, .. } => swarm_id,
         }
@@ -163,8 +178,18 @@ impl RemoteDispatchOp {
     pub fn member_name(&self) -> &str {
         match self {
             Self::SpawnMember { member_name, .. }
+            | Self::SpawnMemberNoStart { member_name, .. }
             | Self::KillMember { member_name, .. }
             | Self::CancelTurn { member_name, .. } => member_name,
+        }
+    }
+
+    /// Returns the requested [`WorkspaceMode`] when this operation spawns a remote worker.
+    pub fn spawn_workspace_mode(&self) -> Option<WorkspaceMode> {
+        match self {
+            Self::SpawnMember { workspace_mode, .. }
+            | Self::SpawnMemberNoStart { workspace_mode, .. } => Some(*workspace_mode),
+            Self::KillMember { .. } | Self::CancelTurn { .. } => None,
         }
     }
 
@@ -177,6 +202,14 @@ impl RemoteDispatchOp {
                 ..
             } => format!(
                 "spawn_member:{member_name} ({})",
+                workspace_mode_str(*workspace_mode)
+            ),
+            Self::SpawnMemberNoStart {
+                member_name,
+                workspace_mode,
+                ..
+            } => format!(
+                "spawn_member:{member_name} ({}, no_start)",
                 workspace_mode_str(*workspace_mode)
             ),
             Self::KillMember {
@@ -225,6 +258,26 @@ impl RemoteDispatchRequest {
                 git_ref,
             } => {
                 buf.push(1);
+                write_len_prefixed_str(&mut buf, swarm_id.as_str());
+                write_len_prefixed_str(&mut buf, project.as_str());
+                write_len_prefixed_str(&mut buf, member_name);
+                write_len_prefixed_str(&mut buf, brief);
+                write_opt_model_config(&mut buf, model.as_ref());
+                buf.push(workspace_mode_tag(*workspace_mode));
+                write_opt_str(&mut buf, git_bundle_b64.as_deref());
+                write_opt_str(&mut buf, git_ref.as_deref());
+            }
+            RemoteDispatchOp::SpawnMemberNoStart {
+                swarm_id,
+                project,
+                member_name,
+                brief,
+                model,
+                workspace_mode,
+                git_bundle_b64,
+                git_ref,
+            } => {
+                buf.push(4);
                 write_len_prefixed_str(&mut buf, swarm_id.as_str());
                 write_len_prefixed_str(&mut buf, project.as_str());
                 write_len_prefixed_str(&mut buf, member_name);
@@ -283,6 +336,8 @@ pub enum DispatchAckStatus {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<SessionId>,
         member_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_state: Option<MemberState>,
     },
     PendingApproval {
         approval_id: String,
@@ -333,10 +388,15 @@ impl DispatchAck {
             DispatchAckStatus::Admitted {
                 session_id,
                 member_name,
+                initial_state,
             } => {
                 buf.push(1);
                 write_opt_str(&mut buf, session_id.as_ref().map(SessionId::as_str));
                 write_len_prefixed_str(&mut buf, member_name);
+                if let Some(state) = initial_state {
+                    buf.push(1);
+                    buf.push(member_state_tag(*state));
+                }
             }
             DispatchAckStatus::PendingApproval {
                 approval_id,
@@ -892,6 +952,15 @@ fn thinking_level_tag(level: ThinkingLevel) -> u8 {
     }
 }
 
+fn member_state_tag(state: MemberState) -> u8 {
+    match state {
+        MemberState::Working => 1,
+        MemberState::Waiting => 2,
+        MemberState::Stopped => 3,
+        MemberState::Killed => 4,
+    }
+}
+
 fn workspace_mode_tag(mode: WorkspaceMode) -> u8 {
     match mode {
         WorkspaceMode::Inherit => 1,
@@ -1204,5 +1273,65 @@ mod tests {
             assert!(strs.insert(workspace_mode_str(mode)));
             assert_eq!(workspace_mode_str(mode), mode.as_str());
         }
+    }
+
+    #[test]
+    fn mesh_04_spawn_member_no_start_and_admitted_initial_state_canonical_bytes_and_serde() {
+        let start_req = sample_req("disp-1", "hello");
+        let mut no_start_req = sample_req("disp-1", "hello");
+        no_start_req.op = RemoteDispatchOp::SpawnMemberNoStart {
+            swarm_id: SwarmId::from("sw-1"),
+            project: ProjectSlug::from("epsilon"),
+            member_name: "worker-1".to_owned(),
+            brief: "hello".to_owned(),
+            model: Some(ModelConfig::new("gemini-4-neon")),
+            workspace_mode: WorkspaceMode::Worktree,
+            git_bundle_b64: None,
+            git_ref: None,
+        };
+        assert_ne!(
+            start_req.canonical_payload_bytes(),
+            no_start_req.canonical_payload_bytes(),
+            "SpawnMember and SpawnMemberNoStart must have distinct canonical payload hashes"
+        );
+        assert_eq!(
+            no_start_req.op.spawn_workspace_mode(),
+            Some(WorkspaceMode::Worktree)
+        );
+
+        let ack_legacy = DispatchAck {
+            dispatch_id: "disp-1".to_owned(),
+            status: DispatchAckStatus::Admitted {
+                session_id: Some(SessionId::from("sess-1")),
+                member_name: "worker-1".to_owned(),
+                initial_state: None,
+            },
+            responder_peer: PeerId::from("peer-laptop"),
+            handled_at_ms: 2_000,
+            signature_hex: String::new(),
+        };
+        let ack_waiting = DispatchAck {
+            status: DispatchAckStatus::Admitted {
+                session_id: Some(SessionId::from("sess-1")),
+                member_name: "worker-1".to_owned(),
+                initial_state: Some(MemberState::Waiting),
+            },
+            ..ack_legacy.clone()
+        };
+        let ack_working = DispatchAck {
+            status: DispatchAckStatus::Admitted {
+                session_id: Some(SessionId::from("sess-1")),
+                member_name: "worker-1".to_owned(),
+                initial_state: Some(MemberState::Working),
+            },
+            ..ack_legacy.clone()
+        };
+        assert_ne!(ack_legacy.canonical_bytes(), ack_waiting.canonical_bytes());
+        assert_ne!(ack_waiting.canonical_bytes(), ack_working.canonical_bytes());
+
+        // Legacy JSON omitting `initial_state` deserializes cleanly with `None`.
+        let legacy_json = r#"{"status":"admitted","session_id":"sess-1","member_name":"worker-1"}"#;
+        let decoded: DispatchAckStatus = serde_json::from_str(legacy_json).expect("legacy decode");
+        assert_eq!(decoded, ack_legacy.status);
     }
 }

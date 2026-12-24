@@ -257,7 +257,100 @@ pub(crate) fn resolve_optional_card_scope(
     resolve_card_scope(swarm_id, scope_id).map(Some)
 }
 
+/// Normalize either a bare `card_id` or a qualified `card:<scope_or_swarm>:<card_id>` projection
+/// ID emitted by `inbox.list` (`CARD-03`).
+pub(crate) fn parse_qualified_card_id(raw: &str) -> (String, Option<ScopeId>) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("card:")
+        && let Some((scope_part, card_part)) = rest.rsplit_once(':')
+    {
+        let scope_trimmed = scope_part.trim();
+        let card_trimmed = card_part.trim();
+        if !scope_trimmed.is_empty() && !card_trimmed.is_empty() {
+            return (card_trimmed.to_owned(), Some(ScopeId::from(scope_trimmed)));
+        }
+    }
+    (trimmed.to_owned(), None)
+}
+
+fn merge_qualified_scope(
+    swarm_id: Option<SwarmId>,
+    scope_id: Option<ScopeId>,
+    inferred_scope: Option<ScopeId>,
+) -> Result<Option<(ScopeId, Option<SwarmId>)>, RpcError> {
+    let swarm_id = swarm_id.filter(|sw| !sw.as_str().trim().is_empty());
+    let scope_id = scope_id.filter(|sc| !sc.as_str().trim().is_empty());
+    if let Some(ref inferred) = inferred_scope {
+        if let Some(ref explicit_sc) = scope_id
+            && explicit_sc.as_str() != inferred.as_str()
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "conflicting 'scope_id' ('{explicit_sc}') and qualified card scope ('{inferred}')"
+                ),
+            ));
+        }
+        if let Some(ref explicit_sw) = swarm_id
+            && explicit_sw.as_str() != inferred.as_str()
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "conflicting 'swarm_id' ('{explicit_sw}') and qualified card scope ('{inferred}')"
+                ),
+            ));
+        }
+    }
+    resolve_optional_card_scope(swarm_id, scope_id.or(inferred_scope))
+}
+
 impl DaemonState {
+    /// Locate the unique local owning [`ScopeId`] (Swarm or standalone non-Swarm Scope) for a
+    /// `card_id` (`CARD-01`, `CARD-03`).
+    pub(crate) async fn find_local_scope_for_card(
+        &self,
+        card_id: &str,
+    ) -> Result<ScopeId, RpcError> {
+        let now_ms = self.clock().now_ms();
+        let mut matches: std::collections::BTreeSet<ScopeId> = std::collections::BTreeSet::new();
+
+        let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
+            self.swarms_map().lock().await.values().cloned().collect();
+        for swarm_arc in swarm_arcs {
+            let swarm = swarm_arc.lock().await;
+            if swarm.project_card(card_id, now_ms).is_some() {
+                matches.insert(ScopeId::from(swarm.roster().swarm_id.as_str()));
+            }
+        }
+        for sc in self.list_all_non_swarm_scope_ids().await? {
+            if let Ok(entries) = self.load_scope_board_entries(&sc).await {
+                let (cards, _) = project_scope_cards(&sc, &entries, now_ms);
+                if cards.iter().any(|c| c.card_id == card_id) {
+                    matches.insert(sc);
+                }
+            }
+        }
+
+        match matches.len() {
+            0 => Err(RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("card '{card_id}' not found in any local swarm or scope"),
+            )),
+            1 => Ok(matches.into_iter().next().expect("single match")),
+            n => Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "card '{card_id}' matched {n} local scopes ({}); specify 'scope_id' or 'swarm_id' explicitly",
+                    matches
+                        .iter()
+                        .map(ScopeId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )),
+        }
+    }
     /// Shared fail-closed validator for `CardKind::Approval` invoked by BOTH `card.post` and
     /// `board.post` (`OPP-04`, `[D68]`, `[D70]`, `PR-08`).
     pub(crate) async fn validate_approval_card_against_store(
@@ -801,20 +894,26 @@ impl DaemonState {
         self: &Arc<Self>,
         params: Value,
     ) -> Result<Value, RpcError> {
-        let params: CardRespondParams = parse_params(params)?;
-        let (scope_id, explicit_swarm_id) = resolve_card_scope(params.swarm_id, params.scope_id)?;
+        let mut params: CardRespondParams = parse_params(params)?;
+        let (bare_card_id, inferred_scope) = parse_qualified_card_id(&params.card_id);
         if params.from.trim().is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
                 "card.respond 'from' must not be empty",
             ));
         }
-        if params.card_id.trim().is_empty() {
+        if bare_card_id.is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
                 "card.respond 'card_id' must not be empty",
             ));
         }
+        params.card_id = bare_card_id;
+        let (scope_id, explicit_swarm_id) =
+            match merge_qualified_scope(params.swarm_id, params.scope_id, inferred_scope)? {
+                Some(pair) => pair,
+                None => (self.find_local_scope_for_card(&params.card_id).await?, None),
+            };
         let delegated_by = epsilon_core::swarm::validate_delegated_by(
             &params.from,
             params.delegated_by.as_deref(),
@@ -899,6 +998,14 @@ impl DaemonState {
             ));
         }
 
+        // Deduplicate `selected_choices` preserving first-seen order (`CARD-06`).
+        let mut selected_choices: Vec<String> = Vec::with_capacity(params.selected_choices.len());
+        for chosen in &params.selected_choices {
+            if !selected_choices.iter().any(|existing| existing == chosen) {
+                selected_choices.push(chosen.clone());
+            }
+        }
+
         let mut effective_next_state = params.next_state;
         let mut effective_action = params.action.clone();
 
@@ -909,13 +1016,13 @@ impl DaemonState {
                 allow_freeform,
                 ..
             } => {
-                if !*multi_select && params.selected_choices.len() > 1 {
+                if !*multi_select && selected_choices.len() > 1 {
                     return Err(RpcError::new(
                         RpcError::INVALID_PARAMS,
                         "single-select question card accepts at most one selected choice",
                     ));
                 }
-                for chosen in &params.selected_choices {
+                for chosen in &selected_choices {
                     if !choices.iter().any(|c| c.id == *chosen) {
                         return Err(RpcError::new(
                             RpcError::INVALID_PARAMS,
@@ -936,7 +1043,7 @@ impl DaemonState {
                         ),
                     ));
                 }
-                if params.selected_choices.is_empty() && !has_text {
+                if selected_choices.is_empty() && !has_text {
                     return Err(RpcError::new(
                         RpcError::INVALID_PARAMS,
                         "question card response must select a choice or provide non-empty text",
@@ -1185,7 +1292,7 @@ impl DaemonState {
 
         let resp_payload = CardResponsePayload {
             card_id: params.card_id.clone(),
-            selected_choices: params.selected_choices.clone(),
+            selected_choices,
             action: effective_action,
             text: params.text.clone(),
             data_json: params.data_json.clone(),
@@ -1408,20 +1515,26 @@ impl DaemonState {
         self: &Arc<Self>,
         params: Value,
     ) -> Result<Value, RpcError> {
-        let params: CardTriageParams = parse_params(params)?;
-        let (scope_id, explicit_swarm_id) = resolve_card_scope(params.swarm_id, params.scope_id)?;
+        let mut params: CardTriageParams = parse_params(params)?;
+        let (bare_card_id, inferred_scope) = parse_qualified_card_id(&params.card_id);
         if params.actor.trim().is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
                 "card.triage 'actor' must not be empty",
             ));
         }
-        if params.card_id.trim().is_empty() {
+        if bare_card_id.is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
                 "card.triage 'card_id' must not be empty",
             ));
         }
+        params.card_id = bare_card_id;
+        let (scope_id, explicit_swarm_id) =
+            match merge_qualified_scope(params.swarm_id, params.scope_id, inferred_scope)? {
+                Some(pair) => pair,
+                None => (self.find_local_scope_for_card(&params.card_id).await?, None),
+            };
         if params.snoozed_until_ms == Some(0) {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
@@ -1591,21 +1704,27 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let explicit_commit_sha = extract_optional_string_field(&params, "commit_sha")?;
         let explicit_fix_commit = extract_optional_string_field(&params, "fix_commit")?;
-        let params: CardTransitionParams = parse_params(params)?;
-        let opt_swarm = (!params.swarm_id.as_str().trim().is_empty()).then_some(params.swarm_id);
-        let (scope_id, explicit_swarm_id) = resolve_card_scope(opt_swarm, params.scope_id)?;
+        let mut params: CardTransitionParams = parse_params(params)?;
+        let (bare_card_id, inferred_scope) = parse_qualified_card_id(&params.card_id);
         if params.from.trim().is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
                 "card transition 'from' must not be empty",
             ));
         }
-        if params.card_id.trim().is_empty() {
+        if bare_card_id.is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
                 "card transition 'card_id' must not be empty",
             ));
         }
+        params.card_id = bare_card_id;
+        let opt_swarm = (!params.swarm_id.as_str().trim().is_empty()).then_some(params.swarm_id);
+        let (scope_id, explicit_swarm_id) =
+            match merge_qualified_scope(opt_swarm, params.scope_id, inferred_scope)? {
+                Some(pair) => pair,
+                None => (self.find_local_scope_for_card(&params.card_id).await?, None),
+            };
         let delegated_by = epsilon_core::swarm::validate_delegated_by(
             &params.from,
             params.delegated_by.as_deref(),
@@ -1977,15 +2096,18 @@ impl DaemonState {
     }
 
     pub(crate) async fn rpc_card_show(&self, params: Value) -> Result<Value, RpcError> {
-        let params: CardShowParams = parse_params(params)?;
-        if params.card_id.trim().is_empty() {
+        let mut params: CardShowParams = parse_params(params)?;
+        let (bare_card_id, inferred_scope) = parse_qualified_card_id(&params.card_id);
+        if bare_card_id.is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
                 "card.show 'card_id' must not be empty",
             ));
         }
+        params.card_id = bare_card_id;
 
-        let resolved_scope = resolve_optional_card_scope(params.swarm_id, params.scope_id)?;
+        let resolved_scope =
+            merge_qualified_scope(params.swarm_id, params.scope_id, inferred_scope)?;
         let now_ms = self.clock().now_ms();
 
         if let Some((ref scope_id, ref explicit_swarm_id)) = resolved_scope {
@@ -2402,7 +2524,7 @@ impl DaemonState {
         })
     }
 
-    async fn list_all_non_swarm_scope_ids(&self) -> Result<Vec<ScopeId>, RpcError> {
+    pub(crate) async fn list_all_non_swarm_scope_ids(&self) -> Result<Vec<ScopeId>, RpcError> {
         let scopes_dir = self.config().home_dir.join("scopes");
         let mut dir = match tokio::fs::read_dir(&scopes_dir).await {
             Ok(d) => d,
@@ -2508,7 +2630,7 @@ fn card_ref_hints(card: &Card) -> (Option<String>, Option<String>, Option<u32>) 
     }
 }
 
-fn project_scope_cards(
+pub(crate) fn project_scope_cards(
     scope_id: &ScopeId,
     entries: &[BoardEntry],
     now_ms: u64,

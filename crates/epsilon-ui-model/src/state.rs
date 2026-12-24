@@ -653,6 +653,7 @@ pub struct CachedSessionTranscript {
     pub total_usage: TokenUsage,
     pub transcript: Vec<WebTranscriptItem>,
     pub tree_entries: Vec<SessionEntry>,
+    pub transcript_entries: Vec<SessionEntry>,
     pub rendered_entry_ids: BTreeSet<EntryId>,
     pub total_entries: usize,
     pub has_older_entries: bool,
@@ -1341,6 +1342,9 @@ pub struct WebUiState {
     pub total_usage: TokenUsage,
     pub transcript: Vec<WebTranscriptItem>,
     pub tree_entries: Vec<SessionEntry>,
+    /// Paginated entries currently loaded into `transcript` (distinct from `tree_entries` when
+    /// `session.tree` loads the full session tree for the Branches modal).
+    pub transcript_entries: Vec<SessionEntry>,
     pub selected_tree_entry: Option<EntryId>,
     pub user_agent: Option<UserAgentRecord>,
     pub projects: Vec<ProjectRecord>,
@@ -1534,6 +1538,7 @@ impl WebUiState {
             total_usage: TokenUsage::default(),
             transcript: Vec::new(),
             tree_entries: Vec::new(),
+            transcript_entries: Vec::new(),
             selected_tree_entry: None,
             user_agent: None,
             projects: Vec::new(),
@@ -1690,8 +1695,12 @@ impl WebUiState {
             total_usage: self.total_usage,
             transcript: self.transcript.clone(),
             tree_entries: self.tree_entries.clone(),
+            transcript_entries: self.transcript_entries.clone(),
             rendered_entry_ids: self.rendered_entry_ids.clone(),
-            total_entries: self.session_total_entries.max(self.tree_entries.len()),
+            total_entries: self
+                .session_total_entries
+                .max(self.tree_entries.len())
+                .max(self.transcript_entries.len()),
             has_older_entries: self.has_older_entries,
             oldest_entry_id: self.oldest_entry_id.clone(),
             latest_seq,
@@ -1746,6 +1755,7 @@ impl WebUiState {
             self.session_state = SessionState::Idle;
             self.transcript.clear();
             self.tree_entries.clear();
+            self.transcript_entries.clear();
             self.rendered_entry_ids.clear();
             self.turn_artifacts.clear();
             self.session_total_entries = 0;
@@ -1771,6 +1781,7 @@ impl WebUiState {
         self.total_usage = cached.total_usage;
         self.transcript = cached.transcript;
         self.tree_entries = cached.tree_entries;
+        self.transcript_entries = cached.transcript_entries;
         self.rendered_entry_ids = cached.rendered_entry_ids;
         self.session_total_entries = cached.total_entries;
         self.has_older_entries = cached.has_older_entries;
@@ -3440,6 +3451,7 @@ impl WebUiState {
                             self.session_state = SessionState::Idle;
                             self.transcript.clear();
                             self.tree_entries.clear();
+                            self.transcript_entries.clear();
                             self.rendered_entry_ids.clear();
                             self.turn_artifacts.clear();
                             self.session_total_entries = 0;
@@ -3487,6 +3499,7 @@ impl WebUiState {
                             self.session_state = SessionState::Idle;
                             self.transcript.clear();
                             self.tree_entries.clear();
+                            self.transcript_entries.clear();
                             self.rendered_entry_ids.clear();
                             self.turn_artifacts.clear();
                             self.session_total_entries = 0;
@@ -6203,6 +6216,18 @@ impl WebUiState {
         (rows, max_depth)
     }
 
+    /// Number of transcript entries currently loaded for backward-pagination counts.
+    #[must_use]
+    pub fn loaded_transcript_entry_count(&self) -> usize {
+        if !self.transcript_entries.is_empty() {
+            self.transcript_entries.len()
+        } else if !self.rendered_entry_ids.is_empty() {
+            self.rendered_entry_ids.len()
+        } else {
+            self.tree_entries.len()
+        }
+    }
+
     /// Hydrate session state directly from a list of entries and metadata (also convenient for tests).
     pub fn hydrate_session(
         &mut self,
@@ -6216,7 +6241,8 @@ impl WebUiState {
         self.model_config = meta.model.clone();
         self.session_meta = Some(meta);
         self.session_state = state;
-        self.tree_entries = entries;
+        self.tree_entries = entries.clone();
+        self.transcript_entries = entries;
         self.session_loading = false;
         self.pending_session_title = None;
         if latest_seq > self.after_seq(&EventScope::Session(sid.clone())) {
@@ -6296,6 +6322,7 @@ impl WebUiState {
                     self.session_meta = None;
                     self.transcript.clear();
                     self.tree_entries.clear();
+                    self.transcript_entries.clear();
                     self.rendered_entry_ids.clear();
                     self.turn_artifacts.clear();
                     self.pending_session_title = None;
@@ -7437,14 +7464,15 @@ impl WebUiState {
             self.active_session_id = Some(sid);
             self.session_meta = None;
             self.session_state = state;
-            self.tree_entries = entries;
+            self.tree_entries = entries.clone();
+            self.transcript_entries = entries;
             self.rebuild_transcript_from_tree();
         }
         if matches!(state, SessionState::Idle | SessionState::Waiting) {
             self.clear_active_turn_indicators();
             self.session_state = state;
         }
-        self.session_total_entries = total_entries.max(self.tree_entries.len());
+        self.session_total_entries = total_entries.max(self.transcript_entries.len());
         self.has_older_entries = has_more;
         self.oldest_entry_id = next_before_id;
         self.divergent_branch = parse_divergent_branch_notice(val);
@@ -7494,7 +7522,7 @@ impl WebUiState {
             if let Some(existing) = self.session_cache.get(&sid)
                 && (existing.latest_seq > latest_seq
                     || (existing.latest_seq == latest_seq
-                        && existing.tree_entries.len() >= entries.len()))
+                        && existing.transcript_entries.len() >= entries.len()))
             {
                 return;
             }
@@ -7528,10 +7556,11 @@ impl WebUiState {
         } else {
             scratch.active_session_id = Some(sid.clone());
             scratch.session_state = state;
-            scratch.tree_entries = entries;
+            scratch.tree_entries = entries.clone();
+            scratch.transcript_entries = entries;
             scratch.rebuild_transcript_from_tree();
         }
-        let scratch_entries_len = scratch.tree_entries.len();
+        let scratch_entries_len = scratch.transcript_entries.len();
         let cached = CachedSessionTranscript {
             session_id: sid.clone(),
             meta: scratch.session_meta,
@@ -7540,6 +7569,7 @@ impl WebUiState {
             total_usage: scratch.total_usage,
             transcript: scratch.transcript,
             tree_entries: scratch.tree_entries,
+            transcript_entries: scratch.transcript_entries,
             rendered_entry_ids: scratch.rendered_entry_ids,
             total_entries: total_entries.max(scratch_entries_len),
             has_older_entries: has_more,
@@ -7586,14 +7616,32 @@ impl WebUiState {
                 }
             });
         if !older.is_empty() {
-            let existing_ids: BTreeSet<EntryId> =
-                self.tree_entries.iter().map(|e| e.id.clone()).collect();
-            let mut merged: Vec<SessionEntry> = older
-                .into_iter()
-                .filter(|e| !existing_ids.contains(&e.id))
+            let existing_transcript_ids: BTreeSet<EntryId> = self
+                .transcript_entries
+                .iter()
+                .map(|e| e.id.clone())
                 .collect();
-            merged.append(&mut self.tree_entries);
-            self.tree_entries = merged;
+            let mut merged_transcript: Vec<SessionEntry> = older
+                .iter()
+                .filter(|e| !existing_transcript_ids.contains(&e.id))
+                .cloned()
+                .collect();
+            merged_transcript.append(&mut self.transcript_entries);
+            self.transcript_entries = merged_transcript;
+
+            let existing_tree_ids: BTreeSet<EntryId> =
+                self.tree_entries.iter().map(|e| e.id.clone()).collect();
+            let mut merged_tree: Vec<SessionEntry> = older
+                .into_iter()
+                .filter(|e| !existing_tree_ids.contains(&e.id))
+                .collect();
+            merged_tree.append(&mut self.tree_entries);
+            self.tree_entries = merged_tree;
+            self.session_total_entries = self
+                .session_total_entries
+                .max(self.transcript_entries.len())
+                .max(self.tree_entries.len());
+
             self.rebuild_transcript_from_tree();
         }
         self.has_older_entries = has_more;
@@ -7716,6 +7764,7 @@ impl WebUiState {
         }
         self.selected_tree_entry = Some(new_head.clone());
         if !self.has_older_entries && self.tree_entries.iter().any(|e| e.id == new_head) {
+            self.transcript_entries = self.tree_entries.clone();
             self.rebuild_transcript_from_tree();
             self.bump_transcript_version();
         } else {
@@ -7740,11 +7789,8 @@ impl WebUiState {
             .and_then(|v| serde_json::from_value::<Vec<SessionEntry>>(v.clone()).ok())
             .or_else(|| serde_json::from_value::<Vec<SessionEntry>>(val.clone()).ok())
         {
-            self.session_total_entries = entries.len();
+            self.session_total_entries = self.session_total_entries.max(entries.len());
             self.tree_entries = entries;
-            self.has_older_entries = false;
-            self.oldest_entry_id = None;
-            self.loading_older_entries = false;
         }
         if let Some(head) = val
             .get("head_id")
@@ -9038,6 +9084,13 @@ impl WebUiState {
         }
         if !self.tree_entries.iter().any(|e| e.id == entry.id) {
             self.tree_entries.push(entry.clone());
+            self.session_total_entries = self
+                .session_total_entries
+                .saturating_add(1)
+                .max(self.tree_entries.len());
+        }
+        if !self.transcript_entries.iter().any(|e| e.id == entry.id) {
+            self.transcript_entries.push(entry.clone());
         }
         if !self.rendered_entry_ids.insert(entry.id.clone()) {
             return;
@@ -9055,8 +9108,13 @@ impl WebUiState {
             self.model_config = meta.model.clone();
         }
 
-        let by_id: BTreeMap<&EntryId, &SessionEntry> = self
-            .tree_entries
+        let source_entries = if !self.transcript_entries.is_empty() {
+            &self.transcript_entries
+        } else {
+            &self.tree_entries
+        };
+
+        let by_id: BTreeMap<&EntryId, &SessionEntry> = source_entries
             .iter()
             .map(|entry| (&entry.id, entry))
             .collect();
@@ -9079,7 +9137,7 @@ impl WebUiState {
             chain.reverse();
             chain
         } else {
-            self.tree_entries.clone()
+            source_entries.clone()
         };
 
         for entry in &branch_entries {

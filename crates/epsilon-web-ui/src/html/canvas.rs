@@ -975,7 +975,7 @@ fn render_transcript_stream_inner(
     if state.has_older_entries {
         let remaining = state
             .session_total_entries
-            .saturating_sub(state.tree_entries.len());
+            .saturating_sub(state.loaded_transcript_entry_count());
         let label = if state.loading_older_entries {
             "Loading earlier messages…".to_owned()
         } else if remaining > 0 {

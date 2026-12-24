@@ -1,7 +1,7 @@
 //! Bird's-eye `epsilon status` command, mesh transport telemetry formatting, and node selector
 //! resolution helpers (`[D83]`, `OPP-07`, `PR-08`, ADR 0021, ADR 0024).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use clap::Args;
 use epsilon_daemon::RpcClient;
@@ -9,7 +9,7 @@ use epsilon_proto::reflection::FlywheelHealthStatus;
 use epsilon_proto::{
     CrossNodeBudgetSummary, GatewayNodeSnapshot, InboxProjectionSnapshot, MemberState,
     MeshErrorKind, MeshGatewaySnapshot, NodeHealthState, NodeTrustTier, PeerId, ReflectionPolicy,
-    SwarmRoster, SynthesisDigest, TransportPath,
+    SessionId, SwarmRoster, SynthesisDigest, TransportPath,
 };
 use epsilon_tui::ConnectionTarget;
 use serde::{Deserialize, Serialize};
@@ -465,10 +465,18 @@ pub struct StatusReport {
     pub remote_flywheel: Vec<RemoteFlywheelSummary>,
 }
 
-fn count_swarm_agents(roster: &SwarmRoster) -> (usize, usize) {
+fn count_swarm_agents(
+    roster: &SwarmRoster,
+    authoritative_sessions: &BTreeSet<SessionId>,
+) -> (usize, usize) {
     let mut active = 0;
     let mut retired = 0;
     for member in roster.members.values() {
+        // Avoid double-counting a remote proxy when its authoritative host record is present in
+        // the all-node snapshot (`MESH-03`). Proxies whose host is offline/absent are still counted.
+        if member.host_peer.is_some() && authoritative_sessions.contains(&member.session_id) {
+            continue;
+        }
         match member.state {
             MemberState::Working | MemberState::Waiting => active += 1,
             MemberState::Stopped | MemberState::Killed => retired += 1,
@@ -503,6 +511,40 @@ pub fn build_status_report(
     let mut active_agents_total = 0;
     let mut retired_agents_total = 0;
 
+    // Collect authoritative (locally hosted, `host_peer.is_none()`) sessions across all nodes and
+    // deduplicate logical workers by `session_id` (preferring authoritative host state over proxies)
+    // so a proxy and its remote Worker are never counted twice in aggregate totals (`MESH-03`).
+    let mut authoritative_sessions: BTreeSet<SessionId> = BTreeSet::new();
+    let mut dedup_agents: BTreeMap<SessionId, (bool, MemberState)> = BTreeMap::new();
+    for node in &snapshot.nodes {
+        for roster in &node.swarms {
+            for member in roster.members.values() {
+                let is_authoritative = member.host_peer.is_none();
+                if is_authoritative {
+                    authoritative_sessions.insert(member.session_id.clone());
+                }
+                match dedup_agents.get_mut(&member.session_id) {
+                    Some((existing_auth, existing_state)) => {
+                        if is_authoritative && !*existing_auth {
+                            *existing_auth = true;
+                            *existing_state = member.state;
+                        }
+                    }
+                    None => {
+                        dedup_agents
+                            .insert(member.session_id.clone(), (is_authoritative, member.state));
+                    }
+                }
+            }
+        }
+    }
+    for (_, state) in dedup_agents.values() {
+        match state {
+            MemberState::Working | MemberState::Waiting => active_agents_total += 1,
+            MemberState::Stopped | MemberState::Killed => retired_agents_total += 1,
+        }
+    }
+
     let mut nodes = Vec::with_capacity(snapshot.nodes.len());
     let mut swarms = Vec::new();
 
@@ -522,7 +564,7 @@ pub fn build_status_report(
         let mut node_active = 0;
         let mut node_retired = 0;
         for roster in &node.swarms {
-            let (active, retired) = count_swarm_agents(roster);
+            let (active, retired) = count_swarm_agents(roster, &authoritative_sessions);
             node_active += active;
             node_retired += retired;
             swarms.push(StatusSwarmSummary {
@@ -536,8 +578,6 @@ pub fn build_status_report(
             });
         }
         swarms_total += node.swarms.len();
-        active_agents_total += node_active;
-        retired_agents_total += node_retired;
 
         let health_state = node.health_state.unwrap_or(if node.online {
             NodeHealthState::Online
@@ -1338,5 +1378,140 @@ mod tests {
         });
         let from_str = DaemonInfoSummary::from_value(&str_info);
         assert_eq!(from_str.default_model, "gemini-3.1-pro-preview");
+    }
+
+    #[test]
+    fn mesh_03_all_node_status_deduplicates_remote_proxy_and_authoritative_worker() {
+        let local_peer = PeerId::from("1".repeat(64));
+        let remote_peer = PeerId::from("2".repeat(64));
+        let shared_remote_sid = SessionId::from("sess-remote-worker-x");
+
+        let mut initiator_roster = sample_roster(
+            "sw-mesh",
+            "Mesh Swarm",
+            Some("epsilon"),
+            &[("coordinator", MemberState::Working)],
+        );
+        initiator_roster.members.insert(
+            "w-remote".to_owned(),
+            SwarmMember {
+                name: "w-remote".to_owned(),
+                session_id: shared_remote_sid.clone(),
+                state: MemberState::Working,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Worktree,
+                workspace_path: format!("remote://{remote_peer}/epsilon/w-remote"),
+                branch: None,
+                spawned_by: Some("coordinator".to_owned()),
+                parent: Some("coordinator".to_owned()),
+                depth: 1,
+                last_board_seq: 0,
+                host_peer: Some(remote_peer.clone()),
+                ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
+            },
+        );
+
+        let mut host_roster = sample_roster(
+            "sw-mesh",
+            "Mesh Swarm",
+            Some("epsilon"),
+            &[("coordinator", MemberState::Waiting)],
+        );
+        host_roster
+            .members
+            .get_mut("coordinator")
+            .unwrap()
+            .session_id = SessionId::from("sess-host-coord");
+        host_roster.members.insert(
+            "w-remote".to_owned(),
+            SwarmMember {
+                name: "w-remote".to_owned(),
+                session_id: shared_remote_sid.clone(),
+                state: MemberState::Working,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Worktree,
+                workspace_path: "/tmp/host/w-remote".to_owned(),
+                branch: Some("epsilon/w-remote".to_owned()),
+                spawned_by: Some("coordinator".to_owned()),
+                parent: Some("coordinator".to_owned()),
+                depth: 1,
+                last_board_seq: 0,
+                host_peer: None,
+                ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
+            },
+        );
+
+        let make_node = |peer_id: PeerId, label: &str, is_local: bool, online: bool, swarms| {
+            GatewayNodeSnapshot {
+                peer_id,
+                label: label.to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                is_local,
+                online,
+                capabilities: NodeCapabilities::default(),
+                projects: vec![],
+                swarms,
+                sessions: vec![],
+                cos_agents: Vec::new(),
+                last_refreshed_ms: online.then_some(1_000),
+                health_state: None,
+                transport_path: Default::default(),
+                rtt_ms: None,
+                active_addr: None,
+                daemon_version: None,
+                protocol_version: None,
+                cert_expires_at_ms: None,
+                last_error_code: None,
+                last_error: None,
+            }
+        };
+
+        // 1. Both nodes online: 3 distinct sessions (initiator coord, host coord, w-remote) -> 3 active, NOT 4!
+        let snap_online = MeshGatewaySnapshot {
+            local_peer_id: local_peer.clone(),
+            nodes: vec![
+                make_node(
+                    local_peer.clone(),
+                    "dev-box",
+                    true,
+                    true,
+                    vec![initiator_roster.clone()],
+                ),
+                make_node(
+                    remote_peer.clone(),
+                    "laptop",
+                    false,
+                    true,
+                    vec![host_roster],
+                ),
+            ],
+            budgets: vec![],
+            pending_approvals_count: 0,
+        };
+        let report_online = build_status_report(true, &json!({}), &snap_online, &json!({}), None);
+        assert_eq!(report_online.active_agents_total, 3);
+        assert_eq!(report_online.retired_agents_total, 0);
+        assert_eq!(report_online.nodes[0].active_agents, 1);
+        assert_eq!(report_online.nodes[1].active_agents, 2);
+
+        // 2. Host node offline/absent: proxy on initiator is still counted once (2 active total).
+        let snap_offline = MeshGatewaySnapshot {
+            local_peer_id: local_peer.clone(),
+            nodes: vec![
+                make_node(local_peer, "dev-box", true, true, vec![initiator_roster]),
+                make_node(remote_peer, "laptop", false, false, vec![]),
+            ],
+            budgets: vec![],
+            pending_approvals_count: 0,
+        };
+        let report_offline = build_status_report(true, &json!({}), &snap_offline, &json!({}), None);
+        assert_eq!(report_offline.active_agents_total, 2);
+        assert_eq!(report_offline.nodes[0].active_agents, 2);
     }
 }

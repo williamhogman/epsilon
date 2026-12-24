@@ -6733,16 +6733,21 @@ impl AppState {
                 KeyCode::Enter => {
                     let val = std::mem::take(&mut self.iui_focus.input_buffer);
                     self.iui_focus.editing_input = false;
-                    if let Some(handler) = focused.on_submit.or(focused.on_change) {
+                    if let Some(handler) = focused
+                        .on_submit
+                        .as_ref()
+                        .or(focused.on_change.as_ref())
+                        .cloned()
+                    {
                         self.dispatch_ui_intent(UiIntent::IuiDispatchEvent {
                             block_id: focused.block_id,
                             handler_name: handler,
                             arg: Some(Value::String(val)),
                         })
-                    } else if let Some(slot) = focused.state_keys.first() {
+                    } else if let Some(slot) = focused.resolved_state_key().map(str::to_owned) {
                         self.dispatch_ui_intent(UiIntent::IuiSetState {
                             block_id: focused.block_id,
-                            key: slot.clone(),
+                            key: slot,
                             value: Value::String(val),
                         })
                     } else {
@@ -6848,16 +6853,21 @@ impl AppState {
             }
             TuiPrimitiveKind::Toggle | TuiPrimitiveKind::Checkbox => {
                 let next = !control.checked;
-                if let Some(handler) = control.on_change.or(control.on_click) {
+                if let Some(handler) = control
+                    .on_change
+                    .as_ref()
+                    .or(control.on_click.as_ref())
+                    .cloned()
+                {
                     self.dispatch_ui_intent(UiIntent::IuiDispatchEvent {
                         block_id: control.block_id,
                         handler_name: handler,
                         arg: Some(Value::Bool(next)),
                     })
-                } else if let Some(slot) = control.state_keys.first() {
+                } else if let Some(slot) = control.resolved_state_key().map(str::to_owned) {
                     self.dispatch_ui_intent(UiIntent::IuiSetState {
                         block_id: control.block_id,
-                        key: slot.clone(),
+                        key: slot,
                         value: Value::Bool(next),
                     })
                 } else {
@@ -6912,16 +6922,16 @@ impl AppState {
                 let next = (control.slider_value + f64::from(delta) * control.slider_step)
                     .clamp(control.slider_min, control.slider_max);
                 let json_val = json!(next);
-                if let Some(handler) = control.on_change {
+                if let Some(handler) = control.on_change.clone() {
                     self.dispatch_ui_intent(UiIntent::IuiDispatchEvent {
                         block_id: control.block_id,
                         handler_name: handler,
                         arg: Some(json_val),
                     })
-                } else if let Some(slot) = control.state_keys.first() {
+                } else if let Some(slot) = control.resolved_state_key().map(str::to_owned) {
                     self.dispatch_ui_intent(UiIntent::IuiSetState {
                         block_id: control.block_id,
-                        key: slot.clone(),
+                        key: slot,
                         value: json_val,
                     })
                 } else {
@@ -6941,16 +6951,21 @@ impl AppState {
                     control.selected_index - 1
                 };
                 let next_val = Value::String(control.options[next_idx].clone());
-                if let Some(handler) = control.on_change.or(control.on_click) {
+                if let Some(handler) = control
+                    .on_change
+                    .as_ref()
+                    .or(control.on_click.as_ref())
+                    .cloned()
+                {
                     self.dispatch_ui_intent(UiIntent::IuiDispatchEvent {
                         block_id: control.block_id,
                         handler_name: handler,
                         arg: Some(next_val),
                     })
-                } else if let Some(slot) = control.state_keys.first() {
+                } else if let Some(slot) = control.resolved_state_key().map(str::to_owned) {
                     self.dispatch_ui_intent(UiIntent::IuiSetState {
                         block_id: control.block_id,
-                        key: slot.clone(),
+                        key: slot,
                         value: next_val,
                     })
                 } else {
@@ -6962,16 +6977,21 @@ impl AppState {
                 if next == control.checked {
                     return Vec::new();
                 }
-                if let Some(handler) = control.on_change.or(control.on_click) {
+                if let Some(handler) = control
+                    .on_change
+                    .as_ref()
+                    .or(control.on_click.as_ref())
+                    .cloned()
+                {
                     self.dispatch_ui_intent(UiIntent::IuiDispatchEvent {
                         block_id: control.block_id,
                         handler_name: handler,
                         arg: Some(Value::Bool(next)),
                     })
-                } else if let Some(slot) = control.state_keys.first() {
+                } else if let Some(slot) = control.resolved_state_key().map(str::to_owned) {
                     self.dispatch_ui_intent(UiIntent::IuiSetState {
                         block_id: control.block_id,
-                        key: slot.clone(),
+                        key: slot,
                         value: Value::Bool(next),
                     })
                 } else {

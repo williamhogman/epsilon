@@ -4623,3 +4623,166 @@ fn resolved_snooze_refusal_message_is_never_masked_after_reconnect_or_prior_snoo
         Some("Cannot snooze a resolved inbox item.")
     );
 }
+
+#[test]
+fn tui_word_wrapped_transcript_scrolls_to_final_answer_at_80x24() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let words = vec!["w".repeat(41); 42].join(" ");
+    let answer = format!("{words}\nFINAL_ANSWER");
+    let entry = SessionEntry {
+        id: EntryId::from("e-wrap-1"),
+        parent_id: None,
+        ts_ms: 1_000,
+        idempotency_key: None,
+        kind: EntryKind::AssistantTurn {
+            parts: vec![AssistantPart::Text {
+                text: answer,
+                thought_signature: None,
+            }],
+            usage: None,
+            finish_reason: Some("stop".to_owned()),
+        },
+    };
+    let meta = sample_meta("sess-wrap", Some("e-wrap-1"), None);
+    state.apply_session_snapshot(SessionSnapshot {
+        meta,
+        state: SessionState::Idle,
+        entries: vec![entry.clone()],
+        tree_entries: vec![entry],
+        running_tasks: vec![],
+        last_seq: 1,
+        prompt_templates: vec![],
+    });
+
+    // At 80x24 with scroll at bottom (0), FINAL_ANSWER must be visible!
+    assert_eq!(state.transcript_scroll_from_bottom, 0);
+    let bottom_frame = render_to_string(&state, 80, 24);
+    assert!(
+        bottom_frame.contains("FINAL_ANSWER"),
+        "FINAL_ANSWER must be visible when scrolled to bottom at 80x24:\n{bottom_frame}"
+    );
+
+    // Scrolling up moves FINAL_ANSWER out of view and shows earlier wrapped lines without dead space.
+    state.transcript_scroll_from_bottom = 25;
+    let scrolled_up = render_to_string(&state, 80, 24);
+    assert!(
+        !scrolled_up.contains("FINAL_ANSWER"),
+        "FINAL_ANSWER should scroll off after scrolling up 25 lines:\n{scrolled_up}"
+    );
+    assert!(
+        scrolled_up.contains(&"w".repeat(41)),
+        "wrapped answer words must remain visible when scrolled up:\n{scrolled_up}"
+    );
+
+    // Overscrolling far past the top clamps cleanly without leaving an empty blank transcript.
+    state.transcript_scroll_from_bottom = 500;
+    let top_clamped = render_to_string(&state, 80, 24);
+    assert!(
+        top_clamped.contains(&"w".repeat(41)),
+        "clamped top view must still show the beginning of the answer:\n{top_clamped}"
+    );
+
+    // Scrolling back to bottom restores FINAL_ANSWER.
+    state.transcript_scroll_from_bottom = 0;
+    let bottom_again = render_to_string(&state, 80, 24);
+    assert!(
+        bottom_again.contains("FINAL_ANSWER"),
+        "scrolling back to bottom must restore FINAL_ANSWER:\n{bottom_again}"
+    );
+}
+
+#[test]
+fn tui_composer_horizontally_scrolls_long_input_so_tail_and_cursor_stay_visible() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    state.active_session_id = Some(SessionId::from("sess-composer"));
+    let long_input = format!("{}TAIL", "a".repeat(78));
+    for c in long_input.chars() {
+        let actions = state.handle_key(key(KeyCode::Char(c)));
+        assert!(actions.is_empty());
+    }
+    let _ = state.handle_key(key(KeyCode::End));
+
+    let render_with_cursor = |st: &AppState| -> (String, Option<(u16, u16)>) {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render(frame, st))
+            .expect("draw frame");
+        let cursor = terminal.get_cursor_position().ok().map(|p| (p.x, p.y));
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..24 {
+            for x in 0..80 {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        (out, cursor)
+    };
+
+    // At End, TAIL and the fixed "› " gutter must both be visible, with cursor at right edge (col 79).
+    let (end_frame, end_cursor) = render_with_cursor(&state);
+    let composer_line = end_frame
+        .lines()
+        .find(|line| line.starts_with("› "))
+        .expect("composer prompt line with fixed gutter must be rendered");
+    assert!(
+        composer_line.contains("TAIL"),
+        "TAIL suffix must be visible in composer row at End:\n{composer_line}"
+    );
+    let (cx, _cy) = end_cursor.expect("cursor position should be set");
+    assert_eq!(
+        cx, 79,
+        "cursor should sit on the cell immediately after TAIL within 80-col viewport"
+    );
+
+    // At Home, scroll resets to 0 showing the start of the line and cursor at col 2.
+    let _ = state.handle_key(key(KeyCode::Home));
+    let (home_frame, home_cursor) = render_with_cursor(&state);
+    let home_line = home_frame
+        .lines()
+        .find(|line| line.starts_with("› "))
+        .expect("composer prompt line at Home");
+    assert!(
+        home_line.starts_with(&format!("› {}", "a".repeat(78))),
+        "Home must show the beginning of the input:\n{home_line}"
+    );
+    assert!(
+        !home_line.contains("TAIL"),
+        "TAIL should be scrolled past the right edge when cursor is at Home:\n{home_line}"
+    );
+    let (hx, _hy) = home_cursor.expect("cursor position at Home");
+    assert_eq!(hx, 2, "cursor at Home must sit immediately after '› '");
+
+    // Multi-line: short line 0 stays visible when editing a long line 1 at End.
+    let mut multi = AppState::new(ConnectionTarget::Local);
+    for c in "short".chars() {
+        let _ = multi.handle_key(key(KeyCode::Char(c)));
+    }
+    let _ = multi.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    for c in long_input.chars() {
+        let _ = multi.handle_key(key(KeyCode::Char(c)));
+    }
+    let _ = multi.handle_key(key(KeyCode::End));
+    let (multi_frame, _) = render_with_cursor(&multi);
+    assert!(
+        multi_frame.contains("› short"),
+        "short line 0 must remain visible while scrolling line 1:\n{multi_frame}"
+    );
+    assert!(
+        multi_frame.contains("TAIL"),
+        "TAIL on line 1 must be visible at End:\n{multi_frame}"
+    );
+
+    // Pressing End then Enter submits the exact visible+scrolled prompt.
+    let _ = state.handle_key(key(KeyCode::End));
+    let actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        actions,
+        vec![TuiAction::SendPrompt {
+            session_id: Some(SessionId::from("sess-composer")),
+            text: long_input,
+            mode: PromptMode::Normal,
+        }]
+    );
+}

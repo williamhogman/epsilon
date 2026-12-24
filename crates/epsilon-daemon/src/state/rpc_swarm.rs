@@ -615,6 +615,7 @@ impl DaemonState {
                         workspace_mode,
                         model: resolved_model,
                         brief,
+                        start,
                         node: params.node,
                         node_selector: params.node_selector,
                         sync_git_bundle: params.sync_git_bundle.unwrap_or(false),
@@ -837,6 +838,7 @@ impl DaemonState {
                         ephemeral,
                     },
                     cached_content_override,
+                    start,
                 )
                 .await
                 .map_err(map_core_err)?;
@@ -2793,8 +2795,11 @@ impl DaemonState {
             let mut meta = BTreeMap::new();
             let mut guards = Vec::with_capacity(wakes.len());
             for w in &wakes {
-                guards.push(self.begin_session_wakeup(&w.session_id));
                 if let Some(m) = guard.swarm.member(&w.member) {
+                    if m.host_peer.is_some() {
+                        continue;
+                    }
+                    guards.push(self.begin_session_wakeup(&w.session_id));
                     meta.insert(
                         w.member.clone(),
                         (
@@ -2990,22 +2995,34 @@ impl DaemonState {
         member_meta: &BTreeMap<String, (String, String)>,
         mut wakeup_guards: Vec<WakeupGuard>,
     ) -> CoreResult<()> {
-        let board_entry = if let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() {
-            let swarm = swarm_arc.lock().await;
-            swarm
-                .board_entries(message_seq.saturating_sub(1))
-                .into_iter()
-                .find(|e| e.seq == message_seq)
-        } else {
-            None
-        };
+        let (board_entry, remote_proxies) =
+            if let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() {
+                let swarm = swarm_arc.lock().await;
+                let entry = swarm
+                    .board_entries(message_seq.saturating_sub(1))
+                    .into_iter()
+                    .find(|e| e.seq == message_seq);
+                let proxies: BTreeSet<String> = swarm
+                    .roster()
+                    .members
+                    .iter()
+                    .filter(|(_, m)| m.host_peer.is_some())
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                (entry, proxies)
+            } else {
+                (None, BTreeSet::new())
+            };
 
+        let mut first_error: Option<CoreError> = None;
         for delivery in wake_ups {
             let wakeup_guard = wakeup_guards
                 .iter()
                 .position(|g| g.session_id == delivery.session_id)
                 .map(|idx| wakeup_guards.remove(idx));
-            if self.is_session_killed(&delivery.session_id) {
+            if remote_proxies.contains(&delivery.member)
+                || self.is_session_killed(&delivery.session_id)
+            {
                 drop(wakeup_guard);
                 continue;
             }
@@ -3031,13 +3048,28 @@ impl DaemonState {
                 Some(r) => r,
                 None => {
                     if let Some((ws_path, sess_path)) = member_meta.get(&delivery.member) {
-                        self.load_swarm_member_session(
-                            swarm_id,
-                            &delivery.member,
-                            ws_path,
-                            sess_path,
-                        )
-                        .await?
+                        match self
+                            .load_swarm_member_session(
+                                swarm_id,
+                                &delivery.member,
+                                ws_path,
+                                sess_path,
+                            )
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(err) => {
+                                tracing::warn!(
+                                    swarm_id = %swarm_id,
+                                    member = %delivery.member,
+                                    error = %err,
+                                    "failed to load swarm member session for board wake-up; continuing delivery to remaining local recipients"
+                                );
+                                drop(wakeup_guard);
+                                first_error.get_or_insert(err);
+                                continue;
+                            }
+                        }
                     } else {
                         drop(wakeup_guard);
                         continue;
@@ -3056,6 +3088,9 @@ impl DaemonState {
                 delivery.delivery_mode == WakeUpMode::QueueSteer,
                 wakeup_guard,
             );
+        }
+        if let Some(err) = first_error {
+            return Err(err);
         }
         Ok(())
     }

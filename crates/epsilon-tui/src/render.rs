@@ -210,7 +210,8 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         }
     }
 
-    let total_visual_lines = count_wrapped_lines(&lines, area.width);
+    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let total_visual_lines = paragraph.line_count(area.width);
     let viewport = area.height as usize;
     let max_scroll = total_visual_lines.saturating_sub(viewport);
     let clamped_from_bottom = state.transcript_scroll_from_bottom.min(max_scroll);
@@ -218,10 +219,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .saturating_sub(clamped_from_bottom)
         .min(u16::MAX as usize) as u16;
 
-    let paragraph = Paragraph::new(Text::from(lines))
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
-    frame.render_widget(paragraph, area);
+    frame.render_widget(paragraph.scroll((scroll_y, 0)), area);
 }
 
 fn push_transcript_item_lines(
@@ -783,10 +781,21 @@ fn render_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let (cursor_row, cursor_col) = state.composer.cursor_row_col();
     let visible_rows = input_area.height as usize;
     let scroll_row = cursor_row.saturating_sub(visible_rows.saturating_sub(1));
+    let text_viewport_width = (input_area.width as usize).saturating_sub(2);
 
     let raw_lines: Vec<&str> = state.composer.text().split('\n').collect();
+    let active_line = raw_lines.get(cursor_row).copied().unwrap_or("");
+    let cursor_display_col = display_width_of_prefix_chars(active_line, cursor_col);
+    let scroll_col = if text_viewport_width == 0 {
+        0
+    } else {
+        cursor_display_col.saturating_sub(text_viewport_width.saturating_sub(1))
+    };
+
     let mut rendered_lines: Vec<Line<'static>> = Vec::with_capacity(raw_lines.len());
     for (idx, line) in raw_lines.into_iter().enumerate() {
+        let line_scroll_col = if idx == cursor_row { scroll_col } else { 0 };
+        let visible_text = slice_line_from_display_col(line, line_scroll_col, text_viewport_width);
         if idx == 0 {
             rendered_lines.push(Line::from(vec![
                 Span::styled(
@@ -795,12 +804,12 @@ fn render_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                         .fg(prompt_color)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(line.to_owned()),
+                Span::raw(visible_text),
             ]));
         } else {
             rendered_lines.push(Line::from(vec![
                 Span::styled("  ", Style::default().fg(Color::DarkGray)),
-                Span::raw(line.to_owned()),
+                Span::raw(visible_text),
             ]));
         }
     }
@@ -811,10 +820,10 @@ fn render_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if state.active_view == ActiveView::Transcript {
         let rel_row = cursor_row.saturating_sub(scroll_row) as u16;
         let cursor_y = input_area.y.saturating_add(rel_row);
-        let cursor_x = input_area
-            .x
-            .saturating_add(2)
-            .saturating_add(cursor_col as u16);
+        let rel_col = cursor_display_col
+            .saturating_sub(scroll_col)
+            .min(u16::MAX as usize) as u16;
+        let cursor_x = input_area.x.saturating_add(2).saturating_add(rel_col);
         let max_x = input_area.right().saturating_sub(1);
         let max_y = input_area.bottom().saturating_sub(1);
         if input_area.width > 0 && input_area.height > 0 {
@@ -1460,16 +1469,14 @@ fn render_swarm_board(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         }
     };
 
-    let total_visual = count_wrapped_lines(&lines, inner.width);
+    let para = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let total_visual = para.line_count(inner.width);
     let viewport = inner.height as usize;
     let max_scroll = total_visual.saturating_sub(viewport);
     let clamped = state.swarm_overlay.board_scroll_from_bottom.min(max_scroll);
     let scroll_y = max_scroll.saturating_sub(clamped).min(u16::MAX as usize) as u16;
 
-    let para = Paragraph::new(Text::from(lines))
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
-    frame.render_widget(para, inner);
+    frame.render_widget(para.scroll((scroll_y, 0)), inner);
 }
 
 fn render_sessions_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -2250,23 +2257,57 @@ fn build_hairline(width: usize, hint: &str) -> String {
     format!("{}{}{}", "─".repeat(left), hint, "─".repeat(right))
 }
 
-fn count_wrapped_lines(lines: &[Line<'_>], width: u16) -> usize {
-    let w = (width as usize).max(1);
-    lines
-        .iter()
-        .map(|line| {
-            let char_len: usize = line
-                .spans
-                .iter()
-                .map(|span| span.content.chars().count())
-                .sum();
-            if char_len == 0 {
-                1
-            } else {
-                char_len.div_ceil(w)
+fn display_width_of_prefix_chars(line: &str, char_count: usize) -> usize {
+    let byte_end = line
+        .char_indices()
+        .nth(char_count)
+        .map_or(line.len(), |(idx, _)| idx);
+    Span::raw(&line[..byte_end]).width()
+}
+
+fn slice_line_from_display_col(line: &str, scroll_col: usize, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut col = 0usize;
+    let mut out = String::new();
+    let mut out_width = 0usize;
+    let mut started = scroll_col == 0;
+
+    for ch in line.chars() {
+        let mut buf = [0u8; 4];
+        let ch_str: &str = ch.encode_utf8(&mut buf);
+        let ch_w = Span::raw(ch_str).width();
+
+        if !started {
+            if col + ch_w <= scroll_col {
+                col += ch_w;
+                continue;
             }
-        })
-        .sum()
+            started = true;
+            if col < scroll_col {
+                let pad = (col + ch_w) - scroll_col;
+                if pad > max_width {
+                    break;
+                }
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+                out_width += pad;
+                col += ch_w;
+                continue;
+            }
+        }
+
+        if out_width + ch_w > max_width {
+            break;
+        }
+        out.push(ch);
+        out_width += ch_w;
+        col += ch_w;
+    }
+
+    out
 }
 
 pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -2769,17 +2810,13 @@ fn render_artifacts_preview_pane(
         )));
     }
 
-    let total_lines = body_lines.len();
+    let para = Paragraph::new(Text::from(body_lines)).wrap(Wrap { trim: false });
+    let total_lines = para.line_count(body_area.width);
     let viewport = body_area.height as usize;
     let max_scroll = total_lines.saturating_sub(viewport);
     let scroll_y = overlay.scroll_offset.min(max_scroll).min(u16::MAX as usize) as u16;
 
-    frame.render_widget(
-        Paragraph::new(Text::from(body_lines))
-            .wrap(Wrap { trim: false })
-            .scroll((scroll_y, 0)),
-        body_area,
-    );
+    frame.render_widget(para.scroll((scroll_y, 0)), body_area);
 }
 
 fn build_preview_meta_line(item: &TuiArtifactItem, width: usize) -> String {

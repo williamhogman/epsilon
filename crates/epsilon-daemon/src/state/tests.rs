@@ -1493,7 +1493,9 @@ async fn inbound_dispatch_ack_offloaded_does_not_block_iroh_supervisor() {
             target_peer: peer_b.clone(),
             swarm_id: swarm_id.clone(),
             member_name: "worker-remote".to_owned(),
-            kind: OutboundDispatchKind::Spawn,
+            kind: OutboundDispatchKind::Spawn {
+                expected_initial_state: MemberState::Working,
+            },
         },
     );
 
@@ -1513,6 +1515,7 @@ async fn inbound_dispatch_ack_offloaded_does_not_block_iroh_supervisor() {
             status: DispatchAckStatus::Admitted {
                 session_id: Some(SessionId::from("remote-sess-offload")),
                 member_name: "worker-remote".to_owned(),
+                initial_state: Some(MemberState::Working),
             },
             handled_at_ms: state_b.clock.now_ms(),
             signature_hex: String::new(),
@@ -1732,6 +1735,7 @@ async fn late_spawn_dispatch_ack_never_resurrects_killed_proxy_or_overwrites_fin
         DispatchAckStatus::Admitted {
             session_id: Some(SessionId::from("remote-sess-late-admit")),
             member_name: "worker-killed".to_owned(),
+            initial_state: Some(MemberState::Working),
         },
         DispatchAckStatus::Denied {
             reason: "late deny".to_owned(),
@@ -1754,7 +1758,9 @@ async fn late_spawn_dispatch_ack_never_resurrects_killed_proxy_or_overwrites_fin
                 target_peer: peer_b.clone(),
                 swarm_id: swarm_id.clone(),
                 member_name: "worker-killed".to_owned(),
-                kind: OutboundDispatchKind::Spawn,
+                kind: OutboundDispatchKind::Spawn {
+                    expected_initial_state: MemberState::Working,
+                },
             },
         );
         let ack = sign_dispatch_ack(
@@ -1796,6 +1802,7 @@ async fn late_spawn_dispatch_ack_never_resurrects_killed_proxy_or_overwrites_fin
             status: DispatchAckStatus::Admitted {
                 session_id: Some(SessionId::from("remote-sess-first")),
                 member_name: "worker-killed".to_owned(),
+                initial_state: Some(MemberState::Working),
             },
             handled_at_ms: state_b.clock.now_ms(),
             signature_hex: String::new(),

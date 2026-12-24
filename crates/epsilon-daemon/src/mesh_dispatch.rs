@@ -82,7 +82,9 @@ const REMOTE_SSH_COMMAND_TIMEOUT_MS: u64 = 15_000;
 /// Kind of outbound remote dispatch operation tracked for proxy-state reconciliation (`PR-08`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutboundDispatchKind {
-    Spawn,
+    Spawn {
+        expected_initial_state: MemberState,
+    },
     Kill,
     #[allow(dead_code)]
     Cancel,
@@ -326,6 +328,7 @@ pub(crate) struct RemoteSpawnDispatchParams {
     pub(crate) workspace_mode: WorkspaceMode,
     pub(crate) model: Option<ModelConfig>,
     pub(crate) brief: String,
+    pub(crate) start: bool,
     pub(crate) node: Option<String>,
     pub(crate) node_selector: Option<String>,
     pub(crate) sync_git_bundle: bool,
@@ -801,6 +804,68 @@ impl DaemonState {
             }
         }
 
+        // Also include standalone non-Swarm scoped Cards (`CARD-01`) so Questions and Cards posted
+        // via `--scope <id>` appear in the Attention Inbox alongside Swarm-scoped Cards.
+        for sc in self.list_all_non_swarm_scope_ids().await? {
+            let Ok(entries) = self.load_scope_board_entries(&sc).await else {
+                continue;
+            };
+            let (sc_cards, _) = crate::card_rpc::project_scope_cards(&sc, &entries, now_ms);
+            let mut thread_latest_ts: BTreeMap<String, u64> = BTreeMap::new();
+            for entry in &entries {
+                if let Some(ref reply_to) = entry.reply_to {
+                    activity_timestamps
+                        .entry(reply_to.clone())
+                        .and_modify(|ts| *ts = (*ts).max(entry.ts_ms))
+                        .or_insert(entry.ts_ms);
+                }
+                if let Some(tid) = entry.effective_thread_id() {
+                    thread_latest_ts
+                        .entry(tid.to_owned())
+                        .and_modify(|ts| *ts = (*ts).max(entry.ts_ms))
+                        .or_insert(entry.ts_ms);
+                }
+            }
+            for card in &sc_cards {
+                if let Some(ref parent_id) = card.parent_card_id {
+                    activity_timestamps
+                        .entry(parent_id.clone())
+                        .and_modify(|ts| *ts = (*ts).max(card.created_at_ms))
+                        .or_insert(card.created_at_ms);
+                }
+                if let Some(ref tid) = card.thread_id
+                    && let Some(&latest) = thread_latest_ts.get(tid)
+                {
+                    activity_timestamps
+                        .entry(card.card_id.clone())
+                        .and_modify(|ts| *ts = (*ts).max(latest))
+                        .or_insert(latest);
+                }
+            }
+            for card in sc_cards {
+                if !card_targets_user(&card) {
+                    continue;
+                }
+                if card.state == CardLifecycleState::Open
+                    && !matches!(card.kind, CardKind::Approval { .. })
+                {
+                    open_cards.push(card.clone());
+                }
+                if let CardKind::Approval {
+                    ref approval_id,
+                    ref dispatch_id,
+                    ..
+                } = card.kind
+                    && !backed_approval_ids.contains(approval_id)
+                    && !backed_dispatch_ids.contains(dispatch_id)
+                    && !backed_approval_ids.contains(&card.card_id)
+                {
+                    continue;
+                }
+                user_cards.push(card);
+            }
+        }
+
         let open_decisions_count = open_decisions.len();
         let open_alerts_count = open_alerts.len();
 
@@ -1046,11 +1111,31 @@ impl DaemonState {
             .to_owned();
         let wake_on_activity = params.wake_on_activity.unwrap_or(true);
         let updated_at_ms = self.clock().now_ms();
+        let target_node = self
+            .resolve_inbox_target_node(params.peer_id.as_deref(), params.node.as_deref())
+            .await?;
+
+        // Fail closed when triaging a missing local Card / Inbox item (`CARD-05`).
+        if matches!(target_node, InboxTargetNode::Local)
+            && !self
+                .local_inbox_triage_target_exists(&card_id, updated_at_ms)
+                .await?
+        {
+            return Err(RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("card or inbox item '{card_id}' not found"),
+            ));
+        }
+
+        // A past (or `<= now_ms`) deadline does not actively snooze the card (`CARD-05`).
+        let effective_snoozed_until_ms = params
+            .snoozed_until_ms
+            .filter(|&until| until > updated_at_ms);
 
         let op = CardTriageOp {
             card_id,
             actor,
-            snoozed_until_ms: params.snoozed_until_ms,
+            snoozed_until_ms: effective_snoozed_until_ms,
             wake_on_activity,
             updated_at_ms,
         };
@@ -1079,10 +1164,7 @@ impl DaemonState {
 
         let mut remote_forwarded = false;
         let mut remote_forward_error: Option<String> = None;
-        if let Ok(InboxTargetNode::Remote(peer)) = self
-            .resolve_inbox_target_node(params.peer_id.as_deref(), params.node.as_deref())
-            .await
-        {
+        if let InboxTargetNode::Remote(peer) = target_node {
             // Native mesh-first iroh `/epsilon/rpc/1` forwarding (ADR 0024): omit `peer_id`/`node`
             // so the remote daemon executes strictly locally (`SEC-10` anti-hop).
             let mut remote_triage_params = json!({
@@ -1121,9 +1203,12 @@ impl DaemonState {
             }
         }
 
+        let is_snoozed = recorded
+            .snoozed_until_ms
+            .is_some_and(|until| until > updated_at_ms);
         let mut resp = json!({
             "triage": recorded,
-            "snoozed": recorded.snoozed_until_ms.is_some(),
+            "snoozed": is_snoozed,
             "remote_forwarded": remote_forwarded,
         });
         if let Some(err_msg) = remote_forward_error
@@ -1153,11 +1238,20 @@ impl DaemonState {
             ));
         }
 
-        // Accept either raw `card_id` or canonical `card:<swarm_id>:<card_id>` projection ID.
-        let (card_id, inferred_swarm) = parse_card_or_projection_id(&raw_card_id);
-        let swarm_id = params.swarm_id.or(inferred_swarm);
+        // Accept either raw `card_id` or canonical `card:<scope_or_swarm>:<card_id>` projection ID.
+        let (card_id, inferred_scope) = crate::card_rpc::parse_qualified_card_id(&raw_card_id);
+        let explicit_swarm_id = params.swarm_id;
+        let swarm_id = explicit_swarm_id
+            .clone()
+            .or_else(|| inferred_scope.as_ref().map(|sc| SwarmId::from(sc.as_str())));
 
-        let mut selected_choices = params.selected_choices;
+        // Deduplicate `selected_choices` preserving first-seen order (`CARD-06`).
+        let mut selected_choices: Vec<String> = Vec::with_capacity(params.selected_choices.len());
+        for choice in params.selected_choices {
+            if !selected_choices.iter().any(|c| c == &choice) {
+                selected_choices.push(choice);
+            }
+        }
         if let Some(choice) = params
             .selected_choice
             .as_deref()
@@ -1195,16 +1289,21 @@ impl DaemonState {
             .await?
         {
             InboxTargetNode::Local => {
-                let resolved_swarm_id = match swarm_id {
-                    Some(sw) => sw,
-                    None => self.find_local_swarm_for_card(&card_id).await?,
-                };
                 let mut card_params = json!({
-                    "swarm_id": resolved_swarm_id,
                     "card_id": card_id,
                     "from": from,
                     "selected_choices": selected_choices,
                 });
+                if let Some(obj) = card_params.as_object_mut() {
+                    if let Some(ref sw) = explicit_swarm_id {
+                        obj.insert("swarm_id".to_owned(), json!(sw));
+                    } else if let Some(ref sc) = inferred_scope {
+                        obj.insert("scope_id".to_owned(), json!(sc));
+                    } else {
+                        let resolved_scope = self.find_local_scope_for_card(&card_id).await?;
+                        obj.insert("scope_id".to_owned(), json!(resolved_scope));
+                    }
+                }
                 if let Some(obj) = card_params.as_object_mut() {
                     if let Some(act) = action {
                         obj.insert("action".to_owned(), Value::String(act));
@@ -1526,7 +1625,7 @@ impl DaemonState {
                     format!("project '{}' is not registered locally", req.project),
                 ));
             }
-            if let RemoteDispatchOp::SpawnMember { workspace_mode, .. } = &req.op {
+            if let Some(workspace_mode) = req.op.spawn_workspace_mode() {
                 if !matches!(
                     workspace_mode,
                     WorkspaceMode::Worktree | WorkspaceMode::Fork
@@ -2105,7 +2204,7 @@ impl DaemonState {
                         format!("project '{}' is not registered locally", req.project),
                     ));
                 }
-                if let RemoteDispatchOp::SpawnMember { workspace_mode, .. } = &req.op {
+                if let Some(workspace_mode) = req.op.spawn_workspace_mode() {
                     if !matches!(
                         workspace_mode,
                         WorkspaceMode::Worktree | WorkspaceMode::Fork
@@ -2324,22 +2423,32 @@ impl DaemonState {
             if let Some(current_state) = current_state {
                 match (target.kind, &ack.status) {
                     (
-                        OutboundDispatchKind::Spawn,
-                        DispatchAckStatus::Admitted { session_id, .. },
+                        OutboundDispatchKind::Spawn {
+                            expected_initial_state,
+                        },
+                        DispatchAckStatus::Admitted {
+                            session_id,
+                            initial_state,
+                            ..
+                        },
                     ) => {
                         // Never resurrect an already-killed remote proxy member if an offloaded
                         // `Kill -> Killed` ACK acquired `swarm_arc` before an earlier `Spawn` ACK.
                         if current_state != MemberState::Killed {
+                            let resolved_state = initial_state.unwrap_or(expected_initial_state);
                             let _ = swarm
                                 .update_remote_proxy_member(
                                     &target.member_name,
                                     session_id.clone(),
-                                    MemberState::Working,
+                                    resolved_state,
                                 )
                                 .await;
                         }
                     }
-                    (OutboundDispatchKind::Spawn, DispatchAckStatus::PendingApproval { .. }) => {
+                    (
+                        OutboundDispatchKind::Spawn { .. },
+                        DispatchAckStatus::PendingApproval { .. },
+                    ) => {
                         // Do not regress an already-finalized proxy member state if an offloaded
                         // non-final `PendingApproval` ACK finishes after a final ACK.
                         if !matches!(
@@ -2356,7 +2465,7 @@ impl DaemonState {
                         }
                     }
                     (
-                        OutboundDispatchKind::Spawn,
+                        OutboundDispatchKind::Spawn { .. },
                         DispatchAckStatus::Denied { .. } | DispatchAckStatus::Expired { .. },
                     ) => {
                         if current_state != MemberState::Killed {
@@ -2751,7 +2860,18 @@ impl DaemonState {
                 workspace_mode,
                 git_bundle_b64,
                 git_ref,
+            }
+            | RemoteDispatchOp::SpawnMemberNoStart {
+                swarm_id,
+                project,
+                member_name,
+                brief,
+                model,
+                workspace_mode,
+                git_bundle_b64,
+                git_ref,
             } => {
+                let allow_start = matches!(&req.op, RemoteDispatchOp::SpawnMember { .. });
                 if !matches!(
                     workspace_mode,
                     WorkspaceMode::Worktree | WorkspaceMode::Fork
@@ -2828,7 +2948,7 @@ impl DaemonState {
                     "name": member_name,
                     "workspace_mode": workspace_mode,
                     "brief": brief,
-                    "start": !brief.trim().is_empty(),
+                    "start": allow_start && !brief.trim().is_empty(),
                 });
                 if let Some(cfg) = model
                     && let Some(obj) = add_params.as_object_mut()
@@ -2855,9 +2975,11 @@ impl DaemonState {
                             .lock()
                             .await
                             .insert((swarm_id.clone(), member_name.clone()));
+                        let initial_state = spawned_member.as_ref().map(|m| m.state);
                         DispatchAckStatus::Admitted {
                             session_id: spawned_member.map(|m| m.session_id),
                             member_name: member_name.clone(),
+                            initial_state,
                         }
                     }
                     Err(err) => DispatchAckStatus::Denied {
@@ -2964,6 +3086,7 @@ impl DaemonState {
                 DispatchAckStatus::Admitted {
                     session_id: Some(sid),
                     member_name: member_name.clone(),
+                    initial_state: None,
                 }
             }
         }
@@ -3303,23 +3426,42 @@ impl DaemonState {
             ));
         }
         let dispatch_id = self.rng().next_id("disp");
+        let expected_initial_state = if req_params.start && !req_params.brief.trim().is_empty() {
+            MemberState::Working
+        } else {
+            MemberState::Waiting
+        };
+        let op = if req_params.start {
+            RemoteDispatchOp::SpawnMember {
+                swarm_id: req_params.swarm_id.clone(),
+                project: project_slug.clone(),
+                member_name: req_params.member_name.clone(),
+                brief: req_params.brief,
+                model: resolved_model.clone(),
+                workspace_mode: req_params.workspace_mode,
+                git_bundle_b64,
+                git_ref,
+            }
+        } else {
+            RemoteDispatchOp::SpawnMemberNoStart {
+                swarm_id: req_params.swarm_id.clone(),
+                project: project_slug.clone(),
+                member_name: req_params.member_name.clone(),
+                brief: req_params.brief,
+                model: resolved_model.clone(),
+                workspace_mode: req_params.workspace_mode,
+                git_bundle_b64,
+                git_ref,
+            }
+        };
         let signed_req = sign_dispatch_request(
             RemoteDispatchRequest {
                 dispatch_id: dispatch_id.clone(),
                 requester_peer: local_peer_id,
                 target_peer: target_peer.clone(),
                 swarm_id: req_params.swarm_id.clone(),
-                project: project_slug.clone(),
-                op: RemoteDispatchOp::SpawnMember {
-                    swarm_id: req_params.swarm_id.clone(),
-                    project: project_slug,
-                    member_name: req_params.member_name.clone(),
-                    brief: req_params.brief,
-                    model: resolved_model.clone(),
-                    workspace_mode: req_params.workspace_mode,
-                    git_bundle_b64,
-                    git_ref,
-                },
+                project: project_slug,
+                op,
                 issued_at_ms: now_ms,
                 expires_at_ms: now_ms.saturating_add(ttl_ms),
                 payload_sha256_hex: String::new(),
@@ -3357,7 +3499,9 @@ impl DaemonState {
                 target_peer: target_peer.clone(),
                 swarm_id: req_params.swarm_id.clone(),
                 member_name: req_params.member_name.clone(),
-                kind: OutboundDispatchKind::Spawn,
+                kind: OutboundDispatchKind::Spawn {
+                    expected_initial_state,
+                },
             },
         )
         .await;
@@ -3798,39 +3942,71 @@ impl DaemonState {
         Ok(InboxTargetNode::Remote(Box::new(peer)))
     }
 
-    async fn find_local_swarm_for_card(&self, card_id: &str) -> Result<SwarmId, RpcError> {
-        let now_ms = self.clock().now_ms();
+    async fn local_inbox_triage_target_exists(
+        &self,
+        raw_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, RpcError> {
+        let trimmed = raw_id.trim();
+        let (bare_card_id, inferred_scope) = crate::card_rpc::parse_qualified_card_id(trimmed);
+
+        // 1. Check loaded Swarms for matching Cards, legacy Decisions, or SystemAlerts.
         let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
             self.swarms_map().lock().await.values().cloned().collect();
-        let mut matches: Vec<SwarmId> = Vec::new();
         for swarm_arc in swarm_arcs {
             let swarm = swarm_arc.lock().await;
-            if swarm
-                .project_cards(now_ms)
-                .iter()
-                .any(|c| c.card_id == card_id)
-            {
-                matches.push(swarm.roster().swarm_id.clone());
+            let sw_id = swarm.roster().swarm_id.as_str();
+            let scope_matches = inferred_scope
+                .as_ref()
+                .is_none_or(|sc| sc.as_str() == sw_id);
+            if scope_matches && swarm.project_card(&bare_card_id, now_ms).is_some() {
+                return Ok(true);
+            }
+            if inferred_scope.is_none() {
+                for dec in swarm.open_decisions() {
+                    let op_key = dec.op_id.as_deref().unwrap_or("");
+                    let item_key = format!("decision:{sw_id}:{op_key}");
+                    if trimmed == op_key || trimmed == item_key {
+                        return Ok(true);
+                    }
+                }
+                for alert in swarm.open_system_alerts() {
+                    let op_key = alert.op_id.as_deref().unwrap_or("");
+                    let item_key = format!("alert:{sw_id}:{op_key}");
+                    if trimmed == op_key || trimmed == item_key {
+                        return Ok(true);
+                    }
+                }
             }
         }
-        match matches.len() {
-            0 => Err(RpcError::new(
-                error_codes::NOT_FOUND,
-                format!("card '{card_id}' not found in any local swarm"),
-            )),
-            1 => Ok(matches.into_iter().next().expect("single match")),
-            n => Err(RpcError::new(
-                RpcError::INVALID_PARAMS,
-                format!(
-                    "card '{card_id}' matched {n} local swarms ({}); specify 'swarm_id' explicitly",
-                    matches
-                        .iter()
-                        .map(SwarmId::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            )),
+
+        // 2. Check standalone non-Swarm Scopes for matching Cards.
+        for sc in self.list_all_non_swarm_scope_ids().await? {
+            if inferred_scope
+                .as_ref()
+                .is_some_and(|expected| expected.as_str() != sc.as_str())
+            {
+                continue;
+            }
+            if let Ok(entries) = self.load_scope_board_entries(&sc).await {
+                let (cards, _) = crate::card_rpc::project_scope_cards(&sc, &entries, now_ms);
+                if cards.iter().any(|c| c.card_id == bare_card_id) {
+                    return Ok(true);
+                }
+            }
         }
+
+        // 3. Check receiver ApprovalStore for matching Approval records.
+        if inferred_scope.is_none() {
+            let approval_key = trimmed.strip_prefix("approval:").unwrap_or(trimmed);
+            let _guard = self.dispatch_lock().lock().await;
+            let store = self.load_approval_store().await.map_err(map_core_err)?;
+            if store.get(approval_key).is_some() {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
     }
 
     async fn fetch_remote_peer_inbox(
@@ -3984,20 +4160,6 @@ fn card_targets_user(card: &Card) -> bool {
         let norm = t.trim().trim_start_matches('@');
         norm.eq_ignore_ascii_case("user") || norm.eq_ignore_ascii_case("all")
     })
-}
-
-fn parse_card_or_projection_id(raw: &str) -> (String, Option<SwarmId>) {
-    if let Some(rest) = raw.strip_prefix("card:")
-        && let Some((swarm_part, card_part)) = rest.split_once(':')
-        && !swarm_part.trim().is_empty()
-        && !card_part.trim().is_empty()
-    {
-        return (
-            card_part.trim().to_owned(),
-            Some(SwarmId::from(swarm_part.trim())),
-        );
-    }
-    (raw.trim().to_owned(), None)
 }
 
 fn is_unsupported_proxy_method_error(err: &RpcError) -> bool {
@@ -4595,11 +4757,11 @@ pub fn project_open_card_inbox_item(card: &Card) -> InboxItem {
     let summary = card.kind.summary_text().to_owned();
 
     InboxItem {
-        item_id: format!("card:{}:{}", card.swarm_id, card.card_id),
+        item_id: format!("card:{}:{}", card.effective_scope_id(), card.card_id),
         kind: InboxItemKind::Card,
         title,
         summary,
-        swarm_id: Some(card.swarm_id.clone()),
+        swarm_id: (!card.swarm_id.as_str().is_empty()).then(|| card.swarm_id.clone()),
         project: None,
         from: Some(card.from.clone()),
         source_peer: None,

@@ -221,7 +221,7 @@ impl InboundPolicyEngine {
                 ),
             };
         }
-        if let RemoteDispatchOp::SpawnMember { workspace_mode, .. } = &req.op {
+        if let Some(workspace_mode) = req.op.spawn_workspace_mode() {
             if !matches!(
                 workspace_mode,
                 WorkspaceMode::Worktree | WorkspaceMode::Fork
@@ -451,6 +451,13 @@ fn validate_dispatch_request_structure(req: &RemoteDispatchRequest) -> CoreResul
     validate_member_slug(req.op.member_name())?;
     match &req.op {
         RemoteDispatchOp::SpawnMember {
+            project,
+            member_name,
+            git_bundle_b64,
+            git_ref,
+            ..
+        }
+        | RemoteDispatchOp::SpawnMemberNoStart {
             project,
             member_name,
             git_bundle_b64,

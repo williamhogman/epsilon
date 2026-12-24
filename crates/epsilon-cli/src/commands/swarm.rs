@@ -454,38 +454,8 @@ pub(super) async fn run_swarm_command(
             let val = client.call("swarm.kill", params).await?;
             if json_out {
                 print_json(&val)?;
-            } else if let Some(killed_list) = val
-                .get("killed_members")
-                .and_then(|v| serde_json::from_value::<Vec<SwarmMember>>(v.clone()).ok())
-            {
-                for member in killed_list {
-                    println!(
-                        "killed worker {} (session {})",
-                        member.name, member.session_id
-                    );
-                }
-                if let Some(reports) = val.get("salvage_reports").and_then(Value::as_object) {
-                    for (member_name, report) in reports {
-                        if let Some(notes) = report.get("notes").and_then(Value::as_str) {
-                            println!("salvaged {member_name}: {notes}");
-                        }
-                    }
-                }
-            } else if let Some(member) = val
-                .get("member")
-                .and_then(|v| serde_json::from_value::<SwarmMember>(v.clone()).ok())
-            {
-                println!(
-                    "killed worker {} (session {})",
-                    member.name, member.session_id
-                );
-                if let Some(notes) = val
-                    .get("salvage_report")
-                    .and_then(|r| r.get("notes"))
-                    .and_then(Value::as_str)
-                {
-                    println!("salvaged: {notes}");
-                }
+            } else if let Some(rendered) = format_swarm_kill_output(&val) {
+                print!("{rendered}");
             } else {
                 print_json(&val)?;
             }
@@ -1909,6 +1879,93 @@ pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs
     Ok(())
 }
 
+pub(crate) fn format_swarm_kill_output(val: &Value) -> Option<String> {
+    let mut out = String::new();
+    let is_pending = val.get("pending").and_then(Value::as_bool) == Some(true);
+
+    if is_pending {
+        let member = val
+            .get("member")
+            .and_then(|v| serde_json::from_value::<SwarmMember>(v.clone()).ok())?;
+        let dispatch_id = val.get("dispatch_id").and_then(Value::as_str);
+        let target_peer = val.get("target_peer").and_then(Value::as_str);
+        let ack = val.get("ack");
+        let ack_status = ack
+            .and_then(|a| a.get("status"))
+            .and_then(|s| s.get("status").or(Some(s)))
+            .and_then(Value::as_str);
+        let approval_id = ack
+            .and_then(|a| a.get("status"))
+            .and_then(|s| s.get("approval_id"))
+            .and_then(Value::as_str);
+
+        let mut details = vec![format!("session {}", member.session_id)];
+        if let Some(aid) = approval_id {
+            details.push(format!("approval {aid}"));
+        }
+        if let Some(did) = dispatch_id {
+            details.push(format!("dispatch {did}"));
+        }
+        if let Some(peer) = target_peer {
+            details.push(format!("target {peer}"));
+        }
+        if ack_status == Some("pending_approval") {
+            out.push_str(&format!(
+                "kill pending approval for worker {} ({})\n",
+                member.name,
+                details.join(", ")
+            ));
+        } else {
+            out.push_str(&format!(
+                "kill pending remote acknowledgement for worker {} ({})\n",
+                member.name,
+                details.join(", ")
+            ));
+        }
+        return Some(out);
+    }
+
+    if let Some(killed_list) = val
+        .get("killed_members")
+        .and_then(|v| serde_json::from_value::<Vec<SwarmMember>>(v.clone()).ok())
+    {
+        for member in killed_list {
+            out.push_str(&format!(
+                "killed worker {} (session {})\n",
+                member.name, member.session_id
+            ));
+        }
+        if let Some(reports) = val.get("salvage_reports").and_then(Value::as_object) {
+            for (member_name, report) in reports {
+                if let Some(notes) = report.get("notes").and_then(Value::as_str) {
+                    out.push_str(&format!("salvaged {member_name}: {notes}\n"));
+                }
+            }
+        }
+        return Some(out);
+    }
+
+    if let Some(member) = val
+        .get("member")
+        .and_then(|v| serde_json::from_value::<SwarmMember>(v.clone()).ok())
+    {
+        out.push_str(&format!(
+            "killed worker {} (session {})\n",
+            member.name, member.session_id
+        ));
+        if let Some(notes) = val
+            .get("salvage_report")
+            .and_then(|r| r.get("notes"))
+            .and_then(Value::as_str)
+        {
+            out.push_str(&format!("salvaged: {notes}\n"));
+        }
+        return Some(out);
+    }
+
+    None
+}
+
 fn member_state_str(state: epsilon_proto::MemberState) -> &'static str {
     match state {
         epsilon_proto::MemberState::Working => "working",
@@ -2137,5 +2194,96 @@ mod tests {
         assert!(err.to_string().contains("watched swarm member(s) killed"));
 
         daemon.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn mesh_05_format_swarm_kill_output_distinguishes_pending_from_confirmed() {
+        use epsilon_proto::{
+            MemberState, ModelConfig, PeerId, SessionId, SwarmMember, WorkspaceMode,
+        };
+        use serde_json::json;
+
+        let member = SwarmMember {
+            name: "remote-w".to_owned(),
+            session_id: SessionId::from("sess-remote-w"),
+            state: MemberState::Working,
+            model: ModelConfig::new("gemini-4-neon"),
+            workspace_mode: WorkspaceMode::Worktree,
+            workspace_path: "remote://peer-b/epsilon/remote-w".to_owned(),
+            branch: None,
+            spawned_by: Some("coordinator".to_owned()),
+            parent: Some("coordinator".to_owned()),
+            depth: 1,
+            last_board_seq: 0,
+            host_peer: Some(PeerId::from("peer-b")),
+            ephemeral: false,
+            dispatch_epoch: 0,
+            fault_counters: Default::default(),
+            disposition: None,
+        };
+
+        // 1. Pending remote acknowledgement (`ack: null`, `pending: true`).
+        let pending_null = json!({
+            "member": member,
+            "dispatch_id": "disp-kill-1",
+            "target_peer": "peer-b",
+            "ack": null,
+            "pending": true,
+        });
+        let rendered_null = super::format_swarm_kill_output(&pending_null).expect("rendered");
+        assert!(
+            !rendered_null.contains("killed worker"),
+            "pending kill must never claim 'killed worker': {rendered_null}"
+        );
+        assert!(rendered_null.contains("pending"));
+        assert!(rendered_null.contains("remote-w"));
+        assert!(rendered_null.contains("disp-kill-1"));
+
+        // 2. Pending approval (`ack: PendingApproval`, `pending: true`).
+        let pending_approval = json!({
+            "member": member,
+            "dispatch_id": "disp-kill-2",
+            "target_peer": "peer-b",
+            "ack": {
+                "dispatch_id": "disp-kill-2",
+                "status": {
+                    "status": "pending_approval",
+                    "approval_id": "appr-99",
+                    "expires_at_ms": 99999
+                },
+                "responder_peer": "peer-b",
+                "handled_at_ms": 1000,
+                "signature_hex": "aa"
+            },
+            "pending": true,
+        });
+        let rendered_appr = super::format_swarm_kill_output(&pending_approval).expect("rendered");
+        assert!(
+            !rendered_appr.contains("killed worker"),
+            "pending approval kill must never claim 'killed worker': {rendered_appr}"
+        );
+        assert!(rendered_appr.contains("pending approval"));
+        assert!(rendered_appr.contains("appr-99"));
+
+        // 3. Confirmed kill (`pending` absent / false).
+        let mut killed_member = member;
+        killed_member.state = MemberState::Killed;
+        let confirmed = json!({
+            "member": killed_member,
+            "dispatch_id": "disp-kill-3",
+            "target_peer": "peer-b",
+            "ack": {
+                "dispatch_id": "disp-kill-3",
+                "status": {
+                    "status": "killed",
+                    "member_name": "remote-w"
+                },
+                "responder_peer": "peer-b",
+                "handled_at_ms": 2000,
+                "signature_hex": "bb"
+            },
+        });
+        let rendered_confirmed = super::format_swarm_kill_output(&confirmed).expect("rendered");
+        assert!(rendered_confirmed.contains("killed worker remote-w (session sess-remote-w)"));
     }
 }

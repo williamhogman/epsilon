@@ -358,7 +358,9 @@ async fn unified_agent_list_get_and_tree_cover_solo_nested_swarm_remote_peer_and
     assert_eq!(remote.parent.as_deref(), Some("director"));
     assert_eq!(remote.depth, 2);
     assert_eq!(remote.epoch, None);
-    assert_eq!(remote.state, AgentLifecycleState::Stopped);
+    // Remote proxy members run on `host_peer`; local restart must preserve their state rather than
+    // fabricating local `Stopped` / `RuntimeDaemonCrash` (`MESH-02`).
+    assert_eq!(remote.state, AgentLifecycleState::Working);
 
     // 7. Verify `agent.get` by BOTH `agent_id` and `session_id` for every kind.
     for (aid, sid) in [

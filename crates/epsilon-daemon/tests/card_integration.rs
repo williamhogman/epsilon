@@ -2271,3 +2271,207 @@ async fn scheduler_tick_emits_typed_schedule_fired_and_stall_detected_board_even
     drop(client);
     running.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn card_01_03_05_06_non_swarm_inbox_qualified_ids_triage_and_dedup() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    init_git_repo(&repo);
+
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_enable_iroh_inbound_supervisor(false);
+    let socket = cfg.socket_path.clone();
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(&socket).await.expect("connect");
+
+    // 1. CARD-01: Post a Question in standalone non-Swarm Scope `demo` (no Swarm `demo` exists).
+    let posted = client
+        .call(
+            "card.post",
+            json!({
+                "scope_id": "demo",
+                "from": "author",
+                "to": ["@user"],
+                "title": "Decision",
+                "kind": {
+                    "card_kind": "question",
+                    "prompt": "Proceed?",
+                    "choices": [
+                        { "id": "red", "label": "Red" },
+                        { "id": "blue", "label": "Blue" },
+                        { "id": "green", "label": "Green" }
+                    ],
+                    "multi_select": true,
+                    "allow_freeform": true
+                }
+            }),
+        )
+        .await
+        .expect("card.post standalone scope");
+    let card_id = posted["card_id"].as_str().expect("card_id").to_owned();
+    let qualified_id = format!("card:demo:{card_id}");
+
+    // CARD-01: Standalone scoped Question MUST appear in `inbox.list`.
+    let inbox = client
+        .call("inbox.list", json!({ "include_remote": false }))
+        .await
+        .expect("inbox.list");
+    let proj_items = inbox["projection"]["items"]
+        .as_array()
+        .expect("projection items");
+    assert!(
+        proj_items
+            .iter()
+            .any(|item| item["id"] == json!(qualified_id) && item["card_id"] == json!(card_id)),
+        "standalone scoped Question must appear in inbox.list with qualified id '{qualified_id}': {inbox}"
+    );
+
+    // CARD-03: `card.show` accepts qualified `card:demo:<id>` emitted by `inbox.list`.
+    let shown_qual = client
+        .call("card.show", json!({ "card_id": qualified_id }))
+        .await
+        .expect("card.show qualified id");
+    assert_eq!(shown_qual["card"]["card_id"], json!(card_id));
+
+    // CARD-05: Snoozing a missing card ID fails closed with NOT_FOUND.
+    let missing_err = client
+        .call(
+            "inbox.triage",
+            json!({
+                "card_id": "card-does-not-exist",
+                "snoozed_until_ms": clock.now_ms() + 60_000,
+            }),
+        )
+        .await
+        .expect_err("snoozing missing card must error");
+    assert!(
+        missing_err.to_string().contains("not found"),
+        "expected not found error, got: {missing_err}"
+    );
+
+    // CARD-05: Snoozing an existing Question with a past deadline MUST return `snoozed: false`
+    // and leave the Question active in Tier 1 (`questions == 1`, `snoozed == 0`).
+    let past_snooze = client
+        .call(
+            "inbox.triage",
+            json!({
+                "card_id": qualified_id,
+                "snoozed_until_ms": clock.now_ms() - 5_000,
+            }),
+        )
+        .await
+        .expect("past snooze rpc");
+    assert_eq!(past_snooze["snoozed"], json!(false));
+    let inbox_after_past = client
+        .call("inbox.list", json!({ "include_remote": false }))
+        .await
+        .expect("inbox.list after past snooze");
+    assert_eq!(
+        inbox_after_past["projection"]["counts"]["questions"],
+        json!(1)
+    );
+    assert_eq!(
+        inbox_after_past["projection"]["counts"]["snoozed"],
+        json!(0)
+    );
+
+    // CARD-05: Snoozing with a future deadline returns `snoozed: true` and hides it into Snoozed.
+    let future_snooze = client
+        .call(
+            "inbox.triage",
+            json!({
+                "card_id": qualified_id,
+                "snoozed_until_ms": clock.now_ms() + 60_000,
+            }),
+        )
+        .await
+        .expect("future snooze rpc");
+    assert_eq!(future_snooze["snoozed"], json!(true));
+    let inbox_after_future = client
+        .call(
+            "inbox.list",
+            json!({ "include_remote": false, "include_snoozed": true }),
+        )
+        .await
+        .expect("inbox.list after future snooze");
+    assert_eq!(
+        inbox_after_future["projection"]["counts"]["questions"],
+        json!(0)
+    );
+    assert_eq!(
+        inbox_after_future["projection"]["counts"]["snoozed"],
+        json!(1)
+    );
+
+    // CARD-01 + CARD-03 + CARD-06: Respond to standalone Question WITHOUT `swarm_id` using
+    // qualified `card:demo:<id>` AND duplicate multi-select choices `["red", "red", "blue", "red"]`.
+    let resp = client
+        .call(
+            "card.respond",
+            json!({
+                "card_id": qualified_id,
+                "from": "user",
+                "selected_choices": ["red", "red", "blue", "red"],
+                "text": "yes",
+            }),
+        )
+        .await
+        .expect("card.respond standalone with qualified id");
+    assert_eq!(resp["card"]["state"], json!("responded"));
+    assert_eq!(
+        resp["response"]["selected_choices"],
+        json!(["red", "blue"]),
+        "duplicate choices must be deduplicated preserving order in card.respond"
+    );
+
+    let shown_after = client
+        .call("card.show", json!({ "card_id": card_id }))
+        .await
+        .expect("card.show after respond");
+    assert_eq!(
+        shown_after["card"]["responses"][0]["selected_choices"],
+        json!(["red", "blue"]),
+        "duplicate choices must be deduplicated in persisted card.show"
+    );
+
+    // Also verify `inbox.respond` works for a standalone non-Swarm card without `swarm_id`.
+    let posted2 = client
+        .call(
+            "card.post",
+            json!({
+                "scope_id": "demo",
+                "from": "author",
+                "to": ["@user"],
+                "title": "Second Decision",
+                "kind": {
+                    "card_kind": "question",
+                    "prompt": "Ship?",
+                    "choices": [],
+                    "multi_select": false,
+                    "allow_freeform": true
+                }
+            }),
+        )
+        .await
+        .expect("card.post second standalone");
+    let card_id2 = posted2["card_id"].as_str().expect("card_id2").to_owned();
+    let inbox_resp = client
+        .call(
+            "inbox.respond",
+            json!({
+                "card_id": card_id2,
+                "from": "user",
+                "text": "ship it",
+            }),
+        )
+        .await
+        .expect("inbox.respond standalone without swarm_id");
+    assert_eq!(inbox_resp["card"]["state"], json!("responded"));
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}

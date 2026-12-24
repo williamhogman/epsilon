@@ -5614,4 +5614,162 @@ mod tests {
         assert_eq!(streaming_turns[0].text, "Clean attempt 2");
         assert!(streaming_turns[0].thought.is_none());
     }
+
+    #[test]
+    fn viewing_and_dismissing_branches_preserves_transcript_pagination_and_branch_switch_resets() {
+        use epsilon_proto::{EntryKind, PromptMode, SessionEntry, SessionMeta};
+
+        use crate::state::WebUiState;
+        use crate::transport::{ActiveModal, QueueTransport, UiEvent};
+
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // Build a 35-entry linear session where newest 32 (e4..=e35) are loaded initially.
+        let mut all_entries = Vec::with_capacity(35);
+        for i in 1..=35u64 {
+            all_entries.push(SessionEntry {
+                id: EntryId::from(format!("e{i}")),
+                parent_id: if i == 1 {
+                    None
+                } else {
+                    Some(EntryId::from(format!("e{}", i - 1)))
+                },
+                ts_ms: 1_000 + i,
+                kind: EntryKind::UserMessage {
+                    text: format!("msg {i}"),
+                    mode: PromptMode::Normal,
+                },
+                idempotency_key: None,
+            });
+        }
+        let meta = SessionMeta {
+            session_id: SessionId::from("sess-paginated"),
+            project_key: "proj-a".to_owned(),
+            workspace_path: "/tmp/proj-a".to_owned(),
+            title: Some("Paginated".to_owned()),
+            model: ModelConfig::new("gemini-2.5-pro"),
+            created_at_ms: 1_000,
+            head_id: Some(EntryId::from("e35")),
+            swarm_id: None,
+            agent_name: None,
+            is_reflector: false,
+            direnv_mode: None,
+        };
+
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-paginated".to_owned(),
+            },
+            &mut transport,
+        );
+        let open_req = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.open")
+            .expect("initial session.open");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            open_req.id,
+            json!({
+                "session": meta,
+                "meta": meta,
+                "entries": &all_entries[3..],
+                "total_entries": 35,
+                "has_more": true,
+                "next_before_id": "e4",
+                "latest_seq": 35
+            }),
+        )));
+
+        assert!(state.has_older_entries);
+        assert_eq!(state.oldest_entry_id, Some(EntryId::from("e4")));
+        assert_eq!(state.loaded_transcript_entry_count(), 32);
+        assert_eq!(state.transcript.len(), 32);
+
+        // Open Branches modal -> receives full 35-entry session.tree -> dismiss without switching.
+        state.handle_ui_event(
+            UiEvent::OpenModal {
+                modal: ActiveModal::Branches,
+            },
+            &mut transport,
+        );
+        let tree_req = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.tree")
+            .expect("opening Branches requests session.tree");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            tree_req.id,
+            json!({
+                "session_id": "sess-paginated",
+                "head_id": "e35",
+                "entries": &all_entries,
+            }),
+        )));
+        state.handle_ui_event(UiEvent::CloseModal, &mut transport);
+
+        // Pagination MUST remain intact after viewing & dismissing Branches!
+        assert!(
+            state.has_older_entries,
+            "viewing Branches must not clear has_older_entries"
+        );
+        assert_eq!(
+            state.oldest_entry_id,
+            Some(EntryId::from("e4")),
+            "viewing Branches must preserve oldest_entry_id"
+        );
+        assert_eq!(state.tree_entries.len(), 35);
+        assert_eq!(state.loaded_transcript_entry_count(), 32);
+        assert_eq!(state.transcript.len(), 32);
+
+        // Clicking LoadOlderEntries still dispatches session.open with before_entry_id = "e4".
+        state.handle_ui_event(UiEvent::LoadOlderEntries, &mut transport);
+        let older_req = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.open")
+            .expect("LoadOlderEntries must still dispatch session.open after viewing Branches");
+        assert_eq!(older_req.params["before_entry_id"], json!("e4"));
+
+        // Apply older entries (e1..=e3) -> transcript now renders all 35 entries and clears pagination.
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            older_req.id,
+            json!({
+                "entries": &all_entries[..3],
+                "total_entries": 35,
+                "has_more": false,
+            }),
+        )));
+        assert!(!state.has_older_entries);
+        assert_eq!(state.oldest_entry_id, None);
+        assert_eq!(state.loaded_transcript_entry_count(), 35);
+        assert_eq!(state.transcript.len(), 35);
+
+        // Also verify actually switching to another branch on a paginated session resets cleanly.
+        state.has_older_entries = true;
+        state.oldest_entry_id = Some(EntryId::from("e4"));
+        state.handle_ui_event(
+            UiEvent::SwitchBranch {
+                target_id: "e10".to_owned(),
+            },
+            &mut transport,
+        );
+        let switch_req = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.switch_branch")
+            .expect("switch_branch RPC");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            switch_req.id,
+            json!({ "new_head_id": "e10" }),
+        )));
+        state.flush_followups(&mut transport);
+        let reload_reqs = transport.drain_outgoing_requests();
+        assert!(
+            reload_reqs.iter().any(|r| r.method == "session.open"),
+            "switching branch on a paginated session must trigger a fresh session.open"
+        );
+        assert!(!state.has_older_entries);
+        assert_eq!(state.oldest_entry_id, None);
+    }
 }
