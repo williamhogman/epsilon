@@ -50,12 +50,48 @@ pub fn build_rustls_client_config() -> CoreResult<Arc<rustls::ClientConfig>> {
     Ok(Arc::new(config))
 }
 
-/// Connect a WebSocket client to a `ws://` or `wss://` URL using [`Connector::Rustls`].
+/// Connect a WebSocket client to a `wss://` URL using [`Connector::Rustls`] and the hardened
+/// SSRF-checked TCP resolver (`allow_loopback = false`, strictly `wss://` in production).
 pub async fn connect_ws_with_rustls(
     url: &str,
     extra_headers: &[(String, String)],
     ws_config: Option<WebSocketConfig>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TunnelTransportError> {
+    connect_ws_with_rustls_with_policy(url, extra_headers, ws_config, false).await
+}
+
+/// Connect a WebSocket client using [`Connector::Rustls`] and a single SSRF-validated TCP
+/// connection (`epsilon_coord::connect_hardened_ws_tcp`), preventing DNS-rebinding TOCTOU while
+/// preserving the original hostname in `req` for TLS SNI, certificate verification, and `Host`.
+pub async fn connect_ws_with_rustls_with_policy(
+    url: &str,
+    extra_headers: &[(String, String)],
+    ws_config: Option<WebSocketConfig>,
+    allow_loopback: bool,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TunnelTransportError> {
+    connect_ws_with_rustls_with_policy_and_timeout(
+        url,
+        extra_headers,
+        ws_config,
+        allow_loopback,
+        epsilon_coord::DISCOVERY_TIMEOUT,
+    )
+    .await
+}
+
+/// Connect a WebSocket client using [`Connector::Rustls`] with an explicit bounded timeout
+/// (capped `<= DISCOVERY_TIMEOUT` = 5s) covering DNS resolution, TCP connect, AND the TLS/WS
+/// upgrade handshake so a TCP tarpit can never stall the daemon supervisor indefinitely.
+pub async fn connect_ws_with_rustls_with_policy_and_timeout(
+    url: &str,
+    extra_headers: &[(String, String)],
+    ws_config: Option<WebSocketConfig>,
+    allow_loopback: bool,
+    timeout: Duration,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TunnelTransportError> {
+    let effective_timeout = timeout
+        .min(epsilon_coord::DISCOVERY_TIMEOUT)
+        .max(Duration::from_millis(50));
     let tls_cfg =
         build_rustls_client_config().map_err(|e| TunnelTransportError::Io(e.to_string()))?;
     let mut req = url
@@ -70,14 +106,35 @@ pub async fn connect_ws_with_rustls(
         })?;
         req.headers_mut().insert(hname, hval);
     }
-    let (ws, _resp) = tokio_tungstenite::connect_async_tls_with_config(
-        req,
-        ws_config,
-        true,
-        Some(Connector::Rustls(tls_cfg)),
+    let tcp = epsilon_coord::connect_hardened_ws_tcp(
+        url,
+        allow_loopback,
+        allow_loopback,
+        effective_timeout,
+        None,
     )
     .await
-    .map_err(|e| TunnelTransportError::Io(format!("WebSocket connect '{url}' failed: {e}")))?;
+    .map_err(|e| {
+        TunnelTransportError::Io(format!("WebSocket SSRF/TCP connect '{url}' failed: {e}"))
+    })?;
+    let _ = tcp.set_nodelay(true);
+    let (ws, _resp) = tokio::time::timeout(
+        effective_timeout,
+        tokio_tungstenite::client_async_tls_with_config(
+            req,
+            tcp,
+            ws_config,
+            Some(Connector::Rustls(tls_cfg)),
+        ),
+    )
+    .await
+    .map_err(|_| {
+        TunnelTransportError::Io(format!(
+            "WebSocket TLS/HTTP upgrade '{url}' timed out after {}ms",
+            effective_timeout.as_millis()
+        ))
+    })?
+    .map_err(|e| TunnelTransportError::Io(format!("WebSocket handshake '{url}' failed: {e}")))?;
     Ok(ws)
 }
 
@@ -91,6 +148,9 @@ pub struct RelayTunnelConfig {
     pub auth_frame: Option<RelayAuthFrame>,
     /// Optional extra HTTP upgrade headers (e.g. `Authorization: Bearer ...` for native daemons).
     pub extra_headers: Vec<(String, String)>,
+    /// Permit connecting to explicit loopback IP literal `ws://127.0.0.1:<port>` / `[::1]`
+    /// (strictly `false` in production!).
+    pub allow_loopback: bool,
     pub max_concurrent_streams: usize,
     pub per_stream_queue_frames: usize,
     pub max_relay_frame_bytes: usize,
@@ -106,6 +166,7 @@ impl RelayTunnelConfig {
             relay_url: relay_url.into(),
             auth_frame: None,
             extra_headers: Vec::new(),
+            allow_loopback: false,
             max_concurrent_streams: 64,
             per_stream_queue_frames: DEFAULT_RELAY_PER_STREAM_QUEUE_FRAMES,
             max_relay_frame_bytes: DEFAULT_MAX_RELAY_FRAME_BYTES,
@@ -125,13 +186,18 @@ impl RelayTunnelConfig {
         self.extra_headers = headers;
         self
     }
+
+    pub fn with_allow_loopback(mut self, allow: bool) -> Self {
+        self.allow_loopback = allow;
+        self
+    }
 }
 
 /// Handle to a running outbound daemon blind-relay supervisor task.
 pub struct RelayTunnelHandle {
     connected_rx: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl RelayTunnelHandle {
@@ -148,8 +214,13 @@ impl RelayTunnelHandle {
         Self {
             connected_rx,
             shutdown_tx,
-            task,
+            task: Some(task),
         }
+    }
+
+    /// Return `true` iff the outbound daemon blind-relay WSS tunnel is currently connected.
+    pub fn is_connected(&self) -> bool {
+        *self.connected_rx.borrow()
     }
 
     /// Wait until the outbound daemon socket has connected and sent auth (bounded by `timeout`).
@@ -170,9 +241,20 @@ impl RelayTunnelHandle {
     }
 
     /// Shut down the outbound relay tunnel cleanly and await task exit.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
-        let _ = self.task.await;
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for RelayTunnelHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -266,6 +348,52 @@ async fn run_daemon_relay_supervisor(
     connected_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let relay_origin = match crate::mesh_rpc::canonicalize_relay_claim_origin(&config.relay_url) {
+        Ok(origin) => origin,
+        Err(err) => {
+            warn!(
+                url = %config.relay_url,
+                error = %err,
+                "refusing to connect blind-relay tunnel: invalid relay origin (fail-closed)"
+            );
+            let _ = connected_tx.send(false);
+            return;
+        }
+    };
+    // Fail-closed pre-flight validation of explicit `slot_claim_token` and daemon slot path BEFORE
+    // opening any WebSocket so an unbound `RelayOp::Auth` can NEVER be transmitted.
+    let explicit_claim_token = match config
+        .auth_frame
+        .as_ref()
+        .and_then(|a| a.slot_claim_token.as_deref())
+    {
+        Some(tok) if tok.trim().is_empty() => {
+            warn!(
+                url = %config.relay_url,
+                "refusing to connect blind-relay tunnel: empty slot_claim_token (fail-closed)"
+            );
+            let _ = connected_tx.send(false);
+            return;
+        }
+        Some(tok) => Some(tok.to_owned()),
+        None => None,
+    };
+    let parsed_slot_id = if explicit_claim_token.is_none() {
+        match extract_slot_id_from_daemon_relay_url(&config.relay_url) {
+            Some(slot) => Some(slot),
+            None => {
+                warn!(
+                    url = %config.relay_url,
+                    "refusing to connect blind-relay tunnel: URL missing /v1/relay/daemon/<slot>/ws path (fail-closed)"
+                );
+                let _ = connected_tx.send(false);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     let mut backoff_ms = config.reconnect_base_backoff_ms.max(10);
 
     loop {
@@ -281,7 +409,12 @@ async fn run_daemon_relay_supervisor(
         ws_cfg.max_frame_size = Some(max_wire);
 
         let connect_res = tokio::select! {
-            res = connect_ws_with_rustls(&config.relay_url, &config.extra_headers, Some(ws_cfg)) => res,
+            res = connect_ws_with_rustls_with_policy(
+                &config.relay_url,
+                &config.extra_headers,
+                Some(ws_cfg),
+                config.allow_loopback,
+            ) => res,
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break;
@@ -313,16 +446,43 @@ async fn run_daemon_relay_supervisor(
             }
         };
 
-        // Build mandatory first-frame `RelayOp::Auth` carrying the daemon-only HKDF-derived
-        // `slot_claim_token` (proving slot ownership to the blind relay without exposing PeerId or
-        // static pubkey) merged with any configured Private/Open auth fields.
+        // Build mandatory first-frame `RelayOp::Auth` carrying the daemon-only origin-bound
+        // HKDF-derived `slot_claim_token`. NEVER transmit an unbound `RelayOp::Auth` frame!
         let mut effective_auth = config.auth_frame.clone().unwrap_or_default();
-        if effective_auth.slot_claim_token.is_none()
-            && let Some(slot_id) = extract_slot_id_from_daemon_relay_url(&config.relay_url)
-            && let Ok(tunnel_key) = state.load_or_generate_tunnel_x25519_key().await
-        {
-            let claim = crate::mesh_rpc::derive_daemon_relay_claim_token(&tunnel_key, &slot_id);
-            effective_auth.slot_claim_token = Some((*claim).clone());
+        let resolved_claim = match explicit_claim_token.as_ref() {
+            Some(tok) if !tok.trim().is_empty() => Ok(tok.clone()),
+            Some(_) => Err("empty slot_claim_token".to_owned()),
+            None => match parsed_slot_id.as_deref() {
+                None => Err("missing daemon relay slot_id in URL".to_owned()),
+                Some(slot_id) => match state.load_or_generate_tunnel_x25519_key().await {
+                    Err(err) => Err(format!("failed to load tunnel X25519 key: {err:?}")),
+                    Ok(tunnel_key) => crate::mesh_rpc::derive_daemon_relay_claim_token(
+                        &tunnel_key,
+                        slot_id,
+                        &relay_origin,
+                    )
+                    .map(|claim| (*claim).clone())
+                    .map_err(|err| format!("failed to derive origin-bound claim token: {err}")),
+                },
+            },
+        };
+        match resolved_claim {
+            Ok(token) if !token.trim().is_empty() => {
+                effective_auth.slot_claim_token = Some(token);
+            }
+            Ok(_) | Err(_) => {
+                let err_msg = resolved_claim
+                    .err()
+                    .unwrap_or_else(|| "empty claim token".to_owned());
+                warn!(
+                    url = %config.relay_url,
+                    error = %err_msg,
+                    "closing blind-relay WebSocket without sending unbound RelayOp::Auth (fail-closed)"
+                );
+                let _ = ws.close(None).await;
+                let _ = connected_tx.send(false);
+                break;
+            }
         }
         match RelayFrame::auth(&effective_auth).and_then(|f| f.encode(config.max_relay_frame_bytes))
         {
@@ -565,18 +725,32 @@ pub struct RelayClient {
 }
 
 impl RelayClient {
-    /// Connect to `ws://` or `wss://` `/v1/relay/client/ws`, sending optional first-frame `Auth`.
+    /// Connect to `wss://` `/v1/relay/client/ws` (strict production policy: `allow_loopback = false`),
+    /// sending optional first-frame `Auth`.
     pub async fn connect(
         url: &str,
         auth_frame: Option<RelayAuthFrame>,
         extra_headers: &[(String, String)],
+    ) -> Result<Self, TunnelTransportError> {
+        Self::connect_with_policy(url, auth_frame, extra_headers, false).await
+    }
+
+    /// Connect to `/v1/relay/client/ws` with explicit loopback policy (`allow_loopback = true`
+    /// permitted strictly in loopback integration tests).
+    pub async fn connect_with_policy(
+        url: &str,
+        auth_frame: Option<RelayAuthFrame>,
+        extra_headers: &[(String, String)],
+        allow_loopback: bool,
     ) -> Result<Self, TunnelTransportError> {
         let max_payload = DEFAULT_MAX_RELAY_FRAME_BYTES;
         let mut ws_cfg = WebSocketConfig::default();
         ws_cfg.max_message_size = Some(max_payload + RELAY_HEADER_LEN);
         ws_cfg.max_frame_size = Some(max_payload + RELAY_HEADER_LEN);
 
-        let mut ws = connect_ws_with_rustls(url, extra_headers, Some(ws_cfg)).await?;
+        let mut ws =
+            connect_ws_with_rustls_with_policy(url, extra_headers, Some(ws_cfg), allow_loopback)
+                .await?;
         if let Some(auth) = auth_frame {
             let encoded = RelayFrame::auth(&auth)
                 .and_then(|f| f.encode(max_payload))

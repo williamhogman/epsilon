@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use epsilon_crypto::{Clock, Ed25519KeyPair, Zeroizing, decode_base64, encode_base64};
 use epsilon_proto::PeerId;
@@ -19,6 +20,11 @@ use crate::auth::{CoordAuth, build_auth_headers};
 use crate::config::CoordServerInfo;
 use crate::directory::{DirectoryEpochTracker, NodeAnnouncement, blinded_directory_key};
 use crate::error::{CoordError, CoordResult};
+use crate::http_hardening::{
+    COORD_DEFAULT_TIMEOUT, COORD_JSON_MAX_BODY_BYTES, DISCOVERY_MAX_BODY_BYTES, DnsLookupFn,
+    SafeDnsResolver, build_hardened_http_client, connect_hardened_ws_tcp,
+    is_explicit_loopback_literal_url, read_bounded_response_body, validate_http_target_url,
+};
 use crate::mailbox::{
     HeadChainVerifier, MailboxHeadsResponse, MailboxPollResponse, MailboxPushResponse,
     SealedMailboxEnvelope, StoredMailboxEnvelope,
@@ -42,6 +48,9 @@ pub struct CompletedPairing {
 #[derive(Clone)]
 pub struct CoordClient {
     base_url: String,
+    allow_loopback: bool,
+    default_timeout: Duration,
+    dns_override: Option<DnsLookupFn>,
     http: reqwest::Client,
     auth: CoordAuth,
     clock: Arc<dyn Clock>,
@@ -50,12 +59,45 @@ pub struct CoordClient {
 impl CoordClient {
     pub fn new(base_url: impl Into<String>, auth: CoordAuth, clock: Arc<dyn Clock>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
+        let allow_loopback = is_explicit_loopback_literal_url(&base_url);
+        let http = build_hardened_http_client(COORD_DEFAULT_TIMEOUT, allow_loopback, None)
+            .expect("building hardened reqwest client with static defaults must succeed");
         Self {
             base_url,
-            http: reqwest::Client::new(),
+            allow_loopback,
+            default_timeout: COORD_DEFAULT_TIMEOUT,
+            dns_override: None,
+            http,
             auth,
             clock,
         }
+    }
+
+    /// Construct a `CoordClient` with an explicit [`SafeDnsResolver`] and timeout (used by
+    /// offline adversarial DNS-rebinding & timeout tests).
+    pub fn with_transport(
+        base_url: impl Into<String>,
+        auth: CoordAuth,
+        clock: Arc<dyn Clock>,
+        timeout: Duration,
+        dns_resolver: Arc<SafeDnsResolver>,
+    ) -> CoordResult<Self> {
+        let base_url = base_url.into().trim_end_matches('/').to_owned();
+        let allow_loopback = dns_resolver.allow_loopback();
+        let dns_override = dns_resolver.override_lookup();
+        let default_timeout = timeout
+            .min(COORD_DEFAULT_TIMEOUT)
+            .max(Duration::from_millis(50));
+        let http = build_hardened_http_client(default_timeout, allow_loopback, Some(dns_resolver))?;
+        Ok(Self {
+            base_url,
+            allow_loopback,
+            default_timeout,
+            dns_override,
+            http,
+            auth,
+            clock,
+        })
     }
 
     pub fn base_url(&self) -> &str {
@@ -69,16 +111,30 @@ impl CoordClient {
         query: Option<&str>,
         body_bytes: Vec<u8>,
     ) -> CoordResult<(StatusCode, Vec<u8>)> {
-        let now_ms = self.clock.now_ms();
-        let auth_headers =
-            build_auth_headers(&self.auth, method.as_str(), path, &body_bytes, now_ms)?;
+        self.send_json_request_with_timeout(method, path, query, body_bytes, COORD_DEFAULT_TIMEOUT)
+            .await
+    }
+
+    async fn send_json_request_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        body_bytes: Vec<u8>,
+        timeout: Duration,
+    ) -> CoordResult<(StatusCode, Vec<u8>)> {
         let url = match query {
             Some(q) if !q.is_empty() => format!("{}{path}?{q}", self.base_url),
             _ => format!("{}{path}", self.base_url),
         };
+        validate_http_target_url(&url, true, self.allow_loopback)?;
+
+        let now_ms = self.clock.now_ms();
+        let auth_headers =
+            build_auth_headers(&self.auth, method.as_str(), path, &body_bytes, now_ms)?;
         let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
             .map_err(|e| CoordError::Transport(e.to_string()))?;
-        let mut builder = self.http.request(reqwest_method, &url);
+        let mut builder = self.http.request(reqwest_method, &url).timeout(timeout);
         if !body_bytes.is_empty() {
             builder = builder
                 .header("content-type", "application/json")
@@ -92,11 +148,13 @@ impl CoordClient {
             .await
             .map_err(|e| CoordError::Transport(e.to_string()))?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CoordError::Transport(e.to_string()))?
-            .to_vec();
+        if status.is_redirection() {
+            return Err(CoordError::Transport(format!(
+                "HTTP redirect ({status}) from '{}' rejected without following (fail-closed)",
+                self.base_url
+            )));
+        }
+        let bytes = read_bounded_response_body(resp, COORD_JSON_MAX_BODY_BYTES).await?;
         Ok((status, bytes))
     }
 
@@ -131,17 +189,21 @@ impl CoordClient {
     /// Fetch `/v1/info` capability advertisement (relay URLs, hosting mode, PoW settings).
     pub async fn info(&self) -> CoordResult<CoordServerInfo> {
         let url = format!("{}/v1/info", self.base_url);
+        validate_http_target_url(&url, true, self.allow_loopback)?;
         let resp = self
             .http
             .get(&url)
+            .timeout(COORD_DEFAULT_TIMEOUT)
             .send()
             .await
             .map_err(|e| CoordError::Transport(e.to_string()))?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CoordError::Transport(e.to_string()))?;
+        if status.is_redirection() {
+            return Err(CoordError::Transport(format!(
+                "HTTP redirect ({status}) from '{url}' rejected without following (fail-closed)"
+            )));
+        }
+        let bytes = read_bounded_response_body(resp, DISCOVERY_MAX_BODY_BYTES).await?;
         if !status.is_success() {
             return Err(Self::map_http_error(status, &bytes));
         }
@@ -286,8 +348,16 @@ impl CoordClient {
             params.push(format!("expect={exp}"));
         }
         let query = (!params.is_empty()).then(|| params.join("&"));
+        let timeout =
+            Duration::from_millis(wait_ms.min(120_000)).saturating_add(COORD_DEFAULT_TIMEOUT);
         let (status, bytes) = self
-            .send_json_request(Method::GET, &path, query.as_deref(), Vec::new())
+            .send_json_request_with_timeout(
+                Method::GET,
+                &path,
+                query.as_deref(),
+                Vec::new(),
+                timeout,
+            )
             .await?;
         if !status.is_success() {
             return Err(Self::map_http_error(status, &bytes));
@@ -495,8 +565,10 @@ impl CoordClient {
     ) -> CoordResult<MailboxPollResponse> {
         let path = format!("/v1/mailbox/{mailbox_id}/poll");
         let query = format!("after_seq={after_seq}&wait_ms={wait_ms}");
+        let timeout =
+            Duration::from_millis(wait_ms.min(120_000)).saturating_add(COORD_DEFAULT_TIMEOUT);
         let (status, bytes) = self
-            .send_json_request(Method::GET, &path, Some(&query), Vec::new())
+            .send_json_request_with_timeout(Method::GET, &path, Some(&query), Vec::new(), timeout)
             .await?;
         if !status.is_success() {
             return Err(Self::map_http_error(status, &bytes));
@@ -526,6 +598,7 @@ impl CoordClient {
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
     > {
+        validate_http_target_url(&self.base_url, true, self.allow_loopback)?;
         let ws_base = if let Some(rest) = self.base_url.strip_prefix("https://") {
             format!("wss://{rest}")
         } else if let Some(rest) = self.base_url.strip_prefix("http://") {
@@ -538,6 +611,7 @@ impl CoordClient {
         let path = format!("/v1/mailbox/{mailbox_id}/ws");
         let full_url = format!("{ws_base}{path}?after_seq={after_seq}");
         let mut req = full_url
+            .as_str()
             .into_client_request()
             .map_err(|e| CoordError::Transport(e.to_string()))?;
         let auth_headers = build_auth_headers(&self.auth, "GET", &path, &[], self.clock.now_ms())?;
@@ -548,9 +622,33 @@ impl CoordClient {
                 HeaderValue::from_str(&v).map_err(|e| CoordError::Transport(e.to_string()))?;
             req.headers_mut().insert(name, val);
         }
-        let (ws, _) = tokio_tungstenite::connect_async(req)
-            .await
-            .map_err(|e| CoordError::Transport(e.to_string()))?;
+        let tcp = connect_hardened_ws_tcp(
+            &full_url,
+            self.allow_loopback,
+            self.allow_loopback,
+            self.default_timeout,
+            self.dns_override.as_ref(),
+        )
+        .await?;
+        let _ = tcp.set_nodelay(true);
+        let tls_cfg = crate::http_hardening::build_ws_rustls_config()?;
+        let (ws, _) = tokio::time::timeout(
+            self.default_timeout,
+            tokio_tungstenite::client_async_tls_with_config(
+                req,
+                tcp,
+                None,
+                Some(tokio_tungstenite::Connector::Rustls(tls_cfg)),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            CoordError::Transport(format!(
+                "WebSocket TLS/HTTP upgrade for '{full_url}' timed out after {}ms",
+                self.default_timeout.as_millis()
+            ))
+        })?
+        .map_err(|e| CoordError::Transport(e.to_string()))?;
         Ok(ws)
     }
 

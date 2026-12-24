@@ -174,6 +174,7 @@ async fn end_to_end_private_blind_relay_noise_ik_tunnel_executes_real_rpcs_and_r
     let mut tunnel_handle = RelayTunnelHandle::spawn(
         Arc::clone(&state),
         RelayTunnelConfig::new(daemon_ws_url)
+            .with_allow_loopback(true)
             .with_auth_frame(RelayAuthFrame::with_token(relay_token)),
     );
     assert!(
@@ -183,10 +184,11 @@ async fn end_to_end_private_blind_relay_noise_ik_tunnel_executes_real_rpcs_and_r
 
     // 4. Connect `RelayClient` -> `NoiseIkClient` over blind relay and execute real RPCs!
     let client_ws_url = coord.ws_url("/v1/relay/client/ws");
-    let relay_client = RelayClient::connect(
+    let relay_client = RelayClient::connect_with_policy(
         &client_ws_url,
         Some(RelayAuthFrame::with_token(relay_token)),
         &[],
+        true,
     )
     .await
     .expect("relay client connect");
@@ -397,6 +399,7 @@ async fn stalled_relay_client_withholding_credit_still_terminates_immediately_on
 
     let mut tunnel_cfg =
         RelayTunnelConfig::new(coord.ws_url(&format!("/v1/relay/daemon/{slot_id}/ws")))
+            .with_allow_loopback(true)
             .with_auth_frame(RelayAuthFrame::with_token(relay_token));
     tunnel_cfg.initial_stream_credits = 2;
     tunnel_cfg.max_stream_credits = 4;
@@ -577,10 +580,11 @@ async fn stalled_relay_client_withholding_credit_still_terminates_immediately_on
     assert_eq!(coord.active_relay_streams(), 0);
 
     // Verify a healthy `RelayClient` can still connect and run `daemon.ping` cleanly afterwards!
-    let relay_client = RelayClient::connect(
+    let relay_client = RelayClient::connect_with_policy(
         &coord.ws_url("/v1/relay/client/ws"),
         Some(RelayAuthFrame::with_token(relay_token)),
         &[],
+        true,
     )
     .await
     .unwrap();

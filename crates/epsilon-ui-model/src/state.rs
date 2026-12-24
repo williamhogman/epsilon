@@ -14,12 +14,12 @@ use epsilon_proto::{
     FileAnchor, FileReadParams, FileReadResponse, FileRef, FileRootRef, GatewayNodeSnapshot,
     InboundPolicyConfig, InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier,
     InboxTierCounts, LiveFileSnapshotHint, LiveFileStatus, MESH_COS_SCOPE_ID, MemberState,
-    MeshGatewaySnapshot, ModelConfig, NodeHealthState, NodeTrustTier, PeerId, PeerRecord,
-    ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest, RpcResponse, ScopeId,
-    ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, Sha256Digest, SignedNodeCert,
-    StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
-    TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, TransportPath, UserAgentPlacement,
-    UserAgentRecord, ViewImageArgs, WorkspaceMode, parse_epsilon_uri,
+    MeshGatewaySnapshot, MeshRelaySummary, ModelConfig, NodeHealthState, NodeTrustTier, PeerId,
+    PeerRecord, ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest, RpcResponse,
+    ScopeId, ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, Sha256Digest,
+    SignedNodeCert, StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId,
+    TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, TransportPath,
+    UserAgentPlacement, UserAgentRecord, ViewImageArgs, WorkspaceMode, parse_epsilon_uri,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1647,6 +1647,7 @@ pub struct WebUiState {
     pub local_peer_id: Option<PeerId>,
     pub local_node_label: Option<String>,
     pub mesh_nodes: Vec<GatewayNodeSnapshot>,
+    pub mesh_relay: Option<MeshRelaySummary>,
     pub(crate) local_project_slugs: BTreeSet<ProjectSlug>,
     pub(crate) remote_project_slugs: BTreeSet<ProjectSlug>,
     pub mesh_peers: Vec<PeerRecord>,
@@ -1868,6 +1869,7 @@ impl WebUiState {
             local_peer_id: None,
             local_node_label: None,
             mesh_nodes: Vec::new(),
+            mesh_relay: None,
             local_project_slugs: BTreeSet::new(),
             remote_project_slugs: BTreeSet::new(),
             mesh_peers: Vec::new(),
@@ -9811,6 +9813,7 @@ impl WebUiState {
         };
         self.local_peer_id = Some(snap.local_peer_id.clone());
         self.cross_node_budgets = snap.budgets;
+        self.mesh_relay = snap.relay;
         self.recompute_inbox_pending_count();
         if self.inbox_approvals.is_empty() && snap.pending_approvals_count > 0 {
             self.inbox_pending_count += snap.pending_approvals_count;

@@ -192,6 +192,10 @@ struct MeshPairStartParams {
     #[serde(default)]
     relay_url: Option<String>,
     #[serde(default)]
+    failover_relay_url: Option<String>,
+    #[serde(default)]
+    pwa_url: Option<String>,
+    #[serde(default)]
     include_qr_svg: bool,
     #[serde(default)]
     include_qr_utf8: bool,
@@ -424,10 +428,22 @@ impl DaemonState {
             ProjectSlug::parse(slug.as_str())
                 .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e))?;
         }
+        let allow_loopback_http = self.allow_loopback_relay_http();
         if let Some(ref relay) = params.relay_url {
             validate_http_relay_url(relay)
                 .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e.to_string()))?;
         }
+        if let Some(ref failover) = params.failover_relay_url {
+            validate_http_relay_url(failover)
+                .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e.to_string()))?;
+        }
+        let validated_pwa_override = match params.pwa_url.as_deref() {
+            Some(raw) => Some(
+                epsilon_coord::validate_discovered_coord_origin(raw, allow_loopback_http)
+                    .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e.to_string()))?,
+            ),
+            None => None,
+        };
         let cert_ttl_ms = params.cert_ttl_ms.unwrap_or(match trust_tier {
             NodeTrustTier::EphemeralVm => DEFAULT_PAIR_V3_EPHEMERAL_CERT_TTL_MS,
             NodeTrustTier::OwnerDevice | NodeTrustTier::DevServer => DEFAULT_PAIR_V3_CERT_TTL_MS,
@@ -525,13 +541,36 @@ impl DaemonState {
                             )
                             .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e))?
                     };
+                    let infra_cfg = self.load_mesh_infra_config_async().await.ok().flatten();
+                    let effective_relay_url = params
+                        .relay_url
+                        .clone()
+                        .or_else(|| infra_cfg.as_ref().and_then(|c| c.coords.first().cloned()));
+                    let effective_failover_relay_url = params
+                        .failover_relay_url
+                        .clone()
+                        .or_else(|| infra_cfg.as_ref().and_then(|c| c.coords.get(1).cloned()));
+                    let effective_pwa_url = validated_pwa_override
+                        .or_else(|| infra_cfg.as_ref().and_then(|c| c.pwa_url.clone()));
+                    let mut effective_coords: Vec<String> = Vec::new();
+                    if let Some(ref primary) = effective_relay_url {
+                        effective_coords.push(primary.clone());
+                    }
+                    if let Some(ref failover) = effective_failover_relay_url
+                        && !effective_coords.contains(failover)
+                    {
+                        effective_coords.push(failover.clone());
+                    }
+
                     let invite_uri = crate::web_pairing::format_web_pairing_uri(
                         &slot_id,
                         pin.as_str(),
                         &tunnel_x25519_pubkey_hex,
                         &relay_slot_id,
                         loopback_ws_port,
-                        params.relay_url.as_deref(),
+                        effective_relay_url.as_deref(),
+                        effective_failover_relay_url.as_deref(),
+                        effective_pwa_url.as_deref(),
                     );
                     return Ok(json!({
                         "session_id": slot_id,
@@ -548,7 +587,10 @@ impl DaemonState {
                         "ttl_ms": ttl_ms,
                         "host_peer_id": host_peer_id,
                         "trust_tier": trust_tier,
-                        "relay_url": params.relay_url,
+                        "relay_url": effective_relay_url,
+                        "failover_relay_url": effective_failover_relay_url,
+                        "pwa_url": effective_pwa_url,
+                        "coords": effective_coords,
                         "state": status.state,
                     }));
                 }

@@ -664,6 +664,10 @@ pub enum DaemonRpcMethod {
     MeshPairCancel,
     #[serde(rename = "mesh.pair.join")]
     MeshPairJoin,
+    #[serde(rename = "mesh.relay.set")]
+    MeshRelaySet,
+    #[serde(rename = "mesh.relay.clear")]
+    MeshRelayClear,
     #[serde(rename = "mesh.invite")]
     MeshInvite,
     #[serde(rename = "mesh.revoke")]
@@ -1018,6 +1022,8 @@ pub enum DaemonRpcMethod {
     ScheduleList,
     #[serde(rename = "mesh.status")]
     MeshStatus,
+    #[serde(rename = "mesh.relay.get")]
+    MeshRelayGet,
     #[serde(rename = "mesh.list")]
     MeshList,
     #[serde(rename = "mesh.bus.id")]
@@ -1046,6 +1052,8 @@ impl DaemonRpcMethod {
         Self::MeshPairConfirm,
         Self::MeshPairCancel,
         Self::MeshPairJoin,
+        Self::MeshRelaySet,
+        Self::MeshRelayClear,
         Self::MeshInvite,
         Self::MeshRevoke,
         Self::MeshCaExport,
@@ -1223,6 +1231,7 @@ impl DaemonRpcMethod {
         Self::TaskList,
         Self::ScheduleList,
         Self::MeshStatus,
+        Self::MeshRelayGet,
         Self::MeshList,
         Self::MeshBusId,
         Self::MeshNodeSummary,
@@ -1244,6 +1253,8 @@ impl DaemonRpcMethod {
             Self::MeshPairConfirm => "mesh.pair.confirm",
             Self::MeshPairCancel => "mesh.pair.cancel",
             Self::MeshPairJoin => "mesh.pair.join",
+            Self::MeshRelaySet => "mesh.relay.set",
+            Self::MeshRelayClear => "mesh.relay.clear",
             Self::MeshInvite => "mesh.invite",
             Self::MeshRevoke => "mesh.revoke",
             Self::MeshCaExport => "mesh.ca.export",
@@ -1421,6 +1432,7 @@ impl DaemonRpcMethod {
             Self::TaskList => "task.list",
             Self::ScheduleList => "schedule.list",
             Self::MeshStatus => "mesh.status",
+            Self::MeshRelayGet => "mesh.relay.get",
             Self::MeshList => "mesh.list",
             Self::MeshBusId => "mesh.bus.id",
             Self::MeshNodeSummary => "mesh.node.summary",
@@ -1443,6 +1455,8 @@ impl DaemonRpcMethod {
             "mesh.pair.confirm" => Some(Self::MeshPairConfirm),
             "mesh.pair.cancel" => Some(Self::MeshPairCancel),
             "mesh.pair.join" => Some(Self::MeshPairJoin),
+            "mesh.relay.set" => Some(Self::MeshRelaySet),
+            "mesh.relay.clear" => Some(Self::MeshRelayClear),
             "mesh.invite" => Some(Self::MeshInvite),
             "mesh.revoke" => Some(Self::MeshRevoke),
             "mesh.ca.export" => Some(Self::MeshCaExport),
@@ -1620,6 +1634,7 @@ impl DaemonRpcMethod {
             "task.list" => Some(Self::TaskList),
             "schedule.list" => Some(Self::ScheduleList),
             "mesh.status" => Some(Self::MeshStatus),
+            "mesh.relay.get" => Some(Self::MeshRelayGet),
             "mesh.list" => Some(Self::MeshList),
             "mesh.bus.id" => Some(Self::MeshBusId),
             "mesh.node.summary" => Some(Self::MeshNodeSummary),
@@ -1642,6 +1657,8 @@ impl DaemonRpcMethod {
             | Self::MeshPairConfirm
             | Self::MeshPairCancel
             | Self::MeshPairJoin
+            | Self::MeshRelaySet
+            | Self::MeshRelayClear
             | Self::MeshInvite
             | Self::MeshRevoke
             | Self::MeshCaExport
@@ -1819,6 +1836,7 @@ impl DaemonRpcMethod {
             | Self::TaskList
             | Self::ScheduleList
             | Self::MeshStatus
+            | Self::MeshRelayGet
             | Self::MeshList
             | Self::MeshBusId
             | Self::MeshNodeSummary
@@ -2100,6 +2118,27 @@ pub struct GatewayNodeSnapshot {
     pub last_error: Option<String>,
 }
 
+/// Live blind-relay WSS tunnel status entry for one configured coordinator (`ADR 0027`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayTunnelStatusSummary {
+    pub coord: String,
+    pub connected: bool,
+}
+
+/// Active coordinator / blind-relay infrastructure summary surfaced on `mesh.status`,
+/// `mesh.gateway.snapshot`, `epsilon status`, and WebUI `Nodes & Devices` (`ADR 0027`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshRelaySummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwa_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_tunnels: Vec<RelayTunnelStatusSummary>,
+}
+
 /// Aggregated Mesh Gateway snapshot returned by `mesh.gateway.snapshot` (`[D71]`, ADR 0019).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeshGatewaySnapshot {
@@ -2110,6 +2149,8 @@ pub struct MeshGatewaySnapshot {
     pub budgets: Vec<CrossNodeBudgetSummary>,
     #[serde(default)]
     pub pending_approvals_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<MeshRelaySummary>,
 }
 
 fn write_len_prefixed_str(buf: &mut Vec<u8>, s: &str) {
@@ -2353,7 +2394,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 187);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 190);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -2381,11 +2422,11 @@ mod tests {
             }
         }
 
-        assert_eq!(counts[&RpcAccessClass::LocalOnly], 33);
+        assert_eq!(counts[&RpcAccessClass::LocalOnly], 35);
         assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 62);
         assert_eq!(counts[&RpcAccessClass::ProjectMutate], 44);
         assert_eq!(counts[&RpcAccessClass::ScopedRead], 34);
-        assert_eq!(counts[&RpcAccessClass::NodeRead], 13);
+        assert_eq!(counts[&RpcAccessClass::NodeRead], 14);
         assert_eq!(counts[&RpcAccessClass::EventStream], 1);
 
         // SEC-11: Every `cos.*` RPC MUST be strictly `OwnerAdmin` and NEVER in `ReadOnlyProxyMethod`.

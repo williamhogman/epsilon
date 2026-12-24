@@ -1141,6 +1141,7 @@ fn ffi_sidebar_project_first_and_org_tree_intents_roundtrip_deterministically() 
         }],
         budgets: vec![],
         pending_approvals_count: 0,
+        relay: None,
     };
 
     let _ = apply_wire(

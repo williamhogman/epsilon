@@ -10,6 +10,9 @@ use epsilon_proto::PeerId;
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
+use crate::discovery::{
+    MAX_DISCOVERED_COORDS, validate_bare_domain, validate_discovered_coord_origin,
+};
 use crate::error::{CoordError, CoordResult};
 use crate::ui_static::{RELAY_CLIENT_WS_PATH, UiServeConfig};
 
@@ -371,6 +374,11 @@ pub struct CoordServerConfig {
     pub max_connections: usize,
     /// Optional static PWA WebUI hosting configuration (`--serve-ui <DIR>`).
     pub ui_serve: UiServeConfig,
+    /// Optional public DNS hostname for static `GET /.well-known/epsilon.json` (`--public-domain`).
+    pub public_domain: Option<String>,
+    /// Optional explicit coordinator `https://` origins served by `GET /.well-known/epsilon.json`
+    /// (`--well-known-coord`, max 2). Overrides `public_domain` when non-empty.
+    pub well_known_coords: Vec<String>,
 }
 
 impl Default for CoordServerConfig {
@@ -388,11 +396,41 @@ impl Default for CoordServerConfig {
             trust_forwarded_for: false,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             ui_serve: UiServeConfig::default(),
+            public_domain: None,
+            well_known_coords: Vec::new(),
         }
     }
 }
 
 impl CoordServerConfig {
+    /// Resolve and validate effective coordinator origins for `GET /.well-known/epsilon.json`.
+    ///
+    /// Returns an empty `Vec` when neither `well_known_coords` nor `public_domain` is configured
+    /// (in which case `GET /.well-known/epsilon.json` serves `404 Not Found`).
+    pub fn effective_well_known_coords(&self) -> CoordResult<Vec<String>> {
+        if !self.well_known_coords.is_empty() {
+            if self.well_known_coords.len() > MAX_DISCOVERED_COORDS {
+                return Err(CoordError::InvalidInput(format!(
+                    "well_known_coords has {} entries (maximum allowed is {MAX_DISCOVERED_COORDS})",
+                    self.well_known_coords.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(self.well_known_coords.len());
+            for raw in &self.well_known_coords {
+                let canonical = validate_discovered_coord_origin(raw, false)?;
+                if !out.contains(&canonical) {
+                    out.push(canonical);
+                }
+            }
+            return Ok(out);
+        }
+        if let Some(ref domain) = self.public_domain {
+            let normalized = validate_bare_domain(domain)?;
+            return Ok(vec![format!("https://{normalized}")]);
+        }
+        Ok(Vec::new())
+    }
+
     /// Validate server configuration fail-closed before binding.
     pub fn validate(&self) -> CoordResult<()> {
         if self.max_connections == 0 {
@@ -405,6 +443,10 @@ impl CoordServerConfig {
                 "max_total_bytes must be >= 1".to_owned(),
             ));
         }
+        if let Some(ref domain) = self.public_domain {
+            validate_bare_domain(domain)?;
+        }
+        self.effective_well_known_coords()?;
         self.pairing_limits.validate()?;
         self.relay_limits.validate()?;
         self.ui_serve.validate()?;

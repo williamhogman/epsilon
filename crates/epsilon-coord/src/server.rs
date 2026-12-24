@@ -32,6 +32,7 @@ use crate::config::{
     COORD_PROTOCOL_VERSION, CoordServerConfig, CoordServerInfo, HostingMode, extract_client_ip,
 };
 use crate::directory::{DirectoryStore, NodeAnnouncement};
+use crate::discovery::{WELL_KNOWN_EPSILON_PATH, WELL_KNOWN_EPSILON_VERSION, WellKnownEpsilonDoc};
 use crate::error::{CoordError, CoordResult};
 use crate::mailbox::{MailboxStore, SealedMailboxEnvelope, StoredMailboxEnvelope};
 use crate::pairing::{
@@ -54,6 +55,7 @@ struct SharedState {
     mailbox: Mutex<MailboxStore>,
     relay_hub: Arc<RelayHub>,
     ui_bundle: Option<Arc<UiStaticBundle>>,
+    well_known_json: Option<Bytes>,
     shutdown_tx: broadcast::Sender<()>,
 }
 
@@ -69,6 +71,18 @@ impl CoordServerHandle {
     /// Bind and start an `epsilon-coord` server on `config.bind_addr`.
     pub async fn bind(config: CoordServerConfig, clock: Arc<dyn Clock>) -> CoordResult<Self> {
         config.validate()?;
+        let well_known_coords = config.effective_well_known_coords()?;
+        let well_known_json = if well_known_coords.is_empty() {
+            None
+        } else {
+            let doc = WellKnownEpsilonDoc {
+                v: WELL_KNOWN_EPSILON_VERSION,
+                coords: well_known_coords,
+            };
+            let encoded =
+                serde_json::to_vec(&doc).map_err(|e| CoordError::Serialization(e.to_string()))?;
+            Some(Bytes::from(encoded))
+        };
         let ui_bundle = match config.ui_serve.dir.as_deref() {
             Some(dir) => Some(Arc::new(UiStaticBundle::load_from_dir(
                 dir,
@@ -95,6 +109,7 @@ impl CoordServerHandle {
             mailbox: Mutex::new(mailbox_store),
             relay_hub: Arc::clone(&relay_hub),
             ui_bundle,
+            well_known_json,
             rate_limiter: Mutex::new(RateLimiter::default()),
             config,
             clock,
@@ -205,6 +220,47 @@ fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Resp {
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(encoded)))
+        .expect("valid HTTP response")
+}
+
+fn public_cors_options_response() -> Resp {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Full::new(Bytes::new()))
+        .expect("valid HTTP response")
+}
+
+fn public_info_json_response<T: Serialize>(body: &T, head_only: bool) -> Resp {
+    let encoded = if head_only {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec())
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Full::new(Bytes::from(encoded)))
+        .expect("valid HTTP response")
+}
+
+fn well_known_json_response(payload: &Bytes, head_only: bool) -> Resp {
+    let body = if head_only {
+        Bytes::new()
+    } else {
+        payload.clone()
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Full::new(body))
         .expect("valid HTTP response")
 }
 
@@ -380,10 +436,34 @@ async fn handle_request(
     let now_ms = state.clock.now_ms();
 
     // Public server capability advertisement: always accessible without auth so clients can
-    // discover relay URLs, hosting mode, and PoW parameters.
-    if method == Method::GET && path == "/v1/info" {
-        let info = build_server_info(&state.config);
-        return Ok(json_response(StatusCode::OK, &info));
+    // discover relay URLs, hosting mode, and PoW parameters. Wildcard CORS is strictly restricted
+    // to unauthenticated read-only `/v1/info` and `/.well-known/epsilon.json`.
+    if path == "/v1/info" {
+        if method == Method::OPTIONS {
+            return Ok(public_cors_options_response());
+        }
+        if method == Method::GET || method == Method::HEAD {
+            let info = build_server_info(&state.config);
+            return Ok(public_info_json_response(&info, method == Method::HEAD));
+        }
+    }
+
+    // Static bare-domain discovery document (`GET /.well-known/epsilon.json`): serves strictly
+    // `{"v":1,"coords":[...]}` when configured via `--public-domain` or `--well-known-coord`,
+    // otherwise fail-closed `404`.
+    if path == WELL_KNOWN_EPSILON_PATH {
+        if let Err(err) = check_static_ui_rate_limit(&state, peer_addr, &headers, now_ms) {
+            return Ok(error_response(&err));
+        }
+        if let Some(ref payload) = state.well_known_json {
+            if method == Method::OPTIONS {
+                return Ok(public_cors_options_response());
+            }
+            if method == Method::GET || method == Method::HEAD {
+                return Ok(well_known_json_response(payload, method == Method::HEAD));
+            }
+        }
+        return Ok(error_response(&CoordError::NotFound));
     }
 
     // Non-`/v1/*` routes: fail-closed `404` when `--serve-ui` is disabled, or serve strictly

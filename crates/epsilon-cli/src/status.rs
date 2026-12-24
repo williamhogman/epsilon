@@ -8,8 +8,8 @@ use epsilon_daemon::RpcClient;
 use epsilon_proto::reflection::FlywheelHealthStatus;
 use epsilon_proto::{
     CrossNodeBudgetSummary, GatewayNodeSnapshot, InboxProjectionSnapshot, MemberState,
-    MeshErrorKind, MeshGatewaySnapshot, NodeHealthState, NodeTrustTier, PeerId, ReflectionPolicy,
-    SessionId, SwarmRoster, SynthesisDigest, TransportPath,
+    MeshErrorKind, MeshGatewaySnapshot, MeshRelaySummary, NodeHealthState, NodeTrustTier, PeerId,
+    ReflectionPolicy, SessionId, SwarmRoster, SynthesisDigest, TransportPath,
 };
 use epsilon_tui::ConnectionTarget;
 use serde::{Deserialize, Serialize};
@@ -463,6 +463,8 @@ pub struct StatusReport {
     pub reflection: ReflectionHealthSummary,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_flywheel: Vec<RemoteFlywheelSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<MeshRelaySummary>,
 }
 
 fn count_swarm_agents(
@@ -666,6 +668,7 @@ pub fn build_status_report(
         budgets: snapshot.budgets.clone(),
         reflection,
         remote_flywheel: Vec::new(),
+        relay: snapshot.relay.clone(),
     }
 }
 
@@ -887,6 +890,38 @@ pub fn format_status_report(report: &StatusReport) -> String {
                 out.push_str(&format!("  - {}: telemetry unavailable\n", rf.label));
             }
         }
+    }
+    if let Some(ref relay) = report.relay {
+        let domain = relay.domain.as_deref().unwrap_or("-");
+        let coords = if relay.coords.is_empty() {
+            "-".to_owned()
+        } else {
+            relay.coords.join(", ")
+        };
+        let tunnels = if relay.relay_tunnels.is_empty() {
+            "none".to_owned()
+        } else {
+            relay
+                .relay_tunnels
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{} ({})",
+                        t.coord,
+                        if t.connected {
+                            "connected"
+                        } else {
+                            "connecting"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let pwa = relay.pwa_url.as_deref().unwrap_or("none");
+        out.push_str(&format!(
+            "Relay: domain={domain} | coords=[{coords}] | tunnels=[{tunnels}] | pwa={pwa}\n"
+        ));
     }
     if !report.budgets.is_empty() {
         out.push_str("Budgets:\n");
@@ -1182,6 +1217,7 @@ mod tests {
                 per_node: vec![],
             }],
             pending_approvals_count: 1,
+            relay: None,
         }
     }
 
@@ -1493,6 +1529,7 @@ mod tests {
             ],
             budgets: vec![],
             pending_approvals_count: 0,
+            relay: None,
         };
         let report_online = build_status_report(true, &json!({}), &snap_online, &json!({}), None);
         assert_eq!(report_online.active_agents_total, 3);
@@ -1509,6 +1546,7 @@ mod tests {
             ],
             budgets: vec![],
             pending_approvals_count: 0,
+            relay: None,
         };
         let report_offline = build_status_report(true, &json!({}), &snap_offline, &json!({}), None);
         assert_eq!(report_offline.active_agents_total, 2);

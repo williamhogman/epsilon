@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use epsilon_daemon::RpcClient;
-use epsilon_proto::NodeTrustTier;
+use epsilon_proto::{DEFAULT_QR_QUIET_ZONE, NodeTrustTier, QrCode};
 use serde_json::{Value, json};
 
 use super::{CliError, CliResult, parse_duration_ms};
@@ -51,6 +51,15 @@ pub struct PairWebArgs {
     /// Optional coordinator relay URL embedded in the `#fragment` invite URI.
     #[arg(long = "relay-url", value_name = "URL")]
     pub relay_url: Option<String>,
+
+    /// Optional Hosted PWA origin (`https://...`) for emitting a stock-camera universal
+    /// `https://<origin>/#pair=<base64url>` invite QR/URL.
+    #[arg(long = "pwa-url", value_name = "ORIGIN")]
+    pub pwa_url: Option<String>,
+
+    /// Suppress terminal UTF-8 QR code output in human mode.
+    #[arg(long = "no-qr")]
+    pub no_qr: bool,
 
     /// Non-interactive verification: exact expected browser `Origin` (MUST be paired with `--confirm-sas`).
     #[arg(long = "confirm-origin", value_name = "ORIGIN")]
@@ -137,6 +146,9 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
     if let Some(ref relay_url) = args.relay_url {
         start_params.insert("relay_url".to_owned(), Value::String(relay_url.clone()));
     }
+    if let Some(ref pwa_url) = args.pwa_url {
+        start_params.insert("pwa_url".to_owned(), Value::String(pwa_url.clone()));
+    }
 
     let started = client
         .call("mesh.pair.start", Value::Object(start_params))
@@ -155,6 +167,7 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
     let tunnel_pub = started["tunnel_x25519_pubkey_hex"].as_str().unwrap_or("");
     let loopback_port = started["loopback_ws_port"].as_u64();
     let invite_uri = started["invite_uri"].as_str().unwrap_or("");
+    let pwa_url_active = started["pwa_url"].as_str();
 
     if !args.json {
         writeln!(out, "Web pairing session started:")?;
@@ -166,7 +179,21 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
         } else {
             writeln!(out, "  Loopback WS: (not bound; relay-only)")?;
         }
+        if let Some(pwa) = pwa_url_active {
+            writeln!(out, "  Hosted PWA:  {pwa}")?;
+        }
         writeln!(out, "  Invite URI:  {invite_uri}")?;
+        if !args.no_qr
+            && !invite_uri.is_empty()
+            && let Ok(qr) = QrCode::encode_auto(invite_uri.as_bytes())
+        {
+            if invite_uri.starts_with("https://") || invite_uri.starts_with("http://") {
+                writeln!(out, "\nScan with phone camera (or open link):")?;
+            } else {
+                writeln!(out, "\nScan QR code:")?;
+            }
+            write!(out, "{}", qr.to_terminal_utf8(DEFAULT_QR_QUIET_ZONE))?;
+        }
         writeln!(out, "Waiting for browser to join...")?;
         out.flush()?;
     }

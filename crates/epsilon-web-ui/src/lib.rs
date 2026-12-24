@@ -2971,6 +2971,7 @@ mod tests {
                 ],
             }],
             pending_approvals_count: 1,
+            relay: None,
         };
 
         state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
@@ -4067,6 +4068,7 @@ mod tests {
             ],
             budgets: vec![],
             pending_approvals_count: 0,
+            relay: None,
         };
 
         state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
@@ -4803,6 +4805,7 @@ mod tests {
                 nodes: Vec::new(),
                 budgets: Vec::new(),
                 pending_approvals_count: 0,
+                relay: None,
             })
             .expect("snapshot json"),
         )));
@@ -5766,6 +5769,7 @@ mod tests {
             ],
             budgets: vec![],
             pending_approvals_count: 0,
+            relay: None,
         };
         state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
             gw_req.id,

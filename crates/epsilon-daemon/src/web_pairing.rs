@@ -620,6 +620,11 @@ fn fill_nonce_12(state: &DaemonState) -> [u8; CHACHA20_POLY1305_NONCE_LEN] {
 
 /// Format an `#fragment`-only web pairing invite URI so the SPAKE2 PIN and `slot_id` never hit
 /// HTTP servers, reverse-proxy logs, or Referer headers.
+///
+/// - When `pwa_url` is `Some(origin)`, emits universal stock-camera URL
+///   `<origin>/#pair=<base64url_no_pad>` (STRICT `#fragment`, NEVER `?query`).
+/// - When `pwa_url` is `None`, emits `epsilon-pair://web#<base64url_no_pad>`.
+#[allow(clippy::too_many_arguments)]
 pub fn format_web_pairing_uri(
     slot_id: &str,
     pin: &str,
@@ -627,19 +632,33 @@ pub fn format_web_pairing_uri(
     relay_slot_id: &str,
     loopback_ws_port: Option<u16>,
     relay_url: Option<&str>,
+    failover_relay_url: Option<&str>,
+    pwa_url: Option<&str>,
 ) -> String {
-    let payload = json!({
-        "v": 1,
-        "mode": "web",
-        "slot_id": slot_id,
-        "pin": pin,
-        "tunnel_x25519_pubkey_hex": tunnel_x25519_pubkey_hex,
-        "relay_slot_id": relay_slot_id,
-        "loopback_ws_port": loopback_ws_port,
-        "relay_url": relay_url,
-    });
-    let encoded = encode_base64(payload.to_string().as_bytes());
-    format!("epsilon-pair://web#{encoded}")
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let mut map = serde_json::Map::new();
+    map.insert("v".to_owned(), json!(1));
+    map.insert("mode".to_owned(), json!("web"));
+    map.insert("slot_id".to_owned(), json!(slot_id));
+    map.insert("pin".to_owned(), json!(pin));
+    map.insert(
+        "tunnel_x25519_pubkey_hex".to_owned(),
+        json!(tunnel_x25519_pubkey_hex),
+    );
+    map.insert("relay_slot_id".to_owned(), json!(relay_slot_id));
+    map.insert("loopback_ws_port".to_owned(), json!(loopback_ws_port));
+    map.insert("relay_url".to_owned(), json!(relay_url));
+    if let Some(failover) = failover_relay_url {
+        map.insert("failover_relay_url".to_owned(), json!(failover));
+    }
+    let payload = Value::Object(map);
+    let encoded = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
+    match pwa_url {
+        Some(origin) => format!("{}/#pair={encoded}", origin.trim_end_matches('/')),
+        None => format!("epsilon-pair://web#{encoded}"),
+    }
 }
 
 /// Generate a 6-digit numeric SPAKE2 PIN using the daemon's injected `rng()` seam.

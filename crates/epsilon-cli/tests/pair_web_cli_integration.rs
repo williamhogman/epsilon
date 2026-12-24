@@ -10,8 +10,8 @@ use epsilon_cli::commands::pair::{PairAction, PairWebArgs, run_pair_web_with_io}
 use epsilon_cli::commands::{Commands, parse_cli_from};
 use epsilon_crypto::{Ed25519KeyPair, X25519KeyPair};
 use epsilon_daemon::{
-    DaemonConfig, DaemonServer, RpcClient, WsClientBinaryTransport, connect_ws_with_rustls,
-    execute_web_pairing_client,
+    DaemonConfig, DaemonServer, RpcClient, WsClientBinaryTransport,
+    connect_ws_with_rustls_with_policy, execute_web_pairing_client,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -93,6 +93,8 @@ async fn pair_web_cli_interactive_origin_sas_and_json_confirmation_end_to_end() 
             trust_tier: None,
             ttl: None,
             relay_url: None,
+            pwa_url: None,
+            no_qr: false,
             confirm_origin: Some("https://app.epsilon.example".to_owned()),
             confirm_sas: None,
             poll_interval_ms: 20,
@@ -120,6 +122,8 @@ async fn pair_web_cli_interactive_origin_sas_and_json_confirmation_end_to_end() 
             trust_tier: Some("owner_device".to_owned()),
             ttl: Some("2m".to_owned()),
             relay_url: None,
+            pwa_url: None,
+            no_qr: false,
             confirm_origin: None,
             confirm_sas: None,
             poll_interval_ms: 20,
@@ -187,6 +191,8 @@ async fn pair_web_cli_interactive_origin_sas_and_json_confirmation_end_to_end() 
             trust_tier: Some("owner_device".to_owned()),
             ttl: Some("2m".to_owned()),
             relay_url: None,
+            pwa_url: None,
+            no_qr: false,
             confirm_origin: None,
             confirm_sas: None,
             poll_interval_ms: 20,
@@ -215,10 +221,11 @@ async fn pair_web_cli_interactive_origin_sas_and_json_confirmation_end_to_end() 
         };
 
         let origin = "https://hosted-cli-test.epsilon.example";
-        let ws = connect_ws_with_rustls(
+        let ws = connect_ws_with_rustls_with_policy(
             &format!("ws://127.0.0.1:{ws_port}/ws"),
             &[("Origin".to_owned(), origin.to_owned())],
             None,
+            true,
         )
         .await
         .expect("browser ws connect");
@@ -268,6 +275,8 @@ async fn pair_web_cli_interactive_origin_sas_and_json_confirmation_end_to_end() 
             trust_tier: None,
             ttl: Some("2m".to_owned()),
             relay_url: None,
+            pwa_url: None,
+            no_qr: false,
             confirm_origin: None,
             confirm_sas: None,
             poll_interval_ms: 20,

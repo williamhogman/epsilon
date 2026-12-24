@@ -138,6 +138,54 @@ pub enum MeshCommands {
     Revoke(MeshRevokeArgs),
     /// Bootstrap a Linux VM with Nix, a persistent systemd epsilon daemon, and Personal Mesh pairing.
     Bootstrap(MeshBootstrapArgs),
+    /// Discover, configure, inspect, or clear blind-relay coordinators (`mesh.relay.{get,set,clear}`).
+    Relay(MeshRelayArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MeshRelayArgs {
+    #[command(subcommand)]
+    pub action: MeshRelayAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MeshRelayAction {
+    /// Discover coordinator endpoints for `<DOMAIN>` and configure the local daemon relay tunnels.
+    Set(MeshRelaySetArgs),
+    /// Show active coordinator domain, blind-relay WSS tunnel status, and Hosted PWA URL.
+    #[command(alias = "status")]
+    Show(MeshRelayShowArgs),
+    /// Clear configured blind-relay coordinators and shut down outbound relay tunnels.
+    Clear(MeshRelayClearArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MeshRelaySetArgs {
+    /// Bare coordinator DNS domain (e.g. `coord.example.com`).
+    pub domain: String,
+    /// Skip interactive confirmation prompt (required when stdin is not a TTY).
+    #[arg(long)]
+    pub yes: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MeshRelayShowArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MeshRelayClearArgs {
+    /// Skip interactive confirmation prompt (required when stdin is not a TTY).
+    #[arg(long)]
+    pub yes: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -535,6 +583,9 @@ pub async fn run_mesh(
     if let MeshCommands::Bootstrap(cmd) = args.command {
         return route_mesh_bootstrap(transport, endpoints, autostart, cmd).await;
     }
+    if let MeshCommands::Relay(cmd) = args.command {
+        return route_mesh_relay(transport, endpoints, autostart, cmd).await;
+    }
 
     let conn = transport.connect().await?;
     let client = conn.client();
@@ -548,7 +599,286 @@ pub async fn run_mesh(
         MeshCommands::List(cmd) => run_mesh_list(client, cmd).await,
         MeshCommands::Revoke(cmd) => run_mesh_revoke(client, cmd).await,
         MeshCommands::Bootstrap(_) => unreachable!("handled above"),
+        MeshCommands::Relay(_) => unreachable!("handled above"),
     }
+}
+
+async fn route_mesh_relay(
+    transport: &DaemonTransport,
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    cmd: MeshRelayArgs,
+) -> CliResult<()> {
+    match cmd.action {
+        MeshRelayAction::Show(show_args) => {
+            let conn = transport.connect().await?;
+            let mut stdout = io::stdout();
+            run_mesh_relay_show_with_io(conn.client(), show_args, &mut stdout).await
+        }
+        MeshRelayAction::Set(set_args) => {
+            transport.require_local("mesh relay set")?;
+            let client = connect_local_daemon(endpoints, autostart).await?;
+            let stdin = io::stdin();
+            let is_tty = stdin.is_terminal();
+            let mut input = stdin.lock();
+            let mut stdout = io::stdout();
+            let discovery_cfg = epsilon_coord::DiscoveryConfig::default();
+            run_mesh_relay_set_with_io(
+                &client,
+                &discovery_cfg,
+                set_args,
+                is_tty,
+                &mut input,
+                &mut stdout,
+            )
+            .await
+        }
+        MeshRelayAction::Clear(clear_args) => {
+            transport.require_local("mesh relay clear")?;
+            let client = connect_local_daemon(endpoints, autostart).await?;
+            let stdin = io::stdin();
+            let is_tty = stdin.is_terminal();
+            let mut input = stdin.lock();
+            let mut stdout = io::stdout();
+            run_mesh_relay_clear_with_io(&client, clear_args, is_tty, &mut input, &mut stdout).await
+        }
+    }
+}
+
+fn format_discovery_source(src: epsilon_coord::DiscoverySource) -> &'static str {
+    match src {
+        epsilon_coord::DiscoverySource::DirectV1Info => "direct /v1/info",
+        epsilon_coord::DiscoverySource::WellKnownJson => "/.well-known/epsilon.json",
+        epsilon_coord::DiscoverySource::DnsTxt => "_epsilon DNS TXT",
+    }
+}
+
+pub async fn run_mesh_relay_set_with_io<R: io::BufRead, W: Write>(
+    client: &epsilon_daemon::RpcClient,
+    discovery_cfg: &epsilon_coord::DiscoveryConfig,
+    args: MeshRelaySetArgs,
+    stdin_is_tty: bool,
+    input: &mut R,
+    out: &mut W,
+) -> CliResult<()> {
+    let discovered = epsilon_coord::discover_domain(&args.domain, discovery_cfg)
+        .await
+        .map_err(|e| CliError::Mesh(format!("coordinator discovery failed: {e}")))?;
+
+    if !args.json {
+        writeln!(out, "Discovered coordinator infrastructure:")?;
+        writeln!(out, "  Domain:         {}", discovered.domain)?;
+        writeln!(
+            out,
+            "  Source:         {}",
+            format_discovery_source(discovered.source)
+        )?;
+        writeln!(out, "  Coordinators:   {}", discovered.coords.join(", "))?;
+        writeln!(
+            out,
+            "  Hosting mode:   {}",
+            discovered.primary_info.hosting_mode
+        )?;
+        if let Some(pow_bits) = discovered.primary_info.pow_difficulty_bits {
+            writeln!(out, "  PoW difficulty: {pow_bits} bits")?;
+        }
+        match discovered.pwa_url.as_deref() {
+            Some(url) => writeln!(out, "  Hosted PWA URL: {url} (ui_hosted=true)")?,
+            None => writeln!(out, "  Hosted PWA URL: none (ui_hosted=false)")?,
+        }
+        out.flush()?;
+    }
+
+    let confirmed = if args.yes {
+        true
+    } else if stdin_is_tty {
+        write!(
+            out,
+            "Configure local daemon to connect blind-relay tunnel(s) to {}? [y/N]: ",
+            discovered.coords.join(", ")
+        )?;
+        out.flush()?;
+        let mut line = String::new();
+        let n = input.read_line(&mut line)?;
+        if n == 0 {
+            false
+        } else {
+            matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        }
+    } else {
+        return Err(CliError::Usage(
+            "non-interactive `epsilon mesh relay set` requires explicit `--yes` to confirm discovered coordinator(s)"
+                .to_owned(),
+        ));
+    };
+
+    if !confirmed {
+        if args.json {
+            let payload = json!({
+                "configured": false,
+                "cancelled": true,
+                "discovered": discovered,
+            });
+            writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+        } else {
+            writeln!(
+                out,
+                "Cancelled without modifying daemon relay configuration."
+            )?;
+        }
+        return Err(CliError::Cancelled(
+            "mesh relay configuration declined by user".to_owned(),
+        ));
+    }
+
+    let set_params = json!({
+        "domain": discovered.domain,
+        "coords": discovered.coords,
+        "pwa_url": discovered.pwa_url,
+        "relay_ws_path": discovered.primary_info.relay_ws_path,
+        "hosting_mode": discovered.primary_info.hosting_mode,
+    });
+    let updated = client
+        .call("mesh.relay.set", set_params)
+        .await
+        .map_err(|e| CliError::Mesh(e.to_string()))?;
+
+    if args.json {
+        let payload = json!({
+            "discovered": discovered,
+            "relay": updated,
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+    } else {
+        writeln!(
+            out,
+            "Configured blind-relay coordinator(s): {}",
+            format_str_array(&updated["coords"])
+        )?;
+        if let Some(slot_id) = updated["relay_slot_id"].as_str() {
+            writeln!(out, "  Relay Slot ID:  {slot_id}")?;
+        }
+        if let Some(pwa) = updated["pwa_url"].as_str() {
+            writeln!(out, "  Hosted PWA URL: {pwa}")?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn run_mesh_relay_show_with_io<W: Write>(
+    client: &epsilon_daemon::RpcClient,
+    args: MeshRelayShowArgs,
+    out: &mut W,
+) -> CliResult<()> {
+    let status = client
+        .call("mesh.relay.get", json!({}))
+        .await
+        .map_err(|e| CliError::Mesh(e.to_string()))?;
+
+    if args.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&status)?)?;
+        return Ok(());
+    }
+
+    let configured = status["configured"].as_bool().unwrap_or(false);
+    if !configured {
+        writeln!(
+            out,
+            "Relay: not configured (run `epsilon mesh relay set <domain>` to configure)"
+        )?;
+        if let Some(slot_id) = status["relay_slot_id"].as_str() {
+            writeln!(out, "  Relay Slot ID:  {slot_id}")?;
+        }
+        return Ok(());
+    }
+
+    writeln!(out, "Blind-Relay Infrastructure:")?;
+    if let Some(domain) = status["domain"].as_str() {
+        writeln!(out, "  Domain:         {domain}")?;
+    }
+    writeln!(
+        out,
+        "  Coordinators:   {}",
+        format_str_array(&status["coords"])
+    )?;
+    if let Some(slot_id) = status["relay_slot_id"].as_str() {
+        writeln!(out, "  Relay Slot ID:  {slot_id}")?;
+    }
+    match status["pwa_url"].as_str() {
+        Some(url) => writeln!(out, "  Hosted PWA URL: {url}")?,
+        None => writeln!(out, "  Hosted PWA URL: none")?,
+    }
+    if let Some(tunnels) = status["relay_tunnels"].as_array() {
+        writeln!(out, "  Tunnels:")?;
+        for t in tunnels {
+            let coord = t["coord"].as_str().unwrap_or("?");
+            let state = if t["connected"].as_bool().unwrap_or(false) {
+                "connected"
+            } else {
+                "connecting"
+            };
+            writeln!(out, "    - {coord} [{state}]")?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn run_mesh_relay_clear_with_io<R: io::BufRead, W: Write>(
+    client: &epsilon_daemon::RpcClient,
+    args: MeshRelayClearArgs,
+    stdin_is_tty: bool,
+    input: &mut R,
+    out: &mut W,
+) -> CliResult<()> {
+    let confirmed = if args.yes {
+        true
+    } else if stdin_is_tty {
+        write!(
+            out,
+            "Clear configured blind-relay coordinator(s) and disconnect active relay tunnels? [y/N]: "
+        )?;
+        out.flush()?;
+        let mut line = String::new();
+        let n = input.read_line(&mut line)?;
+        if n == 0 {
+            false
+        } else {
+            matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        }
+    } else {
+        return Err(CliError::Usage(
+            "non-interactive `epsilon mesh relay clear` requires explicit `--yes`".to_owned(),
+        ));
+    };
+
+    if !confirmed {
+        if args.json {
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&json!({ "cleared": false, "cancelled": true }))?
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Cancelled without clearing daemon relay configuration."
+            )?;
+        }
+        return Err(CliError::Cancelled(
+            "mesh relay clear declined by user".to_owned(),
+        ));
+    }
+
+    let result = client
+        .call("mesh.relay.clear", json!({}))
+        .await
+        .map_err(|e| CliError::Mesh(e.to_string()))?;
+    if args.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&result)?)?;
+    } else {
+        writeln!(out, "Cleared daemon blind-relay configuration.")?;
+    }
+    Ok(())
 }
 
 async fn route_mesh_pair(

@@ -82,6 +82,9 @@ pub struct DaemonConfig {
     pub loopback_ws_strict: bool,
     /// Hard upgrade + Flight-1 read deadline in milliseconds (default `2000ms`).
     pub loopback_ws_handshake_timeout_ms: u64,
+    /// Explicitly allow loopback `http://127.0.0.1:<port>` / `http://[::1]:<port>` coordinator
+    /// origins in `mesh.relay.set` / `<home>/mesh/infra.json` (strictly `false` in production!).
+    pub allow_loopback_relay_http: bool,
     pub direnv_mode: DirenvMode,
     pub model: Option<Arc<dyn ModelClient>>,
     pub gemini_client: Option<Arc<GeminiClient>>,
@@ -140,6 +143,7 @@ impl fmt::Debug for DaemonConfig {
                 "loopback_ws_handshake_timeout_ms",
                 &self.loopback_ws_handshake_timeout_ms,
             )
+            .field("allow_loopback_relay_http", &self.allow_loopback_relay_http)
             .field("direnv_mode", &self.direnv_mode)
             .finish_non_exhaustive()
     }
@@ -199,6 +203,7 @@ impl DaemonConfig {
             loopback_ws_port: None,
             loopback_ws_strict: false,
             loopback_ws_handshake_timeout_ms: DEFAULT_LOOPBACK_WS_HANDSHAKE_TIMEOUT_MS,
+            allow_loopback_relay_http: false,
             direnv_mode: DirenvMode::Auto,
             model: None,
             gemini_client: None,
@@ -304,6 +309,11 @@ impl DaemonConfig {
 
     pub fn with_loopback_ws_handshake_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.loopback_ws_handshake_timeout_ms = timeout_ms;
+        self
+    }
+
+    pub fn with_allow_loopback_relay_http(mut self, allow: bool) -> Self {
+        self.allow_loopback_relay_http = allow;
         self
     }
 

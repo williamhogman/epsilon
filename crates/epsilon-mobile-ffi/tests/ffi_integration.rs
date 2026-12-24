@@ -1643,6 +1643,7 @@ fn swarm_pulse_roundtrips_real_mesh_gateway_snapshot_with_nested_projects_and_sw
             per_node: Vec::new(),
         }],
         pending_approvals_count: 2,
+        relay: None,
     };
 
     let wire_json = serde_json::to_string(&snapshot).expect("serialize MeshGatewaySnapshot");

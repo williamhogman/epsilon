@@ -882,7 +882,10 @@ pub(super) async fn run_doctor_command(
     // 5. Mesh / QUIC listener status (read-only: `ensure_listener: false`!).
     checks.push(check_mesh_quic(&endpoints.home_dir, daemon_info.as_ref()).await);
 
-    // 6. Web WASM bundle availability.
+    // 6. Blind-relay / coordinator infra config check (strictly read-only!).
+    checks.push(check_mesh_relay_infra(&endpoints.home_dir, daemon_info.as_ref()).await);
+
+    // 7. Web WASM bundle availability.
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -1103,6 +1106,102 @@ fn check_git_worktree() -> DoctorCheck {
             status: CheckStatus::Fail,
             detail: format!("`git` binary not found: {err}"),
             remediation: Some("install git and ensure it is on PATH".to_owned()),
+        },
+    }
+}
+
+async fn check_mesh_relay_infra(
+    home_dir: &Path,
+    daemon_info: Option<&(RpcClient, Value)>,
+) -> DoctorCheck {
+    let mesh_dir = home_dir.join("mesh");
+    let infra_path = epsilon_daemon::mesh_infra_path(&mesh_dir);
+    match fs::symlink_metadata(&infra_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => DoctorCheck {
+            name: "mesh_relay".to_owned(),
+            status: CheckStatus::Pass,
+            detail: "not configured (local-only mode; run `epsilon mesh relay set <domain>` to configure)".to_owned(),
+            remediation: None,
+        },
+        Err(err) => DoctorCheck {
+            name: "mesh_relay".to_owned(),
+            status: CheckStatus::Fail,
+            detail: format!("cannot read '{}': {err}", infra_path.display()),
+            remediation: Some("epsilon mesh relay clear && epsilon mesh relay set <domain>".to_owned()),
+        },
+        Ok(meta) if meta.file_type().is_symlink() => DoctorCheck {
+            name: "mesh_relay".to_owned(),
+            status: CheckStatus::Fail,
+            detail: format!("'{}' is a symlink (refusing fail-closed)", infra_path.display()),
+            remediation: Some(format!("rm '{}'", infra_path.display())),
+        },
+        Ok(_) => match epsilon_daemon::load_mesh_infra_config(&mesh_dir, false) {
+            Err(err) => DoctorCheck {
+                name: "mesh_relay".to_owned(),
+                status: CheckStatus::Fail,
+                detail: format!("invalid '{}': {err}", infra_path.display()),
+                remediation: Some(
+                    "epsilon mesh relay clear && epsilon mesh relay set <domain>".to_owned(),
+                ),
+            },
+            Ok(None) => DoctorCheck {
+                name: "mesh_relay".to_owned(),
+                status: CheckStatus::Pass,
+                detail: "not configured".to_owned(),
+                remediation: None,
+            },
+            Ok(Some(cfg)) => {
+                let coords_str = cfg.coords.join(", ");
+                let pwa_str = cfg.pwa_url.as_deref().unwrap_or("none");
+                if let Some((client, _)) = daemon_info {
+                    match client.call("mesh.relay.get", json!({})).await {
+                        Ok(st) => {
+                            let tunnels = st["relay_tunnels"].as_array();
+                            let total = tunnels.map(|t| t.len()).unwrap_or(0);
+                            let connected = tunnels
+                                .map(|t| {
+                                    t.iter()
+                                        .filter(|x| x["connected"].as_bool().unwrap_or(false))
+                                        .count()
+                                })
+                                .unwrap_or(0);
+                            let status = if connected > 0 {
+                                CheckStatus::Pass
+                            } else {
+                                CheckStatus::Warn
+                            };
+                            DoctorCheck {
+                                name: "mesh_relay".to_owned(),
+                                status,
+                                detail: format!(
+                                    "configured (coords=[{coords_str}], tunnels={connected}/{total} connected, pwa={pwa_str})"
+                                ),
+                                remediation: (connected == 0).then(|| {
+                                    "epsilon mesh relay show   # check coordinator reachability"
+                                        .to_owned()
+                                }),
+                            }
+                        }
+                        Err(err) => DoctorCheck {
+                            name: "mesh_relay".to_owned(),
+                            status: CheckStatus::Warn,
+                            detail: format!(
+                                "config valid (coords=[{coords_str}], pwa={pwa_str}) but mesh.relay.get failed: {err}"
+                            ),
+                            remediation: Some("epsilon mesh relay show".to_owned()),
+                        },
+                    }
+                } else {
+                    DoctorCheck {
+                        name: "mesh_relay".to_owned(),
+                        status: CheckStatus::Pass,
+                        detail: format!(
+                            "config valid (coords=[{coords_str}], pwa={pwa_str}; daemon not running)"
+                        ),
+                        remediation: None,
+                    }
+                }
+            }
         },
     }
 }
