@@ -332,6 +332,9 @@ fn verify_session_tree_invariants<S: SessionTreeSut>(seed: u64, sut: &mut S) -> 
         kind: EntryKind::UserMessage {
             text: "branch A prompt".to_owned(),
             mode: PromptMode::Normal,
+
+            from: None,
+            delegated_by: None,
         },
         idempotency_key: Some("idem-key-1".to_owned()),
     })
@@ -347,6 +350,9 @@ fn verify_session_tree_invariants<S: SessionTreeSut>(seed: u64, sut: &mut S) -> 
         kind: EntryKind::UserMessage {
             text: "branch B prompt".to_owned(),
             mode: PromptMode::Normal,
+
+            from: None,
+            delegated_by: None,
         },
         idempotency_key: None,
     })
@@ -362,6 +368,9 @@ fn verify_session_tree_invariants<S: SessionTreeSut>(seed: u64, sut: &mut S) -> 
         kind: EntryKind::UserMessage {
             text: "duplicate id attempt".to_owned(),
             mode: PromptMode::Normal,
+
+            from: None,
+            delegated_by: None,
         },
         idempotency_key: None,
     });
@@ -380,6 +389,9 @@ fn verify_session_tree_invariants<S: SessionTreeSut>(seed: u64, sut: &mut S) -> 
         kind: EntryKind::UserMessage {
             text: "orphan entry".to_owned(),
             mode: PromptMode::Normal,
+
+            from: None,
+            delegated_by: None,
         },
         idempotency_key: None,
     });
@@ -418,6 +430,9 @@ fn verify_session_tree_invariants<S: SessionTreeSut>(seed: u64, sut: &mut S) -> 
             kind: EntryKind::UserMessage {
                 text: "retried wake".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: Some("idem-key-1".to_owned()),
         })

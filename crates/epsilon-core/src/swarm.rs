@@ -140,10 +140,13 @@ pub struct CardTriageState {
     pub woken_at_ms: Option<u64>,
 }
 
-/// Returns `true` iff `name` is a reserved system, owner, broadcast, or built-in skill slug that
-/// ordinary swarm workers may never claim (`OPP-10`, `PR-08`, ADR 0021).
+/// Returns `true` iff `name` is a reserved system, owner, broadcast, Project CoS (`cos/*`), or
+/// built-in skill slug that ordinary swarm workers may never claim (`OPP-10`, `PR-08`, ADR 0021).
 pub fn is_reserved_system_slug(name: &str) -> bool {
     if RESERVED_SYSTEM_ACTORS.contains(&name) || BUILTIN_SCOPE_SKILL_ACTORS.contains(&name) {
+        return true;
+    }
+    if name.to_ascii_lowercase().starts_with("cos/") {
         return true;
     }
     name.parse::<SkillRef>()
@@ -152,6 +155,10 @@ pub fn is_reserved_system_slug(name: &str) -> bool {
 
 /// Returns `true` iff `name` is an authorized non-member system or built-in skill Board actor
 /// (`OPP-10`, `PR-08`, ADR 0021).
+///
+/// NOTE: Project CoS actors (`cos/<slug>`) are intentionally NOT globally authorized here; use
+/// [`is_authorized_system_actor_for_project`] so `cos/<slug>` is authorized ONLY inside project
+/// `<slug>`.
 pub fn is_authorized_system_actor(name: &str) -> bool {
     if matches!(name, OWNER_ACTOR_NAME | SYSTEM_ACTOR_NAME)
         || BUILTIN_SCOPE_SKILL_ACTORS.contains(&name)
@@ -160,6 +167,23 @@ pub fn is_authorized_system_actor(name: &str) -> bool {
     }
     name.parse::<SkillRef>()
         .is_ok_and(|skill| skill.namespace == SkillNamespace::Builtin)
+}
+
+/// Returns `true` iff `name` is an authorized system/CoS Board actor for a swarm owned by
+/// `swarm_project` (`[D58]`, `PR-08`):
+/// - Globally authorized system/skill actors (`user`, `system`, `chief-of-staff`, `builtin/*`).
+/// - Project CoS `"cos/<slug>"` STRICTLY when `swarm_project == Some(slug)`.
+pub fn is_authorized_system_actor_for_project(
+    name: &str,
+    swarm_project: Option<&ProjectSlug>,
+) -> bool {
+    if is_authorized_system_actor(name) {
+        return true;
+    }
+    if let Some(slug) = name.strip_prefix("cos/") {
+        return !slug.is_empty() && swarm_project.is_some_and(|proj| proj.as_str() == slug);
+    }
+    false
 }
 
 /// Returns `true` iff `payload` is an internal system meta-card (`epsilon.board_event` or
@@ -2862,12 +2886,16 @@ impl SwarmManager {
             .thread_id
             .clone()
             .or_else(|| Some(target_card.card_id.clone()));
-        let body_md = match op.snoozed_until_ms {
-            Some(until) => format!(
-                "[card_triage:{}] snoozed until {} (wake_on_activity={})",
-                op.card_id, until, op.wake_on_activity
-            ),
-            None => format!("[card_triage:{}] unsnoozed", op.card_id),
+        let body_md = if let Some(ref rec) = op.recommendation {
+            format!("[card_triage:{}] recommend: {}", op.card_id, rec.trim())
+        } else {
+            match op.snoozed_until_ms {
+                Some(until) => format!(
+                    "[card_triage:{}] snoozed until {} (wake_on_activity={})",
+                    op.card_id, until, op.wake_on_activity
+                ),
+                None => format!("[card_triage:{}] unsnoozed", op.card_id),
+            }
         };
         let data_json =
             serde_json::to_value(&op).map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
@@ -2900,11 +2928,24 @@ impl SwarmManager {
                 verifier,
             )
             .await?;
-        let state = self
-            .project_card_triage(&op.card_id, now_ms)
-            .ok_or_else(|| {
-                CoreError::InvalidState("card triage state missing after append".to_owned())
-            })?;
+        let state = if op.is_recommend() {
+            self.project_card_triage(&op.card_id, now_ms)
+                .unwrap_or_else(|| CardTriageState {
+                    card_id: op.card_id.clone(),
+                    actor: op.actor.clone(),
+                    snoozed_until_ms: None,
+                    wake_on_activity: false,
+                    updated_at_ms: op.updated_at_ms,
+                    is_snoozed: false,
+                    woken_by_activity: false,
+                    woken_at_ms: None,
+                })
+        } else {
+            self.project_card_triage(&op.card_id, now_ms)
+                .ok_or_else(|| {
+                    CoreError::InvalidState("card triage state missing after append".to_owned())
+                })?
+        };
         Ok((entry, envelope, state))
     }
 
@@ -3266,7 +3307,9 @@ impl SwarmManager {
     }
 
     fn validate_local_board_sender(&self, from: &str) -> CoreResult<()> {
-        if is_authorized_system_actor(from) || self.authorized_scope_actors.contains(from) {
+        if is_authorized_system_actor_for_project(from, self.roster.project.as_ref())
+            || self.authorized_scope_actors.contains(from)
+        {
             return Ok(());
         }
         let sender = self
@@ -3860,6 +3903,10 @@ impl SwarmManager {
 
         for entry in &canonical {
             if let Some(op) = extract_card_triage(entry) {
+                if op.is_recommend() {
+                    // Advisory pre-triage recommendations never alter snooze state or wake cards.
+                    continue;
+                }
                 let snoozed_until = op.snoozed_until_ms;
                 tracked.insert(
                     op.card_id.clone(),
@@ -4348,6 +4395,9 @@ impl SwarmManager {
                 kind: EntryKind::UserMessage {
                     text: brief.to_owned(),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             })?;
@@ -4425,6 +4475,9 @@ impl SwarmManager {
                 kind: EntryKind::UserMessage {
                     text: brief.to_owned(),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             })?;
@@ -6257,6 +6310,8 @@ mod tests {
                         snoozed_until_ms: Some(50_000),
                         wake_on_activity: true,
                         updated_at_ms: 11_000,
+
+                        recommendation: None,
                     },
                     None,
                     peer.clone(),
@@ -6317,6 +6372,8 @@ mod tests {
                         snoozed_until_ms: Some(60_000),
                         wake_on_activity: false,
                         updated_at_ms: 13_000,
+
+                        recommendation: None,
                     },
                     None,
                     peer.clone(),
@@ -6354,6 +6411,8 @@ mod tests {
                         snoozed_until_ms: None,
                         wake_on_activity: false,
                         updated_at_ms: 15_000,
+
+                        recommendation: None,
                     },
                     None,
                     peer,
@@ -6519,6 +6578,8 @@ mod tests {
                 snoozed_until_ms: Some(90_000),
                 wake_on_activity: true,
                 updated_at_ms: 12_000,
+
+                recommendation: None,
             };
             let triage_env = author_a.create_signed_envelope(
                 "op-triage-1",
@@ -7465,5 +7526,45 @@ mod tests {
                 remote.disposition
             );
         });
+    }
+
+    #[test]
+    fn project_cos_actor_slug_is_reserved_and_strictly_project_scoped() {
+        // cos/* is reserved so workers can never register or masquerade as cos/foo.
+        assert!(is_reserved_system_slug("cos/alpha"));
+        assert!(is_reserved_system_slug("COS/Alpha"));
+        assert!(is_reserved_system_slug("cos/"));
+        assert!(!is_reserved_system_slug("maker-1"));
+
+        // Global is_authorized_system_actor MUST NOT authorize cos/*.
+        assert!(!is_authorized_system_actor("cos/alpha"));
+        assert!(!is_authorized_system_actor("cos/beta"));
+        assert!(is_authorized_system_actor("chief-of-staff"));
+        assert!(is_authorized_system_actor("user"));
+
+        // Project-scoped check authorizes cos/<slug> ONLY when swarm_project == Some(<slug>).
+        let alpha = ProjectSlug::from("alpha");
+        let beta = ProjectSlug::from("beta");
+        assert!(is_authorized_system_actor_for_project(
+            "cos/alpha",
+            Some(&alpha)
+        ));
+        assert!(!is_authorized_system_actor_for_project(
+            "cos/alpha",
+            Some(&beta)
+        ));
+        assert!(!is_authorized_system_actor_for_project("cos/alpha", None));
+        assert!(!is_authorized_system_actor_for_project(
+            "cos/",
+            Some(&alpha)
+        ));
+        assert!(is_authorized_system_actor_for_project(
+            "chief-of-staff",
+            Some(&alpha)
+        ));
+        assert!(is_authorized_system_actor_for_project(
+            "chief-of-staff",
+            None
+        ));
     }
 }

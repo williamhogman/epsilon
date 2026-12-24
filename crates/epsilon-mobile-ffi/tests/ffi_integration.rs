@@ -919,6 +919,8 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
             snoozed_until_ms: Some(90_000 + i * 1_000),
             wake_on_activity: true,
             updated_at_ms: 5_000,
+
+            recommendation: None,
         });
     }
     for i in 0..285u64 {
@@ -978,6 +980,8 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
             snoozed_until_ms: Some(99_000),
             wake_on_activity: true,
             updated_at_ms: 1,
+
+            recommendation: None,
         })
         .collect();
     let c_dos = cstr(&json!({"triage_ops": dos_ops}).to_string());
@@ -1128,6 +1132,9 @@ fn cos_messages_hides_trace_by_default_and_exposes_bounded_trace_when_enabled() 
             kind: EntryKind::UserMessage {
                 text: "Check the workspace status".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })
@@ -1996,7 +2003,8 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
             actor: "user".to_owned(),
             snoozed_until_ms: Some(90_000),
             wake_on_activity: true,
-            updated_at_ms: 10_000, // card has response at 12_000 -> wakes!
+            updated_at_ms: 10_000, // card has response at 12_000 -> wakes!,
+            recommendation: None,
         },
         CardTriageOp {
             card_id: "card-snooze-soon".to_owned(),
@@ -2004,6 +2012,8 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
             snoozed_until_ms: Some(70_000),
             wake_on_activity: true,
             updated_at_ms: 10_000,
+
+            recommendation: None,
         },
         CardTriageOp {
             card_id: "card-snooze-later".to_owned(),
@@ -2011,6 +2021,8 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
             snoozed_until_ms: Some(95_000),
             wake_on_activity: false,
             updated_at_ms: 10_000,
+
+            recommendation: None,
         },
     ];
 

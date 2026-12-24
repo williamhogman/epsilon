@@ -61,7 +61,7 @@ pub use bus::{
 pub use card::{
     Card, CardChoice, CardKind, CardLifecycleState, CardPayload, CardResponse, CardResponsePayload,
     CardTransitionParams, CardTriageOp, MAX_CARD_ACTIONS, MAX_CARD_BODY_BYTES, MAX_CARD_CHOICES,
-    MAX_CARD_DATA_JSON_BYTES, MAX_CARD_TYPE_TAG_LEN,
+    MAX_CARD_DATA_JSON_BYTES, MAX_CARD_TRIAGE_RECOMMENDATION_CHARS, MAX_CARD_TYPE_TAG_LEN,
 };
 pub use compute::{
     AttachmentMode, BootstrapCommandPlan, COMPUTE_PROTOCOL_VERSION_V1, ComputeBudget,

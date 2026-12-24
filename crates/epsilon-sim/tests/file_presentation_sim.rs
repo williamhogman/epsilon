@@ -422,6 +422,9 @@ fn entry_kind_card_ref_branch_isolation_and_jsonl_replay_determinism() {
         kind: EntryKind::UserMessage {
             text: "Compare two designs".to_owned(),
             mode: PromptMode::Normal,
+
+            from: None,
+            delegated_by: None,
         },
     })
     .unwrap();

@@ -540,6 +540,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: "Root prompt".to_owned(),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },
@@ -550,6 +553,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: "Branch A".to_owned(),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },
@@ -560,6 +566,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: "Branch B".to_owned(),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },
@@ -1131,6 +1140,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: "Hello daemon".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };
@@ -1380,6 +1392,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: "Before disconnect".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };
@@ -1400,6 +1415,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: "Queued during disconnect".to_owned(),
                 mode: PromptMode::FollowUp,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };
@@ -2991,6 +3009,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: "Remote GPU benchmark".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };
@@ -4381,7 +4402,10 @@ mod tests {
                     kind: EntryKind::UserMessage {
                         text: "Build the minimalist UI.".to_owned(),
                         mode: PromptMode::Normal,
-                    },
+
+                    from: None,
+                    delegated_by: None,
+                },
                     idempotency_key: None,
                 },
                 SessionEntry {
@@ -4391,7 +4415,10 @@ mod tests {
                     kind: EntryKind::UserMessage {
                         text: "[System Notice (SwarmMention) from swarm:self-host/coordinator]\ninternal wakeup".to_owned(),
                         mode: PromptMode::Normal,
-                    },
+
+                    from: None,
+                    delegated_by: None,
+                },
                     idempotency_key: None,
                 },
             ],
@@ -5925,6 +5952,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: "hello A".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };
@@ -5982,6 +6012,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: "hello B".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };
@@ -6087,6 +6120,9 @@ mod tests {
             kind: EntryKind::UserMessage {
                 text: "initial".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };
@@ -6999,6 +7035,9 @@ mod tests {
                         kind: EntryKind::UserMessage {
                             text: prompt_text.to_owned(),
                             mode: PromptMode::Normal,
+
+                            from: None,
+                            delegated_by: None,
                         },
                         idempotency_key: None,
                     },
@@ -7299,6 +7338,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: format!("turn {i}"),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             });

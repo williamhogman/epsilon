@@ -511,6 +511,9 @@ mod tests {
             EntryKind::UserMessage {
                 text: "Initial assignment brief: close all three reflection defects".to_owned(),
                 mode: PromptMode::default(),
+
+                from: None,
+                delegated_by: None,
             },
         ));
 
@@ -622,6 +625,9 @@ mod tests {
                 EntryKind::UserMessage {
                     text: "check git status".to_owned(),
                     mode: PromptMode::default(),
+
+                    from: None,
+                    delegated_by: None,
                 },
             ),
             make_entry(
@@ -783,6 +789,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: "run cargo check".to_owned(),
                     mode: PromptMode::default(),
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },

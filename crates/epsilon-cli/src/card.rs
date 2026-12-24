@@ -32,6 +32,30 @@ const EPOCH_MS_THRESHOLD: u64 = 1_000_000_000_000;
 pub const DEFAULT_CARD_AWAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Arguments for `epsilon card`.
+#[derive(Debug, Subcommand)]
+pub enum CardTriageCommands {
+    /// Attach an advisory pre-triage recommendation (`<= 280` chars) without changing card state.
+    Recommend {
+        /// Target card ID (bare or `<scope>:<card_id>`).
+        card_id: String,
+        /// Concise recommendation text (`<= 280` chars).
+        #[arg(long, value_name = "TEXT")]
+        recommendation: String,
+        /// Optional target swarm ID.
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Optional target scope ID.
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// Actor identity (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Optional delegation provenance chain.
+        #[arg(long, value_name = "CHAIN")]
+        delegated_by: Option<String>,
+    },
+}
+
 #[derive(Debug, Args)]
 pub struct CardArgs {
     /// Emit machine-readable JSON output.
@@ -186,6 +210,31 @@ pub enum CardCommands {
         /// Target remote Personal Mesh peer by `PeerId` or node label.
         #[arg(long, value_name = "PEER_ID|LABEL")]
         node: Option<String>,
+    },
+    /// Advisory card triage subcommands (`epsilon card triage recommend ...`).
+    Triage {
+        #[command(subcommand)]
+        command: CardTriageCommands,
+    },
+    /// Attach an advisory pre-triage recommendation to a Card without changing its state.
+    Recommend {
+        /// Target card ID (bare or `<scope>:<card_id>`).
+        card_id: String,
+        /// Concise recommendation text (`<= 280` chars).
+        #[arg(long, value_name = "TEXT")]
+        recommendation: String,
+        /// Optional target swarm ID.
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Optional target scope ID.
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// Actor identity (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Optional delegation provenance chain.
+        #[arg(long, value_name = "CHAIN")]
+        delegated_by: Option<String>,
     },
     /// Resolve a Card causally on the Board.
     Resolve {
@@ -1164,6 +1213,48 @@ pub async fn run_card_command(
                     Some(until_ms) => println!("snoozed card {card_id} until {until_ms}"),
                     None => println!("snoozed card {card_id}"),
                 }
+            }
+        }
+        CardCommands::Triage {
+            command:
+                CardTriageCommands::Recommend {
+                    card_id,
+                    recommendation,
+                    swarm,
+                    scope,
+                    from,
+                    delegated_by,
+                },
+        }
+        | CardCommands::Recommend {
+            card_id,
+            recommendation,
+            swarm,
+            scope,
+            from,
+            delegated_by,
+        } => {
+            let actor = from
+                .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
+                .unwrap_or_else(|| "user".to_owned());
+            let mut map = serde_json::Map::new();
+            map.insert("card_id".to_owned(), Value::String(card_id.clone()));
+            map.insert("actor".to_owned(), Value::String(actor));
+            map.insert("recommendation".to_owned(), Value::String(recommendation));
+            if let Some(sw) = swarm {
+                map.insert("swarm_id".to_owned(), Value::String(sw));
+            }
+            if let Some(sc) = scope {
+                map.insert("scope_id".to_owned(), Value::String(sc));
+            }
+            if let Some(db) = delegated_by {
+                map.insert("delegated_by".to_owned(), Value::String(db));
+            }
+            let val = client.call("card.triage", Value::Object(map)).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("recorded advisory recommendation on card {card_id}");
             }
         }
         CardCommands::Resolve {

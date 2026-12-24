@@ -207,6 +207,10 @@ pub enum EntryKind {
         text: String,
         #[serde(default)]
         mode: PromptMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegated_by: Option<String>,
     },
     AssistantTurn {
         #[serde(default)]
@@ -313,5 +317,36 @@ mod tests {
             serde_json::from_str::<SessionMeta>(invalid).is_err(),
             "invalid direnv_mode must fail closed on SessionMeta deserialization"
         );
+    }
+
+    #[test]
+    fn user_message_provenance_fields_are_pr02_backward_compatible() {
+        let legacy = r#"{"type":"user_message","text":"hello"}"#;
+        let parsed: EntryKind =
+            serde_json::from_str(legacy).expect("deserialize legacy UserMessage");
+        assert_eq!(
+            parsed,
+            EntryKind::UserMessage {
+                text: "hello".to_owned(),
+                mode: PromptMode::Normal,
+                from: None,
+                delegated_by: None,
+            }
+        );
+        let serialized_direct = serde_json::to_string(&parsed).expect("serialize direct");
+        assert!(!serialized_direct.contains("from"));
+        assert!(!serialized_direct.contains("delegated_by"));
+
+        let cascaded = EntryKind::UserMessage {
+            text: "check PR".to_owned(),
+            mode: PromptMode::Normal,
+            from: Some("chief-of-staff".to_owned()),
+            delegated_by: Some("user".to_owned()),
+        };
+        let encoded = serde_json::to_string(&cascaded).expect("serialize cascaded");
+        assert!(encoded.contains("\"from\":\"chief-of-staff\""));
+        assert!(encoded.contains("\"delegated_by\":\"user\""));
+        let decoded: EntryKind = serde_json::from_str(&encoded).expect("roundtrip cascaded");
+        assert_eq!(decoded, cascaded);
     }
 }

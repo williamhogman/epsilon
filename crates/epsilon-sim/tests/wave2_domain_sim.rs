@@ -703,6 +703,9 @@ async fn user_agent_pinned_init_monotonic_epoch_fence_and_migration() {
         kind: EntryKind::UserMessage {
             text: "Status across projects?".to_owned(),
             mode: PromptMode::Normal,
+
+            from: None,
+            delegated_by: None,
         },
         idempotency_key: None,
     };

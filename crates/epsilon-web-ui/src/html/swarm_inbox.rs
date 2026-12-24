@@ -3276,6 +3276,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: "root prompt".to_owned(),
                     mode: epsilon_proto::PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },
@@ -3286,6 +3289,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: "child branch".to_owned(),
                     mode: epsilon_proto::PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },

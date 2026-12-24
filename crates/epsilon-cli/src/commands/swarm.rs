@@ -1638,65 +1638,256 @@ pub(super) async fn run_project_command(
 // User Agent commands (ADR 0014, [D56], [D57])
 // -----------------------------------------------------------------------------
 
+fn build_cos_enable_params(
+    project: String,
+    server: Option<String>,
+    model: Option<String>,
+    boundary: Option<String>,
+    replication: Option<String>,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("project".to_owned(), Value::String(project));
+    if let Some(srv) = server {
+        map.insert("server".to_owned(), Value::String(srv));
+    }
+    if let Some(m) = model {
+        map.insert("model".to_owned(), Value::String(m));
+    }
+    if let Some(b) = boundary {
+        map.insert("boundary".to_owned(), Value::String(b));
+    }
+    if let Some(r) = replication {
+        map.insert("replication_scope".to_owned(), Value::String(r));
+    }
+    Value::Object(map)
+}
+
 pub(super) async fn run_user_agent_command(
     client: &RpcClient,
     args: UserAgentArgs,
 ) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
-        UserAgentCommands::Init { server, model } => {
-            let mut params = json!({ "server_id": server });
-            if let Some(m) = model
-                && let Some(obj) = params.as_object_mut()
-            {
-                obj.insert("model".to_owned(), Value::String(m));
-            }
-            let val = client.call("user_agent.init", params).await?;
+        UserAgentCommands::List { include_disabled } => {
+            let val = client
+                .call("cos.list", json!({ "include_disabled": include_disabled }))
+                .await?;
             if json_out {
                 print_json(&val)?;
-            } else if let Some(rec) = val
-                .get("user_agent")
-                .and_then(|v| serde_json::from_value::<UserAgentRecord>(v.clone()).ok())
-            {
-                let UserAgentPlacement::Pinned { server_id } = &rec.placement;
-                println!(
-                    "initialized user-agent session={} server={} epoch={} model={}",
-                    rec.session_id, server_id, rec.epoch, rec.model.model
-                );
+            } else if let Some(items) = val.get("cos_agents").and_then(Value::as_array) {
+                if items.is_empty() {
+                    println!("no CoS instances configured");
+                } else {
+                    for item in items {
+                        let cid = item
+                            .get("cos_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let enabled = item
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let boundary = item
+                            .get("boundary")
+                            .and_then(Value::as_str)
+                            .unwrap_or("standard");
+                        let epoch = item.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+                        let sid = item
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        println!(
+                            "{cid} enabled={enabled} boundary={boundary} epoch={epoch} session={sid}"
+                        );
+                    }
+                }
             } else {
                 print_json(&val)?;
             }
         }
-        UserAgentCommands::Status => {
-            let val = client.call("user_agent.status", json!({})).await?;
+        UserAgentCommands::Init {
+            project,
+            server,
+            model,
+            boundary,
+            replication,
+        } => {
+            if let Some(slug) = project {
+                let params =
+                    build_cos_enable_params(slug.clone(), server, model, boundary, replication);
+                let val = client.call("cos.enable", params).await?;
+                if json_out {
+                    print_json(&val)?;
+                } else if let Some(cos) = val.get("cos") {
+                    let cid = cos.get("cos_id").and_then(Value::as_str).unwrap_or("cos");
+                    let sid = cos.get("session_id").and_then(Value::as_str).unwrap_or("-");
+                    let epoch = cos.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+                    println!("enabled {cid} project={slug} session={sid} epoch={epoch}");
+                } else {
+                    print_json(&val)?;
+                }
+            } else {
+                let server = server.ok_or_else(|| {
+                    CliError::Usage(
+                        "--server <ID> is required when initializing Global CoS (omit only with --project <slug>)"
+                            .to_owned(),
+                    )
+                })?;
+                let mut params = json!({ "server_id": server });
+                if let Some(m) = model
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("model".to_owned(), Value::String(m));
+                }
+                let val = client.call("user_agent.init", params).await?;
+                if json_out {
+                    print_json(&val)?;
+                } else if let Some(rec) = val
+                    .get("user_agent")
+                    .and_then(|v| serde_json::from_value::<UserAgentRecord>(v.clone()).ok())
+                {
+                    let UserAgentPlacement::Pinned { server_id } = &rec.placement;
+                    println!(
+                        "initialized user-agent session={} server={} epoch={} model={}",
+                        rec.session_id, server_id, rec.epoch, rec.model.model
+                    );
+                } else {
+                    print_json(&val)?;
+                }
+            }
+        }
+        UserAgentCommands::Enable {
+            project,
+            server,
+            model,
+            boundary,
+            replication,
+        } => {
+            let params =
+                build_cos_enable_params(project.clone(), server, model, boundary, replication);
+            let val = client.call("cos.enable", params).await?;
             if json_out {
                 print_json(&val)?;
-            } else if let Some(rec) = val
-                .get("user_agent")
-                .and_then(|v| serde_json::from_value::<UserAgentRecord>(v.clone()).ok())
-            {
-                let UserAgentPlacement::Pinned { server_id } = &rec.placement;
-                println!(
-                    "user-agent session={} placement=pinned({}) epoch={} model={} home={}",
-                    rec.session_id, server_id, rec.epoch, rec.model.model, rec.home_dir
-                );
+            } else if let Some(cos) = val.get("cos") {
+                let cid = cos.get("cos_id").and_then(Value::as_str).unwrap_or("cos");
+                let sid = cos.get("session_id").and_then(Value::as_str).unwrap_or("-");
+                let epoch = cos.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+                println!("enabled {cid} project={project} session={sid} epoch={epoch}");
             } else {
-                println!("user-agent not initialized");
+                print_json(&val)?;
+            }
+        }
+        UserAgentCommands::Disable { project } => {
+            let val = client
+                .call("cos.disable", json!({ "project": project }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("disabled cos.{project}");
+            }
+        }
+        UserAgentCommands::Status { project } => {
+            if let Some(slug) = project {
+                let val = client
+                    .call("cos.status", json!({ "project": slug }))
+                    .await?;
+                if json_out {
+                    print_json(&val)?;
+                } else if let Some(cos) = val.get("cos").filter(|v| !v.is_null()) {
+                    let cid = cos.get("cos_id").and_then(Value::as_str).unwrap_or("cos");
+                    let sid = cos.get("session_id").and_then(Value::as_str).unwrap_or("-");
+                    let enabled = cos.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                    let epoch = cos.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+                    let boundary = cos
+                        .get("boundary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("standard");
+                    println!(
+                        "{cid} enabled={enabled} boundary={boundary} epoch={epoch} session={sid}"
+                    );
+                } else {
+                    println!("cos.{slug} not initialized");
+                }
+            } else {
+                let val = client.call("user_agent.status", json!({})).await?;
+                if json_out {
+                    print_json(&val)?;
+                } else if let Some(rec) = val
+                    .get("user_agent")
+                    .and_then(|v| serde_json::from_value::<UserAgentRecord>(v.clone()).ok())
+                {
+                    let UserAgentPlacement::Pinned { server_id } = &rec.placement;
+                    println!(
+                        "user-agent session={} placement=pinned({}) epoch={} model={} home={}",
+                        rec.session_id, server_id, rec.epoch, rec.model.model, rec.home_dir
+                    );
+                } else {
+                    println!("user-agent not initialized");
+                }
+            }
+        }
+        UserAgentCommands::Digest { project, no_memory } => {
+            let mut map = serde_json::Map::new();
+            if let Some(slug) = project {
+                map.insert("project".to_owned(), Value::String(slug));
+            }
+            map.insert("include_memory".to_owned(), Value::Bool(!no_memory));
+            let val = client.call("cos.digest", Value::Object(map)).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(projects) = val.get("projects").and_then(Value::as_array) {
+                if projects.is_empty() {
+                    println!("no projects in digest");
+                } else {
+                    for p in projects {
+                        let slug = p.get("slug").and_then(Value::as_str).unwrap_or("-");
+                        let cos_enabled = p
+                            .get("cos_enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let active_swarms =
+                            p.get("active_swarms").and_then(Value::as_u64).unwrap_or(0);
+                        let open_cards =
+                            p.get("open_approvals").and_then(Value::as_u64).unwrap_or(0)
+                                + p.get("open_questions").and_then(Value::as_u64).unwrap_or(0)
+                                + p.get("open_alerts").and_then(Value::as_u64).unwrap_or(0);
+                        println!(
+                            "{slug}: cos_enabled={cos_enabled} active_swarms={active_swarms} open_cards={open_cards}"
+                        );
+                    }
+                }
+            } else {
+                print_json(&val)?;
             }
         }
         UserAgentCommands::Migrate {
+            project,
             server,
             expected_epoch,
         } => {
-            let val = client
-                .call(
-                    "user_agent.migrate",
-                    json!({
-                        "server_id": server,
-                        "expected_epoch": expected_epoch,
-                    }),
-                )
-                .await?;
+            let val = if let Some(slug) = project {
+                client
+                    .call(
+                        "cos.migrate",
+                        json!({
+                            "project": slug,
+                            "server_id": server,
+                            "expected_epoch": expected_epoch,
+                        }),
+                    )
+                    .await?
+            } else {
+                client
+                    .call(
+                        "user_agent.migrate",
+                        json!({
+                            "server_id": server,
+                            "expected_epoch": expected_epoch,
+                        }),
+                    )
+                    .await?
+            };
             if json_out {
                 print_json(&val)?;
             } else if let Some(rec) = val
@@ -1713,27 +1904,71 @@ pub(super) async fn run_user_agent_command(
             }
         }
         UserAgentCommands::Ask {
+            project,
             expected_epoch,
+            no_wait,
+            timeout_ms,
+            file,
             prompt,
         } => {
-            let text = prompt.join(" ");
+            let text = if let Some(file_arg) = file {
+                if !prompt.is_empty() {
+                    return Err(CliError::Usage(
+                        "cannot combine positional PROMPT with --file".to_owned(),
+                    ));
+                }
+                if file_arg == "-" {
+                    use std::io::Read as _;
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(CliError::Io)?;
+                    buf
+                } else {
+                    std::fs::read_to_string(&file_arg).map_err(CliError::Io)?
+                }
+            } else {
+                prompt.join(" ")
+            };
             if text.trim().is_empty() {
                 return Err(CliError::Usage("prompt must not be empty".to_owned()));
             }
-            let mut params = json!({
-                "prompt": text,
-                "wait": true,
-            });
+            let wait = !no_wait;
+            let (method, mut params) = if let Some(slug) = project {
+                let mut m = json!({
+                    "project": slug,
+                    "prompt": text,
+                    "wait": wait,
+                });
+                if let Some(ms) = timeout_ms
+                    && let Some(obj) = m.as_object_mut()
+                {
+                    obj.insert("timeout_ms".to_owned(), json!(ms));
+                }
+                ("cos.prompt", m)
+            } else {
+                (
+                    "user_agent.prompt",
+                    json!({
+                        "prompt": text,
+                        "wait": wait,
+                    }),
+                )
+            };
             if let Some(ep) = expected_epoch
                 && let Some(obj) = params.as_object_mut()
             {
                 obj.insert("expected_epoch".to_owned(), json!(ep));
             }
-            let val = client.call("user_agent.prompt", params).await?;
+            let val = client.call(method, params).await?;
             if json_out {
                 print_json(&val)?;
             } else if let Some(reply) = val.get("reply").and_then(Value::as_str) {
                 println!("{reply}");
+            } else if let Some(status) = val.get("status").and_then(Value::as_str) {
+                let cid = val.get("cos_id").and_then(Value::as_str).unwrap_or("cos");
+                let sid = val.get("session_id").and_then(Value::as_str).unwrap_or("-");
+                println!("{cid} status={status} session={sid}");
             } else {
                 print_json(&val)?;
             }

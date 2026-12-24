@@ -36,10 +36,17 @@ use super::params::{
     validate_model_config_rpc,
 };
 
-use super::{DaemonState, PendingSessionWork, SessionRecord};
+use super::{CallerIdentity, CallerKind, DaemonState, PendingSessionWork, SessionRecord};
 
 impl DaemonState {
-    pub(super) async fn rpc_project_create(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_project_create(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        if Self::caller_project_cos_slug(&caller).is_some() {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                "project CoS cannot create projects ([D58])",
+            ));
+        }
         let params: ProjectCreateParams = parse_params(params)?;
         validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
 
@@ -236,7 +243,9 @@ impl DaemonState {
             .list()
             .await
             .map_err(map_core_err)?;
-        if Self::is_global_cos_caller(&caller) {
+        if let Some(owner_slug) = Self::caller_project_cos_slug(&caller) {
+            projects.retain(|p| p.slug == owner_slug);
+        } else if Self::is_global_cos_caller(&caller) {
             let sealed = self.sealed_project_slugs().await;
             projects.retain(|p| !p.is_sealed() && !sealed.contains(&p.slug));
         }
@@ -247,6 +256,14 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: ProjectGetParams = parse_params(params)?;
         validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            Some(&params.slug),
+            false,
+            "project.get",
+            None,
+        )
+        .await?;
         let project = self
             .project_store
             .lock()
@@ -265,9 +282,18 @@ impl DaemonState {
         Ok(json!({ "project": project }))
     }
 
-    pub(super) async fn rpc_project_update(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_project_update(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: ProjectUpdateParams = parse_params(params)?;
         validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            Some(&params.slug),
+            true,
+            "project.update",
+            None,
+        )
+        .await?;
         let default_model = match params.default_model {
             Some(Some(m)) => {
                 let cfg = m.into_config();
@@ -511,9 +537,16 @@ impl DaemonState {
         Ok(json!({ "project": record }))
     }
 
-    pub(super) async fn rpc_project_delete(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_project_delete(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: ProjectSlugParams = parse_params(params)?;
         validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
+        if matches!(caller, CallerKind::Agent(_)) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                "agents cannot delete projects",
+            ));
+        }
 
         let cos_lock = self.cos_init_lock(&params.slug);
         let _cos_guard = cos_lock.lock().await;
@@ -622,7 +655,11 @@ impl DaemonState {
         Ok(json!({ "project": project }))
     }
 
-    pub(super) async fn rpc_project_resolve_slug(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_project_resolve_slug(
+        &self,
+        mut params: Value,
+    ) -> Result<Value, RpcError> {
+        let _caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: ProjectResolveSlugParams = parse_params(params)?;
         if params.repo_path.trim().is_empty() {
             return Err(RpcError::new(
@@ -663,7 +700,25 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn rpc_user_agent_init(&self, params: Value) -> Result<Value, RpcError> {
+    fn require_human_operator_for_cos_lifecycle(
+        caller: &CallerKind,
+        rpc_name: &str,
+    ) -> Result<(), RpcError> {
+        if let CallerKind::Agent(id) = caller {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "agent '{}' cannot invoke owner-only CoS lifecycle RPC '{rpc_name}' ([D4], [D58])",
+                    id.scope_id
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn rpc_user_agent_init(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        Self::require_human_operator_for_cos_lifecycle(&caller, "user_agent.init")?;
         let params: UserAgentInitParams = parse_params(params)?;
         let model = params
             .model
@@ -690,7 +745,14 @@ impl DaemonState {
         Ok(json!({ "user_agent": cos_record.to_user_agent_record() }))
     }
 
-    pub(crate) async fn rpc_user_agent_status(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_user_agent_status(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        if Self::caller_project_cos_slug(&caller).is_some() {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                "project CoS cannot inspect Global CoS status ([D58])",
+            ));
+        }
         let _: EmptyParams = parse_optional_params(params)?;
         let record = self
             .cos_registry
@@ -709,8 +771,10 @@ impl DaemonState {
 
     pub(super) async fn rpc_user_agent_migrate(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        Self::require_human_operator_for_cos_lifecycle(&caller, "user_agent.migrate")?;
         let params: UserAgentMigrateParams = parse_params(params)?;
 
         // Serialize only against cold loads of the User Agent session via its per-session load
@@ -757,6 +821,13 @@ impl DaemonState {
         };
 
         if let (Some(rec), Some(agent)) = (existing_record.as_ref(), agent_guard.as_mut()) {
+            let cos_token = self.mint_session_caller_token(CallerIdentity {
+                session_id: updated_cos.session_id.clone(),
+                scope_id: updated_cos.cos_id.clone(),
+                swarm_id: None,
+                member_name: Some("chief-of-staff".to_owned()),
+                role_or_skill: "chief-of-staff".to_owned(),
+            });
             let mut loop_cfg = AgentLoopConfig::new(
                 &session_path,
                 &updated_cos.home_dir,
@@ -765,6 +836,8 @@ impl DaemonState {
             );
             loop_cfg.agent_name = USER_AGENT_AGENT_ID.to_owned();
             loop_cfg.swarm_id = None;
+            loop_cfg.scope_id = Some(updated_cos.cos_id.clone());
+            loop_cfg.caller_token = Some(cos_token);
             loop_cfg.system_instruction =
                 Some(self.build_live_cos_system_prompt(&updated_cos).await);
             let mut reloaded = AgentLoop::load(self.agent_deps(), loop_cfg)
@@ -1020,6 +1093,13 @@ impl DaemonState {
         if let (Some(rec), Some(agent)) = (existing_record.as_ref(), agent_guard.as_mut())
             && self.fs.exists(&session_path).await.unwrap_or(false)
         {
+            let cos_token = self.mint_session_caller_token(CallerIdentity {
+                session_id: updated_cos.session_id.clone(),
+                scope_id: updated_cos.cos_id.clone(),
+                swarm_id: None,
+                member_name: Some("chief-of-staff".to_owned()),
+                role_or_skill: "chief-of-staff".to_owned(),
+            });
             let mut loop_cfg = AgentLoopConfig::new(
                 &session_path,
                 &updated_cos.home_dir,
@@ -1028,6 +1108,8 @@ impl DaemonState {
             );
             loop_cfg.agent_name = USER_AGENT_AGENT_ID.to_owned();
             loop_cfg.swarm_id = None;
+            loop_cfg.scope_id = Some(updated_cos.cos_id.clone());
+            loop_cfg.caller_token = Some(cos_token);
             loop_cfg.system_instruction =
                 Some(self.build_live_cos_system_prompt(&updated_cos).await);
             let mut reloaded = AgentLoop::load(self.agent_deps(), loop_cfg)
@@ -1058,16 +1140,20 @@ impl DaemonState {
 
     pub(super) async fn rpc_user_agent_fence(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        Self::require_human_operator_for_cos_lifecycle(&caller, "user_agent.fence")?;
         let params: UserAgentFenceParams = parse_params(params)?;
         self.apply_epoch_fence_notice(params.notice).await
     }
 
     pub(super) async fn rpc_user_agent_backup_export(
         &self,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        Self::require_human_operator_for_cos_lifecycle(&caller, "user_agent.backup.export")?;
         let params: UserAgentBackupExportParams = parse_optional_params(params)?;
         let bus_kp = self.load_or_generate_bus_identity_key().await?;
         let local_server_id = params
@@ -1113,8 +1199,10 @@ impl DaemonState {
 
     pub(super) async fn rpc_user_agent_backup_apply(
         &self,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        Self::require_human_operator_for_cos_lifecycle(&caller, "user_agent.backup.apply")?;
         let params: UserAgentBackupApplyParams = parse_params(params)?;
         self.authorize_backup_snapshot_issuer(&params.snapshot)
             .await?;
@@ -1144,8 +1232,18 @@ impl DaemonState {
 
     pub(super) async fn rpc_user_agent_prompt(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        if let CallerKind::Agent(id) = caller {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "agent '{}' cannot prompt Global CoS ('user-agent'): cascade DAG is strictly downward-only",
+                    id.scope_id
+                ),
+            ));
+        }
         let params: UserAgentPromptParams = parse_params(params)?;
         if params.prompt.trim().is_empty() {
             return Err(RpcError::new(
@@ -1212,6 +1310,8 @@ impl DaemonState {
                 mode,
                 prompt_id: None,
                 expected_epoch: params.expected_epoch,
+                from: None,
+                delegated_by: None,
                 done_tx,
             },
             mode == PromptMode::Steer,
@@ -1229,12 +1329,15 @@ impl DaemonState {
                 .map_err(map_core_err)?;
             return Ok(json!({
                 "session_id": ua_record.session_id,
+                "cos_id": USER_AGENT_SCOPE_ID,
                 "epoch": ua_record.epoch,
+                "status": "completed",
                 "accepted": true,
                 "mode": mode,
                 "was_running": was_running,
                 "reply": outcome.reply,
                 "end_entry_id": outcome.end_entry_id,
+                "provenance_chain": "user",
                 "summary": {
                     "model_turns": outcome.summary.model_turns,
                     "tool_calls_executed": outcome.summary.tool_calls_executed,
@@ -1248,10 +1351,15 @@ impl DaemonState {
 
         Ok(json!({
             "session_id": ua_record.session_id,
+            "cos_id": USER_AGENT_SCOPE_ID,
             "epoch": ua_record.epoch,
+            "status": "queued",
             "accepted": true,
             "mode": mode,
             "was_running": was_running,
+            "reply": Value::Null,
+            "end_entry_id": Value::Null,
+            "provenance_chain": "user",
         }))
     }
 
@@ -1310,10 +1418,14 @@ impl DaemonState {
             .list()
             .await
             .map_err(map_core_err)?;
+        let caller_project_cos = Self::caller_project_cos_slug(&caller);
         let summaries: Vec<_> = records
             .iter()
             .filter(|rec| include_disabled || rec.enabled)
             .filter(|rec| {
+                if let Some(ref owner_slug) = caller_project_cos {
+                    return rec.project.as_ref() == Some(owner_slug);
+                }
                 if !caller_is_global_cos {
                     return true;
                 }
@@ -1329,7 +1441,9 @@ impl DaemonState {
         Ok(json!({ "cos_agents": summaries }))
     }
 
-    pub(super) async fn rpc_cos_enable(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_cos_enable(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        Self::require_human_operator_for_cos_lifecycle(&caller, "cos.enable")?;
         let params: CosEnableParams = parse_params(params)?;
         validate_project_slug(params.project.as_str()).map_err(map_core_err)?;
 
@@ -1464,7 +1578,9 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_cos_disable(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_cos_disable(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        Self::require_human_operator_for_cos_lifecycle(&caller, "cos.disable")?;
         let params: CosDisableParams = parse_params(params)?;
         validate_project_slug(params.project.as_str()).map_err(map_core_err)?;
 
@@ -1513,6 +1629,10 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
+        // Revoke all active caller tokens for the disabled Project CoS session immediately so
+        // any retained `$EPSILON_CALLER_TOKEN` fails closed after disable.
+        self.revoke_caller_tokens_for_session(&cos_record.session_id);
+
         self.mirror_cos_to_scope_store(&cos_record)
             .await
             .map_err(map_core_err)?;
@@ -1527,6 +1647,18 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: CosStatusParams = parse_optional_params(params)?;
         let target_cos_id = Self::resolve_cos_target_id(params.cos_id, params.project)?;
+
+        let target_project_opt = parse_project_cos_scope_id(&target_cos_id);
+        if Self::caller_project_cos_slug(&caller).is_some() {
+            self.enforce_single_voice_and_project_boundary(
+                &caller,
+                target_project_opt.as_ref(),
+                false,
+                "cos.status",
+                None,
+            )
+            .await?;
+        }
 
         if let Some(slug) = parse_project_cos_scope_id(&target_cos_id) {
             let proj_res = self.project_store.lock().await.get(slug.as_str()).await;
@@ -1609,6 +1741,7 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
+        let caller_project_cos = Self::caller_project_cos_slug(&caller);
         let sealed = if caller_is_global_cos {
             self.sealed_project_slugs().await
         } else {
@@ -1616,6 +1749,16 @@ impl DaemonState {
         };
         let projects: Vec<ProjectRecord> = if let Some(ref filter_slug) = params.project {
             validate_project_slug(filter_slug.as_str()).map_err(map_core_err)?;
+            if caller_project_cos.is_some() {
+                self.enforce_single_voice_and_project_boundary(
+                    &caller,
+                    Some(filter_slug),
+                    false,
+                    "cos.digest",
+                    None,
+                )
+                .await?;
+            }
             let found = all_projects
                 .into_iter()
                 .find(|p| &p.slug == filter_slug)
@@ -1629,6 +1772,11 @@ impl DaemonState {
                     ));
                 }
             }
+        } else if let Some(ref owner_slug) = caller_project_cos {
+            all_projects
+                .into_iter()
+                .filter(|p| &p.slug == owner_slug)
+                .collect()
         } else if caller_is_global_cos {
             all_projects
                 .into_iter()
@@ -1932,10 +2080,36 @@ impl DaemonState {
             .map_err(|err| RpcError::new(RpcError::INTERNAL_ERROR, err.to_string()))
     }
 
-    pub(super) async fn rpc_cos_prompt(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_cos_prompt(
+        self: &Arc<Self>,
+        mut params: Value,
+    ) -> Result<Value, RpcError> {
+        const DEFAULT_COS_PROMPT_TIMEOUT_MS: u64 = 120_000;
+        const MIN_COS_PROMPT_TIMEOUT_MS: u64 = 1_000;
+        const MAX_COS_PROMPT_TIMEOUT_MS: u64 = 600_000;
+
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: CosPromptParams = parse_params(params)?;
+        if params.prompt.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "cos.prompt 'prompt' must not be empty",
+            ));
+        }
+
         let target_cos_id = Self::resolve_cos_target_id(params.cos_id, params.project)?;
+
+        // Target: Global CoS (`user-agent`). Strictly HumanOperator only (2-level DAG).
         if target_cos_id.as_str() == USER_AGENT_SCOPE_ID {
+            if let CallerKind::Agent(id) = caller {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "agent '{}' cannot prompt Global CoS ('user-agent'): cascade DAG is strictly downward-only",
+                        id.scope_id
+                    ),
+                ));
+            }
             let mut forwarded = serde_json::Map::new();
             forwarded.insert("prompt".to_owned(), json!(params.prompt));
             if let Some(ep) = params.expected_epoch {
@@ -1949,12 +2123,214 @@ impl DaemonState {
             }
             return self.rpc_user_agent_prompt(Value::Object(forwarded)).await;
         }
-        Err(RpcError::new(
-            error_codes::INVALID_STATE,
-            format!(
-                "cos.prompt for project CoS '{target_cos_id}' cascade is not yet enabled in v1; use session.prompt on the project CoS session_id for direct owner prompts"
-            ),
-        ))
+
+        // Target: Project CoS (`cos.<slug>`). Enforce strict 2-level downward-only DAG:
+        // - HumanOperator -> cos.<slug> (enabled): ALLOWED
+        // - Global CoS ("user-agent") -> cos.<slug> (Standard && enabled): ALLOWED (no Steer)
+        // - Any other agent (cos.<slug>, swarm worker, solo): FORBIDDEN fail-closed
+        let target_slug_str = parse_project_cos_scope_id(&target_cos_id).ok_or_else(|| {
+            RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("invalid project CoS target '{target_cos_id}'"),
+            )
+        })?;
+        let target_slug = ProjectSlug::from(target_slug_str.as_str());
+
+        let (caller_is_global_cos, prompt_from, prompt_delegated_by, provenance_chain) =
+            match &caller {
+                CallerKind::HumanOperator => (false, None, None, "user".to_owned()),
+                CallerKind::Agent(id) if id.scope_id.as_str() == USER_AGENT_SCOPE_ID => (
+                    true,
+                    Some("chief-of-staff".to_owned()),
+                    Some("user".to_owned()),
+                    format!("user{}chief-of-staff", epsilon_core::DELEGATION_CHAIN_SEP),
+                ),
+                CallerKind::Agent(id) => {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "agent '{}' is forbidden from calling cos.prompt on '{target_cos_id}': cascade DAG allows only HumanOperator or Global CoS downward delegation",
+                            id.scope_id
+                        ),
+                    ));
+                }
+            };
+
+        let not_found_err = || {
+            RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("project CoS '{target_cos_id}' not found"),
+            )
+        };
+
+        // Uniform NOT_FOUND anti-oracle for Global CoS targeting Sealed or missing projects.
+        if caller_is_global_cos && self.is_project_sealed(&target_slug).await {
+            return Err(not_found_err());
+        }
+
+        // Load Project CoS record WITHOUT silent lazy-init.
+        let (cos_record, session_path) = {
+            let store = self
+                .cos_registry
+                .lock()
+                .await
+                .instance(&target_cos_id)
+                .map_err(map_core_err)?;
+            let Some(rec) = store.status().await.map_err(map_core_err)? else {
+                return Err(not_found_err());
+            };
+            if caller_is_global_cos && rec.boundary == CosBoundaryPolicy::Sealed {
+                return Err(not_found_err());
+            }
+            if !rec.enabled {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!("project CoS '{target_cos_id}' is disabled"),
+                ));
+            }
+            if let Some(expected) = params.expected_epoch {
+                store.assert_epoch(expected).await.map_err(map_core_err)?;
+            }
+            (rec, store.session_path())
+        };
+
+        let mode = params.mode.unwrap_or(PromptMode::Normal);
+        if caller_is_global_cos && mode == PromptMode::Steer {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "Global CoS cannot use PromptMode::Steer on '{target_cos_id}' (must never preempt an active owner conversation); use Normal or FollowUp"
+                ),
+            ));
+        }
+
+        // Fail closed on fenced mesh-peer-pinned servers (`[D56]`, `[D71]`, `PR-08`).
+        let pinned_server = match &cos_record.placement {
+            UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+        };
+        if is_ed25519_peer_id_hex(pinned_server) {
+            let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
+            self.cos_registry
+                .lock()
+                .await
+                .instance(&target_cos_id)
+                .map_err(map_core_err)?
+                .assert_active_home_writer(local_peer.as_str())
+                .await
+                .map_err(map_core_err)?;
+        }
+
+        // Load ONLY the target `cos.<slug>` session; NEVER acquire `GlobalCoS.agent.lock()`.
+        let record = self
+            .ensure_cos_session_loaded(&cos_record, &session_path)
+            .await
+            .map_err(map_core_err)?;
+
+        // Re-verify epoch fence immediately before enqueuing if caller supplied one.
+        if let Some(expected) = params.expected_epoch {
+            self.cos_registry
+                .lock()
+                .await
+                .instance(&target_cos_id)
+                .map_err(map_core_err)?
+                .assert_epoch(expected)
+                .await
+                .map_err(map_core_err)?;
+        }
+
+        let wait = params.wait.unwrap_or(true);
+        let timeout_ms = params
+            .timeout_ms
+            .unwrap_or(DEFAULT_COS_PROMPT_TIMEOUT_MS)
+            .clamp(MIN_COS_PROMPT_TIMEOUT_MS, MAX_COS_PROMPT_TIMEOUT_MS);
+        let (done_tx, done_rx) = if wait {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        let was_running = self.enqueue_session_work(
+            Arc::clone(&record),
+            PendingSessionWork::Prompt {
+                text: params.prompt,
+                mode,
+                prompt_id: params.idempotency_key,
+                expected_epoch: params.expected_epoch,
+                from: prompt_from,
+                delegated_by: prompt_delegated_by,
+                done_tx,
+            },
+            mode == PromptMode::Steer,
+        );
+
+        if let Some(rx) = done_rx {
+            match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx).await {
+                Ok(Ok(Ok(outcome))) => {
+                    return Ok(json!({
+                        "session_id": cos_record.session_id,
+                        "cos_id": target_cos_id,
+                        "project": target_slug,
+                        "epoch": cos_record.epoch,
+                        "status": "completed",
+                        "accepted": true,
+                        "mode": mode,
+                        "was_running": was_running,
+                        "reply": outcome.reply,
+                        "end_entry_id": outcome.end_entry_id,
+                        "provenance_chain": provenance_chain,
+                        "summary": {
+                            "model_turns": outcome.summary.model_turns,
+                            "tool_calls_executed": outcome.summary.tool_calls_executed,
+                            "tool_calls_skipped": outcome.summary.tool_calls_skipped,
+                            "cancelled": outcome.summary.cancelled,
+                            "total_usage": outcome.summary.total_usage,
+                            "final_state": outcome.summary.final_state,
+                        }
+                    }));
+                }
+                Ok(Ok(Err(core_err))) => return Err(map_core_err(core_err)),
+                Ok(Err(_)) => {
+                    return Err(RpcError::new(
+                        RpcError::INTERNAL_ERROR,
+                        format!(
+                            "project CoS '{target_cos_id}' turn runner dropped before completing"
+                        ),
+                    ));
+                }
+                Err(_elapsed) => {
+                    // Timeout: return `timed_out_in_progress` cleanly WITHOUT killing or
+                    // corrupting the in-flight `cos.<slug>` turn!
+                    return Ok(json!({
+                        "session_id": cos_record.session_id,
+                        "cos_id": target_cos_id,
+                        "project": target_slug,
+                        "epoch": cos_record.epoch,
+                        "status": "timed_out_in_progress",
+                        "accepted": true,
+                        "mode": mode,
+                        "was_running": was_running,
+                        "reply": Value::Null,
+                        "end_entry_id": Value::Null,
+                        "provenance_chain": provenance_chain,
+                    }));
+                }
+            }
+        }
+
+        Ok(json!({
+            "session_id": cos_record.session_id,
+            "cos_id": target_cos_id,
+            "project": target_slug,
+            "epoch": cos_record.epoch,
+            "status": "queued",
+            "accepted": true,
+            "mode": mode,
+            "was_running": was_running,
+            "reply": Value::Null,
+            "end_entry_id": Value::Null,
+            "provenance_chain": provenance_chain,
+        }))
     }
 
     fn strip_cos_target_and_require_mesh_cos(
@@ -2016,23 +2392,34 @@ impl DaemonState {
 
     pub(super) async fn rpc_cos_migrate(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        Self::require_human_operator_for_cos_lifecycle(&caller, "cos.migrate")?;
         let forwarded = Self::strip_cos_target_and_require_mesh_cos(params, "cos.migrate")?;
         self.rpc_user_agent_migrate(forwarded).await
     }
 
-    pub(super) async fn rpc_cos_fence(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_cos_fence(
+        self: &Arc<Self>,
+        mut params: Value,
+    ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        Self::require_human_operator_for_cos_lifecycle(&caller, "cos.fence")?;
         let forwarded = Self::strip_cos_target_and_require_mesh_cos(params, "cos.fence")?;
         self.rpc_user_agent_fence(forwarded).await
     }
 
-    pub(super) async fn rpc_cos_backup_export(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_cos_backup_export(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        Self::require_human_operator_for_cos_lifecycle(&caller, "cos.backup.export")?;
         let forwarded = Self::strip_cos_target_and_require_mesh_cos(params, "cos.backup.export")?;
         self.rpc_user_agent_backup_export(forwarded).await
     }
 
-    pub(super) async fn rpc_cos_backup_apply(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_cos_backup_apply(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        Self::require_human_operator_for_cos_lifecycle(&caller, "cos.backup.apply")?;
         let forwarded = Self::strip_cos_target_and_require_mesh_cos(params, "cos.backup.apply")?;
         self.rpc_user_agent_backup_apply(forwarded).await
     }

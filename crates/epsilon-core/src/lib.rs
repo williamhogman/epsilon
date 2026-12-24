@@ -67,12 +67,14 @@ pub use bubble::{
 pub use bus::{
     ActiveWriterLease, ActiveWriterLeasePolicy, BusTransport,
     CardTriageState as ScopeCardTriageState, DEFAULT_LEASE_HEARTBEAT_MS,
-    DEFAULT_LEASE_PRE_EXPIRY_KILLPG_MARGIN_MS, DEFAULT_LEASE_TTL_MS, EnvelopeCipher,
-    FileTransferReceiver, JoinCertAuthorizer, LeaseGrantRecord, LeaseGuardDecision, MemoryConflict,
-    MemoryMaterialization, OfflineSwarmSync, ScopeSyncEnvelope, ScopeSyncLog, ScopeSyncOpKind,
-    SessionDagProjection, SignatureSigner, SignatureVerifier, chunk_file_for_transfer,
-    constant_time_eq, hash_swarm_id, issue_join_cert, open_rendezvous_envelope,
-    seal_rendezvous_envelope, sha256, sha256_hex, validate_transfer_rel_path,
+    DEFAULT_LEASE_PRE_EXPIRY_KILLPG_MARGIN_MS, DEFAULT_LEASE_TTL_MS, DELEGATION_CHAIN_SEP,
+    DelegationChain, EnvelopeCipher, FileTransferReceiver, JoinCertAuthorizer, LeaseGrantRecord,
+    LeaseGuardDecision, MAX_DELEGATED_BY_LEN, MAX_DELEGATION_HOP_LEN, MAX_DELEGATION_HOPS,
+    MemoryConflict, MemoryMaterialization, OfflineSwarmSync, ScopeSyncEnvelope, ScopeSyncLog,
+    ScopeSyncOpKind, SessionDagProjection, SignatureSigner, SignatureVerifier,
+    chunk_file_for_transfer, constant_time_eq, hash_swarm_id, issue_join_cert,
+    open_rendezvous_envelope, seal_rendezvous_envelope, sha256, sha256_hex,
+    validate_transfer_rel_path,
 };
 pub use circuit_breaker::{
     BreakerState, DEFAULT_BREAKER_COOLDOWN_MS, DEFAULT_BREAKER_FAILURE_THRESHOLD,
@@ -120,8 +122,9 @@ pub use dispatch::{
 pub use epsilon_crypto::{CryptoError, CryptoResult};
 pub use error::{CoreError, CoreResult};
 pub use inbox::{
-    CardTriageStore, InboxProjectionInput, cmp_inbox_projection_items, merge_inbox_snapshots,
-    project_inbox,
+    CardTriageStore, InboxProjectionInput, META_COS_TRIAGE_BY, META_COS_TRIAGE_RECOMMENDATION,
+    META_COS_TRIAGE_TS_MS, canonical_cos_triage_by, cmp_inbox_projection_items,
+    merge_inbox_snapshots, project_inbox,
 };
 pub use liveness::{
     ExplicitWaitHint, ExternalUnixIpc, ExternalWaitReason, FileLockWait, LivenessClassification,
@@ -229,9 +232,10 @@ pub use swarm::{
     OWNER_ACTOR_NAME, RESERVED_SYSTEM_ACTORS, SYSTEM_ACTOR_NAME, SwarmDeps, SwarmManager,
     SwarmStallAlert, WakeUpDelivery, WakeUpMode, canonical_approval_card_response_bytes,
     canonical_board_kind, extract_board_event, extract_card_triage, is_authorized_system_actor,
-    is_internal_board_meta_card, is_reserved_system_slug, parse_mentions,
-    sign_approval_card_response, upcast_board_entry, upcast_legacy_entry_to_card_payload,
-    validate_member_slug, verify_approval_card_response_signature,
+    is_authorized_system_actor_for_project, is_internal_board_meta_card, is_reserved_system_slug,
+    parse_mentions, sign_approval_card_response, upcast_board_entry,
+    upcast_legacy_entry_to_card_payload, validate_member_slug,
+    verify_approval_card_response_signature,
 };
 pub use tools::ToolRegistry;
 pub use user_agent::{

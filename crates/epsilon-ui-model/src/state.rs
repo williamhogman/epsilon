@@ -9579,7 +9579,7 @@ impl WebUiState {
                     self.model_config = meta.model.clone();
                 }
             }
-            EntryKind::UserMessage { text, mode } => {
+            EntryKind::UserMessage { text, mode, .. } => {
                 if let Some(pos) = self.queued_prompts.iter().position(|q| q.text == *text) {
                     self.queued_prompts.remove(pos);
                 }
@@ -12471,6 +12471,9 @@ mod state_engine_tests {
             kind: EntryKind::UserMessage {
                 text: "Hello from NEW session".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };
@@ -12494,6 +12497,9 @@ mod state_engine_tests {
             kind: EntryKind::UserMessage {
                 text: "Stale OLD session".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };
@@ -14271,6 +14277,9 @@ mod state_engine_tests {
             kind: EntryKind::UserMessage {
                 text: text.to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         };

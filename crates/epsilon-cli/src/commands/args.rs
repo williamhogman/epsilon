@@ -1783,19 +1783,74 @@ pub struct UserAgentArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum UserAgentCommands {
-    /// Initialize the persistent Chief of Staff agent pinned to a chosen home server.
+    /// List configured Chief of Staff instances (Global CoS and Project CoS).
+    List {
+        /// Include disabled Project CoS instances.
+        #[arg(long)]
+        include_disabled: bool,
+    },
+    /// Initialize Global CoS (when `--project` is omitted) or enable a Project CoS (`--project`).
     Init {
-        /// Home server identifier to pin Chief of Staff to.
+        /// Optional project slug to enable a dedicated Project CoS (`cos.<slug>`).
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+        /// Home server identifier to pin CoS to (required for Global CoS, optional for Project CoS).
         #[arg(long, value_name = "ID")]
-        server: String,
-        /// Optional model identifier for Chief of Staff.
+        server: Option<String>,
+        /// Optional model identifier for CoS.
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
+        /// Project CoS boundary policy (`standard` or `sealed`).
+        #[arg(long, value_name = "standard|sealed")]
+        boundary: Option<String>,
+        /// Project CoS replication scope (`mesh_wide` or `owner_devices_only`).
+        #[arg(long, value_name = "mesh_wide|owner_devices_only")]
+        replication: Option<String>,
+    },
+    /// Enable a dedicated Project Chief of Staff (`cos.<slug>`).
+    Enable {
+        /// Target project slug.
+        #[arg(long, value_name = "SLUG")]
+        project: String,
+        /// Optional home server identifier.
+        #[arg(long, value_name = "ID")]
+        server: Option<String>,
+        /// Optional model identifier.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Boundary policy (`standard` or `sealed`).
+        #[arg(long, value_name = "standard|sealed")]
+        boundary: Option<String>,
+        /// Replication scope (`mesh_wide` or `owner_devices_only`).
+        #[arg(long, value_name = "mesh_wide|owner_devices_only")]
+        replication: Option<String>,
+    },
+    /// Disable a Project Chief of Staff (`cos.<slug>`).
+    Disable {
+        /// Target project slug.
+        #[arg(long, value_name = "SLUG")]
+        project: String,
     },
     /// Show the current Chief of Staff placement, monotonic epoch, and session ID.
-    Status,
+    Status {
+        /// Optional project slug to query `cos.<slug>` status instead of Global CoS.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+    },
+    /// Read a fast zero-LLM digest snapshot across projects (or one `--project`).
+    Digest {
+        /// Optional project slug filter.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+        /// Omit Project CoS `MEMORY.md` status summaries.
+        #[arg(long)]
+        no_memory: bool,
+    },
     /// Migrate Chief of Staff to a new pinned home server, bumping `epoch += 1`.
     Migrate {
+        /// Optional project slug (`cos.migrate` on project CoS).
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
         /// New home server identifier.
         #[arg(long, value_name = "ID")]
         server: String,
@@ -1803,13 +1858,25 @@ pub enum UserAgentCommands {
         #[arg(long, value_name = "N")]
         expected_epoch: u64,
     },
-    /// Ask Chief of Staff a question or coordinate across projects and swarms.
+    /// Ask Global CoS or delegate to a Project CoS (`--project <slug>`).
     Ask {
+        /// Optional project slug to prompt `cos.<slug>` via `cos.prompt`.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
         /// Optional expected epoch fence.
         #[arg(long, value_name = "N")]
         expected_epoch: Option<u64>,
-        /// Prompt words joined with spaces.
-        #[arg(required = true, num_args = 1.., value_name = "PROMPT")]
+        /// Queue the prompt and return immediately (`status = "queued"`).
+        #[arg(long)]
+        no_wait: bool,
+        /// Synchronous wait timeout in milliseconds (`1000..=600000`, default `120000`).
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+        /// Read prompt body from a file path or `-` for stdin.
+        #[arg(long, value_name = "PATH|-")]
+        file: Option<String>,
+        /// Prompt words joined with spaces (optional when `--file` is supplied).
+        #[arg(num_args = 0.., value_name = "PROMPT")]
         prompt: Vec<String>,
     },
 }

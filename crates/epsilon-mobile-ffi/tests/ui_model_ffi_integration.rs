@@ -770,6 +770,9 @@ fn golden_ui_model_section_json_fixtures_match_deterministically() {
             kind: EntryKind::UserMessage {
                 text: "Summarize the unified UI model status.".to_owned(),
                 mode: PromptMode::FollowUp,
+
+                from: None,
+                delegated_by: None,
             },
         };
         let _ = apply_wire(

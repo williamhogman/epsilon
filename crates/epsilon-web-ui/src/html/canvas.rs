@@ -2064,6 +2064,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: "Line 1\nLine 2".to_owned(),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },
@@ -2074,6 +2077,9 @@ mod tests {
                 kind: EntryKind::UserMessage {
                     text: String::new(),
                     mode: PromptMode::Normal,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },

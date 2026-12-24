@@ -819,58 +819,170 @@ fn validate_sha256_hex(hex: &str) -> CoreResult<()> {
 }
 
 /// Maximum length in UTF-8 bytes/chars for `delegated_by` provenance (`PR-08`).
-pub const MAX_DELEGATED_BY_LEN: usize = 64;
+pub const MAX_DELEGATED_BY_LEN: usize = 128;
+
+/// Maximum length in UTF-8 bytes/chars for a single hop inside `delegated_by` (`PR-08`).
+pub const MAX_DELEGATION_HOP_LEN: usize = 64;
+
+/// Maximum number of hops in a chained `delegated_by` provenance string (`PR-08`).
+pub const MAX_DELEGATION_HOPS: usize = 4;
+
+/// Canonical zero-whitespace delimiter separating hops in chained provenance (`PR-08`).
+pub const DELEGATION_CHAIN_SEP: &str = "->";
+
+/// Strongly-typed validated chained provenance (`PR-08`), serialized with `"->"` delimiter
+/// (e.g. `"user"` or `"user->chief-of-staff"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationChain {
+    hops: Vec<String>,
+}
+
+impl DelegationChain {
+    /// Parse and validate a raw `delegated_by` string (single-hop `"user"` or chained
+    /// `"user->chief-of-staff"`).
+    pub fn parse(raw: &str) -> CoreResult<Self> {
+        let trimmed = raw.trim();
+        let cleaned = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        if cleaned.is_empty() {
+            return Err(CoreError::InvalidEntry(
+                "'delegated_by' must not be empty".to_owned(),
+            ));
+        }
+        if cleaned.len() > MAX_DELEGATED_BY_LEN || cleaned.chars().count() > MAX_DELEGATED_BY_LEN {
+            return Err(CoreError::InvalidEntry(format!(
+                "'delegated_by' must be <= {MAX_DELEGATED_BY_LEN} characters"
+            )));
+        }
+        if cleaned
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '@')
+        {
+            return Err(CoreError::InvalidEntry(format!(
+                "'delegated_by' ('{cleaned}') contains invalid whitespace, '@', or control characters"
+            )));
+        }
+        let hops: Vec<String> = cleaned
+            .split(DELEGATION_CHAIN_SEP)
+            .map(str::to_owned)
+            .collect();
+        Self::from_hops(hops)
+    }
+
+    /// Construct and validate a `DelegationChain` from individual hop strings.
+    pub fn from_hops(hops: Vec<String>) -> CoreResult<Self> {
+        if hops.is_empty() {
+            return Err(CoreError::InvalidEntry(
+                "'delegated_by' must contain at least one hop".to_owned(),
+            ));
+        }
+        if hops.len() > MAX_DELEGATION_HOPS {
+            return Err(CoreError::InvalidEntry(format!(
+                "'delegated_by' exceeds maximum of {MAX_DELEGATION_HOPS} hops"
+            )));
+        }
+        let mut seen_lower: Vec<String> = Vec::with_capacity(hops.len());
+        for (idx, hop) in hops.iter().enumerate() {
+            if hop.is_empty() {
+                return Err(CoreError::InvalidEntry(
+                    "'delegated_by' contains an empty hop".to_owned(),
+                ));
+            }
+            if hop.len() > MAX_DELEGATION_HOP_LEN || hop.chars().count() > MAX_DELEGATION_HOP_LEN {
+                return Err(CoreError::InvalidEntry(format!(
+                    "'delegated_by' hop '{hop}' exceeds maximum of {MAX_DELEGATION_HOP_LEN} characters"
+                )));
+            }
+            if hop
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '@')
+            {
+                return Err(CoreError::InvalidEntry(format!(
+                    "'delegated_by' hop '{hop}' contains invalid whitespace, '@', or control characters"
+                )));
+            }
+            if idx > 0 && hop.eq_ignore_ascii_case("user") {
+                return Err(CoreError::InvalidEntry(
+                    "'user' can only appear as the root principal (hop 0) in 'delegated_by'"
+                        .to_owned(),
+                ));
+            }
+            let lower = hop.to_ascii_lowercase();
+            if seen_lower.contains(&lower) {
+                return Err(CoreError::InvalidEntry(format!(
+                    "duplicate hop '{hop}' in 'delegated_by' chain is not allowed"
+                )));
+            }
+            seen_lower.push(lower);
+        }
+        let canonical = hops.join(DELEGATION_CHAIN_SEP);
+        if canonical.len() > MAX_DELEGATED_BY_LEN
+            || canonical.chars().count() > MAX_DELEGATED_BY_LEN
+        {
+            return Err(CoreError::InvalidEntry(format!(
+                "'delegated_by' must be <= {MAX_DELEGATED_BY_LEN} characters"
+            )));
+        }
+        Ok(Self { hops })
+    }
+
+    /// Parse and validate `raw` against acting sender `from`, enforcing hard anti-impersonation
+    /// and cycle / self-delegation prevention (`PR-08`).
+    pub fn validate_for_sender(from: &str, raw: &str) -> CoreResult<Self> {
+        let from_norm = from.trim().trim_start_matches('@');
+        if from_norm.is_empty() {
+            return Err(CoreError::InvalidEntry(
+                "board sender 'from' must not be empty".to_owned(),
+            ));
+        }
+        let chain = Self::parse(raw)?;
+        if from_norm.eq_ignore_ascii_case("user") {
+            return Err(CoreError::InvalidEntry(
+                "from: \"user\" cannot be forged via delegated_by; delegated agents must post under their own identity such as \"chief-of-staff\""
+                    .to_owned(),
+            ));
+        }
+        if chain
+            .hops
+            .iter()
+            .any(|hop| hop.eq_ignore_ascii_case(from_norm))
+        {
+            return Err(CoreError::InvalidEntry(format!(
+                "self-delegation or cycle is not allowed: sender 'from' ('{from_norm}') must not appear in 'delegated_by' ('{}')",
+                chain.to_canonical_string()
+            )));
+        }
+        Ok(chain)
+    }
+
+    pub fn hops(&self) -> &[String] {
+        &self.hops
+    }
+
+    pub fn to_canonical_string(&self) -> String {
+        self.hops.join(DELEGATION_CHAIN_SEP)
+    }
+}
+
+impl std::fmt::Display for DelegationChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_canonical_string())
+    }
+}
 
 /// Validate and normalize non-impersonating `delegated_by` provenance (`[D83]`, `PR-08`).
 ///
-/// - Trims whitespace and strips optional leading `@`.
-/// - Rejects empty strings, lengths `> 64`, control characters, or embedded whitespace.
-/// - **Hard anti-impersonation (`PR-08`)**: rejects any `delegated_by` when `from` is `"user"`
-///   (case-insensitive, ignoring optional leading `@`), because delegated agents must post under
-///   their own identity (e.g. `"chief-of-staff"`) and may never forge `from: "user"`.
-/// - Rejects self-delegation (`delegated_by == from`, case-insensitive).
+/// Supports lossless single-hop (`"user"`) and canonical `"->"`-delimited chains
+/// (`"user->chief-of-staff"`, up to 4 hops, `<= 128` chars total, `<= 64` chars per hop):
+/// - Rejects empty strings/hops, whitespace/`@`/control chars, lengths `> 128`.
+/// - **Hard anti-impersonation (`PR-08`)**: rejects any `delegated_by` when `from` is `"user"`.
+/// - Rejects `"user"` at any hop index `> 0` (owner can only be the root principal).
+/// - Rejects duplicate hops in the chain and rejects `from` appearing anywhere in the chain.
 pub fn validate_delegated_by(from: &str, delegated_by: Option<&str>) -> CoreResult<Option<String>> {
     let Some(raw) = delegated_by else {
         return Ok(None);
     };
-    let from_norm = from.trim().trim_start_matches('@');
-    if from_norm.is_empty() {
-        return Err(CoreError::InvalidEntry(
-            "board sender 'from' must not be empty".to_owned(),
-        ));
-    }
-    let trimmed = raw.trim();
-    let cleaned = trimmed.strip_prefix('@').unwrap_or(trimmed);
-    if cleaned.is_empty() {
-        return Err(CoreError::InvalidEntry(
-            "'delegated_by' must not be empty".to_owned(),
-        ));
-    }
-    if cleaned.len() > MAX_DELEGATED_BY_LEN || cleaned.chars().count() > MAX_DELEGATED_BY_LEN {
-        return Err(CoreError::InvalidEntry(format!(
-            "'delegated_by' must be <= {MAX_DELEGATED_BY_LEN} characters"
-        )));
-    }
-    if cleaned
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || c == '@')
-    {
-        return Err(CoreError::InvalidEntry(format!(
-            "'delegated_by' ('{cleaned}') contains invalid whitespace, '@', or control characters"
-        )));
-    }
-    if from_norm.eq_ignore_ascii_case("user") {
-        return Err(CoreError::InvalidEntry(
-            "from: \"user\" cannot be forged via delegated_by; delegated agents must post under their own identity such as \"chief-of-staff\""
-                .to_owned(),
-        ));
-    }
-    if cleaned.eq_ignore_ascii_case(from_norm) {
-        return Err(CoreError::InvalidEntry(format!(
-            "self-delegation is not allowed: 'delegated_by' ('{cleaned}') must differ from 'from' ('{from_norm}')"
-        )));
-    }
-    Ok(Some(cleaned.to_owned()))
+    let chain = DelegationChain::validate_for_sender(from, raw)?;
+    Ok(Some(chain.to_canonical_string()))
 }
 
 fn validate_sync_op_kind(kind: &SyncOpKind) -> CoreResult<()> {
@@ -2570,11 +2682,13 @@ impl ScopeSyncLog {
         for env in self.ops.values() {
             match &env.kind {
                 ScopeSyncOpKind::CardTriage(op) if op.card_id == card_id => {
-                    snoozed_until_ms = op.snoozed_until_ms;
-                    wake_on_activity = op.wake_on_activity;
-                    last_actor = Some(op.actor.clone());
-                    updated_at_ms = Some(op.updated_at_ms);
-                    woken_by_op_id = None;
+                    if !op.is_recommend() {
+                        snoozed_until_ms = op.snoozed_until_ms;
+                        wake_on_activity = op.wake_on_activity;
+                        last_actor = Some(op.actor.clone());
+                        updated_at_ms = Some(op.updated_at_ms);
+                        woken_by_op_id = None;
+                    }
                 }
                 ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPostV2 {
                     thread_id,
@@ -2929,17 +3043,73 @@ mod tests {
         assert!(validate_delegated_by("chief-of-staff", Some("chief-of-staff")).is_err());
         assert!(validate_delegated_by("chief-of-staff", Some("@CHIEF-OF-STAFF")).is_err());
 
-        // Empty, control, whitespace, or >64 chars must fail closed.
-        let too_long = "a".repeat(MAX_DELEGATED_BY_LEN + 1);
+        // Chained provenance ("->") up to 4 hops is accepted losslessly.
+        assert_eq!(
+            validate_delegated_by("cos/alpha", Some("user->chief-of-staff")).unwrap(),
+            Some("user->chief-of-staff".to_owned())
+        );
+        let chain = DelegationChain::validate_for_sender("cos/alpha", "user->chief-of-staff")
+            .expect("valid 2-hop chain");
+        assert_eq!(chain.hops(), &["user", "chief-of-staff"]);
+        assert_eq!(chain.to_canonical_string(), "user->chief-of-staff");
+        assert_eq!(
+            validate_delegated_by(
+                "worker-1",
+                Some("user->chief-of-staff->cos/alpha->coordinator")
+            )
+            .unwrap(),
+            Some("user->chief-of-staff->cos/alpha->coordinator".to_owned())
+        );
+
+        // >4 hops must fail closed.
+        assert!(
+            validate_delegated_by("worker-1", Some("user->a->b->c->d")).is_err(),
+            "5-hop chain must fail closed"
+        );
+
+        // "user" at hop index > 0 must fail closed.
+        assert!(
+            validate_delegated_by("cos/alpha", Some("chief-of-staff->user")).is_err(),
+            "user at hop > 0 must fail closed"
+        );
+        assert!(
+            validate_delegated_by("cos/alpha", Some("a->USER->b")).is_err(),
+            "USER at hop > 0 must fail closed"
+        );
+
+        // Duplicate hops and sender cycles must fail closed.
+        assert!(
+            validate_delegated_by("cos/alpha", Some("user->chief-of-staff->chief-of-staff"))
+                .is_err(),
+            "duplicate hop must fail closed"
+        );
+        assert!(
+            validate_delegated_by("cos/alpha", Some("user->cos/alpha->chief-of-staff")).is_err(),
+            "sender appearing in chain must fail closed"
+        );
+        assert!(
+            validate_delegated_by("COS/ALPHA", Some("user->cos/alpha")).is_err(),
+            "case-insensitive sender cycle must fail closed"
+        );
+
+        // Empty, control, whitespace, empty hops, >64 hop, or >128 total must fail closed.
+        let too_long_total = "a".repeat(MAX_DELEGATED_BY_LEN + 1);
+        let too_long_hop = format!("user->{}", "b".repeat(MAX_DELEGATION_HOP_LEN + 1));
         for bad in [
             "",
             "   ",
             "@",
             "bad name",
+            "user -> chief-of-staff",
             "bad\nname",
             "bad\0name",
             "@@user",
-            &too_long,
+            "user->@chief-of-staff",
+            "user->",
+            "->user",
+            "user->->chief-of-staff",
+            &too_long_hop,
+            &too_long_total,
         ] {
             assert!(
                 validate_delegated_by("chief-of-staff", Some(bad)).is_err(),
@@ -3195,6 +3365,9 @@ mod tests {
             EntryKind::UserMessage {
                 text: "root".to_owned(),
                 mode: epsilon_proto::PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
         );
         let env0 = log_a.create_signed_envelope(
@@ -3223,6 +3396,9 @@ mod tests {
             EntryKind::UserMessage {
                 text: "branch A".to_owned(),
                 mode: epsilon_proto::PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
         );
         let env_a1 = log_a.create_signed_envelope(
@@ -3244,6 +3420,9 @@ mod tests {
             EntryKind::UserMessage {
                 text: "branch B".to_owned(),
                 mode: epsilon_proto::PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
         );
         let env_b1 = log_b.create_signed_envelope(
@@ -3324,6 +3503,8 @@ mod tests {
                 snoozed_until_ms: Some(10_000),
                 wake_on_activity: true,
                 updated_at_ms: 1_000,
+
+                recommendation: None,
             }),
             &signer_a,
         );
@@ -3464,6 +3645,9 @@ mod tests {
             EntryKind::UserMessage {
                 text: "worker ancestor".to_owned(),
                 mode: epsilon_proto::PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
         );
         let w_e0 = log.create_signed_envelope(
@@ -3499,6 +3683,9 @@ mod tests {
             EntryKind::UserMessage {
                 text: "owner child".to_owned(),
                 mode: epsilon_proto::PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
         );
         let o_e1 = log.create_signed_envelope(
@@ -3533,6 +3720,9 @@ mod tests {
                     EntryKind::UserMessage {
                         text: "unauthorized".to_owned(),
                         mode: epsilon_proto::PromptMode::Normal,
+
+                        from: None,
+                        delegated_by: None,
                     },
                 ),
             },

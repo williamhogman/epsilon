@@ -5902,7 +5902,7 @@ impl AppState {
                 self.session_meta = Some(meta.clone());
                 self.seen_entry_ids.insert(entry.id.clone());
             }
-            EntryKind::UserMessage { text, mode } => {
+            EntryKind::UserMessage { text, mode, .. } => {
                 if self.seen_entry_ids.insert(entry.id.clone()) {
                     self.transcript.push(TranscriptItem::UserMessage {
                         id: Some(entry.id.clone()),

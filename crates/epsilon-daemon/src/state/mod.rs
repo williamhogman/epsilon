@@ -96,6 +96,23 @@ pub(crate) struct ActiveArtifactUploadAuth {
     pub(crate) is_user_agent: bool,
 }
 
+/// RAII guard clearing `DaemonState::active_turn_delegation` unconditionally when a CoS turn
+/// finishes, cancels, errors, or panics (`PR-08`, Slice A2).
+pub(crate) struct ActiveTurnDelegationGuard {
+    state: Arc<DaemonState>,
+    session_id: SessionId,
+}
+
+impl Drop for ActiveTurnDelegationGuard {
+    fn drop(&mut self) {
+        self.state
+            .active_turn_delegation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.session_id);
+    }
+}
+
 /// Server-side authenticated identity bound to a minted `EPSILON_CALLER_TOKEN` (`#7 §3.2`, `F2-C4`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerIdentity {
@@ -303,6 +320,8 @@ pub(crate) enum PendingSessionWork {
         mode: PromptMode,
         prompt_id: Option<String>,
         expected_epoch: Option<u64>,
+        from: Option<String>,
+        delegated_by: Option<String>,
         done_tx: Option<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
     },
     Notice {
@@ -502,6 +521,10 @@ pub struct DaemonState {
     legacy_shim_counters: LegacyShimCounters,
     /// Server-side `SHA-256(token) -> CallerIdentity` registry (`#7 §3.2`, `F2-C4`).
     caller_tokens: StdMutex<BTreeMap<String, CallerIdentity>>,
+    /// Server-derived active turn delegation hops for currently executing CoS turns (Slice A2,
+    /// `PR-08`): direct owner turn => `["user"]`, cascaded turn from Global CoS =>
+    /// `["user", "chief-of-staff"]`. Cleared unconditionally by [`ActiveTurnDelegationGuard`].
+    active_turn_delegation: StdMutex<BTreeMap<SessionId, Vec<String>>>,
     /// Per-scope cumulative recovery & agent-spawn budget breakers (`#7 §3.2`, `F2-C4`).
     scope_recovery_budgets: StdMutex<BTreeMap<ScopeId, ScopeRecoveryBudgetState>>,
     recovery_budget_config: StdMutex<ScopeRecoveryBudgetConfig>,
@@ -863,6 +886,7 @@ impl DaemonState {
             pairing_service: Arc::new(crate::pairing_service::PairingServiceController::new()),
             legacy_shim_counters: LegacyShimCounters::new(),
             caller_tokens: StdMutex::new(BTreeMap::new()),
+            active_turn_delegation: StdMutex::new(BTreeMap::new()),
             scope_recovery_budgets: StdMutex::new(BTreeMap::new()),
             recovery_budget_config: StdMutex::new(ScopeRecoveryBudgetConfig::default()),
             active_barriers: StdMutex::new(BTreeMap::new()),
@@ -2109,6 +2133,265 @@ impl DaemonState {
         matches!(caller, CallerKind::Agent(id) if id.scope_id.as_str() == USER_AGENT_SCOPE_ID)
     }
 
+    /// Return the owning [`ProjectSlug`] iff `caller` is a Project CoS (`cos.<slug>`)
+    /// authenticating via a daemon-minted `caller_token`.
+    pub(crate) fn caller_project_cos_slug(caller: &CallerKind) -> Option<ProjectSlug> {
+        match caller {
+            CallerKind::Agent(id) => epsilon_core::parse_project_cos_scope_id(&id.scope_id),
+            CallerKind::HumanOperator => None,
+        }
+    }
+
+    /// Return `true` iff `project` currently has an enabled Project CoS (`cos.<project>`).
+    pub(crate) async fn is_project_cos_enabled(&self, project: &ProjectSlug) -> bool {
+        let Ok(cos_id) = epsilon_core::project_cos_scope_id(project) else {
+            return false;
+        };
+        let Ok(store) = self.cos_registry.lock().await.instance(&cos_id) else {
+            return false;
+        };
+        store
+            .status()
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|rec| rec.enabled)
+    }
+
+    /// Centralized Strict Single-Voice Delegation Gate & `[D58]` Project Boundary Enforcement
+    /// (Slice A2):
+    /// - `HumanOperator`: always permitted.
+    /// - Global CoS (`user-agent`):
+    ///   - Any `Sealed` project target fails closed with uniform `NOT_FOUND` anti-oracle.
+    ///   - Any mutating RPC targeting a project with `cos.<slug>` enabled fails closed with
+    ///     `INVALID_STATE` (must delegate via `cos.prompt` / `epsilon cos ask --project <slug>`).
+    /// - Project CoS (`cos.<slug_a>`):
+    ///   - Fails closed on ANY read or mutation targeting a project other than `Some(slug_a)`
+    ///     (returning uniform `NOT_FOUND` if target is `Sealed`, else `INVALID_STATE`).
+    ///
+    /// When `sealed_not_found_msg` is `Some(msg)` (for RPCs addressing a `swarm_id`, `scope_id`,
+    /// or `card_id` rather than an explicit project slug), `Sealed` rejections return `msg` so
+    /// confidential `Sealed` project slugs are NEVER leaked and the error is indistinguishable
+    /// from a missing target resource.
+    pub(crate) async fn enforce_single_voice_and_project_boundary(
+        &self,
+        caller: &CallerKind,
+        target_project: Option<&ProjectSlug>,
+        is_mutating: bool,
+        op_name: &str,
+        sealed_not_found_msg: Option<&str>,
+    ) -> Result<(), RpcError> {
+        let sealed_not_found = |slug: &ProjectSlug| {
+            let msg = sealed_not_found_msg
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("project '{slug}' not found"));
+            RpcError::new(error_codes::NOT_FOUND, msg)
+        };
+        match caller {
+            CallerKind::HumanOperator => Ok(()),
+            CallerKind::Agent(id) if id.scope_id.as_str() == USER_AGENT_SCOPE_ID => {
+                if let Some(slug) = target_project {
+                    if self.is_project_sealed(slug).await {
+                        return Err(sealed_not_found(slug));
+                    }
+                    if is_mutating && self.is_project_cos_enabled(slug).await {
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "project '{slug}' has an enabled Project CoS ('cos.{slug}'); Global CoS must delegate via 'cos.prompt' (epsilon cos ask --project {slug}) instead of invoking '{op_name}' directly"
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            CallerKind::Agent(id) => {
+                if let Some(owner_slug) = epsilon_core::parse_project_cos_scope_id(&id.scope_id) {
+                    let matches_owner = target_project == Some(&owner_slug);
+                    if !matches_owner {
+                        if let Some(slug) = target_project
+                            && self.is_project_sealed(slug).await
+                        {
+                            return Err(sealed_not_found(slug));
+                        }
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "project CoS 'cos.{owner_slug}' cannot invoke '{op_name}' outside project '{owner_slug}' ([D58])"
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Resolve a swarm's owning project (if loaded).
+    pub(crate) async fn swarm_owning_project(&self, swarm_id: &SwarmId) -> Option<ProjectSlug> {
+        let swarm_arc = self.swarms.lock().await.get(swarm_id).cloned()?;
+        let swarm = swarm_arc.lock().await;
+        swarm.roster().project.clone()
+    }
+
+    /// Authenticate & bind `from`/`actor` and enforce server-derived active-turn delegation
+    /// provenance (`PR-08`, Slice A2):
+    /// - Any sender starting with `"cos/"` (case-insensitive) REQUIRES a matching daemon-minted
+    ///   `caller_token` bound to `cos.<slug>` / `cos/<slug>` AND matching `target_project`.
+    /// - When ANY `caller_token` (`CallerKind::Agent(id)`) is present, strictly binds `from` to
+    ///   `id.member_name` (or `id.scope_id` if `allow_scope_id_as_actor` for `card.triage`) and
+    ///   unconditionally forbids `from == "user"`.
+    /// - During an active CoS turn tracked in `active_turn_delegation`, auto-fills `delegated_by`
+    ///   when omitted and rejects any attempt to strip or alter the active delegation chain.
+    pub(crate) fn authorize_and_bind_actor_and_delegation(
+        &self,
+        caller: &CallerKind,
+        claimed_from: &str,
+        claimed_delegated_by: Option<&str>,
+        target_project: Option<&ProjectSlug>,
+        allow_scope_id_as_actor: bool,
+    ) -> Result<(String, Option<String>), RpcError> {
+        let from_norm = claimed_from.trim().trim_start_matches('@');
+        if from_norm.is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "sender 'from' must not be empty",
+            ));
+        }
+
+        // Hard `cos/*` and `cos.*` authentication gate: never allow unauthenticated spoofing of
+        // `cos/<slug>` or `cos.<slug>`.
+        let from_lower = from_norm.to_ascii_lowercase();
+        if from_lower.starts_with("cos/") || from_lower.starts_with("cos.") {
+            let CallerKind::Agent(id) = caller else {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!("sender '{from_norm}' requires a matching daemon-minted caller_token"),
+                ));
+            };
+            let Some(expected_slug) = epsilon_core::parse_project_cos_scope_id(&id.scope_id) else {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "caller_token for scope '{}' is not authorized to act as '{from_norm}'",
+                        id.scope_id
+                    ),
+                ));
+            };
+            let expected_actor = format!("cos/{expected_slug}");
+            let expected_scope = format!("cos.{expected_slug}");
+            let matches_actor = from_norm == expected_actor
+                || (allow_scope_id_as_actor && from_norm == expected_scope);
+            if !matches_actor {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!("caller_token for '{expected_actor}' cannot impersonate '{from_norm}'"),
+                ));
+            }
+            if target_project != Some(&expected_slug) {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "project CoS '{expected_actor}' cannot act outside project '{expected_slug}'"
+                    ),
+                ));
+            }
+        }
+
+        // Strict identity binding whenever any `caller_token` is present.
+        if let CallerKind::Agent(id) = caller {
+            if from_norm.eq_ignore_ascii_case("user") {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "authenticated agent '{}' cannot impersonate 'user' (PR-08)",
+                        id.scope_id
+                    ),
+                ));
+            }
+            if let Some(ref expected_member) = id.member_name {
+                let matches_member = from_norm == expected_member;
+                let matches_scope = allow_scope_id_as_actor && from_norm == id.scope_id.as_str();
+                if !matches_member && !matches_scope {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "authenticated agent '{expected_member}' (scope '{}') cannot act as '{from_norm}'",
+                            id.scope_id
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Server-derived active-turn delegation chain enforcement (`PR-08`).
+        let delegated_by = if let CallerKind::Agent(id) = caller
+            && let Some(expected_hops) = self.active_turn_delegation_chain(&id.session_id)
+        {
+            let expected_chain = epsilon_core::DelegationChain::from_hops(expected_hops)
+                .map_err(map_core_err)?
+                .to_canonical_string();
+            match claimed_delegated_by
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => Some(expected_chain),
+                Some(raw) => {
+                    let parsed = epsilon_core::DelegationChain::validate_for_sender(from_norm, raw)
+                        .map_err(map_core_err)?;
+                    let got = parsed.to_canonical_string();
+                    if !got.eq_ignore_ascii_case(&expected_chain) {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!(
+                                "active turn provenance requires delegated_by='{expected_chain}', got '{got}' (stripping or forging delegation hops is forbidden)"
+                            ),
+                        ));
+                    }
+                    Some(expected_chain)
+                }
+            }
+        } else {
+            epsilon_core::swarm::validate_delegated_by(from_norm, claimed_delegated_by)
+                .map_err(map_core_err)?
+        };
+
+        Ok((from_norm.to_owned(), delegated_by))
+    }
+
+    /// Return the active server-derived delegation hop chain for `session_id`, if any.
+    pub fn active_turn_delegation_chain(&self, session_id: &SessionId) -> Option<Vec<String>> {
+        self.active_turn_delegation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .cloned()
+    }
+
+    /// Enter a scoped RAII guard setting the active server-derived delegation chain for
+    /// `session_id` (cleared unconditionally when the guard drops).
+    pub(crate) fn enter_active_turn_delegation(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        chain: Vec<String>,
+    ) -> ActiveTurnDelegationGuard {
+        self.active_turn_delegation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.clone(), chain);
+        ActiveTurnDelegationGuard {
+            state: Arc::clone(self),
+            session_id,
+        }
+    }
+
+    /// Revoke stale tokens for `identity.session_id` (if any) and mint a fresh
+    /// `EPSILON_CALLER_TOKEN` bound to `identity`.
+    pub(super) fn mint_session_caller_token(&self, identity: CallerIdentity) -> String {
+        self.revoke_caller_tokens_for_session(&identity.session_id);
+        self.mint_caller_token(identity)
+    }
+
     /// Extract optional `"caller_token"` from a JSON-RPC `Value` parameter payload before
     /// `#[serde(deny_unknown_fields)]` deserialization (`F2-C4`, `Sealed` read isolation).
     pub(crate) fn extract_caller_kind_from_params(
@@ -3346,6 +3629,28 @@ impl DaemonState {
                     || params.get("scope_id").and_then(Value::as_str).is_some()
                 {
                     Box::pin(self.rpc_card_triage(params)).await
+                } else if params
+                    .get("recommendation")
+                    .and_then(Value::as_str)
+                    .is_some()
+                {
+                    // Route advisory recommendation to swarm/scope board if card exists there,
+                    // otherwise fall back to `rpc_inbox_triage` (e.g. ApprovalStore-backed cards).
+                    let card_id = params
+                        .get("card_id")
+                        .or_else(|| params.get("item_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let (bare_id, inferred_scope) =
+                        crate::card_rpc::parse_qualified_card_id(card_id);
+                    let on_local_board = inferred_scope.is_some()
+                        || (!bare_id.is_empty()
+                            && self.find_local_scope_for_card(&bare_id).await.is_ok());
+                    if on_local_board {
+                        Box::pin(self.rpc_card_triage(params)).await
+                    } else {
+                        Box::pin(self.rpc_inbox_triage(params)).await
+                    }
                 } else {
                     Box::pin(self.rpc_inbox_triage(params)).await
                 }

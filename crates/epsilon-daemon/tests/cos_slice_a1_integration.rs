@@ -484,9 +484,8 @@ async fn cos_lifecycle_enable_disable_reenable_idempotency_concurrency_and_user_
         json!("gemini-4-neon")
     );
 
-    // 7. v1 fail-closed project CoS migration/backup/prompt methods.
+    // 7. v1 fail-closed project CoS migration/backup methods (cos.prompt enabled in Slice A2).
     for (method, params) in [
-        ("cos.prompt", json!({ "project": "alpha", "prompt": "hi" })),
         (
             "cos.migrate",
             json!({ "project": "alpha", "expected_epoch": 1, "server_id": "srv-2" }),
@@ -1680,6 +1679,13 @@ async fn sealed_and_sec11_all_eight_containment_fixes() {
 
     // Post a CoS-scoped card (in `cos.stdproj`) to verify `DevServer` `card.show` denies it both
     // by qualified `card_id` AND by unqualified bare `card_id`.
+    let std_cos_token = state.mint_caller_token(CallerIdentity {
+        session_id: SessionId::from(std_cos_sid.as_str()),
+        scope_id: ScopeId::from("cos.stdproj"),
+        swarm_id: None,
+        member_name: Some("cos/stdproj".to_owned()),
+        role_or_skill: "project-cos".to_owned(),
+    });
     let cos_card = client
         .call(
             "card.ask",
@@ -1688,7 +1694,8 @@ async fn sealed_and_sec11_all_eight_containment_fixes() {
                 "from": "cos/stdproj",
                 "to": ["user"],
                 "title": "CoS Private Card",
-                "prompt": "Owner-only CoS question"
+                "prompt": "Owner-only CoS question",
+                "caller_token": std_cos_token,
             }),
         )
         .await

@@ -150,26 +150,39 @@ fn build_default_resolve_body(
 impl DaemonState {
     pub(crate) async fn rpc_board_post_v2(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: BoardPostV2Params = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let target_project = self.swarm_owning_project(&params.swarm_id).await;
+        let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            true,
+            "board.post",
+            Some(&not_found_msg),
+        )
+        .await?;
+        let (bound_from, bound_delegated_by) = self.authorize_and_bind_actor_and_delegation(
+            &caller,
+            &params.from,
+            params.delegated_by.as_deref(),
+            target_project.as_ref(),
+            false,
+        )?;
         let resolved_sender = self
             .resolve_and_authorize_board_sender(
                 &params.swarm_id,
-                &params.from,
+                &bound_from,
                 params.from_swarm.as_ref(),
             )
             .await?;
 
-        let _ = epsilon_core::swarm::validate_delegated_by(
-            &params.from,
-            params.delegated_by.as_deref(),
-        )
-        .map_err(map_core_err)?;
         let delegated_by = epsilon_core::swarm::validate_delegated_by(
             &resolved_sender.effective_from,
-            params.delegated_by.as_deref(),
+            bound_delegated_by.as_deref(),
         )
         .map_err(map_core_err)?;
         let kind = params.kind.unwrap_or_default();
@@ -255,11 +268,12 @@ impl DaemonState {
                         .validate()
                         .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
                     if matches!(card_payload.kind, CardKind::Approval { .. })
-                        && delegated_by.is_some()
+                        && (delegated_by.is_some()
+                            || matches!(caller, crate::state::CallerKind::Agent(_)))
                     {
                         return Err(RpcError::new(
                             RpcError::INVALID_PARAMS,
-                            "CardKind::Approval cannot be posted with 'delegated_by' ([D68]/[D70])",
+                            "CardKind::Approval cannot be posted by delegated or agent callers ([D68]/[D70])",
                         ));
                     }
                     let now_ms = self.clock().now_ms();
@@ -270,6 +284,20 @@ impl DaemonState {
                     resp_payload
                         .validate()
                         .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    let now_ms = self.clock().now_ms();
+                    let swarm_arc = self.get_swarm(&params.swarm_id).await?;
+                    let target_is_approval = {
+                        let swarm = swarm_arc.lock().await;
+                        swarm
+                            .project_card(&resp_payload.card_id, now_ms)
+                            .is_some_and(|card| matches!(card.kind, CardKind::Approval { .. }))
+                    };
+                    if target_is_approval {
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            "CardKind::Approval responses cannot be posted via board.post; use owner-only card.respond ([D4], [D68]/[D70])",
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -370,9 +398,20 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn rpc_board_list(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_board_list(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: BoardListParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let target_project = self.swarm_owning_project(&params.swarm_id).await;
+        let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            false,
+            "board.list",
+            Some(&not_found_msg),
+        )
+        .await?;
         let filter_thread = validate_optional_board_ref_id("thread_id", params.thread_id)?;
         let canonical_kind_filter = match params.canonical_kind.as_deref() {
             Some(raw) => Some(
@@ -451,25 +490,38 @@ impl DaemonState {
 
     pub(crate) async fn rpc_board_resolve(
         self: &Arc<Self>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: BoardResolveParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let target_project = self.swarm_owning_project(&params.swarm_id).await;
+        let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            true,
+            "board.resolve",
+            Some(&not_found_msg),
+        )
+        .await?;
+        let (bound_from, bound_delegated_by) = self.authorize_and_bind_actor_and_delegation(
+            &caller,
+            &params.from,
+            params.delegated_by.as_deref(),
+            target_project.as_ref(),
+            false,
+        )?;
         let resolved_sender = self
             .resolve_and_authorize_board_sender(
                 &params.swarm_id,
-                &params.from,
+                &bound_from,
                 params.from_swarm.as_ref(),
             )
             .await?;
-        let _ = epsilon_core::swarm::validate_delegated_by(
-            &params.from,
-            params.delegated_by.as_deref(),
-        )
-        .map_err(map_core_err)?;
         let delegated_by = epsilon_core::swarm::validate_delegated_by(
             &resolved_sender.effective_from,
-            params.delegated_by.as_deref(),
+            bound_delegated_by.as_deref(),
         )
         .map_err(map_core_err)?;
         let target_op_id = validate_board_ref_id("target_op_id", &params.target_op_id)?;
@@ -514,6 +566,21 @@ impl DaemonState {
                 return Err(RpcError::new(
                     RpcError::INVALID_PARAMS,
                     format!("cannot resolve causal resolution op '{target_op_id}'"),
+                ));
+            }
+            let now_ms = self.clock().now_ms();
+            let target_is_approval = matches!(
+                target.payload.as_ref(),
+                Some(BoardPayload::Card(c)) if matches!(c.kind, CardKind::Approval { .. })
+            ) || swarm
+                .project_card(&target_op_id, now_ms)
+                .is_some_and(|c| matches!(c.kind, CardKind::Approval { .. }));
+            if target_is_approval
+                && (delegated_by.is_some() || matches!(caller, crate::state::CallerKind::Agent(_)))
+            {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    "CardKind::Approval cannot be resolved by an agent or delegated caller ([D4], [D68]/[D70])",
                 ));
             }
 
@@ -588,9 +655,20 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn rpc_board_threads(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_board_threads(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: BoardThreadsParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let target_project = self.swarm_owning_project(&params.swarm_id).await;
+        let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
+        self.enforce_single_voice_and_project_boundary(
+            &caller,
+            target_project.as_ref(),
+            false,
+            "board.threads",
+            Some(&not_found_msg),
+        )
+        .await?;
 
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let swarm = swarm_arc.lock().await;

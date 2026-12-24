@@ -414,9 +414,16 @@ impl DaemonState {
                         mode: PromptMode::Steer,
                         prompt_id,
                         expected_epoch,
+                        from,
+                        delegated_by,
                         done_tx,
                     } => {
-                        if !draining && dispatch.in_turn && expected_epoch.is_none() {
+                        if !draining
+                            && dispatch.in_turn
+                            && expected_epoch.is_none()
+                            && from.is_none()
+                            && delegated_by.is_none()
+                        {
                             record.control().enqueue_steer_with_key(text, prompt_id);
                             if let Some(tx) = done_tx {
                                 dispatch.control_waiters.push(tx);
@@ -427,6 +434,8 @@ impl DaemonState {
                                 mode: PromptMode::Steer,
                                 prompt_id,
                                 expected_epoch,
+                                from,
+                                delegated_by,
                                 done_tx,
                             });
                         }
@@ -436,6 +445,8 @@ impl DaemonState {
                         mode,
                         prompt_id,
                         expected_epoch,
+                        from,
+                        delegated_by,
                         done_tx,
                     } => {
                         // Queue non-urgent prompts (`Normal` / `FollowUp`) onto `dispatch.inbox` so
@@ -446,6 +457,8 @@ impl DaemonState {
                             mode,
                             prompt_id,
                             expected_epoch,
+                            from,
+                            delegated_by,
                             done_tx,
                         });
                     }
@@ -859,12 +872,45 @@ impl DaemonState {
                         mode,
                         prompt_id,
                         expected_epoch: _,
+                        from,
+                        delegated_by,
                         done_tx,
                     } => {
                         driver_guard.set_active_done_tx(done_tx);
+                        let _delegation_guard = if record.cos_id.is_some() {
+                            let mut hops: Vec<String> = Vec::new();
+                            if let Some(ref db) = delegated_by {
+                                for h in db.split(epsilon_core::DELEGATION_CHAIN_SEP) {
+                                    let t = h.trim();
+                                    if !t.is_empty() {
+                                        hops.push(t.to_owned());
+                                    }
+                                }
+                            }
+                            if let Some(ref sender) = from {
+                                let t = sender.trim();
+                                if !t.is_empty() {
+                                    hops.push(t.to_owned());
+                                }
+                            }
+                            if hops.is_empty() {
+                                // Direct human owner turn into CoS.
+                                hops.push("user".to_owned());
+                            }
+                            Some(self.enter_active_turn_delegation(record.session_id.clone(), hops))
+                        } else {
+                            None
+                        };
                         let mut summary = TurnRunSummary::default();
                         let initial = agent
-                            .submit_prompt_with_key_into(text, mode, prompt_id, &mut summary)
+                            .submit_prompt_with_provenance_into(
+                                text,
+                                mode,
+                                prompt_id,
+                                from,
+                                delegated_by,
+                                &mut summary,
+                            )
                             .await;
                         let (res, aborted_by_drain) = self
                             .finish_or_retry_transient_turn(&record, &mut agent, summary, initial)

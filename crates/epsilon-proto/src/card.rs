@@ -830,12 +830,17 @@ impl Card {
     }
 }
 
-/// Durable causal Card triage operation for snooze / unsnooze with wake-on-activity (`OPP-06`,
-/// `[D83]`, `[D85]`, `PR-01`, `PR-02`, ADR 0021).
+/// Maximum length in Unicode scalar values for an advisory pre-triage recommendation (`PR-08`).
+pub const MAX_CARD_TRIAGE_RECOMMENDATION_CHARS: usize = 280;
+
+/// Durable causal Card triage operation for snooze / unsnooze with wake-on-activity OR advisory
+/// pre-triage recommendation (`OPP-06`, `[D83]`, `[D85]`, `PR-01`, `PR-02`, ADR 0021).
 ///
-/// Setting `snoozed_until_ms = Some(ts)` snoozes the card until `ts`; setting
-/// `snoozed_until_ms = None` explicitly unsnoozes it. When `wake_on_activity` is `true`, any
-/// causal activity on `card_id` wakes the card immediately.
+/// - Snooze/unsnooze (`recommendation == None`): setting `snoozed_until_ms = Some(ts)` snoozes the
+///   card until `ts`; setting `snoozed_until_ms = None` explicitly unsnoozes it. When
+///   `wake_on_activity` is `true`, any causal activity on `card_id` wakes the card immediately.
+/// - Advisory pre-triage (`recommendation == Some(rec)`): attaches a non-binding CoS
+///   recommendation (`<= 280` chars) without altering card lifecycle state or snooze status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardTriageOp {
     pub card_id: String,
@@ -845,9 +850,33 @@ pub struct CardTriageOp {
     #[serde(default)]
     pub wake_on_activity: bool,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
 }
 
 impl CardTriageOp {
+    /// Construct an advisory pre-triage `Recommend` triage operation (`<= 280` chars, trimmed).
+    pub fn recommend(
+        card_id: impl Into<String>,
+        actor: impl Into<String>,
+        recommendation: impl Into<String>,
+        ts_ms: u64,
+    ) -> Self {
+        Self {
+            card_id: card_id.into(),
+            actor: actor.into(),
+            snoozed_until_ms: None,
+            wake_on_activity: false,
+            updated_at_ms: ts_ms,
+            recommendation: Some(recommendation.into().trim().to_owned()),
+        }
+    }
+
+    /// Returns `true` iff this triage op is an advisory pre-triage `Recommend` op.
+    pub fn is_recommend(&self) -> bool {
+        self.recommendation.is_some()
+    }
+
     /// Fail-closed validation (`PR-08`).
     pub fn validate(&self) -> Result<(), String> {
         if self.card_id.trim().is_empty() {
@@ -856,17 +885,43 @@ impl CardTriageOp {
         if self.actor.trim().is_empty() {
             return Err("card triage 'actor' must not be empty".to_owned());
         }
+        if let Some(ref rec) = self.recommendation {
+            let trimmed = rec.trim();
+            if trimmed.is_empty() {
+                return Err("card triage 'recommendation' must not be empty".to_owned());
+            }
+            if trimmed.chars().count() > MAX_CARD_TRIAGE_RECOMMENDATION_CHARS {
+                return Err(format!(
+                    "card triage 'recommendation' must be <= {MAX_CARD_TRIAGE_RECOMMENDATION_CHARS} characters"
+                ));
+            }
+            if trimmed.chars().any(|c| c.is_control() && c != '\n') {
+                return Err(
+                    "card triage 'recommendation' must not contain control characters".to_owned(),
+                );
+            }
+            if self.snoozed_until_ms.is_some() {
+                return Err(
+                    "card triage 'recommendation' cannot be combined with 'snoozed_until_ms'"
+                        .to_owned(),
+                );
+            }
+        }
         Ok(())
     }
 
     /// Deterministic length-prefixed canonical encoding for signed `ScopeSyncLog` envelopes
-    /// (`PR-01`, `PR-08`).
+    /// (`PR-01`, `PR-08`). Preserves exact legacy bytes when `recommendation` is `None`.
     pub fn write_canonical_into(&self, buf: &mut Vec<u8>) {
         write_len_prefixed_str(buf, &self.card_id);
         write_len_prefixed_str(buf, &self.actor);
         write_opt_u64(buf, self.snoozed_until_ms);
         buf.push(u8::from(self.wake_on_activity));
         buf.extend_from_slice(&self.updated_at_ms.to_be_bytes());
+        if let Some(ref rec) = self.recommendation {
+            buf.push(1);
+            write_len_prefixed_str(buf, rec);
+        }
     }
 }
 
@@ -1112,25 +1167,72 @@ mod tests {
             snoozed_until_ms: Some(1_700_000_060_000),
             wake_on_activity: true,
             updated_at_ms: 1_700_000_000_000,
+            recommendation: None,
         };
         assert!(op.validate().is_ok());
+        assert!(!op.is_recommend());
         let json = serde_json::to_string(&op).expect("serialize CardTriageOp");
+        assert!(!json.contains("recommendation"));
         let back: CardTriageOp = serde_json::from_str(&json).expect("deserialize CardTriageOp");
         assert_eq!(back, op);
 
-        // PR-02 minimal legacy JSON omitting snoozed_until_ms and wake_on_activity.
+        // PR-02 minimal legacy JSON omitting snoozed_until_ms, wake_on_activity, and recommendation.
         let unsnooze_json = r#"{"card_id":"card-42","actor":"user","updated_at_ms":500}"#;
         let unsnooze: CardTriageOp =
             serde_json::from_str(unsnooze_json).expect("deserialize minimal CardTriageOp");
         assert!(unsnooze.snoozed_until_ms.is_none());
         assert!(!unsnooze.wake_on_activity);
+        assert!(unsnooze.recommendation.is_none());
 
-        // Canonical encoding distinguishes snooze vs unsnooze.
+        // Advisory Recommend op roundtrips, validates bounds, and has distinct canonical bytes.
+        let rec = CardTriageOp::recommend(
+            "card-42",
+            "cos/alpha",
+            "  Approve Option A — tests are green.  ",
+            1_700_000_000_500,
+        );
+        assert!(rec.is_recommend());
+        assert!(rec.validate().is_ok());
+        assert_eq!(
+            rec.recommendation.as_deref(),
+            Some("Approve Option A — tests are green.")
+        );
+        let rec_json = serde_json::to_string(&rec).expect("serialize recommend CardTriageOp");
+        let rec_back: CardTriageOp =
+            serde_json::from_str(&rec_json).expect("deserialize recommend CardTriageOp");
+        assert_eq!(rec_back, rec);
+
+        // Reject empty recommendation, >280 chars, and mixed snooze + recommend.
+        let empty_rec = CardTriageOp::recommend("card-42", "cos/alpha", "   ", 10);
+        assert!(empty_rec.validate().is_err());
+        let too_long = CardTriageOp::recommend(
+            "card-42",
+            "cos/alpha",
+            "x".repeat(MAX_CARD_TRIAGE_RECOMMENDATION_CHARS + 1),
+            10,
+        );
+        assert!(too_long.validate().is_err());
+        let max_ok = CardTriageOp::recommend(
+            "card-42",
+            "cos/alpha",
+            "x".repeat(MAX_CARD_TRIAGE_RECOMMENDATION_CHARS),
+            10,
+        );
+        assert!(max_ok.validate().is_ok());
+        let mut mixed = rec.clone();
+        mixed.snoozed_until_ms = Some(9_999);
+        assert!(mixed.validate().is_err());
+
+        // Canonical encoding distinguishes snooze vs unsnooze vs recommend.
         let mut b1 = Vec::new();
         let mut b2 = Vec::new();
+        let mut b3 = Vec::new();
         op.write_canonical_into(&mut b1);
         unsnooze.write_canonical_into(&mut b2);
+        rec.write_canonical_into(&mut b3);
         assert_ne!(b1, b2);
+        assert_ne!(b2, b3);
+        assert_ne!(b1, b3);
 
         // Empty card_id or actor must fail closed.
         let mut bad = op.clone();

@@ -974,6 +974,7 @@ fn parse_wave2_project_swarm_and_user_agent_cli_commands() {
         cli_ua.command,
         Some(Commands::UserAgent(UserAgentArgs {
             command: UserAgentCommands::Migrate {
+                project: None,
                 ref server,
                 expected_epoch: 3,
             },

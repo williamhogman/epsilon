@@ -850,6 +850,9 @@ fn sim_loop_detector_jsonl_replay_reproduces_bit_for_bit_identical_state() {
             kind: EntryKind::UserMessage {
                 text: "implement feature".to_owned(),
                 mode: PromptMode::default(),
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         },
@@ -1707,6 +1710,9 @@ fn sim_loop_detector_must_fix_3_tree_wide_rewind_counting_and_stage3_consistency
         kind: EntryKind::UserMessage {
             text: "attempt 1".to_owned(),
             mode: PromptMode::default(),
+
+            from: None,
+            delegated_by: None,
         },
         idempotency_key: None,
     })
@@ -1730,6 +1736,9 @@ fn sim_loop_detector_must_fix_3_tree_wide_rewind_counting_and_stage3_consistency
         kind: EntryKind::UserMessage {
             text: "attempt 2".to_owned(),
             mode: PromptMode::default(),
+
+            from: None,
+            delegated_by: None,
         },
         idempotency_key: None,
     })

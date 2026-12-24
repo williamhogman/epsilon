@@ -260,6 +260,9 @@ async fn cli_session_open_over_16mib_supports_summary_default_json_and_lossless_
             kind: EntryKind::UserMessage {
                 text: format!("cli-entry-{i}:{filler}"),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         })

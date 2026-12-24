@@ -232,6 +232,9 @@ fn streaming_turn_bash_chunks_thoughts_toggle_and_no_double_count() {
                     kind: EntryKind::UserMessage {
                         text: "Run cargo test".to_owned(),
                         mode: PromptMode::Normal,
+
+                        from: None,
+                        delegated_by: None,
                     },
                     idempotency_key: None,
                 },
@@ -522,6 +525,9 @@ fn reconnect_replay_deduplicates_seq_and_shows_reconnecting_banner() {
             kind: EntryKind::UserMessage {
                 text: "caught up after long sleep".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         }],
@@ -721,6 +727,9 @@ fn tree_overlay_navigation_branch_switch_and_render() {
             kind: EntryKind::UserMessage {
                 text: "Initial goal".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         },
@@ -745,6 +754,9 @@ fn tree_overlay_navigation_branch_switch_and_render() {
             kind: EntryKind::UserMessage {
                 text: "Try approach A".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         },
@@ -755,6 +767,9 @@ fn tree_overlay_navigation_branch_switch_and_render() {
             kind: EntryKind::UserMessage {
                 text: "Try approach B".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         },
@@ -1004,6 +1019,9 @@ fn zero_panics_on_tiny_and_degenerate_terminal_dimensions() {
                 kind: EntryKind::UserMessage {
                     text: "A very long prompt line that wraps across narrow terminals".to_owned(),
                     mode: PromptMode::Steer,
+
+                    from: None,
+                    delegated_by: None,
                 },
                 idempotency_key: None,
             },
@@ -1201,6 +1219,9 @@ fn authoritative_snapshots_and_catchup_reset_seq_after_daemon_restart() {
             kind: EntryKind::UserMessage {
                 text: "persisted before restart".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         }],
@@ -1292,6 +1313,9 @@ fn cross_session_and_swarm_cursor_isolation_and_fail_closed_catchup() {
             kind: EntryKind::UserMessage {
                 text: "session A prompt".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         }],
@@ -1462,6 +1486,9 @@ async fn switch_session_fails_closed_on_malformed_session_open_payload() {
             kind: EntryKind::UserMessage {
                 text: "keep session A intact".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         }],
@@ -1798,6 +1825,9 @@ fn branch_switched_with_unknown_head_id_preserves_transcript_without_merging_bra
             kind: EntryKind::UserMessage {
                 text: "Root".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         },
@@ -1808,6 +1838,9 @@ fn branch_switched_with_unknown_head_id_preserves_transcript_without_merging_bra
             kind: EntryKind::UserMessage {
                 text: "Branch A".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         },
@@ -1818,6 +1851,9 @@ fn branch_switched_with_unknown_head_id_preserves_transcript_without_merging_bra
             kind: EntryKind::UserMessage {
                 text: "Branch B".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         },
@@ -4370,6 +4406,9 @@ async fn busy_reconnect_session_open_reload_clears_stuck_spinner_issue_242_bug_1
             kind: EntryKind::UserMessage {
                 text: "run build".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         }],
@@ -4409,6 +4448,9 @@ async fn busy_reconnect_session_open_reload_clears_stuck_spinner_issue_242_bug_1
             kind: EntryKind::UserMessage {
                 text: "run build".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
             idempotency_key: None,
         },

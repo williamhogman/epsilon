@@ -79,12 +79,34 @@ impl Drop for RpcClientInner {
 /// Multiplexed async JSON-RPC client for `epsilon` daemons over Unix sockets or stdio streams.
 ///
 /// Cloning an `RpcClient` shares the same underlying multiplexed connection.
+fn method_supports_caller_token(method: &str) -> bool {
+    method.starts_with("cos.")
+        || method.starts_with("user_agent.")
+        || method.starts_with("board.")
+        || method.starts_with("card.")
+        || method.starts_with("swarm.")
+        || method.starts_with("project.")
+        || method.starts_with("inbox.")
+        || method == "agent.spawn"
+        || method == "agent.set_disposition"
+        || method.starts_with("wait.")
+}
+
 #[derive(Clone)]
 pub struct RpcClient {
     inner: Arc<RpcClientInner>,
+    default_caller_token: Option<String>,
 }
 
 impl RpcClient {
+    /// Attach a default daemon-minted `$EPSILON_CALLER_TOKEN` that will be automatically injected
+    /// into eligible JSON-RPC calls (`cos.*`, `user_agent.*`, `board.*`, `card.*`, `swarm.*`,
+    /// `project.*`, `inbox.*`) unless the caller explicitly set `"caller_token"`.
+    pub fn with_default_caller_token(mut self, token: Option<String>) -> Self {
+        self.default_caller_token = token.filter(|t| !t.trim().is_empty());
+        self
+    }
+
     /// Connect to a local per-user daemon over its Unix domain socket (`~/.epsilon/daemon.sock`).
     pub async fn connect_unix(socket_path: impl AsRef<Path>) -> RpcClientResult<Self> {
         let stream = UnixStream::connect(socket_path.as_ref()).await?;
@@ -261,6 +283,7 @@ impl RpcClient {
                 reader_task,
                 writer_task,
             }),
+            default_caller_token: None,
         }
     }
 
@@ -277,8 +300,25 @@ impl RpcClient {
     pub async fn call_raw(
         &self,
         method: impl Into<String>,
-        params: Value,
+        mut params: Value,
     ) -> RpcClientResult<RpcResponse> {
+        let method = method.into();
+        if let Some(ref token) = self.default_caller_token
+            && method_supports_caller_token(&method)
+        {
+            match &mut params {
+                Value::Null => {
+                    let mut map = serde_json::Map::new();
+                    map.insert("caller_token".to_owned(), Value::String(token.clone()));
+                    params = Value::Object(map);
+                }
+                Value::Object(map) => {
+                    map.entry("caller_token".to_owned())
+                        .or_insert_with(|| Value::String(token.clone()));
+                }
+                _ => {}
+            }
+        }
         let id = RpcId::Number(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let req = RpcRequest::new(id.clone(), method, params);
         let serialized = serde_json::to_string(&req)

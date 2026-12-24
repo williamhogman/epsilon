@@ -562,6 +562,9 @@ fn select_lossless_compaction_replaces_idx_forward_advances_or_noops_when_cannot
             EntryKind::UserMessage {
                 text: "u1".to_owned(),
                 mode: PromptMode::Normal,
+
+                from: None,
+                delegated_by: None,
             },
         ),
         mk("e2", Some("e1"), text_asst("a1")),
@@ -627,6 +630,9 @@ async fn last_assistant_prompt_tokens_stops_scanning_at_compaction_node() {
         kind: EntryKind::UserMessage {
             text: "hi".to_owned(),
             mode: PromptMode::Normal,
+
+            from: None,
+            delegated_by: None,
         },
         idempotency_key: None,
     };
