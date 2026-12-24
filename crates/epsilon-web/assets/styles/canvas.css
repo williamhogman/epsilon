@@ -3216,3 +3216,199 @@
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* Project Header Hairline Pills (Sealed, Pinned Node, Offline) */
+.eps-pill-sealed,
+.eps-pill-pinned,
+.eps-pill-offline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.eps-pill-offline {
+  border-color: var(--warn-border, var(--border-subtle));
+  color: var(--warn-text, var(--text-secondary));
+}
+
+/* Calm Inline Project CoS Opt-In Empty Canvas */
+.eps-project-optin {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px 20px;
+}
+
+.eps-project-optin-card {
+  max-width: 480px;
+  width: 100%;
+  padding: 28px;
+  border-radius: var(--radius-lg, 14px);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated, var(--bg-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.eps-project-optin-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.eps-project-optin-card h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+
+.eps-project-optin-card p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.eps-project-optin-boundary {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.eps-project-optin-boundary input {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.eps-project-optin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+/* Persisted Global -> Project CoS Delegation Handoff Pills */
+.eps-delegation-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 8px;
+}
+
+.eps-delegation-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+
+.eps-delegation-pill:hover {
+  border-color: var(--border-strong, var(--accent));
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.eps-delegation-arrow {
+  color: var(--accent, var(--text-muted));
+}
+
+.eps-delegation-status {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Reverse Provenance on Cascaded Turns in cos.<slug> */
+.eps-user-cos-delegated {
+  border-left: 2px solid var(--border-strong, var(--border-subtle));
+  padding-left: 12px;
+}
+
+.eps-cos-delegation-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.eps-delegation-from {
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.eps-delegation-back {
+  margin-left: auto;
+  padding: 1px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.eps-delegation-back:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong, var(--text-muted));
+}
+
+/* Focus Entry Highlight Pulse (prefers-reduced-motion compliant) */
+.eps-item.is-highlighted {
+  border-radius: var(--radius-sm);
+  outline: 1.5px solid var(--accent);
+  outline-offset: 4px;
+  animation: eps-focus-pulse 1.6s var(--ease-out) 1;
+}
+
+@keyframes eps-focus-pulse {
+  0% {
+    background: var(--accent-soft, rgba(120, 140, 255, 0.14));
+  }
+  100% {
+    background: transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .eps-item.is-highlighted {
+    animation: none;
+  }
+}

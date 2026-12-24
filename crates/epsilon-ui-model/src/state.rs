@@ -9,17 +9,17 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use epsilon_proto::{
     AgentKind, AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, ArtifactGetParams,
     ArtifactReadParams, ArtifactReadResponse, ArtifactReadSlice, AssistantPart, BashArgs,
-    BoardEntry, BoardEntryKind, BoardMessage, CoreTool, CrossNodeBudgetSummary, DaemonEvent,
-    EntryId, EntryKind, EpsilonUri, EventEnvelope, EventScope, FileAnchor, FileReadParams,
-    FileReadResponse, FileRef, FileRootRef, GatewayNodeSnapshot, InboundPolicyConfig,
-    InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts,
-    LiveFileSnapshotHint, LiveFileStatus, MemberState, MeshGatewaySnapshot, ModelConfig,
-    NodeHealthState, NodeTrustTier, PeerId, PeerRecord, ProjectRecord, ProjectSlug, PromptMode,
-    RpcId, RpcOutcome, RpcRequest, RpcResponse, ScopeId, ServerFrame, SessionEntry, SessionId,
-    SessionMeta, SessionState, Sha256Digest, SignedNodeCert, StreamChannel, SwarmId, SwarmMember,
-    SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage,
-    ToolCall, ToolResult, TransportPath, UserAgentRecord, ViewImageArgs, WorkspaceMode,
-    parse_epsilon_uri,
+    BoardEntry, BoardEntryKind, BoardMessage, CoreTool, CosBoundaryPolicy, CosRecord, CosSummary,
+    CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EpsilonUri, EventEnvelope, EventScope,
+    FileAnchor, FileReadParams, FileReadResponse, FileRef, FileRootRef, GatewayNodeSnapshot,
+    InboundPolicyConfig, InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier,
+    InboxTierCounts, LiveFileSnapshotHint, LiveFileStatus, MESH_COS_SCOPE_ID, MemberState,
+    MeshGatewaySnapshot, ModelConfig, NodeHealthState, NodeTrustTier, PeerId, PeerRecord,
+    ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest, RpcResponse, ScopeId,
+    ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, Sha256Digest, SignedNodeCert,
+    StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
+    TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, TransportPath, UserAgentPlacement,
+    UserAgentRecord, ViewImageArgs, WorkspaceMode, parse_epsilon_uri,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,10 +38,10 @@ use crate::remote_stream::{
     PeerSubscriptionKey, PeerSubscriptionRecord, ReadOnlyReason, RpcAccessClass, TargetNode,
     WritabilityCheck,
 };
-use crate::sanitize::build_safe_image_data_uri;
+use crate::sanitize::{build_safe_image_data_uri, sanitize_human_label};
 use crate::transport::{
-    ActiveModal, ConnectionStatus, InboxFilter, InspectorTab, SidebarFilterMode, SwarmTab,
-    ThemeMode, UiEvent, WebAction, WebTransport, WebView,
+    ActiveModal, ConnectionStatus, InboxFilter, InspectorTab, ProjectTab, SidebarFilterMode,
+    SwarmTab, ThemeMode, UiEvent, WebAction, WebTransport, WebView,
 };
 use crate::voice::VoiceBarState;
 
@@ -754,6 +754,41 @@ pub struct ImageMarkerView {
     pub error_message: Option<String>,
 }
 
+/// Advisory inline pre-triage recommendation projected from Slice A2's `cos_triage_*`
+/// keys on [`InboxProjectionItem::metadata`] (`<= 280` chars, strictly non-mutating).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CosTriageNote {
+    pub by: String,
+    pub recommendation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_ms: Option<u64>,
+}
+
+/// Extract an inline advisory [`CosTriageNote`] from `InboxProjectionItem.metadata`
+/// using Slice A2's locked keys (`cos_triage_by`, `cos_triage_recommendation`, `cos_triage_ts_ms`).
+pub fn extract_cos_triage(metadata: &BTreeMap<String, String>) -> Option<CosTriageNote> {
+    let rec_raw = metadata
+        .get("cos_triage_recommendation")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let by_raw = metadata
+        .get("cos_triage_by")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cos");
+    let ts_ms = metadata
+        .get("cos_triage_ts_ms")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0);
+    Some(CosTriageNote {
+        by: by_raw.to_owned(),
+        recommendation: truncate_single_line(rec_raw, 280),
+        ts_ms,
+    })
+}
+
 /// One rendered item in the single-column streaming transcript.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "item", rename_all = "snake_case")]
@@ -762,6 +797,10 @@ pub enum WebTranscriptItem {
         id: Option<EntryId>,
         text: String,
         mode: PromptMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegated_by: Option<String>,
     },
     AssistantTurn(AssistantTurnView),
     BashBlock(BashBlockView),
@@ -1229,6 +1268,16 @@ enum PendingRequest {
     UserAgentStatus,
     // None marks the redundant reply after a racing status request satisfied the init.
     UserAgentInit(Option<CosInit>),
+    CosList,
+    CosEnable {
+        project: ProjectSlug,
+    },
+    CosDisable {
+        project: ProjectSlug,
+    },
+    CosStatus {
+        target: ScopeId,
+    },
     ModelsList,
     TaskList,
     TaskKill(TaskId),
@@ -1317,6 +1366,10 @@ impl PendingRequest {
             Self::ProjectList => "project.list",
             Self::UserAgentStatus => "user_agent.status",
             Self::UserAgentInit(_) => "user_agent.init",
+            Self::CosList => "cos.list",
+            Self::CosEnable { .. } => "cos.enable",
+            Self::CosDisable { .. } => "cos.disable",
+            Self::CosStatus { .. } => "cos.status",
             Self::ModelsList => "models.list",
             Self::TaskList => "task.list",
             Self::TaskKill(_) => "task.kill",
@@ -1359,6 +1412,8 @@ impl PendingRequest {
             | Self::SwitchBranch { .. }
             | Self::SwarmCreate
             | Self::UserAgentInit(_)
+            | Self::CosEnable { .. }
+            | Self::CosDisable { .. }
             | Self::TaskKill(_)
             | Self::InboxApprove { .. }
             | Self::InboxDeny { .. }
@@ -1403,6 +1458,8 @@ impl PendingRequest {
             | Self::BoardList { .. }
             | Self::ProjectList
             | Self::UserAgentStatus
+            | Self::CosList
+            | Self::CosStatus { .. }
             | Self::ModelsList
             | Self::TaskList
             | Self::Subscribe(_)
@@ -1427,6 +1484,15 @@ impl PendingRequest {
 pub struct WebUiState {
     pub active_view: WebView,
     pub swarm_tab: SwarmTab,
+    pub active_project_slug: Option<ProjectSlug>,
+    pub project_tab: ProjectTab,
+    pub pending_focus_entry_id: Option<EntryId>,
+    /// Multi-CoS registry hydrated from both `cos.list` and `GatewayNodeSnapshot.cos_agents`.
+    pub cos_instances: BTreeMap<ScopeId, CosSummary>,
+    /// Draft-preserving CoS loading guard keyed by target `ScopeId` (`"user-agent"` or `"cos.<slug>"`).
+    pub(crate) loading_cos_target: Option<ScopeId>,
+    /// Saved unsent composer drafts per CoS scope so drafts never leak between Global CoS and `cos.<slug>`.
+    pub(crate) cos_drafts: BTreeMap<ScopeId, String>,
     pub theme: ThemeMode,
     pub sidebar_open: bool,
     /// Retired permanent right-hand inspector flag (kept `false`; `Cmd+.` toggles Swarm Board/Chat).
@@ -1643,6 +1709,12 @@ impl WebUiState {
         Self {
             active_view: WebView::Transcript,
             swarm_tab: SwarmTab::Chat,
+            active_project_slug: None,
+            project_tab: ProjectTab::Chat,
+            pending_focus_entry_id: None,
+            cos_instances: BTreeMap::new(),
+            loading_cos_target: None,
+            cos_drafts: BTreeMap::new(),
             theme: ThemeMode::Dark,
             sidebar_open: true,
             inspector_open: false,
@@ -2520,6 +2592,12 @@ impl WebUiState {
         );
         let info_req = self.alloc_request("daemon.info", json!({}), PendingRequest::DaemonInfo);
         let _ = transport.enqueue_request(info_req);
+        let _ = self.dispatch_action(
+            WebAction::ListCos {
+                include_disabled: true,
+            },
+            transport,
+        );
     }
 
     /// Handle one UI/host event, mutating state and emitting any required RPC requests.
@@ -2552,6 +2630,14 @@ impl WebUiState {
                 } else {
                     Some(DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER)
                 }
+            }
+            UiEvent::OpenProject { .. }
+            | UiEvent::SwitchProjectTab { .. }
+            | UiEvent::OpenProjectCos { .. } => {
+                Some(DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER | DIRTY_COMPOSER)
+            }
+            UiEvent::EnableProjectCos { .. } => {
+                Some(DIRTY_WORKSPACE | DIRTY_HEADER | DIRTY_SIDEBAR)
             }
             UiEvent::LoadMoreBoard
             | UiEvent::ToggleAgentsRetired
@@ -2602,6 +2688,8 @@ impl WebUiState {
                 | UiEvent::CancelTurn
                 | UiEvent::SwitchView { .. }
                 | UiEvent::OpenSwarm { .. }
+                | UiEvent::OpenProject { .. }
+                | UiEvent::OpenProjectCos { .. }
                 | UiEvent::ConnectionChanged {
                     status: ConnectionStatus::Reconnecting { .. }
                         | ConnectionStatus::Disconnected { .. }
@@ -2663,6 +2751,13 @@ impl WebUiState {
                 WebView::Transcript => {
                     self.active_view = WebView::Transcript;
                     self.swarm_tab = SwarmTab::Chat;
+                }
+                WebView::Project => {
+                    if self.active_project_slug.is_some() {
+                        self.active_view = WebView::Project;
+                    } else if let Some(first) = self.projects.first().map(|p| p.slug.clone()) {
+                        self.open_project_workspace(first, ProjectTab::Chat, None, None, transport);
+                    }
                 }
             },
             UiEvent::ToggleTheme => {
@@ -2753,6 +2848,10 @@ impl WebUiState {
                 }
             }
             UiEvent::OpenInbox => {
+                self.switch_cos_draft_scope(None);
+                self.active_project_slug = None;
+                self.pending_focus_entry_id = None;
+                self.loading_cos_target = None;
                 self.active_view = WebView::Inbox;
                 self.active_modal = ActiveModal::None;
                 self.modal_project_slug = None;
@@ -2900,6 +2999,11 @@ impl WebUiState {
                 }
             }
             UiEvent::OpenUserAgent => {
+                let target_scope = ScopeId::from(MESH_COS_SCOPE_ID);
+                self.switch_cos_draft_scope(Some(&target_scope));
+                self.active_project_slug = None;
+                self.pending_focus_entry_id = None;
+                self.loading_cos_target = None;
                 self.active_swarm_id = None;
                 self.active_swarm_host_peer = None;
                 self.swarm_roster = None;
@@ -2909,8 +3013,10 @@ impl WebUiState {
                     self.open_local_session(ua.session_id.clone(), transport);
                 } else {
                     self.begin_local_session_switch();
+                    self.active_view = WebView::Transcript;
                     self.pending_session_title = Some("Chief of Staff".to_owned());
                     self.session_loading = true;
+                    self.loading_cos_target = Some(target_scope);
                     let _ = self.request_user_agent_init(
                         "local".to_owned(),
                         Some(self.model_config.clone()),
@@ -2918,6 +3024,60 @@ impl WebUiState {
                         transport,
                     );
                 }
+            }
+            UiEvent::OpenProject { slug } => {
+                self.open_project_workspace(slug, ProjectTab::Chat, None, None, transport);
+            }
+            UiEvent::SwitchProjectTab { tab } => {
+                if let Some(slug) = self.active_project_slug.clone() {
+                    self.active_view = WebView::Project;
+                    self.project_tab = tab;
+                    match tab {
+                        ProjectTab::Inbox => {
+                            self.inbox_selected_index = 0;
+                            self.clamp_inbox_selection();
+                        }
+                        ProjectTab::Chat => {
+                            if let Some(cos) = self.project_cos(&slug).cloned()
+                                && cos.enabled
+                                && self.active_session_id.as_ref() != Some(&cos.session_id)
+                            {
+                                self.open_project_cos_session(&slug, &cos, transport);
+                            }
+                        }
+                    }
+                }
+            }
+            UiEvent::EnableProjectCos { slug, boundary } => {
+                let target_scope = ScopeId::from(format!("cos.{}", slug.as_str()));
+                self.switch_cos_draft_scope(Some(&target_scope));
+                self.active_view = WebView::Project;
+                self.active_project_slug = Some(slug.clone());
+                self.project_tab = ProjectTab::Chat;
+                self.active_swarm_id = None;
+                self.active_swarm_host_peer = None;
+                self.pending_open_coordinator_swarm = None;
+                self.remote_session_view = None;
+                self.loading_cos_target = Some(target_scope);
+                let _ = self.dispatch_action(
+                    WebAction::EnableCos {
+                        project: slug,
+                        boundary,
+                    },
+                    transport,
+                );
+            }
+            UiEvent::OpenProjectCos {
+                slug,
+                focus_entry_id,
+            } => {
+                self.open_project_workspace(
+                    slug,
+                    ProjectTab::Chat,
+                    focus_entry_id,
+                    None,
+                    transport,
+                );
             }
             UiEvent::RefreshProjects => {
                 let _ = self.dispatch_action(WebAction::ListProjects, transport);
@@ -3291,6 +3451,30 @@ impl WebUiState {
                 if trimmed.is_empty() {
                     return;
                 }
+                // Fail closed when viewing a Project CoS whose pinned node is offline (preserve draft).
+                if let WritabilityCheck::ReadOnly {
+                    reason: reason @ ReadOnlyReason::PinnedNodeOffline { .. },
+                } = self.active_project_cos_writability()
+                {
+                    self.composer_text = text;
+                    self.bump_composer_text_version();
+                    self.set_info_banner(reason.user_message().into_owned());
+                    return;
+                }
+                // Draft-preserving loading guard keyed by target CoS ScopeId (never leaks drafts).
+                if let Some(target_cos) = self.loading_cos_target.clone() {
+                    self.composer_text = text;
+                    self.bump_composer_text_version();
+                    self.set_info_banner(format!(
+                        "{} is still opening. Your draft was not sent.",
+                        if target_cos.as_str() == MESH_COS_SCOPE_ID {
+                            "Chief of Staff".to_owned()
+                        } else {
+                            target_cos.as_str().to_owned()
+                        }
+                    ));
+                    return;
+                }
                 // An unbound pinned row can still have the previous session behind its
                 // loading skeleton. Restore the host-cleared draft until the recipient is known.
                 if self.active_session_id.is_some() && self.pinned_session_loading() {
@@ -3298,6 +3482,18 @@ impl WebUiState {
                     self.bump_composer_text_version();
                     self.set_info_banner(
                         "Chief of Staff is still opening. Your draft was not sent.",
+                    );
+                    return;
+                }
+                // Fail closed on Project Chat tab when cos.<slug> is disabled (never route to Global CoS!).
+                if self.active_view == WebView::Project
+                    && self.project_tab == ProjectTab::Chat
+                    && self.active_session_id.is_none()
+                {
+                    self.composer_text = text;
+                    self.bump_composer_text_version();
+                    self.set_info_banner(
+                        "Enable Project Chief of Staff before sending a prompt here.",
                     );
                     return;
                 }
@@ -3490,8 +3686,15 @@ impl WebUiState {
                 }
             }
             UiEvent::OpenSession { session_id } => {
-                self.pending_open_coordinator_swarm = None;
                 let sid = SessionId::from(session_id);
+                let target_scope = self
+                    .is_user_agent_session(&sid)
+                    .then(|| ScopeId::from(MESH_COS_SCOPE_ID));
+                self.switch_cos_draft_scope(target_scope.as_ref());
+                self.active_project_slug = None;
+                self.pending_focus_entry_id = None;
+                self.loading_cos_target = None;
+                self.pending_open_coordinator_swarm = None;
                 // Record last-visited session if this session belongs to a known local swarm;
                 // otherwise clear active swarm context so solo chat does not retain stale swarm chrome.
                 let roster_swarm_key = self
@@ -3580,6 +3783,10 @@ impl WebUiState {
                 // while keeping the Swarm workspace context (`Chat | Board | Org Tree` tabs) active,
                 // preserving unread Board mentions until Board is explicitly opened, and never
                 // auto-expanding the collapsed Swarm node in the sidebar.
+                self.switch_cos_draft_scope(None);
+                self.active_project_slug = None;
+                self.pending_focus_entry_id = None;
+                self.loading_cos_target = None;
                 self.active_view = WebView::Transcript;
                 self.swarm_tab = SwarmTab::Chat;
                 self.inspector_open = false;
@@ -3743,6 +3950,10 @@ impl WebUiState {
                             self.swarm_roster = self.swarm_rosters.get(&target_key).cloned();
                         }
                     }
+                    self.switch_cos_draft_scope(None);
+                    self.active_project_slug = None;
+                    self.pending_focus_entry_id = None;
+                    self.loading_cos_target = None;
                     self.save_active_session_to_cache();
                     self.session_open_seq = self.session_open_seq.wrapping_add(1);
                     self.selected_swarm_member = Some(name);
@@ -4144,7 +4355,8 @@ impl WebUiState {
                 self.clamp_inbox_selection();
             }
             UiEvent::InboxMove { delta } => {
-                let len = self.visible_inbox_items().len();
+                let scope = self.active_inbox_scope().cloned();
+                let len = self.visible_inbox_items_for(scope.as_ref()).len();
                 if len == 0 {
                     self.inbox_selected_index = 0;
                 } else {
@@ -4155,8 +4367,9 @@ impl WebUiState {
                 }
             }
             UiEvent::InboxToggleExpand { item_id } => {
+                let scope = self.active_inbox_scope().cloned();
                 let visible_ids: Vec<String> = self
-                    .visible_inbox_items()
+                    .visible_inbox_items_for(scope.as_ref())
                     .into_iter()
                     .map(|it| it.id.clone())
                     .collect();
@@ -4182,8 +4395,9 @@ impl WebUiState {
             }
             UiEvent::InboxQuickApprove => {
                 self.clamp_inbox_selection();
+                let scope = self.active_inbox_scope().cloned();
                 let Some(item) = self
-                    .visible_inbox_items()
+                    .visible_inbox_items_for(scope.as_ref())
                     .get(self.inbox_selected_index)
                     .cloned()
                     .cloned()
@@ -4206,8 +4420,9 @@ impl WebUiState {
             }
             UiEvent::InboxQuickDeny => {
                 self.clamp_inbox_selection();
+                let scope = self.active_inbox_scope().cloned();
                 let Some(item) = self
-                    .visible_inbox_items()
+                    .visible_inbox_items_for(scope.as_ref())
                     .get(self.inbox_selected_index)
                     .cloned()
                     .cloned()
@@ -4302,8 +4517,9 @@ impl WebUiState {
             }
             UiEvent::InboxQuickSnooze { now_ms } => {
                 self.clamp_inbox_selection();
+                let scope = self.active_inbox_scope().cloned();
                 let Some(item) = self
-                    .visible_inbox_items()
+                    .visible_inbox_items_for(scope.as_ref())
                     .get(self.inbox_selected_index)
                     .cloned()
                     .cloned()
@@ -4487,9 +4703,57 @@ impl WebUiState {
                     self.set_info_banner(format!("Inbox item '{card_id}' not found."));
                     return;
                 };
+                let project_slug = self.resolve_card_project_slug(&card_id);
+                let is_sealed = project_slug
+                    .as_ref()
+                    .is_some_and(|s| self.is_project_sealed(s));
+
+                if let Some(slug) = project_slug.clone()
+                    && let Some(cos) = self.project_cos(&slug).cloned()
+                    && cos.enabled
+                {
+                    let (node_lbl, node_online) = self.cos_pinned_node_status(&cos);
+                    if node_online {
+                        // Strict Single-Voice Delegation: route directly to `cos.<slug>`.
+                        self.open_project_workspace(
+                            slug,
+                            ProjectTab::Chat,
+                            None,
+                            Some(brief),
+                            transport,
+                        );
+                        return;
+                    }
+                    if is_sealed {
+                        // FAIL CLOSED: NEVER route Sealed project items to Global CoS!
+                        let label = node_lbl.unwrap_or_else(|| "remote node".to_owned());
+                        self.set_info_banner(format!(
+                            "cos.{}'s pinned node ({label}) is offline, and Global Chief of Staff cannot view Sealed project items.",
+                            slug.as_str()
+                        ));
+                        return;
+                    }
+                } else if is_sealed {
+                    // FAIL CLOSED: Sealed project without an enabled cos.<slug> MUST NEVER route to Global CoS!
+                    let slug_lbl = project_slug
+                        .as_ref()
+                        .map(|s| s.as_str())
+                        .unwrap_or("sealed");
+                    self.set_info_banner(format!(
+                        "Global Chief of Staff cannot view Sealed project '{slug_lbl}' items. Enable cos.{slug_lbl} to discuss privately."
+                    ));
+                    return;
+                }
+
+                // Backwards-compatible fallback for Standard projects without cos.<slug> (or unassigned swarms).
                 if self.pinned_session_loading() {
                     self.clear_pinned_loading();
                 }
+                let global_scope = ScopeId::from(MESH_COS_SCOPE_ID);
+                self.save_active_cos_draft();
+                self.active_project_slug = None;
+                self.pending_focus_entry_id = None;
+                self.loading_cos_target = None;
                 self.save_active_session_to_cache();
                 self.session_open_seq = self.session_open_seq.wrapping_add(1);
                 self.remote_session_view = None;
@@ -4499,6 +4763,7 @@ impl WebUiState {
                     self.active_session_id = Some(ua.session_id.clone());
                     self.composer_text = brief;
                     self.bump_composer_text_version();
+                    self.cos_drafts.remove(&global_scope);
                     self.pending_session_title = Some("Chief of Staff".to_owned());
                     self.session_loading = true;
                     let _ = self.dispatch_action(
@@ -4888,6 +5153,55 @@ impl WebUiState {
             }
             WebAction::UserAgentInit { server_id, model } => {
                 self.request_user_agent_init(server_id, model, CosInitPurpose::Launch, transport)?;
+            }
+            WebAction::ListCos { include_disabled } => {
+                let req = self.alloc_request(
+                    "cos.list",
+                    json!({ "include_disabled": include_disabled }),
+                    PendingRequest::CosList,
+                );
+                transport.enqueue_request(req)?;
+            }
+            WebAction::EnableCos { project, boundary } => {
+                let mut params = json!({ "project": project });
+                if let Some(b) = boundary
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("boundary".to_owned(), json!(b));
+                }
+                let req =
+                    self.alloc_request("cos.enable", params, PendingRequest::CosEnable { project });
+                transport.enqueue_request(req)?;
+            }
+            WebAction::DisableCos { project } => {
+                let req = self.alloc_request(
+                    "cos.disable",
+                    json!({ "project": project }),
+                    PendingRequest::CosDisable { project },
+                );
+                transport.enqueue_request(req)?;
+            }
+            WebAction::CosStatus { cos_id, project } => {
+                let target = cos_id
+                    .clone()
+                    .or_else(|| {
+                        project
+                            .as_ref()
+                            .map(|p| ScopeId::from(format!("cos.{}", p.as_str())))
+                    })
+                    .unwrap_or_else(|| ScopeId::from(MESH_COS_SCOPE_ID));
+                let mut params = json!({});
+                if let Some(obj) = params.as_object_mut() {
+                    if let Some(cid) = cos_id {
+                        obj.insert("cos_id".to_owned(), json!(cid));
+                    }
+                    if let Some(p) = project {
+                        obj.insert("project".to_owned(), json!(p));
+                    }
+                }
+                let req =
+                    self.alloc_request("cos.status", params, PendingRequest::CosStatus { target });
+                transport.enqueue_request(req)?;
             }
             WebAction::ListSwarms => {
                 let req = self.alloc_request("swarm.list", json!({}), PendingRequest::SwarmList);
@@ -6096,29 +6410,283 @@ impl WebUiState {
         None
     }
 
-    /// Canonical Attention Inbox items visible under the active [`InboxFilter`] (`OPP-07`, ADR 0021).
+    /// Currently active Project Inbox scope (when on `WebView::Project` + `ProjectTab::Inbox`).
+    pub fn active_inbox_scope(&self) -> Option<&ProjectSlug> {
+        if self.active_view == WebView::Project && self.project_tab == ProjectTab::Inbox {
+            self.active_project_slug.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Resolve the owning [`ProjectSlug`] for a canonical [`InboxProjectionItem`], checking
+    /// canonical `item.project_slug` first, then metadata, swarm/card/approval associations,
+    /// and `cos/*` sender prefixes.
+    pub fn inbox_item_project_slug(&self, item: &InboxProjectionItem) -> Option<ProjectSlug> {
+        if let Some(slug) = item
+            .project_slug
+            .as_ref()
+            .filter(|s| !s.as_str().trim().is_empty())
+        {
+            return Some(slug.clone());
+        }
+        for key in ["project", "project_slug"] {
+            if let Some(slug) = item
+                .metadata
+                .get(key)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(ProjectSlug::from(slug));
+            }
+        }
+        if let Some(sw_id) = &item.swarm_id {
+            if let Some(sw) = self
+                .swarms
+                .iter()
+                .find(|s| &s.swarm_id == sw_id && s.project.is_some())
+                && let Some(p) = &sw.project
+            {
+                return Some(p.clone());
+            }
+            if let Some(roster) = self
+                .swarm_rosters
+                .values()
+                .chain(self.swarm_roster.iter())
+                .find(|r| &r.swarm_id == sw_id && r.project.is_some())
+                && let Some(p) = &roster.project
+            {
+                return Some(p.clone());
+            }
+        }
+        if let Some(aid) = item.approval_id.as_deref()
+            && let Some(appr) = self
+                .inbox_approvals
+                .iter()
+                .find(|a| a.approval_id == aid && !a.project.as_str().trim().is_empty())
+        {
+            return Some(appr.project.clone());
+        }
+        if let Some(scope) = item.scope_id.as_ref() {
+            if let Some(cos) = self.cos_instances.get(scope)
+                && let Some(proj) = cos.project.as_ref()
+            {
+                return Some(proj.clone());
+            }
+            let raw = scope.as_str().trim();
+            if let Some(rest) = raw
+                .strip_prefix("cos.")
+                .or_else(|| raw.strip_prefix("cos/"))
+                .filter(|s| !s.is_empty())
+            {
+                return Some(ProjectSlug::from(rest));
+            }
+        }
+        if let Some(raw_scope) = item
+            .metadata
+            .get("scope_id")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(cos) = self.cos_instances.get(&ScopeId::from(raw_scope))
+                && let Some(proj) = cos.project.as_ref()
+            {
+                return Some(proj.clone());
+            }
+            if let Some(rest) = raw_scope
+                .strip_prefix("cos.")
+                .or_else(|| raw_scope.strip_prefix("cos/"))
+                .filter(|s| !s.is_empty())
+            {
+                return Some(ProjectSlug::from(rest));
+            }
+        }
+        if let Some(rest) = item
+            .id
+            .trim()
+            .strip_prefix("card:cos.")
+            .or_else(|| item.id.trim().strip_prefix("card:cos/"))
+            && let Some(slug) = rest.split(':').next().filter(|s| !s.is_empty())
+        {
+            return Some(ProjectSlug::from(slug));
+        }
+        if let Some(from) = item.from.as_deref().map(str::trim)
+            && let Some(rest) = from
+                .strip_prefix("cos/")
+                .or_else(|| from.strip_prefix("cos."))
+                .filter(|s| !s.is_empty())
+        {
+            return Some(ProjectSlug::from(rest));
+        }
+        None
+    }
+
+    fn project_slug_for_swarm(&self, sw_id: &SwarmId) -> Option<ProjectSlug> {
+        if let Some(sw) = self
+            .swarms
+            .iter()
+            .find(|s| &s.swarm_id == sw_id && s.project.is_some())
+            && let Some(p) = &sw.project
+        {
+            return Some(p.clone());
+        }
+        if let Some(roster) = self
+            .swarm_rosters
+            .values()
+            .chain(self.swarm_roster.iter())
+            .find(|r| &r.swarm_id == sw_id && r.project.is_some())
+            && let Some(p) = &roster.project
+        {
+            return Some(p.clone());
+        }
+        None
+    }
+
+    /// Resolve the owning [`ProjectSlug`] for a card or approval ID (used by `DiscussCardWithCos`
+    /// for fail-closed `Sealed` containment and Strict Single-Voice Delegation).
+    pub fn resolve_card_project_slug(&self, card_id: &str) -> Option<ProjectSlug> {
+        let trimmed = card_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(item) = self.find_projection_item(trimmed)
+            && let Some(slug) = self.inbox_item_project_slug(item)
+        {
+            return Some(slug);
+        }
+        if let Some(appr) = self
+            .inbox_approvals
+            .iter()
+            .find(|a| a.approval_id == trimmed && !a.project.as_str().trim().is_empty())
+        {
+            return Some(appr.project.clone());
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("card:cos.")
+            .or_else(|| trimmed.strip_prefix("card:cos/"))
+            && let Some(slug) = rest.split(':').next().filter(|s| !s.is_empty())
+        {
+            return Some(ProjectSlug::from(slug));
+        }
+        if let Some((card, is_board_card)) = self
+            .inbox_cards
+            .iter()
+            .map(|c| (c, false))
+            .chain(self.board_cards.iter().map(|c| (c, true)))
+            .find(|(c, _)| c.card_id == trimmed)
+        {
+            if let Some(sw_id) = &card.swarm_id
+                && let Some(p) = self.project_slug_for_swarm(sw_id)
+            {
+                return Some(p);
+            }
+            if is_board_card
+                && card.swarm_id.is_none()
+                && let Some(sw_id) = &self.active_swarm_id
+                && let Some(p) = self.project_slug_for_swarm(sw_id)
+            {
+                return Some(p);
+            }
+            let author = card.author.trim();
+            if let Some(rest) = author
+                .strip_prefix("cos/")
+                .or_else(|| author.strip_prefix("cos."))
+                .filter(|s| !s.is_empty())
+            {
+                return Some(ProjectSlug::from(rest));
+            }
+        }
+        None
+    }
+
+    /// Canonical Attention Inbox items visible under the active [`InboxFilter`] and optional
+    /// [`ProjectSlug`] scope (`None` = Global Inbox, `Some(slug)` = Project Inbox).
     /// Preserves the exact daemon-projected unblock-oldest-first ordering without re-ranking.
-    pub fn visible_inbox_items(&self) -> Vec<&InboxProjectionItem> {
+    pub fn visible_inbox_items_for(
+        &self,
+        scope: Option<&ProjectSlug>,
+    ) -> Vec<&InboxProjectionItem> {
         self.inbox_projection
             .items
             .iter()
-            .filter(|item| match self.inbox_filter {
-                InboxFilter::AllOpen => item.tier.is_active(),
-                InboxFilter::Approvals => item.tier == InboxTier::NeedsApproval,
-                InboxFilter::Questions => item.tier == InboxTier::Questions,
-                InboxFilter::Snoozed => item.tier == InboxTier::Snoozed,
-                InboxFilter::Resolved => item.tier == InboxTier::Resolved,
+            .filter(|item| {
+                if let Some(target_slug) = scope
+                    && self.inbox_item_project_slug(item).as_ref() != Some(target_slug)
+                {
+                    return false;
+                }
+                match self.inbox_filter {
+                    InboxFilter::AllOpen => item.tier.is_active(),
+                    InboxFilter::Approvals => item.tier == InboxTier::NeedsApproval,
+                    InboxFilter::Questions => item.tier == InboxTier::Questions,
+                    InboxFilter::Snoozed => item.tier == InboxTier::Snoozed,
+                    InboxFilter::Resolved => item.tier == InboxTier::Resolved,
+                }
+            })
+            .collect()
+    }
+
+    /// Canonical Attention Inbox items visible under the active [`InboxFilter`] (`OPP-07`, ADR 0021).
+    pub fn visible_inbox_items(&self) -> Vec<&InboxProjectionItem> {
+        self.visible_inbox_items_for(None)
+    }
+
+    /// Snoozed (`InboxTier::Snoozed`) items filtered by optional [`ProjectSlug`] scope.
+    pub fn snoozed_inbox_items_for(
+        &self,
+        scope: Option<&ProjectSlug>,
+    ) -> Vec<&InboxProjectionItem> {
+        self.inbox_projection
+            .items
+            .iter()
+            .filter(|item| {
+                item.tier == InboxTier::Snoozed
+                    && scope.is_none_or(|slug| {
+                        self.inbox_item_project_slug(item).as_ref() == Some(slug)
+                    })
             })
             .collect()
     }
 
     /// Snoozed (`InboxTier::Snoozed`) items rendered inside the collapsible bucket at the bottom of `All Open`.
     pub fn snoozed_inbox_items(&self) -> Vec<&InboxProjectionItem> {
-        self.inbox_projection
-            .items
-            .iter()
-            .filter(|item| item.tier == InboxTier::Snoozed)
-            .collect()
+        self.snoozed_inbox_items_for(None)
+    }
+
+    /// Tabular counts for the 5 Attention Inbox filter pills derived from `inbox_projection`,
+    /// optionally scoped to a single [`ProjectSlug`].
+    pub fn inbox_filter_counts_for(&self, scope: Option<&ProjectSlug>) -> InboxFilterCounts {
+        let Some(target_slug) = scope else {
+            return self.inbox_filter_counts();
+        };
+        let mut counts = InboxFilterCounts::default();
+        for item in &self.inbox_projection.items {
+            if self.inbox_item_project_slug(item).as_ref() != Some(target_slug) {
+                continue;
+            }
+            match item.tier {
+                InboxTier::NeedsApproval => {
+                    counts.all_open += 1;
+                    counts.approvals += 1;
+                }
+                InboxTier::Questions => {
+                    counts.all_open += 1;
+                    counts.questions += 1;
+                }
+                InboxTier::AlertsAndUpdates => {
+                    counts.all_open += 1;
+                }
+                InboxTier::Snoozed => {
+                    counts.snoozed += 1;
+                }
+                InboxTier::Resolved => {
+                    counts.resolved += 1;
+                }
+            }
+        }
+        counts
     }
 
     /// Tabular counts for the 5 Attention Inbox filter pills derived directly from canonical
@@ -6134,13 +6702,406 @@ impl WebUiState {
         }
     }
 
+    /// Count of open Attention Inbox items belonging to `slug` (for sidebar & Project Inbox tab badge).
+    pub fn project_inbox_open_count(&self, slug: &ProjectSlug) -> usize {
+        self.inbox_filter_counts_for(Some(slug)).all_open
+    }
+
     /// Deterministically clamp `inbox_selected_index` to visible canonical items.
     pub fn clamp_inbox_selection(&mut self) {
-        let len = self.visible_inbox_items().len();
+        let scope = self.active_inbox_scope().cloned();
+        let len = self.visible_inbox_items_for(scope.as_ref()).len();
         if len == 0 {
             self.inbox_selected_index = 0;
         } else if self.inbox_selected_index >= len {
             self.inbox_selected_index = len - 1;
+        }
+    }
+
+    /// Look up the [`ProjectRecord`] for `slug`, if loaded.
+    pub fn project_record(&self, slug: &ProjectSlug) -> Option<&ProjectRecord> {
+        self.projects.iter().find(|p| &p.slug == slug)
+    }
+
+    /// Look up the [`CosSummary`] for `cos.<slug>`, if hydrated via `cos.list` or gateway snapshot.
+    pub fn project_cos(&self, slug: &ProjectSlug) -> Option<&CosSummary> {
+        let scope = ScopeId::from(format!("cos.{}", slug.as_str()));
+        self.cos_instances.get(&scope).or_else(|| {
+            self.cos_instances
+                .values()
+                .find(|c| c.project.as_ref() == Some(slug))
+        })
+    }
+
+    /// Return `true` iff `slug` has `CosBoundaryPolicy::Sealed` (on its `ProjectRecord` or `CosSummary`).
+    pub fn is_project_sealed(&self, slug: &ProjectSlug) -> bool {
+        self.project_record(slug)
+            .is_some_and(ProjectRecord::is_sealed)
+            || self
+                .project_cos(slug)
+                .is_some_and(|c| c.boundary == CosBoundaryPolicy::Sealed)
+    }
+
+    /// Resolve `(remote_node_label, online)` for a [`CosSummary`]'s `pinned_node`.
+    /// Local or unset `pinned_node` returns `(None, true)`. Unknown remote peers fail closed (`false`).
+    pub fn cos_pinned_node_status(&self, cos: &CosSummary) -> (Option<String>, bool) {
+        let Some(peer) = &cos.pinned_node else {
+            return (None, true);
+        };
+        if peer.as_str() == "local" || self.local_peer_id.as_ref() == Some(peer) {
+            return (None, true);
+        }
+        if let Some(node) = self.mesh_nodes.iter().find(|n| &n.peer_id == peer) {
+            if node.is_local {
+                return (None, true);
+            }
+            let raw = if !node.label.trim().is_empty() {
+                node.label.as_str()
+            } else {
+                peer.as_str()
+            };
+            let label = sanitize_human_label(raw, "remote node");
+            return (Some(label), node.online);
+        }
+        let fallback_raw = self
+            .peer_labels
+            .get(peer)
+            .map(String::as_str)
+            .or_else(|| {
+                self.mesh_peers
+                    .iter()
+                    .find(|p| &p.peer_id == peer)
+                    .map(|p| p.label.as_str())
+            })
+            .unwrap_or(peer.as_str());
+        let label = sanitize_human_label(fallback_raw, "remote node");
+        // Fail closed when pinned remote peer is not present as online in gateway snapshot.
+        (Some(label), false)
+    }
+
+    /// Return `WritabilityCheck::ReadOnly(PinnedNodeOffline)` when the currently active Project CoS
+    /// is pinned to an offline remote node; otherwise `WritabilityCheck::Writable`.
+    pub fn active_project_cos_writability(&self) -> WritabilityCheck {
+        if self.active_view != WebView::Project || self.project_tab != ProjectTab::Chat {
+            return WritabilityCheck::Writable;
+        }
+        let Some(slug) = &self.active_project_slug else {
+            return WritabilityCheck::Writable;
+        };
+        let Some(cos) = self.project_cos(slug) else {
+            return WritabilityCheck::Writable;
+        };
+        if !cos.enabled {
+            return WritabilityCheck::Writable;
+        }
+        let (node_label, online) = self.cos_pinned_node_status(cos);
+        if !online {
+            return WritabilityCheck::ReadOnly {
+                reason: ReadOnlyReason::PinnedNodeOffline {
+                    node_label: node_label.unwrap_or_else(|| "remote node".to_owned()),
+                },
+            };
+        }
+        WritabilityCheck::Writable
+    }
+
+    /// Return the currently focused CoS `ScopeId` (`"user-agent"` or `"cos.<slug>"`), if any.
+    pub fn active_cos_scope_id(&self) -> Option<ScopeId> {
+        if self.active_view == WebView::Project
+            && let Some(slug) = &self.active_project_slug
+        {
+            return Some(ScopeId::from(format!("cos.{}", slug.as_str())));
+        }
+        if self.active_view == WebView::Transcript
+            && self.remote_session_view.is_none()
+            && (self
+                .active_session_id
+                .as_ref()
+                .is_some_and(|sid| self.is_user_agent_session(sid))
+                || self
+                    .session_meta
+                    .as_ref()
+                    .and_then(|m| m.agent_name.as_deref())
+                    == Some("user-agent")
+                || (self.active_session_id.is_none()
+                    && self.pending_session_title.as_deref() == Some("Chief of Staff")))
+        {
+            return Some(ScopeId::from(MESH_COS_SCOPE_ID));
+        }
+        None
+    }
+
+    /// Save the unsent composer text for the currently active CoS scope (if any).
+    fn save_active_cos_draft(&mut self) {
+        if let Some(scope) = self.active_cos_scope_id() {
+            if self.composer_text.is_empty() {
+                self.cos_drafts.remove(&scope);
+            } else {
+                self.cos_drafts.insert(scope, self.composer_text.clone());
+            }
+        }
+    }
+
+    /// Switch draft ownership between CoS scopes so unsent drafts never leak between Global CoS
+    /// and `cos.<slug>` (or across non-CoS worker sessions) and restore any previously saved
+    /// draft for `target_scope`.
+    fn switch_cos_draft_scope(&mut self, target_scope: Option<&ScopeId>) {
+        let prev_scope = self.active_cos_scope_id();
+        if prev_scope.as_ref() == target_scope {
+            return;
+        }
+        if let Some(prev) = prev_scope {
+            if self.composer_text.is_empty() {
+                self.cos_drafts.remove(&prev);
+            } else {
+                self.cos_drafts.insert(prev, self.composer_text.clone());
+            }
+        }
+        let restored = target_scope
+            .and_then(|t| self.cos_drafts.remove(t))
+            .unwrap_or_default();
+        if restored != self.composer_text {
+            self.composer_text = restored;
+            self.bump_composer_text_version();
+        }
+    }
+
+    /// Open a Project workspace (`Chat` for `cos.<slug>` or `Inbox` scoped to `<slug>`).
+    fn open_project_workspace<T: WebTransport>(
+        &mut self,
+        slug: ProjectSlug,
+        tab: ProjectTab,
+        focus_entry_id: Option<EntryId>,
+        prefill_brief: Option<String>,
+        transport: &mut T,
+    ) {
+        let target_scope = ScopeId::from(format!("cos.{}", slug.as_str()));
+        if prefill_brief.is_some() {
+            self.save_active_cos_draft();
+        } else {
+            self.switch_cos_draft_scope(Some(&target_scope));
+        }
+
+        self.active_view = WebView::Project;
+        self.active_project_slug = Some(slug.clone());
+        self.project_tab = tab;
+        self.pending_focus_entry_id = focus_entry_id;
+        self.active_swarm_id = None;
+        self.active_swarm_host_peer = None;
+        self.swarm_roster = None;
+        self.selected_swarm_member = None;
+        self.pending_open_coordinator_swarm = None;
+
+        if let Some(brief) = prefill_brief {
+            self.composer_text = brief;
+            self.bump_composer_text_version();
+            self.cos_drafts.remove(&target_scope);
+        }
+
+        if tab == ProjectTab::Inbox {
+            self.loading_cos_target = None;
+            self.inbox_selected_index = 0;
+            self.clamp_inbox_selection();
+            return;
+        }
+
+        if let Some(cos) = self.project_cos(&slug).cloned()
+            && cos.enabled
+        {
+            self.open_project_cos_session(&slug, &cos, transport);
+        } else {
+            self.begin_local_session_switch();
+            self.active_view = WebView::Project;
+            self.active_session_id = None;
+            self.session_meta = None;
+            self.session_state = SessionState::Idle;
+            self.transcript.clear();
+            self.tree_entries.clear();
+            self.transcript_entries.clear();
+            self.rendered_entry_ids.clear();
+            self.turn_artifacts.clear();
+            self.session_total_entries = 0;
+            self.has_older_entries = false;
+            self.oldest_entry_id = None;
+            self.pending_session_title = None;
+            self.session_loading = false;
+            self.loading_cos_target = None;
+            self.bump_transcript_version();
+        }
+    }
+
+    /// Open a Project CoS session using the shared `open_session` cache & subscription path.
+    fn open_project_cos_session<T: WebTransport>(
+        &mut self,
+        slug: &ProjectSlug,
+        cos: &CosSummary,
+        transport: &mut T,
+    ) {
+        let sid = cos.session_id.clone();
+        let target_scope = cos.cos_id.clone();
+        let (remote_label, online) = self.cos_pinned_node_status(cos);
+
+        self.begin_local_session_switch();
+        self.active_view = WebView::Project;
+        self.active_project_slug = Some(slug.clone());
+        self.project_tab = ProjectTab::Chat;
+
+        // If pinned to a remote node, respect offline/online telemetry cleanly.
+        if let Some(peer) = cos
+            .pinned_node
+            .clone()
+            .filter(|p| p.as_str() != "local" && self.local_peer_id.as_ref() != Some(p))
+            .filter(|_| remote_label.is_some())
+        {
+            let label = remote_label.unwrap_or_else(|| self.peer_label(&peer));
+            if let Some(_cached_seq) = self.try_hydrate_from_cache(&sid) {
+                self.pending_session_title = None;
+                self.loading_cos_target = None;
+            } else {
+                self.active_session_id = Some(sid.clone());
+                self.session_meta = None;
+                self.session_state = SessionState::Idle;
+                self.transcript.clear();
+                self.tree_entries.clear();
+                self.transcript_entries.clear();
+                self.rendered_entry_ids.clear();
+                self.turn_artifacts.clear();
+                self.session_total_entries = 0;
+                self.has_older_entries = false;
+                self.oldest_entry_id = None;
+                self.pending_session_title = Some(format!("cos.{}", slug.as_str()));
+                self.session_loading = online;
+                self.loading_cos_target = online.then_some(target_scope);
+                self.bump_transcript_version();
+            }
+            self.remote_session_view = Some(RemoteSessionContext {
+                peer_id: peer.clone(),
+                node_label: label,
+                session_id: sid.clone(),
+            });
+            if online {
+                let _ = self.dispatch_action(
+                    WebAction::ProxyRemoteRpc {
+                        peer_id: peer,
+                        method: "session.open".to_owned(),
+                        params: json!({
+                            "session_id": sid,
+                            "tail_limit": SESSION_OPEN_TAIL_LIMIT,
+                            "include_active_branch": false,
+                        }),
+                    },
+                    transport,
+                );
+            }
+            return;
+        }
+
+        if let Some(cached_seq) = self.try_hydrate_from_cache(&sid) {
+            self.pending_session_title = None;
+            self.loading_cos_target = None;
+            let scope = EventScope::Session(sid);
+            let after_seq = cached_seq.max(self.after_seq(&scope));
+            let _ = self.dispatch_action(
+                WebAction::Subscribe {
+                    scope,
+                    after_seq: Some(after_seq),
+                },
+                transport,
+            );
+        } else {
+            self.active_session_id = Some(sid.clone());
+            self.session_meta = None;
+            self.session_state = SessionState::Idle;
+            self.transcript.clear();
+            self.tree_entries.clear();
+            self.transcript_entries.clear();
+            self.rendered_entry_ids.clear();
+            self.turn_artifacts.clear();
+            self.session_total_entries = 0;
+            self.has_older_entries = false;
+            self.oldest_entry_id = None;
+            self.pending_session_title = Some(format!("cos.{}", slug.as_str()));
+            self.session_loading = true;
+            self.loading_cos_target = Some(target_scope);
+            self.bump_transcript_version();
+            let _ = self.dispatch_action(WebAction::OpenSession { session_id: sid }, transport);
+        }
+    }
+
+    fn cos_record_to_summary(rec: &CosRecord) -> CosSummary {
+        let pinned_node = match &rec.placement {
+            UserAgentPlacement::Pinned { server_id } => PeerId::parse(server_id.clone()).ok(),
+        };
+        CosSummary {
+            cos_id: rec.cos_id.clone(),
+            project: rec.project.clone(),
+            label: rec.label.clone(),
+            boundary: rec.boundary,
+            replication_scope: rec.replication_scope,
+            enabled: rec.enabled,
+            session_id: rec.session_id.clone(),
+            pinned_node,
+            epoch: rec.epoch,
+        }
+    }
+
+    fn apply_cos_list_payload(&mut self, val: &Value) {
+        let Some(arr) = val
+            .get("cos_agents")
+            .or_else(|| val.get("cos"))
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        for item in arr {
+            if let Ok(summary) = serde_json::from_value::<CosSummary>(item.clone()) {
+                self.cos_instances.insert(summary.cos_id.clone(), summary);
+            } else if let Ok(rec) = serde_json::from_value::<CosRecord>(item.clone()) {
+                let summary = Self::cos_record_to_summary(&rec);
+                self.cos_instances.insert(summary.cos_id.clone(), summary);
+            }
+        }
+    }
+
+    fn apply_cos_mutation_payload(&mut self, val: &Value, open_if_active: bool) {
+        if let Some(proj_val) = val.get("project")
+            && let Ok(proj) = serde_json::from_value::<ProjectRecord>(proj_val.clone())
+        {
+            if let Some(existing) = self.projects.iter_mut().find(|p| p.slug == proj.slug) {
+                *existing = proj;
+            } else {
+                self.projects.push(proj);
+            }
+        }
+        let rec_opt = val
+            .get("cos")
+            .and_then(|v| serde_json::from_value::<CosRecord>(v.clone()).ok())
+            .or_else(|| serde_json::from_value::<CosRecord>(val.clone()).ok());
+        if let Some(rec) = rec_opt {
+            let summary = Self::cos_record_to_summary(&rec);
+            let cos_id = summary.cos_id.clone();
+            let sid = summary.session_id.clone();
+            let slug_opt = summary.project.clone();
+            let enabled = summary.enabled;
+            self.cos_instances.insert(cos_id.clone(), summary);
+            if self.loading_cos_target.as_ref() == Some(&cos_id) {
+                self.loading_cos_target = None;
+            }
+            if open_if_active
+                && enabled
+                && self.active_view == WebView::Project
+                && self.project_tab == ProjectTab::Chat
+                && slug_opt.is_some()
+                && self.active_project_slug == slug_opt
+            {
+                self.active_session_id = Some(sid.clone());
+                self.session_loading = true;
+                self.loading_cos_target = Some(cos_id);
+                self.pending_session_title =
+                    slug_opt.as_ref().map(|s| format!("cos.{}", s.as_str()));
+                self.pending_followups
+                    .push(WebAction::OpenSession { session_id: sid });
+            }
         }
     }
 
@@ -7280,9 +8241,21 @@ impl WebUiState {
                         {
                             self.session_loading = false;
                             self.pending_session_title = None;
+                            self.loading_cos_target = None;
                             err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
                         }
                     }
+                    Some(PendingRequest::CosEnable { project }) => {
+                        let target = ScopeId::from(format!("cos.{}", project.as_str()));
+                        if self.loading_cos_target.as_ref() == Some(&target) {
+                            self.loading_cos_target = None;
+                        }
+                        err_dirty |= DIRTY_WORKSPACE | DIRTY_HEADER | DIRTY_SIDEBAR;
+                    }
+                    Some(PendingRequest::CosDisable { .. }) => {
+                        err_dirty |= DIRTY_WORKSPACE | DIRTY_HEADER | DIRTY_SIDEBAR;
+                    }
+                    Some(PendingRequest::CosList | PendingRequest::CosStatus { .. }) => {}
                     Some(PendingRequest::UserAgentInit(Some(init))) => {
                         // init_pinned_cos rejects an existing CoS. If its status is
                         // still pending, let that reply complete this same request.
@@ -7334,7 +8307,8 @@ impl WebUiState {
                         {
                             self.session_loading = false;
                             self.pending_session_title = None;
-                            err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                            self.loading_cos_target = None;
+                            err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
                         } else if matches!(
                             method.as_str(),
                             "swarm.status" | "board.list" | "board.tail"
@@ -7502,7 +8476,10 @@ impl WebUiState {
                             self.cache_session_open_payload(session_id, &val, None);
                         } else {
                             self.apply_session_open_payload(session_id, &val);
-                            if self.active_view == WebView::Transcript {
+                            if self.active_view == WebView::Transcript
+                                || (self.active_view == WebView::Project
+                                    && self.project_tab == ProjectTab::Chat)
+                            {
                                 self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
                             } else {
                                 self.dirty_mask |= DIRTY_HEADER | DIRTY_SIDEBAR;
@@ -7575,6 +8552,30 @@ impl WebUiState {
                     }
                     Some(PendingRequest::UserAgentInit(init)) => {
                         self.apply_user_agent_payload(&val, init);
+                    }
+                    Some(PendingRequest::CosList) => {
+                        self.apply_cos_list_payload(&val);
+                        self.dirty_mask |= DIRTY_SIDEBAR | DIRTY_HEADER;
+                        if self.active_view == WebView::Project {
+                            self.dirty_mask |= DIRTY_WORKSPACE;
+                        }
+                    }
+                    Some(PendingRequest::CosEnable { .. }) => {
+                        self.apply_cos_mutation_payload(&val, true);
+                        self.dirty_mask |=
+                            DIRTY_WORKSPACE | DIRTY_HEADER | DIRTY_SIDEBAR | DIRTY_COMPOSER;
+                    }
+                    Some(PendingRequest::CosDisable { .. }) => {
+                        self.apply_cos_mutation_payload(&val, false);
+                        self.dirty_mask |=
+                            DIRTY_WORKSPACE | DIRTY_HEADER | DIRTY_SIDEBAR | DIRTY_COMPOSER;
+                    }
+                    Some(PendingRequest::CosStatus { .. }) => {
+                        self.apply_cos_mutation_payload(&val, false);
+                        self.dirty_mask |= DIRTY_SIDEBAR | DIRTY_HEADER;
+                        if self.active_view == WebView::Project {
+                            self.dirty_mask |= DIRTY_WORKSPACE;
+                        }
                     }
                     Some(PendingRequest::ModelsList) => {
                         self.apply_models_list_payload(&val);
@@ -7957,6 +8958,7 @@ impl WebUiState {
     fn apply_session_open_payload(&mut self, sid: SessionId, val: &Value) {
         self.session_loading = false;
         self.pending_session_title = None;
+        self.loading_cos_target = None;
         self.loading_older_entries = false;
         if val.get("found").and_then(Value::as_bool) == Some(false) {
             self.set_info_banner(format!("Session '{sid}' not found."));
@@ -8621,6 +9623,13 @@ impl WebUiState {
     fn clear_pinned_loading(&mut self) {
         self.pending_session_title = None;
         self.session_loading = false;
+        if self
+            .loading_cos_target
+            .as_ref()
+            .is_some_and(|s| s.as_str() == MESH_COS_SCOPE_ID)
+        {
+            self.loading_cos_target = None;
+        }
         self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
     }
 
@@ -8628,6 +9637,7 @@ impl WebUiState {
         if self.pinned_session_loading() {
             self.clear_pinned_loading();
         }
+        self.loading_cos_target = None;
         if self.status_banner.as_deref() == Some(OPENING_COS_HANDOFF) {
             self.clear_banner();
         }
@@ -8753,6 +9763,11 @@ impl WebUiState {
                     self.swarms.push(summary);
                 }
                 self.swarm_rosters.insert(sw_key, roster.clone());
+            }
+
+            // Hydrate multi-CoS summaries advertised by each gateway node (Slice A1 `cos_agents`).
+            for cos in &node.cos_agents {
+                self.cos_instances.insert(cos.cos_id.clone(), cos.clone());
             }
 
             // Also ingest direct/solo sessions advertised on each gateway node,
@@ -9830,7 +10845,12 @@ impl WebUiState {
                     self.model_config = meta.model.clone();
                 }
             }
-            EntryKind::UserMessage { text, mode, .. } => {
+            EntryKind::UserMessage {
+                text,
+                mode,
+                from,
+                delegated_by,
+            } => {
                 if let Some(pos) = self.queued_prompts.iter().position(|q| q.text == *text) {
                     self.queued_prompts.remove(pos);
                 }
@@ -9839,6 +10859,8 @@ impl WebUiState {
                     id: Some(entry.id.clone()),
                     text: text.clone(),
                     mode: *mode,
+                    from: from.clone(),
+                    delegated_by: delegated_by.clone(),
                 });
             }
             EntryKind::AssistantTurn {
@@ -12347,6 +13369,8 @@ mod state_engine_tests {
                 id: None,
                 text: "Source only".to_owned(),
                 mode: PromptMode::Normal,
+                from: None,
+                delegated_by: None,
             });
             let open = |event| {
                 let mut ui = initial.clone();
@@ -15429,5 +16453,604 @@ mod state_engine_tests {
                 "late swarm.status must not hijack CoS or Solo Chat"
             );
         }
+    }
+
+    #[test]
+    fn slice_b_cos_hydration_dedup_scoped_inbox_sealed_fail_closed_and_offline_readonly() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.bootstrap(&mut transport);
+        let reqs = transport.drain_outgoing_requests();
+        let cos_list_id = reqs
+            .iter()
+            .find(|r| r.method == "cos.list")
+            .expect("bootstrap requests cos.list")
+            .id
+            .clone();
+        let gw_id = reqs
+            .iter()
+            .find(|r| r.method == "mesh.gateway.snapshot")
+            .expect("gateway")
+            .id
+            .clone();
+
+        // Hydrate projects: Standard `atlas`, Sealed `finances` (Area), Standard `sandbox` (no CoS),
+        // and Sealed `vault` (CoS disabled -> Discuss MUST fail closed!).
+        state.projects = serde_json::from_value(json!([
+            {
+                "slug": "atlas",
+                "title": "Atlas",
+                "kind": "repo",
+                "repo_path": "/work/atlas",
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            },
+            {
+                "slug": "finances",
+                "title": "Finances",
+                "kind": "area",
+                "repo_path": "",
+                "area_uuid": "area-fin",
+                "inherit_global_mcp": false,
+                "cos": {
+                    "enabled": true,
+                    "boundary": "sealed",
+                    "replication_scope": "owner_devices_only"
+                },
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            },
+            {
+                "slug": "vault",
+                "title": "Vault",
+                "kind": "area",
+                "repo_path": "",
+                "area_uuid": "area-vault",
+                "inherit_global_mcp": false,
+                "cos": {
+                    "enabled": false,
+                    "boundary": "sealed",
+                    "replication_scope": "owner_devices_only"
+                },
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            }
+        ]))
+        .expect("projects fixture");
+
+        // 1. Hydrate from `cos.list` AND `GatewayNodeSnapshot.cos_agents`.
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            cos_list_id,
+            json!({
+                "cos_agents": [
+                    {
+                        "cos_id": "cos.atlas",
+                        "project": "atlas",
+                        "label": "Atlas CoS",
+                        "boundary": "standard",
+                        "replication_scope": "mesh_wide",
+                        "enabled": true,
+                        "session_id": "sess-cos-atlas",
+                        "pinned_node": null,
+                        "epoch": 1
+                    }
+                ]
+            }),
+        )));
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            gw_id,
+            json!({
+                "local_peer_id": "peer-local",
+                "nodes": [
+                    {
+                        "peer_id": "peer-local",
+                        "label": "MacBook",
+                        "trust_tier": "owner_device",
+                        "is_local": true,
+                        "online": true,
+                        "cos_agents": [{
+                            "cos_id": "cos.finances",
+                            "project": "finances",
+                            "label": "Finances CoS",
+                            "boundary": "sealed",
+                            "replication_scope": "owner_devices_only",
+                            "enabled": true,
+                            "session_id": "sess-cos-finances",
+                            "pinned_node": "peer-offline-box",
+                            "epoch": 2
+                        }]
+                    },
+                    {
+                        "peer_id": "peer-offline-box",
+                        "label": "Studio Box",
+                        "trust_tier": "owner_device",
+                        "is_local": false,
+                        "online": false
+                    }
+                ],
+                "budgets": [],
+                "pending_approvals_count": 0
+            }),
+        )));
+        assert_eq!(state.cos_instances.len(), 2);
+
+        // 2. Deduplication: cos.<slug> session must NEVER appear in proj.sessions or solo_sessions.
+        state.sessions.push(WebSessionSummary {
+            session_id: SessionId::from("sess-cos-atlas"),
+            title: Some("Atlas CoS".to_owned()),
+            workspace_path: "/work/atlas".to_owned(),
+            state: SessionState::Streaming,
+            swarm_id: None,
+            agent_name: Some("cos/atlas".to_owned()),
+            model: None,
+            project_key: None,
+            host_peer: None,
+        });
+        let mut model =
+            crate::model::UiModel::new(crate::capabilities::SurfaceCapabilities::web(), 0);
+        *model.state_mut() = state.clone();
+        let tree = model.sidebar_tree_view();
+        assert!(tree.solo_sessions.is_empty());
+        let atlas_group = tree
+            .projects
+            .iter()
+            .find(|p| p.slug.as_str() == "atlas")
+            .unwrap();
+        assert!(atlas_group.sessions.is_empty());
+        assert!(atlas_group.cos_enabled);
+        assert!(atlas_group.cos_active);
+        assert!(!atlas_group.is_idle);
+
+        // 3. Project-scoped inbox & extract_cos_triage.
+        let mut atlas_meta = BTreeMap::new();
+        atlas_meta.insert("project".to_owned(), "atlas".to_owned());
+        atlas_meta.insert("cos_triage_by".to_owned(), "cos.atlas".to_owned());
+        atlas_meta.insert(
+            "cos_triage_recommendation".to_owned(),
+            "Safe to approve once after green tests.".to_owned(),
+        );
+        atlas_meta.insert("cos_triage_ts_ms".to_owned(), "1700000000000".to_owned());
+
+        let mut vault_meta = BTreeMap::new();
+        vault_meta.insert("project".to_owned(), "vault".to_owned());
+
+        let mut fin_meta = BTreeMap::new();
+        fin_meta.insert("project".to_owned(), "finances".to_owned());
+
+        state.inbox_projection = serde_json::from_value(json!({
+            "generated_at_ms": 100,
+            "revision": 1,
+            "counts": { "needs_approval": 3 },
+            "items": [
+                {
+                    "id": "card-atlas",
+                    "tier": "needs_approval",
+                    "item_kind": "approval",
+                    "card_id": "card-atlas",
+                    "approval_id": "appr-atlas",
+                    "project_slug": "atlas",
+                    "card_kind": "approval",
+                    "title": "Deploy Atlas",
+                    "summary": "Deploy release build",
+                    "from": "coordinator",
+                    "delegated_by": "user->chief-of-staff",
+                    "status": "pending",
+                    "created_at_ms": 1,
+                    "updated_at_ms": 1,
+                    "metadata": atlas_meta
+                },
+                {
+                    "id": "card-vault",
+                    "tier": "needs_approval",
+                    "item_kind": "approval",
+                    "card_id": "card-vault",
+                    "approval_id": "appr-vault",
+                    "project_slug": "vault",
+                    "card_kind": "approval",
+                    "title": "Sealed Vault Secret",
+                    "summary": "Confidential action",
+                    "from": "worker",
+                    "status": "pending",
+                    "created_at_ms": 2,
+                    "updated_at_ms": 2,
+                    "metadata": vault_meta
+                },
+                {
+                    "id": "card-fin",
+                    "tier": "needs_approval",
+                    "item_kind": "approval",
+                    "card_id": "card-fin",
+                    "approval_id": "appr-fin",
+                    "project_slug": "finances",
+                    "card_kind": "approval",
+                    "title": "Finances Wire",
+                    "summary": "Transfer approval",
+                    "from": "cos/finances",
+                    "status": "pending",
+                    "created_at_ms": 3,
+                    "updated_at_ms": 3,
+                    "metadata": fin_meta
+                }
+            ]
+        }))
+        .expect("inbox projection");
+        let triage = extract_cos_triage(&atlas_meta).expect("triage extracted");
+        assert_eq!(triage.by, "cos.atlas");
+        assert_eq!(
+            triage.recommendation,
+            "Safe to approve once after green tests."
+        );
+        assert_eq!(triage.ts_ms, Some(1_700_000_000_000));
+        assert_eq!(
+            state
+                .visible_inbox_items_for(Some(&ProjectSlug::from("atlas")))
+                .len(),
+            1
+        );
+        assert_eq!(
+            state
+                .inbox_filter_counts_for(Some(&ProjectSlug::from("atlas")))
+                .approvals,
+            1
+        );
+
+        // 4. Fail-closed Sealed containment in DiscussCardWithCos!
+        state.user_agent = Some(UserAgentRecord {
+            session_id: SessionId::from("ua-global"),
+            placement: UserAgentPlacement::Pinned {
+                server_id: "peer-local".to_owned(),
+            },
+            epoch: 1,
+            home_dir: "/ua".to_owned(),
+            model: ModelConfig::new("gemini-4-neon"),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+        state.active_view = WebView::Inbox;
+        state.composer_text = "Global CoS private draft".to_owned();
+        // Sealed project with cos disabled -> MUST fail closed and NEVER touch Global CoS composer!
+        state.handle_ui_event(
+            UiEvent::DiscussCardWithCos {
+                card_id: "card-vault".to_owned(),
+                is_approval: true,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_view, WebView::Inbox);
+        assert_eq!(state.composer_text, "Global CoS private draft");
+        assert!(
+            state
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("Sealed"))
+        );
+
+        // Sealed project with pinned node offline -> MUST ALSO fail closed!
+        state.handle_ui_event(
+            UiEvent::DiscussCardWithCos {
+                card_id: "card-fin".to_owned(),
+                is_approval: true,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_view, WebView::Inbox);
+        assert_eq!(state.composer_text, "Global CoS private draft");
+        assert!(
+            state
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("offline"))
+        );
+
+        // Standard project with enabled online cos.atlas -> routes directly to cos.atlas!
+        state.handle_ui_event(
+            UiEvent::DiscussCardWithCos {
+                card_id: "card-atlas".to_owned(),
+                is_approval: true,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_view, WebView::Project);
+        assert_eq!(state.active_project_slug, Some(ProjectSlug::from("atlas")));
+        assert_eq!(state.project_tab, ProjectTab::Chat);
+        assert_eq!(
+            state.active_session_id,
+            Some(SessionId::from("sess-cos-atlas"))
+        );
+        assert!(state.composer_text.contains("Deploy Atlas"));
+
+        // 5. Offline pinned-node read-only guard preserves unsent draft!
+        state.handle_ui_event(
+            UiEvent::OpenProject {
+                slug: ProjectSlug::from("finances"),
+            },
+            &mut transport,
+        );
+        assert!(matches!(
+            state.active_project_cos_writability(),
+            WritabilityCheck::ReadOnly {
+                reason: ReadOnlyReason::PinnedNodeOffline { ref node_label }
+            } if node_label == "Studio Box"
+        ));
+        let _ = transport.drain_outgoing_requests();
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "Unsent finances draft".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            &mut transport,
+        );
+        assert!(transport.drain_outgoing_requests().is_empty());
+        assert_eq!(state.composer_text, "Unsent finances draft");
+    }
+
+    #[test]
+    fn non_swarm_cos_sealed_scope_card_appears_in_project_inbox_and_fails_closed_on_discuss() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        state.projects = serde_json::from_value(json!([{
+            "slug": "vault",
+            "title": "Vault",
+            "kind": "area",
+            "repo_path": "",
+            "area_uuid": "area-vault",
+            "inherit_global_mcp": false,
+            "cos": {
+                "enabled": false,
+                "boundary": "sealed",
+                "replication_scope": "owner_devices_only"
+            },
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        }]))
+        .expect("projects");
+
+        // Non-swarm card posted to scope `cos.vault` with project_slug=None, swarm_id=None,
+        // and non-CoS sender `solo-worker` (exact shape produced by `crates/epsilon-core/src/inbox.rs`).
+        let mut meta = BTreeMap::new();
+        meta.insert("scope_id".to_owned(), "cos.vault".to_owned());
+        state.inbox_projection = serde_json::from_value(json!({
+            "items": [{
+                "id": "card:cos.vault:c-secret",
+                "card_id": "c-secret",
+                "scope_id": "cos.vault",
+                "tier": "needs_approval",
+                "item_kind": "card",
+                "title": "Rotate vault root key",
+                "summary": "Sensitive Sealed payload",
+                "from": "solo-worker",
+                "status": "pending",
+                "created_at_ms": 10,
+                "updated_at_ms": 10,
+                "metadata": meta
+            }]
+        }))
+        .expect("projection");
+
+        let vault = ProjectSlug::from("vault");
+        let item = &state.inbox_projection.items[0];
+        assert_eq!(state.inbox_item_project_slug(item), Some(vault.clone()));
+        assert_eq!(
+            state.visible_inbox_items_for(Some(&vault)).len(),
+            1,
+            "non-swarm cos.<sealed> card must appear in Project Inbox"
+        );
+        assert_eq!(
+            state.resolve_card_project_slug("c-secret"),
+            Some(vault.clone())
+        );
+
+        // Also test board_cards with swarm_id: None falling back to active_swarm_id / card.author.
+        state.swarms.push(WebSwarmSummary {
+            swarm_id: SwarmId::from("sw-vault"),
+            title: "Vault Swarm".to_owned(),
+            member_count: 1,
+            project: Some(vault.clone()),
+            host_peer: None,
+        });
+        state.active_swarm_id = Some(SwarmId::from("sw-vault"));
+        state.board_cards.push(WebCardView {
+            card_id: "c-board-unscoped".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: None,
+            peer_id: None,
+            node_label: None,
+            author: "worker-1".to_owned(),
+            delegated_by: None,
+            title: "Board card".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: "Sensitive".to_owned(),
+                choices: vec![],
+                multi_select: false,
+                allow_freeform: false,
+            },
+            response_summary: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+        assert_eq!(
+            state.resolve_card_project_slug("c-board-unscoped"),
+            Some(vault.clone())
+        );
+
+        // DiscussCardWithCos on the disabled Sealed non-swarm card MUST fail closed and NEVER
+        // route into Global CoS (`user-agent`) or populate Global CoS composer!
+        state.active_view = WebView::Inbox;
+        state.composer_text.clear();
+        state.handle_ui_event(
+            UiEvent::DiscussCardWithCos {
+                card_id: "c-secret".to_owned(),
+                is_approval: false,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_view, WebView::Inbox);
+        assert!(state.composer_text.is_empty());
+        assert!(
+            state
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("Sealed") || b.contains("vault"))
+        );
+    }
+
+    #[test]
+    fn cos_drafts_never_leak_across_worker_sessions_and_loading_cos_target_clears_on_jump_and_remote_error()
+     {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        state.projects = serde_json::from_value(json!([{
+            "slug": "vault",
+            "title": "Vault",
+            "kind": "area",
+            "repo_path": "",
+            "area_uuid": "area-vault",
+            "inherit_global_mcp": false,
+            "cos": {
+                "enabled": true,
+                "boundary": "sealed",
+                "replication_scope": "owner_devices_only"
+            },
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        }]))
+        .expect("projects");
+        state.local_peer_id = Some(PeerId::from("peer-local"));
+        state.cos_instances.insert(
+            ScopeId::from("cos.vault"),
+            serde_json::from_value(json!({
+                "cos_id": "cos.vault",
+                "project": "vault",
+                "label": "Vault CoS",
+                "boundary": "sealed",
+                "replication_scope": "owner_devices_only",
+                "enabled": true,
+                "session_id": "sess-cos-vault",
+                "pinned_node": "peer-remote-1",
+                "epoch": 1
+            }))
+            .expect("cos summary"),
+        );
+        state.mesh_nodes = serde_json::from_value(json!([{
+            "peer_id": "peer-remote-1",
+            "label": "Remote Box",
+            "trust_tier": "owner_device",
+            "is_local": false,
+            "online": true
+        }]))
+        .expect("mesh nodes");
+        state.swarms.push(WebSwarmSummary {
+            swarm_id: SwarmId::from("sw-1"),
+            title: "Swarm 1".to_owned(),
+            member_count: 1,
+            project: Some(ProjectSlug::from("vault")),
+            host_peer: None,
+        });
+        let roster: SwarmRoster = serde_json::from_value(json!({
+            "swarm_id": "sw-1",
+            "title": "Swarm 1",
+            "base_repo_path": "/tmp/vault",
+            "project": "vault",
+            "members": {
+                "worker-a": {
+                    "name": "worker-a",
+                    "session_id": "sess-worker-a",
+                    "model": { "model": "gemini-4-neon" },
+                    "workspace_path": "/tmp/vault",
+                    "workspace_mode": "worktree",
+                    "state": "waiting",
+                    "parent": "coordinator",
+                    "spawned_by": "coordinator",
+                    "depth": 1,
+                    "last_board_seq": 0
+                }
+            },
+            "created_at_ms": 1
+        }))
+        .expect("roster");
+        let sw_key = SwarmKey::local(SwarmId::from("sw-1"));
+        state.swarm_rosters.insert(sw_key.clone(), roster.clone());
+        state.swarm_roster = Some(roster);
+
+        // 1. Open cos.vault -> triggers remote ProxyRemoteRpc session.open and sets loading_cos_target.
+        state.handle_ui_event(
+            UiEvent::OpenProject {
+                slug: ProjectSlug::from("vault"),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.loading_cos_target, Some(ScopeId::from("cos.vault")));
+        let reqs = transport.drain_outgoing_requests();
+        let proxy_req_id = reqs
+            .iter()
+            .find(|r| r.method == "mesh.gateway.proxy")
+            .expect("proxy session.open request")
+            .id
+            .clone();
+
+        // 2. Simulate ProxyRemoteRpc session.open error -> MUST clear loading_cos_target!
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            proxy_req_id,
+            RpcError::new(-32000, "remote session open failed"),
+        )));
+        assert_eq!(
+            state.loading_cos_target, None,
+            "ProxyRemoteRpc session.open error must clear loading_cos_target"
+        );
+
+        // 3. Type a Sealed draft in cos.vault, then OpenSession to a solo worker ->
+        //    draft MUST be saved in cos_drafts and cleared from composer_text (no leak!).
+        state.composer_text = "TOP SECRET VAULT DRAFT".to_owned();
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-solo-1".to_owned(),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.composer_text, "");
+        assert_eq!(
+            state
+                .cos_drafts
+                .get(&ScopeId::from("cos.vault"))
+                .map(String::as_str),
+            Some("TOP SECRET VAULT DRAFT")
+        );
+
+        // 4. Type a worker draft, clear session cache so cos.vault open is in-flight,
+        //    switch into cos.vault (which restores its draft and sets loading_cos_target),
+        //    then JumpToWorker -> MUST clear loading_cos_target, active_project_slug, and composer_text!
+        state.session_cache.clear();
+        state.composer_text = "Worker scratch".to_owned();
+        state.handle_ui_event(
+            UiEvent::OpenProject {
+                slug: ProjectSlug::from("vault"),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.composer_text, "TOP SECRET VAULT DRAFT");
+        assert_eq!(state.loading_cos_target, Some(ScopeId::from("cos.vault")));
+
+        state.handle_ui_event(
+            UiEvent::JumpToWorker {
+                name: "worker-a".to_owned(),
+                swarm_id: Some("sw-1".to_owned()),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.loading_cos_target, None);
+        assert_eq!(state.active_project_slug, None);
+        assert_eq!(state.composer_text, "");
+        assert_eq!(
+            state
+                .cos_drafts
+                .get(&ScopeId::from("cos.vault"))
+                .map(String::as_str),
+            Some("TOP SECRET VAULT DRAFT")
+        );
     }
 }

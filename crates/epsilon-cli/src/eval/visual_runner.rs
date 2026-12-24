@@ -426,8 +426,15 @@ async fn scenario_webui_strict_csp_no_inline_style() -> Result<u64, String> {
         id: Some(EntryId::from("u1")),
         text: "Check CSP compliance".to_owned(),
         mode: PromptMode::Normal,
+        from: None,
+        delegated_by: None,
     });
-    for view in [WebView::Transcript, WebView::Swarm, WebView::Inbox] {
+    for view in [
+        WebView::Transcript,
+        WebView::Swarm,
+        WebView::Inbox,
+        WebView::Project,
+    ] {
         state.active_view = view;
         let html = render_app_html(&state);
         if html.contains("style=") {

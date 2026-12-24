@@ -1178,6 +1178,10 @@ pub struct InboxOverlayState {
     pub selected: usize,
     pub replying: bool,
     pub reply_composer: ComposerState,
+    /// Optional project filter toggled via `p` (`None` = All Projects, `Some(slug)` = Project: `<slug>`).
+    pub project_scope: Option<ProjectSlug>,
+    /// Remembered project slug so pressing `p` toggles cleanly between All Projects and Project: `<slug>`.
+    pub last_project_scope: Option<ProjectSlug>,
 }
 
 impl InboxOverlayState {
@@ -1416,6 +1420,12 @@ pub enum ProjectTreeNavRow {
         is_remote_only: bool,
         host_label: Option<String>,
         collapsed: bool,
+        cos_enabled: bool,
+        cos_session_id: Option<SessionId>,
+        boundary: epsilon_proto::CosBoundaryPolicy,
+        pinned_node_label: Option<String>,
+        pinned_node_online: bool,
+        inbox_badge_count: usize,
     },
     ProjectIdleSwarmsToggle {
         slug: ProjectSlug,
@@ -2425,6 +2435,30 @@ impl AppState {
     }
 
     /// Count of active non-snoozed Attention Inbox items for the status bar badge.
+    /// Return InboxOverlay items filtered by the active `project_scope` (when set via `p` or `i`).
+    pub fn visible_inbox_overlay_items(&self) -> Vec<InboxProjectionItem> {
+        let all = self.inbox_overlay.visible_items();
+        let Some(ref scope) = self.inbox_overlay.project_scope else {
+            return all.into_iter().cloned().collect();
+        };
+        let ui_state = self.ui_model.state();
+        all.into_iter()
+            .filter(|item| ui_state.inbox_item_project_slug(item).as_ref() == Some(scope))
+            .cloned()
+            .collect()
+    }
+
+    /// Return the currently selected item from `visible_inbox_overlay_items()`, respecting
+    /// `inbox_overlay.project_scope` so `a`/`d`/`r`/`s`/`c` always act on the visible card.
+    pub fn selected_inbox_overlay_item(&self) -> Option<InboxProjectionItem> {
+        let items = self.visible_inbox_overlay_items();
+        if items.is_empty() {
+            return None;
+        }
+        let idx = self.inbox_overlay.selected.min(items.len() - 1);
+        items.into_iter().nth(idx)
+    }
+
     pub fn inbox_active_count(&self) -> usize {
         let proj_open = self.ui_model.state().inbox_projection.counts.all_open();
         if proj_open > 0 || !self.ui_model.state().inbox_projection.items.is_empty() {
@@ -4344,6 +4378,16 @@ impl AppState {
                 Vec::new()
             }
             KeyCode::Char('i') => {
+                if let Some(ProjectTreeNavRow::ProjectHeader { slug, .. }) =
+                    rows.get(self.sessions_overlay.tree_selected).cloned()
+                {
+                    self.inbox_overlay.project_scope = Some(slug.clone());
+                    self.inbox_overlay.last_project_scope = Some(slug.clone());
+                    self.inbox_overlay.selected = 0;
+                    self.active_view = ActiveView::InboxOverlay;
+                    self.set_status_message(format!("Inbox scoped to project '{}'", slug.as_str()));
+                    return vec![TuiAction::ListInbox];
+                }
                 let _ = self.ui_model.dispatch(UiIntent::ToggleIdleProjects);
                 let count = self.project_tree_nav_rows().len();
                 self.sessions_overlay.clamp_tree_selection(count);
@@ -4400,6 +4444,20 @@ impl AppState {
                 }
                 Vec::new()
             }
+            KeyCode::Char('e') => {
+                if let Some(ProjectTreeNavRow::ProjectHeader {
+                    slug, cos_enabled, ..
+                }) = rows.get(self.sessions_overlay.tree_selected).cloned()
+                    && !cos_enabled
+                {
+                    self.set_status_message(format!("Enabling cos.{}...", slug.as_str()));
+                    return self.dispatch_ui_intent(UiIntent::Ui(UiEvent::EnableProjectCos {
+                        slug,
+                        boundary: None,
+                    }));
+                }
+                Vec::new()
+            }
             KeyCode::Enter => {
                 let Some(selected) = rows.get(self.sessions_overlay.tree_selected).cloned() else {
                     self.active_view = ActiveView::Transcript;
@@ -4409,12 +4467,16 @@ impl AppState {
                     ProjectTreeNavRow::ChiefOfStaff { session_id, .. } => {
                         self.active_view = ActiveView::Transcript;
                         self.jumped_from_swarm = false;
+                        self.ui_model.state_mut().active_project_slug = None;
+                        self.ui_model.state_mut().active_view =
+                            epsilon_ui_model::WebView::Transcript;
                         match session_id {
                             Some(sid) => vec![TuiAction::SwitchSession { session_id: sid }],
                             None => vec![TuiAction::UserAgentStatus { open: true }],
                         }
                     }
                     ProjectTreeNavRow::AttentionInbox { .. } => {
+                        self.inbox_overlay.project_scope = None;
                         self.active_view = ActiveView::InboxOverlay;
                         vec![TuiAction::ListInbox]
                     }
@@ -4450,8 +4512,39 @@ impl AppState {
                             session_id: session.session_id,
                         }]
                     }
-                    ProjectTreeNavRow::ProjectHeader { .. }
-                    | ProjectTreeNavRow::ProjectIdleSwarmsToggle { .. }
+                    ProjectTreeNavRow::ProjectHeader {
+                        slug,
+                        cos_enabled,
+                        cos_session_id,
+                        ..
+                    } => {
+                        self.inbox_overlay.last_project_scope = Some(slug.clone());
+                        if cos_enabled {
+                            self.active_view = ActiveView::Transcript;
+                            self.jumped_from_swarm = false;
+                            let mut actions =
+                                self.dispatch_ui_intent(UiIntent::Ui(UiEvent::OpenProject {
+                                    slug: slug.clone(),
+                                }));
+                            if let Some(sid) = cos_session_id {
+                                self.active_session_id = Some(sid.clone());
+                                if !actions.iter().any(|a| {
+                                    matches!(a, TuiAction::SwitchSession { session_id } if session_id == &sid)
+                                }) {
+                                    actions.push(TuiAction::SwitchSession { session_id: sid });
+                                }
+                            }
+                            actions
+                        } else {
+                            self.set_status_message(format!(
+                                "cos.{} is disabled — press [e] or run /cos {} enable (Space to fold, i for Project Inbox)",
+                                slug.as_str(),
+                                slug.as_str()
+                            ));
+                            Vec::new()
+                        }
+                    }
+                    ProjectTreeNavRow::ProjectIdleSwarmsToggle { .. }
                     | ProjectTreeNavRow::RetiredWorkersToggle { .. }
                     | ProjectTreeNavRow::IdleProjectsToggle { .. } => {
                         self.toggle_project_tree_row(&selected, None);
@@ -4562,7 +4655,7 @@ impl AppState {
                     if trimmed.is_empty() {
                         return Vec::new();
                     }
-                    let Some(item) = self.inbox_overlay.selected_item().cloned() else {
+                    let Some(item) = self.selected_inbox_overlay_item() else {
                         return Vec::new();
                     };
                     if !self.guard_peer_write(item.peer_id.as_ref()) {
@@ -4611,15 +4704,26 @@ impl AppState {
                 Vec::new()
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.inbox_overlay.select_prev();
+                let len = self.visible_inbox_overlay_items().len();
+                if len == 0 {
+                    self.inbox_overlay.selected = 0;
+                } else {
+                    self.inbox_overlay.selected =
+                        self.inbox_overlay.selected.min(len - 1).saturating_sub(1);
+                }
                 Vec::new()
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.inbox_overlay.select_next();
+                let len = self.visible_inbox_overlay_items().len();
+                if len == 0 {
+                    self.inbox_overlay.selected = 0;
+                } else {
+                    self.inbox_overlay.selected = (self.inbox_overlay.selected + 1).min(len - 1);
+                }
                 Vec::new()
             }
             KeyCode::Char('a') => {
-                let Some(item) = self.inbox_overlay.selected_item().cloned() else {
+                let Some(item) = self.selected_inbox_overlay_item() else {
                     return Vec::new();
                 };
                 if !self.guard_peer_write(item.peer_id.as_ref()) {
@@ -4646,7 +4750,7 @@ impl AppState {
                 }]
             }
             KeyCode::Char('d') => {
-                let Some(item) = self.inbox_overlay.selected_item().cloned() else {
+                let Some(item) = self.selected_inbox_overlay_item() else {
                     return Vec::new();
                 };
                 if !self.guard_peer_write(item.peer_id.as_ref()) {
@@ -4677,7 +4781,7 @@ impl AppState {
                 vec![TuiAction::ListInbox]
             }
             KeyCode::Char('r') | KeyCode::Enter => {
-                if let Some(item) = self.inbox_overlay.selected_item().cloned() {
+                if let Some(item) = self.selected_inbox_overlay_item() {
                     if !self.guard_peer_write(item.peer_id.as_ref()) {
                         return Vec::new();
                     }
@@ -4687,7 +4791,7 @@ impl AppState {
                 Vec::new()
             }
             KeyCode::Char('s') => {
-                let Some(item) = self.inbox_overlay.selected_item().cloned() else {
+                let Some(item) = self.selected_inbox_overlay_item() else {
                     return Vec::new();
                 };
                 let card_id = item.card_id.unwrap_or(item.id);
@@ -4701,6 +4805,64 @@ impl AppState {
                         item.peer_id,
                     )
                 }
+            }
+            KeyCode::Char('p') => {
+                if self.inbox_overlay.project_scope.is_some() {
+                    self.inbox_overlay.project_scope = None;
+                    self.inbox_overlay.selected = 0;
+                    self.set_status_message("Inbox scope: All Projects");
+                } else {
+                    let target = self
+                        .inbox_overlay
+                        .last_project_scope
+                        .clone()
+                        .or_else(|| self.ui_model.state().active_project_slug.clone())
+                        .or_else(|| self.active_project.as_ref().map(|p| p.slug.clone()))
+                        .or_else(|| self.projects.first().map(|p| p.slug.clone()));
+                    if let Some(slug) = target {
+                        self.inbox_overlay.project_scope = Some(slug.clone());
+                        self.inbox_overlay.last_project_scope = Some(slug.clone());
+                        self.inbox_overlay.selected = 0;
+                        self.set_status_message(format!("Inbox scope: Project {}", slug.as_str()));
+                    } else {
+                        self.set_status_message("No project available to scope Inbox.");
+                    }
+                }
+                Vec::new()
+            }
+            KeyCode::Char('c') => {
+                let Some(item) = self.selected_inbox_overlay_item() else {
+                    return Vec::new();
+                };
+                let is_approval = item.item_kind == Some(epsilon_proto::InboxItemKind::Approval)
+                    || item.card_kind.as_deref() == Some("approval")
+                    || item.approval_id.is_some();
+                let card_id = item.card_id.clone().unwrap_or_else(|| item.id.clone());
+                // Sync snapshot into ui_model so DiscussCardWithCos runs the exact L5 Sealed guard.
+                self.ui_model.state_mut().inbox_projection = self.inbox_overlay.snapshot.clone();
+                self.ui_model.state_mut().active_view = epsilon_ui_model::WebView::Inbox;
+                let prev_banner = self.ui_model.state().status_banner.clone();
+                let mut actions =
+                    self.dispatch_ui_intent(UiIntent::Ui(UiEvent::DiscussCardWithCos {
+                        card_id,
+                        is_approval,
+                    }));
+                if self.ui_model.state().active_view != epsilon_ui_model::WebView::Inbox {
+                    self.active_view = ActiveView::Transcript;
+                    if let Some(sid) = self.ui_model.state().active_session_id.clone() {
+                        self.active_session_id = Some(sid.clone());
+                        if !actions.iter().any(|a| {
+                            matches!(a, TuiAction::SwitchSession { session_id } if session_id == &sid)
+                        }) {
+                            actions.push(TuiAction::SwitchSession { session_id: sid });
+                        }
+                    }
+                } else if self.ui_model.state().status_banner != prev_banner
+                    && let Some(msg) = self.ui_model.state().status_banner.clone()
+                {
+                    self.set_status_message(msg);
+                }
+                actions
             }
             KeyCode::Char('R') | KeyCode::F(5) => {
                 self.set_status_message("Refreshing Attention Inbox...");
@@ -4720,6 +4882,44 @@ impl AppState {
 
         if let Some(rest) = trimmed.strip_prefix('/') {
             return self.dispatch_slash_command(rest, force_steer);
+        }
+
+        // Fail-closed guard for offline pinned Project CoS nodes: preserve draft and refuse send.
+        if let epsilon_ui_model::WritabilityCheck::ReadOnly {
+            reason: epsilon_ui_model::ReadOnlyReason::PinnedNodeOffline { node_label },
+        } = self.ui_model.state().active_project_cos_writability()
+        {
+            let slug = self
+                .ui_model
+                .state()
+                .active_project_slug
+                .as_ref()
+                .map(|s| s.as_str().to_owned())
+                .unwrap_or_else(|| "project".to_owned());
+            self.composer.set_text(raw);
+            self.set_status_message(format!(
+                "Pinned to offline node '{node_label}' — cos.{slug} is read-only. Draft preserved."
+            ));
+            return Vec::new();
+        }
+
+        // Fail-closed guard for disabled Project CoS (especially Sealed projects): never fall
+        // through into Global CoS `LaunchChiefOfStaff` or send to a stale session.
+        if self.ui_model.state().active_view == epsilon_ui_model::WebView::Project
+            && self.ui_model.state().active_session_id.is_none()
+        {
+            let slug = self
+                .ui_model
+                .state()
+                .active_project_slug
+                .as_ref()
+                .map(|s| s.as_str().to_owned())
+                .unwrap_or_else(|| "project".to_owned());
+            self.composer.set_text(raw);
+            self.set_status_message(format!(
+                "cos.{slug} is disabled — run /cos {slug} enable to activate it. Draft preserved."
+            ));
+            return Vec::new();
         }
 
         // Day-1 CoS composer fix: when no active session exists yet, typing a prompt immediately
@@ -5076,14 +5276,92 @@ impl AppState {
                 })
             }
             "cos" => {
-                let initial_prompt = if arg.is_empty() {
-                    None
-                } else {
-                    Some(arg.to_owned())
-                };
+                let trimmed = arg.trim();
                 self.active_view = ActiveView::Transcript;
-                self.set_status_message("Launching Chief of Staff...");
-                self.dispatch_ui_intent(UiIntent::LaunchChiefOfStaff { initial_prompt })
+                if trimmed.is_empty() {
+                    self.set_status_message("Opening Global Chief of Staff...");
+                    self.dispatch_ui_intent(UiIntent::Ui(UiEvent::OpenUserAgent))
+                } else {
+                    let mut parts = trimmed.split_whitespace();
+                    let first = parts.next().unwrap_or("");
+                    let second = parts.next();
+                    let third = parts.next();
+                    let slug_str = first.strip_prefix("cos.").unwrap_or(first);
+                    let matches_project = self
+                        .ui_model
+                        .state()
+                        .projects
+                        .iter()
+                        .any(|p| p.slug.as_str() == slug_str)
+                        || self
+                            .ui_model
+                            .state()
+                            .project_cos(&ProjectSlug::from(slug_str))
+                            .is_some()
+                        || first.starts_with("cos.")
+                        || matches!(second, Some("enable"));
+                    if matches_project {
+                        let slug = ProjectSlug::from(slug_str);
+                        if second == Some("enable") {
+                            let boundary =
+                                if third.is_some_and(|t| t.eq_ignore_ascii_case("sealed")) {
+                                    Some(epsilon_proto::CosBoundaryPolicy::Sealed)
+                                } else {
+                                    Some(epsilon_proto::CosBoundaryPolicy::Standard)
+                                };
+                            self.set_status_message(format!("Enabling cos.{}...", slug.as_str()));
+                            self.dispatch_ui_intent(UiIntent::Ui(UiEvent::EnableProjectCos {
+                                slug,
+                                boundary,
+                            }))
+                        } else {
+                            self.inbox_overlay.last_project_scope = Some(slug.clone());
+                            let enabled = self
+                                .ui_model
+                                .state()
+                                .project_cos(&slug)
+                                .is_some_and(|c| c.enabled);
+                            if enabled {
+                                self.set_status_message(format!(
+                                    "Opening cos.{}...",
+                                    slug.as_str()
+                                ));
+                            } else {
+                                self.set_status_message(format!(
+                                    "cos.{} is disabled — run /cos {} enable to activate it",
+                                    slug.as_str(),
+                                    slug.as_str()
+                                ));
+                            }
+                            let mut actions =
+                                self.dispatch_ui_intent(UiIntent::Ui(UiEvent::OpenProject {
+                                    slug: slug.clone(),
+                                }));
+                            if let Some(sid) = self
+                                .ui_model
+                                .state()
+                                .project_cos(&slug)
+                                .filter(|c| c.enabled)
+                                .map(|c| c.session_id.clone())
+                            {
+                                self.active_session_id = Some(sid.clone());
+                                if !actions.iter().any(|a| {
+                                    matches!(a, TuiAction::SwitchSession { session_id } if session_id == &sid)
+                                }) {
+                                    actions.push(TuiAction::SwitchSession { session_id: sid });
+                                }
+                            } else {
+                                self.active_session_id = None;
+                            }
+                            actions
+                        }
+                    } else {
+                        self.set_status_message("Launching Chief of Staff...");
+                        self.dispatch_ui_intent(UiIntent::LaunchChiefOfStaff {
+                            initial_prompt: Some(trimmed.to_owned()),
+                        })
+                    }
+                }
             }
             "project-add" | "project_add" => {
                 let mut tokens = arg.splitn(3, char::is_whitespace);
@@ -7613,6 +7891,12 @@ fn push_project_group_nav_rows(
         is_remote_only: project.is_remote_only,
         host_label: project.host_label.clone(),
         collapsed: project.collapsed,
+        cos_enabled: project.cos_enabled,
+        cos_session_id: project.cos_session_id.clone(),
+        boundary: project.boundary,
+        pinned_node_label: project.pinned_node_label.clone(),
+        pinned_node_online: project.pinned_node_online,
+        inbox_badge_count: project.inbox_badge_count,
     });
     if project.collapsed {
         return;

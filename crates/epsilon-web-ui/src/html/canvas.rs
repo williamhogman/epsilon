@@ -4,10 +4,13 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use epsilon_proto::{MemberState, PromptMode, SessionState, TaskState};
+use epsilon_proto::{MemberState, ProjectKind, ProjectSlug, PromptMode, SessionState, TaskState};
 
 use epsilon_ui_model::{
-    AgentsRosterView, IuiBlockView, IuiTextSegment, IuiView, OnboardingView, split_iui_segments,
+    AgentsRosterView, DelegationHandoffPill, DelegationPillStatus, IuiBlockView, IuiTextSegment,
+    IuiView, OnboardingView, ProjectTab, ReadOnlyReason, WritabilityCheck, classify_user_message,
+    extract_delegation_pill_from_bash, extract_delegation_pill_from_notice,
+    push_dedup_delegation_pill, sanitize_human_label, split_iui_segments,
 };
 #[cfg(test)]
 use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
@@ -261,6 +264,24 @@ pub(crate) fn render_workspace_with_views(
         WebView::Inbox => {
             swarm_inbox::render_inbox_canvas_with_onboarding(state, ob, out);
         }
+        WebView::Project if state.project_tab == ProjectTab::Inbox => {
+            if let Some(slug) = &state.active_project_slug {
+                swarm_inbox::render_project_inbox_canvas_with_onboarding(state, slug, ob, out);
+            } else {
+                swarm_inbox::render_inbox_canvas_with_onboarding(state, ob, out);
+            }
+        }
+        WebView::Project
+            if state.active_project_slug.as_ref().is_some_and(|slug| {
+                state.project_cos(slug).is_none_or(|c| !c.enabled)
+                    && state.active_session_id.is_none()
+                    && !state.session_loading
+            }) =>
+        {
+            if let Some(slug) = &state.active_project_slug {
+                render_project_cos_opt_in_canvas(state, slug, out);
+            }
+        }
         WebView::Swarm if state.swarm_tab == SwarmTab::Board => {
             swarm_inbox::render_swarm_board_canvas(state, out);
         }
@@ -302,8 +323,75 @@ pub(crate) fn render_workspace_with_views(
 
 use epsilon_ui_model::{
     ActivityPillView, ActivitySummary, UserPromptKind, build_turn_artifact_map,
-    classify_user_prompt, is_internal_wakeup_prompt, is_raw_hex_id, item_entry_id,
+    is_internal_wakeup_prompt, is_raw_hex_id, item_entry_id,
 };
+
+fn render_project_cos_opt_in_canvas(state: &WebUiState, slug: &ProjectSlug, out: &mut String) {
+    let proj_rec = state.project_record(slug);
+    let title = proj_rec
+        .map(|p| p.title.trim())
+        .filter(|t| !t.is_empty())
+        .unwrap_or(slug.as_str());
+    let slug_esc = escape_html(slug.as_str());
+    let title_esc = escape_html(title);
+    let is_sealed_default = state.is_project_sealed(slug);
+    let checked_attr = if is_sealed_default { " checked" } else { "" };
+    let icon = match proj_rec.map(|p| p.kind).unwrap_or(ProjectKind::Repo) {
+        ProjectKind::Area => icons::LAYERS,
+        ProjectKind::Repo => icons::FOLDER,
+    };
+
+    out.push_str(
+        r#"<div class="eps-scroll-area is-empty" data-scroll-key="transcript" tabindex="0"><main class="eps-stream" data-region="transcript">"#,
+    );
+    out.push_str(
+        r#"<section class="eps-project-optin" aria-label="Enable Project Chief of Staff">"#,
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-project-optin-card"><div class="eps-project-optin-icon" aria-hidden="true">{icon}</div><h2>Enable <code>cos.{slug_esc}</code> for {title_esc}</h2><p>Give <strong>{title_esc}</strong> its own dedicated Chief of Staff with isolated memory, direct swarm delegation, and optional Sealed privacy containment. Your project Inbox tab is already available above.</p>"#
+    );
+    let _ = write!(
+        out,
+        r#"<label class="eps-project-optin-boundary"><input type="checkbox" class="eps-project-optin-sealed-input" id="eps-enable-cos-sealed" data-project-slug="{slug_esc}"{checked_attr} /><span>{} <strong>Sealed boundary</strong> — hide this project and its Inbox items from Global Chief of Staff</span></label>"#,
+        icons::LOCK
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-project-optin-actions"><button type="button" class="eps-btn eps-btn-primary" data-action="enable-project-cos" data-project-slug="{slug_esc}">Enable cos.{slug_esc}</button><button type="button" class="eps-btn eps-btn-ghost" data-action="open-user-agent">Open Global Chief of Staff</button></div></div></section>"#
+    );
+    out.push_str("</main></div>");
+}
+
+fn render_delegation_strip(pills: &[DelegationHandoffPill], out: &mut String) {
+    if pills.is_empty() {
+        return;
+    }
+    out.push_str(
+        r#"<div class="eps-delegation-strip" role="group" aria-label="Delegated project handoffs">"#,
+    );
+    for pill in pills {
+        let slug_esc = escape_html(pill.target_slug.as_str());
+        let cos_id_esc = escape_html(pill.target_cos_id.as_str());
+        let summary_esc = escape_html_attr(&pill.summary);
+        let focus_attr = pill
+            .target_entry_id
+            .as_ref()
+            .map(|e| format!(r#" data-focus-entry-id="{}""#, escape_html(e.as_str())))
+            .unwrap_or_default();
+        let (status_cls, status_lbl) = match pill.status {
+            DelegationPillStatus::Completed => ("is-completed", "Done"),
+            DelegationPillStatus::InProgress => ("is-in-progress", "Working…"),
+            DelegationPillStatus::Queued => ("is-queued", "Queued"),
+            DelegationPillStatus::Failed => ("is-failed", "Failed"),
+        };
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-delegation-pill {status_cls}" data-action="open-project-cos" data-project-slug="{slug_esc}"{focus_attr} title="{summary_esc}"><span class="eps-delegation-arrow" aria-hidden="true">→</span><span class="eps-delegation-label">Delegated to {cos_id_esc}</span><span class="eps-delegation-status">{status_lbl}</span></button>"#
+        );
+    }
+    out.push_str("</div>");
+}
 
 fn resolve_swarm_title<'a>(state: &'a WebUiState, swarm_id: &'a str) -> &'a str {
     let target_peer = state.remote_session_view.as_ref().map(|r| &r.peer_id);
@@ -516,24 +604,69 @@ fn render_header(state: &WebUiState, out: &mut String) {
         );
     }
 
-    let is_cos_surface = state.active_view == WebView::Inbox
-        || (state.active_view == WebView::Transcript
-            && state.pending_session_title.as_deref() == Some("Chief of Staff"))
-        || (state.active_view == WebView::Transcript
-            && state.remote_session_view.is_none()
-            && state
-                .active_session_id
-                .as_ref()
-                .is_some_and(|sid| state.is_user_agent_session(sid)))
-        || (state.active_view == WebView::Transcript
-            && state
-                .session_meta
-                .as_ref()
-                .and_then(|m| m.agent_name.as_deref())
-                == Some("user-agent"));
+    let is_project_surface =
+        state.active_view == WebView::Project && state.active_project_slug.is_some();
+
+    let is_cos_surface = !is_project_surface
+        && (state.active_view == WebView::Inbox
+            || (state.active_view == WebView::Transcript
+                && state.pending_session_title.as_deref() == Some("Chief of Staff"))
+            || (state.active_view == WebView::Transcript
+                && state.remote_session_view.is_none()
+                && state
+                    .active_session_id
+                    .as_ref()
+                    .is_some_and(|sid| state.is_user_agent_session(sid)))
+            || (state.active_view == WebView::Transcript
+                && state
+                    .session_meta
+                    .as_ref()
+                    .and_then(|m| m.agent_name.as_deref())
+                    == Some("user-agent")));
 
     out.push_str(r#"<div class="eps-breadcrumb">"#);
-    if is_cos_surface {
+    if is_project_surface && let Some(slug) = &state.active_project_slug {
+        let proj_rec = state.project_record(slug);
+        let proj_title = proj_rec
+            .map(|p| p.title.trim())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(slug.as_str());
+        let proj_icon = match proj_rec.map(|p| p.kind).unwrap_or(ProjectKind::Repo) {
+            ProjectKind::Area => icons::LAYERS,
+            ProjectKind::Repo => icons::FOLDER,
+        };
+        let _ = write!(
+            out,
+            r#"<span class="eps-crumb-icon">{proj_icon}</span><span class="eps-crumb-title">{}</span>"#,
+            escape_html(proj_title)
+        );
+        if state.is_project_sealed(slug) {
+            let _ = write!(
+                out,
+                r#"<span class="eps-pill eps-pill-sealed" title="Sealed — hidden from Global Chief of Staff">{}<span>Sealed</span></span>"#,
+                icons::LOCK
+            );
+        }
+        if let Some(cos) = state.project_cos(slug)
+            && cos.enabled
+        {
+            let (node_lbl_opt, online) = state.cos_pinned_node_status(cos);
+            if let Some(node_lbl) = node_lbl_opt {
+                let safe_lbl = escape_html(&sanitize_human_label(&node_lbl, "remote node"));
+                if online {
+                    let _ = write!(
+                        out,
+                        r#"<span class="eps-pill eps-pill-pinned" title="Pinned to {safe_lbl}"><span>Pinned · {safe_lbl}</span></span>"#
+                    );
+                } else {
+                    let _ = write!(
+                        out,
+                        r#"<span class="eps-pill eps-pill-offline" title="Pinned node {safe_lbl} is offline — read-only"><span class="eps-dot dot-waiting" aria-hidden="true"></span><span>{safe_lbl} · offline</span></span>"#
+                    );
+                }
+            }
+        }
+    } else if is_cos_surface {
         out.push_str(r#"<span class="eps-crumb-title">Chief of Staff</span>"#);
     } else if state.active_view == WebView::Swarm
         && let Some(sw_id) = &state.active_swarm_id
@@ -600,6 +733,38 @@ fn render_header(state: &WebUiState, out: &mut String) {
         }
     }
     out.push_str("</div>");
+
+    // Project workspace secondary tabs: Chat | Inbox (N)
+    if is_project_surface && let Some(slug) = &state.active_project_slug {
+        let chat_active = state.project_tab == ProjectTab::Chat;
+        let inbox_active = state.project_tab == ProjectTab::Inbox;
+        let chat_cls = if chat_active { " is-active" } else { "" };
+        let inbox_cls = if inbox_active { " is-active" } else { "" };
+        let chat_sel = if chat_active { "true" } else { "false" };
+        let inbox_sel = if inbox_active { "true" } else { "false" };
+        let chat_tabindex = if chat_active { "0" } else { "-1" };
+        let inbox_tabindex = if inbox_active { "0" } else { "-1" };
+        let proj_pending = state.project_inbox_open_count(slug);
+
+        out.push_str(
+            r#"<nav class="eps-view-tabs eps-project-tabs" role="tablist" aria-label="Project views">"#,
+        );
+        let _ = write!(
+            out,
+            r#"<button type="button" role="tab" aria-selected="{chat_sel}" tabindex="{chat_tabindex}" class="eps-view-tab eps-project-tab{chat_cls}" data-action="switch-project-tab" data-tab="chat"><span>Chat</span></button>"#
+        );
+        let _ = write!(
+            out,
+            r#"<button type="button" role="tab" aria-selected="{inbox_sel}" tabindex="{inbox_tabindex}" class="eps-view-tab eps-project-tab{inbox_cls}" data-action="switch-project-tab" data-tab="inbox"><span>Inbox</span>"#
+        );
+        if proj_pending > 0 {
+            let _ = write!(
+                out,
+                r#"<span class="eps-tab-badge eps-tabular">{proj_pending}</span>"#
+            );
+        }
+        out.push_str("</button></nav>");
+    }
 
     // Chief of Staff views: Chat | Inbox
     if is_cos_surface {
@@ -747,7 +912,8 @@ fn render_header(state: &WebUiState, out: &mut String) {
     }
 
     let is_transcript_view = state.active_view != WebView::Inbox
-        && !(state.active_view == WebView::Swarm && state.swarm_tab != SwarmTab::Chat);
+        && !(state.active_view == WebView::Swarm && state.swarm_tab != SwarmTab::Chat)
+        && !(state.active_view == WebView::Project && state.project_tab != ProjectTab::Chat);
 
     if let Some(pair) = &state.rendezvous_pairing {
         let _ = write!(
@@ -848,7 +1014,17 @@ fn render_banners(state: &WebUiState, ob: &OnboardingView, out: &mut String) {
         ConnectionStatus::Connected => {}
     }
 
-    if let Some(remote) = &state.remote_session_view {
+    if let WritabilityCheck::ReadOnly {
+        reason: ReadOnlyReason::PinnedNodeOffline { node_label },
+    } = state.active_project_cos_writability()
+    {
+        let _ = write!(
+            out,
+            r#"<div class="eps-banner eps-banner-warn eps-banner-pinned-offline" role="status"><span class="eps-remote-banner-text">{} Pinned node <strong>{}</strong> is offline — read-only. Your unsent draft is preserved.</span><span class="eps-chip eps-chip-subtle">read-only</span></div>"#,
+            icons::NODE,
+            escape_html(&node_label)
+        );
+    } else if let Some(remote) = &state.remote_session_view {
         let read_only = !state.is_peer_writable(&remote.peer_id);
         let (path, rtt_ms, is_local) = state.peer_transport_telemetry(&remote.peer_id);
         let transport_chip = format_transport_chip(path, rtt_ms, is_local);
@@ -970,9 +1146,14 @@ fn render_transcript_stream_inner(
 ) {
     let trace_attr = if state.show_trace { "1" } else { "0" };
     let active_sid = state.active_session_id.as_ref().map(|s| s.as_str());
+    let focus_attr = state
+        .pending_focus_entry_id
+        .as_ref()
+        .map(|e| format!(r#" data-focus-entry-id="{}""#, escape_html(e.as_str())))
+        .unwrap_or_default();
     let _ = write!(
         out,
-        r#"<section class="eps-transcript" role="log" aria-live="polite" tabindex="0" data-trace-visible="{trace_attr}" aria-label="Conversation transcript">"#
+        r#"<section class="eps-transcript" role="log" aria-live="polite" tabindex="0" data-trace-visible="{trace_attr}"{focus_attr} aria-label="Conversation transcript">"#
     );
     if state.session_loading {
         render_loading_skeleton(state, out);
@@ -1023,6 +1204,19 @@ fn render_transcript_stream_inner(
             render_transcript_item(
                 idx, item, ts_ms, true, None, turn_arts, active_sid, iui, out,
             );
+            match item {
+                WebTranscriptItem::BashBlock(block) => {
+                    if let Some(pill) = extract_delegation_pill_from_bash(block) {
+                        render_delegation_strip(&[pill], out);
+                    }
+                }
+                WebTranscriptItem::SystemNotice { source, body, .. } => {
+                    if let Some(pill) = extract_delegation_pill_from_notice(source, body) {
+                        render_delegation_strip(&[pill], out);
+                    }
+                }
+                _ => {}
+            }
         }
         if state.is_session_busy()
             && !waiting
@@ -1046,8 +1240,10 @@ fn render_transcript_stream_inner(
             );
         }
     } else {
-        // [D77] Fold the execution trace into the response or a single live disclosure.
+        // [D77] Fold the execution trace into the response or a single live disclosure,
+        // while keeping persisted DelegationHandoffPills visible in calm mode too.
         let mut activity = ActivitySummary::default();
+        let mut pending_delegations: Vec<DelegationHandoffPill> = Vec::new();
         let last_idx = state.transcript.len().saturating_sub(1);
         let mut tail_is_streaming_text = false;
         for (idx, item) in state.transcript.iter().enumerate() {
@@ -1056,6 +1252,9 @@ fn render_transcript_stream_inner(
             match item {
                 WebTranscriptItem::BashBlock(block) => {
                     activity.steps += 1;
+                    if let Some(pill) = extract_delegation_pill_from_bash(block) {
+                        push_dedup_delegation_pill(&mut pending_delegations, pill);
+                    }
                     if block.running {
                         activity.running = true;
                         activity.active_tool = Some("bash".to_owned());
@@ -1067,8 +1266,13 @@ fn render_transcript_stream_inner(
                         activity.failed += 1;
                     }
                 }
-                WebTranscriptItem::SystemNotice { .. }
-                | WebTranscriptItem::Compaction { .. }
+                WebTranscriptItem::SystemNotice { source, body, .. } => {
+                    activity.steps += 1;
+                    if let Some(pill) = extract_delegation_pill_from_notice(source, body) {
+                        push_dedup_delegation_pill(&mut pending_delegations, pill);
+                    }
+                }
+                WebTranscriptItem::Compaction { .. }
                 | WebTranscriptItem::BranchSummary { .. }
                 | WebTranscriptItem::ModelChange { .. } => {
                     activity.steps += 1;
@@ -1088,6 +1292,10 @@ fn render_transcript_stream_inner(
                         let mut summary = activity.flush_pill(None);
                         if let Some(pill) = summary.take_if(|p| p.is_live) {
                             render_activity(&pill, idx, out);
+                        }
+                        if !pending_delegations.is_empty() {
+                            render_delegation_strip(&pending_delegations, out);
+                            pending_delegations.clear();
                         }
                         let turn_arts = artifacts_by_turn
                             .get(&idx)
@@ -1118,6 +1326,10 @@ fn render_transcript_stream_inner(
                     if let Some(pill) = activity.flush_pill(None) {
                         render_activity(&pill, idx, out);
                     }
+                    if !pending_delegations.is_empty() {
+                        render_delegation_strip(&pending_delegations, out);
+                        pending_delegations.clear();
+                    }
                     render_transcript_item(
                         idx,
                         item,
@@ -1139,6 +1351,9 @@ fn render_transcript_stream_inner(
         };
         if let Some(pill) = activity.flush_pill(tail_state) {
             render_activity(&pill, state.transcript.len(), out);
+        }
+        if !pending_delegations.is_empty() {
+            render_delegation_strip(&pending_delegations, out);
         }
     }
     if waiting {
@@ -1229,7 +1444,13 @@ fn render_transcript_item(
         None => format!("idx-{idx}"),
     };
     match item {
-        WebTranscriptItem::UserMessage { text, mode, .. } => {
+        WebTranscriptItem::UserMessage {
+            text,
+            mode,
+            from,
+            delegated_by,
+            ..
+        } => {
             let mode_chip = match mode {
                 PromptMode::Normal => "",
                 PromptMode::Steer => r#"<span class="eps-chip eps-chip-accent">Steer</span>"#,
@@ -1238,8 +1459,35 @@ fn render_transcript_item(
                 }
             };
             let copy_attr = escape_html_attr(text);
-            let prompt_kind = classify_user_prompt(text);
+            let prompt_kind = classify_user_message(text, from.as_deref(), delegated_by.as_deref());
             match prompt_kind {
+                UserPromptKind::CosDelegation => {
+                    let raw_chain = match (delegated_by.as_deref(), from.as_deref()) {
+                        (Some(db), Some(fr)) if !db.trim().is_empty() && !fr.trim().is_empty() => {
+                            format!("{db} → {fr}")
+                        }
+                        (Some(db), _) if !db.trim().is_empty() => db.replace("->", " → "),
+                        (_, Some(fr)) if !fr.trim().is_empty() => format!("user → {fr}"),
+                        _ => "user → chief-of-staff".to_owned(),
+                    };
+                    let title_esc = escape_html_attr(&format!("Delegation chain: {raw_chain}"));
+                    let _ = write!(
+                        out,
+                        r#"<article class="eps-item eps-user eps-user-cos-delegated" data-item-id="{item_id_attr}"><div class="eps-item-head eps-cos-delegation-head"><span class="eps-delegation-from" title="{title_esc}">From Global CoS · on behalf of you</span>{mode_chip}"#
+                    );
+                    if let Some(ts) = ts_ms {
+                        render_time_el(ts, out);
+                    }
+                    out.push_str(
+                        r#"<button type="button" class="eps-delegation-back" data-action="open-user-agent" title="Return to Global Chief of Staff">← Global CoS</button></div>"#,
+                    );
+                    let _ = write!(
+                        out,
+                        r#"<div class="eps-item-body eps-user-body">{}</div><div class="eps-msg-actions"><button type="button" class="eps-msg-copy-btn" data-action="copy-text" data-copy-target="user" data-copy-text="{copy_attr}" title="Copy delegated brief">{}<span>Copy</span></button></div></article>"#,
+                        escape_html(text),
+                        icons::COPY
+                    );
+                }
                 UserPromptKind::Daemon
                 | UserPromptKind::SystemNotice
                 | UserPromptKind::SwarmMention
@@ -1269,7 +1517,7 @@ fn render_transcript_item(
                             "Delegated brief",
                             "Copy delegated brief",
                         ),
-                        UserPromptKind::Human => unreachable!(),
+                        UserPromptKind::Human | UserPromptKind::CosDelegation => unreachable!(),
                     };
                     let _ = write!(
                         out,
@@ -1804,14 +2052,29 @@ pub(crate) fn render_composer_dock_with_onboarding(
 
     let is_busy = state.is_session_busy();
     let is_retired = is_active_session_retired(state);
-    let is_remote_readonly = remote_readonly(state);
-    let composer_disabled = is_remote_readonly || is_retired;
+    let pinned_offline_label = match state.active_project_cos_writability() {
+        WritabilityCheck::ReadOnly {
+            reason: ReadOnlyReason::PinnedNodeOffline { node_label },
+        } => Some(node_label),
+        _ => None,
+    };
+    let is_pinned_offline = pinned_offline_label.is_some();
+    let is_remote_readonly = !is_pinned_offline && remote_readonly(state);
+    let textarea_disabled = is_remote_readonly || is_retired;
+    let composer_disabled = textarea_disabled || is_pinned_offline;
+    let textarea_disabled_attr = if textarea_disabled {
+        r#" disabled aria-disabled="true""#
+    } else {
+        ""
+    };
     let disabled_attr = if composer_disabled {
         r#" disabled aria-disabled="true""#
     } else {
         ""
     };
-    let placeholder = if is_retired {
+    let placeholder = if let Some(ref node_lbl) = pinned_offline_label {
+        format!("Pinned node '{node_lbl}' is offline — draft preserved (read-only)")
+    } else if is_retired {
         "Retired agent transcript — read-only".to_owned()
     } else if let Some(remote) = &state.remote_session_view {
         if is_remote_readonly {
@@ -1839,7 +2102,9 @@ pub(crate) fn render_composer_dock_with_onboarding(
         "Message or / for commands…".to_owned()
     };
 
-    let form_cls = if composer_disabled {
+    let form_cls = if is_pinned_offline {
+        "eps-composer is-readonly is-pinned-offline"
+    } else if composer_disabled {
         "eps-composer is-readonly"
     } else if ob.visible && !ob.ready_for_turns && state.transcript.is_empty() && !is_busy {
         // Slash commands and drafts remain available while setup blocks model turns.
@@ -1849,7 +2114,7 @@ pub(crate) fn render_composer_dock_with_onboarding(
     };
     let _ = write!(
         out,
-        r#"<form class="{form_cls}" data-action="submit-prompt"><textarea name="prompt" class="eps-composer-input" rows="1" aria-label="Message prompt" placeholder="{}" title="Enter to send, Shift+Enter for a new line, / for commands"{disabled_attr}>{}</textarea>"#,
+        r#"<form class="{form_cls}" data-action="submit-prompt"><textarea name="prompt" class="eps-composer-input" rows="1" aria-label="Message prompt" placeholder="{}" title="Enter to send, Shift+Enter for a new line, / for commands"{textarea_disabled_attr}>{}</textarea>"#,
         escape_html(&placeholder),
         escape_html(&state.composer_text)
     );
@@ -1967,6 +2232,8 @@ mod tests {
             id: None,
             text: "stale previous session text".to_owned(),
             mode: PromptMode::Normal,
+            from: None,
+            delegated_by: None,
         });
 
         let mut html = String::new();
@@ -2092,17 +2359,23 @@ mod tests {
                 id: Some(EntryId::from("e-u1")),
                 text: "Line 1\nLine 2".to_owned(),
                 mode: PromptMode::Normal,
+                from: None,
+                delegated_by: None,
             },
             WebTranscriptItem::UserMessage {
                 id: None,
                 text: "[daemon self-upgrade complete] restarted cleanly".to_owned(),
                 mode: PromptMode::Normal,
+                from: None,
+                delegated_by: None,
             },
             WebTranscriptItem::UserMessage {
                 id: None,
                 text: "You are Maker maker-s6 in swarm webui-p0-p1-fixes.\nFix canvas.rs"
                     .to_owned(),
                 mode: PromptMode::Normal,
+                from: None,
+                delegated_by: None,
             },
             WebTranscriptItem::AssistantTurn(AssistantTurnView {
                 id: Some(EntryId::from("e-a1")),

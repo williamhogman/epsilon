@@ -11,10 +11,12 @@ use std::fmt::Write as _;
 
 use epsilon_proto::{
     ApprovalRecord, ApprovalStatus, BoardEntryKind, BoardMessage, InboxItemKind,
-    InboxProjectionItem, InboxTier, MemberState, PeerId, TaskInfo, TaskState,
+    InboxProjectionItem, InboxTier, MemberState, PeerId, ProjectSlug, TaskInfo, TaskState,
 };
 
-use epsilon_ui_model::{AgentsRosterView, OnboardingView};
+use epsilon_ui_model::{
+    AgentsRosterView, OnboardingView, extract_cos_triage, format_delegation_chain_display,
+};
 #[cfg(test)]
 use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
 
@@ -368,10 +370,37 @@ pub(crate) fn render_inbox_canvas_with_onboarding(
     ob: &OnboardingView,
     out: &mut String,
 ) {
+    render_scoped_inbox_canvas_with_onboarding(state, None, ob, out);
+}
+
+pub(crate) fn render_project_inbox_canvas_with_onboarding(
+    state: &WebUiState,
+    project_slug: &ProjectSlug,
+    ob: &OnboardingView,
+    out: &mut String,
+) {
+    render_scoped_inbox_canvas_with_onboarding(state, Some(project_slug), ob, out);
+}
+
+fn render_scoped_inbox_canvas_with_onboarding(
+    state: &WebUiState,
+    project_scope: Option<&ProjectSlug>,
+    ob: &OnboardingView,
+    out: &mut String,
+) {
+    let scope_attr = project_scope
+        .map(|s| format!(r#" data-project-scope="{}""#, escape_html(s.as_str())))
+        .unwrap_or_default();
+    let aria_label = project_scope
+        .map(|s| format!("Project {} Attention Inbox", escape_html(s.as_str())))
+        .unwrap_or_else(|| "Attention Inbox".to_owned());
     out.push_str(
         r#"<div class="eps-scroll-area eps-center-scroll" data-scroll-key="inbox" tabindex="0"><main class="eps-center-main eps-inbox-canvas">"#,
     );
-    out.push_str(r#"<section class="eps-panel eps-inbox" aria-label="Attention Inbox">"#);
+    let _ = write!(
+        out,
+        r#"<section class="eps-panel eps-inbox"{scope_attr} aria-label="{aria_label}">"#
+    );
 
     // Soft-failed offline peer pills (`remote_nodes` with `ok: false`)
     let offline_peers: Vec<_> = state.inbox_remote_nodes.iter().filter(|n| !n.ok).collect();
@@ -403,7 +432,7 @@ pub(crate) fn render_inbox_canvas_with_onboarding(
 
     // The workspace header owns the title. Keep one set of counts on the filters.
     out.push_str(r#"<div class="eps-inbox-toolbar">"#);
-    let counts = state.inbox_filter_counts();
+    let counts = state.inbox_filter_counts_for(project_scope);
     out.push_str(r#"<div class="eps-inbox-filters" role="tablist" aria-label="Filter inbox">"#);
     for (filter, key, label, count) in [
         (InboxFilter::AllOpen, "all_open", "Open", counts.all_open),
@@ -450,7 +479,7 @@ pub(crate) fn render_inbox_canvas_with_onboarding(
         icons::REFRESH
     );
 
-    let visible_items = state.visible_inbox_items();
+    let visible_items = state.visible_inbox_items_for(project_scope);
     let has_visible_items = !visible_items.is_empty();
     let focused_id = visible_items
         .get(state.inbox_selected_index)
@@ -498,7 +527,7 @@ pub(crate) fn render_inbox_canvas_with_onboarding(
                     }
                 }
 
-                let snoozed_items = state.snoozed_inbox_items();
+                let snoozed_items = state.snoozed_inbox_items_for(project_scope);
                 if !snoozed_items.is_empty() {
                     let _ = write!(
                         out,
@@ -580,11 +609,19 @@ fn render_provenance_badge(from: Option<&str>, delegated_by: Option<&str>, out: 
         return;
     };
     if let Some(principal) = delegated_by.map(str::trim).filter(|s| !s.is_empty()) {
+        let display = if principal.contains("->") {
+            format_delegation_chain_display(principal)
+        } else {
+            format!("delegated by {principal}")
+        };
+        let raw_title = escape_html_attr(&format!(
+            "Delegated provenance (non-impersonating): {principal} → {acting}"
+        ));
         let _ = write!(
             out,
-            r#"<span class="eps-provenance-badge" title="Delegated provenance (non-impersonating)"><strong>{}</strong><span class="eps-provenance-sep">·</span><span>delegated by {}</span></span>"#,
+            r#"<span class="eps-provenance-badge" title="{raw_title}"><strong>{}</strong><span class="eps-provenance-sep">·</span><span>{}</span></span>"#,
             escape_html(acting),
-            escape_html(principal)
+            escape_html(&display)
         );
     } else {
         let _ = write!(
@@ -595,22 +632,84 @@ fn render_provenance_badge(from: Option<&str>, delegated_by: Option<&str>, out: 
     }
 }
 
+enum DiscussTarget {
+    GlobalCos,
+    ProjectCos { slug: ProjectSlug },
+    SealedUnavailable { tooltip: String },
+}
+
+fn resolve_discuss_target(state: &WebUiState, slug: Option<&ProjectSlug>) -> DiscussTarget {
+    let Some(proj_slug) = slug else {
+        return DiscussTarget::GlobalCos;
+    };
+    let is_sealed = state.is_project_sealed(proj_slug);
+    if let Some(cos) = state.project_cos(proj_slug)
+        && cos.enabled
+    {
+        let (node_lbl, online) = state.cos_pinned_node_status(cos);
+        if online {
+            return DiscussTarget::ProjectCos {
+                slug: proj_slug.clone(),
+            };
+        }
+        if is_sealed {
+            let lbl = node_lbl.unwrap_or_else(|| "remote node".to_owned());
+            return DiscussTarget::SealedUnavailable {
+                tooltip: format!(
+                    "cos.{}'s pinned node ({lbl}) is offline, and Global Chief of Staff cannot view Sealed project items.",
+                    proj_slug.as_str()
+                ),
+            };
+        }
+    } else if is_sealed {
+        return DiscussTarget::SealedUnavailable {
+            tooltip: format!(
+                "Global Chief of Staff cannot view Sealed project '{}' items. Enable cos.{} to discuss privately.",
+                proj_slug.as_str(),
+                proj_slug.as_str()
+            ),
+        };
+    }
+    DiscussTarget::GlobalCos
+}
+
 fn render_snooze_footer(
     item_card_id: &str,
     peer_attr: &str,
     opts: CardRenderOpts<'_>,
     is_resolved: bool,
     is_approval: bool,
+    discuss: DiscussTarget,
     out: &mut String,
 ) {
     let cid = escape_html(item_card_id);
     let is_appr_str = if is_approval { "true" } else { "false" };
     out.push_str(r#"<div class="eps-card-footer-actions">"#);
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-cos-btn" data-action="discuss-with-cos" data-card-id="{cid}" data-is-approval="{is_appr_str}">{}<span>Discuss with Chief of Staff</span></button>"#,
-        icons::CHAT
-    );
+    match discuss {
+        DiscussTarget::ProjectCos { slug } => {
+            let slug_esc = escape_html(slug.as_str());
+            let _ = write!(
+                out,
+                r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-cos-btn" data-action="discuss-with-cos" data-card-id="{cid}" data-is-approval="{is_appr_str}">{}<span>Discuss with cos.{slug_esc}</span></button>"#,
+                icons::CHAT
+            );
+        }
+        DiscussTarget::SealedUnavailable { tooltip } => {
+            let tip_esc = escape_html_attr(&tooltip);
+            let _ = write!(
+                out,
+                r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-cos-btn is-disabled" disabled aria-disabled="true" title="{tip_esc}">{}<span>Discuss unavailable (Sealed)</span></button>"#,
+                icons::LOCK
+            );
+        }
+        DiscussTarget::GlobalCos => {
+            let _ = write!(
+                out,
+                r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-cos-btn" data-action="discuss-with-cos" data-card-id="{cid}" data-is-approval="{is_appr_str}">{}<span>Discuss with Chief of Staff</span></button>"#,
+                icons::CHAT
+            );
+        }
+    }
     if opts.is_snoozed && !is_resolved {
         out.push_str(r#"<div class="eps-unsnooze-group">"#);
         if opts.wake_on_activity {
@@ -685,6 +784,7 @@ fn render_projection_item(
         .or_else(|| state.inbox_card_errors.get(&item.id))
         .map(String::as_str);
 
+    let item_project = state.inbox_item_project_slug(item);
     let opts = CardRenderOpts {
         read_only: false,
         in_inbox: true,
@@ -698,13 +798,14 @@ fn render_projection_item(
         delegated_by: item.delegated_by.as_deref(),
         wake_on_activity: item.wake_on_activity,
         card_error,
+        project_slug: item_project.as_ref(),
     };
 
     // If we have a rich ApprovalRecord detail cache for this approval, render it enriched with node & provenance
     if let Some(aid) = item.approval_id.as_deref()
         && let Some(rec) = state.inbox_approvals.iter().find(|a| a.approval_id == aid)
     {
-        render_approval_card(rec, opts, out);
+        render_approval_card(state, rec, opts, out);
         return;
     }
 
@@ -713,7 +814,7 @@ fn render_projection_item(
         && let Some(card) = state.inbox_cards.iter().find(|c| c.card_id == cid)
     {
         let depth = usize::from(card.parent_card_id.is_some());
-        render_web_card(card, depth, opts, out);
+        render_web_card(state, card, depth, opts, out);
         return;
     }
 
@@ -789,6 +890,15 @@ fn render_projection_item(
             escape_html(sw.as_str())
         );
     }
+    if let Some(ref proj_slug) = item_project
+        && state.is_project_sealed(proj_slug)
+    {
+        let _ = write!(
+            out,
+            r#"<span class="eps-chip eps-chip-sealed" title="Sealed — hidden from Global Chief of Staff">{}<span>Sealed</span></span>"#,
+            icons::LOCK
+        );
+    }
     let _ = write!(
         out,
         r#"<span class="eps-chip {status_cls}">{}</span>"#,
@@ -830,6 +940,17 @@ fn render_projection_item(
             out,
             r#"<div class="eps-card-body eps-prose{collapsed_cls}">{}</div>"#,
             render_markdown(&item.summary)
+        );
+    }
+
+    // Strictly advisory inline cos.<slug> pre-triage strip: rendered BELOW card summary
+    // and strictly ABOVE owner-only approval/response controls (never hides/disables them).
+    if let Some(triage) = extract_cos_triage(&item.metadata) {
+        let _ = write!(
+            out,
+            r#"<div class="eps-cos-triage-strip" role="note" aria-label="Advisory Chief of Staff recommendation"><span class="eps-cos-triage-actor">{} recommends</span><span class="eps-cos-triage-sep" aria-hidden="true">·</span><span class="eps-cos-triage-text">{}</span></div>"#,
+            escape_html(&triage.by),
+            escape_html(&triage.recommendation)
         );
     }
 
@@ -884,7 +1005,16 @@ fn render_projection_item(
 
     render_card_error(card_error, out);
 
-    render_snooze_footer(card_id, &peer_attr, opts, is_resolved, is_approval, out);
+    let discuss = resolve_discuss_target(state, item_project.as_ref());
+    render_snooze_footer(
+        card_id,
+        &peer_attr,
+        opts,
+        is_resolved,
+        is_approval,
+        discuss,
+        out,
+    );
     out.push_str("</li>");
 }
 
@@ -1046,6 +1176,7 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
                 );
             } else {
                 render_web_card_list(
+                    state,
                     &open_non_artifact_cards,
                     &state.inbox_card_errors,
                     is_remote_board_read_only,
@@ -1075,7 +1206,7 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
                         card_error: lookup_web_card_error(card, &state.inbox_card_errors),
                         ..CardRenderOpts::default()
                     };
-                    render_web_card(card, 0, opts, out);
+                    render_web_card(state, card, 0, opts, out);
                 }
                 out.push_str("</ol>");
             }
@@ -1088,6 +1219,7 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
                 out.push_str(r#"<div class="eps-center-group">"#);
                 out.push_str(r#"<h2 class="eps-group-head">Open Cards</h2>"#);
                 render_web_card_list(
+                    state,
                     &open_non_artifact_cards,
                     &state.inbox_card_errors,
                     is_remote_board_read_only,
@@ -1279,7 +1411,7 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
                                 card_error: lookup_web_card_error(card, &state.inbox_card_errors),
                                 ..CardRenderOpts::default()
                             };
-                            render_web_card(card, 0, opts, out);
+                            render_web_card(state, card, 0, opts, out);
                         }
                     }
                 }
@@ -2052,6 +2184,7 @@ struct CardRenderOpts<'a> {
     delegated_by: Option<&'a str>,
     wake_on_activity: bool,
     card_error: Option<&'a str>,
+    project_slug: Option<&'a ProjectSlug>,
 }
 
 fn render_card_error(err: Option<&str>, out: &mut String) {
@@ -2090,6 +2223,7 @@ fn lookup_web_card_error<'a>(
 }
 
 fn render_web_card_list(
+    state: &WebUiState,
     cards: &[WebCardView],
     card_errors: &std::collections::BTreeMap<String, String>,
     read_only: bool,
@@ -2107,7 +2241,7 @@ fn render_web_card_list(
                 card_error: lookup_web_card_error(card, card_errors),
                 ..base_opts
             };
-            render_web_card(card, 0, opts, out);
+            render_web_card(state, card, 0, opts, out);
             for child in cards {
                 if child.parent_card_id.as_deref() == Some(card.card_id.as_str())
                     && rendered.insert(child.card_id.as_str())
@@ -2116,7 +2250,7 @@ fn render_web_card_list(
                         card_error: lookup_web_card_error(child, card_errors),
                         ..base_opts
                     };
-                    render_web_card(child, 1, child_opts, out);
+                    render_web_card(state, child, 1, child_opts, out);
                 }
             }
         }
@@ -2128,13 +2262,19 @@ fn render_web_card_list(
                 card_error: lookup_web_card_error(card, card_errors),
                 ..base_opts
             };
-            render_web_card(card, depth, opts, out);
+            render_web_card(state, card, depth, opts, out);
         }
     }
     out.push_str("</ul>");
 }
 
-fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, out: &mut String) {
+fn render_web_card(
+    state: &WebUiState,
+    card: &WebCardView,
+    depth: usize,
+    opts: CardRenderOpts<'_>,
+    out: &mut String,
+) {
     let cid = escape_html(&card.card_id);
     let swarm_attr = card
         .swarm_id
@@ -2523,12 +2663,18 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
     if opts.in_inbox {
         let is_approval = matches!(card.kind, WebCardKind::Approval { .. });
         let is_resolved = card.status != WebCardStatus::Open;
+        let card_project = opts
+            .project_slug
+            .cloned()
+            .or_else(|| state.resolve_card_project_slug(&card.card_id));
+        let discuss = resolve_discuss_target(state, card_project.as_ref());
         render_snooze_footer(
             &card.card_id,
             &peer_attr,
             opts,
             is_resolved,
             is_approval,
+            discuss,
             out,
         );
     }
@@ -2536,7 +2682,12 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
     out.push_str("</li>");
 }
 
-fn render_approval_card(rec: &ApprovalRecord, opts: CardRenderOpts<'_>, out: &mut String) {
+fn render_approval_card(
+    state: &WebUiState,
+    rec: &ApprovalRecord,
+    opts: CardRenderOpts<'_>,
+    out: &mut String,
+) {
     let aid = escape_html(&rec.approval_id);
     let req_label = escape_html(&rec.requester_label);
     let tier_cls = trust_tier_class(rec.requester_tier);
@@ -2636,12 +2787,19 @@ fn render_approval_card(rec: &ApprovalRecord, opts: CardRenderOpts<'_>, out: &mu
     render_card_error(opts.card_error, out);
 
     if opts.in_inbox {
+        let rec_project = opts
+            .project_slug
+            .cloned()
+            .or_else(|| (!rec.project.as_str().trim().is_empty()).then_some(rec.project.clone()))
+            .or_else(|| state.resolve_card_project_slug(&rec.approval_id));
+        let discuss = resolve_discuss_target(state, rec_project.as_ref());
         render_snooze_footer(
             &rec.approval_id,
             &peer_attr,
             opts,
             rec.status != ApprovalStatus::Pending,
             true,
+            discuss,
             out,
         );
     }
@@ -3604,5 +3762,135 @@ mod tests {
         assert!(!collapsed_html.contains("worker-a2"));
         assert!(collapsed_html.contains(">+2</span>"));
         assert!(collapsed_html.contains("worker-b1"));
+    }
+
+    #[test]
+    fn sealed_web_card_and_approval_card_render_fail_closed_discuss_button() {
+        let mut state = WebUiState::new();
+        let vault = ProjectSlug::from("vault");
+        state.projects = serde_json::from_value(serde_json::json!([{
+            "slug": "vault",
+            "title": "Vault",
+            "kind": "area",
+            "repo_path": "",
+            "area_uuid": "area-vault",
+            "inherit_global_mcp": false,
+            "cos": {
+                "enabled": false,
+                "boundary": "sealed",
+                "replication_scope": "owner_devices_only"
+            },
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        }]))
+        .expect("projects");
+        state.swarms.push(epsilon_ui_model::WebSwarmSummary {
+            swarm_id: SwarmId::from("sw-vault"),
+            title: "Vault Swarm".to_owned(),
+            member_count: 1,
+            project: Some(vault.clone()),
+            host_peer: None,
+        });
+
+        // 1. Rich WebCardView in inbox_cards belonging to Sealed swarm `sw-vault`
+        let web_card = WebCardView {
+            card_id: "c-vault-1".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from("sw-vault")),
+            peer_id: None,
+            node_label: None,
+            author: "worker-1".to_owned(),
+            delegated_by: None,
+            title: "Vault Decision".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: "Sealed details".to_owned(),
+                choices: vec![],
+                multi_select: false,
+                allow_freeform: false,
+            },
+            response_summary: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        state.inbox_cards.push(web_card.clone());
+        let mut card_html = String::new();
+        render_web_card(
+            &state,
+            &web_card,
+            0,
+            CardRenderOpts {
+                in_inbox: true,
+                ..CardRenderOpts::default()
+            },
+            &mut card_html,
+        );
+        assert!(
+            !card_html.contains("Discuss with Chief of Staff"),
+            "Sealed WebCardView must never render Global CoS Discuss button: {card_html}"
+        );
+        assert!(
+            card_html.contains("disabled") && card_html.contains("cos.vault"),
+            "Sealed WebCardView must render disabled fail-closed Discuss button: {card_html}"
+        );
+
+        // 2. Rich ApprovalRecord in inbox_approvals belonging to Sealed project `vault`
+        let approval = ApprovalRecord {
+            approval_id: "appr-vault-1".to_owned(),
+            dispatch_id: "disp-vault-1".to_owned(),
+            requester_peer: PeerId::from("d".repeat(64)),
+            requester_label: "worker-1".to_owned(),
+            requester_tier: NodeTrustTier::OwnerDevice,
+            swarm_id: SwarmId::from("sw-vault"),
+            project: vault.clone(),
+            op_summary: "Run vault migration".to_owned(),
+            payload_sha256_hex: "e".repeat(64),
+            request: RemoteDispatchRequest {
+                dispatch_id: "disp-vault-1".to_owned(),
+                requester_peer: PeerId::from("d".repeat(64)),
+                target_peer: PeerId::from("local"),
+                swarm_id: SwarmId::from("sw-vault"),
+                project: vault,
+                op: RemoteDispatchOp::SpawnMember {
+                    swarm_id: SwarmId::from("sw-vault"),
+                    project: ProjectSlug::from("vault"),
+                    member_name: "vault-worker".to_owned(),
+                    brief: "Run vault migration".to_owned(),
+                    model: Some(ModelConfig::new("gemini-4-neon")),
+                    workspace_mode: WorkspaceMode::Worktree,
+                    git_bundle_b64: None,
+                    git_ref: None,
+                },
+                issued_at_ms: 1,
+                expires_at_ms: 60_001,
+                payload_sha256_hex: "e".repeat(64),
+                signature_hex: "f".repeat(128),
+            },
+            status: ApprovalStatus::Pending,
+            created_at_ms: 1,
+            expires_at_ms: 60_001,
+            decided_at_ms: None,
+            decided_by: None,
+        };
+        state.inbox_approvals.push(approval.clone());
+        let mut appr_html = String::new();
+        render_approval_card(
+            &state,
+            &approval,
+            CardRenderOpts {
+                in_inbox: true,
+                ..CardRenderOpts::default()
+            },
+            &mut appr_html,
+        );
+        assert!(
+            !appr_html.contains("Discuss with Chief of Staff"),
+            "Sealed ApprovalRecord must never render Global CoS Discuss button: {appr_html}"
+        );
+        assert!(
+            appr_html.contains("disabled") && appr_html.contains("cos.vault"),
+            "Sealed ApprovalRecord must render disabled fail-closed Discuss button: {appr_html}"
+        );
     }
 }

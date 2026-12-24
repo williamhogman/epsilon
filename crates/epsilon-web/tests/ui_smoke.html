@@ -39,16 +39,105 @@ const roster = {
 };
 const replies = {
   "daemon.info": { default_model: "gemini-4-neon", model_configured: true },
-  "project.list": { projects: [{
-    slug: "atlas", title: "Atlas", repo_path: session.workspace_path,
-    created_at_ms: 1, updated_at_ms: 1
-  }] },
+  "project.list": { projects: [
+    {
+      slug: "atlas", title: "Atlas", kind: "repo", repo_path: session.workspace_path,
+      created_at_ms: 1, updated_at_ms: 1
+    },
+    {
+      slug: "finances", title: "Finances", kind: "area", repo_path: "",
+      area_uuid: "area-fin", inherit_global_mcp: false,
+      cos: { enabled: true, boundary: "sealed", replication_scope: "owner_devices_only" },
+      created_at_ms: 1, updated_at_ms: 1
+    },
+    {
+      slug: "sandbox", title: "Sandbox", kind: "repo", repo_path: "/work/sandbox",
+      created_at_ms: 1, updated_at_ms: 1
+    },
+    {
+      slug: "lab", title: "Lab", kind: "repo", repo_path: "/work/lab",
+      cos: { enabled: true, boundary: "standard", replication_scope: "mesh_wide", pinned_node: "peer-lab-offline" },
+      created_at_ms: 1, updated_at_ms: 1
+    }
+  ] },
+  "cos.list": { cos_agents: [
+    {
+      cos_id: "cos.atlas", project: "atlas", label: "Atlas CoS",
+      boundary: "standard", replication_scope: "mesh_wide", enabled: true,
+      session_id: "cos-atlas-1", pinned_node: null, epoch: 1
+    },
+    {
+      cos_id: "cos.finances", project: "finances", label: "Finances CoS",
+      boundary: "sealed", replication_scope: "owner_devices_only", enabled: true,
+      session_id: "cos-fin-1", pinned_node: null, epoch: 1
+    },
+    {
+      cos_id: "cos.lab", project: "lab", label: "Lab CoS",
+      boundary: "standard", replication_scope: "mesh_wide", enabled: true,
+      session_id: "cos-lab-1", pinned_node: "peer-lab-offline", epoch: 1
+    }
+  ] },
+  "mesh.gateway.snapshot": {
+    local_peer_id: "peer-local",
+    nodes: [
+      { peer_id: "peer-local", label: "Local Mac", trust_tier: "owner_device", is_local: true, online: true },
+      { peer_id: "peer-lab-offline", label: "Lab Box", trust_tier: "owner_device", is_local: false, online: false }
+    ],
+    budgets: [],
+    pending_approvals_count: 1
+  },
   "swarm.list": { swarms: [roster] },
   "swarm.status": roster,
-  "inbox.list": { approvals: [], open_cards: [{
-    card_id: "card-cos", swarm_id: "self-host", from: "planner", title: "Release",
-    state: "open", kind: { card_kind: "question", prompt: "Should we deploy?" }
-  }] },
+  "inbox.list": {
+    approvals: [],
+    open_cards: [{
+      card_id: "card-cos", swarm_id: "self-host", from: "planner", title: "Release",
+      state: "open", kind: { card_kind: "question", prompt: "Should we deploy?" }
+    }],
+    projection: {
+      generated_at_ms: 100,
+      revision: 1,
+      counts: { needs_approval: 1, questions: 1, alerts_and_updates: 0, snoozed: 0, resolved: 0 },
+      items: [
+        {
+          id: "appr-atlas-1",
+          tier: "needs_approval",
+          item_kind: "approval",
+          card_id: "appr-atlas-1",
+          approval_id: "appr-atlas-1",
+          swarm_id: "release",
+          card_kind: "approval",
+          title: "Deploy Atlas release",
+          summary: "Approve Atlas v2 deployment.",
+          from: "cos/atlas",
+          delegated_by: "user->chief-of-staff",
+          status: "pending",
+          created_at_ms: 10,
+          updated_at_ms: 10,
+          metadata: {
+            project: "atlas",
+            cos_triage_by: "cos.atlas",
+            cos_triage_recommendation: "All smoke checks green; safe to approve once."
+          }
+        },
+        {
+          id: "card-cos",
+          tier: "questions",
+          item_kind: "card",
+          card_id: "card-cos",
+          swarm_id: "self-host",
+          card_kind: "question",
+          title: "Release",
+          summary: "Should we deploy?",
+          from: "planner",
+          status: "open",
+          created_at_ms: 20,
+          updated_at_ms: 20,
+          metadata: {}
+        }
+      ]
+    }
+  },
   "session.list": { sessions: [session] },
   "session.open": { session, entries: [{
     id: "question", ts_ms: 1,
@@ -74,7 +163,26 @@ window.WebSocket = class extends EventTarget {
     if (method === "session.prompt") prompts.push(params);
     if (method === "session.open" && params.session_id === "ua-1") {
       queueMicrotask(() => this.receive({ frame: "response", id,
-        result: { session: { session_id: "ua-1", state: "idle" }, entries: [] } }));
+        result: {
+          session: { session_id: "ua-1", state: "idle", agent_name: "user-agent" },
+          entries: [
+            { id: "ua-tc-1", ts_ms: 10, kind: { type: "tool_call", id: "tc-cos-1", tool: "bash", arguments: { command: "epsilon cos ask --project atlas --json \"Check release\"" } } },
+            { id: "ua-tr-1", ts_ms: 11, kind: { type: "tool_result", call_id: "tc-cos-1", tool: "bash", is_error: false, output: "{\"cos_id\":\"cos.atlas\",\"project\":\"atlas\",\"session_id\":\"cos-atlas-1\",\"end_entry_id\":\"e-atlas-99\",\"status\":\"completed\",\"reply\":\"Atlas green\"}" } },
+            { id: "ua-a-1", ts_ms: 12, kind: { type: "assistant_turn", parts: [{ kind: "text", text: "Delegated release check to Atlas CoS." }] } }
+          ]
+        } }));
+    } else if (method === "session.open" && params.session_id === "cos-atlas-1") {
+      queueMicrotask(() => this.receive({ frame: "response", id,
+        result: {
+          session: { session_id: "cos-atlas-1", title: "Atlas CoS", state: "idle", agent_name: "cos/atlas" },
+          entries: [
+            { id: "e-atlas-99", ts_ms: 11, kind: { type: "user_message", text: "Check release", mode: "normal", from: "chief-of-staff", delegated_by: "user" } },
+            { id: "e-atlas-100", ts_ms: 12, kind: { type: "assistant_turn", parts: [{ kind: "text", text: "Atlas release is green." }] } }
+          ]
+        } }));
+    } else if (method === "session.open" && params.session_id === "cos-fin-1") {
+      queueMicrotask(() => this.receive({ frame: "response", id,
+        result: { session: { session_id: "cos-fin-1", title: "Finances CoS", state: "idle", agent_name: "cos/finances" }, entries: [] } }));
     } else if (method === "session.open" && params.session_id === "coordinator") {
       queueMicrotask(() => this.receive({ frame: "response", id,
         result: { session: {
@@ -137,7 +245,9 @@ async function checkHandoff(prompt) {
   await frame();
   click("open-inbox");
   await frame();
-  click("discuss-with-cos");
+  const globalCardDiscuss = get('[data-action="discuss-with-cos"][data-card-id="card-cos"]');
+  globalCardDiscuss.focus();
+  globalCardDiscuss.click();
   const initId = initializations.at(-1);
   check(Boolean(initId) && initializations.length >= 1,
     "Missing delayed Chief of Staff initialization");
@@ -156,7 +266,9 @@ async function checkHandoff(prompt) {
   get(prompt).value = "Existing Chief of Staff draft";
   click("open-inbox");
   await frame();
-  click("discuss-with-cos");
+  const globalCardDiscuss2 = get('[data-action="discuss-with-cos"][data-card-id="card-cos"]');
+  globalCardDiscuss2.focus();
+  globalCardDiscuss2.click();
   await frame();
   check(get(prompt).value.startsWith("Existing Chief of Staff draft") &&
     get(prompt).value.includes("Should we deploy?"), "Existing Chief of Staff draft lost");
@@ -238,6 +350,67 @@ async function test() {
   await frame();
   check(prose.isConnected && prose.textContent.includes("installer"), "Stream tail was replaced or stale");
   get('[data-action="cancel-turn"]');
+
+  // Slice B: Multi-Project CoS calm UX verification!
+  showSidebar();
+  // 1. Open Global CoS -> click delegation pill -> lands on cos.atlas & highlights e-atlas-99!
+  click("open-user-agent");
+  await frame();
+  await frame();
+  const pill = get('.eps-delegation-pill[data-project-slug="atlas"][data-focus-entry-id="e-atlas-99"]');
+  pill.click();
+  await frame();
+  await frame();
+  check(get(".eps-transcript").textContent.includes("From Global CoS · on behalf of you"), "Missing reverse provenance header in cos.atlas");
+  check(get('[data-item-id="e-atlas-99"]').classList.contains("is-highlighted"), "Delegation target entry not highlighted");
+  // Focus entry must be consumed ONCE (subsequent keystroke/render must NOT re-flash .is-highlighted)
+  get('[data-item-id="e-atlas-99"]').classList.remove("is-highlighted");
+  get(prompt).value = "Checking focus does not re-yank";
+  get(prompt).dispatchEvent(new Event("input", { bubbles: true }));
+  await frame();
+  check(!get('[data-item-id="e-atlas-99"]').classList.contains("is-highlighted"), "Focus entry must not re-flash on subsequent render/keystroke");
+  get(prompt).value = "";
+  get(prompt).dispatchEvent(new Event("input", { bubbles: true }));
+  await frame();
+  // Strictly 1 .is-active element in sidebar
+  check(document.querySelectorAll(".eps-sidebar .is-active").length === 1, "Expected strictly 1 .is-active in sidebar");
+
+  // 2. Switch to Project Inbox tab -> verify advisory triage strip ABOVE owner Approve Once!
+  get('[data-action="switch-project-tab"][data-tab="inbox"]').click();
+  await frame();
+  const triageStrip = get(".eps-cos-triage-strip");
+  check(triageStrip.textContent.includes("cos.atlas recommends"), "Missing cos.atlas triage strip");
+  const approveBtn = get('[data-action="approve-inbox"]');
+  check(Boolean(triageStrip.compareDocumentPosition(approveBtn) & Node.DOCUMENT_POSITION_FOLLOWING), "Triage strip must appear strictly above owner Approve button");
+
+  // 2b. Click "Discuss with cos.atlas" -> verify prefilled handoff brief is PRESERVED on arrival!
+  get('[data-action="discuss-with-cos"]').click();
+  await frame();
+  await frame();
+  check(get(prompt).value.includes("Deploy Atlas"), "Discuss with cos.atlas prefilled brief was wiped on arrival");
+
+  // 3. Open Sealed Area `finances` -> verify Sealed pill!
+  showSidebar();
+  get('[data-action="open-project"][data-project-slug="finances"]').click();
+  await frame();
+  check(get(".eps-pill-sealed").textContent.includes("Sealed"), "Missing Sealed header pill on finances");
+
+  // 4. Open `sandbox` (cos disabled) -> verify calm inline opt-in card!
+  showSidebar();
+  get('[data-action="open-project"][data-project-slug="sandbox"]').click();
+  await frame();
+  check(Boolean(get('.eps-project-optin-card [data-action="enable-project-cos"]')), "Missing inline opt-in card for sandbox");
+
+  // 5. Open `lab` (pinned node offline) -> verify read-only banner + disabled send button!
+  showSidebar();
+  get('[data-action="open-project"][data-project-slug="lab"]').click();
+  await frame();
+  check(Boolean(get(".eps-banner-pinned-offline")), "Missing offline pinned-node banner on lab");
+  check(get(".eps-send-btn").disabled === true, "Send button must be disabled when pinned node offline");
+
+  // 6. Strict CSP check: zero inline style="..." attributes in rendered #app!
+  check(!get("#app").innerHTML.includes("style="), "Rendered WebUI DOM must contain zero inline style= attributes");
+
   if (page.dataset.test === "pending") page.dataset.test = "pass";
 }
 test().catch(fail);

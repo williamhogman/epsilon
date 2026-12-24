@@ -7,7 +7,8 @@
 use std::fmt::Write as _;
 
 use epsilon_proto::{
-    CrossNodeBudgetSummary, MemberState, SessionId, SessionState, UserAgentPlacement,
+    CosBoundaryPolicy, CrossNodeBudgetSummary, MemberState, ProjectKind, SessionId, SessionState,
+    UserAgentPlacement,
 };
 #[cfg(test)]
 use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
@@ -315,13 +316,53 @@ fn render_project_group(
         r#"<div class="eps-project-group{idle_cls}{collapsed_cls}" data-project-slug="{slug_esc}">"#
     );
 
-    // Project Header Row
+    // Project Header Row: split into (1) fold/unfold chevron button + (2) project row button
+    // opening WebView::Project directly (zero extra tree level for cos.<slug>).
+    let project_selected = state.active_view == WebView::Project
+        && state.active_project_slug.as_ref() == Some(&proj.slug);
+    let project_active_cls = if project_selected { " is-active" } else { "" };
+    let project_aria_current = if project_selected { "true" } else { "false" };
+    let project_icon = match proj.kind {
+        ProjectKind::Area => icons::LAYERS,
+        ProjectKind::Repo => icons::FOLDER,
+    };
+
     out.push_str(r#"<div class="eps-project-head">"#);
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-project-toggle" data-action="toggle-project-group" data-project-slug="{slug_esc}" aria-expanded="{expanded_attr}" title="{head_title_esc}"><span class="eps-project-chevron" aria-hidden="true">{chevron}</span><span class="eps-project-folder" aria-hidden="true">{}</span><span class="eps-project-title">{name_esc}</span></button>"#,
-        icons::FOLDER
+        r#"<button type="button" class="eps-project-chevron-btn" data-action="toggle-project-group" data-project-slug="{slug_esc}" aria-expanded="{expanded_attr}" aria-label="Toggle {name_esc} swarms" title="Fold or unfold {name_esc}">{chevron}</button>"#
     );
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-project-row{project_active_cls}" data-action="open-project" data-project-slug="{slug_esc}" aria-current="{project_aria_current}" title="{head_title_esc}"><span class="eps-project-folder" aria-hidden="true">{project_icon}</span><span class="eps-project-title">{name_esc}</span>"#
+    );
+    if proj.boundary == CosBoundaryPolicy::Sealed {
+        let _ = write!(
+            out,
+            r#"<span class="eps-project-lock" title="Sealed — hidden from Global Chief of Staff" aria-label="Sealed project">{}</span>"#,
+            icons::LOCK
+        );
+    }
+    if proj.cos_enabled && !proj.pinned_node_online && proj.pinned_node_label.is_some() {
+        let node_lbl = proj.pinned_node_label.as_deref().unwrap_or("remote node");
+        let _ = write!(
+            out,
+            r#"<span class="eps-dot dot-waiting eps-project-offline-dot" title="{} · offline (read-only)" aria-label="Pinned node offline"></span>"#,
+            escape_html(node_lbl)
+        );
+    } else if proj.cos_active {
+        out.push_str(
+            r#"<span class="eps-dot dot-working eps-project-cos-dot" title="Project Chief of Staff working" aria-hidden="true"></span>"#,
+        );
+    }
+    if proj.inbox_badge_count > 0 {
+        let n = proj.inbox_badge_count;
+        let _ = write!(
+            out,
+            r#"<span class="eps-inbox-count-pill eps-tabular" title="{n} open project inbox items">{n}</span>"#
+        );
+    }
+    out.push_str("</button>");
 
     out.push_str(r#"<div class="eps-project-head-right">"#);
     if let Some(host) = &proj.host_label {
@@ -537,6 +578,7 @@ fn render_sidebar_swarm_node(state: &WebUiState, sw: &SidebarSwarmNode, out: &mu
             .as_ref()
             .is_some_and(|m| m.swarm_id.is_none()));
     let in_this_swarm = state.active_view != WebView::Inbox
+        && state.active_view != WebView::Project
         && !viewing_non_swarm_session
         && state.active_swarm_key().as_ref() == Some(sw_key);
     let is_head_active = in_this_swarm && !has_visible_active_worker;

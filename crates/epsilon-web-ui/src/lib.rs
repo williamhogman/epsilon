@@ -1068,8 +1068,10 @@ mod tests {
 
         let bootstrap_json = bridge.take_outgoing_json_buf().to_owned();
         let reqs: Vec<RpcRequest> = serde_json::from_str(&bootstrap_json).expect("valid req array");
-        assert_eq!(reqs.len(), 12);
+        assert_eq!(reqs.len(), 13);
         assert_eq!(reqs[11].method, "daemon.info");
+        assert_eq!(reqs[12].method, "cos.list");
+        assert_eq!(reqs[12].params, json!({ "include_disabled": true }));
         assert_eq!(reqs[0].method, "session.list");
         assert_eq!(reqs[1].method, "swarm.list");
         assert_eq!(reqs[2].method, "project.list");
@@ -1349,6 +1351,14 @@ mod tests {
                 "set_board_artifact_filter" => json!({ "type": tag, "filter": "artifacts" }),
                 "prefetch_session" => json!({ "type": tag, "session_id": "sess-1" }),
                 "switch_swarm_tab" => json!({ "type": tag, "tab": "board" }),
+                "open_project" => json!({ "type": tag, "slug": "atlas" }),
+                "switch_project_tab" => json!({ "type": tag, "tab": "inbox" }),
+                "enable_project_cos" => {
+                    json!({ "type": tag, "slug": "atlas", "boundary": "standard" })
+                }
+                "open_project_cos" => {
+                    json!({ "type": tag, "slug": "atlas", "focus_entry_id": "e-1" })
+                }
                 "fork_branch" => json!({ "type": tag, "target_id": "e1" }),
                 "reconcile_branch" => json!({ "type": tag, "strategy": "keep_separate" }),
                 "spawn_agent" => json!({
@@ -7441,5 +7451,163 @@ mod tests {
         assert_eq!(state.transcript.len(), 34);
         let mid_html = render_app_html(&state);
         assert!(mid_html.contains("Load earlier messages (1 older entries)"));
+    }
+
+    #[test]
+    fn slice_b_project_view_delegation_pills_reverse_provenance_triage_and_strict_csp() {
+        let mut state = WebUiState::new();
+        state.projects = serde_json::from_value(json!([
+            {
+                "slug": "atlas",
+                "title": "Atlas",
+                "kind": "repo",
+                "repo_path": "/work/atlas",
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            },
+            {
+                "slug": "finances",
+                "title": "Finances",
+                "kind": "area",
+                "repo_path": "",
+                "area_uuid": "area-fin",
+                "inherit_global_mcp": false,
+                "cos": {
+                    "enabled": false,
+                    "boundary": "sealed",
+                    "replication_scope": "owner_devices_only"
+                },
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            }
+        ]))
+        .expect("projects");
+        state.cos_instances.insert(
+            epsilon_proto::ScopeId::from("cos.atlas"),
+            epsilon_proto::CosSummary {
+                cos_id: epsilon_proto::ScopeId::from("cos.atlas"),
+                project: Some(ProjectSlug::from("atlas")),
+                label: "Atlas CoS".to_owned(),
+                boundary: epsilon_proto::CosBoundaryPolicy::Standard,
+                replication_scope: epsilon_proto::ReplicationScope::MeshWide,
+                enabled: true,
+                session_id: SessionId::from("sess-cos-atlas"),
+                pinned_node: None,
+                epoch: 1,
+            },
+        );
+
+        // 1. Global CoS calm mode & trace mode both render clickable DelegationHandoffPill!
+        state.active_view = WebView::Transcript;
+        state.transcript = vec![
+            WebTranscriptItem::BashBlock(BashBlockView {
+                call_id: "c1".to_owned(),
+                task_id: None,
+                command: r#"epsilon cos ask --project atlas --json "Check release""#.to_owned(),
+                cwd: None,
+                stdout: r#"{"cos_id":"cos.atlas","project":"atlas","session_id":"sess-cos-atlas","end_entry_id":"e-99","status":"completed","reply":"Release green"}"#.to_owned(),
+                stderr: String::new(),
+                output_summary: None,
+                collapsed: true,
+                user_toggled: false,
+                running: false,
+                exit_code: Some(0),
+                is_error: false,
+                skipped: false,
+                spilled_log_path: None,
+            }),
+            WebTranscriptItem::AssistantTurn(AssistantTurnView {
+                id: Some(EntryId::from("a-1")),
+                thought: None,
+                text: "Delegated check to Atlas CoS.".to_owned(),
+                streaming: false,
+                usage: None,
+                finish_reason: None,
+            }),
+        ];
+        for trace in [false, true] {
+            state.show_trace = trace;
+            let html = render_app_html(&state);
+            assert!(html.contains("eps-delegation-strip"));
+            assert!(html.contains(r#"data-action="open-project-cos""#));
+            assert!(html.contains(r#"data-project-slug="atlas""#));
+            assert!(html.contains(r#"data-focus-entry-id="e-99""#));
+            assert!(!html.contains("style="), "strict CSP zero inline styles");
+        }
+
+        // 2. Project Chat view for cos.atlas: strictly 1 `.is-active` in sidebar + reverse provenance!
+        state.active_view = WebView::Project;
+        state.active_project_slug = Some(ProjectSlug::from("atlas"));
+        state.project_tab = epsilon_ui_model::ProjectTab::Chat;
+        state.active_session_id = Some(SessionId::from("sess-cos-atlas"));
+        state.transcript = vec![WebTranscriptItem::UserMessage {
+            id: Some(EntryId::from("e-99")),
+            text: "Check release readiness".to_owned(),
+            mode: PromptMode::Normal,
+            from: Some("chief-of-staff".to_owned()),
+            delegated_by: Some("user".to_owned()),
+        }];
+        let proj_html = render_app_html(&state);
+        assert!(proj_html.contains("From Global CoS · on behalf of you"));
+        assert!(proj_html.contains("← Global CoS"));
+        assert!(proj_html.contains(r#"data-action="switch-project-tab""#));
+        assert!(!proj_html.contains("style="));
+        // Strictly 1 `.is-active` inside sidebar!
+        let sidebar_start = proj_html.find("<aside class=\"eps-sidebar\"").unwrap();
+        let sidebar_end = proj_html[sidebar_start..].find("</aside>").unwrap() + sidebar_start;
+        let sidebar_html = &proj_html[sidebar_start..sidebar_end];
+        assert_eq!(sidebar_html.matches(" is-active").count(), 1);
+        assert!(sidebar_html.contains(r#"class="eps-project-row is-active""#));
+
+        // 3. Project Chat opt-in card when cos.<slug> disabled (Sealed Area `finances`)!
+        state.active_project_slug = Some(ProjectSlug::from("finances"));
+        state.active_session_id = None;
+        state.transcript.clear();
+        let optin_html = render_app_html(&state);
+        assert!(optin_html.contains("eps-project-optin-card"));
+        assert!(optin_html.contains(r#"data-action="enable-project-cos""#));
+        assert!(optin_html.contains("eps-pill-sealed"));
+        assert!(!optin_html.contains("style="));
+
+        // 4. Pre-triaged approval card in Inbox: triage strip below summary and ABOVE Approve Once!
+        let mut meta = BTreeMap::new();
+        meta.insert("project".to_owned(), "atlas".to_owned());
+        meta.insert("cos_triage_by".to_owned(), "cos.atlas".to_owned());
+        meta.insert(
+            "cos_triage_recommendation".to_owned(),
+            "Approve once; tests green.".to_owned(),
+        );
+        state.inbox_projection.items = serde_json::from_value(json!([{
+            "id": "appr-1",
+            "tier": "needs_approval",
+            "item_kind": "approval",
+            "card_id": "card-appr-1",
+            "approval_id": "appr-1",
+            "project_slug": "atlas",
+            "card_kind": "approval",
+            "title": "Ship build",
+            "summary": "Summary details",
+            "from": "cos/atlas",
+            "delegated_by": "user->chief-of-staff",
+            "status": "pending",
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+            "metadata": meta
+        }]))
+        .expect("inbox items");
+        state.recompute_inbox_pending_count();
+        state.active_view = WebView::Project;
+        state.active_project_slug = Some(ProjectSlug::from("atlas"));
+        state.project_tab = epsilon_ui_model::ProjectTab::Inbox;
+        let inbox_html = render_app_html(&state);
+        let summary_pos = inbox_html.find("Summary details").expect("summary");
+        let triage_pos = inbox_html
+            .find("cos.atlas recommends")
+            .expect("triage strip");
+        let approve_pos = inbox_html.find("Approve Once").expect("owner approve btn");
+        assert!(summary_pos < triage_pos && triage_pos < approve_pos);
+        assert!(inbox_html.contains("via Global CoS · on behalf of you"));
+        assert!(inbox_html.contains("Discuss with cos.atlas"));
+        assert!(!inbox_html.contains("style="));
     }
 }

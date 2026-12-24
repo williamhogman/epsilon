@@ -1,6 +1,8 @@
 //! Unified fail-closed target node routing & remote live streaming state machine
 //! (ADR 0024 Proposed, ADR 0025).
 
+use std::borrow::Cow;
+
 use epsilon_proto::{EventScope, NodeHealthState, PeerId, TransportPath};
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +38,7 @@ pub enum RpcAccessClass {
 }
 
 /// Structured fail-closed reason why a mutation targeting a node is denied (`ADR 0024`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ReadOnlyReason {
     PeerUnknown,
@@ -45,25 +47,37 @@ pub enum ReadOnlyReason {
     PeerUnhealthy { state: NodeHealthState },
     EphemeralVmReadOnly,
     MethodLocalOnly,
+    PinnedNodeOffline { node_label: String },
 }
 
 impl ReadOnlyReason {
-    pub fn user_message(self) -> &'static str {
+    pub fn user_message(&self) -> Cow<'static, str> {
         match self {
-            Self::PeerUnknown => "Read-only remote peer (unknown node) — mutations are disabled",
-            Self::PeerRevoked => "Peer revoked — mutations are blocked (fail-closed)",
-            Self::PeerOffline => "Remote peer is offline — mutations are disabled",
-            Self::PeerUnhealthy { .. } => "Remote peer is unhealthy — mutations are disabled",
-            Self::EphemeralVmReadOnly => {
-                "Ephemeral VM peer is fail-closed read-only — mutations are disabled"
+            Self::PeerUnknown => {
+                Cow::Borrowed("Read-only remote peer (unknown node) — mutations are disabled")
             }
-            Self::MethodLocalOnly => "This operation is restricted to the local daemon",
+            Self::PeerRevoked => {
+                Cow::Borrowed("Peer revoked — mutations are blocked (fail-closed)")
+            }
+            Self::PeerOffline => Cow::Borrowed("Remote peer is offline — mutations are disabled"),
+            Self::PeerUnhealthy { .. } => {
+                Cow::Borrowed("Remote peer is unhealthy — mutations are disabled")
+            }
+            Self::EphemeralVmReadOnly => {
+                Cow::Borrowed("Ephemeral VM peer is fail-closed read-only — mutations are disabled")
+            }
+            Self::MethodLocalOnly => {
+                Cow::Borrowed("This operation is restricted to the local daemon")
+            }
+            Self::PinnedNodeOffline { node_label } => Cow::Owned(format!(
+                "Pinned node '{node_label}' is offline — read-only (prompts are paused until it reconnects)"
+            )),
         }
     }
 }
 
 /// Result of checking whether a [`TargetNode`] permits a mutation of class [`RpcAccessClass`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum WritabilityCheck {
     Writable,
@@ -71,7 +85,7 @@ pub enum WritabilityCheck {
 }
 
 impl WritabilityCheck {
-    pub fn is_writable(self) -> bool {
+    pub fn is_writable(&self) -> bool {
         matches!(self, Self::Writable)
     }
 }

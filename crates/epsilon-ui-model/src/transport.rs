@@ -11,8 +11,9 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use epsilon_proto::{
-    AgentKind, EntryId, EventScope, ModelConfig, PeerId, ProjectSlug, PromptMode, RpcRequest,
-    ServerFrame, SessionId, SwarmId, TaskId, ThinkingLevel, WorkspaceMode,
+    AgentKind, CosBoundaryPolicy, EntryId, EventScope, ModelConfig, PeerId, ProjectSlug,
+    PromptMode, RpcRequest, ScopeId, ServerFrame, SessionId, SwarmId, TaskId, ThinkingLevel,
+    WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -188,6 +189,19 @@ pub enum WebView {
     Sessions,
     /// Full-width global mesh-wide Attention Inbox workspace.
     Inbox,
+    /// Full-width Project workspace (`Chat` for `cos.<slug>` | `Inbox` scoped to `<slug>`).
+    Project,
+}
+
+/// First-class center tab inside a Project workspace (`Chat` | `Inbox`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectTab {
+    #[default]
+    Chat,
+    Inbox,
 }
 
 /// First-class center tab inside a Swarm workspace (`#235`).
@@ -337,6 +351,24 @@ pub enum WebAction {
         server_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<ModelConfig>,
+    },
+    ListCos {
+        #[serde(default)]
+        include_disabled: bool,
+    },
+    EnableCos {
+        project: ProjectSlug,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boundary: Option<CosBoundaryPolicy>,
+    },
+    DisableCos {
+        project: ProjectSlug,
+    },
+    CosStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cos_id: Option<ScopeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSlug>,
     },
     ListSwarms,
     CreateSwarm {
@@ -516,6 +548,22 @@ pub enum UiEvent {
         member_name: String,
     },
     OpenUserAgent,
+    OpenProject {
+        slug: ProjectSlug,
+    },
+    SwitchProjectTab {
+        tab: ProjectTab,
+    },
+    EnableProjectCos {
+        slug: ProjectSlug,
+        #[serde(default)]
+        boundary: Option<CosBoundaryPolicy>,
+    },
+    OpenProjectCos {
+        slug: ProjectSlug,
+        #[serde(default)]
+        focus_entry_id: Option<EntryId>,
+    },
     RefreshProjects,
     RefreshTasks,
     KillTask {

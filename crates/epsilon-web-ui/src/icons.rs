@@ -73,6 +73,10 @@ pub const SETTINGS: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="non
 
 pub const SLIDERS: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="2.2" y1="4.2" x2="4.1" y2="4.2"/><circle cx="5.5" cy="4.2" r="1.4"/><line x1="6.9" y1="4.2" x2="13.8" y2="4.2"/><line x1="2.2" y1="8" x2="9.1" y2="8"/><circle cx="10.5" cy="8" r="1.4"/><line x1="11.9" y1="8" x2="13.8" y2="8"/><line x1="2.2" y1="11.8" x2="5.1" y2="11.8"/><circle cx="6.5" cy="11.8" r="1.4"/><line x1="7.9" y1="11.8" x2="13.8" y2="11.8"/></svg>"#;
 
+pub const LOCK: &str = r#"<svg class="eps-ico eps-ico-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.6" rx="1.6"/><path d="M5.4 7.2V5.3a2.6 2.6 0 0 1 5.2 0v1.9"/></svg>"#;
+
+pub const LAYERS: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="8 2.4 13.6 5.4 8 8.4 2.4 5.4 8 2.4"/><polyline points="2.4 8.2 8 11.2 13.6 8.2"/><polyline points="2.4 11 8 14 13.6 11"/></svg>"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +116,8 @@ mod tests {
             ("SHIELD", SHIELD),
             ("SETTINGS", SETTINGS),
             ("SLIDERS", SLIDERS),
+            ("LOCK", LOCK),
+            ("LAYERS", LAYERS),
         ];
 
         for (name, svg) in icons {
