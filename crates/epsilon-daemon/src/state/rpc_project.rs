@@ -840,6 +840,8 @@ impl DaemonState {
             loop_cfg.caller_token = Some(cos_token);
             loop_cfg.system_instruction =
                 Some(self.build_live_cos_system_prompt(&updated_cos).await);
+            loop_cfg.auto_compact_prompt_tokens = self.config.auto_compact_prompt_tokens;
+            loop_cfg.auto_compact_keep_recent = self.config.auto_compact_keep_recent;
             let mut reloaded = AgentLoop::load(self.agent_deps(), loop_cfg)
                 .await
                 .map_err(map_core_err)?;
@@ -1112,6 +1114,8 @@ impl DaemonState {
             loop_cfg.caller_token = Some(cos_token);
             loop_cfg.system_instruction =
                 Some(self.build_live_cos_system_prompt(&updated_cos).await);
+            loop_cfg.auto_compact_prompt_tokens = self.config.auto_compact_prompt_tokens;
+            loop_cfg.auto_compact_keep_recent = self.config.auto_compact_keep_recent;
             let mut reloaded = AgentLoop::load(self.agent_deps(), loop_cfg)
                 .await
                 .map_err(map_core_err)?;
@@ -1313,6 +1317,7 @@ impl DaemonState {
                 from: None,
                 delegated_by: None,
                 done_tx,
+                idempotency_key: None,
             },
             mode == PromptMode::Steer,
         );
@@ -2260,6 +2265,7 @@ impl DaemonState {
                 from: prompt_from,
                 delegated_by: prompt_delegated_by,
                 done_tx,
+                idempotency_key: None,
             },
             mode == PromptMode::Steer,
         );

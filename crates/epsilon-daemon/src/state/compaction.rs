@@ -1,21 +1,22 @@
 //! Lossless session-tree compaction selection, summary synthesis, and between-turn auto-compaction
 //! (`ADR 0004`).
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
-use epsilon_core::{AgentLoop, CoreError, CoreResult, SessionTree, WorkspaceFs};
-use epsilon_proto::{
-    AssistantPart, CoreTool, DaemonEvent, EntryId, EntryKind, SessionEntry, ToolCall,
+#[cfg(test)]
+pub(super) use epsilon_core::select_lossless_compaction_replaces_idx;
+use epsilon_core::{AgentLoop, CoreError, CoreResult, plan_lossless_compaction};
+#[cfg(test)]
+use epsilon_core::{
+    MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES, SessionTree, WorkspaceFs,
+    synthesize_lossless_compaction_summary,
 };
+pub(super) use epsilon_core::{has_orphaned_tool_result, persist_verified_compaction_entry};
+#[cfg(test)]
+use epsilon_proto::{AssistantPart, CoreTool, ToolCall};
+use epsilon_proto::{DaemonEvent, EntryId, EntryKind, SessionEntry};
 
 use super::{DaemonState, SessionRecord};
-
-const MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES: usize = 6_000;
-const MAX_PRIOR_COMPACTION_PREVIEW_BYTES: usize = 900;
-const MAX_FOCUS_BYTES: usize = 240;
-const MAX_BASH_PREVIEW_BYTES: usize = 60;
-const MAX_TOOL_SUMMARY_BYTES: usize = 320;
 
 impl DaemonState {
     pub(super) async fn append_lossless_compaction(
@@ -27,49 +28,15 @@ impl DaemonState {
         focus: Option<&str>,
         auto_mode: bool,
     ) -> CoreResult<Option<SessionEntry>> {
-        let branch = agent.tree().active_branch()?;
-        if branch.is_empty() {
-            if auto_mode {
-                return Ok(None);
-            }
-            return Err(CoreError::InvalidState(
-                "cannot compact an empty session tree".to_owned(),
-            ));
-        }
-
-        let projected = agent.tree().project_context()?;
-        if auto_mode && projected.len() <= keep_recent.saturating_add(1) {
-            return Ok(None);
-        }
-
-        let Some(replaces_idx) = select_lossless_compaction_replaces_idx(&branch, keep_recent)
+        let Some(plan) = plan_lossless_compaction(
+            agent.tree(),
+            explicit_summary,
+            keep_recent,
+            focus,
+            auto_mode,
+        )?
         else {
             return Ok(None);
-        };
-
-        let replaces_through_id = branch[replaces_idx].id.clone();
-        let kept_ids: HashSet<&EntryId> = branch
-            .iter()
-            .skip(replaces_idx + 1)
-            .map(|entry| &entry.id)
-            .collect();
-        let compacted_entries: Vec<&SessionEntry> = projected
-            .iter()
-            .copied()
-            .filter(|entry| !kept_ids.contains(&entry.id))
-            .collect();
-
-        if auto_mode && compacted_entries.is_empty() {
-            return Ok(None);
-        }
-
-        let summary = match explicit_summary.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(text) => text.to_owned(),
-            None => synthesize_lossless_compaction_summary(
-                &compacted_entries,
-                &replaces_through_id,
-                focus,
-            ),
         };
 
         let entry = SessionEntry {
@@ -77,8 +44,8 @@ impl DaemonState {
             parent_id: agent.tree().head_id().cloned(),
             ts_ms: self.clock.now_ms(),
             kind: EntryKind::Compaction {
-                summary,
-                replaces_through_id,
+                summary: plan.summary,
+                replaces_through_id: plan.replaces_through_id,
             },
             idempotency_key: None,
         };
@@ -122,373 +89,8 @@ impl DaemonState {
     }
 }
 
-/// Verify a candidate `Compaction` entry against a trial `SessionTree` clone strictly BEFORE
-/// writing to disk (`compaction.rs:86` pre-write verify fix, `PR-02`, `PR-08`).
-pub(super) async fn persist_verified_compaction_entry(
-    fs: &dyn WorkspaceFs,
-    session_path: &str,
-    tree: &SessionTree,
-    entry: &SessionEntry,
-) -> CoreResult<()> {
-    tree.validate_append(entry)?;
-    let mut trial_tree = tree.clone();
-    trial_tree.append(entry.clone())?;
-    let trial_projected = trial_tree.project_context()?;
-    if has_orphaned_tool_result(&trial_projected) {
-        return Err(CoreError::InvalidState(
-            "lossless compaction invariant violated: orphaned ToolResult in projected context"
-                .to_owned(),
-        ));
-    }
-    let line =
-        serde_json::to_string(entry).map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
-    fs.append_line(session_path, &line).await
-}
-
-pub(super) fn has_orphaned_tool_result(entries: &[&SessionEntry]) -> bool {
-    let mut seen_call_ids: HashSet<&str> = HashSet::new();
-    for entry in entries {
-        match &entry.kind {
-            EntryKind::AssistantTurn { parts, .. } => {
-                for part in parts {
-                    if let AssistantPart::ToolCall(call) = part {
-                        seen_call_ids.insert(call.id.as_str());
-                    }
-                }
-            }
-            EntryKind::ToolCall(call) => {
-                seen_call_ids.insert(call.id.as_str());
-            }
-            EntryKind::ToolResult(result) if !seen_call_ids.contains(result.call_id.as_str()) => {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-pub(super) fn is_unsafe_compaction_cut(branch: &[&SessionEntry], replaces_idx: usize) -> bool {
-    let kept_start = replaces_idx + 1;
-    kept_start < branch.len()
-        && (matches!(branch[kept_start].kind, EntryKind::ToolResult(_))
-            || has_orphaned_tool_result(&branch[kept_start..]))
-}
-
-/// Choose a safe lossless compaction cut index `replaces_idx` on `branch` (`#203` MUST #1 & #3).
-///
-/// - Counts entries strictly after `last_compaction_idx` (`new_since_last`). When
-///   `new_since_last <= effective_keep`, returns `None` (clean no-op) so consecutive
-///   compactions never advance `replaces_through_id` past/over the previous compaction node
-///   and wipe `keep_recent` verbatim entries.
-/// - Ensures `branch[replaces_idx + 1..]` NEVER starts with or contains an orphaned
-///   `EntryKind::ToolResult` whose owning `AssistantTurn(ToolCall)` was compacted away:
-///   prefers stepping `replaces_idx` backward while staying strictly after `SessionMeta`
-///   (index `0`) and any prior compaction node (`prev_idx`), or advances forward past the
-///   orphaned `ToolResult` run (stopping strictly before `branch.len() - 1`, or returning
-///   `None` if no safe compaction boundary exists).
-pub(super) fn select_lossless_compaction_replaces_idx(
-    branch: &[&SessionEntry],
-    keep_recent: usize,
-) -> Option<usize> {
-    if branch.is_empty() {
-        return None;
-    }
-
-    let last_compaction_idx = branch
-        .iter()
-        .rposition(|entry| matches!(entry.kind, EntryKind::Compaction { .. }));
-
-    let effective_keep = keep_recent.min(branch.len().saturating_sub(1));
-    let new_since_last = match last_compaction_idx {
-        Some(prev) => branch.len().saturating_sub(1).saturating_sub(prev),
-        None => branch.len().saturating_sub(1),
-    };
-    if new_since_last <= effective_keep {
-        return None;
-    }
-
-    let min_replaces_idx = last_compaction_idx.map_or(1, |prev| prev + 1);
-    let mut replaces_idx = branch
-        .len()
-        .saturating_sub(1)
-        .saturating_sub(effective_keep);
-    debug_assert!(replaces_idx >= min_replaces_idx);
-
-    if is_unsafe_compaction_cut(branch, replaces_idx) {
-        let mut back_idx = replaces_idx;
-        let mut found_back = false;
-        while back_idx > min_replaces_idx {
-            back_idx -= 1;
-            if !is_unsafe_compaction_cut(branch, back_idx) {
-                replaces_idx = back_idx;
-                found_back = true;
-                break;
-            }
-        }
-        if !found_back {
-            let mut fwd_idx = replaces_idx;
-            let last_idx = branch.len().saturating_sub(1);
-            let mut found_fwd = false;
-            while fwd_idx + 1 < last_idx {
-                fwd_idx += 1;
-                if !is_unsafe_compaction_cut(branch, fwd_idx) {
-                    replaces_idx = fwd_idx;
-                    found_fwd = true;
-                    break;
-                }
-            }
-            if !found_fwd {
-                return None;
-            }
-        }
-    }
-
-    if is_unsafe_compaction_cut(branch, replaces_idx) {
-        return None;
-    }
-
-    Some(replaces_idx)
-}
-
 pub(super) fn last_assistant_prompt_tokens(agent: &AgentLoop) -> Option<u64> {
-    let branch = agent.tree().active_branch().ok()?;
-    for entry in branch.iter().rev() {
-        match &entry.kind {
-            EntryKind::Compaction { .. } => return None,
-            EntryKind::AssistantTurn {
-                usage: Some(usage), ..
-            } => return Some(usage.prompt_tokens),
-            _ => {}
-        }
-    }
-    None
-}
-
-pub(super) fn truncate_utf8_chars(text: &str, max_bytes: usize) -> String {
-    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.len() <= max_bytes {
-        return compact;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !compact.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &compact[..end])
-}
-
-pub(super) fn synthesize_lossless_compaction_summary(
-    entries: &[&SessionEntry],
-    replaces_through_id: &EntryId,
-    focus: Option<&str>,
-) -> String {
-    let mut out = format!(
-        "Lossless compaction of {} earlier entry(s) through {replaces_through_id}.",
-        entries.len()
-    );
-    if let Some(focus_text) = focus.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!(
-            "\nFocus: {}",
-            truncate_utf8_chars(focus_text, MAX_FOCUS_BYTES)
-        ));
-    }
-
-    let mut lines = Vec::new();
-    for entry in entries {
-        let item = match &entry.kind {
-            EntryKind::SessionMeta(meta) => Some(format!(
-                "- [meta] workspace={} model={}",
-                meta.workspace_path, meta.model.model
-            )),
-            EntryKind::Compaction { summary, .. } => Some(format!(
-                "- [prior-compaction] {}",
-                truncate_utf8_chars(summary, MAX_PRIOR_COMPACTION_PREVIEW_BYTES)
-            )),
-            EntryKind::UserMessage { text, .. } => {
-                Some(format!("- [user] {}", truncate_utf8_chars(text, 240)))
-            }
-            EntryKind::AssistantTurn { parts, .. } => {
-                let mut text_buf = String::new();
-                let mut tools = Vec::new();
-                for part in parts {
-                    match part {
-                        AssistantPart::Text { text, .. } => {
-                            if !text_buf.is_empty() {
-                                text_buf.push(' ');
-                            }
-                            text_buf.push_str(text);
-                        }
-                        AssistantPart::ToolCall(call) => {
-                            tools.push(format_tool_call_preview(call));
-                        }
-                        AssistantPart::ExecutableCode { language, code, .. } => {
-                            let rendered =
-                                epsilon_proto::render_executable_code_display(language, code);
-                            if !text_buf.is_empty() {
-                                text_buf.push(' ');
-                            }
-                            text_buf.push_str(&rendered);
-                        }
-                        AssistantPart::CodeExecutionResult {
-                            outcome, output, ..
-                        } => {
-                            let rendered = epsilon_proto::render_code_execution_result_display(
-                                outcome,
-                                output.as_deref(),
-                            );
-                            if !text_buf.is_empty() {
-                                text_buf.push(' ');
-                            }
-                            text_buf.push_str(&rendered);
-                        }
-                        AssistantPart::Thought { .. } => {}
-                    }
-                }
-                let excerpt = if !text_buf.trim().is_empty() {
-                    truncate_utf8_chars(&text_buf, 240)
-                } else if !tools.is_empty() {
-                    truncate_utf8_chars(
-                        &format!("invoked tools: {}", tools.join(", ")),
-                        MAX_TOOL_SUMMARY_BYTES,
-                    )
-                } else {
-                    "assistant turn".to_owned()
-                };
-                Some(format!("- [assistant] {excerpt}"))
-            }
-            EntryKind::ToolCall(call) => {
-                Some(format!("- [tool-call] {:?} ({})", call.tool, call.id))
-            }
-            EntryKind::ToolResult(res) => Some(format!(
-                "- [tool-result] {:?} error={} {}",
-                res.tool,
-                res.is_error,
-                truncate_utf8_chars(&res.output, 160)
-            )),
-            EntryKind::SystemNotice {
-                kind, source, body, ..
-            } => Some(format!(
-                "- [notice:{kind:?}] {source}: {}",
-                truncate_utf8_chars(body, 200)
-            )),
-            EntryKind::BranchSummary { summary, .. } => Some(format!(
-                "- [branch-summary] {}",
-                truncate_utf8_chars(summary, 240)
-            )),
-            EntryKind::ModelChange { model } => Some(format!("- [model-change] {}", model.model)),
-            EntryKind::Cancelled { reason } => Some(format!(
-                "- [cancelled] {}",
-                truncate_utf8_chars(reason.as_deref().unwrap_or("cancelled"), 200)
-            )),
-            EntryKind::CardRef {
-                scope_id,
-                card_id,
-                title,
-                ..
-            } => Some(format!(
-                "- [artifact] {} (epsilon://artifact/{card_id}?scope={scope_id})",
-                truncate_utf8_chars(title.as_deref().unwrap_or(card_id.as_str()), 160)
-            )),
-        };
-        if let Some(line) = item {
-            lines.push(line);
-        }
-    }
-
-    if !lines.is_empty() {
-        out.push_str("\nSummary:\n");
-        let all_lines_bytes: usize = lines
-            .iter()
-            .map(|l| l.len() + 1)
-            .sum::<usize>()
-            .saturating_sub(1);
-        if out.len().saturating_add(all_lines_bytes) <= MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES {
-            for line in &lines {
-                out.push_str(line);
-                out.push('\n');
-            }
-        } else {
-            let remaining_budget = MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES.saturating_sub(out.len());
-            let max_marker_len = format!(
-                "- [omitted {} earlier compacted entries; full raw history preserved in JSONL]\n",
-                lines.len()
-            )
-            .len();
-            let content_budget = remaining_budget.saturating_sub(max_marker_len);
-            let head_budget = content_budget / 4;
-
-            let mut head_count = 0usize;
-            let mut head_used = 0usize;
-            for line in &lines {
-                let cost = line.len() + 1;
-                if head_used.saturating_add(cost) > head_budget {
-                    break;
-                }
-                head_used += cost;
-                head_count += 1;
-            }
-
-            let tail_budget = content_budget.saturating_sub(head_used);
-            let mut tail_rev: Vec<String> = Vec::new();
-            let mut tail_used = 0usize;
-            for line in lines[head_count..].iter().rev() {
-                let cost = line.len() + 1;
-                if tail_used.saturating_add(cost) > tail_budget {
-                    break;
-                }
-                tail_used += cost;
-                tail_rev.push(line.clone());
-            }
-            // Guarantee that the very newest entry right before `replaces_through_id` is never
-            // completely dropped even if it is unusually long.
-            if tail_rev.is_empty()
-                && head_count < lines.len()
-                && tail_budget > 4
-                && let Some(newest) = lines.last()
-            {
-                tail_rev.push(truncate_utf8_chars(newest, tail_budget.saturating_sub(4)));
-            }
-            tail_rev.reverse();
-
-            for line in &lines[..head_count] {
-                out.push_str(line);
-                out.push('\n');
-            }
-            let omitted = lines.len().saturating_sub(head_count + tail_rev.len());
-            if omitted > 0 {
-                let marker = format!(
-                    "- [omitted {omitted} earlier compacted entries; full raw history preserved in JSONL]"
-                );
-                if out.len().saturating_add(marker.len()) <= MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES {
-                    out.push_str(&marker);
-                    out.push('\n');
-                }
-            }
-            for line in &tail_rev {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-    }
-
-    let trimmed = out.trim_end().to_owned();
-    debug_assert!(trimmed.len() <= MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES);
-    trimmed
-}
-
-fn format_tool_call_preview(call: &ToolCall) -> String {
-    if call.tool == CoreTool::Bash
-        && let Some(cmd) = call
-            .arguments
-            .get("command")
-            .and_then(serde_json::Value::as_str)
-    {
-        let preview = truncate_utf8_chars(cmd, MAX_BASH_PREVIEW_BYTES);
-        if !preview.is_empty() {
-            return format!("Bash(`{preview}`)");
-        }
-    }
-    format!("{:?}", call.tool)
+    epsilon_core::last_assistant_prompt_tokens(agent.tree())
 }
 
 #[cfg(test)]

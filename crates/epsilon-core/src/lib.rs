@@ -9,6 +9,7 @@ pub mod board_events;
 pub mod bubble;
 pub mod bus;
 pub mod circuit_breaker;
+pub mod compaction;
 pub mod compute;
 pub mod contrast;
 pub mod credential_pool;
@@ -41,7 +42,7 @@ pub use agent_loop::{
     AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, CancelFuture,
     DEFAULT_BASH_TAIL_MAX_BYTES, DEFAULT_COMMAND_SUMMARY_MAX_CHARS, DEFAULT_MAX_TURN_ITERATIONS,
     DEFAULT_VIEW_IMAGE_MAX_BYTES, ENV_EPSILON_NODE, JsonlLoadReport, QueuedSystemNotice,
-    TokenBudgetHook, TurnRunSummary, detect_image_mime, enforce_active_writer_lease,
+    SteerFuture, TokenBudgetHook, TurnRunSummary, detect_image_mime, enforce_active_writer_lease,
     parse_jsonl_bytes_with_tail_quarantine, parse_jsonl_with_tail_quarantine,
     repair_unmatched_tool_calls, truncate_command_summary, truncate_head_tail_utf8,
     truncate_tail_utf8,
@@ -80,6 +81,14 @@ pub use circuit_breaker::{
     BreakerState, DEFAULT_BREAKER_COOLDOWN_MS, DEFAULT_BREAKER_FAILURE_THRESHOLD,
     ParkedProbeCandidate, ProviderBreakerConfig, ProviderBreakerEntry, ProviderBreakerKey,
     ProviderCircuitBreaker, is_breaker_trip_eligible,
+};
+pub use compaction::{
+    DEFAULT_AUTO_COMPACT_KEEP_RECENT, LosslessCompactionPlan, MAX_BASH_PREVIEW_BYTES,
+    MAX_FOCUS_BYTES, MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES, MAX_PRIOR_COMPACTION_PREVIEW_BYTES,
+    MAX_TOOL_SUMMARY_BYTES, excerpt_with_focus, has_orphaned_tool_result, is_unsafe_compaction_cut,
+    last_assistant_prompt_tokens, persist_verified_compaction_entry, plan_lossless_compaction,
+    select_lossless_compaction_replaces_idx, synthesize_lossless_compaction_summary,
+    truncate_utf8_chars,
 };
 pub use compute::{
     BudgetedComputeManager, BudgetedSandboxManager, ComputeProvider, SandboxDestroyOutcome,

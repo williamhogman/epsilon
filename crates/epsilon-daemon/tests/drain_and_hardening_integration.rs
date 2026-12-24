@@ -41,7 +41,8 @@ use epsilon_proto::LivenessTier;
 use epsilon_proto::{
     AgentDisposition, BlockReason, CardLifecycleState, CoreTool, DrainInterruptPhase, DrainPhase,
     DrainPolicy, EntryId, EntryKind, MemberState, PeerId, PromptMode, ScopeId, SessionEntry,
-    SessionId, SwarmId, TaskId, TaskInfo, TaskState, TokenUsage, ToolCall, WorkspaceMode,
+    SessionId, SwarmId, SystemNoticeKind, TaskId, TaskInfo, TaskState, TokenUsage, ToolCall,
+    WorkspaceMode,
 };
 use futures::stream;
 use serde_json::{Value, json};
@@ -2795,5 +2796,678 @@ async fn reg_mf4_recursive_kill_force_false_rejects_concurrently_loaded_unloaded
     }
 
     drop(client);
+    running2.shutdown().await.expect("shutdown #2");
+}
+
+/// QUEUE-06 regression: graceful drain + restart with two pending follow-ups `F1` and `F2`
+/// MUST dispatch them as two separate turns (`F1 -> reply1 -> F2 -> reply2`), matching an
+/// uninterrupted run rather than appending both before running only the last head.
+#[tokio::test]
+async fn regression_queue06_graceful_restart_dispatches_queued_followups_individually() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    // Boot #1: start a gated turn, queue F1 and F2 as follow-ups, begin graceful drain,
+    // release the active turn so it finishes cleanly while F1 & F2 stay queued for revive.
+    let model1 = Arc::new(GatedModelClient::new(Some("seed-turn")));
+    model1.push_script("seed-turn", Ok(ok_text_events("reply-seed")));
+    let cfg1 = DaemonConfig::for_home_dir(home.path()).with_model(model1.clone());
+    let running1 = DaemonServer::bind(cfg1).await.expect("bind #1").spawn();
+    let client1 = RpcClient::connect_unix(running1.socket_path())
+        .await
+        .expect("connect #1");
+
+    let sid = client1
+        .call(
+            "session.create",
+            json!({ "workspace_path": repo.path().to_string_lossy(), "title": "queue06" }),
+        )
+        .await
+        .expect("session.create")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let entered = model1.entered_notify.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "seed-turn", "wait": false }),
+        )
+        .await
+        .expect("submit seed-turn");
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("seed-turn entered streaming");
+
+    // Enqueue two separate follow-ups F1 and F2 while seed-turn is active.
+    client1
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": sid,
+                "text": "followup-one",
+                "mode": "follow_up",
+                "wait": false,
+            }),
+        )
+        .await
+        .expect("queue F1");
+    client1
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": sid,
+                "text": "followup-two",
+                "mode": "follow_up",
+                "wait": false,
+            }),
+        )
+        .await
+        .expect("queue F2");
+
+    // Start strict_wait drain concurrently, wait until daemon reports draining, then release seed-turn.
+    let sock1 = running1.socket_path().to_path_buf();
+    let drain_task = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&sock1).await.expect("drain client");
+        c.call(
+            "daemon.drain",
+            json!({ "policy": "strict_wait", "timeout_ms": 5_000 }),
+        )
+        .await
+        .expect("daemon.drain")
+    });
+    wait_for_condition(Duration::from_secs(5), || {
+        let c = &client1;
+        async move {
+            c.call("daemon.info", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["draining"].as_bool())
+                == Some(true)
+        }
+    })
+    .await;
+
+    model1.release_notify.notify_waiters();
+    let drain_resp = drain_task.await.expect("join drain");
+    assert_eq!(drain_resp["drained"], json!(true));
+    assert_eq!(
+        model1.requests().len(),
+        1,
+        "boot #1 must only execute seed-turn before draining"
+    );
+
+    drop(client1);
+    running1.shutdown().await.expect("shutdown #1");
+
+    // Boot #2: revive pending follow-ups F1 and F2 with distinct scripted replies.
+    let model2 = Arc::new(GatedModelClient::new(None));
+    model2.push_script("followup-one", Ok(ok_text_events("reply-one")));
+    model2.push_script("followup-two", Ok(ok_text_events("reply-two")));
+    let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2.clone());
+    let running2 = DaemonServer::bind(cfg2).await.expect("bind #2").spawn();
+    let client2 = RpcClient::connect_unix(running2.socket_path())
+        .await
+        .expect("connect #2");
+
+    // Wait for revive to settle completely.
+    wait_for_condition(Duration::from_secs(5), || {
+        let m = model2.clone();
+        let c = &client2;
+        async move {
+            !m.requests().is_empty()
+                && c.call("daemon.info", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v["active_turns"].as_u64())
+                    == Some(0)
+        }
+    })
+    .await;
+
+    let reqs2 = model2.requests();
+    assert_eq!(
+        reqs2.len(),
+        2,
+        "QUEUE-06: revive must dispatch F1 and F2 as two separate model turns, got {} request(s)",
+        reqs2.len()
+    );
+    let req0_text = GatedModelClient::request_text(&reqs2[0]);
+    let req1_text = GatedModelClient::request_text(&reqs2[1]);
+    assert!(
+        req0_text.contains("followup-one") && !req0_text.contains("followup-two"),
+        "QUEUE-06: turn 1 must contain F1 without F2, got:\n{req0_text}"
+    );
+    assert!(
+        req1_text.contains("followup-one")
+            && req1_text.contains("reply-one")
+            && req1_text.contains("followup-two"),
+        "QUEUE-06: turn 2 must contain F1, reply-one, and F2, got:\n{req1_text}"
+    );
+
+    // Inspect persisted JSONL order: seed -> reply-seed -> F1 -> reply-one -> F2 -> reply-two.
+    let project_key = epsilon_daemon::project_key_for_workspace(&repo.path().to_string_lossy());
+    let jsonl_path = home
+        .path()
+        .join("sessions")
+        .join(&project_key)
+        .join(format!("{sid}.jsonl"));
+    let entries = read_session_jsonl(&jsonl_path);
+    let sequence: Vec<String> = entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntryKind::UserMessage { text, .. } => Some(format!("U:{text}")),
+            EntryKind::AssistantTurn { parts, .. } => {
+                let text = parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        epsilon_proto::AssistantPart::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>();
+                Some(format!("A:{text}"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sequence,
+        vec![
+            "U:seed-turn",
+            "A:reply-seed",
+            "U:followup-one",
+            "A:reply-one",
+            "U:followup-two",
+            "A:reply-two",
+        ],
+        "QUEUE-06: JSONL must record strict alternating F1 -> reply1 -> F2 -> reply2"
+    );
+
+    drop(client2);
+    running2.shutdown().await.expect("shutdown #2");
+}
+
+fn summarize_session_entries(entries: &[SessionEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntryKind::UserMessage { text, .. } => Some(format!("U:{text}")),
+            EntryKind::SystemNotice { body, .. } => Some(format!("N:{body}")),
+            EntryKind::Compaction { summary, .. } => Some(format!("C:{summary}")),
+            EntryKind::AssistantTurn { parts, .. } => {
+                let text = parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        epsilon_proto::AssistantPart::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>();
+                Some(format!("A:{text}"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// QUEUE-06 regression (Scenario A): reviving `[Prompt(F1), Compact, Notice(N)]` MUST NOT
+/// pre-commit `Notice(N)` before `F1` and `Compact` run (which would advance `head_id` and
+/// invalidate `RunExistingHead` CAS guards, silently dropping turns). All items execute in
+/// exact FIFO order: `F1 -> reply1 -> Compact -> Notice(N) -> replyN`.
+#[tokio::test]
+async fn regression_queue06_revive_prompt_compact_notice_preserves_all_turns_in_order() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model1 = Arc::new(GatedModelClient::new(None));
+    model1.push_script("seed-one", Ok(ok_text_events("reply-seed-one")));
+    model1.push_script("seed-two", Ok(ok_text_events("reply-seed-two")));
+    let cfg1 = DaemonConfig::for_home_dir(home.path()).with_model(model1.clone());
+    let running1 = DaemonServer::bind(cfg1).await.expect("bind #1").spawn();
+    let client1 = RpcClient::connect_unix(running1.socket_path())
+        .await
+        .expect("connect #1");
+
+    let sid = client1
+        .call(
+            "session.create",
+            json!({ "workspace_path": repo.path().to_string_lossy(), "title": "queue06-a" }),
+        )
+        .await
+        .expect("session.create")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "seed-one", "wait": true }),
+        )
+        .await
+        .expect("seed-one");
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "seed-two", "wait": true }),
+        )
+        .await
+        .expect("seed-two");
+
+    drop(client1);
+    running1.shutdown().await.expect("shutdown #1");
+
+    let manifest = DrainReviveManifest {
+        version: 2,
+        created_at_ms: 100,
+        entries: vec![DrainReviveEntry {
+            session_id: SessionId::from(sid.as_str()),
+            swarm_id: None,
+            member: None,
+            member_state: None,
+            scope_id: None,
+            mesh_replicated: false,
+            queued_prompts: vec![],
+            pending_work: vec![
+                DrainReviveWork::Prompt {
+                    revive_op_id: "revive:q6a:prompt:0".to_owned(),
+                    text: "followup-one".to_owned(),
+                    mode: PromptMode::FollowUp,
+                    expected_epoch: None,
+                },
+                DrainReviveWork::Compact {
+                    revive_op_id: "revive:q6a:compact:1".to_owned(),
+                    summary: Some("compact summary after f1".to_owned()),
+                    keep_recent: Some(1),
+                    focus: None,
+                },
+                DrainReviveWork::Notice {
+                    revive_op_id: "revive:q6a:notice:2".to_owned(),
+                    notice_kind: SystemNoticeKind::ScheduleTriggered,
+                    source: "schedule:q6a".to_owned(),
+                    body: "notice-after-compact".to_owned(),
+                    metadata: BTreeMap::new(),
+                },
+            ],
+        }],
+    };
+    std::fs::write(
+        home.path().join(DRAIN_REVIVE_FILENAME),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .expect("write drain_revive.json");
+
+    let model2 = Arc::new(GatedModelClient::new(None));
+    model2.push_script("followup-one", Ok(ok_text_events("reply-one")));
+    model2.push_script("notice-after-compact", Ok(ok_text_events("reply-notice")));
+    let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2.clone());
+    let running2 = DaemonServer::bind(cfg2).await.expect("bind #2").spawn();
+    let client2 = RpcClient::connect_unix(running2.socket_path())
+        .await
+        .expect("connect #2");
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let m = model2.clone();
+        let c = &client2;
+        async move {
+            m.requests().len() >= 2
+                && c.call("daemon.info", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v["active_turns"].as_u64())
+                    == Some(0)
+        }
+    })
+    .await;
+
+    let reqs2 = model2.requests();
+    assert_eq!(
+        reqs2.len(),
+        2,
+        "QUEUE-06 Scenario A: revive must run both F1 and Notice(N) as separate turns, got {}",
+        reqs2.len()
+    );
+    let req0 = GatedModelClient::request_text(&reqs2[0]);
+    let req1 = GatedModelClient::request_text(&reqs2[1]);
+    assert!(
+        req0.contains("followup-one") && !req0.contains("notice-after-compact"),
+        "turn 1 must contain F1 without deferred Notice(N), got:\n{req0}"
+    );
+    assert!(
+        req1.contains("compact summary after f1") && req1.contains("notice-after-compact"),
+        "turn 2 must observe Compact summary and Notice(N), got:\n{req1}"
+    );
+
+    let project_key = epsilon_daemon::project_key_for_workspace(&repo.path().to_string_lossy());
+    let jsonl_path = home
+        .path()
+        .join("sessions")
+        .join(&project_key)
+        .join(format!("{sid}.jsonl"));
+    let sequence = summarize_session_entries(&read_session_jsonl(&jsonl_path));
+    assert_eq!(
+        sequence,
+        vec![
+            "U:seed-one",
+            "A:reply-seed-one",
+            "U:seed-two",
+            "A:reply-seed-two",
+            "U:followup-one",
+            "A:reply-one",
+            "C:compact summary after f1",
+            "N:notice-after-compact",
+            "A:reply-notice",
+        ],
+        "QUEUE-06 Scenario A: JSONL must preserve strict FIFO F1 -> reply1 -> Compact -> Notice -> replyN"
+    );
+
+    drop(client2);
+    running2.shutdown().await.expect("shutdown #2");
+}
+
+/// QUEUE-06 regression (Scenario B): reviving `[Prompt(F1), Prompt(F2), Notice(N)]` MUST
+/// dispatch three separate model turns in strict order (`F1 -> reply1 -> F2 -> reply2 -> N -> replyN`),
+/// never pre-committing `N` on top of `F1` and merging turns.
+#[tokio::test]
+async fn regression_queue06_revive_followups_and_notice_dispatches_three_separate_turns() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model1 = Arc::new(GatedModelClient::new(None));
+    model1.push_script("seed-turn", Ok(ok_text_events("reply-seed")));
+    let cfg1 = DaemonConfig::for_home_dir(home.path()).with_model(model1.clone());
+    let running1 = DaemonServer::bind(cfg1).await.expect("bind #1").spawn();
+    let client1 = RpcClient::connect_unix(running1.socket_path())
+        .await
+        .expect("connect #1");
+
+    let sid = client1
+        .call(
+            "session.create",
+            json!({ "workspace_path": repo.path().to_string_lossy(), "title": "queue06-b" }),
+        )
+        .await
+        .expect("session.create")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "seed-turn", "wait": true }),
+        )
+        .await
+        .expect("seed-turn");
+
+    drop(client1);
+    running1.shutdown().await.expect("shutdown #1");
+
+    let manifest = DrainReviveManifest {
+        version: 2,
+        created_at_ms: 100,
+        entries: vec![DrainReviveEntry {
+            session_id: SessionId::from(sid.as_str()),
+            swarm_id: None,
+            member: None,
+            member_state: None,
+            scope_id: None,
+            mesh_replicated: false,
+            queued_prompts: vec![],
+            pending_work: vec![
+                DrainReviveWork::Prompt {
+                    revive_op_id: "revive:q6b:prompt:0".to_owned(),
+                    text: "followup-one".to_owned(),
+                    mode: PromptMode::FollowUp,
+                    expected_epoch: None,
+                },
+                DrainReviveWork::Prompt {
+                    revive_op_id: "revive:q6b:prompt:1".to_owned(),
+                    text: "followup-two".to_owned(),
+                    mode: PromptMode::FollowUp,
+                    expected_epoch: None,
+                },
+                DrainReviveWork::Notice {
+                    revive_op_id: "revive:q6b:notice:2".to_owned(),
+                    notice_kind: SystemNoticeKind::ScheduleTriggered,
+                    source: "schedule:q6b".to_owned(),
+                    body: "notice-three".to_owned(),
+                    metadata: BTreeMap::new(),
+                },
+            ],
+        }],
+    };
+    std::fs::write(
+        home.path().join(DRAIN_REVIVE_FILENAME),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .expect("write drain_revive.json");
+
+    let model2 = Arc::new(GatedModelClient::new(None));
+    model2.push_script("followup-one", Ok(ok_text_events("reply-one")));
+    model2.push_script("followup-two", Ok(ok_text_events("reply-two")));
+    model2.push_script("notice-three", Ok(ok_text_events("reply-notice")));
+    let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2.clone());
+    let running2 = DaemonServer::bind(cfg2).await.expect("bind #2").spawn();
+    let client2 = RpcClient::connect_unix(running2.socket_path())
+        .await
+        .expect("connect #2");
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let m = model2.clone();
+        let c = &client2;
+        async move {
+            m.requests().len() >= 3
+                && c.call("daemon.info", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v["active_turns"].as_u64())
+                    == Some(0)
+        }
+    })
+    .await;
+
+    let reqs2 = model2.requests();
+    assert_eq!(
+        reqs2.len(),
+        3,
+        "QUEUE-06 Scenario B: revive must dispatch 3 distinct turns, got {}",
+        reqs2.len()
+    );
+    let req0 = GatedModelClient::request_text(&reqs2[0]);
+    let req1 = GatedModelClient::request_text(&reqs2[1]);
+    let req2 = GatedModelClient::request_text(&reqs2[2]);
+    assert!(
+        req0.contains("followup-one")
+            && !req0.contains("followup-two")
+            && !req0.contains("notice-three"),
+        "turn 1 must contain only F1, got:\n{req0}"
+    );
+    assert!(
+        req1.contains("followup-one")
+            && req1.contains("reply-one")
+            && req1.contains("followup-two")
+            && !req1.contains("notice-three"),
+        "turn 2 must contain F1 -> reply1 -> F2 without Notice(N), got:\n{req1}"
+    );
+    assert!(
+        req2.contains("followup-two")
+            && req2.contains("reply-two")
+            && req2.contains("notice-three"),
+        "turn 3 must contain F2 -> reply2 -> Notice(N), got:\n{req2}"
+    );
+
+    let project_key = epsilon_daemon::project_key_for_workspace(&repo.path().to_string_lossy());
+    let jsonl_path = home
+        .path()
+        .join("sessions")
+        .join(&project_key)
+        .join(format!("{sid}.jsonl"));
+    let sequence = summarize_session_entries(&read_session_jsonl(&jsonl_path));
+    assert_eq!(
+        sequence,
+        vec![
+            "U:seed-turn",
+            "A:reply-seed",
+            "U:followup-one",
+            "A:reply-one",
+            "U:followup-two",
+            "A:reply-two",
+            "N:notice-three",
+            "A:reply-notice",
+        ],
+        "QUEUE-06 Scenario B: JSONL must record 3 separate turns in strict order"
+    );
+
+    drop(client2);
+    running2.shutdown().await.expect("shutdown #2");
+}
+
+/// QUEUE-06 regression (Scenario C): reviving `[Compact, Prompt(F1)]` MUST defer `Prompt(F1)`
+/// behind `Compact` rather than pre-committing `F1` before `Compact` advances `head_id` and
+/// invalidates `RunExistingHead(f1_id)` CAS.
+#[tokio::test]
+async fn regression_queue06_revive_compact_before_prompt_does_not_drop_prompt() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model1 = Arc::new(GatedModelClient::new(None));
+    model1.push_script("seed-one", Ok(ok_text_events("reply-seed-one")));
+    model1.push_script("seed-two", Ok(ok_text_events("reply-seed-two")));
+    let cfg1 = DaemonConfig::for_home_dir(home.path()).with_model(model1.clone());
+    let running1 = DaemonServer::bind(cfg1).await.expect("bind #1").spawn();
+    let client1 = RpcClient::connect_unix(running1.socket_path())
+        .await
+        .expect("connect #1");
+
+    let sid = client1
+        .call(
+            "session.create",
+            json!({ "workspace_path": repo.path().to_string_lossy(), "title": "queue06-c" }),
+        )
+        .await
+        .expect("session.create")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "seed-one", "wait": true }),
+        )
+        .await
+        .expect("seed-one");
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "seed-two", "wait": true }),
+        )
+        .await
+        .expect("seed-two");
+
+    drop(client1);
+    running1.shutdown().await.expect("shutdown #1");
+
+    let manifest = DrainReviveManifest {
+        version: 2,
+        created_at_ms: 100,
+        entries: vec![DrainReviveEntry {
+            session_id: SessionId::from(sid.as_str()),
+            swarm_id: None,
+            member: None,
+            member_state: None,
+            scope_id: None,
+            mesh_replicated: false,
+            queued_prompts: vec![],
+            pending_work: vec![
+                DrainReviveWork::Compact {
+                    revive_op_id: "revive:q6c:compact:0".to_owned(),
+                    summary: Some("compact before prompt".to_owned()),
+                    keep_recent: Some(1),
+                    focus: None,
+                },
+                DrainReviveWork::Prompt {
+                    revive_op_id: "revive:q6c:prompt:1".to_owned(),
+                    text: "followup-after-compact".to_owned(),
+                    mode: PromptMode::FollowUp,
+                    expected_epoch: None,
+                },
+            ],
+        }],
+    };
+    std::fs::write(
+        home.path().join(DRAIN_REVIVE_FILENAME),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .expect("write drain_revive.json");
+
+    let model2 = Arc::new(GatedModelClient::new(None));
+    model2.push_script(
+        "followup-after-compact",
+        Ok(ok_text_events("reply-after-compact")),
+    );
+    let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2.clone());
+    let running2 = DaemonServer::bind(cfg2).await.expect("bind #2").spawn();
+    let client2 = RpcClient::connect_unix(running2.socket_path())
+        .await
+        .expect("connect #2");
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let m = model2.clone();
+        let c = &client2;
+        async move {
+            !m.requests().is_empty()
+                && c.call("daemon.info", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v["active_turns"].as_u64())
+                    == Some(0)
+        }
+    })
+    .await;
+
+    let reqs2 = model2.requests();
+    assert_eq!(
+        reqs2.len(),
+        1,
+        "QUEUE-06 Scenario C: F1 after Compact must execute as 1 model turn, got {}",
+        reqs2.len()
+    );
+    let req0 = GatedModelClient::request_text(&reqs2[0]);
+    assert!(
+        req0.contains("compact before prompt") && req0.contains("followup-after-compact"),
+        "turn 1 must observe prior Compact summary and execute F1, got:\n{req0}"
+    );
+
+    let project_key = epsilon_daemon::project_key_for_workspace(&repo.path().to_string_lossy());
+    let jsonl_path = home
+        .path()
+        .join("sessions")
+        .join(&project_key)
+        .join(format!("{sid}.jsonl"));
+    let sequence = summarize_session_entries(&read_session_jsonl(&jsonl_path));
+    assert_eq!(
+        sequence,
+        vec![
+            "U:seed-one",
+            "A:reply-seed-one",
+            "U:seed-two",
+            "A:reply-seed-two",
+            "C:compact before prompt",
+            "U:followup-after-compact",
+            "A:reply-after-compact",
+        ],
+        "QUEUE-06 Scenario C: JSONL must record Compact followed by F1 -> reply1"
+    );
+
+    drop(client2);
     running2.shutdown().await.expect("shutdown #2");
 }

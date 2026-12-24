@@ -4637,3 +4637,937 @@ async fn external_task_cancellation_wakes_before_barrier_while_self_stop_and_rek
     drop(client);
     daemon.shutdown().await.expect("shutdown");
 }
+enum Queue01TurnScript {
+    /// Emit `prefix`, signal `entered`, wait on `release`, then emit `suffix` and `Done`.
+    MidStreamGated {
+        prefix: String,
+        suffix: String,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    },
+    /// Signal `entered`, wait on `release` before emitting any text, then emit `reply` and `Done`.
+    PreTextGated {
+        reply: String,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    },
+    /// Signal `entered`, wait on `release`, then fail `stream_turn` with `err`.
+    GatedError {
+        err: String,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    },
+    /// Immediately emit a single text reply.
+    ImmediateText(String),
+}
+
+struct Queue01ModelClient {
+    scripts: Mutex<Vec<(String, VecDeque<Queue01TurnScript>)>>,
+}
+
+impl Queue01ModelClient {
+    fn new(scripts: Vec<(&str, Queue01TurnScript)>) -> Self {
+        let mut grouped: Vec<(String, VecDeque<Queue01TurnScript>)> = Vec::new();
+        for (needle, script) in scripts {
+            if let Some((_, q)) = grouped.iter_mut().find(|(k, _)| k == needle) {
+                q.push_back(script);
+            } else {
+                let mut q = VecDeque::new();
+                q.push_back(script);
+                grouped.push((needle.to_owned(), q));
+            }
+        }
+        Self {
+            scripts: Mutex::new(grouped),
+        }
+    }
+
+    fn last_user_text(req: &ModelRequest) -> String {
+        for msg in req.contents.iter().rev() {
+            if msg.role == epsilon_core::ModelMessageRole::User {
+                let mut out = String::new();
+                for part in &msg.parts {
+                    if let epsilon_core::ModelPart::Text { text, .. } = part {
+                        out.push_str(text);
+                        out.push('\n');
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+        String::new()
+    }
+}
+
+#[async_trait]
+impl ModelClient for Queue01ModelClient {
+    async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+        let latest = Self::last_user_text(&req);
+        let script = {
+            let mut guard = self.scripts.lock().unwrap_or_else(|p| p.into_inner());
+            let mut found = None;
+            for (needle, q) in guard.iter_mut() {
+                if latest.contains(needle.as_str())
+                    && let Some(item) = q.pop_front()
+                {
+                    found = Some(item);
+                    break;
+                }
+            }
+            found.unwrap_or_else(|| Queue01TurnScript::ImmediateText("fallback-ok".to_owned()))
+        };
+
+        match script {
+            Queue01TurnScript::MidStreamGated {
+                prefix,
+                suffix,
+                entered,
+                release,
+            } => {
+                let s = stream::unfold(
+                    (0u8, prefix, suffix, entered, release),
+                    |(step, prefix, suffix, entered, release)| async move {
+                        match step {
+                            0 => Some((
+                                Ok(ModelStreamEvent::TextDelta {
+                                    text: prefix,
+                                    thought_signature: None,
+                                }),
+                                (1, String::new(), suffix, entered, release),
+                            )),
+                            1 => {
+                                entered.notify_one();
+                                release.notified().await;
+                                Some((
+                                    Ok(ModelStreamEvent::TextDelta {
+                                        text: suffix,
+                                        thought_signature: None,
+                                    }),
+                                    (2, String::new(), String::new(), entered, release),
+                                ))
+                            }
+                            2 => Some((
+                                Ok(ModelStreamEvent::Done {
+                                    usage: Some(TokenUsage {
+                                        prompt_tokens: 10,
+                                        cached_tokens: 0,
+                                        thought_tokens: 0,
+                                        output_tokens: 5,
+                                        total_tokens: 15,
+                                    }),
+                                    finish_reason: Some("STOP".to_owned()),
+                                }),
+                                (3, String::new(), String::new(), entered, release),
+                            )),
+                            _ => None,
+                        }
+                    },
+                );
+                Ok(Box::pin(s))
+            }
+            Queue01TurnScript::PreTextGated {
+                reply,
+                entered,
+                release,
+            } => {
+                let s = stream::unfold(
+                    (0u8, reply, entered, release),
+                    |(step, reply, entered, release)| async move {
+                        match step {
+                            0 => {
+                                entered.notify_one();
+                                release.notified().await;
+                                Some((
+                                    Ok(ModelStreamEvent::TextDelta {
+                                        text: reply,
+                                        thought_signature: None,
+                                    }),
+                                    (1, String::new(), entered, release),
+                                ))
+                            }
+                            1 => Some((
+                                Ok(ModelStreamEvent::Done {
+                                    usage: Some(TokenUsage {
+                                        prompt_tokens: 10,
+                                        cached_tokens: 0,
+                                        thought_tokens: 0,
+                                        output_tokens: 5,
+                                        total_tokens: 15,
+                                    }),
+                                    finish_reason: Some("STOP".to_owned()),
+                                }),
+                                (2, String::new(), entered, release),
+                            )),
+                            _ => None,
+                        }
+                    },
+                );
+                Ok(Box::pin(s))
+            }
+            Queue01TurnScript::GatedError {
+                err,
+                entered,
+                release,
+            } => {
+                entered.notify_one();
+                release.notified().await;
+                Err(CoreError::Model(err))
+            }
+            Queue01TurnScript::ImmediateText(reply) => {
+                Ok(Box::pin(stream::iter(text_turn(&reply))))
+            }
+        }
+    }
+}
+
+/// QUEUE-01 regression:
+/// 1. Concurrent `user_agent.prompt(wait=true)` calls A and B MUST each receive their own reply
+///    (`"ANSWER_A"` and `"ANSWER_B"`), never cross-clobbered by reading the shared tree head.
+/// 2. Persisted JSONL contains both prompts and both replies in order.
+/// 3. A third `user_agent.prompt(wait=true)` C cancelled before emitting any output MUST return
+///    `summary.cancelled == true` AND `reply == ""` (never the previous prompt's `"ANSWER_B"`).
+#[tokio::test]
+async fn regression_queue01_user_agent_prompt_reply_isolation_and_cancelled_empty_reply() {
+    use epsilon_proto::AssistantPart;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+
+    let entered_a = Arc::new(Notify::new());
+    let release_a = Arc::new(Notify::new());
+    let entered_c = Arc::new(Notify::new());
+    let release_c = Arc::new(Notify::new());
+
+    let model = Arc::new(Queue01ModelClient::new(vec![
+        (
+            "PROMPT_A",
+            Queue01TurnScript::MidStreamGated {
+                prefix: "ANSWER_".to_owned(),
+                suffix: "A".to_owned(),
+                entered: entered_a.clone(),
+                release: release_a.clone(),
+            },
+        ),
+        (
+            "PROMPT_B",
+            Queue01TurnScript::ImmediateText("ANSWER_B".to_owned()),
+        ),
+        (
+            "PROMPT_C",
+            Queue01TurnScript::PreTextGated {
+                reply: "SHOULD_NEVER_EMIT_C".to_owned(),
+                entered: entered_c.clone(),
+                release: release_c.clone(),
+            },
+        ),
+    ]));
+
+    let cfg = DaemonConfig::for_home_dir(&home_dir).with_model(model);
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+    let client_a = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect A");
+    let client_b = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect B");
+    let client_c = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect C");
+
+    let init = client
+        .call("user_agent.init", json!({ "server_id": "local-queue01" }))
+        .await
+        .expect("user_agent.init");
+    let ua_session_id = init["user_agent"]["session_id"]
+        .as_str()
+        .expect("ua session_id")
+        .to_owned();
+
+    // 1. Call `user_agent.prompt(wait=true)` with prompt A, paused mid-stream.
+    let entered_a_fut = entered_a.notified();
+    tokio::pin!(entered_a_fut);
+    entered_a_fut.as_mut().enable();
+
+    let handle_a = tokio::spawn(async move {
+        client_a
+            .call(
+                "user_agent.prompt",
+                json!({ "prompt": "PROMPT_A", "wait": true }),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered_a_fut)
+        .await
+        .expect("prompt A reached mid-stream gate");
+
+    // 2. While A is running, submit prompt B (`wait=true`) with scripted reply "ANSWER_B".
+    let mut handle_b = tokio::spawn(async move {
+        client_b
+            .call(
+                "user_agent.prompt",
+                json!({ "prompt": "PROMPT_B", "wait": true }),
+            )
+            .await
+    });
+
+    // Prompt B must wait while A is paused mid-stream (confirms B is queued in-flight).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut handle_b)
+            .await
+            .is_err(),
+        "prompt B must wait until prompt A finishes"
+    );
+
+    // 3. Release A (B runs immediately back-to-back with no gate -> reproduces exact QUEUE-01 race).
+    release_a.notify_one();
+
+    let resp_a = tokio::time::timeout(Duration::from_secs(10), handle_a)
+        .await
+        .expect("prompt A completed")
+        .expect("prompt A join")
+        .expect("prompt A rpc");
+    let resp_b = tokio::time::timeout(Duration::from_secs(10), handle_b)
+        .await
+        .expect("prompt B completed")
+        .expect("prompt B join")
+        .expect("prompt B rpc");
+
+    assert_eq!(resp_a["reply"], json!("ANSWER_A"));
+    assert_eq!(resp_a["summary"]["cancelled"], json!(false));
+    assert_eq!(resp_a["summary"]["model_turns"], json!(1));
+
+    assert_eq!(resp_b["was_running"], json!(true));
+    assert_eq!(resp_b["reply"], json!("ANSWER_B"));
+    assert_eq!(resp_b["summary"]["cancelled"], json!(false));
+    assert_eq!(resp_b["summary"]["model_turns"], json!(1));
+
+    // Verify persisted JSONL contains both prompts and both replies in order.
+    let session_path = home_dir.join("user-agent").join("session.jsonl");
+    let raw_jsonl = std::fs::read_to_string(&session_path).expect("read ua session jsonl");
+    let tree = SessionTree::from_jsonl(&raw_jsonl).expect("parse ua session tree");
+    let branch = tree.active_branch().expect("active branch");
+
+    let transcript: Vec<(&'static str, String)> = branch
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::UserMessage { text, .. } => Some(("user", text.clone())),
+            EntryKind::AssistantTurn { parts, .. } => {
+                let text: String = parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        AssistantPart::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                Some(("assistant", text))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        transcript,
+        vec![
+            ("user", "PROMPT_A".to_owned()),
+            ("assistant", "ANSWER_A".to_owned()),
+            ("user", "PROMPT_B".to_owned()),
+            ("assistant", "ANSWER_B".to_owned()),
+        ],
+        "JSONL must contain both prompts and both replies in exact order"
+    );
+
+    // 4. Submit prompt C whose stream pauses BEFORE emitting any text; cancel the session.
+    let entered_c_fut = entered_c.notified();
+    tokio::pin!(entered_c_fut);
+    entered_c_fut.as_mut().enable();
+
+    let handle_c = tokio::spawn(async move {
+        client_c
+            .call(
+                "user_agent.prompt",
+                json!({ "prompt": "PROMPT_C", "wait": true }),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered_c_fut)
+        .await
+        .expect("prompt C reached pre-text gate");
+
+    client
+        .call(
+            "session.cancel",
+            json!({ "session_id": ua_session_id, "reason": "cancel prompt C before output" }),
+        )
+        .await
+        .expect("cancel prompt C");
+
+    let resp_c = tokio::time::timeout(Duration::from_secs(10), handle_c)
+        .await
+        .expect("prompt C completed")
+        .expect("prompt C join")
+        .expect("prompt C rpc");
+
+    assert_eq!(resp_c["summary"]["cancelled"], json!(true));
+    assert_eq!(
+        resp_c["reply"],
+        json!(""),
+        "cancelled prompt C with no output must return empty reply, never previous prompt's ANSWER_B"
+    );
+
+    drop(client);
+    daemon.shutdown().await.expect("shutdown");
+}
+
+/// QUEUE-01 driver control-drain regression:
+/// When primary prompt A fails with a permanent model error and an overlapping steer B (`wait=true`)
+/// runs in the control drain loop and succeeds, caller A MUST receive A's error (NEVER B's reply),
+/// while caller B receives B's own reply (`"STEER_B_ANSWER"`).
+#[tokio::test]
+async fn regression_queue01_primary_error_not_clobbered_by_overlapping_steer_success() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+
+    let entered_a = Arc::new(Notify::new());
+    let release_a = Arc::new(Notify::new());
+
+    let model = Arc::new(Queue01ModelClient::new(vec![
+        (
+            "PROMPT_A_FAIL",
+            Queue01TurnScript::GatedError {
+                err: "Gemini API error (HTTP 400): prompt-a-permanent-fault".to_owned(),
+                entered: entered_a.clone(),
+                release: release_a.clone(),
+            },
+        ),
+        (
+            "STEER_B",
+            Queue01TurnScript::ImmediateText("STEER_B_ANSWER".to_owned()),
+        ),
+    ]));
+
+    let cfg = DaemonConfig::for_home_dir(&home_dir).with_model(model);
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+    let client_a = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect A");
+    let client_b = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect B");
+
+    client
+        .call(
+            "user_agent.init",
+            json!({ "server_id": "local-queue01-err" }),
+        )
+        .await
+        .expect("user_agent.init");
+
+    let entered_a_fut = entered_a.notified();
+    tokio::pin!(entered_a_fut);
+    entered_a_fut.as_mut().enable();
+
+    let handle_a = tokio::spawn(async move {
+        client_a
+            .call(
+                "user_agent.prompt",
+                json!({ "prompt": "PROMPT_A_FAIL", "wait": true }),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered_a_fut)
+        .await
+        .expect("prompt A reached error gate");
+
+    let mut handle_b = tokio::spawn(async move {
+        client_b
+            .call(
+                "user_agent.prompt",
+                json!({ "prompt": "STEER_B", "mode": "steer", "wait": true }),
+            )
+            .await
+    });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut handle_b)
+            .await
+            .is_err(),
+        "steer B must wait while prompt A is active"
+    );
+
+    release_a.notify_one();
+
+    let res_a = tokio::time::timeout(Duration::from_secs(10), handle_a)
+        .await
+        .expect("prompt A completed")
+        .expect("prompt A join");
+    let res_b = tokio::time::timeout(Duration::from_secs(10), handle_b)
+        .await
+        .expect("steer B completed")
+        .expect("steer B join")
+        .expect("steer B rpc");
+
+    let err_a = res_a.expect_err("caller A must receive A's error, never B's answer");
+    assert!(
+        err_a.to_string().contains("prompt-a-permanent-fault"),
+        "caller A must receive its own error, got: {err_a}"
+    );
+    assert_eq!(res_b["was_running"], json!(true));
+    assert_eq!(res_b["reply"], json!("STEER_B_ANSWER"));
+    assert_eq!(res_b["summary"]["cancelled"], json!(false));
+    assert!(
+        res_b["summary"]["model_turns"].as_u64().unwrap_or(0) >= 1,
+        "steer B must execute at least one model turn: {res_b}"
+    );
+
+    drop(client);
+    daemon.shutdown().await.expect("shutdown");
+}
+
+/// QUEUE-03 regression: a queued `follow_up` waits for CLEAN completion `[D14]` — it MUST NOT
+/// run if its prerequisite turn is cancelled OR ends with an unrecoverable model error.
+#[tokio::test]
+async fn regression_queue03_followup_does_not_run_after_cancel_or_model_error() {
+    use epsilon_core::{CoreError, ModelClient, ModelEventStream, ModelPart, ModelRequest};
+    use futures::stream;
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::Notify;
+
+    struct Queue03Model {
+        cancel_entered: Arc<Notify>,
+        cancel_release: Arc<Notify>,
+        err_entered: Arc<Notify>,
+        err_release: Arc<Notify>,
+        requests: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for Queue03Model {
+        async fn stream_turn(
+            &self,
+            req: ModelRequest,
+        ) -> epsilon_core::CoreResult<ModelEventStream> {
+            let joined = req
+                .contents
+                .iter()
+                .flat_map(|m| m.parts.iter())
+                .filter_map(|p| match p {
+                    ModelPart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.requests.lock().unwrap().push(joined.clone());
+
+            if joined.contains("prepare report cancel") {
+                self.cancel_entered.notify_waiters();
+                let release = Arc::clone(&self.cancel_release);
+                let s = stream::unfold(Some(release), |state| async move {
+                    let rel = state?;
+                    rel.notified().await;
+                    Some((
+                        Ok(ModelStreamEvent::Done {
+                            usage: None,
+                            finish_reason: Some("STOP".to_owned()),
+                        }),
+                        None,
+                    ))
+                });
+                return Ok(Box::pin(s));
+            }
+
+            if joined.contains("prepare report error") {
+                self.err_entered.notify_waiters();
+                self.err_release.notified().await;
+                return Err(CoreError::Model(
+                    "HTTP 400 INVALID_ARGUMENT: permanent-report-fault".to_owned(),
+                ));
+            }
+
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "unexpected-followup-ran".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ])))
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).expect("mkdir ws");
+
+    let cancel_entered = Arc::new(Notify::new());
+    let cancel_release = Arc::new(Notify::new());
+    let err_entered = Arc::new(Notify::new());
+    let err_release = Arc::new(Notify::new());
+    let model = Arc::new(Queue03Model {
+        cancel_entered: Arc::clone(&cancel_entered),
+        cancel_release: Arc::clone(&cancel_release),
+        err_entered: Arc::clone(&err_entered),
+        err_release: Arc::clone(&err_release),
+        requests: StdMutex::new(Vec::new()),
+    });
+
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_auto_compact_prompt_tokens(None)
+        .with_model(model.clone());
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    // --- Part A: Cancel prerequisite turn ---
+    let s1 = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": workspace.to_string_lossy() }),
+        )
+        .await
+        .expect("create s1");
+    let sid1 = s1["session_id"].as_str().unwrap().to_owned();
+    let path1 = s1["session_path"].as_str().unwrap().to_owned();
+
+    let entered1 = cancel_entered.notified();
+    tokio::pin!(entered1);
+    entered1.as_mut().enable();
+
+    let sock = daemon.socket_path().to_path_buf();
+    let sid1_turn = sid1.clone();
+    let turn1_task = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&sock).await.expect("c1");
+        c.call(
+            "session.prompt",
+            json!({ "session_id": sid1_turn, "text": "prepare report cancel", "wait": true }),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered1)
+        .await
+        .expect("turn 1 entered streaming");
+
+    // Synchronously enqueue follow-up while turn 1 is streaming (`wait: false` guarantees it is
+    // already placed into `dispatch.inbox` before returning).
+    let fu1 = client
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": sid1,
+                "text": "send report cancel",
+                "mode": "follow_up",
+                "wait": false,
+            }),
+        )
+        .await
+        .expect("queue follow_up on s1");
+    assert_eq!(fu1["was_running"], json!(true));
+
+    client
+        .call(
+            "session.cancel",
+            json!({ "session_id": sid1, "reason": "abort report" }),
+        )
+        .await
+        .expect("cancel turn 1");
+
+    let turn1_res = tokio::time::timeout(Duration::from_secs(5), turn1_task)
+        .await
+        .expect("turn1 resolved")
+        .expect("join turn1")
+        .expect("turn1 rpc ok");
+    assert_eq!(turn1_res["summary"]["cancelled"], json!(true));
+
+    // Wait until daemon reports 0 active turns so any wrongly-dispatched follow-up would have run.
+    let deadline1 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let info = client.call("daemon.info", json!({})).await.expect("info1");
+        if info["active_turns"].as_u64() == Some(0) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline1,
+            "timed out waiting for s1 to settle"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // --- Part B: Unrecoverable model error on prerequisite turn ---
+    let s2 = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": workspace.to_string_lossy() }),
+        )
+        .await
+        .expect("create s2");
+    let sid2 = s2["session_id"].as_str().unwrap().to_owned();
+    let path2 = s2["session_path"].as_str().unwrap().to_owned();
+
+    let entered2 = err_entered.notified();
+    tokio::pin!(entered2);
+    entered2.as_mut().enable();
+
+    let sock = daemon.socket_path().to_path_buf();
+    let sid2_turn = sid2.clone();
+    let turn2_task = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&sock).await.expect("c2");
+        c.call(
+            "session.prompt",
+            json!({ "session_id": sid2_turn, "text": "prepare report error", "wait": true }),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered2)
+        .await
+        .expect("turn 2 reached model error gate");
+
+    let fu2 = client
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": sid2,
+                "text": "send report error",
+                "mode": "follow_up",
+                "wait": false,
+            }),
+        )
+        .await
+        .expect("queue follow_up on s2");
+    assert_eq!(fu2["was_running"], json!(true));
+
+    err_release.notify_waiters();
+
+    let turn2_err = tokio::time::timeout(Duration::from_secs(5), turn2_task)
+        .await
+        .expect("turn2 resolved")
+        .expect("join turn2")
+        .expect_err("turn2 must return model error");
+    assert!(
+        turn2_err.to_string().contains("permanent-report-fault"),
+        "expected permanent model fault, got: {turn2_err}"
+    );
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let info = client.call("daemon.info", json!({})).await.expect("info2");
+        if info["active_turns"].as_u64() == Some(0) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "timed out waiting for s2 to settle"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // Verify NEITHER follow-up ever reached the model or was appended to JSONL.
+    let recorded = model.requests.lock().unwrap().clone();
+    assert_eq!(
+        recorded.len(),
+        2,
+        "QUEUE-03: only the two prerequisite turns may hit the model, got: {recorded:?}"
+    );
+    assert!(
+        !recorded.iter().any(|r| r.contains("send report")),
+        "QUEUE-03: follow-up MUST NEVER reach the model after cancel or error, got: {recorded:?}"
+    );
+    for (label, path) in [("cancel", &path1), ("error", &path2)] {
+        let raw = std::fs::read_to_string(path).expect("read jsonl");
+        assert!(
+            !raw.contains("send report"),
+            "QUEUE-03 ({label}): follow-up MUST NOT be appended to JSONL:\n{raw}"
+        );
+    }
+
+    drop(client);
+    daemon.shutdown().await.expect("shutdown");
+}
+
+/// QUEUE-05 regression: when a model stream is open and silent (no events emitted, no tool
+/// running), enqueuing a `steer` MUST interrupt the silent stream and redirect immediately
+/// without waiting for any further stream event `[D14]`.
+#[tokio::test]
+async fn regression_queue05_silent_open_stream_redirects_immediately_on_steer() {
+    use epsilon_core::{ModelClient, ModelEventStream, ModelPart, ModelRequest};
+    use futures::stream;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct SilentOpenStreamModel {
+        stream_opened: Arc<Notify>,
+        first_stream_dropped: Arc<AtomicBool>,
+        requests: StdMutex<Vec<String>>,
+    }
+
+    struct DropFlagStream {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl futures::Stream for DropFlagStream {
+        type Item = epsilon_core::CoreResult<ModelStreamEvent>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl Drop for DropFlagStream {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for SilentOpenStreamModel {
+        async fn stream_turn(
+            &self,
+            req: ModelRequest,
+        ) -> epsilon_core::CoreResult<ModelEventStream> {
+            let joined = req
+                .contents
+                .iter()
+                .flat_map(|m| m.parts.iter())
+                .filter_map(|p| match p {
+                    ModelPart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let idx = {
+                let mut guard = self.requests.lock().unwrap();
+                guard.push(joined);
+                guard.len()
+            };
+            if idx == 1 {
+                // Stream is OPEN and remains silent indefinitely until dropped by steer.
+                self.stream_opened.notify_waiters();
+                return Ok(Box::pin(DropFlagStream {
+                    dropped: Arc::clone(&self.first_stream_dropped),
+                }));
+            }
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "REDIRECTED_IMMEDIATELY".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ])))
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).expect("mkdir ws");
+
+    let stream_opened = Arc::new(Notify::new());
+    let first_stream_dropped = Arc::new(AtomicBool::new(false));
+    let model = Arc::new(SilentOpenStreamModel {
+        stream_opened: Arc::clone(&stream_opened),
+        first_stream_dropped: Arc::clone(&first_stream_dropped),
+        requests: StdMutex::new(Vec::new()),
+    });
+
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_auto_compact_prompt_tokens(None)
+        .with_model(model.clone());
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": workspace.to_string_lossy() }),
+        )
+        .await
+        .expect("session.create");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    let opened_fut = stream_opened.notified();
+    tokio::pin!(opened_fut);
+    opened_fut.as_mut().enable();
+
+    let sock = daemon.socket_path().to_path_buf();
+    let sid_turn = sid.clone();
+    let initial_task = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&sock).await.expect("c_init");
+        c.call(
+            "session.prompt",
+            json!({ "session_id": sid_turn, "text": "initial silent prompt", "wait": true }),
+        )
+        .await
+    });
+
+    // Wait deterministically until the first model stream is open and silent.
+    tokio::time::timeout(Duration::from_secs(5), opened_fut)
+        .await
+        .expect("first model stream opened");
+    assert!(
+        !first_stream_dropped.load(Ordering::SeqCst),
+        "silent stream must still be open before steer arrives"
+    );
+
+    // Enqueue steer while stream is open and silent with no tool running.
+    let steer_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.call(
+            "session.prompt",
+            json!({
+                "session_id": sid,
+                "text": "pivot now without waiting",
+                "mode": "steer",
+                "wait": true,
+            }),
+        ),
+    )
+    .await
+    .expect("QUEUE-05: steer on silent open stream MUST redirect immediately without hanging")
+    .expect("steer rpc ok");
+
+    let init_res = tokio::time::timeout(Duration::from_secs(5), initial_task)
+        .await
+        .expect("initial turn settled after steer")
+        .expect("join initial")
+        .expect("initial rpc ok");
+
+    assert_eq!(steer_res["was_running"], json!(true));
+    assert_eq!(init_res["summary"]["cancelled"], json!(false));
+    assert!(
+        first_stream_dropped.load(Ordering::SeqCst),
+        "silent first stream must be dropped immediately on steer"
+    );
+
+    let reqs = model.requests.lock().unwrap().clone();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "expected initial silent call + steered call: {reqs:?}"
+    );
+    assert!(
+        reqs[1].contains("pivot now without waiting"),
+        "second model request must contain the steering correction: {:?}",
+        reqs[1]
+    );
+
+    drop(client);
+    daemon.shutdown().await.expect("shutdown");
+}

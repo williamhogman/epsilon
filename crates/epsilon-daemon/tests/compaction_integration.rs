@@ -16,10 +16,15 @@ use async_trait::async_trait;
 use std::collections::HashSet;
 
 use epsilon_core::{
-    CoreResult, ModelClient, ModelEventStream, ModelMessageRole, ModelPart, ModelRequest,
-    ModelStreamEvent, SessionTree,
+    AgentLoop, AgentLoopConfig, AgentRuntimeDeps, CoreError, CoreResult,
+    MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES, ModelClient, ModelEventStream, ModelMessageRole,
+    ModelPart, ModelRequest, ModelStreamEvent, SessionTree, has_orphaned_tool_result,
+    parse_jsonl_bytes_with_tail_quarantine,
 };
-use epsilon_daemon::{DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonServer, RpcClient};
+use epsilon_daemon::{
+    DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonServer, OsProcessRunner, OsWorkspaceFs, RpcClient,
+    SystemClock, SystemRng,
+};
 use epsilon_proto::{
     AssistantPart, CoreTool, DaemonEvent, EntryKind, EventEnvelope, EventScope, SessionEntry,
     TokenUsage, ToolCall,
@@ -1453,6 +1458,963 @@ async fn auto_compaction_consecutive_high_token_turns_do_not_wipe_kept_entries()
         proj_15.len(),
         27,
         "all 24 kept entries from turn 14 + turn 15's 2 entries must remain intact"
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+/// TREE-01 regression: switching branch without a `BranchSummary` must persist durably so cold
+/// reopen (`SessionTree::from_jsonl`, `AgentLoop::load`, and restarted daemon `session.open`)
+/// restores the selected earlier head and never revives abandoned turns.
+#[tokio::test]
+async fn regression_tree01_branch_switch_without_summary_survives_cold_restart() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model1 = Arc::new(ScriptedModel::new(vec![
+        text_turn("turn-1-reply", 100),
+        text_turn("turn-2-abandoned-reply", 150),
+    ]));
+    let cfg1 = DaemonConfig::for_home_dir(home.path())
+        .with_model(model1)
+        .with_auto_compact_prompt_tokens(None);
+    let running1 = DaemonServer::bind(cfg1)
+        .await
+        .expect("bind daemon 1")
+        .spawn();
+    let client1 = RpcClient::connect_unix(running1.socket_path())
+        .await
+        .expect("connect 1");
+
+    let created = client1
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo.path().to_string_lossy(),
+                "title": "tree01-cold-restart",
+            }),
+        )
+        .await
+        .expect("session.create");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let session_path = created["session_path"].as_str().unwrap().to_owned();
+
+    // Complete turn 1 and capture its head_id.
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "turn-1-prompt", "wait": true }),
+        )
+        .await
+        .expect("turn 1");
+    let open_after_t1 = client1
+        .call("session.open", json!({ "session_id": sid }))
+        .await
+        .expect("open after turn 1");
+    let turn1_head_id = open_after_t1["session"]["head_id"]
+        .as_str()
+        .expect("turn 1 head_id")
+        .to_owned();
+
+    // Complete turn 2 (which will be abandoned).
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "turn-2-abandoned-prompt", "wait": true }),
+        )
+        .await
+        .expect("turn 2");
+
+    // Switch back to turn 1 head WITHOUT a branch summary and WITHOUT appending another entry.
+    let switch_resp = client1
+        .call(
+            "session.switch_branch",
+            json!({
+                "session_id": sid,
+                "target_id": turn1_head_id,
+            }),
+        )
+        .await
+        .expect("session.switch_branch");
+    assert_eq!(switch_resp["new_head_id"], json!(turn1_head_id));
+
+    // Shut down daemon 1 cleanly before any further append.
+    drop(client1);
+    running1.shutdown().await.expect("shutdown 1");
+
+    // 1. Verify raw SessionTree::from_jsonl + parse_jsonl_bytes_with_tail_quarantine.
+    let raw = std::fs::read_to_string(&session_path).expect("read jsonl");
+    let parsed_tree = SessionTree::from_jsonl(&raw).expect("SessionTree::from_jsonl");
+    assert_eq!(
+        parsed_tree.head_id().map(|id| id.as_str()),
+        Some(turn1_head_id.as_str()),
+        "SessionTree::from_jsonl must restore switched head"
+    );
+    let parsed_branch = parsed_tree.active_branch().expect("active_branch");
+    assert_eq!(
+        parsed_branch.len(),
+        3,
+        "Meta + turn1 user + turn1 assistant"
+    );
+    assert!(
+        !parsed_branch.iter().any(|e| matches!(
+            &e.kind,
+            EntryKind::UserMessage { text, .. } if text == "turn-2-abandoned-prompt"
+        )),
+        "abandoned turn 2 must NOT appear on active branch after reload"
+    );
+
+    let report = parse_jsonl_bytes_with_tail_quarantine(raw.as_bytes()).expect("tail quarantine");
+    assert_eq!(
+        report.tree.head_id().map(|id| id.as_str()),
+        Some(turn1_head_id.as_str())
+    );
+    assert!(report.quarantined_tail.is_none());
+
+    // Negative check: corrupt branch_head targeting nonexistent ID must fail closed.
+    let corrupt_raw =
+        format!("{raw}{{\"type\":\"branch_head\",\"head_id\":\"ent-nonexistent\"}}\n");
+    assert!(
+        SessionTree::from_jsonl(&corrupt_raw).is_err(),
+        "nonexistent branch_head must fail closed in from_jsonl"
+    );
+    assert!(
+        parse_jsonl_bytes_with_tail_quarantine(corrupt_raw.as_bytes()).is_err(),
+        "nonexistent branch_head must fail closed in parse_jsonl_bytes_with_tail_quarantine"
+    );
+
+    // 2. Verify AgentLoop::load restores the selected head before any further append.
+    let model2 = Arc::new(ScriptedModel::new(vec![text_turn(
+        "turn-3-fresh-branch",
+        120,
+    )]));
+    let clock: Arc<dyn epsilon_core::Clock> = Arc::new(SystemClock);
+    let rng: Arc<dyn epsilon_core::RngSource> = Arc::new(SystemRng);
+    let deps = AgentRuntimeDeps {
+        clock: Arc::clone(&clock),
+        rng: Arc::clone(&rng),
+        fs: Arc::new(OsWorkspaceFs::new()),
+        process: Arc::new(OsProcessRunner::new(home.path().join("logs"), clock, rng)),
+        model: model2.clone(),
+    };
+    let loop_cfg = AgentLoopConfig::new(
+        &session_path,
+        repo.path().to_string_lossy().as_ref(),
+        home.path().join("logs").to_string_lossy().as_ref(),
+        home.path().join("daemon.sock").to_string_lossy().as_ref(),
+    );
+    let loaded_agent = AgentLoop::load(deps, loop_cfg)
+        .await
+        .expect("AgentLoop::load");
+    assert_eq!(
+        loaded_agent.tree().head_id().map(|id| id.as_str()),
+        Some(turn1_head_id.as_str()),
+        "AgentLoop::load must restore switched head"
+    );
+
+    // 3. Cold-open with a restarted daemon `session.open` BEFORE appending any entry.
+    let cfg2 = DaemonConfig::for_home_dir(home.path())
+        .with_model(model2)
+        .with_auto_compact_prompt_tokens(None);
+    let running2 = DaemonServer::bind(cfg2)
+        .await
+        .expect("bind daemon 2")
+        .spawn();
+    let client2 = RpcClient::connect_unix(running2.socket_path())
+        .await
+        .expect("connect 2");
+    let reopened = client2
+        .call("session.open", json!({ "session_id": sid }))
+        .await
+        .expect("cold session.open");
+    assert_eq!(reopened["session"]["head_id"], json!(turn1_head_id));
+    let active_branch = reopened["active_branch"]
+        .as_array()
+        .expect("active_branch array");
+    assert_eq!(active_branch.len(), 3);
+    let active_json = serde_json::to_string(active_branch).unwrap();
+    assert!(
+        !active_json.contains("turn-2-abandoned"),
+        "cold-opened active_branch must not revive abandoned turn 2: {active_json}"
+    );
+
+    drop(client2);
+    running2.shutdown().await.expect("shutdown 2");
+}
+
+/// TREE-02 regression: a saved `next_before_id` pagination cursor from an abandoned branch MUST
+/// be rejected instead of returning abandoned entries labeled `active_branch`.
+#[tokio::test]
+async fn regression_tree02_stale_pagination_cursor_from_abandoned_branch_rejected() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(ScriptedModel::new(vec![
+        text_turn("branch-a-reply-1", 100),
+        text_turn("branch-a-reply-2", 120),
+        text_turn("branch-a-reply-3", 140),
+        text_turn("branch-b-reply-1", 110),
+    ]));
+    let cfg = DaemonConfig::for_home_dir(home.path())
+        .with_model(model)
+        .with_auto_compact_prompt_tokens(None);
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo.path().to_string_lossy(),
+                "title": "tree02-stale-cursor",
+            }),
+        )
+        .await
+        .expect("session.create");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    // Build branch A: turn 1 -> turn 2 -> turn 3.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "branch-a-1", "wait": true }),
+        )
+        .await
+        .expect("turn 1");
+    let open_t1 = client
+        .call("session.open", json!({ "session_id": sid }))
+        .await
+        .expect("open t1");
+    let branch_point_id = open_t1["session"]["head_id"]
+        .as_str()
+        .expect("branch point")
+        .to_owned();
+
+    for prompt in ["branch-a-2", "branch-a-3"] {
+        client
+            .call(
+                "session.prompt",
+                json!({ "session_id": sid, "text": prompt, "wait": true }),
+            )
+            .await
+            .expect("branch A prompt");
+    }
+
+    // Page `session.open` on branch A to capture `next_before_id` pointing into branch A.
+    let page1 = client
+        .call(
+            "session.open",
+            json!({ "session_id": sid, "tail_limit": 2 }),
+        )
+        .await
+        .expect("paged open");
+    assert_eq!(page1["has_more"], json!(true));
+    let stale_cursor = page1["next_before_id"]
+        .as_str()
+        .expect("next_before_id")
+        .to_owned();
+
+    // Switch back to turn 1 and append a different turn (branch B).
+    client
+        .call(
+            "session.switch_branch",
+            json!({ "session_id": sid, "target_id": branch_point_id }),
+        )
+        .await
+        .expect("switch_branch");
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "branch-b-1", "wait": true }),
+        )
+        .await
+        .expect("branch B prompt");
+
+    // Requesting the previous page with the stale cursor from abandoned branch A MUST fail closed.
+    let stale_err = client
+        .call(
+            "session.open",
+            json!({
+                "session_id": sid,
+                "tail_limit": 2,
+                "before_entry_id": stale_cursor,
+            }),
+        )
+        .await
+        .expect_err("stale pagination cursor from abandoned branch must be rejected");
+    assert!(
+        stale_err.to_string().contains("not on the active branch"),
+        "expected clear active-branch cursor rejection, got: {stale_err}"
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+/// COMPACT-01 regression: an explicitly incomplete (`MAX_TOKENS`) idle model-backed compaction
+/// summary MUST fail closed without appending a `Compaction` entry so full context is preserved.
+#[tokio::test]
+async fn regression_compact01_max_tokens_compaction_summary_fails_closed_preserving_context() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(ScriptedModel::new(vec![
+        text_turn("prior-answer-1-keep-me", 150),
+        text_turn("prior-answer-2-keep-me", 200),
+        // Idle model-backed `/compact` returns truncated fragment with finish_reason=MAX_TOKENS.
+        ScriptedTurn {
+            events: vec![
+                ModelStreamEvent::TextDelta {
+                    text: "Goals: par".to_owned(),
+                    thought_signature: None,
+                },
+                ModelStreamEvent::Done {
+                    usage: Some(TokenUsage {
+                        prompt_tokens: 220,
+                        output_tokens: 4,
+                        total_tokens: 224,
+                        ..TokenUsage::default()
+                    }),
+                    finish_reason: Some("MAX_TOKENS".to_owned()),
+                },
+            ],
+            gate: None,
+        },
+        text_turn("after-failed-compact-reply", 250),
+    ]));
+
+    let cfg = DaemonConfig::for_home_dir(home.path())
+        .with_model(model.clone())
+        .with_auto_compact_prompt_tokens(None);
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo.path().to_string_lossy(),
+                "title": "compact01-max-tokens",
+            }),
+        )
+        .await
+        .expect("session.create");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let session_path = created["session_path"].as_str().unwrap().to_owned();
+
+    for prompt in ["prior-question-1-unique", "prior-question-2-unique"] {
+        client
+            .call(
+                "session.prompt",
+                json!({ "session_id": sid, "text": prompt, "wait": true }),
+            )
+            .await
+            .expect("prior prompt");
+    }
+
+    // Idle model-backed `/compact` (no summary, no keep_recent) MUST fail on MAX_TOKENS.
+    let compact_err = client
+        .call("session.compact", json!({ "session_id": sid }))
+        .await
+        .expect_err("MAX_TOKENS compaction must fail closed");
+    assert!(
+        compact_err.to_string().contains("MAX_TOKENS"),
+        "expected MAX_TOKENS reason in error, got: {compact_err}"
+    );
+
+    // Zero Compaction entries may exist in session.jsonl.
+    let tree_after_err =
+        SessionTree::from_jsonl(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+    assert!(
+        !tree_after_err.entry_ids().iter().any(|id| matches!(
+            tree_after_err.get(id).map(|e| &e.kind),
+            Some(EntryKind::Compaction { .. })
+        )),
+        "failed MAX_TOKENS compaction must NOT append EntryKind::Compaction"
+    );
+
+    // Next model request MUST still contain the full previous conversation, NOT "Goals: par".
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "follow-up-after-failed-compact", "wait": true }),
+        )
+        .await
+        .expect("next prompt after failed compact");
+
+    let reqs = model.requests();
+    let last_req = reqs.last().expect("recorded last request");
+    let rendered: String = last_req
+        .contents
+        .iter()
+        .flat_map(|m| m.parts.iter())
+        .filter_map(|p| match p {
+            ModelPart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("prior-question-1-unique")
+            && rendered.contains("prior-answer-1-keep-me")
+            && rendered.contains("prior-question-2-unique")
+            && rendered.contains("prior-answer-2-keep-me"),
+        "full prior conversation must be preserved after MAX_TOKENS compaction failure: {rendered}"
+    );
+    assert!(
+        !rendered.contains("Goals: par"),
+        "truncated MAX_TOKENS fragment must never replace model context: {rendered}"
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+/// COMPACT-02 regression: when a tool-call response inside a turn reports usage at or above
+/// `auto_compact_prompt_tokens`, auto-compaction MUST trigger BEFORE the next model request inside
+/// the tool loop (keeping the active tool-call/tool-result pair intact) so the next request is
+/// compacted instead of overflowing.
+#[tokio::test]
+async fn regression_compact02_auto_compaction_triggers_inside_tool_loop_before_next_request() {
+    struct ToolLoopOverflowModel {
+        step: Mutex<usize>,
+        recorded: Mutex<Vec<ModelRequest>>,
+    }
+
+    #[async_trait]
+    impl ModelClient for ToolLoopOverflowModel {
+        async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+            self.recorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(req.clone());
+            let step = {
+                let mut guard = self.step.lock().unwrap_or_else(|p| p.into_inner());
+                let cur = *guard;
+                *guard += 1;
+                cur
+            };
+
+            let events = match step {
+                // Turns 1..=3 build history under threshold (6 entries + Meta = 7).
+                0..=2 => vec![
+                    ModelStreamEvent::TextDelta {
+                        text: format!("seed-reply-{step}"),
+                        thought_signature: None,
+                    },
+                    ModelStreamEvent::Done {
+                        finish_reason: Some("STOP".to_owned()),
+                        usage: Some(TokenUsage {
+                            prompt_tokens: 400 + (step as u64) * 100,
+                            output_tokens: 20,
+                            total_tokens: 420 + (step as u64) * 100,
+                            ..TokenUsage::default()
+                        }),
+                    },
+                ],
+                // Turn 4, iteration 1: emits a bash tool call AND reports usage >= threshold (1,000).
+                3 => vec![
+                    ModelStreamEvent::ToolCall(ToolCall {
+                        id: "tc-compact02".to_owned(),
+                        tool: CoreTool::Bash,
+                        arguments: json!({ "command": "echo tool-loop-ok" }),
+                        thought_signature: None,
+                    }),
+                    ModelStreamEvent::Done {
+                        finish_reason: Some("TOOL_CALLS".to_owned()),
+                        usage: Some(TokenUsage {
+                            prompt_tokens: 1_200,
+                            output_tokens: 40,
+                            total_tokens: 1_240,
+                            ..TokenUsage::default()
+                        }),
+                    },
+                ],
+                // Turn 4, iteration 2 (post-tool): REJECT any uncompacted oversized request!
+                4 => {
+                    let starts_with_compaction = req.contents.first().is_some_and(|m| {
+                        m.parts.iter().any(|p| matches!(
+                            p,
+                            ModelPart::Text { text, .. } if text.starts_with("[Compaction Summary]")
+                        ))
+                    });
+                    if !starts_with_compaction || req.contents.len() > 4 {
+                        return Err(CoreError::Model(format!(
+                            "context overflow: uncompacted request had {} messages",
+                            req.contents.len()
+                        )));
+                    }
+                    // Active tool call + matching tool result MUST remain paired!
+                    let has_call = req.contents.iter().any(|m| {
+                        m.role == ModelMessageRole::Model
+                            && m.parts.iter().any(|p| {
+                                matches!(p, ModelPart::FunctionCall(c) if c.id == "tc-compact02")
+                            })
+                    });
+                    let has_resp = req.contents.iter().any(|m| {
+                        m.role == ModelMessageRole::Tool
+                            && m.parts.iter().any(|p| {
+                                matches!(p, ModelPart::FunctionResponse(r) if r.call_id == "tc-compact02")
+                            })
+                    });
+                    if !has_call || !has_resp {
+                        return Err(CoreError::Model(
+                            "active tool call/result pair was not preserved after auto-compaction"
+                                .to_owned(),
+                        ));
+                    }
+                    vec![
+                        ModelStreamEvent::TextDelta {
+                            text: "tool-loop-compacted-success".to_owned(),
+                            thought_signature: None,
+                        },
+                        ModelStreamEvent::Done {
+                            finish_reason: Some("STOP".to_owned()),
+                            usage: Some(TokenUsage {
+                                prompt_tokens: 350,
+                                output_tokens: 25,
+                                total_tokens: 375,
+                                ..TokenUsage::default()
+                            }),
+                        },
+                    ]
+                }
+                _ => vec![
+                    ModelStreamEvent::TextDelta {
+                        text: "unexpected-extra-turn".to_owned(),
+                        thought_signature: None,
+                    },
+                    ModelStreamEvent::Done {
+                        finish_reason: Some("STOP".to_owned()),
+                        usage: None,
+                    },
+                ],
+            };
+
+            let items: Vec<CoreResult<ModelStreamEvent>> = events.into_iter().map(Ok).collect();
+            Ok(Box::pin(stream::iter(items)))
+        }
+    }
+
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(ToolLoopOverflowModel {
+        step: Mutex::new(0),
+        recorded: Mutex::new(Vec::new()),
+    });
+    let cfg = DaemonConfig::for_home_dir(home.path())
+        .with_model(model.clone())
+        .with_auto_compact_prompt_tokens(Some(1_000))
+        .with_auto_compact_keep_recent(2);
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo.path().to_string_lossy(),
+                "title": "compact02-tool-loop",
+            }),
+        )
+        .await
+        .expect("session.create");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let session_path = created["session_path"].as_str().unwrap().to_owned();
+
+    for i in 1..=3 {
+        client
+            .call(
+                "session.prompt",
+                json!({ "session_id": sid, "text": format!("seed-prompt-{i}"), "wait": true }),
+            )
+            .await
+            .expect("seed prompt");
+    }
+
+    // Turn 4 triggers tool call at threshold -> auto-compaction MUST run BEFORE the post-tool
+    // model request so the tool round-trip succeeds without hitting context overflow!
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "run-bash-and-finish", "wait": true }),
+        )
+        .await
+        .expect("tool loop turn must succeed via in-turn auto-compaction");
+
+    let tree = SessionTree::from_jsonl(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+    let compaction_count = tree
+        .entry_ids()
+        .iter()
+        .filter(|id| {
+            matches!(
+                tree.get(id).map(|e| &e.kind),
+                Some(EntryKind::Compaction { .. })
+            )
+        })
+        .count();
+    assert_eq!(
+        compaction_count, 1,
+        "expected exactly one durable Compaction node appended inside the tool loop"
+    );
+
+    let projected = tree.project_context().expect("project_context");
+    assert!(
+        !has_orphaned_tool_result(&projected),
+        "projected context after in-turn auto-compaction must never contain orphaned ToolResult"
+    );
+    assert!(
+        projected.iter().any(|e| matches!(
+            &e.kind,
+            EntryKind::AssistantTurn { parts, .. }
+                if parts.iter().any(|p| matches!(p, AssistantPart::Text { text, .. } if text == "tool-loop-compacted-success"))
+        )),
+        "post-tool compacted model turn must have completed cleanly"
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+/// COMPACT-03 regression: calling `session.compact` with `focus` and NO `summary`/`keep_recent`
+/// while a turn is active on a short branch (< 16 entries) MUST defer and then execute the
+/// model-backed compaction once the turn finishes (NOT turn into a silent keep_recent=16 no-op).
+#[tokio::test]
+async fn regression_compact03_deferred_model_backed_compact_executes_after_busy_turn() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let model = Arc::new(ScriptedModel::new(vec![
+        // Turn 1: gated busy turn on a short branch (SessionMeta + 2 entries = 3 entries < 16!).
+        ScriptedTurn {
+            events: vec![
+                ModelStreamEvent::TextDelta {
+                    text: "busy-turn-complete".to_owned(),
+                    thought_signature: None,
+                },
+                ModelStreamEvent::Done {
+                    finish_reason: Some("STOP".to_owned()),
+                    usage: Some(TokenUsage {
+                        prompt_tokens: 120,
+                        output_tokens: 20,
+                        total_tokens: 140,
+                        ..TokenUsage::default()
+                    }),
+                },
+            ],
+            gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+        },
+        // Turn 2: deferred model-backed compaction response!
+        text_turn("Model-backed summary: preserved key decisions.", 140),
+    ]));
+
+    let cfg = DaemonConfig::for_home_dir(home.path())
+        .with_model(model.clone())
+        .with_auto_compact_prompt_tokens(None);
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo.path().to_string_lossy(),
+                "title": "compact03-deferred-model-backed",
+            }),
+        )
+        .await
+        .expect("session.create");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let session_path = created["session_path"].as_str().unwrap().to_owned();
+
+    let mut sub = running
+        .state()
+        .events()
+        .subscribe(EventScope::Session(sid.clone().into()), Some(0));
+
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    entered_wait.as_mut().enable();
+
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "short-branch-busy-prompt", "wait": false }),
+        )
+        .await
+        .expect("enqueue busy prompt");
+
+    tokio::time::timeout(Duration::from_secs(5), entered_wait)
+        .await
+        .expect("busy turn entered model stream");
+
+    // Request `/compact decisions` with NO `summary` and NO `keep_recent` while busy!
+    let deferred_resp = client
+        .call(
+            "session.compact",
+            json!({
+                "session_id": sid,
+                "focus": "decisions",
+            }),
+        )
+        .await
+        .expect("deferred compact RPC");
+    assert_eq!(deferred_resp["deferred"], json!(true));
+
+    // Release the busy turn and verify deferred model-backed compaction runs and appends a node.
+    release.notify_waiters();
+
+    let compaction_ev = recv_until(&mut sub.rx, Duration::from_secs(5), |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionEntryAppended { entry, .. }
+                if matches!(entry.kind, EntryKind::Compaction { .. })
+        )
+    })
+    .await;
+    let DaemonEvent::SessionEntryAppended { entry, .. } = compaction_ev.event else {
+        unreachable!();
+    };
+    let EntryKind::Compaction { summary, .. } = entry.kind else {
+        unreachable!();
+    };
+    assert_eq!(summary, "Model-backed summary: preserved key decisions.");
+
+    // Verify the model received the compaction request with the requested focus.
+    let reqs = model.requests();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "expected busy turn + deferred model-backed compact"
+    );
+    assert!(
+        reqs[1]
+            .system_instruction
+            .as_deref()
+            .is_some_and(|s| s.contains("decisions")),
+        "deferred model-backed compact must forward focus='decisions': {:?}",
+        reqs[1].system_instruction
+    );
+
+    let tree = SessionTree::from_jsonl(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+    // Meta + User + Assistant + Compaction = 4 entries.
+    assert_eq!(tree.len(), 4);
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+/// COMPACT-04 regression: recompacting a prior summary ending with `"keep flag OFF"` under
+/// `focus = "flag decision"` MUST preserve `"keep flag OFF"` both when the prior summary is
+/// 1,015 bytes (spare capacity) AND when it exceeds 6,000 bytes (focus-aware excerpting).
+#[tokio::test]
+async fn regression_compact04_recompaction_preserves_focus_decision_in_prior_summary() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(ScriptedModel::new(vec![
+        text_turn("turn-1-reply", 100),
+        text_turn("turn-2-reply", 120),
+        text_turn("turn-3-reply", 140),
+        text_turn("turn-4-reply", 160),
+    ]));
+    let cfg = DaemonConfig::for_home_dir(home.path())
+        .with_model(model)
+        .with_auto_compact_prompt_tokens(None);
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    // (a) Exact 1,015-byte prior summary ending with "keep flag OFF", + 1 turn, keep_recent=1,
+    //     focus="flag decision".
+    let created_a = client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo.path().to_string_lossy(),
+                "title": "compact04-1015-bytes",
+            }),
+        )
+        .await
+        .expect("session.create a");
+    let sid_a = created_a["session_id"].as_str().unwrap().to_owned();
+    let path_a = created_a["session_path"].as_str().unwrap().to_owned();
+
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid_a, "text": "seed-turn-a", "wait": true }),
+        )
+        .await
+        .expect("seed turn a");
+
+    let tail = "keep flag OFF";
+    let mut prior_1015 = String::from("Prior compaction notes: ");
+    while prior_1015.len() + tail.len() < 1_015 {
+        prior_1015.push_str("background context item; ");
+    }
+    prior_1015.truncate(1_015 - tail.len());
+    prior_1015.push_str(tail);
+    assert_eq!(prior_1015.len(), 1_015);
+
+    client
+        .call(
+            "session.compact",
+            json!({
+                "session_id": sid_a,
+                "summary": prior_1015,
+                "keep_recent": 1,
+            }),
+        )
+        .await
+        .expect("initial compact a");
+
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid_a, "text": "follow-up-turn-a", "wait": true }),
+        )
+        .await
+        .expect("follow-up turn a");
+
+    client
+        .call(
+            "session.compact",
+            json!({
+                "session_id": sid_a,
+                "keep_recent": 1,
+                "focus": "flag decision",
+            }),
+        )
+        .await
+        .expect("recompact a");
+
+    let tree_a = SessionTree::from_jsonl(&std::fs::read_to_string(&path_a).unwrap()).unwrap();
+    let latest_a = tree_a
+        .active_branch()
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find_map(|e| match &e.kind {
+            EntryKind::Compaction { summary, .. } => Some(summary.as_str()),
+            _ => None,
+        })
+        .expect("recompaction entry a");
+    assert!(
+        latest_a.len() <= MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES,
+        "summary a exceeded cap: {}",
+        latest_a.len()
+    );
+    assert!(
+        latest_a.contains("keep flag OFF"),
+        "1,015-byte prior summary decision must survive recompaction: {latest_a}"
+    );
+
+    // (b) Oversized (>6,000-byte) prior summary ending with "keep flag OFF", + 1 turn,
+    //     keep_recent=1, focus="flag decision".
+    let created_b = client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo.path().to_string_lossy(),
+                "title": "compact04-oversized",
+            }),
+        )
+        .await
+        .expect("session.create b");
+    let sid_b = created_b["session_id"].as_str().unwrap().to_owned();
+    let path_b = created_b["session_path"].as_str().unwrap().to_owned();
+
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid_b, "text": "seed-turn-b", "wait": true }),
+        )
+        .await
+        .expect("seed turn b");
+
+    let mut prior_big = String::from("PRIOR_BIG_ANCHOR: ");
+    while prior_big.len() < 7_200 {
+        prior_big.push_str("verbose historical context entry; ");
+    }
+    prior_big.push_str("Final flag decision: keep flag OFF");
+    assert!(prior_big.len() > MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES);
+
+    client
+        .call(
+            "session.compact",
+            json!({
+                "session_id": sid_b,
+                "summary": prior_big,
+                "keep_recent": 1,
+            }),
+        )
+        .await
+        .expect("initial compact b");
+
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid_b, "text": "follow-up-turn-b", "wait": true }),
+        )
+        .await
+        .expect("follow-up turn b");
+
+    client
+        .call(
+            "session.compact",
+            json!({
+                "session_id": sid_b,
+                "keep_recent": 1,
+                "focus": "flag decision",
+            }),
+        )
+        .await
+        .expect("recompact b");
+
+    let tree_b = SessionTree::from_jsonl(&std::fs::read_to_string(&path_b).unwrap()).unwrap();
+    let latest_b = tree_b
+        .active_branch()
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find_map(|e| match &e.kind {
+            EntryKind::Compaction { summary, .. } => Some(summary.as_str()),
+            _ => None,
+        })
+        .expect("recompaction entry b");
+    assert!(
+        latest_b.len() <= MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES,
+        "summary b exceeded cap: {}",
+        latest_b.len()
+    );
+    assert!(
+        latest_b.contains("PRIOR_BIG_ANCHOR"),
+        "head anchor must survive oversized focus recompaction: {latest_b}"
+    );
+    assert!(
+        latest_b.contains("keep flag OFF"),
+        "oversized (>6,000-byte) prior summary decision must survive focus recompaction: {latest_b}"
     );
 
     drop(client);

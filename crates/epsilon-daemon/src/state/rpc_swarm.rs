@@ -3389,6 +3389,7 @@ impl DaemonState {
                     from: from.to_owned(),
                     board_seq: message_seq,
                     unread_messages: delivery.unread_messages.clone(),
+                    idempotency_key: None,
                 },
                 delivery.delivery_mode == WakeUpMode::QueueSteer,
                 wakeup_guard,
@@ -3569,7 +3570,10 @@ impl DaemonState {
                 let old_inbox = std::mem::take(&mut dispatch.inbox);
                 for item in old_inbox {
                     match item {
-                        PendingSessionWork::TaskCompleted(task) => {
+                        PendingSessionWork::TaskCompleted {
+                            task,
+                            idempotency_key,
+                        } => {
                             let obsolete = parse_swarm_wait_task_target(&task.command, swarm_id)
                                 .is_some_and(|target| {
                                     is_swarm_wait_task_obsoleted(
@@ -3582,9 +3586,10 @@ impl DaemonState {
                             if obsolete {
                                 pruned_tasks.push(task);
                             } else {
-                                dispatch
-                                    .inbox
-                                    .push_back(PendingSessionWork::TaskCompleted(task));
+                                dispatch.inbox.push_back(PendingSessionWork::TaskCompleted {
+                                    task,
+                                    idempotency_key,
+                                });
                             }
                         }
                         PendingSessionWork::TaskCompletedBatch(tasks) => {

@@ -1554,8 +1554,9 @@ async fn control_6_unrelated_control_waiter_and_a_fail_b_steer_fail() {
         running.shutdown().await.expect("shutdown 6B");
     }
 
-    // Sub-case C (isolated daemon): A-fail + unrelated queued FollowUp waiter C succeeding in
-    // next driver iteration -> 1 TurnError (for A), 1 board alert, FollowUp C succeeds cleanly.
+    // Sub-case C (isolated daemon): A-fail + unrelated queued Normal waiter C succeeding in
+    // next driver iteration -> 1 TurnError (for A), 1 board alert, Prompt C succeeds cleanly
+    // (`mode: "normal"` because `mode: "follow_up"` requires clean completion per `[D14]`/`QUEUE-03`).
     {
         let home = TempDir::new().expect("home tempdir");
         let repo = TempDir::new().expect("repo tempdir");
@@ -1638,7 +1639,7 @@ async fn control_6_unrelated_control_waiter_and_a_fail_b_steer_fail() {
                 json!({
                     "session_id": w3_c_id,
                     "text": "queued-followup-c",
-                    "mode": "follow_up",
+                    "mode": "normal",
                     "wait": true,
                 }),
             ));

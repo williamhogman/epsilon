@@ -2718,3 +2718,516 @@ async fn b4_rollback_failed_swarm_add_sandboxes_unbinds_earlier_shards_and_clean
 
     state.shutdown().await;
 }
+
+/// QUEUE-02 regression: calling `session.cancel` after `session.prompt(wait=false)` is accepted
+/// and BEFORE the session driver enters the turn (both Window A in `dispatch.inbox` and Window B
+/// popped while awaiting `record.agent.lock()`) MUST stop the accepted prompt(s) completely so
+/// the model NEVER receives them and JSONL NEVER records `Cancelled` before `UserMessage`, while
+/// leaving subsequent prompts unpoisoned.
+#[tokio::test]
+async fn regression_queue02_cancel_before_driver_enters_turn_stops_queued_prompt() {
+    use epsilon_core::{ModelEventStream, ModelPart, ModelRequest, ModelStreamEvent};
+    use futures::stream;
+    use tempfile::TempDir;
+    use tokio::time::Duration;
+
+    struct RecordingModel {
+        requests: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for RecordingModel {
+        async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+            let joined = req
+                .contents
+                .iter()
+                .flat_map(|m| m.parts.iter())
+                .filter_map(|p| match p {
+                    ModelPart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.requests.lock().unwrap().push(joined);
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "clean-reply".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ])))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let model = Arc::new(RecordingModel {
+        requests: StdMutex::new(Vec::new()),
+    });
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_auto_compact_prompt_tokens(None)
+        .with_model(model.clone());
+    let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+    let created = state
+        .handle_request(RpcRequest::new(
+            RpcId::from(1u64),
+            "session.create",
+            json!({ "workspace_path": tmp.path().to_string_lossy() }),
+        ))
+        .await;
+    let RpcOutcome::Ok(val) = created.outcome else {
+        panic!("session.create failed");
+    };
+    let sid = SessionId::from(val["session_id"].as_str().unwrap().to_owned());
+    let session_path = val["session_path"].as_str().unwrap().to_owned();
+    let record = state.ensure_session_loaded(&sid).await.unwrap();
+
+    // Hold `record.agent` lock so the spawned driver cannot enter the turn yet.
+    let agent_guard = record.agent.lock().await;
+
+    // Prompt 1 (wait=false) will be popped by driver into Window B (`pending_turn == true`).
+    let p1 = state
+        .handle_request(RpcRequest::new(
+            RpcId::from(2u64),
+            "session.prompt",
+            json!({
+                "session_id": sid,
+                "text": "must-never-run-window-b",
+                "wait": false,
+            }),
+        ))
+        .await;
+    assert!(matches!(p1.outcome, RpcOutcome::Ok(_)));
+
+    // Wait deterministically until the driver has popped Prompt 1 and is blocked on `record.agent`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ready = {
+            let d = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            d.running && d.pending_turn && !d.in_turn
+        };
+        if ready {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for driver to enter pending_turn (Window B)"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // Prompt 2 (wait=true) sits in `dispatch.inbox` (Window A).
+    let state_p2 = Arc::clone(&state);
+    let sid_p2 = sid.clone();
+    let p2_task = tokio::spawn(async move {
+        state_p2
+            .handle_request(RpcRequest::new(
+                RpcId::from(3u64),
+                "session.prompt",
+                json!({
+                    "session_id": sid_p2,
+                    "text": "must-never-run-window-a",
+                    "wait": true,
+                }),
+            ))
+            .await
+    });
+    let deadline_p2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let queued = {
+            let d = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            !d.inbox.is_empty()
+        };
+        if queued {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline_p2,
+            "timed out waiting for Prompt 2 to queue in inbox (Window A)"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // Call `session.cancel` BEFORE the driver enters either turn.
+    let cancel_resp = state
+        .handle_request(RpcRequest::new(
+            RpcId::from(4u64),
+            "session.cancel",
+            json!({ "session_id": sid, "reason": "pre-turn-cancel" }),
+        ))
+        .await;
+    let RpcOutcome::Ok(cancel_val) = cancel_resp.outcome else {
+        panic!("session.cancel failed: {:?}", cancel_resp.outcome);
+    };
+    assert_eq!(cancel_val["cancelled"], json!(true));
+
+    // Prompt 2 (Window A) must resolve immediately as cancelled without waiting on the model.
+    let p2_resp = tokio::time::timeout(Duration::from_secs(5), p2_task)
+        .await
+        .expect("Prompt 2 wait=true resolved")
+        .expect("join p2_task");
+    let RpcOutcome::Ok(p2_val) = p2_resp.outcome else {
+        panic!("Prompt 2 returned unexpected error: {:?}", p2_resp.outcome);
+    };
+    assert_eq!(p2_val["summary"]["cancelled"], json!(true));
+    assert_eq!(p2_val["summary"]["model_turns"], json!(0));
+
+    // Release `record.agent` so the driver runs its Window B intercept and exits.
+    drop(agent_guard);
+    let deadline_idle = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let idle = {
+            let d = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            !d.running && !d.in_turn && !d.pending_turn && d.active_drivers == 0
+        };
+        if idle {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline_idle,
+            "timed out waiting for driver to settle after cancel"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // Neither cancelled prompt may reach the model or appear in JSONL.
+    assert!(
+        model.requests.lock().unwrap().is_empty(),
+        "QUEUE-02: cancelled pre-turn prompts must NEVER reach the model, got: {:?}",
+        *model.requests.lock().unwrap()
+    );
+    let entries: Vec<SessionEntry> = std::fs::read_to_string(&session_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e.kind, EntryKind::Cancelled { .. })),
+        "JSONL must record Cancelled entry"
+    );
+    assert!(
+        !entries.iter().any(|e| matches!(
+            &e.kind,
+            EntryKind::UserMessage { text, .. }
+                if text.contains("must-never-run")
+        )),
+        "QUEUE-02: JSONL must NEVER record UserMessage for pre-turn cancelled prompts: {entries:?}"
+    );
+
+    // Subsequent prompt submitted AFTER the pre-turn cancel must still run cleanly (never poisoned).
+    let after = state
+        .handle_request(RpcRequest::new(
+            RpcId::from(5u64),
+            "session.prompt",
+            json!({
+                "session_id": sid,
+                "text": "after-cancel-ok",
+                "wait": true,
+            }),
+        ))
+        .await;
+    let RpcOutcome::Ok(after_val) = after.outcome else {
+        panic!("post-cancel prompt failed: {:?}", after.outcome);
+    };
+    assert_eq!(after_val["summary"]["cancelled"], json!(false));
+    assert_eq!(after_val["summary"]["model_turns"], json!(1));
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert!(model.requests.lock().unwrap()[0].contains("after-cancel-ok"));
+
+    state.shutdown().await;
+}
+
+/// QUEUE-04 regression: queued steers outside an active turn MUST preserve FIFO arrival order
+/// (`S1` then `S2`) and follow a not-yet-started target prompt rather than jumping ahead of it.
+#[tokio::test]
+async fn regression_queue04_queued_steers_preserve_arrival_order_and_follow_target() {
+    use epsilon_core::{ModelEventStream, ModelPart, ModelRequest, ModelStreamEvent};
+    use futures::stream;
+    use tempfile::TempDir;
+    use tokio::sync::Notify;
+    use tokio::time::Duration;
+
+    struct CompactionGatedModel {
+        compact_entered: Arc<Notify>,
+        compact_release: Arc<Notify>,
+        requests: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelClient for CompactionGatedModel {
+        async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+            let joined = req
+                .contents
+                .iter()
+                .flat_map(|m| m.parts.iter())
+                .filter_map(|p| match p {
+                    ModelPart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let is_compaction = req
+                .system_instruction
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("compaction"))
+                || joined
+                    .to_ascii_lowercase()
+                    .contains("compact the following");
+            if is_compaction {
+                self.compact_entered.notify_waiters();
+                self.compact_release.notified().await;
+                return Ok(Box::pin(stream::iter(vec![
+                    Ok(ModelStreamEvent::TextDelta {
+                        text: "compacted summary".to_owned(),
+                        thought_signature: None,
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        usage: None,
+                        finish_reason: Some("STOP".to_owned()),
+                    }),
+                ])));
+            }
+            self.requests.lock().unwrap().push(joined);
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "ack".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ])))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let compact_entered = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let model = Arc::new(CompactionGatedModel {
+        compact_entered: Arc::clone(&compact_entered),
+        compact_release: Arc::clone(&compact_release),
+        requests: StdMutex::new(Vec::new()),
+    });
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_auto_compact_prompt_tokens(None)
+        .with_model(model.clone());
+    let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+    // Part A: Steer submitted between prompt acceptance and turn start follows its target.
+    let created_a = state
+        .handle_request(RpcRequest::new(
+            RpcId::from(1u64),
+            "session.create",
+            json!({ "workspace_path": tmp.path().to_string_lossy() }),
+        ))
+        .await;
+    let RpcOutcome::Ok(val_a) = created_a.outcome else {
+        panic!("session.create A failed");
+    };
+    let sid_a = SessionId::from(val_a["session_id"].as_str().unwrap().to_owned());
+    let path_a = val_a["session_path"].as_str().unwrap().to_owned();
+    let record_a = state.ensure_session_loaded(&sid_a).await.unwrap();
+
+    // Simulate driver claimed (`running = true, !in_turn`) with target not yet popped, then
+    // enqueue target (`Normal`) + steer (`Steer`) directly through `enqueue_session_work`
+    // while `agent` is held so we verify inbox order deterministically before turn execution.
+    {
+        let mut d = record_a.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+        d.begin_driver();
+    }
+    state.enqueue_session_work(
+        Arc::clone(&record_a),
+        PendingSessionWork::Prompt {
+            text: "ORIGINAL_TARGET".to_owned(),
+            mode: PromptMode::Normal,
+            prompt_id: None,
+            expected_epoch: None,
+            from: None,
+            delegated_by: None,
+            done_tx: None,
+            idempotency_key: None,
+        },
+        false,
+    );
+    state.enqueue_session_work(
+        Arc::clone(&record_a),
+        PendingSessionWork::Prompt {
+            text: "CORRECTION_STEER".to_owned(),
+            mode: PromptMode::Steer,
+            prompt_id: None,
+            expected_epoch: None,
+            from: None,
+            delegated_by: None,
+            done_tx: None,
+            idempotency_key: None,
+        },
+        true,
+    );
+    {
+        let d = record_a.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+        let order: Vec<&str> = d
+            .inbox
+            .iter()
+            .filter_map(|w| match w {
+                PendingSessionWork::Prompt { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec!["ORIGINAL_TARGET", "CORRECTION_STEER"],
+            "QUEUE-04 Part A: queued steer must follow its not-yet-started target"
+        );
+    }
+    state.spawn_session_driver(Arc::clone(&record_a));
+
+    let deadline_a = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let idle = {
+            let d = record_a.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            !d.running && d.active_drivers == 0 && d.inbox.is_empty()
+        };
+        if idle {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline_a,
+            "timed out waiting for Part A driver"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let entries_a: Vec<String> = std::fs::read_to_string(&path_a)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<SessionEntry>(l).unwrap())
+        .filter_map(|e| match e.kind {
+            EntryKind::UserMessage { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        entries_a,
+        vec!["ORIGINAL_TARGET", "CORRECTION_STEER"],
+        "QUEUE-04 Part A: JSONL must execute target before steer"
+    );
+
+    // Part B: S1 then S2 submitted during active compaction retain arrival order S1 -> S2.
+    model.requests.lock().unwrap().clear();
+    let entered_fut = compact_entered.notified();
+    tokio::pin!(entered_fut);
+    entered_fut.as_mut().enable();
+
+    let state_compact = Arc::clone(&state);
+    let sid_compact = sid_a.clone();
+    let compact_task = tokio::spawn(async move {
+        state_compact
+            .handle_request(RpcRequest::new(
+                RpcId::from(10u64),
+                "session.compact",
+                json!({ "session_id": sid_compact }),
+            ))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_fut)
+        .await
+        .expect("compaction entered model stream");
+
+    // Submit S1 then S2 as steers while compaction is active (`in_compact == true, !in_turn`).
+    let s1 = state
+        .handle_request(RpcRequest::new(
+            RpcId::from(11u64),
+            "session.prompt",
+            json!({
+                "session_id": sid_a,
+                "text": "STEER_S1",
+                "mode": "steer",
+                "wait": false,
+            }),
+        ))
+        .await;
+    assert!(matches!(s1.outcome, RpcOutcome::Ok(_)));
+    let s2 = state
+        .handle_request(RpcRequest::new(
+            RpcId::from(12u64),
+            "session.prompt",
+            json!({
+                "session_id": sid_a,
+                "text": "STEER_S2",
+                "mode": "steer",
+                "wait": false,
+            }),
+        ))
+        .await;
+    assert!(matches!(s2.outcome, RpcOutcome::Ok(_)));
+
+    // Release compaction and wait for both steers to complete.
+    compact_release.notify_waiters();
+    let compact_resp = tokio::time::timeout(Duration::from_secs(5), compact_task)
+        .await
+        .expect("compaction finished")
+        .expect("join compact");
+    assert!(matches!(compact_resp.outcome, RpcOutcome::Ok(_)));
+
+    let deadline_b = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = {
+            let d = record_a.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            !d.running
+                && d.active_drivers == 0
+                && d.inbox.is_empty()
+                && model.requests.lock().unwrap().len() >= 2
+        };
+        if done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline_b,
+            "timed out waiting for S1 and S2 to finish after compaction"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let reqs_b = model.requests.lock().unwrap().clone();
+    assert_eq!(
+        reqs_b.len(),
+        2,
+        "expected 2 separate steer turns: {reqs_b:?}"
+    );
+    assert!(
+        reqs_b[0].contains("STEER_S1") && !reqs_b[0].contains("STEER_S2"),
+        "QUEUE-04 Part B: first model request must be S1 before S2, got: {:?}",
+        reqs_b[0]
+    );
+    assert!(
+        reqs_b[1].contains("STEER_S1") && reqs_b[1].contains("STEER_S2"),
+        "QUEUE-04 Part B: second model request must include S2 after S1, got: {:?}",
+        reqs_b[1]
+    );
+
+    let entries_b: Vec<String> = std::fs::read_to_string(&path_a)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<SessionEntry>(l).unwrap())
+        .filter_map(|e| match e.kind {
+            EntryKind::UserMessage { text, .. } if text.starts_with("STEER_") => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        entries_b,
+        vec!["STEER_S1", "STEER_S2"],
+        "QUEUE-04 Part B: JSONL must record S1 then S2, never reversed"
+    );
+
+    state.shutdown().await;
+}

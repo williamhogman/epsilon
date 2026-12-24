@@ -124,6 +124,17 @@ pub struct AgentLoopConfig {
     /// sandbox `workspace_fs` and exports `EPSILON_SANDBOX_MODE=remote_exec` into `bash`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<AttachmentMode>,
+    /// Optional prompt-token threshold triggering automatic lossless compaction before the next
+    /// model request (including mid-tool-loop requests, `COMPACT-02`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_prompt_tokens: Option<u64>,
+    /// Number of recent entries kept verbatim by automatic lossless compaction (`COMPACT-02`).
+    #[serde(default = "default_auto_compact_keep_recent")]
+    pub auto_compact_keep_recent: usize,
+}
+
+fn default_auto_compact_keep_recent() -> usize {
+    crate::compaction::DEFAULT_AUTO_COMPACT_KEEP_RECENT
 }
 
 impl AgentLoopConfig {
@@ -149,6 +160,8 @@ impl AgentLoopConfig {
             is_reflector: false,
             direnv_mode: None,
             sandbox_mode: None,
+            auto_compact_prompt_tokens: None,
+            auto_compact_keep_recent: crate::compaction::DEFAULT_AUTO_COMPACT_KEEP_RECENT,
         }
     }
 
@@ -196,6 +209,7 @@ struct ControlState {
     drain_interrupt: bool,
     next_waiter_id: u64,
     cancel_wakers: BTreeMap<u64, Waker>,
+    steer_wakers: BTreeMap<u64, Waker>,
 }
 
 /// Pure `futures`-only cancellation future returned by [`AgentControlHandle::cancelled`].
@@ -263,6 +277,71 @@ impl Drop for CancelFuture {
     }
 }
 
+/// Pure `futures`-only steering future returned by [`AgentControlHandle::steered`].
+///
+/// Resolves as soon as [`AgentControlHandle::enqueue_steer`] or an urgent
+/// [`AgentControlHandle::enqueue_system_notice`] populates `steer_queue`, supporting multiple
+/// concurrent or sequential waiters without lost wakeups or `tokio` dependencies (ADR 0011).
+pub struct SteerFuture {
+    inner: Arc<Mutex<ControlState>>,
+    waiter_id: Option<u64>,
+    completed: bool,
+}
+
+impl Future for SteerFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut guard = this
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.steer_queue.is_empty() {
+            if let Some(id) = this.waiter_id.take() {
+                guard.steer_wakers.remove(&id);
+            }
+            this.completed = true;
+            return Poll::Ready(());
+        }
+
+        let id = match this.waiter_id {
+            Some(id) => id,
+            None => {
+                let id = guard.next_waiter_id;
+                guard.next_waiter_id = guard.next_waiter_id.wrapping_add(1);
+                this.waiter_id = Some(id);
+                id
+            }
+        };
+        match guard.steer_wakers.get(&id) {
+            Some(existing) if existing.will_wake(cx.waker()) => {}
+            _ => {
+                guard.steer_wakers.insert(id, cx.waker().clone());
+            }
+        }
+        Poll::Pending
+    }
+}
+
+impl FusedFuture for SteerFuture {
+    fn is_terminated(&self) -> bool {
+        self.completed
+    }
+}
+
+impl Drop for SteerFuture {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.steer_wakers.remove(&id);
+        }
+    }
+}
+
 /// Thread-safe control handle allowing concurrent callers (RPC handlers, swarm coordinator, or
 /// deterministic sim hooks) to enqueue `steer` / `follow_up` messages or request cancellation
 /// while a turn is actively running (`PR-10`, ADR 0004).
@@ -283,11 +362,20 @@ impl AgentControlHandle {
 
     /// Enqueue an urgent `steer` message carrying an optional correlation `idempotency_key` (`PR-10`).
     pub fn enqueue_steer_with_key(&self, text: impl Into<String>, idempotency_key: Option<String>) {
-        self.lock().steer_queue.push_back(QueuedInput::User {
-            text: text.into(),
-            mode: PromptMode::Steer,
-            idempotency_key,
-        });
+        let wakers: Vec<Waker> = {
+            let mut guard = self.lock();
+            guard.steer_queue.push_back(QueuedInput::User {
+                text: text.into(),
+                mode: PromptMode::Steer,
+                idempotency_key,
+            });
+            std::mem::take(&mut guard.steer_wakers)
+                .into_values()
+                .collect()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
     }
 
     /// Enqueue a `follow_up` message that waits for `SessionState::Idle` (`PR-10`).
@@ -310,11 +398,20 @@ impl AgentControlHandle {
 
     /// Enqueue a reactive `SystemNotice` either urgently (steer queue) or normally (follow-up queue).
     pub fn enqueue_system_notice(&self, notice: QueuedSystemNotice, urgent: bool) {
-        let mut guard = self.lock();
-        if urgent {
-            guard.steer_queue.push_back(QueuedInput::Notice(notice));
-        } else {
-            guard.follow_up_queue.push_back(QueuedInput::Notice(notice));
+        let wakers: Vec<Waker> = {
+            let mut guard = self.lock();
+            if urgent {
+                guard.steer_queue.push_back(QueuedInput::Notice(notice));
+                std::mem::take(&mut guard.steer_wakers)
+                    .into_values()
+                    .collect()
+            } else {
+                guard.follow_up_queue.push_back(QueuedInput::Notice(notice));
+                Vec::new()
+            }
+        };
+        for waker in wakers {
+            waker.wake();
         }
     }
 
@@ -373,6 +470,28 @@ impl AgentControlHandle {
             waiter_id: None,
             completed: false,
         }
+    }
+
+    /// Return a `futures`-only future that resolves when an urgent `steer` item is queued.
+    pub fn steered(&self) -> SteerFuture {
+        SteerFuture {
+            inner: Arc::clone(&self.inner),
+            waiter_id: None,
+            completed: false,
+        }
+    }
+
+    /// Discard any queued `follow_up` items without touching urgent steers or cancellation flags
+    /// (`QUEUE-03`, `[D14]`).
+    pub fn clear_pending_follow_ups(&self) {
+        self.lock().follow_up_queue.clear();
+    }
+
+    /// Discard both queued `steer` and `follow_up` items (`QUEUE-02`).
+    pub fn clear_pending_queues(&self) {
+        let mut guard = self.lock();
+        guard.steer_queue.clear();
+        guard.follow_up_queue.clear();
     }
 
     /// Returns true if at least one urgent `steer` item is queued.
@@ -852,37 +971,94 @@ impl AgentLoop {
 
     /// Switch the active branch pointer (`/tree`) without mutating prior history (`PR-02`).
     ///
-    /// Optionally appends a `BranchSummary` entry documenting the abandoned head.
+    /// Optionally appends a `BranchSummary` entry documenting the abandoned head. When no
+    /// `BranchSummary` is appended, durably appends a `branch_head` metadata record so the
+    /// selected head survives cold reload (`TREE-01`).
     pub async fn switch_branch(
         &mut self,
         target_id: &EntryId,
         summary: Option<String>,
     ) -> CoreResult<Option<EntryId>> {
+        self.check_attached_lease_state().await?;
         let previous = self.tree.switch_branch(target_id)?;
-        self.emit(DaemonEvent::BranchSwitched {
-            session_id: self.session_id.clone(),
-            previous_head_id: previous.clone(),
-            new_head_id: target_id.clone(),
-        });
+        let previous_model = self.model_config.clone();
 
         // Recompute active model along the new branch.
-        let branch = self.tree.active_branch()?;
-        if let Some(EntryKind::SessionMeta(meta)) = branch.first().map(|e| &e.kind) {
-            let mut active = meta.model.clone();
-            for entry in &branch {
-                if let EntryKind::ModelChange { model } = &entry.kind {
-                    active = model.clone();
+        let new_model = {
+            let branch = self.tree.active_branch()?;
+            if let Some(EntryKind::SessionMeta(meta)) = branch.first().map(|e| &e.kind) {
+                let mut active = meta.model.clone();
+                for entry in &branch {
+                    if let EntryKind::ModelChange { model } = &entry.kind {
+                        active = model.clone();
+                    }
                 }
+                active
+            } else {
+                previous_model.clone()
             }
-            self.model_config = active;
-        }
+        };
 
         if let (Some(summary_text), Some(abandoned_head_id)) = (summary, previous.clone()) {
-            self.append_entry(EntryKind::BranchSummary {
-                summary: summary_text,
-                abandoned_head_id,
-            })
-            .await?;
+            let entry = SessionEntry {
+                id: EntryId::from(self.deps.rng.next_id("ent")),
+                parent_id: Some(target_id.clone()),
+                ts_ms: self.deps.clock.now_ms(),
+                kind: EntryKind::BranchSummary {
+                    summary: summary_text,
+                    abandoned_head_id,
+                },
+                idempotency_key: None,
+            };
+            let persist_res: CoreResult<()> = async {
+                self.tree.validate_append(&entry)?;
+                let line = serde_json::to_string(&entry)
+                    .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+                self.deps
+                    .fs
+                    .append_line(&self.config.session_path, &line)
+                    .await?;
+                self.tree.append(entry.clone())?;
+                Ok(())
+            }
+            .await;
+            if let Err(err) = persist_res {
+                if let Some(prev) = previous.as_ref() {
+                    let _ = self.tree.switch_branch(prev);
+                }
+                self.model_config = previous_model;
+                return Err(err);
+            }
+            self.model_config = new_model;
+            self.emit(DaemonEvent::BranchSwitched {
+                session_id: self.session_id.clone(),
+                previous_head_id: previous.clone(),
+                new_head_id: target_id.clone(),
+            });
+            self.emit(DaemonEvent::SessionEntryAppended {
+                session_id: self.session_id.clone(),
+                entry,
+            });
+        } else {
+            let line = SessionTree::encode_branch_head_line(target_id)?;
+            if let Err(err) = self
+                .deps
+                .fs
+                .append_line(&self.config.session_path, &line)
+                .await
+            {
+                if let Some(prev) = previous.as_ref() {
+                    let _ = self.tree.switch_branch(prev);
+                }
+                self.model_config = previous_model;
+                return Err(err);
+            }
+            self.model_config = new_model;
+            self.emit(DaemonEvent::BranchSwitched {
+                session_id: self.session_id.clone(),
+                previous_head_id: previous.clone(),
+                new_head_id: target_id.clone(),
+            });
         }
         Ok(previous)
     }
@@ -947,6 +1123,7 @@ impl AgentLoop {
     pub async fn cancel(&mut self, reason: Option<String>) -> CoreResult<SessionEntry> {
         let _ = self.deps.process.cancel_foreground(&self.session_id).await;
         let _ = self.control.take_cancel();
+        self.control.clear_pending_follow_ups();
         let entry = self.append_entry(EntryKind::Cancelled { reason }).await?;
         self.transition_state(SessionState::Idle);
         Ok(entry)
@@ -1029,6 +1206,8 @@ impl AgentLoop {
 
             let mut summary = String::new();
             let mut usage: Option<TokenUsage> = None;
+            let mut finish_reason: Option<String> = None;
+            let mut received_done = false;
             loop {
                 let next_item = {
                     let next_fut = stream.next().fuse();
@@ -1085,11 +1264,14 @@ impl AgentLoop {
                         usage = Some(u);
                     }
                     ModelStreamEvent::Done {
-                        usage: done_usage, ..
+                        usage: done_usage,
+                        finish_reason: done_reason,
                     } => {
                         if done_usage.is_some() {
                             usage = done_usage;
                         }
+                        finish_reason = done_reason;
+                        received_done = true;
                         break;
                     }
                     ModelStreamEvent::ThoughtDelta { .. }
@@ -1100,6 +1282,25 @@ impl AgentLoop {
 
             if let Some(u) = usage {
                 self.record_token_budget_usage(u).await?;
+            }
+
+            // Fail closed on truncated/incomplete compaction summaries (`COMPACT-01`) so
+            // existing model context is never replaced by a partial fragment.
+            if !received_done {
+                return Err(CoreError::Model(
+                    "compaction summary incomplete (stream ended before Done); existing context preserved"
+                        .to_owned(),
+                ));
+            }
+            if let Some(reason) = finish_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !is_normal_compaction_finish_reason(reason)
+            {
+                return Err(CoreError::Model(format!(
+                    "compaction summary incomplete (finish_reason={reason}); existing context preserved"
+                )));
             }
 
             if summary.trim().is_empty() {
@@ -1274,7 +1475,11 @@ impl AgentLoop {
                 .await?;
             }
 
-            // 1. Streaming phase.
+            // 1. Streaming phase: check prompt-token auto-compaction threshold BEFORE projecting
+            // the next model request so tool loops and retry/continue turns compact prior history
+            // while keeping the active tool-call/tool-result pair intact (`COMPACT-02`).
+            self.maybe_auto_compact_before_request().await?;
+
             self.transition_state(SessionState::Streaming);
             self.emit(DaemonEvent::TurnStarted {
                 session_id: self.session_id.clone(),
@@ -1315,39 +1520,55 @@ impl AgentLoop {
             let mut finish_reason: Option<String> = None;
             let mut steered_mid_stream = false;
 
+            enum StreamPollOutcome {
+                Cancelled,
+                Steered,
+                Item(Option<CoreResult<ModelStreamEvent>>),
+            }
             loop {
                 let next_item = {
                     let next_fut = stream.next().fuse();
                     let cancel_fut = self.control.cancelled();
-                    futures::pin_mut!(next_fut, cancel_fut);
+                    let steer_fut = self.control.steered();
+                    futures::pin_mut!(next_fut, cancel_fut, steer_fut);
                     futures::select_biased! {
-                        () = cancel_fut => None,
-                        item = next_fut => Some(item),
+                        () = cancel_fut => StreamPollOutcome::Cancelled,
+                        () = steer_fut => StreamPollOutcome::Steered,
+                        item = next_fut => StreamPollOutcome::Item(item),
                     }
                 };
-                let Some(item_opt) = next_item else {
-                    // Cancelled mid-stream: drop stream immediately without committing any
-                    // partial AssistantTurn or executing buffered tool calls (`PR-02`, `PR-07`),
-                    // while accounting any already-observed cumulative usage (`[D62]`, `[D79]`).
-                    drop(stream);
-                    record_unpersisted_stream_usage(summary, usage);
-                    if let Some(u) = usage {
-                        let _ = self.record_token_budget_usage(u).await;
+                let item_opt = match next_item {
+                    StreamPollOutcome::Cancelled => {
+                        // Cancelled mid-stream: drop stream immediately without committing any
+                        // partial AssistantTurn or executing buffered tool calls (`PR-02`, `PR-07`),
+                        // while accounting any already-observed cumulative usage (`[D62]`, `[D79]`).
+                        drop(stream);
+                        record_unpersisted_stream_usage(summary, usage);
+                        if let Some(u) = usage {
+                            let _ = self.record_token_budget_usage(u).await;
+                        }
+                        let (reason, is_drain) = self
+                            .control
+                            .take_cancel_with_kind()
+                            .unwrap_or((None, false));
+                        if is_drain {
+                            let phase = self.classify_pre_tool_drain_phase();
+                            self.cancel_for_drain_without_entry().await;
+                            summary.drain_interrupt_phase = Some(phase);
+                        } else {
+                            let _ = self.cancel(reason).await?;
+                        }
+                        summary.cancelled = true;
+                        summary.final_state = self.state;
+                        return Ok(());
                     }
-                    let (reason, is_drain) = self
-                        .control
-                        .take_cancel_with_kind()
-                        .unwrap_or((None, false));
-                    if is_drain {
-                        let phase = self.classify_pre_tool_drain_phase();
-                        self.cancel_for_drain_without_entry().await;
-                        summary.drain_interrupt_phase = Some(phase);
-                    } else {
-                        let _ = self.cancel(reason).await?;
+                    StreamPollOutcome::Steered => {
+                        // Immediate mid-stream steering redirection on silent/open streams (`QUEUE-05`, `[D14]`).
+                        drop(stream);
+                        steered_mid_stream = true;
+                        break;
                     }
-                    summary.cancelled = true;
-                    summary.final_state = self.state;
-                    return Ok(());
+                    StreamPollOutcome::Item(item_opt) => item_opt,
                 };
                 let Some(item) = item_opt else {
                     break;
@@ -2403,6 +2624,55 @@ impl AgentLoop {
         Ok(entry)
     }
 
+    async fn maybe_auto_compact_before_request(&mut self) -> CoreResult<Option<SessionEntry>> {
+        let Some(threshold) = self.config.auto_compact_prompt_tokens else {
+            return Ok(None);
+        };
+        let Some(observed) = crate::compaction::last_assistant_prompt_tokens(&self.tree) else {
+            return Ok(None);
+        };
+        if observed < threshold {
+            return Ok(None);
+        }
+        let Some(plan) = crate::compaction::plan_lossless_compaction(
+            &self.tree,
+            None,
+            self.config.auto_compact_keep_recent,
+            Some("in-turn auto-compaction"),
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let id = EntryId::from(self.deps.rng.next_id("ent"));
+        let parent_id = self.tree.head_id().cloned();
+        let ts_ms = self.deps.clock.now_ms();
+        let kind = EntryKind::Compaction {
+            summary: plan.summary,
+            replaces_through_id: plan.replaces_through_id,
+        };
+        let trial_entry = SessionEntry {
+            id: id.clone(),
+            parent_id: parent_id.clone(),
+            ts_ms,
+            kind: kind.clone(),
+            idempotency_key: None,
+        };
+        let mut trial_tree = self.tree.clone();
+        trial_tree.append(trial_entry)?;
+        let trial_projected = trial_tree.project_context()?;
+        if crate::compaction::has_orphaned_tool_result(&trial_projected) {
+            return Ok(None);
+        }
+
+        self.transition_state(SessionState::Compacting);
+        let entry = self
+            .append_entry_with_id(id, parent_id, ts_ms, kind)
+            .await?;
+        Ok(Some(entry))
+    }
+
     fn transition_state(&mut self, next: SessionState) {
         if self.state != next {
             self.state = next;
@@ -2418,6 +2688,13 @@ impl AgentLoop {
             let _ = tx.unbounded_send(event);
         }
     }
+}
+
+fn is_normal_compaction_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason.to_ascii_uppercase().as_str(),
+        "STOP" | "END_TURN" | "COMPLETE" | "COMPLETED"
+    )
 }
 
 /// Coalesce streaming `ThoughtDelta` while preserving exact `thought_signature` boundaries (`PR-07`).
@@ -2896,13 +3173,14 @@ pub fn parse_jsonl_bytes_with_tail_quarantine(raw: &[u8]) -> CoreResult<JsonlLoa
             continue;
         }
 
-        match serde_json::from_str::<SessionEntry>(trimmed) {
-            Ok(entry) => {
-                tree.append(entry)
-                    .map_err(|err| CoreError::CorruptSessionLog {
+        match SessionTree::parse_jsonl_line(trimmed) {
+            Ok(parsed) => {
+                tree.apply_parsed_jsonl_line(parsed).map_err(|err| {
+                    CoreError::CorruptSessionLog {
                         line: line_no,
                         message: err.to_string(),
-                    })?;
+                    }
+                })?;
             }
             Err(err) => {
                 if is_unterminated_tail {
