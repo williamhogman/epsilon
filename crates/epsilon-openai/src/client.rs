@@ -33,7 +33,7 @@ use crate::sse::{SseFrame, SseParser};
 use crate::wire::{
     OpenAiResponseObject, PromptCacheRetention, RequestMode, ResponseStatus, ResponsesRequest,
     ResponsesStreamConverter, WireApiErrorEnvelope, collect_request_call_ids,
-    response_object_to_events,
+    response_object_to_stream_items,
 };
 
 /// Maximum number of bytes read from an HTTP error body for diagnostic reporting.
@@ -1223,25 +1223,20 @@ fn build_persistent_event_stream(
                         .client
                         .record_background_finished(&resp.id, resp.status);
                     state.guard.mark_finished();
-                    let events_res = response_object_to_events(
-                        &resp,
-                        &state.used_call_ids,
-                        state.client.auth.secret(),
-                    );
-                    return match events_res {
-                        Ok(events) => {
-                            let mut queue: VecDeque<CoreResult<ModelStreamEvent>> =
-                                events.into_iter().map(Ok).collect();
-                            let first = queue.pop_front()?;
-                            let next_phase = if queue.is_empty() {
-                                PersistentStreamPhase::Done
-                            } else {
-                                PersistentStreamPhase::Emitting(queue)
-                            };
-                            Some((first, next_phase))
-                        }
-                        Err(err) => Some((Err(err), PersistentStreamPhase::Done)),
+                    let mut queue: VecDeque<CoreResult<ModelStreamEvent>> =
+                        response_object_to_stream_items(
+                            &resp,
+                            &state.used_call_ids,
+                            state.client.auth.secret(),
+                        )
+                        .into();
+                    let first = queue.pop_front()?;
+                    let next_phase = if queue.is_empty() || first.is_err() {
+                        PersistentStreamPhase::Done
+                    } else {
+                        PersistentStreamPhase::Emitting(queue)
                     };
+                    return Some((first, next_phase));
                 }
 
                 if state.polls_done >= state.max_polls {
@@ -1272,25 +1267,20 @@ fn build_persistent_event_stream(
                                 .client
                                 .record_background_finished(&resp.id, resp.status);
                             state.guard.mark_finished();
-                            let events_res = response_object_to_events(
-                                &resp,
-                                &state.used_call_ids,
-                                state.client.auth.secret(),
-                            );
-                            match events_res {
-                                Ok(events) => {
-                                    let mut queue: VecDeque<CoreResult<ModelStreamEvent>> =
-                                        events.into_iter().map(Ok).collect();
-                                    let first = queue.pop_front()?;
-                                    let next_phase = if queue.is_empty() {
-                                        PersistentStreamPhase::Done
-                                    } else {
-                                        PersistentStreamPhase::Emitting(queue)
-                                    };
-                                    Some((first, next_phase))
-                                }
-                                Err(err) => Some((Err(err), PersistentStreamPhase::Done)),
-                            }
+                            let mut queue: VecDeque<CoreResult<ModelStreamEvent>> =
+                                response_object_to_stream_items(
+                                    &resp,
+                                    &state.used_call_ids,
+                                    state.client.auth.secret(),
+                                )
+                                .into();
+                            let first = queue.pop_front()?;
+                            let next_phase = if queue.is_empty() || first.is_err() {
+                                PersistentStreamPhase::Done
+                            } else {
+                                PersistentStreamPhase::Emitting(queue)
+                            };
+                            Some((first, next_phase))
                         } else if state.polls_done >= state.max_polls {
                             state.guard.mark_poll_failed();
                             Some((
@@ -1344,6 +1334,9 @@ fn implied_event_phase(events: &[ModelStreamEvent]) -> Option<StreamWatchdogPhas
         ModelStreamEvent::ThoughtDelta { .. } => Some(StreamWatchdogPhase::StreamingThinking),
         ModelStreamEvent::TextDelta { .. } => Some(StreamWatchdogPhase::StreamingContent),
         ModelStreamEvent::ToolCall(_) => Some(StreamWatchdogPhase::StreamingToolCallArgs),
+        ModelStreamEvent::ExecutableCode { .. } | ModelStreamEvent::CodeExecutionResult { .. } => {
+            Some(StreamWatchdogPhase::ServerToolInProgress)
+        }
         ModelStreamEvent::Done { .. } => Some(StreamWatchdogPhase::Idle),
         ModelStreamEvent::Usage(_) | ModelStreamEvent::StreamProgress { .. } => None,
     })
@@ -1471,16 +1464,19 @@ impl SseStreamState {
                         Ok(events) => {
                             let converter_phase = self.converter.current_phase();
                             let now_ms = self.now_ms();
+                            let terminal_err = self.converter.take_terminal_error();
                             if events.is_empty() {
-                                self.watchdog.on_stream_event(
-                                    &ModelStreamEvent::StreamProgress {
-                                        phase: converter_phase,
-                                        wire_bytes_received: self.wire_bytes_received,
-                                        is_comment_only: false,
-                                    },
-                                    now_ms,
-                                );
-                                self.maybe_emit_progress(converter_phase, false);
+                                if terminal_err.is_none() {
+                                    self.watchdog.on_stream_event(
+                                        &ModelStreamEvent::StreamProgress {
+                                            phase: converter_phase,
+                                            wire_bytes_received: self.wire_bytes_received,
+                                            is_comment_only: false,
+                                        },
+                                        now_ms,
+                                    );
+                                    self.maybe_emit_progress(converter_phase, false);
+                                }
                             } else {
                                 // Feed semantic events to the watchdog in exact wire frame order
                                 // BEFORE any subsequent frame (e.g. a trailing `SseFrame::Comment`
@@ -1490,24 +1486,31 @@ impl SseStreamState {
                                 }
                                 let implied = implied_event_phase(&events);
                                 self.pending.extend(events.into_iter().map(Ok));
-                                let phase_diverged = match implied {
-                                    Some(implied_phase) => implied_phase != converter_phase,
-                                    None => self.last_progress_phase != Some(converter_phase),
-                                };
-                                if phase_diverged {
-                                    self.watchdog.on_stream_event(
-                                        &ModelStreamEvent::StreamProgress {
-                                            phase: converter_phase,
-                                            wire_bytes_received: self.wire_bytes_received,
-                                            is_comment_only: false,
-                                        },
-                                        now_ms,
-                                    );
-                                    self.emit_progress_now(converter_phase, false);
-                                } else {
-                                    self.last_progress_was_comment = false;
-                                    self.last_progress_phase = Some(converter_phase);
+                                if terminal_err.is_none() {
+                                    let phase_diverged = match implied {
+                                        Some(implied_phase) => implied_phase != converter_phase,
+                                        None => self.last_progress_phase != Some(converter_phase),
+                                    };
+                                    if phase_diverged {
+                                        self.watchdog.on_stream_event(
+                                            &ModelStreamEvent::StreamProgress {
+                                                phase: converter_phase,
+                                                wire_bytes_received: self.wire_bytes_received,
+                                                is_comment_only: false,
+                                            },
+                                            now_ms,
+                                        );
+                                        self.emit_progress_now(converter_phase, false);
+                                    } else {
+                                        self.last_progress_was_comment = false;
+                                        self.last_progress_phase = Some(converter_phase);
+                                    }
                                 }
+                            }
+                            if let Some(err) = terminal_err {
+                                self.pending.push_back(Err(err));
+                                self.finished = true;
+                                break;
                             }
                             if self.converter.is_done() {
                                 self.finished = true;

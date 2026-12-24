@@ -5917,6 +5917,21 @@ impl AppState {
                         AssistantPart::Text { text, .. } => {
                             text_buf.push_str(text);
                         }
+                        AssistantPart::ExecutableCode { language, code, .. } => {
+                            text_buf.push_str(&epsilon_proto::render_executable_code_display(
+                                language, code,
+                            ));
+                        }
+                        AssistantPart::CodeExecutionResult {
+                            outcome, output, ..
+                        } => {
+                            text_buf.push_str(
+                                &epsilon_proto::render_code_execution_result_display(
+                                    outcome,
+                                    output.as_deref(),
+                                ),
+                            );
+                        }
                         AssistantPart::ToolCall(call) => calls.push(call),
                     }
                 }

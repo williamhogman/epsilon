@@ -2665,6 +2665,26 @@ fn process_session_entry(
                             text_segments.push(trimmed.to_owned());
                         }
                     }
+                    AssistantPart::ExecutableCode { language, code, .. } => {
+                        let rendered =
+                            epsilon_proto::render_executable_code_display(&language, &code);
+                        let trimmed = rendered.trim();
+                        if !trimmed.is_empty() {
+                            text_segments.push(trimmed.to_owned());
+                        }
+                    }
+                    AssistantPart::CodeExecutionResult {
+                        outcome, output, ..
+                    } => {
+                        let rendered = epsilon_proto::render_code_execution_result_display(
+                            &outcome,
+                            output.as_deref(),
+                        );
+                        let trimmed = rendered.trim();
+                        if !trimmed.is_empty() {
+                            text_segments.push(trimmed.to_owned());
+                        }
+                    }
                     AssistantPart::Thought { text, .. } => {
                         push_bounded_trace(
                             include_trace,

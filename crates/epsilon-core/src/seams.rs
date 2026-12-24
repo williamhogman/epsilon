@@ -621,6 +621,19 @@ pub enum ModelPart {
     FunctionCall(ToolCall),
     FunctionResponse(ToolResult),
     InlineImage(ImageAttachment),
+    ExecutableCode {
+        language: String,
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
+    CodeExecutionResult {
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
 }
 
 impl From<AssistantPart> for ModelPart {
@@ -641,6 +654,24 @@ impl From<AssistantPart> for ModelPart {
                 thought_signature,
             },
             AssistantPart::ToolCall(call) => Self::FunctionCall(call),
+            AssistantPart::ExecutableCode {
+                language,
+                code,
+                thought_signature,
+            } => Self::ExecutableCode {
+                language,
+                code,
+                thought_signature,
+            },
+            AssistantPart::CodeExecutionResult {
+                outcome,
+                output,
+                thought_signature,
+            } => Self::CodeExecutionResult {
+                outcome,
+                output,
+                thought_signature,
+            },
         }
     }
 }
@@ -683,6 +714,19 @@ pub enum ModelStreamEvent {
         thought_signature: Option<String>,
     },
     ToolCall(ToolCall),
+    ExecutableCode {
+        language: String,
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
+    CodeExecutionResult {
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
     Usage(TokenUsage),
     /// Wire-liveness and phase progress update emitted by streaming providers when buffered
     /// deltas, server-tool phases, or SSE `:` keepalive comments arrive without emitting a

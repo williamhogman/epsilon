@@ -810,6 +810,9 @@ fn implied_event_phase(events: &[ModelStreamEvent]) -> Option<StreamWatchdogPhas
         ModelStreamEvent::ThoughtDelta { .. } => Some(StreamWatchdogPhase::StreamingThinking),
         ModelStreamEvent::TextDelta { .. } => Some(StreamWatchdogPhase::StreamingContent),
         ModelStreamEvent::ToolCall(_) => Some(StreamWatchdogPhase::StreamingToolCallArgs),
+        ModelStreamEvent::ExecutableCode { .. } | ModelStreamEvent::CodeExecutionResult { .. } => {
+            Some(StreamWatchdogPhase::ServerToolInProgress)
+        }
         ModelStreamEvent::Done { .. } => Some(StreamWatchdogPhase::Idle),
         ModelStreamEvent::Usage(_) | ModelStreamEvent::StreamProgress { .. } => None,
     })

@@ -1539,19 +1539,21 @@ fn wire_server_side_code_execution_and_grounding_metadata_roundtrip() {
         Some("https://ai.google.dev/gemini-api/docs")
     );
 
-    // StreamChunkConverter surfaces executableCode and codeExecutionResult cleanly as TextDelta
-    // while preserving thought_signature verbatim (PR-07).
+    // StreamChunkConverter surfaces executableCode and codeExecutionResult natively while
+    // preserving thought_signature verbatim (PR-07).
     let mut converter = StreamChunkConverter::new();
     let events = converter.push_chunk(parsed).expect("convert chunk");
     assert_eq!(
         events,
         vec![
-            ModelStreamEvent::TextDelta {
-                text: "```python\nprint(42)\n```\n".to_owned(),
+            ModelStreamEvent::ExecutableCode {
+                language: "PYTHON".to_owned(),
+                code: "print(42)".to_owned(),
                 thought_signature: Some("sig-code".to_owned()),
             },
-            ModelStreamEvent::TextDelta {
-                text: "[code_execution:OUTCOME_OK]\n42\n".to_owned(),
+            ModelStreamEvent::CodeExecutionResult {
+                outcome: "OUTCOME_OK".to_owned(),
+                output: Some("42\n".to_owned()),
                 thought_signature: Some("sig-out".to_owned()),
             },
             ModelStreamEvent::TextDelta {
@@ -1625,16 +1627,29 @@ async fn loopback_sse_executable_code_grounding_and_thought_signature_pr07() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     let _ = server_task.await.expect("server join");
 
-    assert!(
-        events.iter().any(|ev| matches!(
+    let mut watchdog = epsilon_core::StreamWatchdog::new(
+        epsilon_core::StreamWatchdogConfig::default(),
+        0,
+        epsilon_proto::ThinkingLevel::High,
+        0,
+    );
+    let mut saw_server_tool_phase = false;
+    for (idx, ev) in events.iter().enumerate() {
+        watchdog.on_stream_event(ev, (idx as u64 + 1) * 10);
+        if matches!(
             ev,
-            ModelStreamEvent::StreamProgress {
-                phase: epsilon_proto::StreamWatchdogPhase::ServerToolInProgress,
-                is_comment_only: false,
-                ..
-            }
-        )),
-        "expected ServerToolInProgress StreamProgress after executableCode chunk, got: {events:?}"
+            ModelStreamEvent::ExecutableCode { .. } | ModelStreamEvent::CodeExecutionResult { .. }
+        ) {
+            assert_eq!(
+                watchdog.phase(),
+                epsilon_proto::StreamWatchdogPhase::ServerToolInProgress
+            );
+            saw_server_tool_phase = true;
+        }
+    }
+    assert!(
+        saw_server_tool_phase,
+        "expected native ExecutableCode/CodeExecutionResult to enter ServerToolInProgress, got: {events:?}"
     );
     assert!(
         events.iter().any(|ev| matches!(
@@ -1659,12 +1674,14 @@ async fn loopback_sse_executable_code_grounding_and_thought_signature_pr07() {
                 text: "run python".to_owned(),
                 thought_signature: Some("sig-thought-1".to_owned()),
             },
-            ModelStreamEvent::TextDelta {
-                text: "```python\nprint(2+2)\n```\n".to_owned(),
+            ModelStreamEvent::ExecutableCode {
+                language: "PYTHON".to_owned(),
+                code: "print(2+2)".to_owned(),
                 thought_signature: Some("sig-exec-2".to_owned()),
             },
-            ModelStreamEvent::TextDelta {
-                text: "[code_execution:OUTCOME_OK]\n4\n".to_owned(),
+            ModelStreamEvent::CodeExecutionResult {
+                outcome: "OUTCOME_OK".to_owned(),
+                output: Some("4\n".to_owned()),
                 thought_signature: None,
             },
             ModelStreamEvent::ToolCall(ToolCall {

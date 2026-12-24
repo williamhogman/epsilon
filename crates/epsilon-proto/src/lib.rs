@@ -103,7 +103,8 @@ pub use mesh::{
     TunnelOpenResponse,
 };
 pub use model::{
-    ModelConfig, PromptMode, ProviderErrorMeta, StreamWatchdogPhase, ThinkingLevel, TokenUsage,
+    ModelConfig, ModelProvider, PromptMode, ProviderErrorMeta, StreamWatchdogPhase, ThinkingLevel,
+    TokenUsage, provider_for_model,
 };
 pub use pairing::{
     DEFAULT_PAIR_V3_TTL_MS, MAX_PAIR_V3_FRAME_BYTES, MAX_PAIR_V3_HINT_LEN,
@@ -143,7 +144,8 @@ pub use rpc::{
 pub use scope::{MAX_SCOPE_ID_LEN, ScopeId, ScopeKind, ScopeNode, ScopePolicy};
 pub use session::{
     AssistantPart, BranchOutcome, EntryId, EntryKind, SessionEntry, SessionId, SessionMeta,
-    SessionState, SystemNoticeKind,
+    SessionState, SystemNoticeKind, render_code_execution_result_display,
+    render_executable_code_display,
 };
 pub use skill::{
     BootSkillSnapshot, CausalProvenance, MAX_SKILL_NAME_LEN, SkillNamespace, SkillRef,

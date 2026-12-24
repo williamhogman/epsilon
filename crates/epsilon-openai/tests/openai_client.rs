@@ -4,8 +4,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use epsilon_core::{
-    CoreError, ModelClient, ModelMessage, ModelMessageRole, ModelPart, ModelRequest,
-    ModelStreamEvent, ToolRegistry,
+    AgentLoop, AgentLoopConfig, AgentRuntimeDeps, BashOutputEvent, BashRunRequest, BashRunResult,
+    Clock, CoreError, CoreResult, ModelClient, ModelMessage, ModelMessageRole, ModelPart,
+    ModelRequest, ModelStreamEvent, ProcessRunner, RngSource, ToolRegistry, TurnRunSummary,
+    WorkspaceFs,
 };
 use epsilon_openai::{
     DEFAULT_OPENAI_BASE_URL, ENV_OPENAI_API_KEY, ENV_OPENAI_BASE_URL, MAX_PROMPT_CACHE_KEY_LEN,
@@ -14,8 +16,8 @@ use epsilon_openai::{
     derive_prompt_cache_key, is_retryable_status, parse_retry_after, validate_response_id,
 };
 use epsilon_proto::{
-    CoreTool, ImageAttachment, ModelConfig, TaskId, ThinkingLevel, TokenUsage, ToolCall,
-    ToolDefinition, ToolResult,
+    CoreTool, ImageAttachment, ModelConfig, PromptMode, SessionId, TaskId, TaskInfo, ThinkingLevel,
+    TokenUsage, ToolCall, ToolDefinition, ToolResult,
 };
 use futures::StreamExt;
 use reqwest::StatusCode;
@@ -2703,4 +2705,1246 @@ async fn loopback_streaming_and_background_prompt_cache_key_retention_salt_and_d
     assert_eq!(bodies[6]["background"], json!(true));
     assert!(bodies[6].get("prompt_cache_key").is_none());
     assert!(bodies[6].get("prompt_cache_retention").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 11. MODEL-01 / MODEL-02 / MODEL-03 Deterministic Offline Regression Tests
+// ---------------------------------------------------------------------------
+
+struct TestStubClock;
+
+impl Clock for TestStubClock {
+    fn now_ms(&self) -> u64 {
+        1_000
+    }
+}
+
+struct TestStubRng(std::sync::atomic::AtomicU64);
+
+impl RngSource for TestStubRng {
+    fn next_u64(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::SeqCst)
+    }
+}
+
+#[derive(Default)]
+struct TestMemoryFs(std::sync::Mutex<BTreeMap<String, Vec<u8>>>);
+
+#[async_trait::async_trait]
+impl WorkspaceFs for TestMemoryFs {
+    async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+        self.0
+            .lock()
+            .expect("lock fs")
+            .get(path)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(path.to_owned()))
+    }
+
+    async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+        let bytes = self.read_bytes(path).await?;
+        String::from_utf8(bytes).map_err(|e| CoreError::InvalidEntry(e.to_string()))
+    }
+
+    async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+        self.0
+            .lock()
+            .expect("lock fs")
+            .insert(path.to_owned(), data.to_vec());
+        Ok(())
+    }
+
+    async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
+        let mut guard = self.0.lock().expect("lock fs");
+        let entry = guard.entry(path.to_owned()).or_default();
+        entry.extend_from_slice(line.as_bytes());
+        entry.push(b'\n');
+        Ok(())
+    }
+
+    async fn exists(&self, path: &str) -> CoreResult<bool> {
+        Ok(self.0.lock().expect("lock fs").contains_key(path))
+    }
+
+    async fn list_dir(&self, _path: &str) -> CoreResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn create_dir_all(&self, _path: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn remove_file(&self, path: &str) -> CoreResult<()> {
+        self.0.lock().expect("lock fs").remove(path);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CountingStubProcess {
+    dispatches: AtomicUsize,
+}
+
+impl CountingStubProcess {
+    fn dispatches(&self) -> usize {
+        self.dispatches.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl ProcessRunner for CountingStubProcess {
+    async fn run_bash(
+        &self,
+        _req: BashRunRequest,
+        _events: Option<futures::channel::mpsc::UnboundedSender<BashOutputEvent>>,
+    ) -> CoreResult<BashRunResult> {
+        self.dispatches.fetch_add(1, Ordering::SeqCst);
+        Ok(BashRunResult {
+            exit_code: Some(0),
+            tail_output: "unexpected execution".to_owned(),
+            truncated: false,
+            spilled_log_path: None,
+            backgrounded_task: None,
+            cancelled: false,
+            direnv_notice: None,
+        })
+    }
+
+    async fn spawn_background(&self, _req: BashRunRequest) -> CoreResult<TaskInfo> {
+        self.dispatches.fetch_add(1, Ordering::SeqCst);
+        Err(CoreError::Io("unexpected background dispatch".to_owned()))
+    }
+
+    async fn task_status(&self, _task_id: &TaskId) -> CoreResult<TaskInfo> {
+        Err(CoreError::Io("unused".to_owned()))
+    }
+
+    async fn send_input(&self, _task_id: &TaskId, _input: &str) -> CoreResult<()> {
+        Err(CoreError::Io("unused".to_owned()))
+    }
+
+    async fn kill_task(&self, _task_id: &TaskId) -> CoreResult<()> {
+        Err(CoreError::Io("unused".to_owned()))
+    }
+
+    async fn cancel_foreground(&self, _session_id: &SessionId) -> CoreResult<bool> {
+        Ok(false)
+    }
+}
+
+async fn make_agent_loop_for_openai_test(
+    client: OpenAiClient,
+    model: ModelConfig,
+) -> (AgentLoop, Arc<CountingStubProcess>) {
+    let process = Arc::new(CountingStubProcess::default());
+    let deps = AgentRuntimeDeps {
+        clock: Arc::new(TestStubClock),
+        rng: Arc::new(TestStubRng(std::sync::atomic::AtomicU64::new(1))),
+        fs: Arc::new(TestMemoryFs::default()),
+        process: Arc::clone(&process) as Arc<dyn ProcessRunner>,
+        model: Arc::new(client),
+    };
+    let config = AgentLoopConfig::new(
+        "/state/sessions/openai-regression.jsonl",
+        "/work",
+        "/state/logs",
+        "/state/daemon.sock",
+    );
+    let agent = AgentLoop::create(deps, config, None, "proj", model, None)
+        .await
+        .expect("create agent loop");
+    (agent, process)
+}
+
+fn incomplete_tool_call_sse(include_args_done: bool, secret: &str) -> String {
+    let mut frames = vec![
+        sse_frame(
+            "response.created",
+            &json!({
+                "type": "response.created",
+                "response": { "id": "resp_inc_fc", "status": "in_progress" }
+            }),
+        ),
+        sse_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_inc_1",
+                    "type": "function_call",
+                    "call_id": "call_inc_1",
+                    "name": "bash",
+                    "arguments": "",
+                    "status": "in_progress"
+                }
+            }),
+        ),
+        sse_frame(
+            "response.function_call_arguments.delta",
+            &json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_inc_1",
+                "output_index": 0,
+                "delta": "{\"command\":\"git status\"}"
+            }),
+        ),
+    ];
+    if include_args_done {
+        frames.push(sse_frame(
+            "response.function_call_arguments.done",
+            &json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_inc_1",
+                "output_index": 0,
+                "arguments": "{\"command\":\"git status\"}"
+            }),
+        ));
+    }
+    frames.push(sse_frame(
+        "response.output_item.done",
+        &json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "fc_inc_1",
+                "type": "function_call",
+                "call_id": "call_inc_1",
+                "name": "bash",
+                "arguments": "{\"command\":\"git status\"}",
+                "status": "incomplete"
+            }
+        }),
+    ));
+    frames.push(sse_frame(
+        "response.incomplete",
+        &json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_inc_fc",
+                "status": "incomplete",
+                "incomplete_details": { "reason": format!("max_output_tokens {secret}") },
+                "output": [{
+                    "id": "fc_inc_1",
+                    "type": "function_call",
+                    "call_id": "call_inc_1",
+                    "name": "bash",
+                    "arguments": "{\"command\":\"git status\"}",
+                    "status": "incomplete"
+                }],
+                "usage": {
+                    "input_tokens": 25,
+                    "output_tokens": 12,
+                    "total_tokens": 37
+                }
+            }
+        }),
+    ));
+    frames.concat()
+}
+
+#[tokio::test]
+async fn model_01_incomplete_tool_call_never_dispatches_in_sse_or_persistent_mode() {
+    let secret = "sk-model01-secret-999";
+    let persistent_incomplete_fc = json!({
+        "id": "resp_pers_inc_fc",
+        "status": "incomplete",
+        "incomplete_details": { "reason": format!("max_output_tokens {secret}") },
+        "output": [{
+            "id": "fc_pers_1",
+            "type": "function_call",
+            "call_id": "call_pers_1",
+            "name": "bash",
+            "arguments": "{\"command\":\"git status\"}",
+            "status": "incomplete"
+        }],
+        "usage": {
+            "input_tokens": 25,
+            "output_tokens": 12,
+            "total_tokens": 37
+        }
+    });
+
+    let (base_url, _hits, handle) = spawn_mock_server(vec![
+        // 1. Direct stream: SSE with function_call_arguments.done
+        MockHttpResponse::sse(incomplete_tool_call_sse(true, secret)),
+        // 2. Direct stream: SSE without function_call_arguments.done
+        MockHttpResponse::sse(incomplete_tool_call_sse(false, secret)),
+        // 3. Direct stream: Persistent mode (queued -> incomplete)
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({ "id": "resp_pers_inc_fc", "status": "queued" }),
+        ),
+        MockHttpResponse::json("200 OK", &persistent_incomplete_fc),
+        // 4. AgentLoop: SSE with function_call_arguments.done
+        MockHttpResponse::sse(incomplete_tool_call_sse(true, secret)),
+        // 5. AgentLoop: SSE without function_call_arguments.done
+        MockHttpResponse::sse(incomplete_tool_call_sse(false, secret)),
+        // 6. AgentLoop: Persistent mode
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({ "id": "resp_pers_inc_fc", "status": "queued" }),
+        ),
+        MockHttpResponse::json("200 OK", &persistent_incomplete_fc),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::with_base_url(secret, &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries())
+        .with_poll_config(Duration::ZERO, 4);
+
+    let expected_usage = TokenUsage {
+        prompt_tokens: 25,
+        cached_tokens: 0,
+        thought_tokens: 0,
+        output_tokens: 12,
+        total_tokens: 37,
+    };
+
+    // Direct stream assertions across SSE (with & without args.done) and Persistent mode.
+    for persistent_mode in [false, false, true] {
+        let mut model = ModelConfig::new("gpt-6.3-astra");
+        model.persistent_mode = persistent_mode;
+        let mut stream = client
+            .stream_turn(sample_request(model))
+            .await
+            .expect("open stream");
+
+        let mut seen_usage = None;
+        let mut seen_err = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(ModelStreamEvent::StreamProgress { .. }) => {}
+                Ok(ModelStreamEvent::Usage(u)) => {
+                    assert!(seen_err.is_none(), "Usage must arrive before Err");
+                    seen_usage = Some(u);
+                }
+                Ok(ModelStreamEvent::ToolCall(call)) => {
+                    panic!(
+                        "incomplete tool call must NEVER emit ModelStreamEvent::ToolCall: {call:?}"
+                    );
+                }
+                Ok(ModelStreamEvent::Done { .. }) => {
+                    panic!("incomplete tool call must NEVER emit ModelStreamEvent::Done");
+                }
+                Ok(other) => {
+                    panic!("unexpected event on incomplete tool call: {other:?}");
+                }
+                Err(err) => {
+                    seen_err = Some(err);
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen_usage, Some(expected_usage));
+        let err = seen_err.expect("expected CoreError::Model for incomplete tool call");
+        match err {
+            CoreError::Model(msg) => {
+                assert!(msg.contains("bash"), "error should mention tool: {msg}");
+                assert!(
+                    msg.contains("incomplete"),
+                    "error should mention incomplete status: {msg}"
+                );
+                assert!(
+                    !msg.contains(secret),
+                    "error must redact secret, got: {msg}"
+                );
+            }
+            other => panic!("expected CoreError::Model, got {other:?}"),
+        }
+    }
+
+    // Drive BOTH SSE (with & without args.done) and Persistent mode through AgentLoop
+    // and assert 0 tool dispatches + Usage retained in TurnRunSummary.
+    for persistent_mode in [false, false, true] {
+        let mut model = ModelConfig::new("gpt-6.3-astra");
+        model.persistent_mode = persistent_mode;
+        let (mut agent, process) = make_agent_loop_for_openai_test(client.clone(), model).await;
+        let mut summary = TurnRunSummary::default();
+        let err = agent
+            .submit_prompt_into("run git status", PromptMode::Normal, &mut summary)
+            .await
+            .expect_err("incomplete tool call must fail turn");
+        assert!(
+            matches!(err, CoreError::Model(ref m) if m.contains("incomplete") && !m.contains(secret)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            process.dispatches(),
+            0,
+            "incomplete tool call must have 0 ProcessRunner dispatches (persistent={persistent_mode})"
+        );
+        assert_eq!(summary.tool_calls_executed, 0);
+        assert_eq!(summary.total_usage, expected_usage);
+    }
+
+    let _ = handle.await.expect("join server");
+}
+
+#[tokio::test]
+async fn model_02_refusal_retains_token_usage_in_sse_and_persistent_mode() {
+    let secret = "sk-model02-refusal-secret-888";
+    let refusal_text = format!("No. (ref {secret})");
+    let refusal_sse = [
+        sse_frame(
+            "response.created",
+            &json!({
+                "type": "response.created",
+                "response": { "id": "resp_refusal_sse", "status": "in_progress" }
+            }),
+        ),
+        sse_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "msg_refusal_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": []
+                }
+            }),
+        ),
+        sse_frame(
+            "response.refusal.delta",
+            &json!({
+                "type": "response.refusal.delta",
+                "item_id": "msg_refusal_1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "No. "
+            }),
+        ),
+        sse_frame(
+            "response.refusal.done",
+            &json!({
+                "type": "response.refusal.done",
+                "item_id": "msg_refusal_1",
+                "output_index": 0,
+                "content_index": 0,
+                "refusal": refusal_text
+            }),
+        ),
+        sse_frame(
+            "response.output_item.done",
+            &json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "msg_refusal_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{ "type": "refusal", "refusal": refusal_text }]
+                }
+            }),
+        ),
+        sse_frame(
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_refusal_sse",
+                    "status": "completed",
+                    "output": [{
+                        "id": "msg_refusal_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{ "type": "refusal", "refusal": refusal_text }]
+                    }],
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "total_tokens": 15
+                    }
+                }
+            }),
+        ),
+    ]
+    .concat();
+
+    let persistent_refusal = json!({
+        "id": "resp_refusal_pers",
+        "status": "completed",
+        "output": [{
+            "id": "msg_refusal_pers",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{ "type": "refusal", "refusal": refusal_text }]
+        }],
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15
+        }
+    });
+
+    let (base_url, _hits, handle) = spawn_mock_server(vec![
+        // 1. Direct SSE stream
+        MockHttpResponse::sse(refusal_sse.clone()),
+        // 2. Direct Persistent stream
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({ "id": "resp_refusal_pers", "status": "queued" }),
+        ),
+        MockHttpResponse::json("200 OK", &persistent_refusal),
+        // 3. AgentLoop::run_pending_into SSE
+        MockHttpResponse::sse(refusal_sse),
+        // 4. AgentLoop::run_pending_into Persistent
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({ "id": "resp_refusal_pers", "status": "queued" }),
+        ),
+        MockHttpResponse::json("200 OK", &persistent_refusal),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::with_base_url(secret, &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries())
+        .with_poll_config(Duration::ZERO, 4);
+
+    let expected_usage = TokenUsage {
+        prompt_tokens: 10,
+        cached_tokens: 0,
+        thought_tokens: 0,
+        output_tokens: 5,
+        total_tokens: 15,
+    };
+
+    for persistent_mode in [false, true] {
+        let mut model = ModelConfig::new("gpt-6.3-astra");
+        model.persistent_mode = persistent_mode;
+        let mut stream = client
+            .stream_turn(sample_request(model))
+            .await
+            .expect("open stream");
+
+        let mut semantic_results = Vec::new();
+        while let Some(item) = stream.next().await {
+            if matches!(item, Ok(ModelStreamEvent::StreamProgress { .. })) {
+                continue;
+            }
+            semantic_results.push(item);
+        }
+
+        assert_eq!(
+            semantic_results.len(),
+            2,
+            "expected [Ok(Usage), Err(refusal)] with zero Done/ToolCall (persistent={persistent_mode}), got {semantic_results:?}"
+        );
+        assert_eq!(
+            semantic_results[0]
+                .as_ref()
+                .expect("first item must be Ok(Usage)"),
+            &ModelStreamEvent::Usage(expected_usage)
+        );
+        match semantic_results[1]
+            .as_ref()
+            .expect_err("second item must be Err")
+        {
+            CoreError::Model(msg) => {
+                assert!(
+                    msg.contains("No."),
+                    "expected refusal text 'No.', got: {msg}"
+                );
+                assert!(
+                    !msg.contains(secret),
+                    "refusal error must redact secret, got: {msg}"
+                );
+            }
+            other => panic!("expected CoreError::Model refusal, got {other:?}"),
+        }
+    }
+
+    // Drive BOTH SSE and Persistent mode through AgentLoop::run_pending_into.
+    for persistent_mode in [false, true] {
+        let mut model = ModelConfig::new("gpt-6.3-astra");
+        model.persistent_mode = persistent_mode;
+        let (mut agent, process) = make_agent_loop_for_openai_test(client.clone(), model).await;
+        let mut summary = TurnRunSummary::default();
+        let err = agent
+            .run_pending_into(&mut summary)
+            .await
+            .expect_err("refusal must return Err from run_pending_into");
+        assert!(
+            matches!(err, CoreError::Model(ref m) if m.contains("No.") && !m.contains(secret)),
+            "unexpected refusal error: {err:?}"
+        );
+        assert_eq!(
+            summary.total_usage, expected_usage,
+            "refusal must preserve usage in TurnRunSummary (persistent={persistent_mode})"
+        );
+        assert_eq!(summary.total_usage.total_tokens, 15);
+        assert_eq!(process.dispatches(), 0);
+    }
+
+    let _ = handle.await.expect("join server");
+}
+
+#[tokio::test]
+async fn model_03_sse_reasoning_summary_boundaries_and_multipart_message_parity() {
+    // Case A: Two streamed reasoning summary parts (summary_index 0 & 1) +
+    //         Multi-part message where content_index 0 streams via delta and content_index 1
+    //         ("see docs.") arrives prefilled + output_text.done + response.completed with NO delta.
+    let sse_case_a = [
+        sse_frame(
+            "response.created",
+            &json!({
+                "type": "response.created",
+                "response": { "id": "resp_m03_a", "status": "in_progress" }
+            }),
+        ),
+        sse_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "id": "rs_m03_a", "type": "reasoning", "summary": [] }
+            }),
+        ),
+        sse_frame(
+            "response.reasoning_summary_text.delta",
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_m03_a",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": "Check "
+            }),
+        ),
+        sse_frame(
+            "response.reasoning_summary_text.delta",
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_m03_a",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": "logs"
+            }),
+        ),
+        sse_frame(
+            "response.reasoning_summary_text.done",
+            &json!({
+                "type": "response.reasoning_summary_text.done",
+                "item_id": "rs_m03_a",
+                "output_index": 0,
+                "summary_index": 0,
+                "text": "Check logs"
+            }),
+        ),
+        sse_frame(
+            "response.reasoning_summary_text.delta",
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_m03_a",
+                "output_index": 0,
+                "summary_index": 1,
+                "delta": "Run tests"
+            }),
+        ),
+        sse_frame(
+            "response.reasoning_summary_part.done",
+            &json!({
+                "type": "response.reasoning_summary_part.done",
+                "item_id": "rs_m03_a",
+                "output_index": 0,
+                "summary_index": 1,
+                "part": { "type": "summary_text", "text": "Run tests" }
+            }),
+        ),
+        sse_frame(
+            "response.output_item.done",
+            &json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "rs_m03_a",
+                    "type": "reasoning",
+                    "summary": [
+                        { "type": "summary_text", "text": "Check logs" },
+                        { "type": "summary_text", "text": "Run tests" }
+                    ]
+                }
+            }),
+        ),
+        sse_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {
+                    "id": "msg_m03_a",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        { "type": "output_text", "text": "" },
+                        { "type": "output_text", "text": "see docs." }
+                    ]
+                }
+            }),
+        ),
+        sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_m03_a",
+                "output_index": 1,
+                "content_index": 0,
+                "delta": "Summary: "
+            }),
+        ),
+        sse_frame(
+            "response.output_text.done",
+            &json!({
+                "type": "response.output_text.done",
+                "item_id": "msg_m03_a",
+                "output_index": 1,
+                "content_index": 0,
+                "text": "Summary: "
+            }),
+        ),
+        sse_frame(
+            "response.output_text.done",
+            &json!({
+                "type": "response.output_text.done",
+                "item_id": "msg_m03_a",
+                "output_index": 1,
+                "content_index": 1,
+                "text": "see docs."
+            }),
+        ),
+        sse_frame(
+            "response.content_part.done",
+            &json!({
+                "type": "response.content_part.done",
+                "item_id": "msg_m03_a",
+                "output_index": 1,
+                "content_index": 1,
+                "part": { "type": "output_text", "text": "see docs." }
+            }),
+        ),
+        sse_frame(
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_m03_a",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "rs_m03_a",
+                            "type": "reasoning",
+                            "summary": [
+                                { "type": "summary_text", "text": "Check logs" },
+                                { "type": "summary_text", "text": "Run tests" }
+                            ]
+                        },
+                        {
+                            "id": "msg_m03_a",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [
+                                { "type": "output_text", "text": "Summary: " },
+                                { "type": "output_text", "text": "see docs." }
+                            ]
+                        }
+                    ],
+                    "usage": { "input_tokens": 20, "output_tokens": 10, "total_tokens": 30 }
+                }
+            }),
+        ),
+    ]
+    .concat();
+
+    let persistent_case_a = json!({
+        "id": "resp_m03_a",
+        "status": "completed",
+        "output": [
+            {
+                "id": "rs_m03_a",
+                "type": "reasoning",
+                "summary": [
+                    { "type": "summary_text", "text": "Check logs" },
+                    { "type": "summary_text", "text": "Run tests" }
+                ]
+            },
+            {
+                "id": "msg_m03_a",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    { "type": "output_text", "text": "Summary: " },
+                    { "type": "output_text", "text": "see docs." }
+                ]
+            }
+        ],
+        "usage": { "input_tokens": 20, "output_tokens": 10, "total_tokens": 30 }
+    });
+
+    // Case B: Second reasoning summary has NO delta (only output_item.done / response.completed) +
+    //         Multi-part message where BOTH content_index 0 and content_index 1 stream via deltas
+    //         (neither dropped nor duplicated).
+    let sse_case_b = [
+        sse_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "id": "rs_m03_b", "type": "reasoning", "summary": [] }
+            }),
+        ),
+        sse_frame(
+            "response.reasoning_summary_text.delta",
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_m03_b",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": "Check logs"
+            }),
+        ),
+        sse_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": { "id": "msg_m03_b", "type": "message", "role": "assistant", "content": [] }
+            }),
+        ),
+        sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_m03_b",
+                "output_index": 1,
+                "content_index": 0,
+                "delta": "Part 0: "
+            }),
+        ),
+        sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_m03_b",
+                "output_index": 1,
+                "content_index": 1,
+                "delta": "Part 1."
+            }),
+        ),
+        sse_frame(
+            "response.output_item.done",
+            &json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": {
+                    "id": "msg_m03_b",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        { "type": "output_text", "text": "Part 0: " },
+                        { "type": "output_text", "text": "Part 1." }
+                    ]
+                }
+            }),
+        ),
+        sse_frame(
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_m03_b",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "rs_m03_b",
+                            "type": "reasoning",
+                            "summary": [
+                                { "type": "summary_text", "text": "Check logs" },
+                                { "type": "summary_text", "text": "Run tests" }
+                            ]
+                        },
+                        {
+                            "id": "msg_m03_b",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [
+                                { "type": "output_text", "text": "Part 0: " },
+                                { "type": "output_text", "text": "Part 1." }
+                            ]
+                        }
+                    ],
+                    "usage": { "input_tokens": 12, "output_tokens": 8, "total_tokens": 20 }
+                }
+            }),
+        ),
+    ]
+    .concat();
+
+    let persistent_case_b = json!({
+        "id": "resp_m03_b",
+        "status": "completed",
+        "output": [
+            {
+                "id": "rs_m03_b",
+                "type": "reasoning",
+                "summary": [
+                    { "type": "summary_text", "text": "Check logs" },
+                    { "type": "summary_text", "text": "Run tests" }
+                ]
+            },
+            {
+                "id": "msg_m03_b",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    { "type": "output_text", "text": "Part 0: " },
+                    { "type": "output_text", "text": "Part 1." }
+                ]
+            }
+        ],
+        "usage": { "input_tokens": 12, "output_tokens": 8, "total_tokens": 20 }
+    });
+
+    let (base_url, _hits, handle) = spawn_mock_server(vec![
+        MockHttpResponse::sse(sse_case_a),
+        MockHttpResponse::json("200 OK", &persistent_case_a),
+        MockHttpResponse::sse(sse_case_b),
+        MockHttpResponse::json("200 OK", &persistent_case_b),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::with_base_url("sk-model03-test", &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries())
+        .with_poll_config(Duration::ZERO, 4);
+
+    let collect_thought_and_text = |events: Vec<ModelStreamEvent>| -> (String, String) {
+        let mut thought = String::new();
+        let mut text = String::new();
+        for ev in events {
+            match ev {
+                ModelStreamEvent::ThoughtDelta { text: t, .. } => thought.push_str(&t),
+                ModelStreamEvent::TextDelta { text: t, .. } => text.push_str(&t),
+                _ => {}
+            }
+        }
+        (thought, text)
+    };
+
+    for (expected_thought, expected_text) in [
+        ("Check logs\nRun tests", "Summary: see docs."),
+        ("Check logs\nRun tests", "Part 0: Part 1."),
+    ] {
+        let mut sse_model = ModelConfig::new("gpt-6.3-astra");
+        sse_model.persistent_mode = false;
+        let sse_events: Vec<ModelStreamEvent> = client
+            .stream_turn(sample_request(sse_model))
+            .await
+            .expect("open sse stream")
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.expect("sse event"))
+            .collect();
+        let (sse_thought, sse_text) = collect_thought_and_text(sse_events);
+
+        let mut pers_model = ModelConfig::new("gpt-6.3-astra");
+        pers_model.persistent_mode = true;
+        let pers_events: Vec<ModelStreamEvent> = client
+            .stream_turn(sample_request(pers_model))
+            .await
+            .expect("open persistent stream")
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.expect("persistent event"))
+            .collect();
+        let (pers_thought, pers_text) = collect_thought_and_text(pers_events);
+
+        assert_eq!(sse_thought, expected_thought);
+        assert_eq!(pers_thought, expected_thought);
+        assert_eq!(sse_thought, pers_thought);
+
+        assert_eq!(sse_text, expected_text);
+        assert_eq!(pers_text, expected_text);
+        assert_eq!(sse_text, pers_text);
+    }
+
+    let _ = handle.await.expect("join server");
+}
+
+#[tokio::test]
+async fn model04_agent_loop_openai_sse_thought_deltas_and_trailing_signature_roundtrip_with_summary()
+ {
+    let sse_body = [
+        sse_frame(
+            "response.created",
+            &json!({
+                "type": "response.created",
+                "response": { "id": "resp_m04", "status": "in_progress" }
+            }),
+        ),
+        sse_frame(
+            "response.reasoning_summary_text.delta",
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_m04",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": "Inspecting "
+            }),
+        ),
+        sse_frame(
+            "response.reasoning_summary_text.delta",
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_m04",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": "git status."
+            }),
+        ),
+        sse_frame(
+            "response.output_item.done",
+            &json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "rs_m04",
+                    "type": "reasoning",
+                    "summary": [{ "type": "summary_text", "text": "Inspecting git status." }],
+                    "encrypted_content": "gAAAA_m04_encrypted"
+                }
+            }),
+        ),
+        sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_m04",
+                "output_index": 1,
+                "content_index": 0,
+                "delta": "All clean."
+            }),
+        ),
+        sse_frame(
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_m04",
+                    "status": "completed",
+                    "model": "gpt-6.3-astra",
+                    "output": [
+                        {
+                            "id": "rs_m04",
+                            "type": "reasoning",
+                            "summary": [{ "type": "summary_text", "text": "Inspecting git status." }],
+                            "encrypted_content": "gAAAA_m04_encrypted"
+                        },
+                        {
+                            "id": "msg_m04",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": "All clean." }]
+                        }
+                    ],
+                    "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 }
+                }
+            }),
+        ),
+    ]
+    .concat();
+
+    let (base_url, _captured, handle) =
+        spawn_mock_server(vec![MockHttpResponse::sse(sse_body)]).await;
+    let auth = OpenAiAuth::with_base_url("sk-test-m04", base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let (mut agent, _process) =
+        make_agent_loop_for_openai_test(client, ModelConfig::new("gpt-6.3-astra")).await;
+
+    agent
+        .submit_prompt("Check status", PromptMode::Normal)
+        .await
+        .expect("submit turn");
+    let _ = handle.await.expect("join server");
+
+    // Verify AgentLoop preserved unsigned coalesced summary thought + distinct signed empty thought.
+    let assistant_parts = agent
+        .tree()
+        .active_branch()
+        .expect("active branch")
+        .into_iter()
+        .find_map(|entry| match &entry.kind {
+            epsilon_proto::EntryKind::AssistantTurn { parts, .. } => Some(parts.clone()),
+            _ => None,
+        })
+        .expect("assistant turn");
+    assert_eq!(
+        assistant_parts,
+        vec![
+            epsilon_proto::AssistantPart::Thought {
+                text: "Inspecting git status.".to_owned(),
+                thought_signature: None,
+            },
+            epsilon_proto::AssistantPart::Thought {
+                text: String::new(),
+                thought_signature: Some(
+                    r#"{"id":"rs_m04","encrypted_content":"gAAAA_m04_encrypted"}"#.to_owned()
+                ),
+            },
+            epsilon_proto::AssistantPart::Text {
+                text: "All clean.".to_owned(),
+                thought_signature: None,
+            },
+        ]
+    );
+
+    // Replaying through project_model_request -> ResponsesRequest::from_model_request MUST attach
+    // the immediately-preceding unsigned summary to the OpenAI Reasoning item losslessly!
+    let next_req = agent
+        .project_model_request()
+        .expect("project_model_request");
+    let wire = ResponsesRequest::from_model_request(&next_req).expect("serialize wire");
+    let wire_json = serde_json::to_value(&wire).expect("wire json");
+    let input = wire_json["input"].as_array().expect("input array");
+
+    // input[0] = user message, input[1] = reasoning item with summary + encrypted_content, input[2] = assistant message
+    assert_eq!(
+        input[1],
+        json!({
+            "type": "reasoning",
+            "id": "rs_m04",
+            "summary": [{ "type": "summary_text", "text": "Inspecting git status." }],
+            "encrypted_content": "gAAAA_m04_encrypted"
+        })
+    );
+    assert_eq!(
+        input[2],
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "All clean." }]
+        })
+    );
+}
+
+#[test]
+fn model06_openai_wire_renders_gemini_executable_code_and_result_as_plain_output_text() {
+    let req = ModelRequest {
+        model: ModelConfig::new("gpt-6.3-astra"),
+        system_instruction: None,
+        contents: vec![
+            ModelMessage {
+                role: ModelMessageRole::User,
+                parts: vec![ModelPart::Text {
+                    text: "Compute 2+2".to_owned(),
+                    thought_signature: None,
+                }],
+            },
+            ModelMessage {
+                role: ModelMessageRole::Model,
+                parts: vec![
+                    ModelPart::ExecutableCode {
+                        language: "PYTHON".to_owned(),
+                        code: "print(2+2)".to_owned(),
+                        thought_signature: Some("sig-gemini-exec-opaque==".to_owned()),
+                    },
+                    ModelPart::CodeExecutionResult {
+                        outcome: "OUTCOME_OK".to_owned(),
+                        output: Some("4\n".to_owned()),
+                        thought_signature: Some("sig-gemini-res-opaque==".to_owned()),
+                    },
+                ],
+            },
+        ],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire = ResponsesRequest::from_model_request(&req).expect("serialize wire");
+    let wire_json = serde_json::to_value(&wire).expect("wire json");
+    let wire_str = wire_json.to_string();
+    assert!(!wire_str.contains("sig-gemini-exec-opaque=="));
+    assert!(!wire_str.contains("sig-gemini-res-opaque=="));
+    assert_eq!(
+        wire_json["input"][1],
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                { "type": "output_text", "text": "```python\nprint(2+2)\n```\n" },
+                { "type": "output_text", "text": "[code_execution:OUTCOME_OK]\n4\n" }
+            ]
+        })
+    );
+}
+
+#[test]
+fn model07_openai_wire_rejects_foreign_gemini_thought_signature_on_direct_request() {
+    let req = ModelRequest {
+        model: ModelConfig::new("gpt-6.3-astra"),
+        system_instruction: None,
+        contents: vec![
+            ModelMessage {
+                role: ModelMessageRole::User,
+                parts: vec![ModelPart::Text {
+                    text: "Hello".to_owned(),
+                    thought_signature: None,
+                }],
+            },
+            ModelMessage {
+                role: ModelMessageRole::Model,
+                parts: vec![
+                    ModelPart::Thought {
+                        text: "Unsigned pre-thought".to_owned(),
+                        thought_signature: None,
+                    },
+                    ModelPart::Thought {
+                        text: "Gemini thought".to_owned(),
+                        thought_signature: Some("sig-gemini-base64==".to_owned()),
+                    },
+                    ModelPart::Text {
+                        text: "Final answer".to_owned(),
+                        thought_signature: Some("sig-gemini-text==".to_owned()),
+                    },
+                ],
+            },
+        ],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire = ResponsesRequest::from_model_request(&req).expect("serialize wire");
+    let wire_json = serde_json::to_value(&wire).expect("wire json");
+    let wire_str = wire_json.to_string();
+    assert!(
+        !wire_str.contains("encrypted_content"),
+        "foreign Gemini signature must never become OpenAI encrypted_content: {wire_json}"
+    );
+    assert!(
+        !wire_str.contains("sig-gemini-base64=="),
+        "foreign Gemini signature leaked: {wire_json}"
+    );
+    assert!(
+        !wire_str.contains(r#""type":"reasoning""#),
+        "foreign Gemini thought must not emit OpenAI reasoning item: {wire_json}"
+    );
+    assert_eq!(
+        wire_json["input"][1],
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "Final answer" }]
+        })
+    );
 }

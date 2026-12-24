@@ -19,6 +19,13 @@ use crate::auth::redact_secret;
 /// when serializing `functionCall` / `functionResponse` parts back to Gemini.
 pub const SYNTHETIC_CALL_ID_PREFIX: &str = "__epsilon_synth_call_";
 
+/// Internal reversible escape prefix for explicit Gemini `functionCall.id` values that
+/// collide with [`SYNTHETIC_CALL_ID_PREFIX`], this prefix, or an already-used internal ID.
+///
+/// Format: `__epsilon_wire_call_<digits>_<raw_wire_id>`. Strictly `[a-z0-9_]` so escaped IDs
+/// are filename-safe, JSON-safe, and cross-provider safe while round-tripping verbatim on replay.
+const EXPLICIT_WIRE_CALL_ID_PREFIX: &str = "__epsilon_wire_call_";
+
 /// Empty JSON object `{}` used for toggleable Gemini server-side tools (`googleSearch`, `urlContext`, `codeExecution`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmptyObject {}
@@ -136,6 +143,38 @@ impl WirePart {
         }
     }
 
+    /// Construct a native `executableCode` part with an optional opaque `thoughtSignature`.
+    pub fn executable_code_with_signature(
+        language: impl Into<String>,
+        code: impl Into<String>,
+        thought_signature: Option<String>,
+    ) -> Self {
+        Self {
+            executable_code: Some(WireExecutableCode {
+                language: language.into(),
+                code: code.into(),
+            }),
+            thought_signature,
+            ..Self::default()
+        }
+    }
+
+    /// Construct a native `codeExecutionResult` part with an optional opaque `thoughtSignature`.
+    pub fn code_execution_result_with_signature(
+        outcome: impl Into<String>,
+        output: Option<String>,
+        thought_signature: Option<String>,
+    ) -> Self {
+        Self {
+            code_execution_result: Some(WireCodeExecutionResult {
+                outcome: outcome.into(),
+                output,
+            }),
+            thought_signature,
+            ..Self::default()
+        }
+    }
+
     /// Construct a `functionCall` part preserving the verbatim `thoughtSignature`.
     ///
     /// Omits the wire `id` field when `call.id` is empty or carries [`SYNTHETIC_CALL_ID_PREFIX`]
@@ -151,7 +190,7 @@ impl WirePart {
                     call.arguments.clone()
                 },
             }),
-            thought_signature: call.thought_signature.clone(),
+            thought_signature: sanitize_gemini_thought_signature(call.thought_signature.as_deref()),
             ..Self::default()
         }
     }
@@ -479,19 +518,27 @@ impl GenerateContentRequest {
                                 text,
                                 thought_signature,
                             } => {
-                                parts.push(WirePart::text_with_signature(
-                                    text.clone(),
-                                    thought_signature.clone(),
-                                ));
+                                let sanitized =
+                                    sanitize_gemini_thought_signature(thought_signature.as_deref());
+                                if !(text.is_empty()
+                                    && thought_signature.is_some()
+                                    && sanitized.is_none())
+                                {
+                                    parts.push(WirePart::text_with_signature(
+                                        text.clone(),
+                                        sanitized,
+                                    ));
+                                }
                             }
                             ModelPart::Thought {
                                 text,
                                 thought_signature,
                             } => {
-                                parts.push(WirePart::thought(
-                                    text.clone(),
-                                    thought_signature.clone(),
-                                ));
+                                let sanitized =
+                                    sanitize_gemini_thought_signature(thought_signature.as_deref());
+                                if !text.is_empty() || sanitized.is_some() {
+                                    parts.push(WirePart::thought(text.clone(), sanitized));
+                                }
                             }
                             ModelPart::FunctionCall(call) => {
                                 parts.push(WirePart::function_call(call));
@@ -505,12 +552,40 @@ impl GenerateContentRequest {
                                     image.base64_data.clone(),
                                 ));
                             }
+                            ModelPart::ExecutableCode {
+                                language,
+                                code,
+                                thought_signature,
+                            } => {
+                                let sanitized =
+                                    sanitize_gemini_thought_signature(thought_signature.as_deref());
+                                parts.push(WirePart::executable_code_with_signature(
+                                    language.clone(),
+                                    code.clone(),
+                                    sanitized,
+                                ));
+                            }
+                            ModelPart::CodeExecutionResult {
+                                outcome,
+                                output,
+                                thought_signature,
+                            } => {
+                                let sanitized =
+                                    sanitize_gemini_thought_signature(thought_signature.as_deref());
+                                parts.push(WirePart::code_execution_result_with_signature(
+                                    outcome.clone(),
+                                    output.clone(),
+                                    sanitized,
+                                ));
+                            }
                         }
                     }
-                    contents.push(WireContent {
-                        role: Some(role.to_owned()),
-                        parts,
-                    });
+                    if !parts.is_empty() || message.parts.is_empty() {
+                        contents.push(WireContent {
+                            role: Some(role.to_owned()),
+                            parts,
+                        });
+                    }
                 }
                 ModelMessageRole::Tool => {
                     // Keep all `functionResponse` parts strictly contiguous in a single
@@ -556,22 +631,59 @@ impl GenerateContentRequest {
                                 text,
                                 thought_signature,
                             } => {
-                                trailing_user_parts.push(WirePart::text_with_signature(
-                                    text.clone(),
-                                    thought_signature.clone(),
-                                ));
+                                let sanitized =
+                                    sanitize_gemini_thought_signature(thought_signature.as_deref());
+                                if !(text.is_empty()
+                                    && thought_signature.is_some()
+                                    && sanitized.is_none())
+                                {
+                                    trailing_user_parts.push(WirePart::text_with_signature(
+                                        text.clone(),
+                                        sanitized,
+                                    ));
+                                }
                             }
                             ModelPart::Thought {
                                 text,
                                 thought_signature,
                             } => {
-                                trailing_user_parts.push(WirePart::thought(
-                                    text.clone(),
-                                    thought_signature.clone(),
-                                ));
+                                let sanitized =
+                                    sanitize_gemini_thought_signature(thought_signature.as_deref());
+                                if !text.is_empty() || sanitized.is_some() {
+                                    trailing_user_parts
+                                        .push(WirePart::thought(text.clone(), sanitized));
+                                }
                             }
                             ModelPart::FunctionCall(call) => {
                                 trailing_user_parts.push(WirePart::function_call(call));
+                            }
+                            ModelPart::ExecutableCode {
+                                language,
+                                code,
+                                thought_signature,
+                            } => {
+                                let sanitized =
+                                    sanitize_gemini_thought_signature(thought_signature.as_deref());
+                                trailing_user_parts.push(WirePart::executable_code_with_signature(
+                                    language.clone(),
+                                    code.clone(),
+                                    sanitized,
+                                ));
+                            }
+                            ModelPart::CodeExecutionResult {
+                                outcome,
+                                output,
+                                thought_signature,
+                            } => {
+                                let sanitized =
+                                    sanitize_gemini_thought_signature(thought_signature.as_deref());
+                                trailing_user_parts.push(
+                                    WirePart::code_execution_result_with_signature(
+                                        outcome.clone(),
+                                        output.clone(),
+                                        sanitized,
+                                    ),
+                                );
                             }
                         }
                     }
@@ -905,7 +1017,11 @@ pub fn collect_request_call_ids(req: &ModelRequest) -> BTreeSet<String> {
                         ids.insert(trimmed.to_owned());
                     }
                 }
-                ModelPart::Text { .. } | ModelPart::Thought { .. } | ModelPart::InlineImage(_) => {}
+                ModelPart::Text { .. }
+                | ModelPart::Thought { .. }
+                | ModelPart::InlineImage(_)
+                | ModelPart::ExecutableCode { .. }
+                | ModelPart::CodeExecutionResult { .. } => {}
             }
         }
     }
@@ -1000,6 +1116,7 @@ impl BlockedTerminalOutcome {
 pub struct StreamChunkConverter {
     used_call_ids: BTreeSet<String>,
     next_call_index: u64,
+    next_explicit_escape_index: u64,
     latest_usage: Option<TokenUsage>,
     latest_finish_reason: Option<String>,
     blocked_outcome: Option<BlockedTerminalOutcome>,
@@ -1012,6 +1129,7 @@ impl Default for StreamChunkConverter {
         Self {
             used_call_ids: BTreeSet::new(),
             next_call_index: 0,
+            next_explicit_escape_index: 0,
             latest_usage: None,
             latest_finish_reason: None,
             blocked_outcome: None,
@@ -1051,6 +1169,25 @@ impl StreamChunkConverter {
         loop {
             let candidate = format!("{SYNTHETIC_CALL_ID_PREFIX}{}", self.next_call_index);
             self.next_call_index += 1;
+            if self.used_call_ids.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
+    fn register_explicit_call_id(&mut self, raw: &str) -> String {
+        if !raw.starts_with(SYNTHETIC_CALL_ID_PREFIX)
+            && !raw.starts_with(EXPLICIT_WIRE_CALL_ID_PREFIX)
+            && self.used_call_ids.insert(raw.to_owned())
+        {
+            return raw.to_owned();
+        }
+        loop {
+            let candidate = format!(
+                "{EXPLICIT_WIRE_CALL_ID_PREFIX}{}_{raw}",
+                self.next_explicit_escape_index
+            );
+            self.next_explicit_escape_index += 1;
             if self.used_call_ids.insert(candidate.clone()) {
                 return candidate;
             }
@@ -1110,25 +1247,12 @@ impl StreamChunkConverter {
 
         if let Some(candidate) = chunk.candidates.first() {
             if let Some(ref content) = candidate.content {
-                // Pre-register explicit IDs in this chunk so an omitted ID appearing earlier
-                // in the same chunk never collides with a later explicit ID.
-                for part in &content.parts {
-                    if let Some(ref fc) = part.function_call
-                        && let Some(existing) = fc.id.as_deref().map(str::trim)
-                        && !existing.is_empty()
-                    {
-                        self.used_call_ids.insert(existing.to_owned());
-                    }
-                }
-
                 for part in &content.parts {
                     if let Some(ref fc) = part.function_call {
                         let tool = ToolRegistry::validate_tool_name(&fc.name)?;
                         let id = match fc.id.as_deref().map(str::trim) {
                             Some(existing) if !existing.is_empty() => {
-                                let owned = existing.to_owned();
-                                self.used_call_ids.insert(owned.clone());
-                                owned
+                                self.register_explicit_call_id(existing)
                             }
                             _ => self.next_synthetic_call_id(),
                         };
@@ -1155,29 +1279,16 @@ impl StreamChunkConverter {
                         }
                     } else if let Some(ref exec) = part.executable_code {
                         self.current_phase = StreamWatchdogPhase::ServerToolInProgress;
-                        let lang = exec.language.trim().to_ascii_lowercase();
-                        let code = exec.code.trim_end_matches('\n');
-                        let text = if lang.is_empty() || lang == "language_unspecified" {
-                            format!("```\n{code}\n```\n")
-                        } else {
-                            format!("```{lang}\n{code}\n```\n")
-                        };
-                        events.push(ModelStreamEvent::TextDelta {
-                            text,
+                        events.push(ModelStreamEvent::ExecutableCode {
+                            language: exec.language.clone(),
+                            code: exec.code.clone(),
                             thought_signature: part.thought_signature.clone(),
                         });
                     } else if let Some(ref result) = part.code_execution_result {
                         self.current_phase = StreamWatchdogPhase::ServerToolInProgress;
-                        let outcome = result.outcome.trim();
-                        let output = result.output.as_deref().unwrap_or("").trim_end();
-                        let text = match (outcome.is_empty(), output.is_empty()) {
-                            (false, false) => format!("[code_execution:{outcome}]\n{output}\n"),
-                            (false, true) => format!("[code_execution:{outcome}]\n"),
-                            (true, false) => format!("[code_execution]\n{output}\n"),
-                            (true, true) => "[code_execution]\n".to_owned(),
-                        };
-                        events.push(ModelStreamEvent::TextDelta {
-                            text,
+                        events.push(ModelStreamEvent::CodeExecutionResult {
+                            outcome: result.outcome.clone(),
+                            output: result.output.clone(),
                             thought_signature: part.thought_signature.clone(),
                         });
                     } else if part.text.is_some() || part.thought_signature.is_some() {
@@ -1246,10 +1357,53 @@ impl StreamChunkConverter {
 
 fn wire_call_id(id: &str) -> Option<String> {
     let trimmed = id.trim();
+    if let Some(rest) = trimmed.strip_prefix(EXPLICIT_WIRE_CALL_ID_PREFIX) {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && rest.as_bytes().get(digits) == Some(&b'_') {
+            let raw = &rest[digits + 1..];
+            if !raw.is_empty() {
+                return Some(raw.to_owned());
+            }
+        }
+    }
     if trimmed.is_empty() || trimmed.starts_with(SYNTHETIC_CALL_ID_PREFIX) {
         None
     } else {
         Some(id.to_owned())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForeignOpenAiReasoningSignature {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    encrypted_content: Option<String>,
+}
+
+fn is_foreign_openai_reasoning_signature(sig: &str) -> bool {
+    let trimmed = sig.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_str::<ForeignOpenAiReasoningSignature>(trimmed) else {
+        return false;
+    };
+    let has_id = parsed.id.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_enc = parsed
+        .encrypted_content
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    has_id || has_enc
+}
+
+fn sanitize_gemini_thought_signature(sig: Option<&str>) -> Option<String> {
+    let sig = sig?;
+    if is_foreign_openai_reasoning_signature(sig) {
+        None
+    } else {
+        Some(sig.to_owned())
     }
 }
 
