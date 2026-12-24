@@ -1746,6 +1746,7 @@ async fn pair_v3_join_inner(
                     last_seen_ms: Some(completion_now_ms),
                     bound_origin: None,
                     tunnel_x25519_pubkey_hex: None,
+                    webauthn_credential: None,
                 };
                 Ok(MeshPairingV3JoinResult {
                     host_peer_id: bundle.host_peer_id.clone(),

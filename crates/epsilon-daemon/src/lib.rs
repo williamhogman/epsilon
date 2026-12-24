@@ -32,6 +32,7 @@ pub mod server;
 pub mod state;
 pub mod transfer;
 pub mod web_pairing;
+pub mod webauthn_rpc;
 pub mod workspace_file;
 
 pub use blob_store::{

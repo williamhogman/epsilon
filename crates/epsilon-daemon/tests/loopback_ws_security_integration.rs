@@ -202,6 +202,7 @@ impl LoopbackFixture {
                 last_seen_ms: Some(now_ms),
                 bound_origin: Some(paired_origin.clone()),
                 tunnel_x25519_pubkey_hex: Some(paired_x25519.public_key_hex()),
+                webauthn_credential: None,
             })
             .expect("upsert paired");
         peer_store
@@ -220,6 +221,7 @@ impl LoopbackFixture {
                 last_seen_ms: None,
                 bound_origin: Some(paired_origin.clone()),
                 tunnel_x25519_pubkey_hex: None,
+                webauthn_credential: None,
             })
             .expect("upsert revoked");
         peer_store.revoke_peer(&revoked_ed25519.peer_id());
@@ -239,6 +241,7 @@ impl LoopbackFixture {
                 last_seen_ms: None,
                 bound_origin: Some(paired_origin.clone()),
                 tunnel_x25519_pubkey_hex: None,
+                webauthn_credential: None,
             })
             .expect("upsert expired");
 

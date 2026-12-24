@@ -846,6 +846,7 @@ impl DaemonState {
                 last_seen_ms: None,
                 bound_origin: None,
                 tunnel_x25519_pubkey_hex: None,
+                webauthn_credential: None,
             };
             peer_store.upsert_peer(record).map_err(map_core_err)?;
             let store_to_save = peer_store.clone();
@@ -987,6 +988,7 @@ impl DaemonState {
                 last_seen_ms: Some(now_ms),
                 bound_origin: None,
                 tunnel_x25519_pubkey_hex: None,
+                webauthn_credential: None,
             };
             peer_store
                 .upsert_peer(inviter_record)
@@ -1119,6 +1121,7 @@ impl DaemonState {
             last_seen_ms: Some(now_ms),
             bound_origin: None,
             tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
         };
 
         peer_store

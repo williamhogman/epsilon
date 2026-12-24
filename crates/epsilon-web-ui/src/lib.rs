@@ -65,11 +65,11 @@ pub use state::{
     ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, BudgetSummarySnapshot,
     DEFAULT_MODEL_NAME, DaemonInfoSnapshot, DiagnosticErrorEntry, DivergentBranchNotice,
     FALLBACK_MODELS, ImageMarkerView, InboundPolicySnapshot, InboxFilterCounts,
-    MAX_DIAGNOSTIC_ERRORS, MeshStatusSnapshot, QueuedPromptChip, RemoteInboxNodeStatus,
-    RemoteSessionContext, RendezvousPairingView, SwarmKey, SwarmTreeRow, ThoughtBlockState,
-    TreeNodeRow, UiTrustMode, WebCardChoice, WebCardKind, WebCardStatus, WebCardView,
-    WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState, extract_mentions,
-    model_badges, thinking_level_label,
+    MAX_DIAGNOSTIC_ERRORS, MeshStatusSnapshot, PwaPendingUpdate, PwaReleaseVerification,
+    QueuedPromptChip, RelayFailoverState, RemoteInboxNodeStatus, RemoteSessionContext,
+    RendezvousPairingView, SwarmKey, SwarmTreeRow, ThoughtBlockState, TreeNodeRow, UiTrustMode,
+    WebCardChoice, WebCardKind, WebCardStatus, WebCardView, WebSessionSummary, WebSwarmSummary,
+    WebTranscriptItem, WebUiState, extract_mentions, model_badges, thinking_level_label,
 };
 pub use transport::{
     ActiveModal, ConnectionStatus, EnvelopeCodec, InboxFilter, InspectorTab, PlaintextJsonCodec,
@@ -3611,6 +3611,7 @@ mod tests {
             last_seen_ms: Some(2_000),
             bound_origin: None,
             tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
         };
 
         // 1. Solo node (`mesh.list` returns 0 active peers) must NOT enqueue `refresh_remote: true`.

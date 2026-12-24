@@ -3651,6 +3651,7 @@ mod tests {
             last_seen_ms: Some(now_ms),
             bound_origin: None,
             tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
         };
 
         let list_json = json!({
@@ -4067,6 +4068,7 @@ mod tests {
                 last_seen_ms: Some(now_ms),
                 bound_origin: None,
                 tunnel_x25519_pubkey_hex: None,
+                webauthn_credential: None,
             });
         }
 

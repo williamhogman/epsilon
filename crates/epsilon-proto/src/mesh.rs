@@ -172,6 +172,43 @@ pub enum StreamScope {
     },
 }
 
+/// Enrolled WebAuthn `ES256` (`P-256`) passkey record persisted on a browser `PeerRecord`
+/// for mandatory `UV=1` hardware approval enforcement (`[D68]`, `[D70]`, `PR-08`, ADR 0027).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAuthnCredentialRecord {
+    /// Unpadded RFC 4648 base64url-encoded WebAuthn credential ID.
+    pub credential_id_b64url: String,
+    /// Expected Relying Party ID (lowercase hostname, e.g. `"app.example.com"`).
+    pub rp_id: String,
+    /// Exact bound browser origin (e.g. `"https://app.example.com"`).
+    pub origin: String,
+    /// 64-character lowercase hex-encoded P-256 affine X coordinate (32 bytes).
+    pub cose_x_hex: String,
+    /// 64-character lowercase hex-encoded P-256 affine Y coordinate (32 bytes).
+    pub cose_y_hex: String,
+    /// Last verified authenticator monotonic signature counter.
+    #[serde(default)]
+    pub sign_count: u32,
+    /// Timestamp (ms since epoch) when the credential was enrolled.
+    pub enrolled_at_ms: u64,
+}
+
+/// WebAuthn `ES256` (`P-256`) `webauthn.get` assertion attached to a browser peer's
+/// `card.respond` approval request (`[D68]`, `[D70]`, `PR-08`, ADR 0027).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAuthnApprovalAssertion {
+    /// Unpadded base64url-encoded credential ID matching the enrolled `WebAuthnCredentialRecord`.
+    pub credential_id_b64url: String,
+    /// Unpadded base64url-encoded raw `authenticatorData` bytes (min 37 bytes).
+    pub authenticator_data_b64url: String,
+    /// Unpadded base64url-encoded raw UTF-8 `clientDataJSON` bytes.
+    pub client_data_json_b64url: String,
+    /// Unpadded base64url-encoded ASN.1 DER `ES256` (`P-256`) ECDSA signature bytes.
+    pub signature_der_b64url: String,
+}
+
 /// Persisted peer membership record inside a node's Personal Mesh peer directory (`[D66]`, `[D67]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRecord {
@@ -198,6 +235,8 @@ pub struct PeerRecord {
     pub bound_origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_x25519_pubkey_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webauthn_credential: Option<WebAuthnCredentialRecord>,
 }
 
 /// Out-of-band onboarding token bootstrapping a new peer into a Personal Mesh (`[D66]`, `[D67]`).
@@ -676,9 +715,11 @@ pub enum DaemonRpcMethod {
     #[serde(rename = "swarm.sync.pull")]
     SwarmSyncPull,
 
-    // --- OwnerAdmin (42) ---
+    // --- OwnerAdmin ---
     #[serde(rename = "daemon.drain")]
     DaemonDrain,
+    #[serde(rename = "mesh.webauthn.enroll")]
+    MeshWebauthnEnroll,
     #[serde(rename = "project.create")]
     ProjectCreate,
     #[serde(rename = "project.update")]
@@ -1030,8 +1071,9 @@ impl DaemonRpcMethod {
         Self::SwarmSyncConfigure,
         Self::SwarmSyncPush,
         Self::SwarmSyncPull,
-        // OwnerAdmin (42)
+        // OwnerAdmin
         Self::DaemonDrain,
+        Self::MeshWebauthnEnroll,
         Self::ProjectCreate,
         Self::ProjectUpdate,
         Self::ProjectDelete,
@@ -1229,6 +1271,7 @@ impl DaemonRpcMethod {
             Self::SwarmSyncPull => "swarm.sync.pull",
             // OwnerAdmin
             Self::DaemonDrain => "daemon.drain",
+            Self::MeshWebauthnEnroll => "mesh.webauthn.enroll",
             Self::ProjectCreate => "project.create",
             Self::ProjectUpdate => "project.update",
             Self::ProjectDelete => "project.delete",
@@ -1427,6 +1470,7 @@ impl DaemonRpcMethod {
             "swarm.sync.pull" => Some(Self::SwarmSyncPull),
             // OwnerAdmin
             "daemon.drain" => Some(Self::DaemonDrain),
+            "mesh.webauthn.enroll" => Some(Self::MeshWebauthnEnroll),
             "project.create" => Some(Self::ProjectCreate),
             "project.update" => Some(Self::ProjectUpdate),
             "project.delete" => Some(Self::ProjectDelete),
@@ -1625,6 +1669,7 @@ impl DaemonRpcMethod {
             | Self::SwarmSyncPull => RpcAccessClass::LocalOnly,
 
             Self::DaemonDrain
+            | Self::MeshWebauthnEnroll
             | Self::ProjectCreate
             | Self::ProjectUpdate
             | Self::ProjectDelete
@@ -2308,7 +2353,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 186);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 187);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -2337,7 +2382,7 @@ mod tests {
         }
 
         assert_eq!(counts[&RpcAccessClass::LocalOnly], 33);
-        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 61);
+        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 62);
         assert_eq!(counts[&RpcAccessClass::ProjectMutate], 44);
         assert_eq!(counts[&RpcAccessClass::ScopedRead], 34);
         assert_eq!(counts[&RpcAccessClass::NodeRead], 13);

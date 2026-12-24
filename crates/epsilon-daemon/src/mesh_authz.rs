@@ -1332,6 +1332,9 @@ impl DaemonState {
                 }
                 Ok(())
             }
+            // Browser peer WebAuthn enrollment is strictly self-scoped inside `rpc_mesh_webauthn_enroll`
+            // (enforces `target_peer_id == caller.peer_id`, `bound_origin` match, and first-time only).
+            DaemonRpcMethod::MeshWebauthnEnroll => Ok(()),
             _ => Err(mesh_rpc_error(
                 MeshErrorKind::AuthDenied,
                 format!(

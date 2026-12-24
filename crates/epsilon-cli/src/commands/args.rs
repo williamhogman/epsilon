@@ -713,6 +713,8 @@ pub enum Commands {
     Artifact(crate::commands::show::ArtifactArgs),
     /// Inspect zero-token session telemetry, record post-session reflections, and run synthesis.
     Telemetry(crate::telemetry::TelemetryArgs),
+    /// Sign and verify Ed25519 PWA release manifests (`sign-pwa`, `verify-pwa`).
+    Release(ReleaseArgs),
 }
 
 /// Provider choice for `epsilon setup --provider`.
@@ -2546,6 +2548,61 @@ pub enum GitSyncCommands {
         chunk_size: Option<usize>,
 
         /// Emit machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Signed PWA release manifest subcommands (`epsilon release`).
+#[derive(Debug, Args)]
+pub struct ReleaseArgs {
+    #[command(subcommand)]
+    pub command: ReleaseCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReleaseCommands {
+    /// Compute SHA-256 digests of allowlisted PWA assets and write a signed `release-manifest.json` + `.sig`.
+    SignPwa {
+        /// Directory containing the static PWA bundle.
+        #[arg(long, value_name = "PWA_DIR")]
+        dir: PathBuf,
+
+        /// Ed25519 private signing key file (32 raw bytes, 64-char hex, or JSON `secret_key_hex`).
+        #[arg(long, value_name = "ED25519_KEY_FILE")]
+        key: PathBuf,
+
+        /// Release version label (e.g. `0.1.0`).
+        #[arg(long, value_name = "VER")]
+        version: String,
+
+        /// Strictly monotonic anti-downgrade release epoch (`>= 1`).
+        #[arg(long, value_name = "N")]
+        epoch: u64,
+
+        /// Optional output directory for `release-manifest.json` and `.sig` (defaults to `--dir`).
+        #[arg(long, value_name = "DIR")]
+        out_dir: Option<PathBuf>,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify `release-manifest.json`, its Ed25519 signature, anti-downgrade epoch, and every asset SHA-256.
+    VerifyPwa {
+        /// Directory containing the signed static PWA bundle.
+        #[arg(long, value_name = "PWA_DIR")]
+        dir: PathBuf,
+
+        /// Expected 64-character hex Ed25519 release signing public key.
+        #[arg(long, value_name = "HEX")]
+        pubkey: String,
+
+        /// Minimum required anti-downgrade epoch (defaults to `1`).
+        #[arg(long, default_value_t = 1, value_name = "N")]
+        min_epoch: u64,
+
+        /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
     },

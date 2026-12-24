@@ -132,6 +132,7 @@ fn mk_peer_record(
         last_seen_ms: Some(1_000_000),
         bound_origin: None,
         tunnel_x25519_pubkey_hex: None,
+        webauthn_credential: None,
     }
 }
 

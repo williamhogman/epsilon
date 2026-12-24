@@ -14,11 +14,13 @@ pub mod error;
 pub mod keys;
 pub mod noise_ik;
 pub mod pairing;
+pub mod release_manifest;
 pub mod rendezvous;
 pub mod rendezvous_v2;
 pub mod spake2;
 #[cfg(feature = "transport")]
 pub mod transport;
+pub mod webauthn;
 pub mod x25519;
 
 pub use approval::{
@@ -53,6 +55,13 @@ pub use pairing::{
     format_pairing_uri_v3, format_sas_display, normalize_rendezvous_v2_url, parse_pairing_uri_v3,
     verify_host_proof_mac_ct, verify_joiner_proof_mac_ct, verify_sas_code_ct,
 };
+pub use release_manifest::{
+    MAX_PWA_ASSET_PATH_LEN, MAX_PWA_RELEASE_FILES, MAX_PWA_RELEASE_VERSION_LEN,
+    OPTIONAL_PWA_RELEASE_FILES, PWA_RELEASE_MANIFEST_DOMAIN, PwaReleaseManifest,
+    PwaReleaseSignature, REQUIRED_PWA_RELEASE_FILES, sign_pwa_release_manifest,
+    validate_manifest_structure, validate_pwa_asset_path, verify_asset_digest,
+    verify_pwa_release_manifest,
+};
 pub use rendezvous::{
     format_pairing_uri, hash_swarm_id, open_rendezvous_envelope, parse_pairing_uri, rendezvous_aad,
     seal_rendezvous_envelope,
@@ -73,6 +82,15 @@ pub use spake2::{
 };
 #[cfg(feature = "transport")]
 pub use transport::BusTransport;
+pub use webauthn::{
+    APPROVAL_CARD_RESPONSE_DOMAIN, WEBAUTHN_APPROVAL_CHALLENGE_DOMAIN, WEBAUTHN_FLAG_UP,
+    WEBAUTHN_FLAG_UV, WEBAUTHN_MAX_AUTH_DATA_LEN, WEBAUTHN_MAX_CLIENT_DATA_LEN,
+    WEBAUTHN_MAX_CREDENTIAL_ID_LEN, WEBAUTHN_MAX_DER_SIG_LEN, WEBAUTHN_MIN_AUTH_DATA_LEN,
+    canonical_webauthn_approval_digest, compute_webauthn_approval_challenge,
+    compute_webauthn_approval_challenge_b64url, decode_base64url_nopad, encode_base64url_nopad,
+    extract_origin_host, p256_public_coords_from_seed, parse_and_validate_webauthn_enrollment,
+    sign_webauthn_approval_assertion_es256, verify_webauthn_approval_assertion,
+};
 pub use x25519::{X25519_KEY_LEN, X25519KeyPair};
 pub use zeroize::{Zeroize, Zeroizing};
 

@@ -2407,7 +2407,11 @@
       if (e2eeActive) {
         const inner = Object.assign({}, req);
         delete inner.target_peer;
-        e2eeCarrier.sendRpc(targetPeer, inner);
+        if (isBrowserApprovalCardRespond(inner)) {
+          maybeAttachWebAuthnAndSendApproval(targetPeer, inner);
+        } else {
+          e2eeCarrier.sendRpc(targetPeer, inner);
+        }
       } else if (legacyOpen) {
         const inner = targetPeer ? Object.assign({}, req) : req;
         if (targetPeer) delete inner.target_peer;
@@ -3563,6 +3567,12 @@
       dispatchUiEvent({ type: "refresh_diagnostics" }, true);
     } else if (action === "clear-diagnostic-errors") {
       dispatchUiEvent({ type: "clear_diagnostic_errors" }, true);
+    } else if (action === "activate-pwa-update") {
+      activatePendingPwaUpdate();
+    } else if (action === "enroll-webauthn-passkey") {
+      enrollWebAuthnPasskey(null);
+    } else if (action === "clear-blind-relay-config") {
+      clearBlindRelayConfig();
     } else if (action === "toggle-trace") {
       pendingTraceAnchor = captureTraceViewportAnchor();
       dispatchUiEvent({ type: "toggle_trace" }, true);
@@ -3888,6 +3898,8 @@
       }
     } else if (action === "post-board") {
       submitBoardForm(form);
+    } else if (action === "blind-relay-config") {
+      submitBlindRelayConfigForm(form);
     } else if (action === "create-session") {
       const wsInput = form.querySelector('input[name="workspace_path"]');
       const titleInput = form.querySelector('input[name="title"]');
@@ -4441,8 +4453,16 @@
   const E2EE_PEERS_STORAGE_KEY = "eps_e2ee_paired_peers_v1";
   const E2EE_LAST_ROUTE_KEY = "eps_e2ee_last_route_v1";
   const LOOPBACK_PREF_KEY = "eps_loopback_pref";
+  const BLIND_RELAY_CONFIG_KEY = "eps_blind_relay_config_v1";
+  const WEBAUTHN_CRED_STORAGE_KEY = "eps_webauthn_passkey_v1";
+  const PWA_TOFU_PIN_STORAGE_KEY = "eps_pwa_tofu_pin_v1";
+  const RELAY_BACKOFF_MIN_MS = 250;
+  const RELAY_BACKOFF_MAX_MS = 8000;
 
   let e2eeCarrier = null;
+  let lastHostedInfo = null;
+  let pwaSwRegistration = null;
+  let inMemoryPairingInvite = "";
 
   function bytesToBase64(bytes) {
     let bin = "";
@@ -4459,6 +4479,361 @@
       out[i] = bin.charCodeAt(i);
     }
     return out;
+  }
+
+  function bytesToBase64UrlNoPad(bytes) {
+    return bytesToBase64(bytes)
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/g, "");
+  }
+
+  function base64UrlNoPadToBytes(b64url) {
+    const padded = b64url.replace(/-/g, "+").replace(/_/g, "/");
+    const padLen = (4 - (padded.length % 4)) % 4;
+    return base64ToBytes(padded + "=".repeat(padLen));
+  }
+
+  function bytesToHex(bytes) {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+      out += bytes[i].toString(16).padStart(2, "0");
+    }
+    return out;
+  }
+
+  function normalizeRelayWssUrl(rawUrl, defaultPath) {
+    if (typeof rawUrl !== "string") return null;
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      let wsScheme = null;
+      if (parsed.protocol === "https:" || parsed.protocol === "wss:") {
+        wsScheme = "wss:";
+      } else if (
+        (parsed.protocol === "http:" || parsed.protocol === "ws:") &&
+        isLoopbackHost(parsed.hostname)
+      ) {
+        wsScheme = "ws:";
+      } else {
+        return null;
+      }
+      const path =
+        parsed.pathname && parsed.pathname !== "/"
+          ? parsed.pathname
+          : defaultPath || "/v1/relay/client/ws";
+      return `${wsScheme}//${parsed.host}${path}`;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function relayDisplayHost(wsUrl) {
+    try {
+      return new URL(wsUrl).host;
+    } catch (_) {
+      return wsUrl;
+    }
+  }
+
+  function loadBlindRelayConfig() {
+    try {
+      const raw = window.localStorage.getItem(BLIND_RELAY_CONFIG_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !Array.isArray(parsed.relays)) return null;
+      const relays = Array.from(
+        new Set(
+          parsed.relays
+            .map((u) => normalizeRelayWssUrl(u, "/v1/relay/client/ws"))
+            .filter(Boolean)
+        )
+      ).slice(0, 2);
+      if (relays.length === 0) return null;
+      // MUST-5: Scrub any legacy persisted `pairing_invite` field immediately; persist ONLY `{ relays }`.
+      if (Object.prototype.hasOwnProperty.call(parsed, "pairing_invite")) {
+        try {
+          window.localStorage.setItem(BLIND_RELAY_CONFIG_KEY, JSON.stringify({ relays }));
+        } catch (_) {}
+      }
+      return { relays };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function pushRelayFailoverStatusToWasm(statusObj) {
+    if (!wasm || typeof wasm.set_relay_failover_status !== "function") return;
+    callWithString(wasm.set_relay_failover_status, JSON.stringify(statusObj));
+    scheduleRender();
+  }
+
+  function submitBlindRelayConfigForm(form) {
+    const primaryInput = form.querySelector('input[name="primary_relay_url"]');
+    const failoverInput = form.querySelector('input[name="failover_relay_url"]');
+    const inviteInput = form.querySelector('input[name="pairing_invite"]');
+    const primaryRaw = primaryInput ? primaryInput.value.trim() : "";
+    const failoverRaw = failoverInput ? failoverInput.value.trim() : "";
+    const inviteRaw = inviteInput ? inviteInput.value.trim() : "";
+    // MUST-5: Clear invite/PIN input immediately and NEVER write it to localStorage/sessionStorage!
+    if (inviteInput) {
+      inviteInput.value = "";
+    }
+
+    const defaultPath =
+      (lastHostedInfo && lastHostedInfo.relay_ws_path) || "/v1/relay/client/ws";
+    const relays = [];
+    const primaryWs = normalizeRelayWssUrl(primaryRaw, defaultPath);
+    if (!primaryWs) return;
+    relays.push(primaryWs);
+    if (failoverRaw) {
+      const failoverWs = normalizeRelayWssUrl(failoverRaw, defaultPath);
+      if (failoverWs && failoverWs !== primaryWs) {
+        relays.push(failoverWs);
+      }
+    }
+
+    // Persist strictly `{ relays }` — zero secrets in Web Storage.
+    const persistedCfg = { relays };
+    try {
+      window.localStorage.setItem(
+        BLIND_RELAY_CONFIG_KEY,
+        JSON.stringify(persistedCfg)
+      );
+    } catch (_) {}
+
+    // Keep any submitted invite/PIN strictly in ephemeral JS memory for the active pairing flow.
+    inMemoryPairingInvite = inviteRaw;
+
+    const activeHost = relayDisplayHost(relays[0]);
+    if (wasm && typeof wasm.set_trust_mode === "function") {
+      callWithString(
+        wasm.set_trust_mode,
+        JSON.stringify({
+          trust_mode: {
+            mode: "blind_relay_only",
+            relay_label: activeHost,
+          },
+          direct_multi_peer_mode: true,
+        })
+      );
+    }
+    pushRelayFailoverStatusToWasm({
+      relays,
+      active_relay: activeHost,
+      active_relay_index: 0,
+      failover_count: 0,
+      last_failover_reason: null,
+      status: "connecting",
+    });
+
+    hostedE2eeMode = true;
+    if (e2eeCarrier && typeof e2eeCarrier.stop === "function") {
+      e2eeCarrier.stop();
+    }
+    e2eeCarrier = createE2eeCarrier(lastHostedInfo, {
+      relays,
+      inMemoryInvite: inMemoryPairingInvite,
+    });
+    inMemoryPairingInvite = "";
+    e2eeCarrier.start();
+    scheduleRender();
+  }
+
+  function clearBlindRelayConfig() {
+    inMemoryPairingInvite = "";
+    try {
+      window.localStorage.removeItem(BLIND_RELAY_CONFIG_KEY);
+    } catch (_) {}
+    pushRelayFailoverStatusToWasm({
+      relays: [],
+      active_relay: null,
+      active_relay_index: null,
+      failover_count: 0,
+      last_failover_reason: null,
+      status: "",
+    });
+    applyTrustModeToWasm(lastHostedInfo);
+    scheduleRender();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 3: WebAuthn ES256 (P-256) UV=1 Passkey Enrollment & Hardware Approvals
+  // ---------------------------------------------------------------------------
+
+  function isBrowserApprovalCardRespond(rpcObj) {
+    if (!rpcObj || rpcObj.method !== "card.respond" || !rpcObj.params) return false;
+    const action = rpcObj.params.action;
+    const isApprovalAction =
+      action === "approve_once" ||
+      action === "approve_swarm" ||
+      action === "deny" ||
+      Boolean(rpcObj.params.signed_decision);
+    return isApprovalAction && !rpcObj.params.webauthn_assertion;
+  }
+
+  function extractP256CoordsFromSpki(spkiBytes) {
+    // Standard SubjectPublicKeyInfo for P-256 ends with the 65-byte uncompressed SEC1 point
+    // `0x04 || X(32B) || Y(32B)`.
+    if (!(spkiBytes instanceof Uint8Array) || spkiBytes.length < 65) return null;
+    const sec1 = spkiBytes.subarray(spkiBytes.length - 65);
+    if (sec1[0] !== 0x04) return null;
+    return {
+      cose_x_hex: bytesToHex(sec1.subarray(1, 33)),
+      cose_y_hex: bytesToHex(sec1.subarray(33, 65)),
+    };
+  }
+
+  async function enrollWebAuthnPasskey(targetPeerId) {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.credentials ||
+      typeof navigator.credentials.create !== "function"
+    ) {
+      return null;
+    }
+    const challenge = new Uint8Array(32);
+    const userId = new Uint8Array(16);
+    window.crypto.getRandomValues(challenge);
+    window.crypto.getRandomValues(userId);
+    const rpId = window.location.hostname;
+    const origin = window.location.origin;
+
+    try {
+      const cred = await navigator.credentials.create({
+        publicKey: {
+          rp: { name: "epsilon", id: rpId },
+          user: { id: userId, name: "owner", displayName: "Epsilon Owner" },
+          challenge,
+          pubKeyCredParams: [{ "type": "public-key", alg: -7 }],
+          authenticatorSelection: {
+            userVerification: "required",
+            residentKey: "preferred",
+          },
+          attestation: "none",
+          timeout: 60000,
+        },
+      });
+      if (!cred || !cred.rawId || !cred.response) return null;
+      if (typeof cred.response.getPublicKey !== "function") return null;
+      const spkiBuf = cred.response.getPublicKey();
+      if (!spkiBuf) return null;
+      const coords = extractP256CoordsFromSpki(new Uint8Array(spkiBuf));
+      if (!coords) return null;
+
+      const record = {
+        credential_id_b64url: bytesToBase64UrlNoPad(new Uint8Array(cred.rawId)),
+        rp_id: rpId.toLowerCase(),
+        origin,
+        cose_x_hex: coords.cose_x_hex,
+        cose_y_hex: coords.cose_y_hex,
+        sign_count: 0,
+      };
+      try {
+        window.localStorage.setItem(WEBAUTHN_CRED_STORAGE_KEY, JSON.stringify(record));
+      } catch (_) {}
+
+      if (e2eeCarrier && e2eeCarrier.isActive()) {
+        e2eeCarrier.sendRpc(targetPeerId, {
+          id: `webauthn-enroll-${Date.now()}`,
+          method: "mesh.webauthn.enroll",
+          params: record,
+        });
+      }
+      return record;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function requestWebAuthnApprovalAssertion(approvalMeta) {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.credentials ||
+      typeof navigator.credentials.get !== "function"
+    ) {
+      return null;
+    }
+    let stored = null;
+    try {
+      const raw = window.localStorage.getItem(WEBAUTHN_CRED_STORAGE_KEY);
+      if (raw) stored = JSON.parse(raw);
+    } catch (_) {}
+    if (!stored || !stored.credential_id_b64url) return null;
+
+    const challengeRes = callNoiseCrypto(wasm.compute_webauthn_approval_challenge, {
+      swarm_id: approvalMeta.swarm_id,
+      card_id: approvalMeta.card_id,
+      approval_id: approvalMeta.approval_id,
+      dispatch_id: approvalMeta.dispatch_id,
+      payload_sha256: approvalMeta.payload_sha256,
+      action: approvalMeta.action,
+      target_peer_id: approvalMeta.target_peer_id || null,
+    });
+    if (!challengeRes || !challengeRes.challenge_b64url) return null;
+
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge: base64UrlNoPadToBytes(challengeRes.challenge_b64url),
+        rpId: stored.rp_id || window.location.hostname,
+        allowCredentials: [
+          {
+            "type": "public-key",
+            id: base64UrlNoPadToBytes(stored.credential_id_b64url),
+          },
+        ],
+        userVerification: "required",
+        timeout: 60000,
+      },
+    });
+    if (!assertion || !assertion.response) return null;
+    return {
+      credential_id_b64url: bytesToBase64UrlNoPad(new Uint8Array(assertion.rawId)),
+      authenticator_data_b64url: bytesToBase64UrlNoPad(
+        new Uint8Array(assertion.response.authenticatorData)
+      ),
+      client_data_json_b64url: bytesToBase64UrlNoPad(
+        new Uint8Array(assertion.response.clientDataJSON)
+      ),
+      signature_der_b64url: bytesToBase64UrlNoPad(
+        new Uint8Array(assertion.response.signature)
+      ),
+    };
+  }
+
+  async function maybeAttachWebAuthnAndSendApproval(targetPeer, rpcObj) {
+    if (!e2eeCarrier || !e2eeCarrier.isActive()) return;
+    const params = rpcObj.params || {};
+    const signed = params.signed_decision || null;
+    const meta = {
+      swarm_id: params.swarm_id || params.scope_id || "",
+      card_id: params.card_id || "",
+      approval_id: (signed && signed.approval_id) || params.approval_id || "",
+      dispatch_id: (signed && signed.dispatch_id) || params.dispatch_id || "",
+      payload_sha256: (signed && signed.payload_sha256_hex) || params.payload_sha256 || "",
+      action:
+        params.action ||
+        (signed && signed.decision === "approve_once"
+          ? "approve_once"
+          : signed && signed.decision === "approve_for_swarm"
+            ? "approve_swarm"
+            : "deny"),
+      target_peer_id: (signed && signed.target_peer_id) || targetPeer || null,
+    };
+    try {
+      const assertion = await requestWebAuthnApprovalAssertion(meta);
+      if (!assertion) {
+        // Fail closed: never transmit a browser approval without UV=1 hardware assertion.
+        return;
+      }
+      const enriched = Object.assign({}, rpcObj, {
+        params: Object.assign({}, params, { webauthn_assertion: assertion }),
+      });
+      e2eeCarrier.sendRpc(targetPeer, enriched);
+    } catch (_) {
+      // User cancelled or hardware authenticator unavailable -> fail closed.
+    }
   }
 
   function encodeRelayFrame(streamId, op, payloadBytes) {
@@ -4534,13 +4909,20 @@
     return /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
   }
 
-  function createE2eeCarrier(hostedInfo) {
+  function createE2eeCarrier(hostedInfo, blindRelayCfg) {
     let active = false;
+    let stopped = false;
     let loopbackBlockedThisSession = false;
     let nextRelayStreamId = 1;
     let relayWs = null;
     let relayReady = false;
     let relayUrl = null;
+    let relayList = [];
+    let activeRelayIndex = 0;
+    let failoverCount = 0;
+    let lastFailoverReason = null;
+    let relayBackoffMs = RELAY_BACKOFF_MIN_MS;
+    let relayReconnectTimer = null;
     const pairedPeers = new Map();
     const relayStreamToPeer = new Map();
     const peerToRelayStream = new Map();
@@ -4869,14 +5251,68 @@
       });
     }
 
+    function emitRelayFailoverTelemetry(statusLabel) {
+      if (relayList.length === 0) return;
+      const activeUrl = relayList[activeRelayIndex] || relayList[0];
+      pushRelayFailoverStatusToWasm({
+        relays: relayList.slice(),
+        active_relay: relayDisplayHost(activeUrl),
+        active_relay_index: activeRelayIndex,
+        failover_count: failoverCount,
+        last_failover_reason: lastFailoverReason,
+        status: statusLabel,
+      });
+    }
+
+    function scheduleRelayReconnect(reason) {
+      if (stopped || relayList.length === 0) return;
+      if (relayReconnectTimer !== null) {
+        window.clearTimeout(relayReconnectTimer);
+        relayReconnectTimer = null;
+      }
+      if (relayList.length > 1) {
+        const failedHost = relayDisplayHost(relayList[activeRelayIndex] || "");
+        activeRelayIndex = (activeRelayIndex + 1) % relayList.length;
+        failoverCount += 1;
+        lastFailoverReason = `${failedHost}: ${reason}`;
+        emitRelayFailoverTelemetry("failover");
+      } else {
+        lastFailoverReason = reason;
+        emitRelayFailoverTelemetry("reconnecting");
+      }
+      const delay = relayBackoffMs;
+      relayBackoffMs = Math.min(relayBackoffMs * 2, RELAY_BACKOFF_MAX_MS);
+      relayReconnectTimer = window.setTimeout(() => {
+        relayReconnectTimer = null;
+        if (stopped) return;
+        const nextUrl = relayList[activeRelayIndex] || relayList[0];
+        if (nextUrl) {
+          connectSharedRelay(nextUrl, null);
+        }
+      }, delay);
+    }
+
     function connectSharedRelay(wsUrl, authFrameObj) {
+      if (stopped) return;
       relayUrl = wsUrl;
-      const sock = new WebSocket(wsUrl);
+      let sock = null;
+      try {
+        sock = new WebSocket(wsUrl);
+      } catch (_) {
+        scheduleRelayReconnect("socket constructor error");
+        return;
+      }
       sock.binaryType = "arraybuffer";
       relayWs = sock;
 
       sock.addEventListener("open", () => {
+        if (stopped || relayWs !== sock) {
+          try { sock.close(); } catch (_) {}
+          return;
+        }
         relayReady = true;
+        relayBackoffMs = RELAY_BACKOFF_MIN_MS;
+        emitRelayFailoverTelemetry("connected");
         if (authFrameObj) {
           sendBinaryOnRelayStream(0, RELAY_OP_AUTH, enc.encode(JSON.stringify(authFrameObj)));
         }
@@ -4955,7 +5391,7 @@
         }
       });
 
-      sock.addEventListener("close", () => {
+      sock.addEventListener("close", (ev) => {
         if (relayWs !== sock) return;
         relayReady = false;
         relayStreamToPeer.clear();
@@ -4965,22 +5401,68 @@
             peerRoute.delete(peerId);
             setPeerConnStateInWasm(
               peerId,
-              { state: "disconnected", reason: "relay socket closed" },
+              {
+                state: relayList.length > 1 ? "reconnecting" : "disconnected",
+                attempt: failoverCount + 1,
+                reason: "relay socket closed",
+              },
               "relay"
             );
           }
         }
+        scheduleRelayReconnect(`closed (${ev && ev.code ? ev.code : 1006})`);
         scheduleRender();
       });
     }
 
+    function stop() {
+      stopped = true;
+      active = false;
+      if (relayReconnectTimer !== null) {
+        window.clearTimeout(relayReconnectTimer);
+        relayReconnectTimer = null;
+      }
+      if (relayWs) {
+        try { relayWs.close(); } catch (_) {}
+        relayWs = null;
+      }
+      for (const sock of loopbackSockets.values()) {
+        try { sock.close(); } catch (_) {}
+      }
+      loopbackSockets.clear();
+      relayStreamToPeer.clear();
+      peerToRelayStream.clear();
+      peerRoute.clear();
+    }
+
     async function start() {
       active = true;
+      stopped = false;
       const peers = loadPairedPeers();
       const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const defaultRelayPath =
         (hostedInfo && hostedInfo.relay_ws_path) || "/v1/relay/client/ws";
-      const wsUrl = `${wsProto}//${window.location.host}${defaultRelayPath}`;
+      const configured = blindRelayCfg && Array.isArray(blindRelayCfg.relays) ? blindRelayCfg.relays : [];
+      if (configured.length > 0) {
+        relayList = configured.slice(0, 2);
+      } else {
+        const peerRelays = [];
+        for (const p of peers) {
+          if (Array.isArray(p.relay_urls)) {
+            for (const u of p.relay_urls) {
+              const norm = normalizeRelayWssUrl(u, defaultRelayPath);
+              if (norm && !peerRelays.includes(norm)) peerRelays.push(norm);
+            }
+          }
+        }
+        relayList =
+          peerRelays.length > 0
+            ? peerRelays.slice(0, 2)
+            : [`${wsProto}//${window.location.host}${defaultRelayPath}`];
+      }
+      activeRelayIndex = 0;
+      emitRelayFailoverTelemetry(peers.length > 0 ? "connecting" : "idle");
+
       if (peers.length > 0) {
         const willProbeLoopback = await shouldProbeLoopback();
         if (willProbeLoopback) {
@@ -4988,7 +5470,7 @@
             loopbackProbingPeers.add(peer.peer_id);
           }
         }
-        connectSharedRelay(wsUrl, null);
+        connectSharedRelay(relayList[0], null);
         if (willProbeLoopback) {
           for (const peer of peers) {
             probeLoopbackForPeer(peer, 0);
@@ -5000,10 +5482,84 @@
     return {
       isActive: () => active,
       hasReadyPeer: () => peerRoute.size > 0,
+      activeRelayUrl: () => relayUrl,
+      relayList: () => relayList.slice(),
       start,
+      stop,
       sendRpc,
       shouldProbeLoopback,
     };
+  }
+
+  async function verifyBootReleaseManifest() {
+    if (!wasm || typeof wasm.verify_pwa_release_manifest !== "function") return;
+    try {
+      const [manifestResp, sigResp] = await Promise.all([
+        fetch("/release-manifest.json", { cache: "no-cache" }),
+        fetch("/release-manifest.json.sig", { cache: "no-cache" }),
+      ]);
+      if (!manifestResp.ok || !sigResp.ok) return;
+      const manifestJson = await manifestResp.text();
+      const signatureJson = await sigResp.text();
+      let parsedManifest = null;
+      try {
+        parsedManifest = JSON.parse(manifestJson);
+      } catch (_) {
+        return;
+      }
+      let pin = null;
+      try {
+        const rawPin = window.localStorage.getItem(PWA_TOFU_PIN_STORAGE_KEY);
+        if (rawPin) pin = JSON.parse(rawPin);
+      } catch (_) {}
+      const expectedPubkey =
+        (pin && pin.release_pubkey_hex) ||
+        (parsedManifest && parsedManifest.release_pubkey_hex) ||
+        "";
+      const minEpoch = (pin && typeof pin.epoch === "number" && pin.epoch >= 1) ? pin.epoch : 1;
+      const res = callNoiseCrypto(wasm.verify_pwa_release_manifest, {
+        manifest_json: manifestJson,
+        signature_json: signatureJson,
+        expected_pubkey_hex: expectedPubkey,
+        min_epoch: minEpoch,
+        apply_to_state: true,
+      });
+      if (res && res.ok === true) {
+        try {
+          window.localStorage.setItem(
+            PWA_TOFU_PIN_STORAGE_KEY,
+            JSON.stringify({
+              release_pubkey_hex: res.release_pubkey_hex,
+              epoch: res.epoch,
+              version: res.version,
+            })
+          );
+        } catch (_) {}
+      }
+      scheduleRender();
+    } catch (_) {}
+  }
+
+  function activatePendingPwaUpdate() {
+    if (typeof navigator === "undefined" || !navigator || !("serviceWorker" in navigator)) {
+      window.location.reload();
+      return;
+    }
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (!reloaded) {
+        reloaded = true;
+        window.location.reload();
+      }
+    });
+    const target =
+      (pwaSwRegistration && (pwaSwRegistration.waiting || pwaSwRegistration.installing)) ||
+      navigator.serviceWorker.controller;
+    if (target && typeof target.postMessage === "function") {
+      target.postMessage({ "type": "EPS_PWA_SKIP_WAITING" });
+    } else {
+      window.location.reload();
+    }
   }
 
   function registerPwaServiceWorker() {
@@ -5011,8 +5567,61 @@
     if (window.location.protocol !== "https:" && !isLoopbackHost(window.location.hostname)) {
       return;
     }
+    navigator.serviceWorker.addEventListener("message", (ev) => {
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "EPS_WASM_VERIFY_MANIFEST" && ev.ports && ev.ports[0]) {
+        let out = { ok: false };
+        if (wasm && typeof wasm.verify_pwa_release_manifest === "function") {
+          const verified = callNoiseCrypto(wasm.verify_pwa_release_manifest, {
+            manifest_json: msg.manifest_json || "",
+            signature_json: msg.signature_json || "",
+            expected_pubkey_hex: msg.expected_pubkey_hex || "",
+            min_epoch: typeof msg.min_epoch === "number" ? msg.min_epoch : 1,
+            apply_to_state: false,
+          });
+          if (verified) out = verified;
+        }
+        ev.ports[0].postMessage(out);
+      } else if (msg.type === "EPS_PWA_UPDATE_AVAILABLE") {
+        if (wasm && typeof wasm.set_pwa_release_status === "function") {
+          let currentRelease = { status: "unverified" };
+          try {
+            const rawPin = window.localStorage.getItem(PWA_TOFU_PIN_STORAGE_KEY);
+            if (rawPin) {
+              const p = JSON.parse(rawPin);
+              if (p && p.release_pubkey_hex && p.version && p.epoch) {
+                currentRelease = {
+                  status: "verified",
+                  version: p.version,
+                  epoch: p.epoch,
+                  release_pubkey_hex: p.release_pubkey_hex,
+                };
+              }
+            }
+          } catch (_) {}
+          callWithString(
+            wasm.set_pwa_release_status,
+            JSON.stringify({
+              release: currentRelease,
+              pending_update: {
+                version: String(msg.version || ""),
+                epoch: Number(msg.epoch || 1),
+                release_pubkey_hex: String(msg.release_pubkey_hex || ""),
+              },
+            })
+          );
+          scheduleRender();
+        }
+      }
+    });
     try {
-      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+      navigator.serviceWorker
+        .register("/sw.js", { scope: "/" })
+        .then((reg) => {
+          pwaSwRegistration = reg;
+        })
+        .catch(() => {});
     } catch (_) {}
   }
 
@@ -5066,11 +5675,28 @@
     wasm = await instantiateWasm();
     wasm.init_state();
     const hostedInfo = await hostedInfoPromise;
-    applyTrustModeToWasm(hostedInfo);
+    lastHostedInfo = hostedInfo;
+    const blindRelayCfg = loadBlindRelayConfig();
+    if (blindRelayCfg && blindRelayCfg.relays.length > 0 && !hostedInfo) {
+      if (wasm && typeof wasm.set_trust_mode === "function") {
+        callWithString(
+          wasm.set_trust_mode,
+          JSON.stringify({
+            trust_mode: {
+              mode: "blind_relay_only",
+              relay_label: relayDisplayHost(blindRelayCfg.relays[0]),
+            },
+            direct_multi_peer_mode: true,
+          })
+        );
+      }
+    } else {
+      applyTrustModeToWasm(hostedInfo);
+    }
     hydratePersistedPrefs();
     mountFullShell();
 
-    if (hostedInfo && !token) {
+    if ((hostedInfo || (blindRelayCfg && blindRelayCfg.relays.length > 0)) && !token) {
       // Lock out legacy `/ws` connect/reconnect handlers before tearing down any early loopback socket.
       hostedE2eeMode = true;
       if (reconnectTimerId !== null) {
@@ -5092,7 +5718,8 @@
       // Only register the offline PWA service worker for hosted `--serve-ui` mode,
       // never interfering with legacy local `epsilon web` capability-token auth.
       registerPwaServiceWorker();
-      e2eeCarrier = createE2eeCarrier(hostedInfo);
+      verifyBootReleaseManifest();
+      e2eeCarrier = createE2eeCarrier(hostedInfo, blindRelayCfg);
       await e2eeCarrier.start();
       scheduleRender();
       return;

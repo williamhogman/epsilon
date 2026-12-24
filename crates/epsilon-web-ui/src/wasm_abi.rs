@@ -6,14 +6,18 @@
 
 use std::sync::Arc;
 
-use epsilon_crypto::Zeroize;
+use epsilon_crypto::{
+    Ed25519Verifier, PwaReleaseManifest, PwaReleaseSignature, Zeroize,
+    canonical_webauthn_approval_digest, compute_webauthn_approval_challenge_b64url, decode_base64,
+    verify_asset_digest, verify_pwa_release_manifest,
+};
 use epsilon_proto::{
     ApprovalDecisionKind, EventScope, MOBILE_PAIRING_BUNDLE_VERSION, MobilePairingBundle,
     MobileRendezvousMessage, PeerId, RpcId, RpcRequest, ServerFrame, SwarmId, TransportPath,
 };
 use epsilon_ui_model::{
-    ArtifactSource, SurfaceCapabilities, UiEffect, UiIntent, UiModel, UiTrustMode, UiUpdate,
-    UiWireInput,
+    ArtifactSource, PwaPendingUpdate, PwaReleaseVerification, RelayFailoverState,
+    SurfaceCapabilities, UiEffect, UiIntent, UiModel, UiTrustMode, UiUpdate, UiWireInput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -60,6 +64,51 @@ enum SetTrustModeInput {
         direct_multi_peer_mode: Option<bool>,
     },
     Direct(UiTrustMode),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyPwaReleaseManifestInput {
+    manifest_json: String,
+    signature_json: String,
+    expected_pubkey_hex: String,
+    #[serde(default = "default_min_epoch")]
+    min_epoch: u64,
+    #[serde(default)]
+    apply_to_state: bool,
+}
+
+fn default_min_epoch() -> u64 {
+    1
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyPwaAssetDigestInput {
+    manifest_json: String,
+    asset_path: String,
+    asset_b64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetPwaReleaseStatusInput {
+    release: PwaReleaseVerification,
+    #[serde(default)]
+    pending_update: Option<PwaPendingUpdate>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComputeWebAuthnChallengeInput {
+    swarm_id: SwarmId,
+    card_id: String,
+    approval_id: String,
+    dispatch_id: String,
+    payload_sha256: String,
+    action: String,
+    #[serde(default)]
+    target_peer_id: Option<PeerId>,
 }
 
 /// Error codes returned by ABI entry points.
@@ -385,6 +434,192 @@ impl WasmHostBridge {
         });
         self.absorb_update(update);
         Ok(())
+    }
+
+    /// Update TOFU-pinned PWA release verification status and optional staged upgrade banner.
+    pub fn set_pwa_release_status_str(&mut self, json_str: &str) -> Result<(), i32> {
+        let parsed: SetPwaReleaseStatusInput =
+            serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let update = self.model.dispatch(UiIntent::SetPwaReleaseStatus {
+            release: parsed.release,
+            pending_update: parsed.pending_update,
+        });
+        self.absorb_update(update);
+        Ok(())
+    }
+
+    /// Update ordered `[coordA, coordB]` blind relay failover telemetry and active relay label.
+    pub fn set_relay_failover_status_str(&mut self, json_str: &str) -> Result<(), i32> {
+        let parsed: RelayFailoverState =
+            serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let update = self.model.dispatch(UiIntent::SetRelayFailoverStatus {
+            relay_failover: parsed,
+        });
+        self.absorb_update(update);
+        Ok(())
+    }
+
+    /// Deterministically verify a signed `release-manifest.json` + `.sig` against a TOFU-pinned
+    /// Ed25519 pubkey and monotonic `min_epoch`, storing JSON output in `last_crypto_result`.
+    pub fn verify_pwa_release_manifest_str(&mut self, json_str: &str) -> Result<&str, i32> {
+        self.last_crypto_result.zeroize();
+        let req: VerifyPwaReleaseManifestInput =
+            serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let manifest: PwaReleaseManifest = match serde_json::from_str(&req.manifest_json) {
+            Ok(m) => m,
+            Err(err) => {
+                if req.apply_to_state {
+                    let update = self.model.dispatch(UiIntent::SetPwaReleaseStatus {
+                        release: PwaReleaseVerification::Unverified,
+                        pending_update: None,
+                    });
+                    self.absorb_update(update);
+                }
+                self.last_crypto_result = json!({
+                    "ok": false,
+                    "error": format!("invalid manifest JSON: {err}"),
+                    "status_label": "Unverified",
+                })
+                .to_string();
+                return Ok(&self.last_crypto_result);
+            }
+        };
+        let signature: PwaReleaseSignature = match serde_json::from_str(&req.signature_json) {
+            Ok(s) => s,
+            Err(err) => {
+                if req.apply_to_state {
+                    let update = self.model.dispatch(UiIntent::SetPwaReleaseStatus {
+                        release: PwaReleaseVerification::Unverified,
+                        pending_update: None,
+                    });
+                    self.absorb_update(update);
+                }
+                self.last_crypto_result = json!({
+                    "ok": false,
+                    "error": format!("invalid signature JSON: {err}"),
+                    "status_label": "Unverified",
+                })
+                .to_string();
+                return Ok(&self.last_crypto_result);
+            }
+        };
+
+        // Ensure raw manifest JSON matches exact canonical serialization bytes.
+        let canonical_ok = manifest
+            .canonical_bytes()
+            .is_ok_and(|c| c == req.manifest_json.as_bytes());
+        if !canonical_ok {
+            if req.apply_to_state {
+                let update = self.model.dispatch(UiIntent::SetPwaReleaseStatus {
+                    release: PwaReleaseVerification::Unverified,
+                    pending_update: None,
+                });
+                self.absorb_update(update);
+            }
+            self.last_crypto_result = json!({
+                "ok": false,
+                "error": "manifest JSON is not in canonical byte form",
+                "status_label": "Unverified",
+            })
+            .to_string();
+            return Ok(&self.last_crypto_result);
+        }
+
+        match verify_pwa_release_manifest(
+            &manifest,
+            &signature,
+            &req.expected_pubkey_hex,
+            req.min_epoch,
+            &Ed25519Verifier,
+        ) {
+            Ok(()) => {
+                let status = PwaReleaseVerification::Verified {
+                    version: manifest.version.clone(),
+                    epoch: manifest.epoch,
+                    release_pubkey_hex: manifest.release_pubkey_hex.clone(),
+                };
+                let label = status.diagnostic_label();
+                if req.apply_to_state {
+                    let update = self.model.dispatch(UiIntent::SetPwaReleaseStatus {
+                        release: status,
+                        pending_update: None,
+                    });
+                    self.absorb_update(update);
+                }
+                self.last_crypto_result = json!({
+                    "ok": true,
+                    "version": manifest.version,
+                    "epoch": manifest.epoch,
+                    "release_pubkey_hex": manifest.release_pubkey_hex,
+                    "status_label": label,
+                })
+                .to_string();
+                Ok(&self.last_crypto_result)
+            }
+            Err(err) => {
+                if req.apply_to_state {
+                    let update = self.model.dispatch(UiIntent::SetPwaReleaseStatus {
+                        release: PwaReleaseVerification::Unverified,
+                        pending_update: None,
+                    });
+                    self.absorb_update(update);
+                }
+                self.last_crypto_result = json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                    "status_label": "Unverified",
+                })
+                .to_string();
+                Ok(&self.last_crypto_result)
+            }
+        }
+    }
+
+    /// Deterministically verify one PWA asset's SHA-256 digest against a signed manifest.
+    pub fn verify_pwa_asset_digest_str(&mut self, json_str: &str) -> Result<&str, i32> {
+        self.last_crypto_result.zeroize();
+        let req: VerifyPwaAssetDigestInput =
+            serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let manifest: PwaReleaseManifest =
+            serde_json::from_str(&req.manifest_json).map_err(|_| ABI_ERR_JSON)?;
+        let bytes = decode_base64(&req.asset_b64).map_err(|_| ABI_ERR_CRYPTO)?;
+        match verify_asset_digest(&manifest, &req.asset_path, &bytes) {
+            Ok(()) => {
+                self.last_crypto_result = json!({ "ok": true }).to_string();
+                Ok(&self.last_crypto_result)
+            }
+            Err(err) => {
+                self.last_crypto_result = json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                })
+                .to_string();
+                Ok(&self.last_crypto_result)
+            }
+        }
+    }
+
+    /// Compute the exact canonical WebAuthn `UV=1` approval challenge (`base64url` unpadded)
+    /// binding all 7 approval governance fields for `navigator.credentials.get`.
+    pub fn compute_webauthn_approval_challenge_str(&mut self, json_str: &str) -> Result<&str, i32> {
+        self.last_crypto_result.zeroize();
+        let req: ComputeWebAuthnChallengeInput =
+            serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let digest = canonical_webauthn_approval_digest(
+            &req.swarm_id,
+            &req.card_id,
+            &req.approval_id,
+            &req.dispatch_id,
+            &req.payload_sha256,
+            &req.action,
+            req.target_peer_id.as_ref(),
+        );
+        let challenge_b64url = compute_webauthn_approval_challenge_b64url(&digest);
+        self.last_crypto_result = json!({
+            "challenge_b64url": challenge_b64url,
+        })
+        .to_string();
+        Ok(&self.last_crypto_result)
     }
 
     /// Push one fresh 32-byte CSPRNG seed (from `window.crypto.getRandomValues`) into WASM memory
@@ -1098,6 +1333,111 @@ mod exports {
         })
     }
 
+    /// Update PWA release manifest verification state and optional staged upgrade banner.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn set_pwa_release_status(ptr: *const u8, len: usize) -> i32 {
+        if ptr.is_null() && len > 0 {
+            return ABI_ERR_UNINITIALIZED;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return ABI_ERR_UTF8;
+        };
+        with_bridge(|b| match b.set_pwa_release_status_str(text) {
+            Ok(()) => ABI_OK,
+            Err(code) => code,
+        })
+    }
+
+    /// Update ordered `[coordA, coordB]` blind relay failover status in WASM state.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn set_relay_failover_status(ptr: *const u8, len: usize) -> i32 {
+        if ptr.is_null() && len > 0 {
+            return ABI_ERR_UNINITIALIZED;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return ABI_ERR_UTF8;
+        };
+        with_bridge(|b| match b.set_relay_failover_status_str(text) {
+            Ok(()) => ABI_OK,
+            Err(code) => code,
+        })
+    }
+
+    /// Verify a signed PWA release manifest + `.sig` against pinned pubkey & `min_epoch`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn verify_pwa_release_manifest(ptr: *const u8, len: usize) -> usize {
+        if ptr.is_null() && len > 0 {
+            return 0;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return 0;
+        };
+        with_bridge(|b| match b.verify_pwa_release_manifest_str(text) {
+            Ok(out) => out.len(),
+            Err(_) => 0,
+        })
+    }
+
+    /// Verify one PWA asset SHA-256 digest against a signed manifest.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn verify_pwa_asset_digest(ptr: *const u8, len: usize) -> usize {
+        if ptr.is_null() && len > 0 {
+            return 0;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return 0;
+        };
+        with_bridge(|b| match b.verify_pwa_asset_digest_str(text) {
+            Ok(out) => out.len(),
+            Err(_) => 0,
+        })
+    }
+
+    /// Compute canonical WebAuthn `UV=1` approval challenge (`base64url`).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn compute_webauthn_approval_challenge(ptr: *const u8, len: usize) -> usize {
+        if ptr.is_null() && len > 0 {
+            return 0;
+        }
+        // SAFETY: host guarantees `(ptr, len)` points to valid initialized WASM memory.
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return 0;
+        };
+        with_bridge(|b| match b.compute_webauthn_approval_challenge_str(text) {
+            Ok(out) => out.len(),
+            Err(_) => 0,
+        })
+    }
+
     /// Push one fresh 32-byte CSPRNG ephemeral seed (`crypto.getRandomValues(new Uint8Array(32))`)
     /// into WASM linear memory for `Noise_IK` or SPAKE2 handshakes.
     #[unsafe(no_mangle)]
@@ -1749,6 +2089,230 @@ mod tests {
         assert_eq!(
             bridge.state().connected_direct_peers.get(&daemon_peer),
             Some(&TransportPath::Relay)
+        );
+    }
+
+    #[test]
+    fn phase3_trust_badge_never_hides_origin_trusted_verifies_manifest_and_renders_upgrade_and_blind_relay()
+     {
+        use std::collections::BTreeMap;
+
+        use epsilon_crypto::{
+            Ed25519KeyPair, PwaReleaseManifest, encode_base64, sha256_hex,
+            sign_pwa_release_manifest,
+        };
+
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+        bridge.state_mut().diagnostics_open = true;
+
+        // 1. HostedOriginTrusted starts honestly as `· Unverified` WITHOUT hiding `Origin-Trusted`.
+        bridge
+            .set_trust_mode_str(
+                &serde_json::to_string(&UiTrustMode::HostedOriginTrusted {
+                    origin: "https://app.epsilon.example".to_owned(),
+                })
+                .unwrap(),
+            )
+            .expect("set hosted mode");
+        let html_unverified = bridge.render_html_buf().to_owned();
+        assert!(
+            html_unverified
+                .contains("Hosted UI · Origin-Trusted (https://app.epsilon.example) · Unverified"),
+            "hosted badge must include Origin-Trusted AND Unverified before verification"
+        );
+        assert!(!html_unverified.contains("style=\""));
+
+        // 2. Verify signed PWA release manifest via WASM ABI -> badge updates to `· Signed v0.3.0`
+        //    while STILL preserving `Hosted UI · Origin-Trusted`!
+        let kp = Ed25519KeyPair::from_secret_bytes(&[0x66; 32]);
+        let app_bytes = b"\"use strict\"; console.log('v0.3.0');";
+        let files = BTreeMap::from([
+            ("index.html".to_owned(), sha256_hex(b"<html></html>")),
+            ("app.js".to_owned(), sha256_hex(app_bytes)),
+            ("style.css".to_owned(), sha256_hex(b"body{}")),
+            (
+                "epsilon_web_ui.wasm".to_owned(),
+                sha256_hex(b"\0asm\x01\x00\x00\x00"),
+            ),
+            ("manifest.webmanifest".to_owned(), sha256_hex(b"{}")),
+            ("sw.js".to_owned(), sha256_hex(b"//sw")),
+        ]);
+        let manifest = PwaReleaseManifest {
+            version: "0.3.0".to_owned(),
+            epoch: 4,
+            built_at_ms: 1_735_000_000_000,
+            release_pubkey_hex: kp.public_key_hex(),
+            files,
+        };
+        let manifest_json = String::from_utf8(manifest.canonical_bytes().unwrap()).unwrap();
+        let sig = sign_pwa_release_manifest(&manifest, &kp).unwrap();
+        let sig_json = serde_json::to_string(&sig).unwrap();
+
+        let verified_res: serde_json::Value = serde_json::from_str(
+            bridge
+                .verify_pwa_release_manifest_str(
+                    &serde_json::to_string(&json!({
+                        "manifest_json": manifest_json,
+                        "signature_json": sig_json,
+                        "expected_pubkey_hex": kp.public_key_hex(),
+                        "min_epoch": 1,
+                        "apply_to_state": true,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(verified_res["ok"], true);
+        assert_eq!(
+            verified_res["status_label"],
+            "Verified Release v0.3.0 (epoch 4)"
+        );
+
+        let html_verified = bridge.render_html_buf().to_owned();
+        assert!(
+            html_verified.contains(
+                "Hosted UI · Origin-Trusted (https://app.epsilon.example) · Signed v0.3.0"
+            ),
+            "signed hosted badge MUST NEVER hide Origin-Trusted!"
+        );
+        assert!(html_verified.contains("Verified Release v0.3.0 (epoch 4)"));
+        assert!(!html_verified.contains("style=\""));
+
+        // 3. Anti-downgrade rollback (`epoch 4 < min_epoch 5`) fails closed in WASM!
+        let downgrade_res: serde_json::Value = serde_json::from_str(
+            bridge
+                .verify_pwa_release_manifest_str(
+                    &serde_json::to_string(&json!({
+                        "manifest_json": manifest_json,
+                        "signature_json": sig_json,
+                        "expected_pubkey_hex": kp.public_key_hex(),
+                        "min_epoch": 5,
+                        "apply_to_state": false,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(downgrade_res["ok"], false);
+        assert_eq!(downgrade_res["status_label"], "Unverified");
+
+        // 4. Asset digest verification via WASM ABI: authentic passes, tampered fails closed!
+        let ok_asset: serde_json::Value = serde_json::from_str(
+            bridge
+                .verify_pwa_asset_digest_str(
+                    &serde_json::to_string(&json!({
+                        "manifest_json": manifest_json,
+                        "asset_path": "/app.js",
+                        "asset_b64": encode_base64(app_bytes),
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_asset["ok"], true);
+
+        let bad_asset: serde_json::Value = serde_json::from_str(
+            bridge
+                .verify_pwa_asset_digest_str(
+                    &serde_json::to_string(&json!({
+                        "manifest_json": manifest_json,
+                        "asset_path": "/app.js",
+                        "asset_b64": encode_base64(b"alert(1)"),
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_asset["ok"], false);
+
+        // 5. Explicit user-confirmed upgrade banner renders cleanly with zero inline style=!
+        bridge
+            .set_pwa_release_status_str(
+                &serde_json::to_string(&json!({
+                    "release": {
+                        "status": "verified",
+                        "version": "0.3.0",
+                        "epoch": 4,
+                        "release_pubkey_hex": kp.public_key_hex(),
+                    },
+                    "pending_update": {
+                        "version": "0.4.0",
+                        "epoch": 5,
+                        "release_pubkey_hex": kp.public_key_hex(),
+                    }
+                }))
+                .unwrap(),
+            )
+            .expect("set staged update");
+        let html_banner = bridge.render_html_buf().to_owned();
+        assert!(
+            html_banner.contains("Verified update v0.4.0 (epoch 5) ready — Reload to activate")
+        );
+        assert!(html_banner.contains(r#"data-action="activate-pwa-update""#));
+        assert!(!html_banner.contains("style=\""));
+
+        // 6. Blind-Relay-Only onboarding & [coordA, coordB] failover UX renders cleanly with zero style=!
+        bridge.state_mut().active_modal = ActiveModal::PairMobile;
+        bridge
+            .set_relay_failover_status_str(
+                &serde_json::to_string(&RelayFailoverState {
+                    relays: vec![
+                        "wss://coord-a.example.com/v1/relay/client/ws".to_owned(),
+                        "wss://coord-b.example.com/v1/relay/client/ws".to_owned(),
+                    ],
+                    active_relay: Some("coord-b.example.com".to_owned()),
+                    active_relay_index: Some(1),
+                    failover_count: 1,
+                    last_failover_reason: Some("coord-a timeout".to_owned()),
+                    status: "connected".to_owned(),
+                })
+                .unwrap(),
+            )
+            .expect("set relay failover");
+        let html_relay = bridge.render_html_buf().to_owned();
+        assert!(html_relay.contains("Blind-Relay-Only &amp; Failover Setup"));
+        assert!(html_relay.contains(r#"data-form="blind-relay-config""#));
+        assert!(html_relay.contains("coord-a.example.com"));
+        assert!(html_relay.contains("coord-b.example.com"));
+        assert!(html_relay.contains("Failovers: 1"));
+        assert!(html_relay.contains("Enroll Hardware Passkey (UV=1)"));
+        assert!(!html_relay.contains("style=\""));
+
+        // 7. WebAuthn challenge helper matches epsilon-crypto byte-for-byte!
+        let challenge_out: serde_json::Value = serde_json::from_str(
+            bridge
+                .compute_webauthn_approval_challenge_str(
+                    &serde_json::to_string(&json!({
+                        "swarm_id": "sw-1",
+                        "card_id": "card-1",
+                        "approval_id": "appr-1",
+                        "dispatch_id": "disp-1",
+                        "payload_sha256": "ab".repeat(32),
+                        "action": "approve_once",
+                        "target_peer_id": "peer-daemon",
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let expected_digest = canonical_webauthn_approval_digest(
+            &SwarmId::from("sw-1"),
+            "card-1",
+            "appr-1",
+            "disp-1",
+            &"ab".repeat(32),
+            "approve_once",
+            Some(&PeerId::from("peer-daemon")),
+        );
+        assert_eq!(
+            challenge_out["challenge_b64url"],
+            compute_webauthn_approval_challenge_b64url(&expected_digest)
         );
     }
 }

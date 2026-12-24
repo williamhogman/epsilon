@@ -32,15 +32,42 @@ use crate::transport::{ActiveModal, ConnectionStatus, ProjectTab, SwarmTab, Them
 pub use crate::markdown::escape_html;
 
 /// Render the persistent, honest Trust-Mode Badge (`style-src 'self'` clean: zero inline `style=`).
+///
+/// For `HostedOriginTrusted`, appends `· Signed vX.Y.Z` or `· Unverified` WITHOUT EVER hiding
+/// `Origin-Trusted` (`[D4]` Never Lie).
 pub(crate) fn render_trust_mode_badge(state: &WebUiState, out: &mut String) {
     let mode = state.effective_trust_mode();
     let modifier = mode.css_modifier();
     let slug = mode.slug();
-    let label = escape_html(&mode.badge_label());
-    let title = escape_html_attr(&mode.disclosure_text());
+    let release_slug = state.pwa_release.slug();
+    let label = escape_html(&state.trust_badge_label());
+    let title_text = if mode.is_hosted_origin_trusted() {
+        format!(
+            "{} Release: {}.",
+            mode.disclosure_text(),
+            state.pwa_release.diagnostic_label()
+        )
+    } else {
+        mode.disclosure_text()
+    };
+    let title = escape_html_attr(&title_text);
     let _ = write!(
         out,
-        r#"<span class="eps-trust-badge {modifier}" data-trust-mode="{slug}" title="{title}"><span class="eps-trust-dot" aria-hidden="true"></span><span class="eps-trust-label">{label}</span></span>"#
+        r#"<span class="eps-trust-badge {modifier}" data-trust-mode="{slug}" data-release-status="{release_slug}" title="{title}"><span class="eps-trust-dot" aria-hidden="true"></span><span class="eps-trust-label">{label}</span></span>"#
+    );
+}
+
+/// Render an explicit user-triggered Service Worker upgrade banner when a TOFU-verified newer
+/// PWA release epoch has been staged (`style-src 'self'` clean: zero inline `style=`).
+pub(crate) fn render_pwa_update_banner(state: &WebUiState, out: &mut String) {
+    let Some(ref pending) = state.pending_pwa_update else {
+        return;
+    };
+    let text = escape_html(&pending.banner_text());
+    let _ = write!(
+        out,
+        r#"<div class="eps-pwa-update-banner" role="status" aria-live="polite" data-pwa-update-epoch="{}"><span class="eps-pwa-update-text">{text}</span><button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="activate-pwa-update">Reload to activate</button></div>"#,
+        pending.epoch
     );
 }
 
@@ -50,7 +77,7 @@ pub(crate) fn render_trust_mode_disclosure(state: &WebUiState, out: &mut String)
     let mode = state.effective_trust_mode();
     let modifier = mode.css_modifier();
     let slug = mode.slug();
-    let label = escape_html(&mode.badge_label());
+    let label = escape_html(&state.trust_badge_label());
     let disclosure = escape_html(&mode.disclosure_text());
     let _ = write!(
         out,

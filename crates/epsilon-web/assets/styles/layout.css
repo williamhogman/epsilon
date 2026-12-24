@@ -3706,3 +3706,119 @@ ol.eps-pair-steps li:not(:has(.eps-pair-step-num))::before {
 .eps-project-cos-dot {
   flex-shrink: 0;
 }
+
+.eps-pwa-update-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.14);
+  color: var(--text-primary, #f3f4f6);
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.eps-pwa-update-text {
+  white-space: nowrap;
+}
+
+.eps-blind-relay-card {
+  margin-top: 14px;
+}
+
+.eps-blind-relay-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.eps-blind-relay-head h3 {
+  margin: 0;
+}
+
+.eps-blind-relay-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.eps-relay-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.eps-relay-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.18));
+  background: var(--surface-subtle, rgba(148, 163, 184, 0.05));
+  font-size: 12px;
+}
+
+.eps-relay-row.is-active {
+  border-color: rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.1);
+}
+
+.eps-relay-role {
+  font-weight: 600;
+  color: var(--text-secondary, #cbd5e1);
+}
+
+.eps-relay-active {
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, 0.16);
+  color: var(--status-ok, #22c55e);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.eps-diag-release-kv {
+  margin-top: 8px;
+}
+
+.eps-diag-relay-section {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16));
+}
+
+.eps-diag-subhead {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted, #9ca3af);
+  margin-bottom: 4px;
+}
+
+.eps-diag-relay-meta {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-muted, #9ca3af);
+}
+
+.eps-diag-passkey-row {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}

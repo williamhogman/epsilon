@@ -1098,6 +1098,98 @@ impl UiTrustMode {
     }
 }
 
+/// Cryptographic PWA release manifest verification state (`[D4]`, `PR-08`, ADR 0027).
+///
+/// Displayed alongside `Hosted UI · Origin-Trusted` without EVER hiding `Origin-Trusted`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PwaReleaseVerification {
+    #[default]
+    Unverified,
+    Verified {
+        version: String,
+        epoch: u64,
+        release_pubkey_hex: String,
+    },
+}
+
+impl PwaReleaseVerification {
+    /// Short badge suffix appended onto `Hosted UI · Origin-Trusted`.
+    pub fn badge_suffix(&self) -> String {
+        match self {
+            Self::Unverified => "Unverified".to_owned(),
+            Self::Verified { version, .. } => {
+                let clean = version.trim().strip_prefix('v').unwrap_or(version.trim());
+                if clean.is_empty() {
+                    "Signed".to_owned()
+                } else {
+                    format!("Signed v{clean}")
+                }
+            }
+        }
+    }
+
+    /// Detailed diagnostic release label (`Verified Release vX.Y.Z (epoch N)` or `Unverified`).
+    pub fn diagnostic_label(&self) -> String {
+        match self {
+            Self::Unverified => "Unverified".to_owned(),
+            Self::Verified { version, epoch, .. } => {
+                let clean = version.trim().strip_prefix('v').unwrap_or(version.trim());
+                format!("Verified Release v{clean} (epoch {epoch})")
+            }
+        }
+    }
+
+    /// Machine-readable slug (`"verified"` or `"unverified"`).
+    pub fn slug(&self) -> &'static str {
+        match self {
+            Self::Unverified => "unverified",
+            Self::Verified { .. } => "verified",
+        }
+    }
+}
+
+/// Staged TOFU-verified PWA update awaiting explicit user reload confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PwaPendingUpdate {
+    pub version: String,
+    pub epoch: u64,
+    pub release_pubkey_hex: String,
+}
+
+impl PwaPendingUpdate {
+    /// Canonical user-facing upgrade banner text.
+    pub fn banner_text(&self) -> String {
+        let clean = self
+            .version
+            .trim()
+            .strip_prefix('v')
+            .unwrap_or(self.version.trim());
+        format!(
+            "Verified update v{clean} (epoch {}) ready — Reload to activate",
+            self.epoch
+        )
+    }
+}
+
+/// Ordered multi-coordinator `[coordA, coordB]` blind relay failover telemetry surfaced in
+/// onboarding, Trust-Mode Badge, and Diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RelayFailoverState {
+    #[serde(default)]
+    pub relays: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_relay_index: Option<usize>,
+    #[serde(default)]
+    pub failover_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failover_reason: Option<String>,
+    #[serde(default)]
+    pub status: String,
+}
+
 /// Non-secret metadata for an active zero-knowledge mobile/browser rendezvous pairing (`[D49]`, `[D52]`).
 ///
 /// Strictly omits `SwarmKey` bytes so no secret material can ever leak into rendered DOM or logs.
@@ -1679,6 +1771,12 @@ pub struct WebUiState {
     /// Honest active trust posture (default `None` -> renders as `LocalDirectLoopback` without
     /// altering legacy serialized ViewModel fixtures).
     pub trust_mode: Option<UiTrustMode>,
+    /// TOFU-pinned Ed25519 PWA release manifest verification state (`Verified` vs `Unverified`).
+    pub pwa_release: PwaReleaseVerification,
+    /// Staged verified Service Worker update awaiting explicit user reload activation.
+    pub pending_pwa_update: Option<PwaPendingUpdate>,
+    /// Multi-coordinator `[coordA, coordB]` blind relay failover configuration & telemetry.
+    pub relay_failover: RelayFailoverState,
     /// When `true`, browser/client connects directly per-peer over E2EE `Noise_IK` tunnels:
     /// fans out `inbox.list { include_remote: false }` and `mesh.gateway.snapshot { refresh_remote: false }`
     /// per connected peer and dispatches remote RPCs directly with `target_peer: Some(peer_id)`
@@ -1848,6 +1946,9 @@ impl WebUiState {
             voice_bar: VoiceBarState::default(),
             peer_subscriptions: BTreeMap::new(),
             trust_mode: None,
+            pwa_release: PwaReleaseVerification::Unverified,
+            pending_pwa_update: None,
+            relay_failover: RelayFailoverState::default(),
             direct_multi_peer_mode: false,
             connected_direct_peers: BTreeMap::new(),
             pending_request_targets: BTreeMap::new(),
@@ -1862,6 +1963,18 @@ impl WebUiState {
         self.trust_mode
             .clone()
             .unwrap_or(UiTrustMode::LocalDirectLoopback)
+    }
+
+    /// Render the honest Trust-Mode Badge label, appending `· Signed vX.Y.Z` / `· Unverified`
+    /// on `Hosted UI · Origin-Trusted` WITHOUT EVER hiding `Origin-Trusted` (`[D4]` Never Lie).
+    pub fn trust_badge_label(&self) -> String {
+        let mode = self.effective_trust_mode();
+        let base = mode.badge_label();
+        if mode.is_hosted_origin_trusted() {
+            format!("{base} · {}", self.pwa_release.badge_suffix())
+        } else {
+            base
+        }
     }
 
     /// Return the first connected direct peer ID (if any) for single-target fallback routing
@@ -11206,6 +11319,10 @@ impl WebUiState {
         let snapshot = json!({
             "connection": self.connection,
             "local_peer_id": self.local_peer_id,
+            "trust_mode": self.effective_trust_mode(),
+            "pwa_release": self.pwa_release,
+            "pending_pwa_update": self.pending_pwa_update,
+            "relay_failover": self.relay_failover,
             "daemon": self.daemon_info.as_ref().map(|d| json!({
                 "pid": d.pid,
                 "default_model": d.default_model,

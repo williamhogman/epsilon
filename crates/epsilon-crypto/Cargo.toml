@@ -16,6 +16,7 @@ curve25519-dalek = { version = "4.1", default-features = false, features = ["all
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "zeroize"] }
 epsilon-proto = { workspace = true }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha256"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { version = "0.10", default-features = false }

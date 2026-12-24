@@ -180,6 +180,7 @@ impl SimFixture {
                 last_seen_ms: None,
                 bound_origin: None,
                 tunnel_x25519_pubkey_hex: Some(client_x.public_key_hex()),
+                webauthn_credential: None,
             })
             .unwrap();
         fs::write(
