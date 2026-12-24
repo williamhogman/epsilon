@@ -887,9 +887,7 @@ fn swarm_view_roster_board_worker_jump_and_return() {
 
     let swarm_screen = render_to_string(&state, 100, 26);
     assert!(swarm_screen.contains("Milestone 1 Build"));
-    assert!(swarm_screen.contains("coordinator"));
     assert!(swarm_screen.contains("worker-a"));
-    assert!(swarm_screen.contains("worker-b"));
     assert!(swarm_screen.contains("worktree:feat/tui"));
     assert!(swarm_screen.contains("@worker-a integration tests ready"));
 
@@ -908,8 +906,7 @@ fn swarm_view_roster_board_worker_jump_and_return() {
     );
     assert!(!state.swarm_overlay.composing_board);
 
-    // Move cursor to worker-a (index 1, after coordinator) and press Enter to jump to worker transcript.
-    state.handle_key(key(KeyCode::Down));
+    // Coordinator is flattened out of the worker tree, so worker-a is index 0; Enter jumps directly to it.
     assert_eq!(
         state.handle_key(key(KeyCode::Enter)),
         vec![TuiAction::SwitchSession {
@@ -2577,70 +2574,61 @@ fn swarm_hierarchical_tree_ordering_collapse_expand_and_visible_row_jump() {
         last_seq: 1,
     });
 
-    // Canonical epsilon-ui-model tree order (`coordinator` pinned first -> active-first -> name ASC):
-    // coordinator -> lead-a (Working) -> sub-2 (Working) -> leaf-x (Stopped) -> sub-1 (Waiting) -> worker-z (Working).
+    // Canonical flattened epsilon-ui-model tree order (`coordinator` omitted; children promoted to depth 0):
+    // lead-a (Working) -> sub-2 (Working) -> leaf-x (Stopped) -> sub-1 (Waiting) -> worker-z (Working).
     let rows = state.swarm_tree_rows();
     let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(
         names,
-        vec![
-            "coordinator",
-            "lead-a",
-            "sub-2",
-            "leaf-x",
-            "sub-1",
-            "worker-z"
-        ]
+        vec!["lead-a", "sub-2", "leaf-x", "sub-1", "worker-z"]
     );
     assert_eq!(rows[0].depth, 0);
     assert_eq!(rows[0].prefix, "");
     assert!(rows[0].has_children);
-    assert_eq!(rows[0].descendant_count, 5);
+    assert_eq!(rows[0].descendant_count, 3);
     assert_eq!(rows[1].prefix, "├─ ");
-    assert_eq!(rows[1].descendant_count, 3);
-    assert_eq!(rows[2].prefix, "│  ├─ ");
-    assert_eq!(rows[3].prefix, "│  │  └─ ");
-    assert_eq!(rows[4].prefix, "│  └─ ");
-    assert_eq!(rows[5].prefix, "└─ ");
+    assert_eq!(rows[2].prefix, "│  └─ ");
+    assert_eq!(rows[3].prefix, "└─ ");
+    assert_eq!(rows[4].depth, 0);
+    assert_eq!(rows[4].prefix, "");
 
-    // Open Swarm overlay: retired worker `leaf-x` is folded by default via `UiModel::agents_roster_view()`.
+    // Open Swarm overlay: inactive workers (`leaf-x` Stopped + `sub-1` Waiting) are folded by default.
     state.handle_key(key(KeyCode::Tab));
     assert_eq!(state.active_view, ActiveView::SwarmOverlay);
     let folded_retired_screen = render_to_string(&state, 110, 26);
     assert!(folded_retired_screen.contains("Working: 3"));
     assert!(folded_retired_screen.contains("Waiting: 2"));
     assert!(folded_retired_screen.contains("Retired: 1"));
-    assert!(folded_retired_screen.contains("[r: show +1 retired]"));
+    assert!(folded_retired_screen.contains("[r: show +2 retired]"));
     assert!(!folded_retired_screen.contains("leaf-x"));
 
-    // Press `r` to reveal retired workers and verify full tree connectors, role badges, and chevrons.
+    // Press `r` to reveal inactive/retired workers and verify full flattened tree connectors.
     assert!(state.handle_key(key(KeyCode::Char('r'))).is_empty());
     let expanded_screen = render_to_string(&state, 110, 26);
     assert!(expanded_screen.contains("[r: hide retired]"));
-    assert!(expanded_screen.contains("*▾ coordinator"));
-    assert!(expanded_screen.contains("├─ ▾ lead-a"));
-    assert!(expanded_screen.contains("│  ├─ ▾ sub-2"));
-    assert!(expanded_screen.contains("│  │  └─ leaf-x"));
-    assert!(expanded_screen.contains("│  └─ sub-1"));
-    assert!(expanded_screen.contains("└─ worker-z"));
+    assert!(!expanded_screen.contains("coordinator"));
+    assert!(expanded_screen.contains("▾ lead-a"));
+    assert!(expanded_screen.contains("├─ ▾ sub-2"));
+    assert!(expanded_screen.contains("│  └─ leaf-x"));
+    assert!(expanded_screen.contains("└─ sub-1"));
+    assert!(expanded_screen.contains("worker-z"));
 
-    // Move Down to `lead-a` (index 1) and collapse it via Space.
-    state.handle_key(key(KeyCode::Down));
+    // `lead-a` is at index 0; collapse it via Space.
     assert!(state.handle_key(key(KeyCode::Char(' '))).is_empty());
     assert!(state.collapsed_tree_nodes.contains("lead-a"));
 
     let collapsed_rows = state.swarm_tree_rows();
     let collapsed_names: Vec<&str> = collapsed_rows.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(collapsed_names, vec!["coordinator", "lead-a", "worker-z"]);
-    assert!(collapsed_rows[1].collapsed);
-    assert_eq!(collapsed_rows[1].descendant_count, 3);
+    assert_eq!(collapsed_names, vec!["lead-a", "worker-z"]);
+    assert!(collapsed_rows[0].collapsed);
+    assert_eq!(collapsed_rows[0].descendant_count, 3);
 
     let collapsed_screen = render_to_string(&state, 110, 26);
-    assert!(collapsed_screen.contains("├─ ▸ lead-a (+3)"));
+    assert!(collapsed_screen.contains("▸ lead-a (+3)"));
     assert!(!collapsed_screen.contains("sub-1"));
     assert!(!collapsed_screen.contains("sub-2"));
     assert!(!collapsed_screen.contains("leaf-x"));
-    assert!(collapsed_screen.contains("└─ worker-z"));
+    assert!(collapsed_screen.contains("worker-z"));
 
     // Move Down once from collapsed `lead-a` -> lands on visible `worker-z`, not hidden `sub-1`.
     state.handle_key(key(KeyCode::Down));
@@ -2670,15 +2658,15 @@ fn swarm_hierarchical_tree_ordering_collapse_expand_and_visible_row_jump() {
     state.handle_key(key(KeyCode::Up));
     state.handle_key(key(KeyCode::Right));
     assert!(!state.collapsed_tree_nodes.contains("lead-a"));
-    assert_eq!(state.swarm_tree_rows().len(), 6);
+    assert_eq!(state.swarm_tree_rows().len(), 5);
 
     // Left arrow collapses `lead-a` again, Space expands it back.
     state.handle_key(key(KeyCode::Left));
     assert!(state.collapsed_tree_nodes.contains("lead-a"));
-    assert_eq!(state.swarm_tree_rows().len(), 3);
+    assert_eq!(state.swarm_tree_rows().len(), 2);
     state.handle_key(key(KeyCode::Char(' ')));
     assert!(!state.collapsed_tree_nodes.contains("lead-a"));
-    assert_eq!(state.swarm_tree_rows().len(), 6);
+    assert_eq!(state.swarm_tree_rows().len(), 5);
 }
 
 #[test]
@@ -2758,22 +2746,17 @@ fn swarm_tree_cycle_safety_handles_self_and_mutual_parent_cycles() {
     });
 
     let rows = state.swarm_tree_rows();
-    // Every member visited exactly once despite self-cycle, 2-cycle, and missing parent.
-    assert_eq!(rows.len(), 5);
-    assert_eq!(rows[0].name, "coordinator");
+    // Every non-coordinator member visited exactly once despite self-cycle, 2-cycle, and missing parent.
+    assert_eq!(rows.len(), 4);
     assert_eq!(rows[0].depth, 0);
     let mut unique: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
     unique.sort();
     unique.dedup();
-    assert_eq!(
-        unique,
-        vec!["coordinator", "cycle-a", "cycle-b", "orphan", "self-loop"]
-    );
+    assert_eq!(unique, vec!["cycle-a", "cycle-b", "orphan", "self-loop"]);
 
     // Rendering in Swarm view does not panic or loop infinitely; press `r` to also show retired `orphan`.
     state.active_view = ActiveView::SwarmOverlay;
     let active_screen = render_to_string(&state, 100, 24);
-    assert!(active_screen.contains("coordinator"));
     assert!(active_screen.contains("cycle-a"));
     assert!(active_screen.contains("cycle-b"));
     assert!(active_screen.contains("self-loop"));
@@ -3511,8 +3494,9 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
     assert_eq!(state.active_view, ActiveView::InboxOverlay);
     assert_eq!(open_actions, vec![TuiAction::ListInbox]);
     let empty_rendered = render_to_string(&state, 100, 28);
+    // Running-only active count: 1 Working worker (Waiting coordinator excluded).
     assert!(
-        empty_rendered.contains("All clear — 2 agents active"),
+        empty_rendered.contains("All clear — 1 agents active"),
         "expected calm empty state with active agents count, got:\n{empty_rendered}"
     );
 
@@ -4360,8 +4344,9 @@ fn unified_active_agents_count_deduplicates_across_rosters_and_solo_sessions_bug
         },
     ]);
 
-    // Expected deduplicated active set: {sess-coord, sess-a, sess-gpu-1, sess-solo-busy} = 4.
-    assert_eq!(state.active_agents_count(), 4);
+    // Expected deduplicated running active set (`Working` / `Streaming` only; `Waiting` excluded):
+    // {sess-a, sess-gpu-1, sess-solo-busy} = 3.
+    assert_eq!(state.active_agents_count(), 3);
     assert_eq!(
         state.active_agents_count(),
         state.ui_model.state().total_active_agents_count()

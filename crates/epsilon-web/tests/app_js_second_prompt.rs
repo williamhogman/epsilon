@@ -684,3 +684,549 @@ fn app_js_consecutive_prompts_execute_cleanly_in_dom_harness() {
         "expected APP_JS_DOM_HARNESS_OK marker\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+const CALM_REDESIGN_NODE_HARNESS: &str = r#"
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+
+const appJsPath = process.env.EPSILON_APP_JS_PATH;
+const appJsSource = fs.readFileSync(appJsPath, "utf8");
+
+class ClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  _syncFromAttr(raw) { this.set = new Set(String(raw || "").split(/\s+/).filter(Boolean)); }
+  add(...names) { names.forEach((n) => this.set.add(n)); this.el._attrs.set("class", [...this.set].join(" ")); }
+  remove(...names) { names.forEach((n) => this.set.delete(n)); this.el._attrs.set("class", [...this.set].join(" ")); }
+  toggle(name, force) { const on = force === undefined ? !this.set.has(name) : Boolean(force); if (on) this.add(name); else this.remove(name); return on; }
+  contains(name) { return this.set.has(name); }
+}
+
+function parseHtml(html, doc) {
+  const root = new FakeElement("template-root", doc);
+  const stack = [root];
+  const tokenRe = /<(\/?)([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
+  const selfClosing = new Set(["input", "br", "hr", "img", "meta", "link", "rect", "path", "line", "circle"]);
+  let m;
+  while ((m = tokenRe.exec(html)) !== null) {
+    if (m[4] !== undefined) {
+      const parent = stack[stack.length - 1];
+      parent.textContent += m[4];
+      if (parent.tagName === "TEXTAREA") parent.value += m[4];
+      continue;
+    }
+    const isClose = m[1] === "/";
+    const tag = m[2].toLowerCase();
+    const attrStr = m[3] || "";
+    if (isClose) {
+      for (let i = stack.length - 1; i > 0; i--) {
+        if (stack[i].tagName.toLowerCase() === tag) { stack.length = i; break; }
+      }
+      continue;
+    }
+    const el = new FakeElement(tag, doc);
+    const attrRe = /([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g;
+    let am;
+    while ((am = attrRe.exec(attrStr)) !== null) {
+      el.setAttribute(am[1], am[2] !== undefined ? am[2] : "");
+    }
+    stack[stack.length - 1].appendChild(el);
+    if (!selfClosing.has(tag) && !attrStr.trim().endsWith("/")) stack.push(el);
+  }
+  return root.children;
+}
+
+function matchesSimple(el, sel) {
+  sel = sel.trim();
+  if (!sel) return false;
+  if (sel.includes(",")) return sel.split(",").some((part) => matchesSimple(el, part));
+  const parts = sel.split(/\s+/);
+  if (!matchesSingle(el, parts[parts.length - 1])) return false;
+  let cur = el.parentNode;
+  for (let i = parts.length - 2; i >= 0; i--) {
+    let found = false;
+    while (cur) {
+      if (matchesSingle(cur, parts[i])) { found = true; cur = cur.parentNode; break; }
+      cur = cur.parentNode;
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
+function matchesSingle(el, token) {
+  if (!el || el.nodeType !== 1) return false;
+  const notRe = /:not\(([^)]+)\)/g;
+  let nm;
+  while ((nm = notRe.exec(token)) !== null) {
+    if (matchesSingle(el, nm[1])) return false;
+  }
+  let rest = token.replace(notRe, "");
+  const tagM = rest.match(/^([a-zA-Z0-9-]+)/);
+  if (tagM) {
+    if (el.tagName.toLowerCase() !== tagM[1].toLowerCase()) return false;
+    rest = rest.slice(tagM[0].length);
+  }
+  const idM = rest.match(/#([a-zA-Z0-9_-]+)/);
+  if (idM && el.id !== idM[1]) return false;
+  for (const cm of rest.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
+    if (!el.classList.contains(cm[1])) return false;
+  }
+  for (const am of rest.matchAll(/\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g)) {
+    if (!el.hasAttribute(am[1])) return false;
+    if (am[2] !== undefined && el.getAttribute(am[1]) !== am[2]) return false;
+  }
+  return true;
+}
+
+let scrolledIntoViewCalls = [];
+
+class FakeElement {
+  constructor(tagName, doc) {
+    this.nodeType = 1;
+    this.tagName = tagName.toUpperCase();
+    this._doc = doc;
+    this._attrs = new Map();
+    this._listeners = new Map();
+    this.children = [];
+    this.parentNode = null;
+    this.dataset = {};
+    this.classList = new ClassList(this);
+    this.style = { setProperty() {}, removeProperty() {} };
+    this.textContent = "";
+    this.value = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 100;
+    this.clientHeight = 100;
+    this.inert = false;
+    this.hidden = false;
+    this.disabled = false;
+    this.required = false;
+    this.open = false;
+    this.id = "";
+    this.name = "";
+    this.type = "";
+  }
+  get options() { return this.children.filter((c) => c.tagName === "OPTION"); }
+  get selectedIndex() {
+    const opts = this.options;
+    const idx = opts.findIndex((o) => o.value === this.value);
+    return idx >= 0 ? idx : (opts.length > 0 ? 0 : -1);
+  }
+  get isConnected() {
+    let cur = this;
+    while (cur) { if (cur === this._doc.body) return true; cur = cur.parentNode; }
+    return false;
+  }
+  get firstElementChild() { return this.children[0] || null; }
+  setAttribute(k, v) {
+    this._attrs.set(k, String(v));
+    if (k === "class") this.classList._syncFromAttr(v);
+    else if (k === "id") this.id = String(v);
+    else if (k === "name") this.name = String(v);
+    else if (k === "type") this.type = String(v);
+    else if (k === "value") this.value = String(v);
+    else if (k === "disabled") this.disabled = true;
+    else if (k === "hidden") this.hidden = true;
+    else if (k === "required") this.required = true;
+    else if (k === "selected") {
+      if (this.parentNode && this.parentNode.tagName === "SELECT") this.parentNode.value = this.value;
+    }
+    else if (k.startsWith("data-")) {
+      const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      this.dataset[camel] = String(v);
+    }
+  }
+  removeAttribute(k) {
+    this._attrs.delete(k);
+    if (k === "required") this.required = false;
+    else if (k === "hidden") this.hidden = false;
+    else if (k === "disabled") this.disabled = false;
+  }
+  getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
+  hasAttribute(k) { return this._attrs.has(k); }
+  appendChild(child) {
+    child.parentNode = this;
+    this.children.push(child);
+    if (this.tagName === "SELECT" && child.tagName === "OPTION" && child.hasAttribute("selected")) {
+      this.value = child.value;
+    }
+    return child;
+  }
+  set innerHTML(html) {
+    if (this._doc.activeElement && this.contains(this._doc.activeElement)) {
+      this._doc.activeElement = this._doc.body;
+    }
+    this.children.forEach((c) => { c.parentNode = null; });
+    this.children = [];
+    this.textContent = "";
+    for (const c of parseHtml(String(html || ""), this._doc)) this.appendChild(c);
+  }
+  get innerHTML() { return this.textContent; }
+  contains(node) { let cur = node; while (cur) { if (cur === this) return true; cur = cur.parentNode; } return false; }
+  matches(sel) { return matchesSimple(this, sel); }
+  closest(sel) { let cur = this; while (cur) { if (matchesSimple(cur, sel)) return cur; cur = cur.parentNode; } return null; }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => { for (const c of n.children) { if (matchesSimple(c, sel)) out.push(c); walk(c); } };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  replaceChildren(...nodes) { this.children.forEach((c) => { c.parentNode = null; }); this.children = []; nodes.forEach((n) => this.appendChild(n)); }
+  replaceWith(next) { if (!this.parentNode) return; const idx = this.parentNode.children.indexOf(this); if (idx >= 0) { next.parentNode = this.parentNode; this.parentNode.children[idx] = next; this.parentNode = null; } }
+  remove() { if (!this.parentNode) return; const idx = this.parentNode.children.indexOf(this); if (idx >= 0) this.parentNode.children.splice(idx, 1); this.parentNode = null; }
+  prepend(child) { child.parentNode = this; this.children.unshift(child); }
+  insertAdjacentElement(_pos, child) { if (this.parentNode) this.parentNode.appendChild(child); else this.appendChild(child); return child; }
+  focus() { this._doc.activeElement = this; }
+  setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; }
+  getClientRects() { return [{ width: 10, height: 10 }]; }
+  scrollIntoView(opts) { scrolledIntoViewCalls.push({ el: this, opts }); }
+  addEventListener(type, fn) { if (!this._listeners.has(type)) this._listeners.set(type, []); this._listeners.get(type).push(fn); }
+  dispatchEvent(ev) {
+    ev.target = ev.target || this;
+    ev.preventDefault = ev.preventDefault || (() => { ev.defaultPrevented = true; });
+    let cur = this;
+    while (cur) {
+      for (const fn of (cur._listeners.get(ev.type) || [])) fn(ev);
+      if (!ev.bubbles) break;
+      cur = cur.parentNode;
+    }
+    if (ev.bubbles && this._doc._winListeners.has(ev.type)) {
+      for (const fn of this._doc._winListeners.get(ev.type)) fn(ev);
+    }
+  }
+}
+
+const winListeners = new Map();
+const doc = {
+  _winListeners: winListeners,
+  hidden: false,
+  documentElement: null,
+  body: null,
+  activeElement: null,
+  createElement(tag) {
+    const el = new FakeElement(tag, doc);
+    if (tag.toLowerCase() === "template") {
+      Object.defineProperty(el, "content", { get() { return el; } });
+    }
+    return el;
+  },
+  getElementById(id) { return doc.body.querySelector(`#${id}`); },
+  querySelector(sel) { return doc.body.querySelector(sel); },
+  addEventListener() {},
+};
+doc.documentElement = new FakeElement("html", doc);
+doc.body = new FakeElement("body", doc);
+doc.documentElement.appendChild(doc.body);
+const appRoot = new FakeElement("div", doc);
+appRoot.setAttribute("id", "app");
+doc.body.appendChild(appRoot);
+doc.activeElement = doc.body;
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const memory = new WebAssembly.Memory({ initial: 4 });
+let allocCursor = 1024;
+function writeStr(str) {
+  const bytes = enc.encode(str);
+  const ptr = allocCursor;
+  new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+  allocCursor += bytes.length + 16;
+  return { ptr, len: bytes.length };
+}
+
+let dirtyMask = 0;
+let lastHtmlPtr = 0;
+let lastOutgoingPtr = 0;
+let lastHostEffectsPtr = 0;
+let activeModal = null;
+const uiEventsSeen = [];
+
+function renderModalHtml() {
+  if (activeModal === "command_palette") {
+    return `<div class="eps-modal-backdrop"><div class="eps-modal eps-palette" data-modal-kind="command_palette">
+      <div class="eps-palette-search"><input class="eps-palette-input" name="palette_query" value="" /></div>
+      <div data-region="palette-list"><ul class="eps-palette-list">
+        <li><button class="eps-palette-item" data-action="palette-select" data-index="0">One</button></li>
+        <li><button class="eps-palette-item is-selected" data-action="palette-select" data-index="1">Two</button></li>
+      </ul></div></div></div>`;
+  }
+  if (activeModal === "nodes") {
+    return `<div class="eps-modal-backdrop"><div class="eps-modal eps-nodes-modal" data-modal-kind="nodes">
+      <div class="eps-nodes-footer"><button data-action="open-diagnostics-from-modal">Diagnostics</button></div>
+    </div></div>`;
+  }
+  if (activeModal === "new_swarm") {
+    return `<div class="eps-modal-backdrop"><div class="eps-modal eps-create-modal" data-modal-kind="new_swarm">
+      <form data-action="create-swarm">
+        <select name="project">
+          <option value="">Standalone (no project)</option>
+          <option value="atlas" data-repo-path="/work/atlas" selected>Atlas</option>
+        </select>
+        <p class="eps-inherited-path" data-role="swarm-inherited-path">Repository: <code>/work/atlas</code></p>
+        <div class="eps-standalone-repo-field is-hidden" data-role="swarm-standalone-repo" hidden>
+          <input name="base_repo_path" value="" />
+        </div>
+        <input name="title" value="Calm Redesign" />
+        <button type="submit">Create</button>
+      </form>
+    </div></div>`;
+  }
+  if (activeModal === "new_session") {
+    return `<div class="eps-modal-backdrop"><div class="eps-modal eps-create-modal" data-modal-kind="new_session">
+      <form data-action="create-session">
+        <select name="project">
+          <option value="">Standalone</option>
+          <option value="atlas" data-repo-path="/work/atlas">Atlas</option>
+        </select>
+        <input name="workspace_path" value="/tmp/initial" />
+        <input name="title" value="Quick chat" />
+        <button type="submit">Start</button>
+      </form>
+    </div></div>`;
+  }
+  return "";
+}
+
+function renderShell() {
+  return `<div class="eps-shell theme-dark has-sidebar">
+    <div data-region="sidebar">
+      <aside class="eps-sidebar">
+        <div class="eps-sidebar-controls">
+          <button class="eps-active-filter-btn" data-action="toggle-active-only" data-mode="active">Active only</button>
+          <button class="eps-active-filter-btn" data-action="toggle-active-only" data-mode="all">All</button>
+        </div>
+        <button class="eps-project-add-btn" data-action="open-modal" data-modal="new_swarm" data-project-slug="atlas">+</button>
+      </aside>
+    </div>
+    <div data-region="workspace">
+      <div data-region="header"><header class="eps-header"></header></div>
+      <div data-region="main"><main id="eps-main-content"></main></div>
+      <div data-region="composer"></div>
+    </div>
+    <div data-region="modal">${renderModalHtml()}</div>
+    <div data-region="diagnostics"></div>
+    <div data-region="artifact-drawer"></div>
+  </div>`;
+}
+
+const wasmExports = {
+  memory,
+  wasm_alloc(len) { const ptr = allocCursor; allocCursor += len + 16; return ptr; },
+  wasm_free() {},
+  init_state() {},
+  take_dirty_mask() { const m = dirtyMask; dirtyMask = 0; return m; },
+  take_outgoing_json() { const { ptr, len } = writeStr("[]"); lastOutgoingPtr = ptr; return len; },
+  last_outgoing_ptr() { return lastOutgoingPtr; },
+  clear_last_outgoing() {},
+  take_host_effects_json() { const { ptr, len } = writeStr("[]"); lastHostEffectsPtr = ptr; return len; },
+  last_host_effects_ptr() { return lastHostEffectsPtr; },
+  render_html() { dirtyMask = 0; const { ptr, len } = writeStr(renderShell()); lastHtmlPtr = ptr; return len; },
+  render_region_html(id) {
+    let str = "";
+    if (id === 10) {
+      str = JSON.stringify({
+        theme: "dark", sidebar_open: true, diagnostics_open: false, artifact_drawer_open: false,
+        active_modal_kind: activeModal, active_view: "transcript", active_session_id: "s1",
+        is_cos: false, transcript_version: 1, composer_text_version: 1, show_trace: false,
+        has_older_entries: false, is_empty: false,
+      });
+    } else if (id === 4) str = renderModalHtml();
+    else if (id === 5) str = `<ul class="eps-palette-list"><li><button class="eps-palette-item" data-action="palette-select" data-index="0">One</button></li><li><button class="eps-palette-item is-selected" data-action="palette-select" data-index="1">Two</button></li></ul>`;
+    const { ptr, len } = writeStr(str);
+    lastHtmlPtr = ptr;
+    return len;
+  },
+  last_html_ptr() { return lastHtmlPtr; },
+  handle_ui_event(ptr, len) {
+    const evt = JSON.parse(dec.decode(new Uint8Array(memory.buffer, ptr, len)));
+    uiEventsSeen.push(evt);
+    if (evt.type === "open_modal") { activeModal = evt.modal; dirtyMask |= (1 << 7); }
+    else if (evt.type === "close_modal") { activeModal = null; dirtyMask |= (1 << 7); }
+    else if (evt.type === "palette_move") { dirtyMask |= (1 << 1); }
+    return 0;
+  },
+  handle_server_frame() { return 0; },
+};
+
+class FakeWebSocket {
+  static OPEN = 1;
+  constructor() { this.readyState = 1; }
+  addEventListener() {}
+  send() {}
+  close() {}
+}
+
+const sandbox = {
+  console, TextEncoder, TextDecoder, URLSearchParams, Uint8Array, Set, Map, WeakMap,
+  Number, Boolean, String, JSON, Math, Date, Error, Promise, AbortController,
+  CSS: { escape: (s) => String(s) },
+  WebSocket: FakeWebSocket,
+  WebAssembly: {
+    instantiateStreaming: async () => ({ instance: { exports: wasmExports } }),
+    instantiate: async () => ({ instance: { exports: wasmExports } }),
+  },
+  fetch: async () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(0), text: async () => "" }),
+  document: doc,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  window: {
+    location: { search: "", hash: "", protocol: "http:", host: "127.0.0.1:8080", pathname: "/", reload() {} },
+    history: { replaceState() {}, pushState() {} },
+    innerWidth: 1280,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+    addEventListener(type, fn) { if (!winListeners.has(type)) winListeners.set(type, []); winListeners.get(type).push(fn); },
+    crypto: { getRandomValues: (a) => a },
+  },
+};
+
+(async () => {
+  vm.runInNewContext(appJsSource, sandbox, { filename: "app.js" });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(!appRoot.textContent.startsWith("epsilon boot error:"), appRoot.textContent);
+
+  // 1. One-click "Active only" toggle
+  const activeBtn = appRoot.querySelector('[data-action="toggle-active-only"][data-mode="active"]');
+  activeBtn.dispatchEvent({ type: "click", bubbles: true });
+  assert.deepEqual(uiEventsSeen.at(-1), { type: "set_sidebar_filter_mode", mode: "active" });
+
+  const allBtn = appRoot.querySelector('[data-action="toggle-active-only"][data-mode="all"]');
+  allBtn.dispatchEvent({ type: "click", bubbles: true });
+  assert.deepEqual(uiEventsSeen.at(-1), { type: "set_sidebar_filter_mode", mode: "all" });
+
+  // 2. Project-aware open-modal (+ button on project)
+  const addSwarmBtn = appRoot.querySelector('[data-action="open-modal"][data-project-slug="atlas"]');
+  addSwarmBtn.dispatchEvent({ type: "click", bubbles: true });
+  assert.deepEqual(uiEventsSeen.at(-1), { type: "open_modal", modal: "new_swarm", project: "atlas" });
+
+  // 3. New Swarm modal dynamic project <-> repo sync & project-inherited submit
+  const swarmForm = appRoot.querySelector('form[data-action="create-swarm"]');
+  const swarmSel = swarmForm.querySelector('select[name="project"]');
+  const inheritedEl = swarmForm.querySelector('[data-role="swarm-inherited-path"]');
+  const standaloneEl = swarmForm.querySelector('[data-role="swarm-standalone-repo"]');
+  const repoInput = swarmForm.querySelector('input[name="base_repo_path"]');
+
+  // Switch to standalone ("") -> hides inherited, shows standalone, sets required
+  swarmSel.value = "";
+  swarmSel.dispatchEvent({ type: "change", bubbles: true });
+  assert.equal(inheritedEl.hidden, true);
+  assert.equal(inheritedEl.classList.contains("is-hidden"), true);
+  assert.equal(standaloneEl.hidden, false);
+  assert.equal(standaloneEl.classList.contains("is-hidden"), false);
+  assert.equal(repoInput.required, true);
+
+  // Switch back to Atlas -> shows inherited with /work/atlas, hides standalone, clears required
+  swarmSel.value = "atlas";
+  swarmSel.dispatchEvent({ type: "change", bubbles: true });
+  assert.equal(inheritedEl.hidden, false);
+  assert.equal(inheritedEl.classList.contains("is-hidden"), false);
+  assert.equal(inheritedEl.querySelector("code").textContent, "/work/atlas");
+  assert.equal(standaloneEl.hidden, true);
+  assert.equal(standaloneEl.classList.contains("is-hidden"), true);
+  assert.equal(repoInput.required, false);
+
+  // Submit with project selected and empty standalone input
+  swarmForm.dispatchEvent({ type: "submit", bubbles: true });
+  assert.deepEqual(uiEventsSeen.at(-1), {
+    type: "create_swarm",
+    title: "Calm Redesign",
+    base_repo_path: "/work/atlas",
+    swarm_id: null,
+    project: "atlas",
+  });
+
+  // 4. New Chat modal dynamic project -> workspace_path auto-fill & submit
+  addSwarmBtn.dataset.modal = "new_session";
+  addSwarmBtn.dispatchEvent({ type: "click", bubbles: true });
+  const sessionForm = appRoot.querySelector('form[data-action="create-session"]');
+  const sessSel = sessionForm.querySelector('select[name="project"]');
+  const wsInput = sessionForm.querySelector('input[name="workspace_path"]');
+  sessSel.value = "atlas";
+  sessSel.dispatchEvent({ type: "change", bubbles: true });
+  assert.equal(wsInput.value, "/work/atlas");
+  sessionForm.dispatchEvent({ type: "submit", bubbles: true });
+  assert.deepEqual(uiEventsSeen.at(-1), {
+    type: "create_session",
+    workspace_path: "/work/atlas",
+    title: "Quick chat",
+    workspace_mode: null,
+    skills: [],
+    project: "atlas",
+  });
+
+  // 5. open-diagnostics-from-modal closes modal then opens diagnostics
+  addSwarmBtn.dataset.modal = "nodes";
+  addSwarmBtn.dataset.projectSlug = "";
+  addSwarmBtn.dispatchEvent({ type: "click", bubbles: true });
+  const diagBtn = appRoot.querySelector('[data-action="open-diagnostics-from-modal"]');
+  diagBtn.dispatchEvent({ type: "click", bubbles: true });
+  assert.deepEqual(uiEventsSeen.slice(-2), [
+    { type: "close_modal" },
+    { type: "open_diagnostics" },
+  ]);
+
+  // 6. Cmd+K toggles Command Palette open & closed, ArrowDown scrolls into view, Cmd+T does NOT hijack
+  const beforeCmdT = uiEventsSeen.length;
+  appRoot.dispatchEvent({ type: "keydown", key: "t", metaKey: true, ctrlKey: false, shiftKey: false, bubbles: true });
+  assert.equal(uiEventsSeen.length, beforeCmdT, "Cmd+T must not hijack browser new tab");
+
+  appRoot.dispatchEvent({ type: "keydown", key: "k", metaKey: true, ctrlKey: false, bubbles: true });
+  assert.deepEqual(uiEventsSeen.at(-1), { type: "open_modal", modal: "command_palette", project: null });
+
+  const paletteInput = appRoot.querySelector('input[name="palette_query"]');
+  assert.ok(paletteInput, "palette mounted");
+  scrolledIntoViewCalls = [];
+  paletteInput.dispatchEvent({ type: "keydown", key: "ArrowDown", bubbles: true });
+  assert.deepEqual(uiEventsSeen.at(-1), { type: "palette_move", delta: 1 });
+  assert.ok(scrolledIntoViewCalls.length > 0, "palette ArrowDown must scrollIntoView selected item");
+  assert.equal(scrolledIntoViewCalls[0].opts.block, "nearest");
+
+  // Pressing Cmd+K while palette is open toggles it closed cleanly
+  paletteInput.dispatchEvent({ type: "keydown", key: "k", metaKey: true, ctrlKey: false, bubbles: true });
+  assert.deepEqual(uiEventsSeen.at(-1), { type: "close_modal" });
+
+  console.log("CALM_REDESIGN_APP_JS_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+#[test]
+fn app_js_calm_redesign_actions_and_modal_sync() {
+    let mut child = match Command::new("node")
+        .arg("-")
+        .env("EPSILON_APP_JS_PATH", APP_JS_PATH)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to spawn node for calm redesign app.js harness: {err}"),
+    };
+
+    {
+        let stdin = child.stdin.as_mut().expect("node stdin");
+        stdin
+            .write_all(CALM_REDESIGN_NODE_HARNESS.as_bytes())
+            .expect("write calm redesign harness to node stdin");
+    }
+
+    let output = child.wait_with_output().expect("wait for node harness");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "calm redesign app.js harness failed (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code()
+    );
+    assert!(
+        stdout.contains("CALM_REDESIGN_APP_JS_OK"),
+        "expected CALM_REDESIGN_APP_JS_OK marker\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

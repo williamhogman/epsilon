@@ -666,12 +666,12 @@ fn four_surface_logical_parity_across_web_macos_ios_and_tui() {
         .collect();
     assert_eq!(snoozed_ids, vec!["snoozed-earlier", "snoozed-later"]);
 
-    // Verify cycle-safe coordinator-first + active-first tree includes cyclic nodes without dropping or looping
+    // Verify cycle-safe flattened tree (coordinator omitted; running Working agents visible by default,
+    // Waiting/Stopped folded unless toggled) includes cyclic working node without dropping or looping
     let row_names: Vec<&str> = base_roster.rows.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(row_names[0], "coordinator");
-    assert_eq!(row_names[1], "z-worker");
-    assert_eq!(row_names[2], "a-worker");
-    assert!(row_names.contains(&"cyc-a") && row_names.contains(&"cyc-b"));
+    assert_eq!(row_names, vec!["z-worker", "cyc-a"]);
+    assert_eq!(base_roster.hidden_retired_count, 3); // a-worker, m-retired, cyc-b
+    assert!(!row_names.contains(&"coordinator"));
     assert!(!row_names.contains(&"m-retired"));
 
     // Assert byte-identical logical views across Web, macOS, iOS, and TUI!
@@ -1210,14 +1210,16 @@ fn project_first_sidebar_and_org_tree_four_surface_parity_and_double_run_determi
         assert_eq!(sb0.idle_projects_count, 2);
         assert_eq!(sb0.solo_sessions.len(), 1);
 
+        // Coordinator flattened out of tree: dir-ui promoted to depth 0, eng-active to depth 1.
         let ar0 = model.agents_roster_view();
-        assert_eq!(ar0.rows.len(), 3);
-        assert_eq!(ar0.rows[0].role_label, "Coordinator");
-        assert_eq!(ar0.rows[1].role_label, "Director");
+        assert_eq!(ar0.rows.len(), 2);
+        assert_eq!(ar0.rows[0].role_label, "Director");
+        assert_eq!(ar0.rows[0].depth, 0);
+        assert_eq!(ar0.rows[0].prefix, "");
+        assert_eq!(ar0.rows[1].role_label, "Worker");
+        assert_eq!(ar0.rows[1].depth, 1);
         assert_eq!(ar0.rows[1].prefix, "└─ ");
-        assert_eq!(ar0.rows[2].role_label, "Worker");
-        assert_eq!(ar0.rows[2].prefix, "   └─ ");
-        assert_eq!(ar0.rows[2].ancestor_continuations, vec![false, false]);
+        assert_eq!(ar0.rows[1].ancestor_continuations, vec![false]);
 
         let intents = vec![
             UiIntent::ToggleSwarmTreeNode {
@@ -1262,14 +1264,16 @@ fn project_first_sidebar_and_org_tree_four_surface_parity_and_double_run_determi
                 .contains_key(&SwarmKey::remote(remote_peer, SwarmId::from("self-host")))
         );
 
-        // Final AgentsRosterView has all 5 rows with unbroken │ rails
+        // Final AgentsRosterView has all 4 non-coordinator workers with unbroken rails
         let ar_final = model.agents_roster_view();
-        assert_eq!(ar_final.rows.len(), 5);
+        assert_eq!(ar_final.rows.len(), 4);
+        assert_eq!(ar_final.rows[0].depth, 0);
+        assert_eq!(ar_final.rows[0].prefix, "");
         assert_eq!(ar_final.rows[1].prefix, "├─ ");
-        assert_eq!(ar_final.rows[2].prefix, "│  ├─ ");
-        assert_eq!(ar_final.rows[2].ancestor_continuations, vec![false, true]);
-        assert_eq!(ar_final.rows[3].prefix, "│  └─ ");
-        assert_eq!(ar_final.rows[4].prefix, "└─ ");
+        assert_eq!(ar_final.rows[1].ancestor_continuations, vec![true]);
+        assert_eq!(ar_final.rows[2].prefix, "└─ ");
+        assert_eq!(ar_final.rows[3].depth, 0);
+        assert_eq!(ar_final.rows[3].prefix, "");
 
         trace
     }

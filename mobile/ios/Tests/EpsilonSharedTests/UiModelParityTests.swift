@@ -114,9 +114,9 @@ struct UiModelGoldenFixtureTests {
         // 12. sidebar_tree.json
         let sidebar = try decoder.decode(SidebarTreeViewDTO.self, from: try loadUiModelGoldenFixture("sidebar_tree"))
         #expect(sidebar.inboxBadgeCount == 2)
-        #expect(sidebar.activeAgentsCount == 0)
-        #expect(sidebar.filterMode == .active)
-        #expect(sidebar.showIdleProjects == false)
+        #expect(sidebar.activeAgentsCount == 1)
+        #expect(sidebar.filterMode == .all)
+        #expect(sidebar.showIdleProjects == true)
         #expect(sidebar.idleProjectsCount == 0)
         #expect(sidebar.sidebarQuery == "")
         #expect(sidebar.chiefOfStaffActive == false)

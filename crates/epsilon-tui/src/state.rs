@@ -3296,7 +3296,12 @@ impl AppState {
         }
 
         // 4. Unassigned Direct / Solo Sessions
-        for session in &view.solo_sessions {
+        let visible_solo = if view.filter_mode == SidebarFilterMode::Active {
+            &view.active_solo_sessions[..]
+        } else {
+            &view.solo_sessions[..]
+        };
+        for session in visible_solo {
             rows.push(ProjectTreeNavRow::DirectSession {
                 is_active_session: active_sid == Some(&session.session_id),
                 session: session.clone(),

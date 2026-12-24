@@ -15,18 +15,17 @@ use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_v
 use crate::artifact_state::TurnArtifactItem;
 use crate::commands::filter_slash_commands;
 use crate::html::{
-    active_member_branch, artifact_drawer, connection_pill, escape_html, format_compact_tokens,
-    format_concise_time, format_transport_chip, format_usage, onboarding, short_path,
-    short_peer_id, swarm_inbox,
+    active_member_branch, artifact_drawer, escape_html, format_compact_tokens, format_concise_time,
+    format_transport_chip, format_usage, onboarding, short_path, short_peer_id, swarm_inbox,
 };
-use crate::icons::{self, MOBILE};
+use crate::icons;
 use crate::iui_render;
 use crate::markdown::{escape_html_attr, render_markdown, strip_ansi};
 use crate::state::{
     ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, ImageMarkerView, WebTranscriptItem,
     WebUiState, model_badges, thinking_level_label, truncate_single_line,
 };
-use crate::transport::{ConnectionStatus, SwarmTab, ThemeMode, WebView};
+use crate::transport::{ActiveModal, ConnectionStatus, SwarmTab, ThemeMode, WebView};
 
 pub(crate) fn render_header_and_banners_with_onboarding(
     state: &WebUiState,
@@ -517,13 +516,25 @@ fn render_header(state: &WebUiState, out: &mut String) {
         );
     }
 
+    let is_cos_surface = state.active_view == WebView::Inbox
+        || (state.active_view == WebView::Transcript
+            && state.pending_session_title.as_deref() == Some("Chief of Staff"))
+        || (state.active_view == WebView::Transcript
+            && state.remote_session_view.is_none()
+            && state
+                .active_session_id
+                .as_ref()
+                .is_some_and(|sid| state.is_user_agent_session(sid)))
+        || (state.active_view == WebView::Transcript
+            && state
+                .session_meta
+                .as_ref()
+                .and_then(|m| m.agent_name.as_deref())
+                == Some("user-agent"));
+
     out.push_str(r#"<div class="eps-breadcrumb">"#);
-    if state.active_view == WebView::Inbox {
-        let _ = write!(
-            out,
-            r#"<span class="eps-crumb-icon">{}</span><span class="eps-crumb-title">Attention Inbox</span>"#,
-            icons::INBOX
-        );
+    if is_cos_surface {
+        out.push_str(r#"<span class="eps-crumb-title">Chief of Staff</span>"#);
     } else if state.active_view == WebView::Swarm
         && let Some(sw_id) = &state.active_swarm_id
     {
@@ -543,18 +554,35 @@ fn render_header(state: &WebUiState, out: &mut String) {
         }
     } else {
         let (swarm_crumb, session_title) = resolve_session_title(state);
+        let is_coordinator = session_title == "coordinator"
+            || state
+                .session_meta
+                .as_ref()
+                .and_then(|m| m.agent_name.as_deref())
+                == Some("coordinator");
         if let Some(sw_title) = swarm_crumb {
+            if is_coordinator {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-crumb-icon">{}</span><span class="eps-crumb-title">{}</span>"#,
+                    icons::SWARM,
+                    escape_html(sw_title)
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-crumb-muted">{}</span><span class="eps-crumb-sep" aria-hidden="true">/</span><span class="eps-crumb-title">{}</span>"#,
+                    escape_html(sw_title),
+                    escape_html(session_title)
+                );
+            }
+        } else {
             let _ = write!(
                 out,
-                r#"<span class="eps-crumb-muted">{}</span><span class="eps-crumb-sep" aria-hidden="true">/</span>"#,
-                escape_html(sw_title)
+                r#"<span class="eps-crumb-title">{}</span>"#,
+                escape_html(session_title)
             );
         }
-        let _ = write!(
-            out,
-            r#"<span class="eps-crumb-title">{}</span>"#,
-            escape_html(session_title)
-        );
         if let Some(peer_label) = resolve_remote_peer_label(state) {
             let escaped = escape_html(&peer_label);
             let _ = write!(
@@ -573,14 +601,53 @@ fn render_header(state: &WebUiState, out: &mut String) {
     }
     out.push_str("</div>");
 
-    // First-class Swarm center tabs (Chat | Board | Agents) whenever a Swarm is in context (#235)
-    let in_swarm_context = state.active_view != WebView::Inbox
+    // Chief of Staff views: Chat | Inbox
+    if is_cos_surface {
+        let inbox_active = state.active_view == WebView::Inbox;
+        let chat_active = !inbox_active;
+        let chat_cls = if chat_active { " is-active" } else { "" };
+        let inbox_cls = if inbox_active { " is-active" } else { "" };
+        let chat_sel = if chat_active { "true" } else { "false" };
+        let inbox_sel = if inbox_active { "true" } else { "false" };
+        let chat_tabindex = if chat_active { "0" } else { "-1" };
+        let inbox_tabindex = if inbox_active { "0" } else { "-1" };
+        let pending = if state.inbox_projection.counts.all_open() > 0 {
+            state.inbox_projection.counts.all_open()
+        } else {
+            state.inbox_pending_count
+        };
+
+        out.push_str(
+            r#"<nav class="eps-view-tabs eps-cos-tabs" role="tablist" aria-label="Chief of Staff views">"#,
+        );
+        let _ = write!(
+            out,
+            r#"<button type="button" role="tab" aria-selected="{chat_sel}" tabindex="{chat_tabindex}" class="eps-view-tab eps-cos-tab{chat_cls}" data-action="open-user-agent"><span>Chat</span></button>"#
+        );
+        let _ = write!(
+            out,
+            r#"<button type="button" role="tab" aria-selected="{inbox_sel}" tabindex="{inbox_tabindex}" class="eps-view-tab eps-cos-tab{inbox_cls}" data-action="open-inbox"><span>Inbox</span>"#
+        );
+        if pending > 0 {
+            let _ = write!(
+                out,
+                r#"<span class="eps-tab-badge eps-tabular">{pending}</span>"#
+            );
+        }
+        out.push_str("</button></nav>");
+    }
+
+    // First-class Swarm center tabs (Chat | Board | Org Tree) whenever a Swarm is in context
+    let in_swarm_context = !is_cos_surface
         && (state.active_view == WebView::Swarm
             || state
                 .session_meta
                 .as_ref()
                 .and_then(|m| m.swarm_id.as_ref())
-                .is_some());
+                .is_some()
+            || (state.active_view == WebView::Transcript
+                && state.active_swarm_id.is_some()
+                && state.session_loading));
     if in_swarm_context && let Some(swarm_key) = state.active_swarm_key() {
         let active_tab = if state.active_view == WebView::Swarm {
             state.swarm_tab
@@ -590,28 +657,16 @@ fn render_header(state: &WebUiState, out: &mut String) {
         // The Board may be paged. Its loaded row count is not a total.
         let unread = state.swarm_unread_mentions_for_key(&swarm_key);
         let board_title = (unread > 0).then(|| format!("Unread mentions: {unread}"));
-        // WUI-P1-02: Display active (Working | Waiting) agent count synced with sidebar,
-        // with tooltip surfacing retired count.
         let active_agents = state.swarm_active_member_count(&swarm_key);
-        let total_agents = state
-            .swarm_rosters
-            .get(&swarm_key)
-            .or_else(|| {
-                state
-                    .swarm_roster
-                    .as_ref()
-                    .filter(|r| r.swarm_id == swarm_key.swarm_id)
-            })
-            .map(|r| r.members.len())
-            .unwrap_or(active_agents);
-        let retired_agents = total_agents.saturating_sub(active_agents);
-        let agents_title = if retired_agents > 0 {
-            format!("{active_agents} active · {retired_agents} retired")
+        let agents_title = if active_agents > 0 {
+            format!("{active_agents} running")
         } else {
-            format!("{active_agents} active")
+            "Org Tree".to_owned()
         };
 
-        out.push_str(r#"<nav class="eps-swarm-tabs" role="tablist" aria-label="Swarm views">"#);
+        out.push_str(
+            r#"<nav class="eps-view-tabs eps-swarm-tabs" role="tablist" aria-label="Swarm views">"#,
+        );
         for (tab, key, label, badge_opt, title_opt) in [
             (SwarmTab::Chat, "chat", "Chat", None, None),
             (
@@ -625,7 +680,7 @@ fn render_header(state: &WebUiState, out: &mut String) {
                 SwarmTab::Agents,
                 "agents",
                 "Org Tree",
-                Some(active_agents),
+                (active_agents > 0).then_some(active_agents),
                 Some(agents_title.as_str()),
             ),
         ] {
@@ -638,7 +693,7 @@ fn render_header(state: &WebUiState, out: &mut String) {
                 .unwrap_or_default();
             let _ = write!(
                 out,
-                r#"<button type="button" role="tab" aria-selected="{aria_sel}" tabindex="{tabindex}" class="eps-swarm-tab{active_cls}" data-action="switch-swarm-tab" data-tab="{key}"{title_attr}><span>{label}</span>"#
+                r#"<button type="button" role="tab" aria-selected="{aria_sel}" tabindex="{tabindex}" class="eps-view-tab eps-swarm-tab{active_cls}" data-action="switch-swarm-tab" data-tab="{key}"{title_attr}><span>{label}</span>"#
             );
             if let Some(badge) = badge_opt {
                 let _ = write!(
@@ -658,8 +713,8 @@ fn render_header(state: &WebUiState, out: &mut String) {
 
     out.push_str("</div>");
 
-    // Right: calm contextual workspace pills (Offline branch reconciliation, Live Tasks pill,
-    // on-demand Branches modal trigger, Trace toggle, paired badge, collapsed-sidebar controls)
+    // Right: restrained contextual controls (Offline branch reconciliation, running Tasks pill,
+    // Trace toggle when open, and compact Nodes + Theme when sidebar is collapsed)
     out.push_str(r#"<div class="eps-header-controls">"#);
 
     // Offline-branch reconciliation pill
@@ -672,112 +727,33 @@ fn render_header(state: &WebUiState, out: &mut String) {
         );
     }
 
-    // WUI-P1-03: Background Tasks pill — excludes dismissed tasks, surfaces both running & failed
-    // counts simultaneously, and applies red `.has-failed` badge whenever failed > 0.
-    let visible_tasks: Vec<_> = state
+    // Quiet running-only Background Tasks pill (no red failure badges shouting in the topbar)
+    let running_tasks = state
         .tasks
         .iter()
-        .filter(|t| !state.dismissed_task_ids.contains(t.id.as_str()))
-        .collect();
-    if !visible_tasks.is_empty() {
-        let running = visible_tasks
-            .iter()
-            .filter(|t| matches!(t.state, TaskState::Running))
-            .count();
-        let failed = visible_tasks
-            .iter()
-            .filter(|t| match &t.state {
-                TaskState::Failed { .. } => true,
-                TaskState::Exited { exit_code } => *exit_code != 0,
-                _ => false,
-            })
-            .count();
-        let (pill_cls, dot_cls, label) = if running > 0 && failed > 0 {
-            (
-                " is-running has-failed is-failed",
-                "dot-err",
-                format!("{running} running · {failed} failed"),
-            )
-        } else if running > 0 {
-            let w = if running == 1 { "task" } else { "tasks" };
-            (
-                " is-running",
-                "dot-working",
-                format!("{running} {w} running"),
-            )
-        } else if failed > 0 {
-            let w = if failed == 1 { "task" } else { "tasks" };
-            (
-                " has-failed is-failed",
-                "dot-err",
-                format!("{failed} {w} failed"),
-            )
-        } else {
-            let n = visible_tasks.len();
-            let w = if n == 1 { "task" } else { "tasks" };
-            ("", "dot-muted", format!("{n} {w}"))
-        };
+        .filter(|t| {
+            !state.dismissed_task_ids.contains(t.id.as_str())
+                && matches!(t.state, TaskState::Running)
+        })
+        .count();
+    if running_tasks > 0 {
+        let w = if running_tasks == 1 { "task" } else { "tasks" };
+        let label = format!("{running_tasks} {w} running");
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-header-pill eps-tasks-pill eps-pill-tasks{pill_cls}" data-action="open-tasks-modal" title="Inspect background task logs (/tasks)"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-tabular">{}</span></button>"#,
+            r#"<button type="button" class="eps-header-pill eps-tasks-pill eps-pill-tasks is-running" data-action="open-tasks-modal" title="Inspect background task logs (/tasks)"><span class="eps-dot dot-working" aria-hidden="true"></span><span class="eps-tabular">{}</span></button>"#,
             escape_html(&label)
         );
     }
 
-    // On-demand "Branches" modal pill (Cmd+T / Ctrl+T)
     let is_transcript_view = state.active_view != WebView::Inbox
         && !(state.active_view == WebView::Swarm && state.swarm_tab != SwarmTab::Chat);
-    if is_transcript_view && state.active_session_id.is_some() {
-        let _ = write!(
-            out,
-            r#"<button type="button" class="eps-header-pill eps-branches-pill" data-action="open-branches-modal" aria-label="Session branches" title="Open Session Branches timeline (⌘T)">{}<span>Branches</span></button>"#,
-            icons::BRANCH
-        );
-    }
 
     if let Some(pair) = &state.rendezvous_pairing {
         let _ = write!(
             out,
             r#"<span class="eps-zk-badge" title="Zero-Knowledge Rendezvous active (swarm {})"><span class="eps-dot"></span>Zero-Knowledge Rendezvous</span>"#,
             escape_html(pair.swarm_id.as_str())
-        );
-    }
-
-    // Inbox already includes pairing next to its filters.
-    if !state.sidebar_open && state.active_view != WebView::Inbox {
-        let paired_cls = if state.rendezvous_pairing.is_some() {
-            " is-active"
-        } else {
-            ""
-        };
-        let pair_title = if state.rendezvous_pairing.is_some() {
-            "Mobile paired (Zero-Knowledge Rendezvous)"
-        } else {
-            "Pair Mobile / Rendezvous"
-        };
-        let _ = write!(
-            out,
-            r#"<button type="button" class="eps-icon-btn eps-pair-quick-btn{paired_cls}" data-action="open-modal" data-modal="pair_mobile" title="{pair_title}" aria-label="{pair_title}">{MOBILE}</button>"#
-        );
-    }
-
-    if !state.sidebar_open {
-        let (conn_cls, conn_label) = connection_pill(&state.connection);
-        let diag_active = if state.diagnostics_open {
-            " is-active"
-        } else {
-            ""
-        };
-        let diag_expanded = if state.diagnostics_open {
-            "true"
-        } else {
-            "false"
-        };
-        let escaped_conn = escape_html(&conn_label);
-        let _ = write!(
-            out,
-            r#"<button type="button" class="eps-header-pill eps-diag-quick-btn {conn_cls}{diag_active}" data-action="toggle-diagnostics" title="Diagnostics ({escaped_conn})" aria-label="Diagnostics ({escaped_conn})" aria-expanded="{diag_expanded}"><span class="eps-dot" aria-hidden="true"></span>{}<span>Diagnostics</span></button>"#,
-            icons::DIAGNOSTICS
         );
     }
 
@@ -790,6 +766,49 @@ fn render_header(state: &WebUiState, out: &mut String) {
     }
 
     if !state.sidebar_open {
+        let (status_tone, status_label) = match &state.connection {
+            ConnectionStatus::Connected => ("is-online", "Connected"),
+            ConnectionStatus::Connecting => ("is-warn", "Connecting"),
+            ConnectionStatus::Reconnecting { .. } => ("is-warn", "Reconnecting"),
+            ConnectionStatus::Disconnected { .. } => ("is-offline", "Offline"),
+        };
+        let online_nodes = state.mesh_nodes.iter().filter(|n| n.online).count();
+        let node_count = if online_nodes > 0 {
+            online_nodes
+        } else {
+            state.mesh_nodes.len()
+        };
+        let nodes_active = if matches!(
+            state.active_modal,
+            ActiveModal::Nodes | ActiveModal::PairMobile
+        ) {
+            " is-active"
+        } else {
+            ""
+        };
+        let status_aria = if node_count > 0 {
+            let noun = if node_count == 1 { "node" } else { "nodes" };
+            format!("{status_label} · {node_count} {noun} — Nodes & Devices")
+        } else {
+            format!("{status_label} — Nodes & Devices")
+        };
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-header-pill eps-status-pill {status_tone}{nodes_active}" data-action="open-modal" data-modal="nodes" title="Nodes &amp; Devices" aria-label="{}"><span class="eps-status-dot" aria-hidden="true"></span><span class="eps-status-label">{status_label}</span>"#,
+            escape_html(&status_aria)
+        );
+        if node_count > 0 {
+            let noun = if node_count == 1 { "node" } else { "nodes" };
+            let _ = write!(
+                out,
+                r#"<span class="eps-status-meta eps-tabular">· {node_count} {noun}</span>"#
+            );
+        }
+        if !state.recent_rpc_errors.is_empty() {
+            out.push_str(r#"<span class="eps-status-diag-dot" aria-hidden="true"></span>"#);
+        }
+        out.push_str("</button>");
+
         let (theme_ico, theme_title) = match state.theme {
             ThemeMode::Dark => (icons::SUN, "Switch to Light mode"),
             ThemeMode::Light => (icons::MOON, "Switch to Dark mode"),
@@ -864,24 +883,13 @@ fn render_banners(state: &WebUiState, ob: &OnboardingView, out: &mut String) {
     }
 }
 
-/// Successful activity shares the response action line. Failures and live work
-/// stay in the transcript even when the assistant has not produced text.
+/// Calm activity disclosure: tool runs and failures stay quietly folded into the
+/// turn's collapsible trace disclosure (`N steps ▸`) without red alert strips.
 fn render_activity(pill: &ActivityPillView, idx: usize, out: &mut String) {
     if pill.is_live {
         let _ = write!(
             out,
-            r#"<details class="eps-activity-row is-live"><summary class="eps-activity-pill" id="eps-live-activity-{idx}"><span class="eps-dot dot-working" aria-hidden="true"></span>Working…"#
-        );
-        if pill.failed > 0 {
-            let _ = write!(
-                out,
-                r#"<span class="eps-activity-failure">{} failed</span>"#,
-                pill.failed
-            );
-        }
-        let _ = write!(
-            out,
-            r#"{}</summary><div class="eps-activity-detail">"#,
+            r#"<details class="eps-activity-row is-live"><summary class="eps-activity-pill" id="eps-live-activity-{idx}"><span class="eps-dot dot-working" aria-hidden="true"></span>Working…{}</summary><div class="eps-activity-detail">"#,
             icons::CHEVRON_RIGHT
         );
         if pill.label != "Working…" {
@@ -904,16 +912,12 @@ fn render_activity(pill: &ActivityPillView, idx: usize, out: &mut String) {
             icons::CHEVRON_RIGHT
         );
     } else {
-        let (tone, text) = if pill.is_error {
-            (" is-error", escape_html(&pill.label))
-        } else {
-            let noun = if pill.steps == 1 { "step" } else { "steps" };
-            ("", format!("{} {noun}", pill.steps))
-        };
+        let steps = pill.steps.max(1);
+        let noun = if steps == 1 { "step" } else { "steps" };
         let label = escape_html(&pill.label);
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-activity-pill{tone}" data-action="toggle-trace" data-turn-index="{idx}" aria-label="{label}. Inspect execution trace" title="{label}. Inspect execution trace (/trace)">{text}{}</button>"#,
+            r#"<button type="button" class="eps-activity-pill" data-action="toggle-trace" data-turn-index="{idx}" aria-label="{label}. Inspect execution trace" title="{label}. Inspect execution trace (/trace)">{steps} {noun}{}</button>"#,
             icons::CHEVRON_RIGHT
         );
     }
@@ -1079,7 +1083,7 @@ fn render_transcript_stream_inner(
                     }
                     if !turn.text.is_empty() {
                         let mut summary = activity.flush_pill(None);
-                        if let Some(pill) = summary.take_if(|p| p.is_error || p.is_live) {
+                        if let Some(pill) = summary.take_if(|p| p.is_live) {
                             render_activity(&pill, idx, out);
                         }
                         let turn_arts = artifacts_by_turn
@@ -1969,9 +1973,17 @@ mod tests {
         assert!(html.contains("Loading self-host / coordinator…"));
         assert!(!html.contains("stale previous session text"));
         assert!(!html.contains("What would you like to build?"));
-        assert!(html.contains(r#"<span class="eps-crumb-muted">self-host</span>"#));
-        assert!(html.contains(r#"<span class="eps-crumb-title">coordinator</span>"#));
+        // Swarm = Coordinator Chat: never render redundant "self-host / coordinator" crumb.
+        assert!(html.contains(r#"<span class="eps-crumb-title">self-host</span>"#));
+        assert!(!html.contains(r#"<span class="eps-crumb-title">coordinator</span>"#));
         assert!(!html.contains("style="));
+
+        // Non-coordinator worker still renders "Swarm / worker" breadcrumb.
+        state.pending_session_title = Some("self-host / worker-1".to_owned());
+        let mut worker_html = String::new();
+        render_header(&state, &mut worker_html);
+        assert!(worker_html.contains(r#"<span class="eps-crumb-muted">self-host</span>"#));
+        assert!(worker_html.contains(r#"<span class="eps-crumb-title">worker-1</span>"#));
 
         // WUI-P1-06: Solo and reflector sessions prefer meta.title over "solo" / "self-reflect".
         state.session_loading = false;
@@ -2287,21 +2299,143 @@ mod tests {
         let mut html = String::new();
         render_header(&state, &mut html);
 
-        // WUI-P1-03: Excludes dismissed task, surfaces both running + failed with red has-failed class.
-        assert!(html.contains("eps-pill-tasks is-running has-failed is-failed"));
-        assert!(html.contains("2 running · 1 failed"));
+        // Calm Tasks pill: running count only, NO red failure badges shouting in the topbar.
+        assert!(html.contains("eps-pill-tasks is-running"));
+        assert!(html.contains("2 tasks running"));
+        assert!(!html.contains("has-failed"));
+        assert!(!html.contains("1 failed"));
 
-        // WUI-P1-02 & WUI-P1-19: Active agent count (2, not 4) + retired tooltip + roving tabindex.
-        assert!(html.contains(r#"title="2 active · 2 retired""#));
-        assert!(html.contains(r#"data-tab="agents" title="2 active · 2 retired"><span>Org Tree</span><span class="eps-tab-count eps-tabular">2</span>"#));
-        assert!(html.contains(r#"role="tab" aria-selected="true" tabindex="0" class="eps-swarm-tab is-active" data-action="switch-swarm-tab" data-tab="board""#));
-        assert!(html.contains(r#"role="tab" aria-selected="false" tabindex="-1" class="eps-swarm-tab" data-action="switch-swarm-tab" data-tab="chat""#));
+        // Running-only Org Tree badge (1 Working, excluding Waiting/Stopped/Killed) + roving tabindex.
+        assert!(html.contains(r#"data-tab="agents" title="1 running"><span>Org Tree</span><span class="eps-tab-count eps-tabular">1</span>"#));
+        assert!(html.contains(r#"role="tab" aria-selected="true" tabindex="0" class="eps-view-tab eps-swarm-tab is-active" data-action="switch-swarm-tab" data-tab="board""#));
+        assert!(html.contains(r#"role="tab" aria-selected="false" tabindex="-1" class="eps-view-tab eps-swarm-tab" data-action="switch-swarm-tab" data-tab="chat""#));
 
-        // WUI-P1-05: Collapsed sidebar shows Pair Mobile shortcut + labeled Diagnostics pill.
-        assert!(html.contains(r#"data-action="open-modal" data-modal="pair_mobile""#));
-        assert!(html.contains(r#"eps-header-pill eps-diag-quick-btn"#));
-        assert!(html.contains("<span>Diagnostics</span>"));
+        // Branches button is removed from topbar.
+        assert!(!html.contains("eps-branches-pill"));
+
+        // Collapsed sidebar shows ONE compact Nodes status pill + theme toggle (no separate Pair/Diagnostics buttons).
+        assert!(html.contains(r#"data-action="open-modal" data-modal="nodes""#));
+        assert!(!html.contains(r#"eps-pair-quick-btn"#));
+        assert!(!html.contains(r#"eps-diag-quick-btn"#));
+        assert!(html.contains(r#"data-action="toggle-theme""#));
         assert!(!html.contains("style="));
+    }
+
+    #[test]
+    fn cos_surface_renders_chat_and_inbox_tabs_and_quiet_failures_fold_in_calm_mode() {
+        let mut state = WebUiState::new();
+        state.active_view = WebView::Inbox;
+        state.inbox_pending_count = 3;
+
+        let mut hdr = String::new();
+        render_header(&state, &mut hdr);
+        assert!(hdr.contains(r#"<span class="eps-crumb-title">Chief of Staff</span>"#));
+        assert!(!hdr.contains("Attention Inbox"));
+        assert!(hdr.contains(r#"class="eps-view-tabs eps-cos-tabs""#));
+        assert!(hdr.contains(r#"aria-selected="false" tabindex="-1" class="eps-view-tab eps-cos-tab" data-action="open-user-agent"><span>Chat</span>"#));
+        assert!(hdr.contains(r#"aria-selected="true" tabindex="0" class="eps-view-tab eps-cos-tab is-active" data-action="open-inbox"><span>Inbox</span><span class="eps-tab-badge eps-tabular">3</span>"#));
+        assert!(!hdr.contains("style="));
+
+        // Badge hides cleanly when pending == 0.
+        state.inbox_pending_count = 0;
+        hdr.clear();
+        render_header(&state, &mut hdr);
+        assert!(!hdr.contains("eps-tab-badge"));
+
+        // CoS Chat | Inbox tabs render immediately with zero flicker while CoS is loading.
+        let mut loading_cos = WebUiState::new();
+        loading_cos.active_view = WebView::Transcript;
+        loading_cos.session_loading = true;
+        loading_cos.pending_session_title = Some("Chief of Staff".to_owned());
+        let mut loading_cos_hdr = String::new();
+        render_header(&loading_cos, &mut loading_cos_hdr);
+        assert!(loading_cos_hdr.contains(r#"class="eps-view-tabs eps-cos-tabs""#));
+        assert!(loading_cos_hdr.contains(r#"aria-selected="true" tabindex="0" class="eps-view-tab eps-cos-tab is-active" data-action="open-user-agent""#));
+
+        // Swarm Chat | Board | Org Tree tabs stay visible while coordinator chat is cold-loading.
+        let mut loading_swarm = WebUiState::new();
+        loading_swarm.active_view = WebView::Transcript;
+        loading_swarm.active_swarm_id = Some(SwarmId::from("sw-cold"));
+        loading_swarm.session_loading = true;
+        loading_swarm.pending_session_title = Some("sw-cold / coordinator".to_owned());
+        let mut loading_swarm_hdr = String::new();
+        render_header(&loading_swarm, &mut loading_swarm_hdr);
+        assert!(loading_swarm_hdr.contains(r#"class="eps-view-tabs eps-swarm-tabs""#));
+        assert!(loading_swarm_hdr.contains(r#"data-tab="chat""#));
+        assert!(loading_swarm_hdr.contains(r#"data-tab="board""#));
+        assert!(loading_swarm_hdr.contains(r#"data-tab="agents""#));
+
+        // Explicit non-RPC fail-closed / validation error banners render with role="alert" & XSS escaping,
+        // while info notices render with role="status".
+        let mut banner_state = WebUiState::new();
+        banner_state.status_banner = Some("Pairing rejected: <script>alert(1)</script>".to_owned());
+        banner_state.status_banner_is_error = true;
+        let ob = derive_onboarding_view(
+            &banner_state,
+            SurfaceCapabilities::web(),
+            &OnboardingState::default(),
+        );
+        let mut err_banner = String::new();
+        render_banners(&banner_state, &ob, &mut err_banner);
+        assert!(err_banner.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#));
+        assert!(err_banner.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!err_banner.contains("<script>"));
+
+        banner_state.status_banner = Some("Saved settings".to_owned());
+        banner_state.status_banner_is_error = false;
+        let mut info_banner = String::new();
+        render_banners(&banner_state, &ob, &mut info_banner);
+        assert!(info_banner.contains(r#"<div class="eps-banner eps-banner-info" role="status">"#));
+        assert!(info_banner.contains("Saved settings"));
+
+        // Calm mode folds failed bash runs quietly into turn disclosure with zero red failure strips.
+        state.active_view = WebView::Transcript;
+        state.show_trace = false;
+        state.transcript = vec![
+            WebTranscriptItem::BashBlock(BashBlockView {
+                call_id: "c1".to_owned(),
+                task_id: None,
+                command: "false".to_owned(),
+                cwd: None,
+                stdout: String::new(),
+                stderr: "boom".to_owned(),
+                output_summary: None,
+                collapsed: true,
+                user_toggled: false,
+                running: false,
+                exit_code: Some(1),
+                is_error: true,
+                skipped: false,
+                spilled_log_path: None,
+            }),
+            WebTranscriptItem::AssistantTurn(AssistantTurnView {
+                id: None,
+                thought: None,
+                text: "Recovered cleanly.".to_owned(),
+                streaming: false,
+                usage: None,
+                finish_reason: Some("stop".to_owned()),
+            }),
+        ];
+        let mut calm_html = String::new();
+        render_transcript_stream(&state, &mut calm_html);
+        assert!(calm_html.contains("Recovered cleanly."));
+        assert!(calm_html.contains("1 step"));
+        assert!(!calm_html.contains("eps-activity-pill is-error"));
+        assert!(!calm_html.contains("eps-activity-failure"));
+        assert!(!calm_html.contains("style="));
+
+        // Trace mode reveals full bash block details.
+        state.show_trace = true;
+        if let Some(WebTranscriptItem::BashBlock(b)) = state.transcript.first_mut() {
+            b.collapsed = false;
+        }
+        let mut trace_html = String::new();
+        render_transcript_stream(&state, &mut trace_html);
+        assert!(trace_html.contains("eps-bash"));
+        assert!(trace_html.contains("exit 1"));
+        assert!(trace_html.contains("boom"));
+        assert!(!trace_html.contains("style="));
     }
 
     #[test]

@@ -704,12 +704,16 @@ mod tests {
             1,
         );
         state.active_view = WebView::Swarm;
+        state.swarm_tab = SwarmTab::Board;
+        state
+            .expanded_swarms
+            .insert(SwarmKey::local(SwarmId::from("sw-wave2")));
 
+        // Coordinator is flattened out of worker tree (Swarm row IS coordinator chat).
         let rows = state.build_swarm_tree_rows();
-        assert_eq!(rows.len(), 3);
-        assert_eq!((rows[0].name.as_str(), rows[0].depth), ("coordinator", 0));
-        assert_eq!((rows[1].name.as_str(), rows[1].depth), ("maker-a", 1));
-        assert_eq!((rows[2].name.as_str(), rows[2].depth), ("sub-checker", 2));
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].name.as_str(), rows[0].depth), ("maker-a", 0));
+        assert_eq!((rows[1].name.as_str(), rows[1].depth), ("sub-checker", 1));
 
         let html = state.render_app_html();
         assert!(html.contains("Wave 2 Swarm"));
@@ -922,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn rpc_error_response_sets_status_banner() {
+    fn rpc_error_response_logs_quietly_to_diagnostics_without_banner_shouting() {
         let mut state = WebUiState::new();
         let mut transport = QueueTransport::default();
         state.bootstrap(&mut transport);
@@ -931,13 +935,16 @@ mod tests {
             reqs[0].id.clone(),
             RpcError::new(RpcError::INTERNAL_ERROR, "daemon busy"),
         )));
+        assert!(state.status_banner.is_none());
         assert!(
             state
-                .status_banner
-                .as_deref()
-                .unwrap_or("")
-                .contains("daemon busy")
+                .recent_rpc_errors
+                .back()
+                .is_some_and(|e| e.message.contains("daemon busy"))
         );
+        let html = state.render_app_html();
+        assert!(!html.contains("eps-banner-error"));
+        assert!(html.contains("eps-status-diag-dot"));
     }
 
     #[test]
@@ -991,7 +998,9 @@ mod tests {
             },
             &mut transport,
         );
-        assert!(state.render_app_html().contains("eps-sessions"));
+        let html = state.render_app_html();
+        assert!(html.contains("eps-sidebar-top-chats"));
+        assert!(html.contains("Solo Thread"));
     }
 
     #[test]
@@ -1830,7 +1839,9 @@ mod tests {
             0,
         );
         state.active_view = WebView::Swarm;
+        state.swarm_tab = SwarmTab::Board;
 
+        // Coordinator is flattened out of worker rows; direct children promoted to depth 0.
         let rows = state.build_swarm_tree_rows();
         let summary: Vec<(&str, usize, Option<&str>)> = rows
             .iter()
@@ -1839,10 +1850,9 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                ("coordinator", 0, None),
-                ("lead", 1, Some("coordinator")),
-                ("worker-reparented", 2, Some("lead")),
-                ("worker-legacy", 2, Some("lead")),
+                ("lead", 0, Some("coordinator")),
+                ("worker-reparented", 1, Some("lead")),
+                ("worker-legacy", 1, Some("lead")),
             ]
         );
 
@@ -1854,6 +1864,7 @@ mod tests {
     fn swarm_header_escapes_project_badge_and_omits_when_absent() {
         let mut state = WebUiState::new();
         state.active_view = WebView::Swarm;
+        state.swarm_tab = SwarmTab::Board;
 
         // Absent project -> no [proj:...] badge.
         state.hydrate_swarm(
@@ -2249,33 +2260,33 @@ mod tests {
             },
             &mut transport,
         );
-        let folded_html = state.render_app_html();
-        assert!(folded_html.contains("User Agent"));
-        assert!(folded_html.contains("home-box"));
-        // Idle project (0 active agents) is cleanly folded behind Idle Projects (1) by default.
-        assert!(folded_html.contains("Idle Projects (1)"));
-        assert!(!folded_html.contains("Epsilon Core"));
-        assert!(folded_html.contains("task-bg-1"));
-        assert!(folded_html.contains("cargo test --workspace"));
-        assert!(folded_html.contains(r#"data-action="kill-task""#));
+        let html = state.render_app_html();
+        assert!(html.contains("Chief of Staff"));
+        assert!(html.contains("home-box"));
+        // All projects default expanded in calm All mode (no Idle Projects drawer) and show token budget.
+        assert!(!html.contains("Idle Projects"));
+        assert!(html.contains("Epsilon Core"));
+        assert!(html.contains("85%"));
+        assert!(html.contains("is-warn"));
+        assert!(html.contains("task-bg-1"));
+        assert!(html.contains("cargo test --workspace"));
+        assert!(html.contains(r#"data-action="kill-task""#));
         assert!(
-            !folded_html.contains("style=\""),
+            !html.contains("style=\""),
             "rendered HTML must never emit inline style attributes under strict CSP style-src 'self'"
         );
 
-        // Expanding Idle Projects + opening the idle project reveals its title and token budget telemetry.
-        state.handle_ui_event(UiEvent::ToggleIdleProjects, &mut transport);
+        // Collapsing project hides its body; toggling again expands it.
         state.handle_ui_event(
             UiEvent::ToggleProjectGroup {
                 slug: ProjectSlug::from("epsilon"),
             },
             &mut transport,
         );
-        let html = state.render_app_html();
-        assert!(html.contains("Epsilon Core"));
-        assert!(html.contains("85%"));
-        assert!(html.contains("is-warn"));
-        assert!(!html.contains("style=\""));
+        let collapsed_html = state.render_app_html();
+        assert!(collapsed_html.contains("Epsilon Core"));
+        assert!(!collapsed_html.contains("85%"));
+        assert!(!collapsed_html.contains("style=\""));
 
         // Kill task emits exact `task.kill` RPC
         let _ = transport.drain_outgoing_requests();
@@ -2374,6 +2385,7 @@ mod tests {
         state.handle_ui_event(
             UiEvent::OpenModal {
                 modal: ActiveModal::CommandPalette,
+                project: None,
             },
             &mut transport,
         );
@@ -2556,14 +2568,11 @@ mod tests {
         state.hydrate_swarm(roster_a, vec![], 0);
         assert_eq!(state.active_swarm_id, Some(SwarmId::from("swarm-a")));
 
-        // Verify sidebar jump buttons include explicit data-swarm-id for both swarms.
+        // Verify sidebar Swarm rows open coordinator chat directly (no redundant coordinator child row).
         let html = state.render_app_html();
-        assert!(html.contains(
-            r#"data-action="jump-worker" data-swarm-id="swarm-a" data-member="coordinator""#
-        ));
-        assert!(html.contains(
-            r#"data-action="jump-worker" data-swarm-id="swarm-b" data-member="coordinator""#
-        ));
+        assert!(html.contains(r#"data-action="open-swarm" data-swarm-id="swarm-a""#));
+        assert!(html.contains(r#"data-action="open-swarm" data-swarm-id="swarm-b""#));
+        assert!(!html.contains(r#"data-member="coordinator""#));
 
         // 1. Direct JumpToWorker specifying swarm-b opens sess-coord-b (NOT sess-coord-a).
         state.handle_ui_event(
@@ -2579,17 +2588,18 @@ mod tests {
         assert_eq!(opened.len(), 1);
         assert_eq!(opened[0].params["session_id"], json!("sess-coord-b"));
 
-        // 2. Switch active swarm back to swarm-a and jump via Command Palette to swarm-b / coordinator.
+        // 2. Switch active swarm back to swarm-a and jump via Command Palette to Swarm B (opens coordinator chat).
         state.hydrate_swarm(make_roster("swarm-a", "sess-coord-a"), vec![], 0);
         state.handle_ui_event(
             UiEvent::OpenModal {
                 modal: ActiveModal::CommandPalette,
+                project: None,
             },
             &mut transport,
         );
         state.handle_ui_event(
             UiEvent::UpdatePaletteQuery {
-                query: "swarm-b / coordinator".to_owned(),
+                query: "Swarm swarm-b".to_owned(),
             },
             &mut transport,
         );
@@ -2610,7 +2620,7 @@ mod tests {
         let mut state = WebUiState::new();
         let mut transport = QueueTransport::default();
 
-        // OpenSwarm opens full-width center Swarm Board tab with ZERO right-hand inspector sidebar (#235).
+        // Chat-first: OpenSwarm opens coordinator Chat directly with ZERO right-hand inspector sidebar.
         state.handle_ui_event(
             UiEvent::OpenSwarm {
                 swarm_id: "sw-1".to_owned(),
@@ -2618,9 +2628,19 @@ mod tests {
             },
             &mut transport,
         );
+        assert_eq!(state.active_view, WebView::Transcript);
+        assert_eq!(state.swarm_tab, SwarmTab::Chat);
+        assert!(!state.inspector_open);
+
+        // Switching to Swarm Board tab renders full-width center board with zero right inspector.
+        state.handle_ui_event(
+            UiEvent::SwitchSwarmTab {
+                tab: SwarmTab::Board,
+            },
+            &mut transport,
+        );
         assert_eq!(state.active_view, WebView::Swarm);
         assert_eq!(state.swarm_tab, SwarmTab::Board);
-        assert!(!state.inspector_open);
         let board_html = state.render_app_html();
         assert!(!board_html.contains(r#"<aside class="eps-inspector""#));
         assert!(board_html.contains("eps-board-canvas"));
@@ -2921,6 +2941,11 @@ mod tests {
             serde_json::to_value(snapshot).unwrap(),
         )));
 
+        // Expand hybrid swarm to verify its remote worker pill + open Nodes modal to verify nodes list.
+        state
+            .expanded_swarms
+            .insert(SwarmKey::local(SwarmId::from("sw-hybrid")));
+        state.active_modal = ActiveModal::Nodes;
         let html = state.render_app_html();
         assert!(
             !html.contains(r#"style=""#),
@@ -2934,6 +2959,7 @@ mod tests {
         assert!(html.contains("mesh total: 62.0k"));
         assert!(html.contains(r#"class="eps-node-pill""#));
         assert!(html.contains("gpu-worker"));
+        state.active_modal = ActiveModal::None;
 
         // Clicking remote proxy worker emits `mesh.gateway.proxy` (`session.open`) instead of local `session.open`.
         state.handle_ui_event(
@@ -3098,8 +3124,10 @@ mod tests {
         assert!(!html.contains("<img src=x onerror=alert(2)>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("&lt;img src=x onerror=alert(2)&gt;"));
-        assert!(html.contains("Attention Inbox"));
-        assert!(html.contains("is-amber"));
+        // Inbox lives inside Chief of Staff surface with calm numeric badge pills.
+        assert!(html.contains("eps-cos-tabs"));
+        assert!(html.contains("eps-inbox-count-pill"));
+        assert!(html.contains("eps-tab-badge"));
         assert!(html.contains("DevServer"));
         assert!(html.contains("Approve Once"));
         // Decided approvals (`ApprovalStatus::Denied`) live under the Resolved filter ([D83]).
@@ -3228,9 +3256,10 @@ mod tests {
         assert!(sidebar_html.contains(r#"data-session-id="sess-solo-7""#));
         assert!(!sidebar_html.contains(r#"style=""#));
 
-        // Command Palette includes Attention Inbox, Refresh Mesh Nodes, and Promote Session to Swarm.
+        // Command Palette includes Attention Inbox, Nodes & Devices, Refresh Mesh Nodes, and Promote Session to Swarm.
         let palette = build_palette_items(&state, "");
-        assert!(palette.iter().any(|p| p.title == "Open Attention Inbox"));
+        assert!(palette.iter().any(|p| p.title == "Attention Inbox"));
+        assert!(palette.iter().any(|p| p.title == "Nodes & Devices"));
         assert!(palette.iter().any(|p| p.title == "Refresh Mesh Nodes"));
         assert!(
             palette
@@ -3690,12 +3719,18 @@ mod tests {
             .insert(PeerId::from(raw_hex_peer), "build-server".to_owned());
 
         let default_html = state.render_app_html();
-        assert!(default_html.contains("build-server"));
         assert!(
             !default_html.contains(raw_hex_peer),
             "default UI must never expose raw 64-char hex PeerIds"
         );
         assert!(!default_html.contains(r#"style=""#));
+
+        // Opening Nodes & Devices modal shows human node label with zero raw 64-char hex PeerIds.
+        state.active_modal = ActiveModal::Nodes;
+        let nodes_html = state.render_app_html();
+        assert!(nodes_html.contains("build-server"));
+        assert!(!nodes_html.contains(raw_hex_peer));
+        assert!(!nodes_html.contains(r#"style=""#));
     }
 
     #[test]
@@ -4008,29 +4043,14 @@ mod tests {
             SwarmId::from("self-host")
         )));
 
-        let html = state.render_app_html();
-        assert!(html.contains("Local Old Self-Host"));
-        assert!(html.contains("Live Server Self-Host"));
-        assert!(html.contains("Epsilon Core"));
-        assert!(html.contains("ui-director"));
-        assert!(html.contains(r#"data-host-peer="peer-server-remote""#));
-
-        // Toggling local (idle) self-host expands it via `expanded_idle_swarms` without
-        // affecting remote (active) self-host; collapsing remote self-host does NOT affect local!
         let local_key = SwarmKey::local(SwarmId::from("self-host"));
         let remote_key = SwarmKey::remote(remote_peer.clone(), SwarmId::from("self-host"));
+
+        // Both swarms default collapsed until explicitly expanded!
         assert!(state.is_swarm_collapsed(&local_key));
-        assert!(!state.is_swarm_collapsed(&remote_key));
-        state.handle_ui_event(
-            UiEvent::ToggleSwarmGroup {
-                swarm_id: "self-host".to_owned(),
-                host_peer: None,
-            },
-            &mut transport,
-        );
-        assert!(state.expanded_idle_swarms.contains(&local_key));
-        assert!(!state.is_swarm_collapsed(&local_key));
-        assert!(!state.collapsed_swarms.contains(&remote_key));
+        assert!(state.is_swarm_collapsed(&remote_key));
+
+        // Expanding remote self-host reveals `ui-director` without affecting local self-host.
         state.handle_ui_event(
             UiEvent::ToggleSwarmGroup {
                 swarm_id: "self-host".to_owned(),
@@ -4038,7 +4058,35 @@ mod tests {
             },
             &mut transport,
         );
-        assert!(state.collapsed_swarms.contains(&remote_key));
+        assert!(!state.is_swarm_collapsed(&remote_key));
+        assert!(state.is_swarm_collapsed(&local_key));
+
+        let html = state.render_app_html();
+        assert!(html.contains("Local Old Self-Host"));
+        assert!(html.contains("Live Server Self-Host"));
+        assert!(html.contains("Epsilon Core"));
+        assert!(html.contains("ui-director"));
+        assert!(html.contains(r#"data-host-peer="peer-server-remote""#));
+
+        // Toggling local self-host expands it independently via `expanded_swarms`.
+        state.handle_ui_event(
+            UiEvent::ToggleSwarmGroup {
+                swarm_id: "self-host".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        assert!(state.expanded_swarms.contains(&local_key));
+        assert!(!state.is_swarm_collapsed(&local_key));
+        assert!(!state.is_swarm_collapsed(&remote_key));
+        state.handle_ui_event(
+            UiEvent::ToggleSwarmGroup {
+                swarm_id: "self-host".to_owned(),
+                host_peer: Some(remote_peer.clone()),
+            },
+            &mut transport,
+        );
+        assert!(!state.expanded_swarms.contains(&remote_key));
         assert!(state.is_swarm_collapsed(&remote_key));
         assert!(!state.is_swarm_collapsed(&local_key));
 
@@ -5364,6 +5412,7 @@ mod tests {
         state.handle_ui_event(
             UiEvent::OpenModal {
                 modal: ActiveModal::SpawnAgent,
+                project: None,
             },
             &mut transport,
         );
@@ -5442,6 +5491,7 @@ mod tests {
         state.handle_ui_event(
             UiEvent::OpenModal {
                 modal: ActiveModal::ReconcileBranch,
+                project: None,
             },
             &mut transport,
         );
@@ -6244,16 +6294,22 @@ mod tests {
             RpcError::new(-32000, xss_msg),
         )));
 
-        assert!(state.status_banner_is_error);
+        assert!(!state.status_banner_is_error);
         assert!(
             state
                 .inbox_card_errors
                 .get("card-remote-q1")
                 .is_some_and(|e| e.contains("Failed (-32000):"))
         );
+        assert!(
+            state
+                .recent_rpc_errors
+                .back()
+                .is_some_and(|e| e.message.contains("iroh dial failed"))
+        );
 
         let err_html = render_app_html(&state);
-        assert!(err_html.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#));
+        assert!(!err_html.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#));
         assert!(err_html.contains(r#"<div class="eps-card-error" role="alert">Failed (-32000):"#));
         assert!(!err_html.contains("<script>"));
         assert!(err_html.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
@@ -6285,16 +6341,12 @@ mod tests {
             state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(req.id, payload)));
         }
 
-        assert!(state.status_banner_is_error);
-        assert!(
-            state
-                .status_banner
-                .as_deref()
-                .is_some_and(|b| b.contains("RPC error (-32000):"))
-        );
+        assert!(!state.status_banner_is_error);
         assert!(state.inbox_card_errors.contains_key("card-remote-q1"));
         let post_bg_html = render_app_html(&state);
-        assert!(post_bg_html.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#));
+        assert!(
+            !post_bg_html.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#)
+        );
         assert!(
             post_bg_html.contains(r#"<div class="eps-card-error" role="alert">Failed (-32000):"#)
         );
@@ -6346,7 +6398,7 @@ mod tests {
             triage_reqs[0].id.clone(),
             RpcError::new(-32001, "triage rejected <img onerror=1>"),
         )));
-        assert!(state.status_banner_is_error);
+        assert!(!state.status_banner_is_error);
         assert!(state.inbox_card_errors.contains_key("card-local-q2"));
 
         let _ = state.dispatch_action(WebAction::ListSwarms, &mut transport);
@@ -6356,7 +6408,7 @@ mod tests {
         }
         let triage_err_html = render_app_html(&state);
         assert!(
-            triage_err_html.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#)
+            !triage_err_html.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#)
         );
         assert!(triage_err_html.contains(r#"<div class="eps-card-error" role="alert">Failed (-32001): triage rejected &lt;img onerror=1&gt;</div>"#));
 
@@ -6401,14 +6453,14 @@ mod tests {
             appr_reqs[0].id.clone(),
             RpcError::new(-32002, "peer offline"),
         )));
-        assert!(state.status_banner_is_error);
+        assert!(!state.status_banner_is_error);
         assert!(state.inbox_card_errors.contains_key("appr-remote-3"));
         let appr_err_html = render_app_html(&state);
         assert!(appr_err_html.contains(
             r#"<div class="eps-card-error" role="alert">Failed (-32002): peer offline</div>"#
         ));
         assert!(
-            appr_err_html.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#)
+            !appr_err_html.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#)
         );
 
         state.handle_ui_event(
@@ -6700,8 +6752,11 @@ mod tests {
             .render_region_buf(crate::html::REGION_MODAL)
             .to_owned();
         assert!(pair_modal.contains(r#"<svg class="eps-pair-qr""#));
-        assert!(pair_modal.contains("Copy Pairing Link"));
-        assert!(pair_modal.contains("Launch Chief of Staff"));
+        assert!(pair_modal.contains("eps-pair-layout"));
+        assert!(pair_modal.contains("eps-pair-code-box"));
+        assert!(pair_modal.contains(r#"data-copy-target="pairing""#));
+        assert!(pair_modal.contains("Back to Nodes"));
+        assert!(!pair_modal.contains("Launch Chief of Staff"));
         assert!(!pair_modal.contains("SwarmKey (64 lowercase hex)"));
         assert!(!pair_modal.contains("style="));
 
@@ -7278,6 +7333,7 @@ mod tests {
         state.handle_ui_event(
             UiEvent::OpenModal {
                 modal: ActiveModal::Branches,
+                project: None,
             },
             &mut transport,
         );

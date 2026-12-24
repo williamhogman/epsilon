@@ -444,15 +444,9 @@ pub(crate) fn render_inbox_canvas_with_onboarding(
         out.push_str("</button>");
     }
     out.push_str(r#"</div><div class="eps-panel-actions">"#);
-    let (pair_cls, pair_label) = if state.rendezvous_pairing.is_some() {
-        (" is-paired", "Manage paired mobile device")
-    } else {
-        ("", "Pair Mobile")
-    };
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-pair-trigger{pair_cls}" data-action="open-modal" data-modal="pair_mobile" title="{pair_label}" aria-label="{pair_label}">{}<span>Pair Mobile</span></button><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-inbox" title="Refresh inbox across mesh" aria-label="Refresh inbox">{}</button></div></div>"#,
-        icons::MOBILE,
+        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-inbox" title="Refresh inbox across mesh" aria-label="Refresh inbox">{}</button></div></div>"#,
         icons::REFRESH
     );
 
@@ -1330,7 +1324,7 @@ fn render_board_composer(state: &WebUiState, board_swarm_key: &str, out: &mut St
             let mut names: Vec<&str> = r
                 .members
                 .values()
-                .filter(|m| is_member_active(m.state))
+                .filter(|m| matches!(m.state, MemberState::Working | MemberState::Waiting))
                 .map(|m| m.name.as_str())
                 .collect();
             names.sort_unstable();
@@ -1572,6 +1566,11 @@ pub(crate) fn render_swarm_agents_canvas_with_roster(
         out.push_str("</div></details>");
     }
     out.push_str(r#"</div><div class="eps-panel-actions">"#);
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="switch-swarm-tab" data-tab="chat">{}<span>Coordinator chat</span></button>"#,
+        icons::CHAT
+    );
     if is_remote {
         let peer_lbl = roster_view
             .host_label
@@ -1655,19 +1654,30 @@ pub(crate) fn render_swarm_agents_canvas_with_roster(
             icons::SEARCH,
             escape_html(&roster_view.query)
         );
-        if retired_total > 0
-            && status_filter != "retired"
-            && (roster_view.hidden_retired_count > 0 || roster_view.show_retired)
-        {
-            let (verb, count, aria_exp) = if roster_view.show_retired {
-                ("Hide", retired_total, "true")
-            } else {
-                ("Show", roster_view.hidden_retired_count, "false")
-            };
-            let _ = write!(
-                out,
-                r#"<button type="button" class="eps-retired-toggle eps-tabular" data-action="toggle-agents-retired" aria-expanded="{aria_exp}">{verb} {count} retired</button>"#
-            );
+        let inactive_visible_count = roster_view
+            .rows
+            .iter()
+            .filter(|r| r.state != MemberState::Working)
+            .count();
+        if status_filter != "retired" {
+            if !roster_view.show_retired && roster_view.hidden_retired_count > 0 {
+                let count = roster_view.hidden_retired_count;
+                let noun = if count == 1 { "agent" } else { "agents" };
+                let _ = write!(
+                    out,
+                    r#"<button type="button" class="eps-inactive-toggle eps-tabular" data-action="toggle-agents-retired" aria-expanded="false">… Show {count} inactive {noun}</button>"#
+                );
+            } else if roster_view.show_retired && inactive_visible_count > 0 {
+                let noun = if inactive_visible_count == 1 {
+                    "agent"
+                } else {
+                    "agents"
+                };
+                let _ = write!(
+                    out,
+                    r#"<button type="button" class="eps-inactive-toggle eps-tabular" data-action="toggle-agents-retired" aria-expanded="true">Hide {inactive_visible_count} inactive {noun}</button>"#
+                );
+            }
         }
         out.push_str("</div>");
 
@@ -1690,8 +1700,8 @@ pub(crate) fn render_swarm_agents_canvas_with_roster(
             } else if roster_view.hidden_retired_count > 0 && status_filter == "all" {
                 render_empty_view(
                     icons::SWARM,
-                    "Only retired agents",
-                    "Choose Retired to see their transcripts.",
+                    "Only inactive agents",
+                    "Select “Show inactive agents” to view idle or retired transcripts.",
                     out,
                 );
             } else {
@@ -2772,7 +2782,9 @@ mod tests {
         let mut agents_html = String::new();
         render_swarm_agents_canvas(&state, &mut agents_html);
         assert!(!agents_html.contains("style=\""));
-        assert!(agents_html.contains("Show 2 retired"));
+        assert!(agents_html.contains("Coordinator chat"));
+        assert!(agents_html.contains(r#"data-action="switch-swarm-tab" data-tab="chat""#));
+        assert!(agents_html.contains("… Show 2 inactive agents"));
         assert!(!agents_html.contains("depth-3-worker"));
         assert!(!agents_html.contains("depth-4-worker"));
         assert!(agents_html.contains("dev-server"));
@@ -2785,28 +2797,29 @@ mod tests {
             .insert(crate::state::SwarmKey::local(SwarmId::from("sw-ui")));
         let mut still_collapsed_html = String::new();
         render_swarm_agents_canvas(&state, &mut still_collapsed_html);
-        assert!(still_collapsed_html.contains("Show 2 retired"));
+        assert!(still_collapsed_html.contains("… Show 2 inactive agents"));
         assert!(!still_collapsed_html.contains("depth-3-worker"));
 
-        // Expanding Agents tab retired toggle renders toggle ABOVE retired sublist (Δy = 0)
+        // Expanding Agents tab inactive toggle renders toggle ABOVE inactive sublist (Δy = 0)
         state.agents_show_retired = true;
         let mut expanded_html = String::new();
         render_swarm_agents_canvas(&state, &mut expanded_html);
-        assert!(expanded_html.contains("Hide 2 retired"));
+        assert!(expanded_html.contains("Hide 3 inactive agents"));
         assert!(expanded_html.contains(r#"data-action="toggle-agents-retired""#));
+        // Coordinator flattened by 1 level -> depth-3 shifts to depth-2, depth-4 shifts to depth-3
+        assert!(expanded_html.contains("eps-depth-2"));
         assert!(expanded_html.contains("eps-depth-3"));
-        assert!(expanded_html.contains("eps-depth-deep"));
         assert!(expanded_html.contains("depth-3-worker"));
         assert!(expanded_html.contains("depth-4-worker"));
         let pos_toggle = expanded_html
-            .find("Hide 2 retired")
-            .expect("retired toggle");
+            .find("Hide 3 inactive agents")
+            .expect("inactive toggle");
         let pos_retired = expanded_html
             .find("depth-3-worker")
             .expect("retired worker");
         assert!(
             pos_toggle < pos_retired,
-            "retired toggle must appear ABOVE the retired sublist"
+            "inactive toggle must appear ABOVE the inactive sublist"
         );
     }
 
@@ -2990,18 +3003,30 @@ mod tests {
         assert!(!agents_html.contains("style=\""));
         assert!(!agents_html.contains(r#"data-modal="spawn_agent""#));
         assert!(agents_html.contains("[mac] read-only"));
-        // Active-first sorting: Working appears before Waiting
-        let pos_working = agents_html.find("mid-working").expect("mid-working");
-        let pos_waiting = agents_html.find("zeta-waiting").expect("zeta-waiting");
-        assert!(pos_working < pos_waiting);
+        // Default Org Tree shows only running (`Working`) agents; Waiting + Stopped fold behind inactive toggle.
+        assert!(agents_html.contains("mid-working"));
+        assert!(!agents_html.contains("zeta-waiting"));
+        assert!(agents_html.contains("… Show 2 inactive agents"));
         // Clicking agent name triggers jump-worker
         assert!(agents_html.contains(
             r#"class="eps-worker-name" data-action="jump-worker" data-swarm-id="sw-remote" data-host-peer="peer-mac" data-member="mid-working""#
         ));
-        // Toolbar search + filter chips + unified active count (Working + Waiting = 2)
+        // Toolbar search + filter chips + running-only active count (1 Working)
         assert!(agents_html.contains(r#"data-action="agents-filter""#));
         assert!(agents_html.contains(r#"data-action="agents-status-filter" data-status="active""#));
-        assert!(agents_html.contains("2 active"));
+        assert!(agents_html.contains("1 active"));
+
+        // Expanding inactive agents shows Working before Waiting.
+        state.agents_show_retired = true;
+        let mut expanded_agents_html = String::new();
+        render_swarm_agents_canvas(&state, &mut expanded_agents_html);
+        let pos_working = expanded_agents_html
+            .find("mid-working")
+            .expect("mid-working");
+        let pos_waiting = expanded_agents_html
+            .find("zeta-waiting")
+            .expect("zeta-waiting");
+        assert!(pos_working < pos_waiting);
 
         // Filter query narrows visible agents
         state.agents_filter = "zeta".to_owned();
@@ -3233,8 +3258,8 @@ mod tests {
         let mut inbox_html = String::new();
         render_inbox_canvas(&state, &mut inbox_html);
         assert!(!inbox_html.contains("style=\""));
-        assert!(inbox_html.contains(r#"data-action="open-modal" data-modal="pair_mobile""#));
-        assert!(inbox_html.contains("Pair Mobile"));
+        // Standalone Pair Mobile trigger moved into Nodes & Devices modal.
+        assert!(!inbox_html.contains("eps-pair-trigger"));
         assert!(inbox_html.contains("delegated by user"));
         assert!(inbox_html.contains("mac"));
         assert!(!inbox_html.contains("deadbeef1234567890"));
@@ -3533,27 +3558,25 @@ mod tests {
         };
         state.hydrate_swarm(roster, vec![], 0);
 
+        // Reveal inactive (`Waiting`) rows too so full flattened 2-level hierarchy renders.
+        state.agents_show_retired = true;
         let mut html = String::new();
         render_swarm_agents_canvas(&state, &mut html);
         assert!(!html.contains("style=\""));
-        // Metric pills + hierarchy depth summary
-        assert!(html.contains("3 levels"));
+        // Coordinator flattened out: 3 levels -> 2 levels (L0 Directors, L1 Workers)
+        assert!(html.contains("2 levels"));
         assert!(html.contains(r#"data-status="working""#));
         assert!(html.contains(r#"data-status="waiting""#));
         assert!(html.contains(r#"data-status="retired""#));
-        // CSS rail connectors: pipe (for dir-alpha's children because dir-beta follows!),
-        // blank (for dir-beta's child because dir-beta is last sibling!), mid, and last!
-        assert!(html.contains("eps-tree-rail is-pipe"));
-        assert!(html.contains("eps-tree-rail is-blank"));
         assert!(html.contains("eps-tree-branch is-mid"));
         assert!(html.contains("eps-tree-branch is-last"));
-        // Calm role badges, depth tags, git branch, and workspace mode
-        assert!(html.contains(r#"class="eps-role-badge is-coordinator">Coordinator</span>"#));
+        // Coordinator is omitted from Org Tree rows (Swarm = Coordinator Chat); Directors promoted to L0!
+        assert!(!html.contains(r#"data-member="coordinator""#));
         assert!(html.contains(r#"class="eps-role-badge is-director">Director</span>"#));
         assert!(html.contains(r#"class="eps-role-badge is-worker">Worker</span>"#));
         assert!(html.contains(">L0</span>"));
         assert!(html.contains(">L1</span>"));
-        assert!(html.contains(">L2</span>"));
+        assert!(!html.contains(">L2</span>"));
         assert!(html.contains("feat/a1"));
         assert!(html.contains("ws:worktree"));
         assert!(html.contains(r#"data-action="toggle-swarm-tree-node""#));

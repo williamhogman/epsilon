@@ -1357,8 +1357,63 @@
 
     if (sameModalOpen) {
       if (savedInputs) restoreFormInputs(modalSlot, savedInputs);
+      const swarmForm = modalSlot.querySelector('form[data-action="create-swarm"]');
+      if (swarmForm) syncSwarmProjectRepoFields(swarmForm);
       if (savedScrolls) restoreScrollPositions(modalSlot, savedScrolls);
       if (savedFocus) restoreFocusDescriptor(modalSlot, savedFocus);
+    }
+  }
+
+  function syncSwarmProjectRepoFields(form) {
+    if (!form) return;
+    const projSel = form.querySelector('select[name="project"]');
+    if (!projSel) return;
+    const selectedOpt =
+      projSel.options && projSel.selectedIndex >= 0
+        ? projSel.options[projSel.selectedIndex]
+        : null;
+    const hasProject = Boolean(projSel.value && projSel.value.trim() !== "");
+    const inheritedEl = form.querySelector('[data-role="swarm-inherited-path"]');
+    const standaloneEl = form.querySelector('[data-role="swarm-standalone-repo"]');
+    const repoInput = form.querySelector('input[name="base_repo_path"]');
+    const repoPath =
+      (selectedOpt && selectedOpt.dataset && selectedOpt.dataset.repoPath) || "";
+    if (hasProject) {
+      if (inheritedEl) {
+        inheritedEl.hidden = false;
+        inheritedEl.removeAttribute("hidden");
+        inheritedEl.classList.remove("is-hidden");
+        const codeEl = inheritedEl.querySelector("code");
+        if (codeEl) {
+          codeEl.textContent = repoPath;
+        } else {
+          inheritedEl.textContent = repoPath;
+        }
+      }
+      if (standaloneEl) {
+        standaloneEl.hidden = true;
+        standaloneEl.setAttribute("hidden", "");
+        standaloneEl.classList.add("is-hidden");
+      }
+      if (repoInput) {
+        repoInput.required = false;
+        repoInput.removeAttribute("required");
+      }
+    } else {
+      if (inheritedEl) {
+        inheritedEl.hidden = true;
+        inheritedEl.setAttribute("hidden", "");
+        inheritedEl.classList.add("is-hidden");
+      }
+      if (standaloneEl) {
+        standaloneEl.hidden = false;
+        standaloneEl.removeAttribute("hidden");
+        standaloneEl.classList.remove("is-hidden");
+      }
+      if (repoInput) {
+        repoInput.required = true;
+        repoInput.setAttribute("required", "");
+      }
     }
   }
 
@@ -1474,7 +1529,7 @@
       const tab =
         parts[2] === "board" || parts[2] === "agents" || parts[2] === "chat"
           ? parts[2]
-          : "board";
+          : "chat";
       const hostPeer = parts[3] || null;
       return { kind: "swarm", swarmId: parts[1], tab, hostPeer };
     }
@@ -1503,7 +1558,7 @@
           },
           true
         );
-        if (route.tab && route.tab !== "board") {
+        if (route.tab && route.tab !== "chat") {
           dispatchUiEvent({ type: "switch_swarm_tab", tab: route.tab }, true);
         }
       }
@@ -3167,6 +3222,7 @@
     if (action === "switch-view") {
       dispatchUiEvent({ type: "switch_view", view: btn.dataset.view }, true);
     } else if (action === "open-inbox") {
+      saveCurrentChatViewState();
       dispatchUiEvent({ type: "open_inbox" }, true);
       autoCloseCompactSidebar();
     } else if (action === "switch-swarm-tab") {
@@ -3248,6 +3304,14 @@
       }
     } else if (action === "toggle-idle-projects") {
       dispatchUiEvent({ type: "toggle_idle_projects" }, true);
+    } else if (action === "toggle-active-only") {
+      dispatchUiEvent(
+        {
+          type: "set_sidebar_filter_mode",
+          mode: btn.dataset.mode === "active" ? "active" : "all",
+        },
+        true
+      );
     } else if (action === "set-sidebar-filter") {
       dispatchUiEvent(
         {
@@ -3340,9 +3404,19 @@
     } else if (action === "compact-session") {
       dispatchUiEvent({ type: "compact_session", focus: null }, true);
     } else if (action === "open-modal") {
-      dispatchUiEvent({ type: "open_modal", modal: btn.dataset.modal }, true);
+      dispatchUiEvent(
+        {
+          type: "open_modal",
+          modal: btn.dataset.modal,
+          project: btn.dataset.projectSlug || null,
+        },
+        true
+      );
     } else if (action === "close-modal") {
       dispatchUiEvent({ type: "close_modal" }, true);
+    } else if (action === "open-diagnostics-from-modal") {
+      dispatchUiEvent({ type: "close_modal" }, true);
+      dispatchUiEvent({ type: "open_diagnostics" }, true);
     } else if (action === "toggle-diagnostics") {
       dispatchUiEvent({ type: "toggle_diagnostics" }, true);
     } else if (action === "open-diagnostics") {
@@ -3441,6 +3515,7 @@
     } else if (action === "refresh-sessions") {
       dispatchUiEvent({ type: "refresh_sessions" }, true);
     } else if (action === "open-swarm") {
+      saveCurrentChatViewState();
       const targetBoardKey = `${btn.dataset.hostPeer || "local"}:${btn.dataset.swarmId || ""}`;
       boardScrollState.delete(targetBoardKey);
       boardStickToBottom = true;
@@ -3517,6 +3592,28 @@
         dispatchUiEvent({ type: "set_board_urgent", urgent: target.checked }, true);
       }
       return;
+    }
+
+    if (target.matches && target.matches('select[name="project"]')) {
+      const swarmForm = target.closest('form[data-action="create-swarm"]');
+      if (swarmForm) {
+        syncSwarmProjectRepoFields(swarmForm);
+        return;
+      }
+      const sessionForm = target.closest('form[data-action="create-session"]');
+      if (sessionForm) {
+        const selectedOpt =
+          target.options && target.selectedIndex >= 0
+            ? target.options[target.selectedIndex]
+            : null;
+        const repoPath =
+          (selectedOpt && selectedOpt.dataset && selectedOpt.dataset.repoPath) || "";
+        const wsInput = sessionForm.querySelector('input[name="workspace_path"]');
+        if (wsInput && repoPath) {
+          wsInput.value = repoPath;
+        }
+        return;
+      }
     }
 
     const sel = target.closest("select[data-action]");
@@ -3660,17 +3757,28 @@
       const titleInput = form.querySelector('input[name="title"]');
       const modeInput = form.querySelector('[name="workspace_mode"]');
       const skillsInput = form.querySelector('input[name="skills"]');
-      if (wsInput && wsInput.value.trim()) {
+      const projInput = form.querySelector('[name="project"]');
+      const project = projInput && projInput.value.trim() ? projInput.value.trim() : null;
+      let workspacePath = wsInput ? wsInput.value.trim() : "";
+      if (!workspacePath && project && projInput.options && projInput.selectedIndex >= 0) {
+        workspacePath =
+          (projInput.options[projInput.selectedIndex] &&
+            projInput.options[projInput.selectedIndex].dataset &&
+            projInput.options[projInput.selectedIndex].dataset.repoPath) ||
+          "";
+      }
+      if (workspacePath || project) {
         stickToBottom = true;
         const skills = skillsInput
           ? skillsInput.value.split(/[\s,]+/).filter(Boolean)
           : [];
         dispatchUiEvent({
           type: "create_session",
-          workspace_path: wsInput.value,
+          workspace_path: workspacePath,
           title: titleInput && titleInput.value.trim() ? titleInput.value : null,
           workspace_mode: modeInput && modeInput.value ? modeInput.value : null,
           skills,
+          project,
         });
       }
     } else if (action === "spawn-agent") {
@@ -3699,13 +3807,26 @@
       const repoInput = form.querySelector('input[name="base_repo_path"]');
       const idInput = form.querySelector('input[name="swarm_id"]');
       const projInput = form.querySelector('[name="project"]');
-      if (titleInput && repoInput && titleInput.value.trim() && repoInput.value.trim()) {
+      const project = projInput && projInput.value.trim() ? projInput.value.trim() : null;
+      let baseRepoPath = "";
+      if (project) {
+        const selectedOpt =
+          projInput.options && projInput.selectedIndex >= 0
+            ? projInput.options[projInput.selectedIndex]
+            : null;
+        baseRepoPath =
+          (selectedOpt && selectedOpt.dataset && selectedOpt.dataset.repoPath) || "";
+      } else if (repoInput) {
+        baseRepoPath = repoInput.value.trim();
+      }
+      if (titleInput && titleInput.value.trim() && (project || baseRepoPath)) {
+        stickToBottom = true;
         dispatchUiEvent({
           type: "create_swarm",
           title: titleInput.value,
-          base_repo_path: repoInput.value,
+          base_repo_path: baseRepoPath,
           swarm_id: idInput && idInput.value.trim() ? idInput.value : null,
-          project: projInput && projInput.value.trim() ? projInput.value : null,
+          project,
         });
       }
     } else if (action === "promote-session") {
@@ -3864,7 +3985,10 @@
       if (root.querySelector(".eps-palette")) {
         dispatchUiEvent({ type: "close_modal" }, true);
       } else {
-        dispatchUiEvent({ type: "open_modal", modal: "command_palette" }, true);
+        dispatchUiEvent(
+          { type: "open_modal", modal: "command_palette", project: null },
+          true
+        );
       }
       return;
     }
@@ -3881,12 +4005,6 @@
     if (mod && ev.key === ".") {
       ev.preventDefault();
       dispatchUiEvent({ type: "toggle_inspector" }, true);
-      return;
-    }
-
-    if (mod && !ev.shiftKey && ev.key.toLowerCase() === "t") {
-      ev.preventDefault();
-      dispatchUiEvent({ type: "open_branches_modal" }, true);
       return;
     }
 
@@ -3967,7 +4085,11 @@
     }
 
     // Palette keyboard navigation (WUI-P0-08)
-    if (ev.target && ev.target.name === "palette_query") {
+    if (
+      ev.target &&
+      (ev.target.name === "palette_query" ||
+        (typeof ev.target.closest === "function" && ev.target.closest(".eps-palette")))
+    ) {
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
@@ -3977,7 +4099,7 @@
         ev.preventDefault();
         dispatchUiEvent({ type: "palette_move", delta: -1 }, true);
         scrollSelectedIntoView(".eps-palette-item.is-selected");
-      } else if (ev.key === "Enter") {
+      } else if (ev.key === "Enter" && ev.target.name === "palette_query") {
         ev.preventDefault();
         focusComposerAfterSwitch = true;
         dispatchUiEvent({ type: "palette_select", index: null });

@@ -196,8 +196,8 @@ pub enum WebView {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum SwarmTab {
-    Chat,
     #[default]
+    Chat,
     Board,
     Agents,
 }
@@ -250,6 +250,8 @@ pub enum ActiveModal {
     RegisterProject,
     /// Interactive Stage 0–3 onboarding & provider setup modal.
     Onboarding,
+    /// Connected mesh nodes, devices, and mobile pairing launcher modal.
+    Nodes,
 }
 
 /// Visual color theme.
@@ -265,8 +267,8 @@ pub enum ThemeMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarFilterMode {
-    #[default]
     Active,
+    #[default]
     All,
 }
 
@@ -534,6 +536,8 @@ pub enum UiEvent {
     },
     OpenModal {
         modal: ActiveModal,
+        #[serde(default)]
+        project: Option<String>,
     },
     CloseModal,
     CreateSession {
@@ -544,6 +548,8 @@ pub enum UiEvent {
         skills: Vec<String>,
         #[serde(default)]
         workspace_mode: Option<WorkspaceMode>,
+        #[serde(default)]
+        project: Option<String>,
     },
     CreateSwarm {
         title: String,

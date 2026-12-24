@@ -1,14 +1,13 @@
-//! Calm minimalist left navigation sidebar driven directly by canonical Layer-5
-//! [`SidebarTreeView`]: pinned Chief of Staff & Attention Inbox, compact search +
-//! Active/All filter bar, Project-first hierarchical Swarm & Agent tree with CSS
-//! tree-rail connectors, Idle Projects folding drawer, unassigned Solo Sessions,
-//! quiet Devices strip, and minimal footer (`[D72]`).
+//! Calm chat-first left navigation sidebar driven directly by canonical Layer-5
+//! [`SidebarTreeView`]: quiet `⌘K` Command Palette trigger, one-click `"Active only"`
+//! filter, unified top chats (Chief of Staff + standalone solo chats & swarms),
+//! expanded-by-default Projects with collapsed-by-default Swarms and flattened
+//! worker trees, and a minimal `Connected · N nodes` footer (`[D72]`).
 
 use std::fmt::Write as _;
 
 use epsilon_proto::{
-    CrossNodeBudgetSummary, MemberState, NodeHealthState, SessionId, SessionState,
-    UserAgentPlacement,
+    CrossNodeBudgetSummary, MemberState, SessionId, SessionState, UserAgentPlacement,
 };
 #[cfg(test)]
 use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
@@ -18,12 +17,11 @@ use epsilon_ui_model::{
 };
 
 use crate::html::{
-    escape_html, format_compact_tokens, format_concise_time, format_transport_chip,
-    member_dot_class, member_state_label, render_tree_guides, session_dot_class, short_path,
+    escape_html, format_compact_tokens, member_dot_class, member_state_label, render_tree_guides,
 };
-use crate::icons::{self, MOBILE};
+use crate::icons;
 use crate::state::{WebSessionSummary, WebUiState};
-use crate::transport::{ConnectionStatus, SwarmTab, ThemeMode, WebView};
+use crate::transport::{ActiveModal, ConnectionStatus, SwarmTab, ThemeMode, WebView};
 
 #[cfg(test)]
 pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
@@ -52,7 +50,7 @@ pub(crate) fn render_sidebar_with_views(
         r#"<aside class="eps-sidebar" aria-label="Workspace navigation"{collapsed_attrs}>"#
     );
 
-    // Top bar: calm brand lockup + Command Palette trigger + collapse
+    // Top bar: calm brand lockup + quiet ⌘K Command Palette pill + collapse
     out.push_str(r#"<div class="eps-sidebar-top">"#);
     let _ = write!(
         out,
@@ -62,7 +60,7 @@ pub(crate) fn render_sidebar_with_views(
     out.push_str(r#"<div class="eps-sidebar-top-actions">"#);
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-icon-btn eps-kbd-trigger" data-action="open-modal" data-modal="command_palette" title="Command Palette (⌘K)" aria-label="Open Command Palette">{}<kbd>⌘K</kbd></button>"#,
+        r#"<button type="button" class="eps-kbd-trigger" data-action="open-modal" data-modal="command_palette" title="Command Palette (⌘K)" aria-label="Open Command Palette">{}<kbd>⌘K</kbd></button>"#,
         icons::SEARCH
     );
     let _ = write!(
@@ -72,114 +70,159 @@ pub(crate) fn render_sidebar_with_views(
     );
     out.push_str("</div></div>");
 
-    // 1. Pinned Top Navigation above scroll: Chief of Staff + Attention Inbox + Filter Bar
-    out.push_str(r#"<div class="eps-sidebar-primary">"#);
-    render_pinned_session_row(state, tree, out);
-    render_inbox_shortcut(state, tree, out);
+    // 1. Quiet One-Click "Active only" Filter Row (+ optional Setup Guide pill)
+    render_sidebar_controls(tree, ob, out);
+
+    // Scrollable navigation body (keyboard-scrollable via tabindex="0")
+    out.push_str(r#"<div class="eps-sidebar-scroll" data-scroll-key="sidebar" tabindex="0">"#);
+
+    let active_only = tree.filter_mode == SidebarFilterMode::Active;
+
+    // 2. Unified Top Chats List: Chief of Staff + standalone solo chats + standalone swarms
+    let top_solo_sessions: &[WebSessionSummary] = if active_only {
+        &tree.active_solo_sessions
+    } else {
+        &tree.solo_sessions
+    };
+    let top_standalone_swarms: &[SidebarSwarmNode] = if active_only {
+        &tree.standalone_active_swarms
+    } else {
+        &tree.standalone_swarms
+    };
+
+    out.push_str(
+        r#"<section class="eps-sidebar-section eps-sidebar-top-chats" aria-label="Chats">"#,
+    );
+    render_chief_of_staff_row(state, tree, out);
+    if !top_solo_sessions.is_empty() {
+        out.push_str(r#"<ul class="eps-nav-list eps-top-sessions">"#);
+        for s in top_solo_sessions {
+            render_chat_session_row(state, s, true, out);
+        }
+        out.push_str("</ul>");
+    }
+    if !top_standalone_swarms.is_empty() {
+        out.push_str(r#"<div class="eps-standalone-swarms">"#);
+        for sw in top_standalone_swarms {
+            render_sidebar_swarm_node(state, sw, out);
+        }
+        out.push_str("</div>");
+    }
+    out.push_str("</section>");
+
+    // 3. Projects Section (expanded by default; filtered cleanly in "Active only" mode)
+    let visible_projects: &[SidebarProjectGroup] = if active_only {
+        &tree.active_projects
+    } else {
+        &tree.projects
+    };
+
+    if active_only {
+        if !visible_projects.is_empty() {
+            render_projects_section(state, visible_projects, true, out);
+        } else if tree.standalone_active_swarms.is_empty()
+            && tree.active_solo_sessions.is_empty()
+            && !tree.chief_of_staff_active
+        {
+            out.push_str(
+                r#"<div class="eps-sidebar-empty-active"><span>No agents currently running</span><button type="button" class="eps-link-btn" data-action="toggle-active-only" data-mode="all">Show all</button></div>"#,
+            );
+        }
+    } else if !visible_projects.is_empty() {
+        render_projects_section(state, visible_projects, false, out);
+    }
+
+    // 4. Folded Background Reflections at bottom of scroll (All mode only)
+    if !active_only && !tree.reflection_sessions.is_empty() {
+        let expanded = if tree.show_reflections {
+            "true"
+        } else {
+            "false"
+        };
+        let chevron = if tree.show_reflections {
+            icons::CHEVRON_DOWN
+        } else {
+            icons::CHEVRON_RIGHT
+        };
+        let _ = write!(
+            out,
+            r#"<div class="eps-reflections-wrap"><button type="button" class="eps-reflections-toggle" data-action="toggle-reflections" aria-expanded="{expanded}"><span>Background reflections ({})</span>{chevron}</button>"#,
+            tree.reflection_sessions.len()
+        );
+        if tree.show_reflections {
+            out.push_str(r#"<ul class="eps-nav-list eps-reflections-list">"#);
+            for s in &tree.reflection_sessions {
+                // Never expose Promote action on background self-reflect sessions.
+                render_chat_session_row(state, s, false, out);
+            }
+            out.push_str("</ul>");
+        }
+        out.push_str("</div>");
+    }
+
+    out.push_str("</div>");
+
+    // 5. Quiet Sidebar Footer: Connected · N nodes pill + Light/Dark Toggle
+    render_sidebar_footer(state, out);
+
+    out.push_str("</aside>");
+}
+
+fn render_sidebar_controls(tree: &SidebarTreeView, ob: &OnboardingView, out: &mut String) {
+    let is_active = tree.filter_mode == SidebarFilterMode::Active;
+    let is_active_cls = if is_active { " is-active" } else { "" };
+    let next_mode = if is_active { "all" } else { "active" };
+    let pressed = if is_active { "true" } else { "false" };
+
+    out.push_str(r#"<div class="eps-sidebar-controls">"#);
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-active-filter-btn{is_active_cls}" data-action="toggle-active-only" data-mode="{next_mode}" aria-pressed="{pressed}"><span class="eps-dot dot-working" aria-hidden="true"></span><span>Active only</span>"#
+    );
+    if tree.running_agents_total > 0 {
+        let _ = write!(
+            out,
+            r#"<span class="eps-active-filter-count eps-tabular">{}</span>"#,
+            tree.running_agents_total
+        );
+    }
+    out.push_str("</button>");
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="open-modal" data-modal="new_session" title="New chat" aria-label="New chat">{}</button>"#,
+        icons::PLUS
+    );
+    out.push_str("</div>");
+
     if !ob.onboarding_complete {
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-setup-pill" data-action="onboarding-reopen" title="Open Setup Guide">{}<span>Setup Guide</span><span class="eps-tabular">{}/{}</span></button>"#,
+            r#"<div class="eps-sidebar-setup-wrap"><button type="button" class="eps-setup-pill" data-action="onboarding-reopen" title="Open Setup Guide">{}<span>Setup Guide</span><span class="eps-tabular">{}/{}</span></button></div>"#,
             icons::SLIDERS,
             ob.completed_steps,
             ob.total_steps
         );
     }
-    render_sidebar_filter_bar(tree, out);
-    out.push_str("</div>");
+}
 
-    // Scrollable navigation body (keyboard-scrollable via tabindex="0")
-    out.push_str(r#"<div class="eps-sidebar-scroll" data-scroll-key="sidebar" tabindex="0">"#);
-
-    let has_query = !tree.sidebar_query.trim().is_empty();
-    let show_all_projects = tree.filter_mode == SidebarFilterMode::All || has_query;
-
-    // 2. Project-First Hierarchical Tree (Active Projects or All Projects)
-    let primary_projects: &[SidebarProjectGroup] = if show_all_projects {
-        &tree.projects
-    } else {
-        &tree.active_projects
-    };
-
-    let has_any_projects = !tree.projects.is_empty();
-    if has_any_projects || !primary_projects.is_empty() {
-        out.push_str(r#"<section class="eps-sidebar-section eps-projects">"#);
-        let _ = write!(
-            out,
-            r#"<div class="eps-section-head"><span>Projects</span><div class="eps-section-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-projects" title="Refresh projects" aria-label="Refresh projects">{}</button><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="open-modal" data-modal="register_project" title="Register project" aria-label="Register project">{}</button></div></div>"#,
-            icons::REFRESH,
-            icons::PLUS
-        );
-        if primary_projects.is_empty() && !has_query && tree.idle_projects_count > 0 {
-            out.push_str(r#"<div class="eps-sidebar-quiet-note">No active projects</div>"#);
-        } else {
-            out.push_str(r#"<div class="eps-project-tree">"#);
-            for proj in primary_projects {
-                render_project_group(state, proj, out);
-            }
-            out.push_str("</div>");
-        }
-        out.push_str("</section>");
+fn render_projects_section(
+    state: &WebUiState,
+    projects: &[SidebarProjectGroup],
+    active_only: bool,
+    out: &mut String,
+) {
+    out.push_str(r#"<section class="eps-sidebar-section eps-projects">"#);
+    let _ = write!(
+        out,
+        r#"<div class="eps-section-head"><span>Projects</span><div class="eps-section-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-projects" title="Refresh projects" aria-label="Refresh projects">{}</button><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="open-modal" data-modal="register_project" title="Register project" aria-label="Register project">{}</button></div></div>"#,
+        icons::REFRESH,
+        icons::PLUS
+    );
+    out.push_str(r#"<div class="eps-project-tree">"#);
+    for proj in projects {
+        render_project_group(state, proj, active_only, out);
     }
-
-    // 3. Standalone Swarms (unassigned to any project) — only render when non-empty
-    //    (or as a minimal entry point when zero projects exist and no filter query is active).
-    let show_empty_swarms_entry =
-        !has_any_projects && tree.standalone_swarms.is_empty() && !has_query;
-    if !tree.standalone_swarms.is_empty() || show_empty_swarms_entry {
-        out.push_str(r#"<section class="eps-sidebar-section eps-swarms-nav">"#);
-        let _ = write!(
-            out,
-            r#"<div class="eps-section-head"><span>Swarms</span><div class="eps-section-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-swarm" title="Refresh swarms" aria-label="Refresh swarms">{}</button><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="open-modal" data-modal="new_swarm" title="New swarm" aria-label="New swarm">{}</button></div></div>"#,
-            icons::REFRESH,
-            icons::PLUS
-        );
-        if tree.standalone_swarms.is_empty() {
-            out.push_str(r#"<div class="eps-sidebar-empty">No active swarms yet.</div>"#);
-        } else {
-            for sw in &tree.standalone_active_swarms {
-                render_sidebar_swarm_node(state, sw, out);
-            }
-            for sw in &tree.standalone_idle_swarms {
-                render_sidebar_swarm_node(state, sw, out);
-            }
-        }
-        out.push_str("</section>");
-    }
-
-    // 4. Unassigned Solo Sessions (and folded reflections) — only render when non-empty.
-    if !tree.solo_sessions.is_empty() || !tree.reflection_sessions.is_empty() {
-        render_solo_sessions_section(state, tree, out);
-    }
-
-    // 5. Collapsible "Idle Projects (N)" Drawer (zero empty-project clutter!)
-    if tree.filter_mode == SidebarFilterMode::Active && tree.idle_projects_count > 0 && !has_query {
-        render_idle_projects_drawer(state, tree, out);
-    }
-
-    // Calm empty search result feedback
-    if has_query
-        && tree.projects.is_empty()
-        && tree.standalone_swarms.is_empty()
-        && tree.solo_sessions.is_empty()
-        && tree.reflection_sessions.is_empty()
-    {
-        let _ = write!(
-            out,
-            r#"<div class="eps-sidebar-empty">No matches for “{}”</div>"#,
-            escape_html(tree.sidebar_query.trim())
-        );
-    }
-
-    // 6. Quiet Devices strip (ultra-compact human node labels)
-    render_devices_strip(state, out);
-
-    out.push_str("</div>");
-
-    // 7. Quiet Sidebar Footer: Status Pill (On-Demand Diagnostics) + Mobile Pair + Light/Dark Toggle
-    render_sidebar_footer(state, out);
-
-    out.push_str("</aside>");
+    out.push_str("</div></section>");
 }
 
 fn local_session_selected(state: &WebUiState, sid: &SessionId) -> bool {
@@ -188,38 +231,42 @@ fn local_session_selected(state: &WebUiState, sid: &SessionId) -> bool {
         && state.active_session_id.as_ref() == Some(sid)
 }
 
-fn render_pinned_session_row(state: &WebUiState, tree: &SidebarTreeView, out: &mut String) {
-    let mut title = "Chief of Staff (User Agent)".to_owned();
-    let (selected, waiting) = if let Some(ua) = &tree.user_agent {
+fn chat_session_dot_class(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting => {
+            "dot-working"
+        }
+        SessionState::Waiting | SessionState::Idle => "dot-muted",
+    }
+}
+
+fn render_chief_of_staff_row(state: &WebUiState, tree: &SidebarTreeView, out: &mut String) {
+    let mut title = "Chief of Staff".to_owned();
+    let cos_chat_selected = if let Some(ua) = &tree.user_agent {
         let UserAgentPlacement::Pinned { server_id } = &ua.placement;
         let placement = sanitize_human_label(server_id.as_str(), "Personal device");
         let _ = write!(title, " · {placement}");
-        let waiting = if state.remote_session_view.is_none()
-            && state.active_session_id.as_ref() == Some(&ua.session_id)
-        {
-            state.session_state == SessionState::Waiting
-        } else {
-            state
-                .sessions
-                .iter()
-                .any(|s| s.session_id == ua.session_id && s.state == SessionState::Waiting)
-        };
-        (local_session_selected(state, &ua.session_id), waiting)
+        local_session_selected(state, &ua.session_id)
     } else {
-        (false, false)
+        state.active_view == WebView::Transcript
+            && state.remote_session_view.is_none()
+            && state
+                .session_meta
+                .as_ref()
+                .and_then(|m| m.agent_name.as_deref())
+                == Some("user-agent")
     };
+    let selected = cos_chat_selected || state.active_view == WebView::Inbox;
     let active = if selected { " is-active" } else { "" };
-    let (dot_cls, status) = if tree.chief_of_staff_active {
-        ("dot-working", "Working")
-    } else if waiting {
-        ("dot-waiting", "Waiting")
+    let dot_cls = if tree.chief_of_staff_active {
+        "dot-working"
     } else {
-        ("dot-muted", "")
+        "dot-muted"
     };
-    if !status.is_empty() {
-        let _ = write!(title, " · {status}");
+    if tree.chief_of_staff_active {
+        title.push_str(" · Working");
     }
-    let title = escape_html(&title);
+    let title_esc = escape_html(&title);
     let session_attr = tree.user_agent.as_ref().map_or_else(String::new, |ua| {
         format!(
             r#" data-session-id="{}""#,
@@ -228,90 +275,24 @@ fn render_pinned_session_row(state: &WebUiState, tree: &SidebarTreeView, out: &m
     });
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-nav-item eps-session-row{active}" data-action="open-user-agent"{session_attr} title="{title}" aria-current="{selected}"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-item-text"><span class="eps-nav-title">Chief of Staff</span></span><span class="eps-sr-only">{status}</span></button>"#,
+        r#"<div class="eps-chat-row-li"><button type="button" class="eps-nav-item eps-chat-row{active}" data-action="open-user-agent"{session_attr} title="{title_esc}" aria-current="{selected}"><span class="eps-row-chevron-spacer" aria-hidden="true"></span><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-title">Chief of Staff</span>"#
     );
-}
-
-fn render_inbox_shortcut(state: &WebUiState, tree: &SidebarTreeView, out: &mut String) {
-    let pending = tree.inbox_badge_count;
-    let is_active = state.active_view == WebView::Inbox;
-    let active_cls = if is_active { " is-active" } else { "" };
-    let pending_cls = if pending > 0 { " has-pending" } else { "" };
-    let title = if pending > 0 {
-        format!("Attention Inbox ({pending} pending)")
-    } else {
-        "Attention Inbox".to_owned()
-    };
-    let _ = write!(
-        out,
-        r#"<div class="eps-inbox-shortcut-wrap"><button type="button" class="eps-inbox-shortcut{active_cls}{pending_cls}" data-action="open-inbox" title="{}"><span class="eps-inbox-ico">{}</span><span class="eps-nav-title" title="Attention Inbox">Attention Inbox</span>"#,
-        escape_html(&title),
-        icons::INBOX
-    );
-    if pending > 0 {
+    if tree.inbox_badge_count > 0 {
+        let n = tree.inbox_badge_count;
         let _ = write!(
             out,
-            r#"<span class="eps-inbox-badge is-amber eps-tabular">{pending}</span>"#
+            r#"<span class="eps-inbox-count-pill eps-tabular" title="{n} open inbox items">{n}</span>"#
         );
     }
     out.push_str("</button></div>");
 }
 
-fn render_sidebar_filter_bar(tree: &SidebarTreeView, out: &mut String) {
-    let query_esc = escape_html(&tree.sidebar_query);
-    let active_selected = tree.filter_mode == SidebarFilterMode::Active;
-    let active_cls = if active_selected { " is-selected" } else { "" };
-    let all_cls = if !active_selected { " is-selected" } else { "" };
-    let active_pressed = if active_selected { "true" } else { "false" };
-    let all_pressed = if !active_selected { "true" } else { "false" };
-
-    out.push_str(r#"<div class="eps-sidebar-filterbar">"#);
-    let _ = write!(
-        out,
-        r#"<div class="eps-sidebar-search-wrap"><span class="eps-sidebar-search-ico" aria-hidden="true">{}</span><input type="search" class="eps-sidebar-search" data-action="sidebar-query" value="{query_esc}" placeholder="Filter…" aria-label="Filter projects, swarms, and agents" autocomplete="off" />"#,
-        icons::SEARCH
-    );
-    if !tree.sidebar_query.is_empty() {
-        let _ = write!(
-            out,
-            r#"<button type="button" class="eps-sidebar-search-clear" data-action="clear-sidebar-query" title="Clear filter" aria-label="Clear filter">{}</button>"#,
-            icons::CLOSE
-        );
-    }
-    out.push_str("</div>");
-
-    let _ = write!(
-        out,
-        r#"<div class="eps-segmented" role="group" aria-label="Sidebar project filter"><button type="button" class="eps-seg-btn{active_cls}" data-action="set-sidebar-filter" data-mode="active" aria-pressed="{active_pressed}">Active</button><button type="button" class="eps-seg-btn{all_cls}" data-action="set-sidebar-filter" data-mode="all" aria-pressed="{all_pressed}">All</button></div>"#
-    );
-    out.push_str("</div>");
-}
-
-fn render_idle_projects_drawer(state: &WebUiState, tree: &SidebarTreeView, out: &mut String) {
-    let expanded = tree.show_idle_projects;
-    let expanded_attr = if expanded { "true" } else { "false" };
-    let chevron = if expanded {
-        icons::CHEVRON_DOWN
-    } else {
-        icons::CHEVRON_RIGHT
-    };
-    out.push_str(r#"<section class="eps-sidebar-section eps-idle-projects-section">"#);
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-idle-drawer-toggle" data-action="toggle-idle-projects" aria-expanded="{expanded_attr}"><span class="eps-idle-drawer-chevron" aria-hidden="true">{chevron}</span><span class="eps-idle-drawer-label">Idle Projects ({})</span></button>"#,
-        tree.idle_projects_count
-    );
-    if expanded && !tree.idle_projects.is_empty() {
-        out.push_str(r#"<div class="eps-project-tree eps-idle-projects-list">"#);
-        for proj in &tree.idle_projects {
-            render_project_group(state, proj, out);
-        }
-        out.push_str("</div>");
-    }
-    out.push_str("</section>");
-}
-
-fn render_project_group(state: &WebUiState, proj: &SidebarProjectGroup, out: &mut String) {
+fn render_project_group(
+    state: &WebUiState,
+    proj: &SidebarProjectGroup,
+    active_only: bool,
+    out: &mut String,
+) {
     let slug_esc = escape_html(proj.slug.as_str());
     let name_esc = escape_html(&proj.name);
     let idle_cls = if proj.is_idle { " is-idle" } else { "" };
@@ -354,18 +335,23 @@ fn render_project_group(state: &WebUiState, proj: &SidebarProjectGroup, out: &mu
     if proj.active_agent_count > 0 {
         let _ = write!(
             out,
-            r#"<span class="eps-active-pill eps-tabular" title="{} active · {} total">{} active</span>"#,
-            proj.active_agent_count, proj.total_agent_count, proj.active_agent_count
+            r#"<span class="eps-active-pill eps-tabular" title="{} active">{} active</span>"#,
+            proj.active_agent_count, proj.active_agent_count
         );
     }
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-project-add-btn" data-action="open-modal" data-modal="new_swarm" title="Start new swarm in {name_esc}" aria-label="Start new swarm in {name_esc}">{}</button>"#,
+        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-project-add-btn" data-action="open-modal" data-modal="new_swarm" data-project-slug="{slug_esc}" title="New swarm in {name_esc}" aria-label="New swarm in {name_esc}">{}</button>"#,
         icons::PLUS
+    );
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-project-chat-btn" data-action="open-modal" data-modal="new_session" data-project-slug="{slug_esc}" title="New chat in {name_esc}" aria-label="New chat in {name_esc}">{}</button>"#,
+        icons::CHAT
     );
     out.push_str("</div></div>");
 
-    // Expanded Project Body (with clean CSS vertical guide rail)
+    // Expanded Project Body
     if !proj.collapsed {
         out.push_str(r#"<div class="eps-project-body">"#);
 
@@ -381,58 +367,30 @@ fn render_project_group(state: &WebUiState, proj: &SidebarProjectGroup, out: &mu
             render_cross_node_budget_summary(cb, out);
         }
 
-        // Active Swarms
-        if !proj.active_swarms.is_empty() {
+        let swarms: &[SidebarSwarmNode] = if active_only {
+            &proj.active_swarms
+        } else {
+            &proj.swarms
+        };
+
+        if !swarms.is_empty() {
             out.push_str(r#"<div class="eps-project-swarms">"#);
-            for sw in &proj.active_swarms {
+            for sw in swarms {
                 render_sidebar_swarm_node(state, sw, out);
             }
             out.push_str("</div>");
         }
 
-        // Direct Project Sessions / Threads (Codex-App-style threads under Workspace)
         if !proj.sessions.is_empty() {
             out.push_str(r#"<ul class="eps-nav-list eps-project-sessions">"#);
             for s in &proj.sessions {
-                render_project_session_row(state, s, out);
+                render_chat_session_row(state, s, true, out);
             }
             out.push_str("</ul>");
         }
 
-        // Completed / Idle Swarms Disclosure
-        if proj.idle_swarm_count > 0 && !proj.idle_swarms.is_empty() {
-            let idle_expanded = if proj.show_idle_swarms {
-                "true"
-            } else {
-                "false"
-            };
-            let idle_chev = if proj.show_idle_swarms {
-                icons::CHEVRON_DOWN
-            } else {
-                icons::CHEVRON_RIGHT
-            };
-            let noun = if proj.idle_swarm_count == 1 {
-                "completed swarm"
-            } else {
-                "completed swarms"
-            };
-            let _ = write!(
-                out,
-                r#"<div class="eps-idle-swarms-wrap"><button type="button" class="eps-idle-swarms-toggle" data-action="toggle-project-idle-swarms" data-project-slug="{slug_esc}" aria-expanded="{idle_expanded}"><span class="eps-idle-swarms-chevron" aria-hidden="true">{idle_chev}</span><span class="eps-tabular">{} {noun}</span></button>"#,
-                proj.idle_swarm_count
-            );
-            if proj.show_idle_swarms && !proj.idle_swarms.is_empty() {
-                out.push_str(r#"<div class="eps-idle-swarms-list">"#);
-                for sw in &proj.idle_swarms {
-                    render_sidebar_swarm_node(state, sw, out);
-                }
-                out.push_str("</div>");
-            }
-            out.push_str("</div>");
-        }
-
-        if proj.active_swarms.is_empty() && proj.sessions.is_empty() && proj.idle_swarm_count == 0 {
-            out.push_str(r#"<div class="eps-project-empty">No threads or swarms yet</div>"#);
+        if swarms.is_empty() && proj.sessions.is_empty() {
+            out.push_str(r#"<div class="eps-project-empty">No chats or swarms yet</div>"#);
         }
 
         out.push_str("</div>");
@@ -550,10 +508,8 @@ fn render_sidebar_swarm_node(state: &WebUiState, sw: &SidebarSwarmNode, out: &mu
 
     let swarm_dot = if sw.working_count > 0 {
         "is-working"
-    } else if sw.waiting_count > 0 {
-        "is-warn"
     } else {
-        "is-offline"
+        "is-idle"
     };
 
     // Guarantee strictly one `.is-active` highlight across the sidebar.
@@ -569,31 +525,48 @@ fn render_sidebar_swarm_node(state: &WebUiState, sw: &SidebarSwarmNode, out: &mu
             .iter()
             .any(|row| state.active_session_id.as_ref() == Some(&row.session_id));
 
-    let is_head_active = state.active_view == WebView::Swarm
-        && state.active_swarm_key().as_ref() == Some(sw_key)
-        && !(state.swarm_tab == SwarmTab::Chat && has_visible_active_worker);
+    let viewing_non_swarm_session = state.active_view == WebView::Transcript
+        && (state.active_session_id.as_ref().is_some_and(|sid| {
+            (state.remote_session_view.is_none() && state.is_user_agent_session(sid))
+                || state
+                    .sessions
+                    .iter()
+                    .any(|s| &s.session_id == sid && s.swarm_id.is_none())
+        }) || state
+            .session_meta
+            .as_ref()
+            .is_some_and(|m| m.swarm_id.is_none()));
+    let in_this_swarm = state.active_view != WebView::Inbox
+        && !viewing_non_swarm_session
+        && state.active_swarm_key().as_ref() == Some(sw_key);
+    let is_head_active = in_this_swarm && !has_visible_active_worker;
     let active_cls = if is_head_active { " is-active" } else { "" };
     let idle_swarm_cls = if !sw.is_active { " is-idle" } else { "" };
 
-    let count_title = format!(
-        "{} active · {} retired",
-        sw.active_member_count, sw.retired_count
-    );
-    let count_text = if sw.total_member_count > 0 {
-        format!("{}/{}", sw.active_member_count, sw.total_member_count)
-    } else {
-        "0".to_owned()
-    };
+    let has_children =
+        sw.child_worker_count > 0 || !sw.visible_rows.is_empty() || sw.hidden_retired_count > 0;
 
     let _ = write!(out, r#"<div class="eps-swarm-group{idle_swarm_cls}">"#);
     let _ = write!(
         out,
-        r#"<div class="eps-swarm-group-head{active_cls}"><button type="button" class="eps-icon-btn eps-icon-btn-xs eps-swarm-chevron" data-action="toggle-swarm-group" data-swarm-id="{sid}"{host_peer_attr} aria-expanded="{expanded_attr}" aria-label="Toggle swarm {esc_title}">{}</button><button type="button" class="eps-swarm-group-btn" data-action="open-swarm" data-swarm-id="{sid}"{host_peer_attr} title="{esc_title}"><span class="eps-presence-dot {swarm_dot}" aria-hidden="true"></span><span class="eps-nav-title" title="{esc_title}">{esc_title}</span></button>"#,
-        if sw.collapsed {
-            icons::CHEVRON_RIGHT
-        } else {
-            icons::CHEVRON_DOWN
-        },
+        r#"<div class="eps-swarm-group-head eps-chat-row{active_cls}">"#
+    );
+    if has_children {
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-swarm-chevron" data-action="toggle-swarm-group" data-swarm-id="{sid}"{host_peer_attr} aria-expanded="{expanded_attr}" aria-label="Toggle swarm {esc_title}">{}</button>"#,
+            if sw.collapsed {
+                icons::CHEVRON_RIGHT
+            } else {
+                icons::CHEVRON_DOWN
+            }
+        );
+    } else {
+        out.push_str(r#"<span class="eps-row-chevron-spacer" aria-hidden="true"></span>"#);
+    }
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-swarm-group-btn" data-action="open-swarm" data-swarm-id="{sid}"{host_peer_attr} title="{esc_title}"><span class="eps-presence-dot {swarm_dot}" aria-hidden="true"></span><span class="eps-nav-title" title="{esc_title}">{esc_title}</span></button>"#
     );
     if let Some(host_lbl) = &sw.host_label {
         let label = sanitize_human_label(host_lbl, "remote");
@@ -603,11 +576,13 @@ fn render_sidebar_swarm_node(state: &WebUiState, sw: &SidebarSwarmNode, out: &mu
             r#"<span class="eps-node-pill" title="Hosted on {esc_label}">{esc_label}</span>"#
         );
     }
-    let _ = write!(
-        out,
-        r#"<span class="eps-count-subtle eps-tabular" title="{}">{count_text}</span>"#,
-        escape_html(&count_title)
-    );
+    if sw.working_count > 0 {
+        let n = sw.working_count;
+        let _ = write!(
+            out,
+            r#"<span class="eps-running-count eps-tabular" title="{n} running">{n}</span>"#
+        );
+    }
     if sw.unread_mentions > 0 {
         let _ = write!(
             out,
@@ -634,15 +609,27 @@ fn render_sidebar_swarm_node(state: &WebUiState, sw: &SidebarSwarmNode, out: &mu
             out.push_str("</ul>");
         }
 
-        if sw.hidden_retired_count > 0 || (sw.show_retired_workers && sw.retired_count > 0) {
-            let (verb, count, retired_expanded) = if sw.show_retired_workers {
-                ("Hide", sw.retired_count, "true")
+        let inactive_total = sw
+            .visible_rows
+            .iter()
+            .filter(|r| r.state != MemberState::Working)
+            .count();
+        if !sw.show_retired_workers && sw.hidden_retired_count > 0 {
+            let n = sw.hidden_retired_count;
+            let noun = if n == 1 { "agent" } else { "agents" };
+            let _ = write!(
+                out,
+                r#"<div class="eps-inactive-toggle-wrap"><button type="button" class="eps-inactive-toggle eps-tabular" data-action="toggle-retired-workers" data-swarm-id="{sid}"{host_peer_attr} aria-expanded="false">… Show {n} inactive {noun}</button></div>"#
+            );
+        } else if sw.show_retired_workers && inactive_total > 0 {
+            let noun = if inactive_total == 1 {
+                "agent"
             } else {
-                ("Show", sw.hidden_retired_count, "false")
+                "agents"
             };
             let _ = write!(
                 out,
-                r#"<div class="eps-retired-toggle-wrap"><button type="button" class="eps-retired-toggle eps-tabular" data-action="toggle-retired-workers" data-swarm-id="{sid}"{host_peer_attr} aria-expanded="{retired_expanded}">{verb} {count} retired</button></div>"#
+                r#"<div class="eps-inactive-toggle-wrap"><button type="button" class="eps-inactive-toggle eps-tabular" data-action="toggle-retired-workers" data-swarm-id="{sid}"{host_peer_attr} aria-expanded="true">Hide {inactive_total} inactive {noun}</button></div>"#
             );
         }
     }
@@ -752,7 +739,12 @@ fn render_sidebar_agent_tree_row(
     out.push_str("</button></div></li>");
 }
 
-fn render_project_session_row(state: &WebUiState, s: &WebSessionSummary, out: &mut String) {
+fn render_chat_session_row(
+    state: &WebUiState,
+    s: &WebSessionSummary,
+    allow_promote: bool,
+    out: &mut String,
+) {
     let sid = escape_html(s.session_id.as_str());
     let is_remote = s
         .host_peer
@@ -766,27 +758,12 @@ fn render_project_session_row(state: &WebUiState, s: &WebSessionSummary, out: &m
     let active = if is_active { " is-active" } else { "" };
     let title = s.title.as_deref().unwrap_or(s.session_id.as_str());
     let esc_title = escape_html(title);
-    let dot_cls = session_dot_class(s.state);
+    let dot_cls = chat_session_dot_class(s.state);
 
-    let ts_html = state
-        .session_meta
-        .as_ref()
-        .filter(|m| m.session_id == s.session_id)
-        .and_then(|m| format_concise_time(m.created_at_ms))
-        .map(|(iso, short)| {
-            format!(
-                r#"<time class="eps-ts" datetime="{}" title="{}">{}</time>"#,
-                escape_html(&iso),
-                escape_html(&iso),
-                escape_html(&short)
-            )
-        })
-        .unwrap_or_default();
-
-    out.push_str(r#"<li class="eps-session-li eps-thread-li">"#);
+    out.push_str(r#"<li class="eps-session-li eps-chat-row-li">"#);
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-nav-item eps-thread-row{active}" data-action="open-session" data-session-id="{sid}" title="{esc_title}" aria-current="{is_active}"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-item-text"><span class="eps-nav-title" title="{esc_title}">{esc_title}</span>{ts_html}</span>"#
+        r#"<button type="button" class="eps-nav-item eps-chat-row{active}" data-action="open-session" data-session-id="{sid}" title="{esc_title}" aria-current="{is_active}"><span class="eps-row-chevron-spacer" aria-hidden="true"></span><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-title" title="{esc_title}">{esc_title}</span>"#
     );
     if is_remote && let Some(peer) = &s.host_peer {
         let label = sanitize_human_label(&state.peer_label(peer), "remote");
@@ -797,182 +774,14 @@ fn render_project_session_row(state: &WebUiState, s: &WebSessionSummary, out: &m
         );
     }
     out.push_str("</button>");
-    if !is_remote {
+    if allow_promote && !is_remote {
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-promote-btn" data-action="open-promote-modal" data-session-id="{sid}" title="Promote thread to a Swarm">{}<span class="eps-sr-only">Promote to Swarm</span></button>"#,
+            r#"<button type="button" class="eps-promote-btn" data-action="open-promote-modal" data-session-id="{sid}" title="Promote chat to a Swarm">{}<span class="eps-sr-only">Promote to Swarm</span></button>"#,
             icons::PROMOTE
         );
     }
     out.push_str("</li>");
-}
-
-fn render_solo_session_row(
-    state: &WebUiState,
-    s: &WebSessionSummary,
-    allow_promote: bool,
-    out: &mut String,
-) {
-    let sid = escape_html(s.session_id.as_str());
-    let is_active = local_session_selected(state, &s.session_id);
-    let active = if is_active { " is-active" } else { "" };
-    let title = s.title.as_deref().unwrap_or(s.session_id.as_str());
-    let esc_title = escape_html(title);
-    let sub_path = short_path(&s.workspace_path, s.session_id.as_str());
-    let esc_sub = escape_html(&sub_path);
-    let dot_cls = session_dot_class(s.state);
-
-    let ts_html = state
-        .session_meta
-        .as_ref()
-        .filter(|m| m.session_id == s.session_id)
-        .and_then(|m| format_concise_time(m.created_at_ms))
-        .map(|(iso, short)| {
-            format!(
-                r#"<time class="eps-ts" datetime="{}" title="{}">{}</time>"#,
-                escape_html(&iso),
-                escape_html(&iso),
-                escape_html(&short)
-            )
-        })
-        .unwrap_or_default();
-
-    out.push_str(r#"<li class="eps-session-li">"#);
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-nav-item eps-session-row{active}" data-action="open-session" data-session-id="{sid}" title="{esc_title}" aria-current="{is_active}"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-nav-item-text"><span class="eps-nav-title" title="{esc_title}">{esc_title}</span><span class="eps-nav-meta"><span class="eps-nav-sub" title="{esc_sub}">{esc_sub}</span>{ts_html}</span></span></button>"#,
-    );
-    if allow_promote {
-        let _ = write!(
-            out,
-            r#"<button type="button" class="eps-promote-btn" data-action="open-promote-modal" data-session-id="{sid}" title="Promote solo session to a Swarm">{}<span class="eps-sr-only">Promote to Swarm</span></button>"#,
-            icons::PROMOTE
-        );
-    }
-    out.push_str("</li>");
-}
-
-fn render_solo_sessions_section(state: &WebUiState, tree: &SidebarTreeView, out: &mut String) {
-    out.push_str(r#"<section class="eps-sidebar-section eps-sessions">"#);
-    let _ = write!(
-        out,
-        r#"<div class="eps-section-head"><span>Solo Sessions</span><div class="eps-section-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-sessions" title="Refresh sessions" aria-label="Refresh sessions">{}</button><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="open-modal" data-modal="new_session" title="New session" aria-label="New session">{}</button></div></div>"#,
-        icons::REFRESH,
-        icons::PLUS
-    );
-
-    if tree.solo_sessions.is_empty() {
-        out.push_str(r#"<div class="eps-sidebar-empty">No solo sessions</div>"#);
-    } else {
-        out.push_str(r#"<ul class="eps-nav-list eps-session-list">"#);
-        for s in &tree.solo_sessions {
-            render_solo_session_row(state, s, true, out);
-        }
-        out.push_str("</ul>");
-    }
-
-    if !tree.reflection_sessions.is_empty() {
-        let expanded = if tree.show_reflections {
-            "true"
-        } else {
-            "false"
-        };
-        let chevron = if tree.show_reflections {
-            icons::CHEVRON_DOWN
-        } else {
-            icons::CHEVRON_RIGHT
-        };
-        let _ = write!(
-            out,
-            r#"<div class="eps-reflections-wrap"><button type="button" class="eps-reflections-toggle" data-action="toggle-reflections" aria-expanded="{expanded}"><span>Background reflections ({})</span>{chevron}</button>"#,
-            tree.reflection_sessions.len()
-        );
-        if tree.show_reflections {
-            out.push_str(r#"<ul class="eps-nav-list eps-session-list eps-reflections-list">"#);
-            for s in &tree.reflection_sessions {
-                // Never expose Promote action on background self-reflect sessions.
-                render_solo_session_row(state, s, false, out);
-            }
-            out.push_str("</ul>");
-        }
-        out.push_str("</div>");
-    }
-
-    out.push_str("</section>");
-}
-
-fn render_devices_strip(state: &WebUiState, out: &mut String) {
-    // A lone healthy local node is already represented by the footer status.
-    if state
-        .mesh_nodes
-        .iter()
-        .all(|node| node.is_local && state.effective_node_health(node) == NodeHealthState::Online)
-    {
-        return;
-    }
-    out.push_str(r#"<section class="eps-sidebar-section eps-devices-section">"#);
-    let _ = write!(
-        out,
-        r#"<div class="eps-section-head"><span>Devices</span><div class="eps-section-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-gateway" data-refresh-remote="true" title="Refresh devices" aria-label="Refresh devices">{}</button></div></div>"#,
-        icons::REFRESH
-    );
-    out.push_str(r#"<div class="eps-devices-strip">"#);
-    for node in &state.mesh_nodes {
-        let health = state.effective_node_health(node);
-        let dot_tone = match health {
-            NodeHealthState::Online => "is-online",
-            NodeHealthState::Degraded | NodeHealthState::VersionSkew => "is-warn",
-            NodeHealthState::Revoked | NodeHealthState::AuthDenied => "is-revoked",
-            NodeHealthState::Offline => "is-offline",
-        };
-        let label = sanitize_human_label(&node.label, "device");
-        let status_word = if node.is_local {
-            "This device"
-        } else {
-            health.as_str()
-        };
-        let transport_chip = format_transport_chip(node.transport_path, node.rtt_ms, node.is_local);
-        let mut title_parts = vec![format!("{label} · {status_word}")];
-        if let Some(chip) = &transport_chip {
-            title_parts.push(chip.clone());
-        }
-        if let Some(ver) = node
-            .daemon_version
-            .as_deref()
-            .filter(|v| !v.trim().is_empty())
-        {
-            title_parts.push(format!("v{ver}"));
-        }
-        if let Some(err) = node.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
-            title_parts.push(err.to_owned());
-        }
-        let title_attr = escape_html(&title_parts.join(" · "));
-        let badge_html = match health {
-            NodeHealthState::Revoked
-            | NodeHealthState::VersionSkew
-            | NodeHealthState::AuthDenied => {
-                format!(
-                    r#"<span class="eps-device-meta">{}</span>"#,
-                    escape_html(health.as_str())
-                )
-            }
-            _ => transport_chip
-                .as_deref()
-                .map(|c| {
-                    format!(
-                        r#"<span class="eps-device-meta eps-tabular">{}</span>"#,
-                        escape_html(c)
-                    )
-                })
-                .unwrap_or_default(),
-        };
-        let _ = write!(
-            out,
-            r#"<span class="eps-device-pill" title="{title_attr}"><span class="eps-presence-dot {dot_tone}" aria-hidden="true"></span><span class="eps-device-label">{}</span>{badge_html}</span>"#,
-            escape_html(&label)
-        );
-    }
-    out.push_str("</div></section>");
 }
 
 fn render_sidebar_footer(state: &WebUiState, out: &mut String) {
@@ -983,7 +792,15 @@ fn render_sidebar_footer(state: &WebUiState, out: &mut String) {
         ConnectionStatus::Disconnected { .. } => ("is-offline", "Offline"),
     };
     let online_nodes = state.mesh_nodes.iter().filter(|n| n.online).count();
-    let diag_active = if state.diagnostics_open {
+    let node_count = if online_nodes > 0 {
+        online_nodes
+    } else {
+        state.mesh_nodes.len()
+    };
+    let nodes_active = if matches!(
+        state.active_modal,
+        ActiveModal::Nodes | ActiveModal::PairMobile
+    ) {
         " is-active"
     } else {
         ""
@@ -992,46 +809,32 @@ fn render_sidebar_footer(state: &WebUiState, out: &mut String) {
         ThemeMode::Dark => (icons::SUN, "Switch to Light Mode"),
         ThemeMode::Light => (icons::MOON, "Switch to Dark Mode"),
     };
-    let paired_cls = if state.rendezvous_pairing.is_some() {
-        " is-paired"
-    } else {
-        ""
-    };
-    let pair_title = if state.rendezvous_pairing.is_some() {
-        "Manage mobile pairing"
-    } else {
-        "Pair mobile device"
-    };
 
-    let diag_expanded = if state.diagnostics_open {
-        "true"
+    let status_aria = if node_count > 0 {
+        let noun = if node_count == 1 { "node" } else { "nodes" };
+        format!("{status_label} · {node_count} {noun} — Nodes & Devices")
     } else {
-        "false"
-    };
-    let status_aria = if online_nodes > 1 {
-        format!("{status_label} · {online_nodes} nodes — Open Diagnostics")
-    } else {
-        format!("{status_label} — Open Diagnostics")
+        format!("{status_label} — Nodes & Devices")
     };
     out.push_str(r#"<footer class="eps-sidebar-footer">"#);
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-status-pill {status_tone}{diag_active}" data-action="toggle-diagnostics" title="Open Diagnostics (/diagnostics)" aria-label="{}" aria-expanded="{diag_expanded}"><span class="eps-status-dot" aria-hidden="true"></span><span class="eps-status-label">{status_label}</span>"#,
+        r#"<button type="button" class="eps-status-pill {status_tone}{nodes_active}" data-action="open-modal" data-modal="nodes" title="Nodes &amp; Devices" aria-label="{}"><span class="eps-status-dot" aria-hidden="true"></span><span class="eps-status-label">{status_label}</span>"#,
         escape_html(&status_aria)
     );
-    if online_nodes > 1 {
+    if node_count > 0 {
+        let noun = if node_count == 1 { "node" } else { "nodes" };
         let _ = write!(
             out,
-            r#"<span class="eps-status-meta eps-tabular">· {online_nodes} nodes</span>"#
+            r#"<span class="eps-status-meta eps-tabular">· {node_count} {noun}</span>"#
         );
+    }
+    if !state.recent_rpc_errors.is_empty() {
+        out.push_str(r#"<span class="eps-status-diag-dot" aria-hidden="true"></span>"#);
     }
     out.push_str("</button>");
 
     out.push_str(r#"<div class="eps-sidebar-footer-actions">"#);
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-footer-icon-btn{paired_cls}" data-action="open-modal" data-modal="pair_mobile" title="{pair_title}" aria-label="{pair_title}">{MOBILE}</button>"#
-    );
     let _ = write!(
         out,
         r#"<button type="button" class="eps-footer-icon-btn" data-action="toggle-theme" title="{theme_label}" aria-label="{theme_label}">{theme_icon}</button>"#
@@ -1044,9 +847,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use epsilon_proto::{
-        GatewayNodeSnapshot, ModelConfig, NodeCapabilities, PeerId, ProjectRecord, ProjectSlug,
-        SessionId, SessionMeta, SessionState, SwarmId, SwarmMember, SwarmRoster, TransportPath,
-        UserAgentRecord, WorkspaceMode,
+        GatewayNodeSnapshot, ModelConfig, NodeCapabilities, NodeHealthState, PeerId, ProjectRecord,
+        ProjectSlug, SessionId, SessionMeta, SessionState, SwarmId, SwarmMember, SwarmRoster,
+        TransportPath, UserAgentRecord, WorkspaceMode,
     };
 
     use super::*;
@@ -1138,9 +941,10 @@ mod tests {
         let mut html = String::new();
         render_sidebar(&state, &mut html);
 
-        // Booby-trap fallback deleted: zero swarm workers dumped into Solo Sessions!
-        assert!(html.contains("No solo sessions"));
+        // Zero swarm workers dumped into top chats and zero disjoint "Solo Sessions" chrome!
+        assert!(!html.contains("Solo Sessions"));
         assert!(!html.contains("Swarm Worker 1"));
+        assert!(html.contains("eps-sidebar-top-chats"));
         // Reflections folded behind collapsed toggle.
         assert!(html.contains(r#"data-action="toggle-reflections" aria-expanded="false""#));
         assert!(html.contains("Background reflections (2)"));
@@ -1240,34 +1044,50 @@ mod tests {
             is_reflector: false,
             direnv_mode: None,
         });
-        state.active_swarm_id = Some(sw_id);
+        state.active_swarm_id = Some(sw_id.clone());
         state.active_session_id = Some(SessionId::from("sess-cos"));
 
-        // 1. Inbox view: ONLY Attention Inbox is .is-active; 0 inbox count hides badge pill
+        // Swarms default collapsed until expanded!
+        let mut collapsed_html = String::new();
+        render_sidebar(&state, &mut collapsed_html);
+        assert!(collapsed_html.contains(r#"data-action="toggle-swarm-group""#));
+        assert!(collapsed_html.contains(r#"aria-expanded="false""#));
+        assert!(!collapsed_html.contains("eps-sidebar-search"));
+        assert!(!collapsed_html.contains("eps-inbox-shortcut"));
+
+        // Expand swarm to inspect worker tree & inactive fold row.
+        state.expanded_swarms.insert(SwarmKey::local(sw_id));
+
+        // 1. Inbox view: ONLY Chief of Staff row is .is-active; 0 inbox count hides badge pill.
         state.active_view = WebView::Inbox;
         let mut html = String::new();
         render_sidebar(&state, &mut html);
         assert!(!html.contains("style=\""));
         assert_eq!(html.matches(" is-active").count(), 1);
-        assert!(html.contains(r#"class="eps-inbox-shortcut is-active""#));
+        assert!(html.contains(
+            r#"class="eps-nav-item eps-chat-row is-active" data-action="open-user-agent""#
+        ));
         assert!(
-            !html.contains("eps-inbox-badge"),
+            !html.contains("eps-inbox-count-pill"),
             "inbox badge pill must be hidden when pending count is 0"
         );
-        // Primary cluster pinned ABOVE .eps-sidebar-scroll
-        let primary_pos = html.find(r#"class="eps-sidebar-primary""#).unwrap();
+        let controls_pos = html.find(r#"class="eps-sidebar-controls""#).unwrap();
         let scroll_pos = html.find(r#"class="eps-sidebar-scroll""#).unwrap();
-        assert!(primary_pos < scroll_pos);
+        assert!(controls_pos < scroll_pos);
         assert!(
             html.contains(r#"class="eps-sidebar-scroll" data-scroll-key="sidebar" tabindex="0""#)
         );
-        // Unified active/total count (2 active, 3 retired)
-        assert!(html.contains(r#"title="2 active · 3 retired">2/5</span>"#));
-        // ARIA expanded attributes on disclosure + retired toggle
+        // Running-only badge (1 Working agent)
+        assert!(
+            html.contains(
+                r#"<span class="eps-running-count eps-tabular" title="1 running">1</span>"#
+            )
+        );
+        // ARIA expanded attributes on disclosure + inactive toggle (1 waiting + 3 stopped/killed = 4 inactive)
         assert!(html.contains(r#"data-action="toggle-swarm-group""#));
         assert!(html.contains(r#"aria-expanded="true""#));
         assert!(html.contains(r#"data-action="toggle-retired-workers""#));
-        assert!(html.contains(r#"aria-expanded="false">Show 3 retired"#));
+        assert!(html.contains(r#"aria-expanded="false">… Show 4 inactive agents"#));
 
         // 2. Swarm Board view: ONLY Swarm group head is .is-active
         state.active_view = WebView::Swarm;
@@ -1275,23 +1095,24 @@ mod tests {
         html.clear();
         render_sidebar(&state, &mut html);
         assert_eq!(html.matches(" is-active").count(), 1);
-        assert!(html.contains(r#"class="eps-swarm-group-head is-active""#));
+        assert!(html.contains(r#"class="eps-swarm-group-head eps-chat-row is-active""#));
 
         // 3. Worker chat view: ONLY worker row is .is-active
         state.active_view = WebView::Transcript;
         state.active_session_id = Some(SessionId::from("sess-coord"));
+        state.session_meta = None;
         html.clear();
         render_sidebar(&state, &mut html);
         assert_eq!(html.matches(" is-active").count(), 1);
         assert!(html.contains(r#"class="eps-agent-node is-active""#));
 
-        // 4. Solo session view: ONLY solo session row is .is-active + renders <time class="eps-ts">
+        // 4. Solo session view: ONLY unified chat row is .is-active (no ugly two-line path sub)
         state.active_session_id = Some(SessionId::from("sess-solo-1"));
         html.clear();
         render_sidebar(&state, &mut html);
         assert_eq!(html.matches(" is-active").count(), 1);
-        assert!(html.contains(r#"class="eps-nav-item eps-session-row is-active""#));
-        assert!(html.contains(r#"<time class="eps-ts""#));
+        assert!(html.contains(r#"class="eps-nav-item eps-chat-row is-active" data-action="open-session" data-session-id="sess-solo-1""#));
+        assert!(!html.contains("eps-nav-sub"));
         assert!(html.contains(r#"title="Human Solo""#));
     }
 
@@ -1388,37 +1209,49 @@ mod tests {
             host_peer: None,
         });
 
-        // Default Active mode: active project expanded, idle projects folded in drawer!
+        // Default All mode: ALL projects expanded, ALL swarms collapsed, no Idle Projects drawer,
+        // no "completed swarms" fold, running-only count (2 Working in UI Tree Craft)!
         let mut html = String::new();
         render_sidebar(&state, &mut html);
         assert!(!html.contains("style=\""));
         assert!(html.contains("Epsilon Core"));
-        assert!(html.contains("3 active"));
-        assert!(html.contains("UI Tree Craft"));
-        assert!(html.contains("Design polish thread"));
-        assert!(html.contains(r#"data-action="toggle-project-idle-swarms""#));
-        assert!(html.contains("1 completed swarm"));
-        assert!(!html.contains("Shipped Release"));
-        // CSS tree-rail connectors rendered cleanly
-        assert!(html.contains("eps-tree-guides"));
-        assert!(html.contains("eps-tree-branch is-last"));
-        assert!(html.contains("eps-tree-rail is-blank"));
-        assert!(html.contains(r#"data-action="toggle-swarm-tree-node""#));
-        // Idle projects folded cleanly behind "Idle Projects (2)"
-        assert!(html.contains(r#"data-action="toggle-idle-projects" aria-expanded="false""#));
-        assert!(html.contains("Idle Projects (2)"));
-        assert!(!html.contains("Dormant Lab"));
-        assert!(!html.contains("Cold Repo"));
-
-        // Expanding idle projects drawer reveals dormant projects
-        state.handle_ui_event(UiEvent::ToggleIdleProjects, &mut transport);
-        html.clear();
-        render_sidebar(&state, &mut html);
-        assert!(html.contains(r#"data-action="toggle-idle-projects" aria-expanded="true""#));
         assert!(html.contains("Dormant Lab"));
         assert!(html.contains("Cold Repo"));
+        assert!(html.contains("2 active"));
+        assert!(html.contains("UI Tree Craft"));
+        assert!(html.contains("Shipped Release"));
+        assert!(html.contains("Design polish thread"));
+        assert!(!html.contains("Idle Projects"));
+        assert!(!html.contains("completed swarm"));
+        // Project header passes data-project-slug for both New Swarm and New Chat.
+        assert!(html.contains(
+            r#"data-action="open-modal" data-modal="new_swarm" data-project-slug="epsilon""#
+        ));
+        assert!(html.contains(
+            r#"data-action="open-modal" data-modal="new_session" data-project-slug="epsilon""#
+        ));
+        // Swarms default collapsed (worker rows hidden until chevron toggled).
+        assert!(!html.contains("web-director"));
 
-        // Collapsing `web-director` node hides `css-worker` and renders `+1` pill
+        // Expand `sw-craft`: coordinator omitted, `web-director` promoted to depth 0, inactive `css-worker` folded.
+        state.expanded_swarms.insert(SwarmKey::local(sw_id.clone()));
+        html.clear();
+        render_sidebar(&state, &mut html);
+        assert!(html.contains("web-director"));
+        assert!(!html.contains(r#"data-member="coordinator""#));
+        assert!(html.contains(r#"… Show 1 inactive agent"#));
+
+        // Show inactive workers -> reveals `css-worker` at depth 1 with crisp CSS tree-rail connectors!
+        state.show_retired_workers.insert(SwarmKey::local(sw_id));
+        html.clear();
+        render_sidebar(&state, &mut html);
+        assert!(html.contains("css-worker"));
+        assert!(html.contains("eps-tree-guides"));
+        assert!(html.contains("eps-tree-branch is-last"));
+        assert!(html.contains(r#"data-action="toggle-swarm-tree-node""#));
+        assert!(html.contains(r#"Hide 1 inactive agent"#));
+
+        // Collapsing `web-director` node hides `css-worker` and renders `+1` pill.
         state.handle_ui_event(
             UiEvent::ToggleSwarmTreeNode {
                 swarm_id: "sw-craft".to_owned(),
@@ -1433,18 +1266,21 @@ mod tests {
         assert!(!html.contains("css-worker"));
         assert!(html.contains(">+1</span>"));
 
-        // Sidebar query auto-finds dormant project & shows clear button
+        // One-click "Active only" filter hides dormant projects & idle swarms cleanly.
         state.handle_ui_event(
-            UiEvent::SetSidebarQuery {
-                query: "Dormant".to_owned(),
+            UiEvent::SetSidebarFilterMode {
+                mode: SidebarFilterMode::Active,
             },
             &mut transport,
         );
         html.clear();
         render_sidebar(&state, &mut html);
-        assert!(html.contains("Dormant Lab"));
-        assert!(html.contains(r#"data-action="clear-sidebar-query""#));
-        assert!(!html.contains("Epsilon Core"));
+        assert!(html.contains(r#"class="eps-active-filter-btn is-active" data-action="toggle-active-only" data-mode="all" aria-pressed="true""#));
+        assert!(html.contains("Epsilon Core"));
+        assert!(html.contains("UI Tree Craft"));
+        assert!(!html.contains("Shipped Release"));
+        assert!(!html.contains("Dormant Lab"));
+        assert!(!html.contains("Cold Repo"));
     }
 
     #[test]
@@ -1479,8 +1315,85 @@ mod tests {
         let mut html = String::new();
         render_sidebar(&state, &mut html);
         assert!(
-            html.contains(r#"aria-label="Connected · 2 nodes — Open Diagnostics""#),
+            html.contains(r#"data-action="open-modal" data-modal="nodes""#),
+            "footer status pill must open Nodes & Devices modal: {html}"
+        );
+        assert!(
+            html.contains(r#"aria-label="Connected · 2 nodes — Nodes &amp; Devices""#),
             "status pill aria-label must preserve visible connected node count: {html}"
         );
+        assert!(html.contains(r#"· 2 nodes"#));
+        // Devices strip and separate Pair Mobile footer button are removed.
+        assert!(!html.contains("eps-devices-strip"));
+        assert!(!html.contains(r#"data-modal="pair_mobile""#));
+        assert!(!html.contains("eps-status-diag-dot"));
+
+        // Recording a quiet RPC error illuminates the subtle footer diagnostic dot.
+        state
+            .recent_rpc_errors
+            .push_back(crate::state::DiagnosticErrorEntry {
+                seq: 1,
+                source: "swarm.list".to_owned(),
+                code: Some(-32000),
+                message: "timeout".to_owned(),
+            });
+        html.clear();
+        render_sidebar(&state, &mut html);
+        assert!(html.contains("eps-status-diag-dot"));
+    }
+
+    #[test]
+    fn active_only_empty_state_renders_show_all_action_and_zero_worker_swarm_omits_chevron() {
+        let mut state = WebUiState::new();
+        state.swarms.push(WebSwarmSummary {
+            swarm_id: SwarmId::from("sw-solo"),
+            title: "Solo Coord Swarm".to_owned(),
+            member_count: 1,
+            project: None,
+            host_peer: None,
+        });
+        let mut html = String::new();
+        render_sidebar(&state, &mut html);
+        assert!(html.contains("Solo Coord Swarm"));
+        assert!(!html.contains("eps-swarm-chevron"));
+        assert!(html.contains("eps-row-chevron-spacer"));
+        assert!(!html.contains("eps-running-count"));
+        assert!(!html.contains("eps-presence-dot is-warn"));
+        assert!(html.contains("eps-presence-dot is-idle"));
+
+        state.sidebar_filter_mode = SidebarFilterMode::Active;
+        html.clear();
+        render_sidebar(&state, &mut html);
+        assert!(html.contains("No agents currently running"));
+        assert!(
+            html.contains(r#"data-action="toggle-active-only" data-mode="all">Show all</button>"#)
+        );
+
+        // When Chief of Staff is actively running, Active-only mode MUST NOT render the empty-active note.
+        state.user_agent = Some(UserAgentRecord {
+            session_id: SessionId::from("sess-cos-run"),
+            epoch: 1,
+            home_dir: "/tmp/ua".to_owned(),
+            model: ModelConfig::new("gemini-2.5-pro"),
+            placement: UserAgentPlacement::Pinned {
+                server_id: "mac".to_owned(),
+            },
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        });
+        state.sessions.push(WebSessionSummary {
+            session_id: SessionId::from("sess-cos-run"),
+            title: Some("Chief of Staff".to_owned()),
+            workspace_path: "/tmp/ua".to_owned(),
+            state: SessionState::Streaming,
+            model: None,
+            swarm_id: None,
+            agent_name: Some("user-agent".to_owned()),
+            project_key: None,
+            host_peer: None,
+        });
+        html.clear();
+        render_sidebar(&state, &mut html);
+        assert!(!html.contains("No agents currently running"));
     }
 }

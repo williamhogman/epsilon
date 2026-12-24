@@ -575,7 +575,36 @@ fn render_stage3_pair_and_launch_card(
     out.push_str("</div></div>");
 }
 
-/// Render the real ISO/IEC 18004 QR v3 pairing section (`PairingV3View`).
+fn format_pairing_status_badge(raw_state: Option<&str>) -> (&'static str, String) {
+    let raw = raw_state
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pending");
+    match raw.to_ascii_lowercase().as_str() {
+        "pending" | "waiting" | "created" | "ready" => {
+            ("is-waiting", "Waiting for scan".to_owned())
+        }
+        "scanned" | "confirm" | "confirming" | "sas_confirm" | "awaiting_confirm" => {
+            ("is-confirm", "Confirm code".to_owned())
+        }
+        "paired" | "complete" | "completed" | "confirmed" => ("is-ok", "Paired".to_owned()),
+        "expired" | "cancelled" | "canceled" | "failed" => ("is-expired", "Expired".to_owned()),
+        _ => ("is-waiting", raw.to_owned()),
+    }
+}
+
+fn format_grouped_sas_code(sas: &str) -> String {
+    let trimmed = sas.trim();
+    if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{} {}", &trimmed[..3], &trimmed[3..])
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Render the real ISO/IEC 18004 QR v3 pairing section (`PairingV3View`) in a clean
+/// 2-column layout (QR card + status bar on the left; numbered steps, SAS verification
+/// card, copyable link box, and quiet actions on the right).
 pub(crate) fn render_pairing_v3_section(
     pairing: &PairingV3View,
     device_paired: bool,
@@ -601,80 +630,42 @@ pub(crate) fn render_pairing_v3_section(
         .session_id
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
+    let busy_attr = if pairing.in_flight { " disabled" } else { "" };
 
+    out.push_str(r#"<div class="eps-pair-layout">"#);
+
+    // Left column: crisp white QR card + status bar
+    out.push_str(r#"<div class="eps-pair-qr-panel">"#);
     if has_active_session {
-        let sid = pairing.session_id.as_deref().unwrap_or("");
-        let sid_attr = escape_html_attr(sid);
-        let state_lbl = pairing
-            .state
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("pending");
-
-        out.push_str(r#"<div class="eps-pair-v3-active">"#);
-
-        // Real ISO/IEC 18004 SVG QR code from daemon (`mesh.pair.start`)
         if let Some(svg) = pairing.qr_svg.as_deref().filter(|s| is_safe_qr_svg(s)) {
-            let _ = write!(out, r#"<div class="eps-pair-qr-wrap">{svg}</div>"#);
+            let _ = write!(out, r#"<div class="eps-pair-qr-card">{svg}</div>"#);
         } else {
             out.push_str(
-                r#"<div class="eps-pair-qr-wrap is-empty"><span class="eps-muted">QR ready on active session</span></div>"#,
+                r#"<div class="eps-pair-qr-card is-empty"><span class="eps-muted">QR ready on active session</span></div>"#,
             );
         }
 
-        out.push_str(r#"<div class="eps-pair-v3-meta">"#);
+        let (tone, status_label) = format_pairing_status_badge(pairing.state.as_deref());
         let _ = write!(
             out,
-            r#"<div class="eps-pair-v3-badges"><span class="eps-chip eps-chip-accent">State: {}</span>"#,
-            escape_html(state_lbl)
+            r#"<div class="eps-pair-status-bar"><span class="eps-pair-status-badge {tone}">{}</span>"#,
+            escape_html(&status_label)
         );
         if let Some(exp_ms) = pairing.expires_at_ms {
             if let Some((iso, short)) = format_concise_time(exp_ms) {
                 let _ = write!(
                     out,
-                    r#"<span class="eps-chip eps-chip-subtle">Expires <time datetime="{iso}">{short} UTC</time></span>"#
+                    r#"<span class="eps-pair-expiry eps-tabular">Expires <time datetime="{iso}">{short} UTC</time></span>"#
                 );
             } else {
                 let _ = write!(
                     out,
-                    r#"<span class="eps-chip eps-chip-subtle eps-tabular">Expires @{exp_ms}ms</span>"#
+                    r#"<span class="eps-pair-expiry eps-tabular">Expires @{exp_ms}ms</span>"#
                 );
             }
         }
         out.push_str("</div>");
-
-        if let Some(sas) = pairing.sas_code.as_deref().filter(|s| !s.trim().is_empty()) {
-            let _ = write!(
-                out,
-                r#"<div class="eps-pair-sas"><span class="eps-muted">Confirm 6-digit code on mobile:</span><strong class="eps-pair-sas-code eps-tabular">{}</strong></div>"#,
-                escape_html(sas)
-            );
-        }
-
-        out.push_str(r#"<div class="eps-pair-v3-actions">"#);
-        if let Some(uri) = pairing
-            .pairing_uri
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            let _ = write!(
-                out,
-                r#"<button type="button" class="eps-btn eps-btn-secondary eps-btn-sm" data-action="copy-text" data-copy-target="pairing" data-copy-text="{}">{}<span>Copy Pairing Link</span></button>"#,
-                escape_html_attr(uri),
-                icons::COPY
-            );
-        }
-        let _ = write!(
-            out,
-            r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-sm" data-action="onboarding-poll-pair-v3" data-session-id="{sid_attr}">Check Status</button>"#
-        );
-        let _ = write!(
-            out,
-            r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-sm" data-action="onboarding-cancel-pair-v3" data-session-id="{sid_attr}">Cancel Pairing</button>"#
-        );
-        out.push_str("</div></div></div>");
     } else {
-        let busy_attr = if pairing.in_flight { " disabled" } else { "" };
         let gen_lbl = if pairing.in_flight {
             "Generating Pairing QR…"
         } else {
@@ -682,11 +673,62 @@ pub(crate) fn render_pairing_v3_section(
         };
         let _ = write!(
             out,
-            r#"<div class="eps-pair-v3-idle"><p class="eps-muted">To pair a trusted mobile device, generate a one-time QR code and scan it on that device.</p><button type="button" class="eps-btn eps-btn-secondary" data-action="onboarding-start-pair-v3"{busy_attr}>{gen_lbl}</button></div>"#
+            r#"<div class="eps-pair-qr-card is-idle"><span class="eps-pair-qr-placeholder-ico" aria-hidden="true">{}</span><p class="eps-muted">One-time encrypted QR code for a trusted phone or tablet.</p><button type="button" class="eps-btn eps-btn-primary" data-action="onboarding-start-pair-v3"{busy_attr}>{gen_lbl}</button></div>"#,
+            icons::MOBILE
         );
     }
-
     out.push_str("</div>");
+
+    // Right column: clear 3-step instructions, SAS code card, pairing link box, quiet actions
+    out.push_str(r#"<div class="eps-pair-steps-panel">"#);
+    out.push_str(
+        r#"<ol class="eps-pair-steps"><li>Open Epsilon on your mobile device and choose <strong>Pair Device</strong>.</li><li>Scan the QR code or copy the one-time pairing link below.</li><li>Verify the 6-digit confirmation code matches on both screens.</li></ol>"#,
+    );
+
+    if has_active_session {
+        let sid = pairing.session_id.as_deref().unwrap_or("");
+        let sid_attr = escape_html_attr(sid);
+
+        if let Some(sas) = pairing.sas_code.as_deref().filter(|s| !s.trim().is_empty()) {
+            let formatted = format_grouped_sas_code(sas);
+            let _ = write!(
+                out,
+                r#"<div class="eps-pair-sas-card"><span class="eps-pair-sas-label">Verification code</span><strong class="eps-pair-sas-code eps-tabular">{}</strong></div>"#,
+                escape_html(&formatted)
+            );
+        }
+
+        if let Some(uri) = pairing
+            .pairing_uri
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let _ = write!(
+                out,
+                r#"<div class="eps-pair-code-box"><code class="eps-pair-code-text">{}</code><button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="copy-text" data-copy-target="pairing" data-copy-text="{}" title="Copy pairing link" aria-label="Copy pairing link">{}<span>Copy</span></button></div>"#,
+                escape_html(uri),
+                escape_html_attr(uri),
+                icons::COPY
+            );
+        }
+
+        out.push_str(r#"<div class="eps-pair-v3-actions">"#);
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-sm" data-action="onboarding-poll-pair-v3" data-session-id="{sid_attr}">Check status</button>"#
+        );
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-sm" data-action="onboarding-start-pair-v3"{busy_attr}>Regenerate</button>"#
+        );
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-sm" data-action="onboarding-cancel-pair-v3" data-session-id="{sid_attr}">Cancel</button>"#
+        );
+        out.push_str("</div>");
+    }
+
+    out.push_str("</div></div></div>");
 }
 
 fn render_register_project_form_inner(
@@ -903,11 +945,12 @@ pub(crate) fn render_pair_mobile_v3_modal(
     let modal_kind = state.active_modal_slug();
     let _ = write!(
         out,
-        r#"<div class="eps-modal-backdrop" data-action="close-modal" data-modal-kind="{modal_kind}"><div class="eps-modal eps-modal-wide" role="dialog" aria-modal="true" aria-labelledby="eps-modal-title-pair-mobile" data-modal-kind="{modal_kind}" data-stop-propagation="true">"#
+        r#"<div class="eps-modal-backdrop" data-action="close-modal" data-modal-kind="{modal_kind}"><div class="eps-modal eps-modal-wide eps-pair-modal" role="dialog" aria-modal="true" aria-labelledby="eps-modal-title-pair-mobile" data-modal-kind="{modal_kind}" data-stop-propagation="true">"#
     );
     let _ = write!(
         out,
-        r#"<div class="eps-modal-head"><h3 id="eps-modal-title-pair-mobile">Pair Mobile Device</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
+        r#"<div class="eps-modal-head"><div class="eps-modal-head-title"><button type="button" class="eps-icon-btn eps-icon-btn-xs eps-modal-back-btn" data-action="open-modal" data-modal="nodes" title="Back to Nodes &amp; Devices" aria-label="Back to Nodes &amp; Devices">{}</button><h3 id="eps-modal-title-pair-mobile">Pair Mobile Device</h3></div><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
+        icons::CHEVRON_LEFT,
         icons::CLOSE
     );
     out.push_str(r#"<div class="eps-modal-body" tabindex="0">"#);
@@ -925,16 +968,15 @@ pub(crate) fn render_pair_mobile_v3_modal(
         );
     }
 
-    out.push_str(r#"<div class="eps-modal-actions eps-pair-v3-footer">"#);
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-btn eps-btn-primary" data-action="onboarding-launch-cos">{}<span>Launch Chief of Staff</span></button>"#,
-        icons::CHAT
+    out.push_str("</div>");
+    out.push_str(r#"<div class="eps-modal-foot eps-pair-v3-footer">"#);
+    out.push_str(
+        r#"<button type="button" class="eps-btn eps-btn-ghost" data-action="open-modal" data-modal="nodes">Back to Nodes</button>"#,
     );
     out.push_str(
-        r#"<button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Done</button>"#,
+        r#"<button type="button" class="eps-btn eps-btn-primary" data-action="close-modal">Done</button>"#,
     );
-    out.push_str("</div></div></div></div>");
+    out.push_str("</div></div></div>");
 }
 
 #[cfg(test)]
@@ -1106,13 +1148,33 @@ mod tests {
 
         let mut modal_html = String::new();
         render_pair_mobile_v3_modal(model.state(), &ob, &mut modal_html);
+        assert!(modal_html.contains("eps-pair-modal"));
+        assert!(modal_html.contains("eps-pair-layout"));
+        assert!(modal_html.contains("eps-pair-qr-card"));
         assert!(modal_html.contains(r#"<svg class="eps-pair-qr""#));
-        assert!(modal_html.contains("Copy Pairing Link"));
+        assert!(modal_html.contains("Waiting for scan"));
+        assert!(modal_html.contains("eps-pair-steps"));
+        assert!(modal_html.contains("eps-pair-code-box"));
+        assert!(modal_html.contains(r#"data-copy-target="pairing""#));
         assert!(modal_html.contains(r#"data-action="onboarding-poll-pair-v3""#));
+        assert!(modal_html.contains(r#"data-action="onboarding-start-pair-v3""#));
         assert!(modal_html.contains(r#"data-action="onboarding-cancel-pair-v3""#));
-        assert!(modal_html.contains("Launch Chief of Staff"));
+        assert!(modal_html.contains(r#"data-action="open-modal" data-modal="nodes""#));
+        assert!(modal_html.contains("Back to Nodes"));
+        assert!(!modal_html.contains("Launch Chief of Staff"));
         assert!(!modal_html.contains("SwarmKey (64 lowercase hex)"));
         assert!(!modal_html.contains("style="));
+
+        // Verify SAS code grouping and XSS escaping.
+        let mut ob_sas = ob.clone();
+        ob_sas.pairing.sas_code = Some("482913".to_owned());
+        ob_sas.pairing.state = Some("sas_confirm".to_owned());
+        let mut sas_html = String::new();
+        render_pair_mobile_v3_modal(model.state(), &ob_sas, &mut sas_html);
+        assert!(sas_html.contains("Confirm code"));
+        assert!(sas_html.contains("eps-pair-sas-card"));
+        assert!(sas_html.contains("482 913"));
+        assert!(!sas_html.contains("style="));
     }
 
     #[test]

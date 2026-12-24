@@ -1153,16 +1153,20 @@ fn ffi_sidebar_project_first_and_org_tree_intents_roundtrip_deterministically() 
     let sb = read_section(handle, DIRTY_SIDEBAR);
     assert_eq!(sb["active_projects"].as_array().unwrap().len(), 1);
     assert_eq!(sb["active_projects"][0]["name"], json!("Epsilon Core"));
-    assert_eq!(sb["active_projects"][0]["active_agent_count"], json!(4));
+    // Running-only active count: dir-a (Working) + eng-1 (Working) + direct RunningTool session = 3
+    // (Waiting coordinator is excluded).
+    assert_eq!(sb["active_projects"][0]["active_agent_count"], json!(3));
     assert_eq!(sb["idle_projects_count"], json!(1));
-    assert_eq!(sb["filter_mode"], json!("active"));
+    assert_eq!(sb["filter_mode"], json!("all"));
+    // Coordinator flattened: dir-a is at depth 0, eng-1 at depth 1
     let vis_rows = sb["active_projects"][0]["active_swarms"][0]["visible_rows"]
         .as_array()
         .unwrap();
-    assert_eq!(vis_rows.len(), 3);
-    assert_eq!(vis_rows[1]["role_label"], json!("Director"));
-    assert_eq!(vis_rows[2]["prefix"], json!("   └─ "));
-    assert_eq!(vis_rows[2]["ancestor_continuations"], json!([false, false]));
+    assert_eq!(vis_rows.len(), 2);
+    assert_eq!(vis_rows[0]["role_label"], json!("Director"));
+    assert_eq!(vis_rows[0]["depth"], json!(0));
+    assert_eq!(vis_rows[1]["prefix"], json!("└─ "));
+    assert_eq!(vis_rows[1]["ancestor_continuations"], json!([false]));
 
     // Dispatch new intents across C-ABI
     let u_node = dispatch_intent(
@@ -1181,10 +1185,20 @@ fn ffi_sidebar_project_first_and_org_tree_intents_roundtrip_deterministically() 
     let vis_collapsed = sb_after_collapse["active_projects"][0]["active_swarms"][0]["visible_rows"]
         .as_array()
         .unwrap();
-    assert_eq!(vis_collapsed.len(), 2);
-    assert_eq!(vis_collapsed[1]["is_collapsed"], json!(true));
-    assert_eq!(vis_collapsed[1]["total_descendant_count"], json!(2));
-    assert_eq!(vis_collapsed[1]["active_descendant_count"], json!(1));
+    assert_eq!(vis_collapsed.len(), 1);
+    assert_eq!(vis_collapsed[0]["is_collapsed"], json!(true));
+    assert_eq!(vis_collapsed[0]["total_descendant_count"], json!(2));
+    assert_eq!(vis_collapsed[0]["active_descendant_count"], json!(1));
+
+    let _ = dispatch_intent(
+        handle,
+        &UiIntent::SetSidebarFilterMode {
+            mode: SidebarFilterMode::Active,
+        },
+    );
+    let sb_active = read_section(handle, DIRTY_SIDEBAR);
+    assert_eq!(sb_active["filter_mode"], json!("active"));
+    assert_eq!(sb_active["show_idle_projects"], json!(false));
 
     let _ = dispatch_intent(
         handle,

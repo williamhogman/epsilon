@@ -415,7 +415,13 @@ pub struct SidebarSwarmNode {
     pub collapsed: bool,
     pub show_retired_workers: bool,
     pub visible_rows: Vec<SwarmTreeRow>,
+    /// Number of hidden inactive agents (`Waiting`, `Stopped`, or `Killed` without active focus or
+    /// blocking attention) folded behind the `"Show N inactive agents"` disclosure.
     pub hidden_retired_count: usize,
+    /// Number of non-coordinator child workers in the swarm roster (or `member_count.saturating_sub(1)`
+    /// before the roster loads), used by sidebars to decide whether to show an expand chevron.
+    #[serde(default)]
+    pub child_worker_count: usize,
     #[serde(default)]
     pub working_count: usize,
     #[serde(default)]
@@ -495,6 +501,12 @@ pub struct SidebarTreeView {
     pub standalone_active_swarms: Vec<SidebarSwarmNode>,
     #[serde(default)]
     pub standalone_idle_swarms: Vec<SidebarSwarmNode>,
+    /// Running standalone solo sessions (`Streaming | RunningTool | Compacting`) for `"Active only"` mode.
+    #[serde(default)]
+    pub active_solo_sessions: Vec<WebSessionSummary>,
+    /// Total currently running agents across Chief of Staff, all projects/swarms, and solo chats.
+    #[serde(default)]
+    pub running_agents_total: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -735,6 +747,8 @@ impl From<PaletteItem> for PaletteItemView {
 pub struct ModalView {
     pub active_modal: ActiveModal,
     pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<ProjectSlug>,
     pub tasks: Vec<TaskInfo>,
     pub tasks_filter: String,
     pub tree_rows: Vec<TreeNodeRowView>,
@@ -2001,29 +2015,38 @@ impl UiModel {
                         && self.state.active_swarm_key().as_ref() == Some(&key)
                 })
             });
-            let (working_count, waiting_count, retired_count, total_member_count) =
-                if let Some(r) = roster {
-                    let mut working = 0usize;
-                    let mut waiting = 0usize;
-                    let mut retired = 0usize;
-                    for m in r.members.values() {
-                        match m.state {
-                            epsilon_proto::MemberState::Working => working += 1,
-                            epsilon_proto::MemberState::Waiting => waiting += 1,
-                            epsilon_proto::MemberState::Stopped
-                            | epsilon_proto::MemberState::Killed => retired += 1,
-                        }
+            let (
+                working_count,
+                waiting_count,
+                retired_count,
+                total_member_count,
+                child_worker_count,
+            ) = if let Some(r) = roster {
+                let mut working = 0usize;
+                let mut waiting = 0usize;
+                let mut retired = 0usize;
+                let mut child_workers = 0usize;
+                for m in r.members.values() {
+                    if m.name != "coordinator" {
+                        child_workers += 1;
                     }
-                    (working, waiting, retired, r.members.len())
-                } else {
-                    (0, 0, 0, sw.member_count)
-                };
+                    match m.state {
+                        epsilon_proto::MemberState::Working => working += 1,
+                        epsilon_proto::MemberState::Waiting => waiting += 1,
+                        epsilon_proto::MemberState::Stopped
+                        | epsilon_proto::MemberState::Killed => retired += 1,
+                    }
+                }
+                (working, waiting, retired, r.members.len(), child_workers)
+            } else {
+                (0, 0, 0, sw.member_count, sw.member_count.saturating_sub(1))
+            };
             let active_member_count = if roster.is_some() {
-                working_count + waiting_count
+                working_count
             } else {
                 self.state.swarm_active_member_count(&key)
             };
-            let is_active = active_member_count > 0;
+            let is_active = working_count > 0;
             let board_seq = self.state.swarm_board_seq(&key, roster);
 
             let (visible_rows, hidden_retired_count) = if let Some(r) = roster {
@@ -2031,10 +2054,12 @@ impl UiModel {
                 if self.state.show_retired_workers.contains(&key) {
                     (all_rows, 0)
                 } else {
-                    let (vis, retired) = self.state.partition_swarm_tree_rows(&all_rows);
+                    let (vis, hidden) = self
+                        .state
+                        .partition_swarm_tree_rows_for_key(&key, &all_rows);
                     let mut vis_owned: Vec<SwarmTreeRow> = vis.into_iter().cloned().collect();
                     finalize_visible_tree_topology(&mut vis_owned);
-                    (vis_owned, retired.len())
+                    (vis_owned, hidden.len())
                 }
             } else {
                 (Vec::new(), 0)
@@ -2066,6 +2091,7 @@ impl UiModel {
                 show_retired_workers: self.state.show_retired_workers.contains(&key),
                 visible_rows,
                 hidden_retired_count,
+                child_worker_count,
                 working_count,
                 waiting_count,
                 retired_count,
@@ -2188,11 +2214,9 @@ impl UiModel {
                 + sessions.len();
             let is_idle =
                 active_agent_count == 0 && active_swarm_count == 0 && active_session_count == 0;
-            let collapsed = if is_idle {
-                !self.state.expanded_idle_projects.contains(&slug)
-            } else {
-                self.state.collapsed_projects.contains(&slug)
-            };
+            // All projects default to EXPANDED (regardless of idle/active); only explicit user
+            // collapse hides a project's children.
+            let collapsed = self.state.collapsed_projects.contains(&slug);
             let show_idle_swarms = self.state.show_idle_swarms.contains(&slug);
 
             SidebarProjectGroup {
@@ -2359,10 +2383,17 @@ impl UiModel {
             reflection_sessions.retain(|s| session_matches_query(s, &query_lower));
         }
 
+        let active_only = self.state.sidebar_filter_mode == SidebarFilterMode::Active && !has_query;
         let mut active_projects: Vec<SidebarProjectGroup> = all_projects
             .iter()
             .filter(|g| !g.is_idle)
             .cloned()
+            .map(|mut g| {
+                if active_only {
+                    g.sessions.retain(|s| is_session_active(s.state));
+                }
+                g
+            })
             .collect();
         let mut idle_projects: Vec<SidebarProjectGroup> =
             all_projects.iter().filter(|g| g.is_idle).cloned().collect();
@@ -2430,6 +2461,12 @@ impl UiModel {
             active_busy || summary_busy
         });
 
+        let active_solo_sessions: Vec<WebSessionSummary> = solo_sessions
+            .iter()
+            .filter(|s| is_session_active(s.state))
+            .cloned()
+            .collect();
+        let running_agents_total = self.state.total_active_agents_count();
         let mesh_nodes_online = self.state.mesh_nodes.iter().filter(|n| n.online).count();
         let show_idle_projects = self.state.show_idle_projects
             || self.state.sidebar_filter_mode == SidebarFilterMode::All
@@ -2441,7 +2478,7 @@ impl UiModel {
             solo_sessions,
             reflection_sessions,
             show_reflections: self.state.show_reflections,
-            active_agents_count: self.state.total_active_agents_count(),
+            active_agents_count: running_agents_total,
             inbox_badge_count: self.state.inbox_projection.counts.all_open(),
             mesh_nodes_online,
             mesh_nodes_total: self.state.mesh_nodes.len(),
@@ -2454,6 +2491,8 @@ impl UiModel {
             chief_of_staff_active,
             standalone_active_swarms,
             standalone_idle_swarms,
+            active_solo_sessions,
+            running_agents_total,
         }
     }
 
@@ -2709,26 +2748,33 @@ impl UiModel {
                 }
             }
         }
-        let active_count = working_count + waiting_count;
+        let active_count = working_count;
         let total_count = roster.map(|r| r.members.len()).unwrap_or(0);
 
-        let (rows, max_depth) = if let Some(r) = roster {
-            let key = swarm_key
+        let effective_key = roster.map(|r| {
+            swarm_key
                 .clone()
-                .unwrap_or_else(|| SwarmKey::local(r.swarm_id.clone()));
-            self.state.build_swarm_tree_rows_with_depth(&key, r, true)
+                .unwrap_or_else(|| SwarmKey::local(r.swarm_id.clone()))
+        });
+        let (rows, max_depth) = if let (Some(r), Some(key)) = (roster, effective_key.as_ref()) {
+            self.state.build_swarm_tree_rows_with_depth(key, r, true)
         } else {
             (Vec::new(), 0)
         };
 
         let status_filter = self.state.agents_status_filter.as_str();
-        let (retired_filtered, hidden_retired_count) =
-            if self.state.agents_show_retired || status_filter == "retired" {
-                (rows, 0)
-            } else {
-                let (vis, retired) = self.state.partition_swarm_tree_rows(&rows);
-                (vis.into_iter().cloned().collect::<Vec<_>>(), retired.len())
-            };
+        let (retired_filtered, hidden_retired_count) = if self.state.agents_show_retired
+            || status_filter == "retired"
+            || status_filter == "waiting"
+        {
+            (rows, 0)
+        } else if let Some(key) = effective_key.as_ref() {
+            let (vis, hidden) = self.state.partition_swarm_tree_rows_for_key(key, &rows);
+            (vis.into_iter().cloned().collect::<Vec<_>>(), hidden.len())
+        } else {
+            let (vis, hidden) = self.state.partition_swarm_tree_rows(&rows);
+            (vis.into_iter().cloned().collect::<Vec<_>>(), hidden.len())
+        };
 
         let query_lower = self.state.agents_filter.trim().to_ascii_lowercase();
         let mut filtered: Vec<SwarmTreeRow> = retired_filtered
@@ -2738,10 +2784,7 @@ impl UiModel {
                     return false;
                 }
                 match status_filter {
-                    "active" => matches!(
-                        r.state,
-                        epsilon_proto::MemberState::Working | epsilon_proto::MemberState::Waiting
-                    ),
+                    "active" => r.state == epsilon_proto::MemberState::Working,
                     "working" => r.state == epsilon_proto::MemberState::Working,
                     "waiting" => r.state == epsilon_proto::MemberState::Waiting,
                     "retired" => matches!(
@@ -2817,6 +2860,7 @@ impl UiModel {
         ModalView {
             active_modal: self.state.active_modal,
             slug: self.state.active_modal_slug().to_owned(),
+            project_slug: self.state.modal_project_slug.clone(),
             tasks: self.state.tasks.clone(),
             tasks_filter: self.state.tasks_filter.clone(),
             tree_rows: self
@@ -4194,8 +4238,9 @@ mod tests {
             .iter()
             .map(|r| r.name.as_str())
             .collect();
-        // Coordinator pinned first, then Working ("z-active") before Waiting ("a-waiting"), Stopped hidden by default
-        assert_eq!(names, vec!["coordinator", "z-active", "a-waiting"]);
+        // Coordinator omitted from worker tree (Swarm row IS coordinator chat); only running ("z-active") visible by default
+        assert_eq!(names, vec!["z-active"]);
+        assert_eq!(baseline_roster.hidden_retired_count, 2); // a-waiting + b-stopped
         assert_eq!(baseline_inbox.visible_items[0].id, "appr-urgent");
         assert_eq!(baseline_inbox.visible_items[1].id, "q-old");
 
@@ -5031,17 +5076,19 @@ mod tests {
         assert_eq!(count_before, 4);
 
         let sb = model.sidebar_tree_view();
-        assert_eq!(sb.filter_mode, SidebarFilterMode::Active);
-        assert!(!sb.show_idle_projects);
+        // Default sidebar filter mode is All (showing full calm workspace with projects expanded, swarms collapsed).
+        assert_eq!(sb.filter_mode, SidebarFilterMode::All);
+        assert!(sb.show_idle_projects);
         assert_eq!(sb.active_projects.len(), 2);
         assert_eq!(sb.idle_projects.len(), 1);
         assert_eq!(sb.idle_projects_count, 1);
 
-        // Active projects sorted by active_agent_count desc: epsilon (3 swarm + 1 direct = 4) > remote-proj (1)
+        // Active projects sorted by running active_agent_count desc:
+        // epsilon (2 Working swarm members + 1 RunningTool direct = 3; Waiting coordinator excluded!) > remote-proj (1)
         assert_eq!(sb.active_projects[0].slug, ProjectSlug::from("epsilon"));
         assert_eq!(sb.active_projects[0].name, "Epsilon Core");
         assert_eq!(sb.active_projects[0].repo_path, "/code/epsilon");
-        assert_eq!(sb.active_projects[0].active_agent_count, 4);
+        assert_eq!(sb.active_projects[0].active_agent_count, 3);
         assert_eq!(sb.active_projects[0].active_swarm_count, 1);
         assert_eq!(sb.active_projects[0].idle_swarm_count, 1);
         assert_eq!(sb.active_projects[0].active_session_count, 1);
@@ -5053,10 +5100,11 @@ mod tests {
             SessionId::from("sess-proj-direct")
         );
 
-        // Idle swarm inside active project defaults collapsed
+        // ALL swarms default to collapsed (both active and idle) until user clicks expand chevron!
         assert_eq!(sb.active_projects[0].idle_swarms.len(), 1);
         assert!(sb.active_projects[0].idle_swarms[0].collapsed);
-        assert!(!sb.active_projects[0].active_swarms[0].collapsed);
+        assert!(sb.active_projects[0].active_swarms[0].collapsed);
+        assert_eq!(sb.active_projects[0].active_swarms[0].child_worker_count, 3);
 
         // Remote-only project has is_remote_only == true and host_label == "dev-box"
         assert_eq!(sb.active_projects[1].slug, ProjectSlug::from("remote-proj"));
@@ -5064,19 +5112,21 @@ mod tests {
         assert_eq!(sb.active_projects[1].host_label.as_deref(), Some("dev-box"));
         assert_eq!(sb.active_projects[1].sessions.len(), 1);
 
-        // Idle project defaults collapsed
+        // ALL projects default to EXPANDED (including idle projects, Owner Clarification #3).
         assert_eq!(sb.idle_projects[0].slug, ProjectSlug::from("dormant"));
         assert!(sb.idle_projects[0].is_idle);
-        assert!(sb.idle_projects[0].collapsed);
+        assert!(!sb.idle_projects[0].collapsed);
 
-        // solo_sessions contains ONLY unassigned direct sessions
+        // solo_sessions contains ONLY unassigned direct sessions; active_solo_sessions has running only
         assert_eq!(sb.solo_sessions.len(), 1);
         assert_eq!(
             sb.solo_sessions[0].session_id,
             SessionId::from("sess-unassigned")
         );
+        assert!(sb.active_solo_sessions.is_empty());
+        assert_eq!(sb.running_agents_total, 4);
 
-        // ToggleProjectGroup on active project collapses it; on idle project expands it!
+        // ToggleProjectGroup toggles collapse uniformly on both active and idle projects!
         let u1 = model.dispatch(UiIntent::ToggleProjectGroup {
             slug: ProjectSlug::from("epsilon"),
         });
@@ -5086,9 +5136,17 @@ mod tests {
         let _ = model.dispatch(UiIntent::ToggleProjectGroup {
             slug: ProjectSlug::from("dormant"),
         });
-        assert!(!model.sidebar_tree_view().idle_projects[0].collapsed);
+        assert!(model.sidebar_tree_view().idle_projects[0].collapsed);
 
-        // ToggleIdleProjects and SetSidebarFilterMode
+        // SetSidebarFilterMode toggles Active <-> All cleanly
+        let _ = model.dispatch(UiIntent::SetSidebarFilterMode {
+            mode: SidebarFilterMode::Active,
+        });
+        assert_eq!(
+            model.sidebar_tree_view().filter_mode,
+            SidebarFilterMode::Active
+        );
+        assert!(!model.sidebar_tree_view().show_idle_projects);
         let _ = model.dispatch(UiIntent::ToggleIdleProjects);
         assert!(model.sidebar_tree_view().show_idle_projects);
         let _ = model.dispatch(UiIntent::SetSidebarFilterMode {
@@ -5211,7 +5269,8 @@ mod tests {
             .or_default()
             .insert("dir-a".to_owned(), 3);
 
-        // Default AgentsRosterView hides retired workers and recomputes unbroken tree rails!
+        // Default AgentsRosterView flattens `coordinator` (reclaiming 1 depth level), counts ONLY
+        // running (`Working`) agents as `active_count`, hides inactive workers, and keeps rails unbroken!
         let roster_view = model.agents_roster_view();
         assert_eq!(roster_view.swarm_title, "Org Tree Craft");
         assert_eq!(roster_view.project_slug, Some(ProjectSlug::from("epsilon")));
@@ -5219,38 +5278,33 @@ mod tests {
         assert_eq!(roster_view.waiting_count, 1);
         assert_eq!(roster_view.stopped_count, 1);
         assert_eq!(roster_view.killed_count, 1);
-        assert_eq!(roster_view.active_count, 3);
-        assert_eq!(roster_view.total_count, 5);
-        assert_eq!(roster_view.hidden_retired_count, 2);
-        assert_eq!(roster_view.max_depth, 2);
+        assert_eq!(roster_view.active_count, 2); // Working ONLY (Waiting coordinator excluded)
+        assert_eq!(roster_view.total_count, 5); // coordinator still counted in roster total
+        assert_eq!(roster_view.hidden_retired_count, 2); // eng-2-ret + dir-b-ret
+        assert_eq!(roster_view.max_depth, 1); // shifted up from 2 -> 1!
         assert_eq!(roster_view.selected_member.as_deref(), Some("dir-a"));
 
-        // Visible rows: [coordinator, dir-a, eng-1] — NO dangling rails into hidden dir-b-ret or eng-2-ret!
+        // Visible rows: [dir-a (depth 0), eng-1 (depth 1)] — coordinator omitted, no dangling rails!
         let names: Vec<&str> = roster_view.rows.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, vec!["coordinator", "dir-a", "eng-1"]);
+        assert_eq!(names, vec!["dir-a", "eng-1"]);
 
-        assert_eq!(roster_view.rows[0].role_label, "Coordinator");
+        assert_eq!(roster_view.rows[0].depth, 0);
+        assert_eq!(roster_view.rows[0].role_label, "Director");
+        assert_eq!(roster_view.rows[0].unread_mentions, 3);
+        assert!(roster_view.rows[0].is_last_sibling); // dir-b-ret is hidden!
+        assert_eq!(roster_view.rows[0].prefix, "");
         assert_eq!(
             roster_view.rows[0].ancestor_continuations,
             Vec::<bool>::new()
         );
-        assert!(roster_view.rows[0].is_last_sibling);
-        assert_eq!(roster_view.rows[0].total_descendant_count, 4);
-        assert_eq!(roster_view.rows[0].active_descendant_count, 2);
+        assert_eq!(roster_view.rows[0].total_descendant_count, 2);
+        assert_eq!(roster_view.rows[0].active_descendant_count, 1);
 
-        assert_eq!(roster_view.rows[1].role_label, "Director");
-        assert_eq!(roster_view.rows[1].unread_mentions, 3);
-        assert!(roster_view.rows[1].is_last_sibling); // dir-b-ret is hidden!
-        assert_eq!(roster_view.rows[1].prefix, "└─ ");
+        assert_eq!(roster_view.rows[1].depth, 1);
+        assert_eq!(roster_view.rows[1].role_label, "Worker");
+        assert!(roster_view.rows[1].is_last_sibling); // eng-2-ret is hidden!
         assert_eq!(roster_view.rows[1].ancestor_continuations, vec![false]);
-
-        assert_eq!(roster_view.rows[2].role_label, "Worker");
-        assert!(roster_view.rows[2].is_last_sibling); // eng-2-ret is hidden!
-        assert_eq!(
-            roster_view.rows[2].ancestor_continuations,
-            vec![false, false]
-        );
-        assert_eq!(roster_view.rows[2].prefix, "   └─ "); // NO dangling │ rail!
+        assert_eq!(roster_view.rows[1].prefix, "└─ ");
 
         // Collapse `dir-a` via ToggleSwarmTreeNode: hides eng-1, sets is_collapsed, keeps counts accurate!
         let upd = model.dispatch(UiIntent::ToggleSwarmTreeNode {
@@ -5267,13 +5321,13 @@ mod tests {
             .iter()
             .map(|r| r.name.as_str())
             .collect();
-        assert_eq!(c_names, vec!["coordinator", "dir-a"]);
-        assert!(collapsed_view.rows[1].is_collapsed);
-        assert!(collapsed_view.rows[1].has_children);
-        assert_eq!(collapsed_view.rows[1].total_descendant_count, 2);
-        assert_eq!(collapsed_view.rows[1].active_descendant_count, 1);
+        assert_eq!(c_names, vec!["dir-a"]);
+        assert!(collapsed_view.rows[0].is_collapsed);
+        assert!(collapsed_view.rows[0].has_children);
+        assert_eq!(collapsed_view.rows[0].total_descendant_count, 2);
+        assert_eq!(collapsed_view.rows[0].active_descendant_count, 1);
 
-        // Uncollapse `dir-a` and show retired: rails show │ continuation into dir-b-ret!
+        // Uncollapse `dir-a` and show inactive/retired: all 4 non-coordinator workers appear cleanly!
         let _ = model.dispatch(UiIntent::ToggleSwarmTreeNode {
             swarm_id: "sw-tree".to_owned(),
             host_peer: None,
@@ -5283,18 +5337,16 @@ mod tests {
         let full_view = model.agents_roster_view();
         assert_eq!(full_view.hidden_retired_count, 0);
         let f_names: Vec<&str> = full_view.rows.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(
-            f_names,
-            vec!["coordinator", "dir-a", "eng-1", "eng-2-ret", "dir-b-ret"]
-        );
-        assert!(!full_view.rows[1].is_last_sibling);
+        assert_eq!(f_names, vec!["dir-a", "eng-1", "eng-2-ret", "dir-b-ret"]);
+        assert!(!full_view.rows[0].is_last_sibling);
+        assert_eq!(full_view.rows[0].prefix, "");
+        assert_eq!(full_view.rows[1].ancestor_continuations, vec![true]);
         assert_eq!(full_view.rows[1].prefix, "├─ ");
-        assert_eq!(full_view.rows[2].ancestor_continuations, vec![false, true]);
-        assert_eq!(full_view.rows[2].prefix, "│  ├─ ");
-        assert_eq!(full_view.rows[3].ancestor_continuations, vec![false, true]);
-        assert_eq!(full_view.rows[3].prefix, "│  └─ ");
-        assert!(full_view.rows[4].is_last_sibling);
-        assert_eq!(full_view.rows[4].prefix, "└─ ");
+        assert_eq!(full_view.rows[2].ancestor_continuations, vec![true]);
+        assert_eq!(full_view.rows[2].prefix, "└─ ");
+        assert!(full_view.rows[3].is_last_sibling);
+        assert_eq!(full_view.rows[3].depth, 0);
+        assert_eq!(full_view.rows[3].prefix, "");
     }
 
     #[test]
@@ -5690,6 +5742,7 @@ mod tests {
         state.handle_ui_event(
             UiEvent::OpenModal {
                 modal: ActiveModal::Branches,
+                project: None,
             },
             &mut transport,
         );

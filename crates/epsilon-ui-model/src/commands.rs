@@ -267,11 +267,152 @@ fn collect_palette_candidates(state: &WebUiState, query: &str) -> Vec<PaletteIte
         action: PaletteAction::OpenUserAgent,
     });
 
-    // 2. Quick Actions
+    // 2. Projects (quick-jump to project's first swarm, else New Swarm modal)
+    for proj in &state.projects {
+        let budget_badge = proj.token_budget.as_ref().map(|b| {
+            if let Some(max) = b.max_total_tokens {
+                format!("{}/{} tok", b.spent_total_tokens, max)
+            } else {
+                format!("{} tok", b.spent_total_tokens)
+            }
+        });
+        let target = state
+            .swarms
+            .iter()
+            .find(|s| s.project.as_ref() == Some(&proj.slug))
+            .map(|s| PaletteAction::OpenSwarm(s.key()))
+            .or_else(|| {
+                state
+                    .swarm_rosters
+                    .iter()
+                    .find(|(_, r)| r.project.as_ref() == Some(&proj.slug))
+                    .map(|(k, _)| PaletteAction::OpenSwarm(k.clone()))
+            })
+            .unwrap_or(PaletteAction::OpenModal(ActiveModal::NewSwarm));
+        all.push(PaletteItem {
+            category: "Project",
+            title: proj.title.clone(),
+            subtitle: format!("{} · {}", proj.slug, proj.repo_path),
+            badge: budget_badge,
+            action: target,
+        });
+    }
+
+    // 3. Swarms (opens coordinator chat directly; running first) & 4. Agents (non-coordinator workers, running first)
+    let mut worker_session_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut agent_items: Vec<(u8, PaletteItem)> = Vec::new();
+    let mut swarm_items: Vec<(u8, PaletteItem)> = Vec::new();
+
+    for sw in &state.swarms {
+        let sw_key = sw.key();
+        let node_str = sw
+            .host_peer
+            .as_ref()
+            .map(|p| format!("{} · ", state.peer_display_label(p)))
+            .unwrap_or_default();
+        let proj_str = sw
+            .project
+            .as_ref()
+            .map(|p| format!("proj:{p} · "))
+            .unwrap_or_default();
+        let active_count = state.swarm_active_member_count(&sw_key);
+        let swarm_rank = if active_count > 0 { 0 } else { 1 };
+        let count_desc = if active_count > 0 {
+            format!("{active_count} active · {} total", sw.member_count)
+        } else {
+            format!("{} agents", sw.member_count)
+        };
+        let swarm_title = if sw.title.is_empty() {
+            sw.swarm_id.as_str().to_owned()
+        } else {
+            sw.title.clone()
+        };
+        swarm_items.push((
+            swarm_rank,
+            PaletteItem {
+                category: "Swarm",
+                title: swarm_title.clone(),
+                subtitle: format!("{node_str}{proj_str}{} ({count_desc})", sw.swarm_id),
+                badge: Some(sw.swarm_id.as_str().to_owned()),
+                action: PaletteAction::OpenSwarm(sw_key.clone()),
+            },
+        ));
+
+        if let Some(roster) = state.swarm_rosters.get(&sw_key) {
+            for member in roster.members.values() {
+                // Always deduplicate every swarm member session (including coordinator) from Solo Chats.
+                worker_session_ids.insert(member.session_id.as_str());
+                // Coordinator is represented directly by the Swarm entry above (clicking a Swarm opens coordinator chat).
+                if member.name == "coordinator" {
+                    continue;
+                }
+                agent_items.push((
+                    member_state_rank(member.state),
+                    PaletteItem {
+                        category: "Agent",
+                        title: format!("{} / {}", sw.swarm_id, member.name),
+                        subtitle: format!(
+                            "{node_str}{proj_str}{swarm_title} · {} · {}",
+                            member.model.model, member.session_id
+                        ),
+                        badge: Some(humanize_member_state(member.state).to_owned()),
+                        action: PaletteAction::JumpToWorker {
+                            swarm_key: sw_key.clone(),
+                            name: member.name.clone(),
+                        },
+                    },
+                ));
+            }
+        }
+    }
+    if let Some(roster) = &state.swarm_roster {
+        for member in roster.members.values() {
+            worker_session_ids.insert(member.session_id.as_str());
+        }
+    }
+
+    swarm_items.sort_by_key(|(rank, _)| *rank);
+    for (_, item) in swarm_items {
+        all.push(item);
+    }
+    agent_items.sort_by_key(|(rank, _)| *rank);
+    for (_, item) in agent_items {
+        all.push(item);
+    }
+
+    // 5. Solo Chats (deduplicated against swarm agents, running & non-reflection prioritized first)
+    let mut session_items: Vec<(u8, u8, PaletteItem)> = Vec::new();
+    for s in &state.sessions {
+        if worker_session_ids.contains(s.session_id.as_str()) {
+            continue;
+        }
+        let refl_rank = u8::from(is_reflection_session(s));
+        let title = s
+            .title
+            .clone()
+            .unwrap_or_else(|| s.session_id.as_str().to_owned());
+        session_items.push((
+            session_state_rank(s.state),
+            refl_rank,
+            PaletteItem {
+                category: "Chat",
+                title,
+                subtitle: format!("{} · {}", s.session_id, s.workspace_path),
+                badge: Some(humanize_session_state(s.state).to_owned()),
+                action: PaletteAction::OpenSession(s.session_id.clone()),
+            },
+        ));
+    }
+    session_items.sort_by_key(|(state_rank, refl_rank, _)| (*state_rank, *refl_rank));
+    for (_, _, item) in session_items {
+        all.push(item);
+    }
+
+    // 6. Quick Actions (no "Open Branches" entry in primary WebUI chrome; `/tree` stays available)
     all.push(PaletteItem {
         category: "Action",
         title: "New Session".to_owned(),
-        subtitle: "Create a new solo workspace session".to_owned(),
+        subtitle: "Create a new solo workspace chat".to_owned(),
         badge: Some("/new-session".to_owned()),
         action: PaletteAction::OpenModal(ActiveModal::NewSession),
     });
@@ -284,10 +425,37 @@ fn collect_palette_candidates(state: &WebUiState, query: &str) -> Vec<PaletteIte
     });
     all.push(PaletteItem {
         category: "Action",
-        title: "Spawn Agent".to_owned(),
-        subtitle: "Boot an agent with --skill tags and WorkspaceMode".to_owned(),
-        badge: Some("/spawn".to_owned()),
-        action: PaletteAction::OpenModal(ActiveModal::SpawnAgent),
+        title: "Nodes & Devices".to_owned(),
+        subtitle: "Inspect connected mesh nodes, devices, and mobile pairing".to_owned(),
+        badge: Some(format!("{} nodes", state.mesh_nodes.len())),
+        action: PaletteAction::OpenModal(ActiveModal::Nodes),
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "Pair Mobile Device".to_owned(),
+        subtitle: "Configure zero-knowledge E2E rendezvous pairing for mobile".to_owned(),
+        badge: Some("mobile".to_owned()),
+        action: PaletteAction::OpenModal(ActiveModal::PairMobile),
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "Attention Inbox".to_owned(),
+        subtitle: "Global mesh-wide Approvals, Questions, and Alerts".to_owned(),
+        badge: Some(if state.inbox_pending_count > 0 {
+            format!("{} pending", state.inbox_pending_count)
+        } else {
+            "/inbox".to_owned()
+        }),
+        action: PaletteAction::OpenInspector(InspectorTab::Inbox),
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "Diagnostics".to_owned(),
+        subtitle:
+            "Inspect live mesh connectivity, daemon runtime, inbound policy, spend, and RPC errors"
+                .to_owned(),
+        badge: Some("/diagnostics".to_owned()),
+        action: PaletteAction::OpenDiagnostics,
     });
     all.push(PaletteItem {
         category: "Action",
@@ -298,10 +466,10 @@ fn collect_palette_candidates(state: &WebUiState, query: &str) -> Vec<PaletteIte
     });
     all.push(PaletteItem {
         category: "Action",
-        title: "Compact Session".to_owned(),
-        subtitle: "Summarize older turns to reclaim context window".to_owned(),
-        badge: Some("/compact".to_owned()),
-        action: PaletteAction::CompactSession,
+        title: "Spawn Agent".to_owned(),
+        subtitle: "Boot an agent with --skill tags and WorkspaceMode".to_owned(),
+        badge: Some("/spawn".to_owned()),
+        action: PaletteAction::OpenModal(ActiveModal::SpawnAgent),
     });
     all.push(PaletteItem {
         category: "Action",
@@ -312,13 +480,6 @@ fn collect_palette_candidates(state: &WebUiState, query: &str) -> Vec<PaletteIte
     });
     all.push(PaletteItem {
         category: "Action",
-        title: "Open Branches".to_owned(),
-        subtitle: "Visual timeline of session turns with Jump and Fork".to_owned(),
-        badge: Some("⌘T".to_owned()),
-        action: PaletteAction::OpenModal(ActiveModal::Branches),
-    });
-    all.push(PaletteItem {
-        category: "Action",
         title: "Open Background Tasks".to_owned(),
         subtitle: "Inspect background command logs and stop running tasks".to_owned(),
         badge: Some("/tasks".to_owned()),
@@ -326,14 +487,10 @@ fn collect_palette_candidates(state: &WebUiState, query: &str) -> Vec<PaletteIte
     });
     all.push(PaletteItem {
         category: "Action",
-        title: "Open Attention Inbox".to_owned(),
-        subtitle: "Global mesh-wide Approvals, Questions, and Alerts".to_owned(),
-        badge: Some(if state.inbox_pending_count > 0 {
-            format!("{} pending", state.inbox_pending_count)
-        } else {
-            "/inbox".to_owned()
-        }),
-        action: PaletteAction::OpenInspector(InspectorTab::Inbox),
+        title: "Compact Session".to_owned(),
+        subtitle: "Summarize older turns to reclaim context window".to_owned(),
+        badge: Some("/compact".to_owned()),
+        action: PaletteAction::CompactSession,
     });
     all.push(PaletteItem {
         category: "Action",
@@ -361,151 +518,6 @@ fn collect_palette_candidates(state: &WebUiState, query: &str) -> Vec<PaletteIte
         badge: Some("/trace".to_owned()),
         action: PaletteAction::ToggleTrace,
     });
-    all.push(PaletteItem {
-        category: "Action",
-        title: "Pair Mobile".to_owned(),
-        subtitle: "Configure zero-knowledge E2E rendezvous pairing for mobile".to_owned(),
-        badge: Some("mobile".to_owned()),
-        action: PaletteAction::OpenModal(ActiveModal::PairMobile),
-    });
-    all.push(PaletteItem {
-        category: "Action",
-        title: "Diagnostics".to_owned(),
-        subtitle:
-            "Inspect live mesh connectivity, daemon runtime, inbound policy, spend, and RPC errors"
-                .to_owned(),
-        badge: Some("/diagnostics".to_owned()),
-        action: PaletteAction::OpenDiagnostics,
-    });
-
-    // 3. Projects
-    for proj in &state.projects {
-        let budget_badge = proj.token_budget.as_ref().map(|b| {
-            if let Some(max) = b.max_total_tokens {
-                format!("{}/{} tok", b.spent_total_tokens, max)
-            } else {
-                format!("{} tok", b.spent_total_tokens)
-            }
-        });
-        // Selecting a project focuses its first swarm if any, else opens New Swarm modal.
-        let target = state
-            .swarm_rosters
-            .iter()
-            .find(|(_, r)| r.project.as_ref() == Some(&proj.slug))
-            .map(|(k, _)| PaletteAction::OpenSwarm(k.clone()))
-            .unwrap_or(PaletteAction::OpenModal(ActiveModal::NewSwarm));
-        all.push(PaletteItem {
-            category: "Project",
-            title: proj.title.clone(),
-            subtitle: format!("{} · {}", proj.slug, proj.repo_path),
-            badge: budget_badge,
-            action: target,
-        });
-    }
-
-    // 4. Swarms & nested Workers (node-scoped via SwarmKey, #83), prioritizing active workers first
-    let mut worker_session_ids: BTreeSet<&str> = BTreeSet::new();
-    let mut worker_items: Vec<(u8, PaletteItem)> = Vec::new();
-    let mut swarm_items: Vec<(u8, PaletteItem)> = Vec::new();
-
-    for sw in &state.swarms {
-        let sw_key = sw.key();
-        let node_str = sw
-            .host_peer
-            .as_ref()
-            .map(|p| format!("{} · ", state.peer_display_label(p)))
-            .unwrap_or_default();
-        let proj_str = sw
-            .project
-            .as_ref()
-            .map(|p| format!("proj:{p} · "))
-            .unwrap_or_default();
-        let active_count = state.swarm_active_member_count(&sw_key);
-        let swarm_rank = if active_count > 0 { 0 } else { 1 };
-        let count_desc = if active_count > 0 {
-            format!("{active_count} active · {} total", sw.member_count)
-        } else {
-            format!("{} agents", sw.member_count)
-        };
-        swarm_items.push((
-            swarm_rank,
-            PaletteItem {
-                category: "Swarm",
-                title: if sw.title.is_empty() {
-                    sw.swarm_id.as_str().to_owned()
-                } else {
-                    sw.title.clone()
-                },
-                subtitle: format!("{node_str}{proj_str}{} ({count_desc})", sw.swarm_id),
-                badge: Some(sw.swarm_id.as_str().to_owned()),
-                action: PaletteAction::OpenSwarm(sw_key.clone()),
-            },
-        ));
-
-        if let Some(roster) = state.swarm_rosters.get(&sw_key) {
-            for member in roster.members.values() {
-                worker_session_ids.insert(member.session_id.as_str());
-                worker_items.push((
-                    member_state_rank(member.state),
-                    PaletteItem {
-                        category: "Worker",
-                        title: format!("{} / {}", sw.swarm_id, member.name),
-                        subtitle: format!(
-                            "{node_str}{} · {}",
-                            member.model.model, member.session_id
-                        ),
-                        badge: Some(humanize_member_state(member.state).to_owned()),
-                        action: PaletteAction::JumpToWorker {
-                            swarm_key: sw_key.clone(),
-                            name: member.name.clone(),
-                        },
-                    },
-                ));
-            }
-        }
-    }
-    if let Some(roster) = &state.swarm_roster {
-        for member in roster.members.values() {
-            worker_session_ids.insert(member.session_id.as_str());
-        }
-    }
-
-    swarm_items.sort_by_key(|(rank, _)| *rank);
-    for (_, item) in swarm_items {
-        all.push(item);
-    }
-    worker_items.sort_by_key(|(rank, _)| *rank);
-    for (_, item) in worker_items {
-        all.push(item);
-    }
-
-    // 5. Solo Sessions (deduplicated against swarm workers, active & non-reflection prioritized first)
-    let mut session_items: Vec<(u8, u8, PaletteItem)> = Vec::new();
-    for s in &state.sessions {
-        if worker_session_ids.contains(s.session_id.as_str()) {
-            continue;
-        }
-        let refl_rank = u8::from(is_reflection_session(s));
-        let title = s
-            .title
-            .clone()
-            .unwrap_or_else(|| s.session_id.as_str().to_owned());
-        session_items.push((
-            session_state_rank(s.state),
-            refl_rank,
-            PaletteItem {
-                category: "Session",
-                title,
-                subtitle: format!("{} · {}", s.session_id, s.workspace_path),
-                badge: Some(humanize_session_state(s.state).to_owned()),
-                action: PaletteAction::OpenSession(s.session_id.clone()),
-            },
-        ));
-    }
-    session_items.sort_by_key(|(state_rank, refl_rank, _)| (*state_rank, *refl_rank));
-    for (_, _, item) in session_items {
-        all.push(item);
-    }
 
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -654,32 +666,169 @@ mod tests {
         assert_eq!(items.len(), PALETTE_MAX_ITEMS);
         assert!(count_palette_matches(&state, "") > PALETTE_MAX_ITEMS);
 
-        // Pair Mobile action present
-        assert!(items.iter().any(|i| i.title == "Pair Mobile"
+        // Pair Mobile Device & Nodes & Devices actions present on query
+        let pair_items = build_palette_items(&state, "pair mobile");
+        assert!(pair_items.iter().any(|i| i.title == "Pair Mobile Device"
             && i.action == PaletteAction::OpenModal(ActiveModal::PairMobile)));
+        let nodes_items = build_palette_items(&state, "nodes");
+        assert!(nodes_items.iter().any(|i| i.title == "Nodes & Devices"
+            && i.action == PaletteAction::OpenModal(ActiveModal::Nodes)));
 
-        // Swarm worker session MUST NOT be duplicated under "Session"
-        assert!(!items.iter().any(|i| i.category == "Session"
+        // "Open Branches" MUST NOT appear in Command Palette (Item 12)
+        assert!(build_palette_items(&state, "branches").is_empty());
+
+        // Swarm worker session MUST NOT be duplicated under "Chat"
+        assert!(!items.iter().any(|i| i.category == "Chat"
             && i.action == PaletteAction::OpenSession(SessionId::from("sess-worker-working"))));
 
         // Active worker ("Working") sorts before retired worker ("Retired")
-        let workers: Vec<&PaletteItem> = items.iter().filter(|i| i.category == "Worker").collect();
-        assert_eq!(workers.len(), 2);
-        assert_eq!(workers[0].title, "sw-alpha / z-working");
-        assert_eq!(workers[0].badge.as_deref(), Some("Working"));
-        assert_eq!(workers[1].title, "sw-alpha / a-retired");
-        assert_eq!(workers[1].badge.as_deref(), Some("Retired"));
+        let agents: Vec<&PaletteItem> = items.iter().filter(|i| i.category == "Agent").collect();
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].title, "sw-alpha / z-working");
+        assert_eq!(agents[0].badge.as_deref(), Some("Working"));
+        assert_eq!(agents[1].title, "sw-alpha / a-retired");
+        assert_eq!(agents[1].badge.as_deref(), Some("Retired"));
 
-        // Active solo session ("RunningTool" humanized to "Working") sorts first among Sessions
-        let sessions: Vec<&PaletteItem> =
-            items.iter().filter(|i| i.category == "Session").collect();
-        assert!(!sessions.is_empty());
-        assert_eq!(sessions[0].title, "Solo 75");
-        assert_eq!(sessions[0].badge.as_deref(), Some("Working"));
+        // Active solo chat ("RunningTool" humanized to "Working") sorts first among Chats
+        let chats: Vec<&PaletteItem> = items.iter().filter(|i| i.category == "Chat").collect();
+        assert!(!chats.is_empty());
+        assert_eq!(chats[0].title, "Solo 75");
+        assert_eq!(chats[0].badge.as_deref(), Some("Working"));
         assert!(
-            !sessions
+            !chats
                 .iter()
                 .any(|s| s.badge.as_deref() == Some("runningtool"))
         );
+    }
+
+    #[test]
+    fn palette_quick_jump_prioritizes_navigation_and_omits_duplicate_coordinator_and_branches() {
+        let mut state = WebUiState::new();
+        state.projects.push(
+            serde_json::from_value(serde_json::json!({
+                "slug": "epsilon",
+                "title": "Epsilon Core",
+                "repo_path": "/srv/epsilon",
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            }))
+            .expect("project record"),
+        );
+        let sw_id = SwarmId::from("sw-ui");
+        let sw_key = SwarmKey::local(sw_id.clone());
+        let mut members = BTreeMap::new();
+        members.insert(
+            "coordinator".to_owned(),
+            SwarmMember {
+                name: "coordinator".to_owned(),
+                session_id: SessionId::from("sess-coord"),
+                model: ModelConfig::new("gemini-4-neon"),
+                state: MemberState::Working,
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: "/srv/epsilon".to_owned(),
+                branch: None,
+                parent: None,
+                spawned_by: None,
+                depth: 0,
+                last_board_seq: 0,
+                host_peer: None,
+                ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
+            },
+        );
+        members.insert(
+            "maker-1".to_owned(),
+            SwarmMember {
+                name: "maker-1".to_owned(),
+                session_id: SessionId::from("sess-maker-1"),
+                model: ModelConfig::new("gemini-4-neon"),
+                state: MemberState::Waiting,
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: "/srv/epsilon".to_owned(),
+                branch: None,
+                parent: Some("coordinator".to_owned()),
+                spawned_by: Some("coordinator".to_owned()),
+                depth: 1,
+                last_board_seq: 0,
+                host_peer: None,
+                ephemeral: false,
+                dispatch_epoch: 0,
+                fault_counters: Default::default(),
+                disposition: None,
+            },
+        );
+        state.swarms.push(WebSwarmSummary {
+            swarm_id: sw_id.clone(),
+            title: "Calm Redesign".to_owned(),
+            member_count: 2,
+            project: Some(epsilon_proto::ProjectSlug::from("epsilon")),
+            host_peer: None,
+        });
+        state.swarm_rosters.insert(
+            sw_key,
+            SwarmRoster {
+                swarm_id: sw_id,
+                title: "Calm Redesign".to_owned(),
+                base_repo_path: "/srv/epsilon".to_owned(),
+                project: Some(epsilon_proto::ProjectSlug::from("epsilon")),
+                created_at_ms: 1,
+                stall_timeout_ms: None,
+                archived: false,
+                archived_at_ms: None,
+                members,
+            },
+        );
+        // Coordinator session in `sessions` MUST still be deduplicated from Solo Chats
+        state.sessions.push(WebSessionSummary {
+            session_id: SessionId::from("sess-coord"),
+            title: Some("coordinator".to_owned()),
+            workspace_path: "/srv/epsilon".to_owned(),
+            state: SessionState::Streaming,
+            model: None,
+            swarm_id: Some(SwarmId::from("sw-ui")),
+            agent_name: Some("coordinator".to_owned()),
+            project_key: None,
+            host_peer: None,
+        });
+        state.sessions.push(WebSessionSummary {
+            session_id: SessionId::from("sess-solo-1"),
+            title: Some("Scratchpad Notes".to_owned()),
+            workspace_path: "/tmp".to_owned(),
+            state: SessionState::Idle,
+            model: None,
+            swarm_id: None,
+            agent_name: None,
+            project_key: None,
+            host_peer: None,
+        });
+
+        let items = build_palette_items(&state, "");
+        // Order: Chief of Staff -> Project -> Swarm -> Agent -> Chat -> Action
+        assert_eq!(items[0].category, "Chief of Staff");
+        assert_eq!(items[1].category, "Project");
+        assert_eq!(items[1].title, "Epsilon Core");
+        assert_eq!(items[2].category, "Swarm");
+        assert_eq!(items[2].title, "Calm Redesign");
+        assert_eq!(items[3].category, "Agent");
+        assert_eq!(items[3].title, "sw-ui / maker-1");
+        assert_eq!(items[4].category, "Chat");
+        assert_eq!(items[4].title, "Scratchpad Notes");
+        assert_eq!(items[5].category, "Action");
+
+        // Coordinator is NOT duplicated as Agent or Chat
+        assert!(
+            !items
+                .iter()
+                .any(|i| i.category == "Agent" && i.title.contains("coordinator"))
+        );
+        assert!(!items.iter().any(|i| i.category == "Chat"
+            && i.action == PaletteAction::OpenSession(SessionId::from("sess-coord"))));
+
+        // Multi-term matching across project + agent name
+        let multi = build_palette_items(&state, "epsilon maker");
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi[0].title, "sw-ui / maker-1");
     }
 }
