@@ -367,6 +367,8 @@ async fn scenario_webui_strict_csp_no_inline_style() -> Result<u64, String> {
         token: CapabilityToken::generate(),
         wasm_source: WasmAssetSource::Embedded(wasm_bytes),
         max_frame_bytes: MAX_FRAME_BYTES,
+        allow_relays: Vec::new(),
+        allow_any_wss: false,
     };
     let handle = WebServer::bind(config)
         .await

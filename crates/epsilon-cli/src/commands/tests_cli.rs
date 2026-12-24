@@ -1009,7 +1009,9 @@ fn web_cli_parses_defaults_and_flags() {
             wasm: None,
             open: false,
             json: false,
-        }))
+            allow_relays: ref relays,
+            allow_any_wss: false,
+        })) if relays.is_empty()
     ));
 
     let cli_flags = parse_cli_from([
@@ -1021,6 +1023,9 @@ fn web_cli_parses_defaults_and_flags() {
         "/tmp/custom.wasm",
         "--open",
         "--json",
+        "--allow-relay",
+        "wss://relay.example.com",
+        "--allow-any-wss",
     ])
     .expect("web flags parse");
     assert!(matches!(
@@ -1030,7 +1035,9 @@ fn web_cli_parses_defaults_and_flags() {
             wasm: Some(ref p),
             open: true,
             json: true,
-        })) if p == Path::new("/tmp/custom.wasm")
+            allow_relays: ref relays,
+            allow_any_wss: true,
+        })) if p == Path::new("/tmp/custom.wasm") && relays == &["wss://relay.example.com"]
     ));
 }
 #[test]

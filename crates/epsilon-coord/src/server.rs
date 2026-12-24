@@ -27,6 +27,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use tracing::warn;
 
 use crate::auth::{RateLimiter, authorize_request};
+use crate::config::OpenModeConfig;
 use crate::config::{
     COORD_PROTOCOL_VERSION, CoordServerConfig, CoordServerInfo, HostingMode, extract_client_ip,
 };
@@ -40,6 +41,7 @@ use crate::relay::{
     RelayHub, check_relay_upgrade_headers, parse_claim_token_header, serve_relay_client_ws,
     serve_relay_daemon_ws,
 };
+use crate::ui_static::{RELAY_CLIENT_WS_PATH, UiStaticBundle};
 
 const MAX_LONG_POLL_WAIT_MS: u64 = 30_000;
 
@@ -51,6 +53,7 @@ struct SharedState {
     pairing: Mutex<PairingBroker>,
     mailbox: Mutex<MailboxStore>,
     relay_hub: Arc<RelayHub>,
+    ui_bundle: Option<Arc<UiStaticBundle>>,
     shutdown_tx: broadcast::Sender<()>,
 }
 
@@ -66,6 +69,13 @@ impl CoordServerHandle {
     /// Bind and start an `epsilon-coord` server on `config.bind_addr`.
     pub async fn bind(config: CoordServerConfig, clock: Arc<dyn Clock>) -> CoordResult<Self> {
         config.validate()?;
+        let ui_bundle = match config.ui_serve.dir.as_deref() {
+            Some(dir) => Some(Arc::new(UiStaticBundle::load_from_dir(
+                dir,
+                &config.ui_serve,
+            )?)),
+            None => None,
+        };
         let now_ms = clock.now_ms();
         let mailbox_store = MailboxStore::open(
             config.mailbox_limits.clone(),
@@ -84,6 +94,7 @@ impl CoordServerHandle {
             pairing: Mutex::new(PairingBroker::new(config.pairing_limits.clone())),
             mailbox: Mutex::new(mailbox_store),
             relay_hub: Arc::clone(&relay_hub),
+            ui_bundle,
             rate_limiter: Mutex::new(RateLimiter::default()),
             config,
             clock,
@@ -296,7 +307,37 @@ fn build_server_info(cfg: &CoordServerConfig) -> CoordServerInfo {
         max_envelope_bytes: cfg.mailbox_limits.max_envelope_bytes,
         max_mailbox_ttl_ms: cfg.mailbox_limits.max_ttl_ms,
         max_pair_attempts: cfg.pairing_limits.max_pin_attempts,
+        ui_hosted: cfg.ui_serve.dir.is_some(),
+        relay_ws_path: RELAY_CLIENT_WS_PATH.to_owned(),
     }
+}
+
+fn check_static_ui_rate_limit(
+    state: &SharedState,
+    peer_addr: SocketAddr,
+    headers: &HeaderMap,
+    now_ms: u64,
+) -> CoordResult<()> {
+    let (capacity, refill_per_sec) = match &state.config.hosting_mode {
+        HostingMode::Open(open_cfg) => (
+            open_cfg.rate_limit_capacity,
+            open_cfg.rate_limit_refill_per_sec,
+        ),
+        HostingMode::Private(_) => {
+            let defaults = OpenModeConfig::default();
+            (
+                defaults.rate_limit_capacity,
+                defaults.rate_limit_refill_per_sec,
+            )
+        }
+    };
+    let client_key =
+        extract_client_ip(peer_addr, headers, state.config.trust_forwarded_for).to_string();
+    let mut limiter = state
+        .rate_limiter
+        .lock()
+        .map_err(|_| CoordError::Transport("rate limiter lock poisoned".to_owned()))?;
+    limiter.check(&client_key, capacity, refill_per_sec, now_ms)
 }
 
 fn check_auth(
@@ -343,6 +384,22 @@ async fn handle_request(
     if method == Method::GET && path == "/v1/info" {
         let info = build_server_info(&state.config);
         return Ok(json_response(StatusCode::OK, &info));
+    }
+
+    // Non-`/v1/*` routes: fail-closed `404` when `--serve-ui` is disabled, or serve strictly
+    // allowlisted pre-loaded static PWA assets when enabled. Static UI `GET`/`HEAD` routes
+    // bypass Private-mode `X-Epsilon-*` request-header auth (browsers cannot attach custom
+    // headers to page/script/WASM loads) while still enforcing `max_connections` + `RateLimiter`.
+    if !path.starts_with("/v1/") {
+        if let Err(err) = check_static_ui_rate_limit(&state, peer_addr, &headers, now_ms) {
+            return Ok(error_response(&err));
+        }
+        if let Some(ref ui_bundle) = state.ui_bundle
+            && let Some(resp) = ui_bundle.serve_request(&method, &path, &headers)
+        {
+            return Ok(resp);
+        }
+        return Ok(error_response(&CoordError::NotFound));
     }
 
     // WebSocket upgrade route: `GET /v1/mailbox/{mailbox_id}/ws?after_seq=<N>`

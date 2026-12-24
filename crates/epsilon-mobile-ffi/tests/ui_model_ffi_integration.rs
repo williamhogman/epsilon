@@ -814,6 +814,7 @@ fn golden_ui_model_section_json_fixtures_match_deterministically() {
         &UiWireInput::ConnectionChanged {
             peer_id: None,
             status: ConnectionStatus::Connected,
+            transport_path: None,
         },
     );
     let _ = dispatch_intent(

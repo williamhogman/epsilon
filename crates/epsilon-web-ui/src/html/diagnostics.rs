@@ -33,6 +33,7 @@ pub(crate) fn render_diagnostics_drawer(state: &WebUiState, out: &mut String) {
     render_header(state, conn_cls, &conn_label, out);
 
     out.push_str(r#"<div class="eps-diag-body" data-scroll-key="diagnostics" tabindex="0">"#);
+    render_trust_mode_card(state, out);
     if !state.recent_rpc_errors.is_empty() {
         render_errors_card(state, out);
     }
@@ -90,6 +91,16 @@ fn render_header(state: &WebUiState, conn_cls: &str, conn_label: &str, out: &mut
         icons::CLOSE
     );
     out.push_str("</div></header>");
+}
+
+fn render_trust_mode_card(state: &WebUiState, out: &mut String) {
+    out.push_str(r#"<section class="eps-diag-card eps-diag-trust-card">"#);
+    out.push_str(r#"<div class="eps-diag-card-head">"#);
+    out.push_str(r#"<h3 class="eps-diag-card-title">Trust &amp; Transport Posture</h3>"#);
+    crate::html::render_trust_mode_badge(state, out);
+    out.push_str("</div>");
+    crate::html::render_trust_mode_disclosure(state, out);
+    out.push_str("</section>");
 }
 
 fn render_mesh_card(state: &WebUiState, out: &mut String) {

@@ -599,6 +599,7 @@ impl MeshInner {
             att.apply_wire(UiWireInput::ConnectionChanged {
                 peer_id: Some(PeerId::from(peer_id.as_str())),
                 status,
+                transport_path: None,
             });
         }
         self.try_send_callback_event(event)
@@ -1293,6 +1294,7 @@ impl MobileMeshClient {
                 att.apply_wire(UiWireInput::ConnectionChanged {
                     peer_id: Some(pid),
                     status,
+                    transport_path: None,
                 });
             }
         }

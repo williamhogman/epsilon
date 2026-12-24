@@ -153,7 +153,9 @@ pub(super) async fn run_web_command(transport: &DaemonTransport, args: WebArgs) 
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("remote"));
     let mut config = WebServerConfig::loopback(args.port, &daemon_socket_path)
-        .with_stream_connector(Arc::new(CliStreamConnector::new(transport.clone())));
+        .with_stream_connector(Arc::new(CliStreamConnector::new(transport.clone())))
+        .with_allow_relays(args.allow_relays)
+        .with_allow_any_wss(args.allow_any_wss);
     if let Some(node_sel) = transport.mesh_node_selector() {
         config = config.with_initial_target_node(node_sel);
     }

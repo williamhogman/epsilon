@@ -11,6 +11,7 @@ use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoordError, CoordResult};
+use crate::ui_static::{RELAY_CLIENT_WS_PATH, UiServeConfig};
 
 /// Wire protocol version advertised by `/v1/info`.
 pub const COORD_PROTOCOL_VERSION: &str = "epsilon-coord/v1";
@@ -368,6 +369,8 @@ pub struct CoordServerConfig {
     pub trust_forwarded_for: bool,
     /// Maximum concurrent TCP/WebSocket connections allowed (`>= 1`, fail-closed).
     pub max_connections: usize,
+    /// Optional static PWA WebUI hosting configuration (`--serve-ui <DIR>`).
+    pub ui_serve: UiServeConfig,
 }
 
 impl Default for CoordServerConfig {
@@ -384,6 +387,7 @@ impl Default for CoordServerConfig {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             trust_forwarded_for: false,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            ui_serve: UiServeConfig::default(),
         }
     }
 }
@@ -403,6 +407,7 @@ impl CoordServerConfig {
         }
         self.pairing_limits.validate()?;
         self.relay_limits.validate()?;
+        self.ui_serve.validate()?;
         Ok(())
     }
 }
@@ -493,6 +498,10 @@ pub fn extract_client_ip(
     peer_addr.ip()
 }
 
+fn default_relay_ws_path() -> String {
+    RELAY_CLIENT_WS_PATH.to_owned()
+}
+
 /// Public server info returned by `GET /v1/info`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -507,4 +516,8 @@ pub struct CoordServerInfo {
     pub max_envelope_bytes: usize,
     pub max_mailbox_ttl_ms: u64,
     pub max_pair_attempts: u8,
+    #[serde(default)]
+    pub ui_hosted: bool,
+    #[serde(default = "default_relay_ws_path")]
+    pub relay_ws_path: String,
 }

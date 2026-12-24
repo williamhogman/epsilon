@@ -31,6 +31,33 @@ use crate::transport::{ActiveModal, ConnectionStatus, SwarmTab, ThemeMode, WebVi
 
 pub use crate::markdown::escape_html;
 
+/// Render the persistent, honest Trust-Mode Badge (`style-src 'self'` clean: zero inline `style=`).
+pub(crate) fn render_trust_mode_badge(state: &WebUiState, out: &mut String) {
+    let mode = state.effective_trust_mode();
+    let modifier = mode.css_modifier();
+    let slug = mode.slug();
+    let label = escape_html(&mode.badge_label());
+    let title = escape_html_attr(&mode.disclosure_text());
+    let _ = write!(
+        out,
+        r#"<span class="eps-trust-badge {modifier}" data-trust-mode="{slug}" title="{title}"><span class="eps-trust-dot" aria-hidden="true"></span><span class="eps-trust-label">{label}</span></span>"#
+    );
+}
+
+/// Render an explicit origin code-trust disclosure callout when running in `HostedOriginTrusted`
+/// mode (used in pairing modals and diagnostics so origin trust is never hidden).
+pub(crate) fn render_trust_mode_disclosure(state: &WebUiState, out: &mut String) {
+    let mode = state.effective_trust_mode();
+    let modifier = mode.css_modifier();
+    let slug = mode.slug();
+    let label = escape_html(&mode.badge_label());
+    let disclosure = escape_html(&mode.disclosure_text());
+    let _ = write!(
+        out,
+        r#"<div class="eps-trust-disclosure {modifier}" data-trust-mode="{slug}" role="note"><div class="eps-trust-disclosure-head"><span class="eps-trust-dot" aria-hidden="true"></span><strong>{label}</strong></div><p class="eps-trust-disclosure-body">{disclosure}</p></div>"#
+    );
+}
+
 /// Project canonical L5 [`SidebarTreeView`] from a standalone [`WebUiState`] snapshot.
 pub(crate) fn sidebar_tree_from_state(state: &WebUiState) -> SidebarTreeView {
     let mut model = UiModel::new(SurfaceCapabilities::web(), state.now_ms);

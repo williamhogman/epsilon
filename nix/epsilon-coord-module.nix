@@ -1,4 +1,4 @@
-{ packageForSystem ? null }:
+{ packageForSystem ? null, pwaPackageForSystem ? null }:
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.epsilon-coord;
@@ -71,6 +71,33 @@ let
     && !(builtins.hasContext url)
     && builtins.match "^https?://([^[:space:][:cntrl:]/:]+|\\[[0-9A-Fa-f:.]+])(:[0-9]+)?(/[^[:space:][:cntrl:]]*)?$" url != null;
 
+  # Strict https:// or wss:// origin for --ui-allow-relay (zero whitespace, semicolons, control chars, or paths).
+  isValidRelayOrigin = origin:
+    builtins.isString origin
+    && !(builtins.hasContext origin)
+    && builtins.match "^(https|wss)://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+])(:[0-9]{1,5})?$" origin != null;
+
+  # Canonical single-line absolute directory path for --serve-ui (read-only; may live in /nix/store or /srv).
+  isSafeUiDirPath = p:
+    let
+      rawSegments = lib.splitString "/" (lib.removePrefix "/" p);
+      hasCanonicalSegments =
+        rawSegments != [ ]
+        && builtins.all (seg: seg != "" && seg != "." && seg != "..") rawSegments;
+    in
+    builtins.isString p
+    && !(lib.hasInfix "\n" p)
+    && !(lib.hasInfix "\r" p)
+    && builtins.match ".*[[:space:][:cntrl:]\"'\\\\;%].*" p == null
+    && lib.hasPrefix "/" p
+    && !(lib.hasSuffix "/" p)
+    && !(lib.hasInfix "//" p)
+    && !(lib.hasInfix "/./" p)
+    && !(lib.hasSuffix "/." p)
+    && !(lib.hasInfix "/../" p)
+    && !(lib.hasSuffix "/.." p)
+    && hasCanonicalSegments;
+
   isSafeToken = s:
     builtins.isString s
     && !(builtins.hasContext s)
@@ -104,6 +131,12 @@ let
   escapeSystemdExecArgs = args:
     lib.concatMapStringsSep " " escapeSystemdExecArg args;
 
+  serveUiDirArg =
+    if cfg.serveUi.package != null then
+      "${cfg.serveUi.package}"
+    else
+      cfg.serveUi.uiDir;
+
   execArgs =
     [
       "${cfg.package}/bin/epsilon-coord"
@@ -127,7 +160,17 @@ let
     ++ lib.optionals cfg.trustForwardedFor [ "--trust-forwarded-for" ]
     ++ lib.optionals (cfg.relayUrl != null) [ "--relay-url" cfg.relayUrl ]
     ++ lib.concatMap (node: [ "--allow-node" node ]) cfg.allowNodes
-    ++ lib.concatMap (ca: [ "--allow-ca" ca ]) cfg.allowCas;
+    ++ lib.concatMap (ca: [ "--allow-ca" ca ]) cfg.allowCas
+    ++ lib.optionals cfg.serveUi.enable (
+      [
+        "--serve-ui"
+        serveUiDirArg
+        "--ui-loopback-port"
+        (toString cfg.serveUi.loopbackPort)
+      ]
+      ++ lib.concatMap (origin: [ "--ui-allow-relay" origin ]) cfg.serveUi.allowRelays
+      ++ lib.optionals cfg.serveUi.allowAnyWss [ "--ui-allow-any-wss" ]
+    );
 
   execStart =
     escapeSystemdExecArgs execArgs
@@ -231,6 +274,45 @@ in
       default = 256;
       description = "Maximum concurrent TCP/WebSocket connections enforced on the accept loop.";
     };
+
+    serveUi = {
+      enable = lib.mkEnableOption "static PWA WebUI hosting on epsilon-coord (`--serve-ui`)";
+
+      package = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default =
+          if pwaPackageForSystem != null then
+            pwaPackageForSystem pkgs.stdenv.hostPlatform.system
+          else
+            null;
+        defaultText = lib.literalExpression "null";
+        description = "Optional Nix package directory containing pre-built static PWA WebUI assets (`index.html`, `app.js`, `style.css`, `epsilon_web_ui.wasm`, etc.). Mutually exclusive with `serveUi.uiDir`.";
+      };
+
+      uiDir = lib.mkOption {
+        type = lib.types.nullOr lib.types.nonEmptyStr;
+        default = null;
+        description = "Optional explicit canonical directory path containing static PWA WebUI assets. Mutually exclusive with `serveUi.package`.";
+      };
+
+      loopbackPort = lib.mkOption {
+        type = lib.types.ints.between 0 65535;
+        default = 29471;
+        description = "Base loopback WebSocket port allowed in hosted UI CSP `connect-src` (`P`, `P+1`, `P+2`; `0` omits loopback WebSocket origins).";
+      };
+
+      allowRelays = lib.mkOption {
+        type = lib.types.listOf lib.types.nonEmptyStr;
+        default = [ ];
+        description = "Additional explicitly allowed `https://` or `wss://` relay origins emitted in hosted UI CSP `connect-src`.";
+      };
+
+      allowAnyWss = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Opt-in flag emitting `wss:` in hosted UI CSP `connect-src` for universal launchers or Blind-Relay-Only hosts.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -266,6 +348,20 @@ in
           || cfg.allowNodes != [ ]
           || cfg.allowCas != [ ];
         message = "services.epsilon-coord requires at least one authentication mechanism (accessTokenFile, allowNodes, or allowCas) when mode = \"private\".";
+      }
+      {
+        assertion =
+          !cfg.serveUi.enable
+          || ((cfg.serveUi.package != null) != (cfg.serveUi.uiDir != null));
+        message = "services.epsilon-coord.serveUi requires setting exactly one of serveUi.package or serveUi.uiDir when serveUi.enable = true (neither both nor neither).";
+      }
+      {
+        assertion = cfg.serveUi.uiDir == null || isSafeUiDirPath cfg.serveUi.uiDir;
+        message = "services.epsilon-coord.serveUi.uiDir must be a canonical single-line absolute directory path without traversal segments, whitespace, quotes, semicolons, '%', or control characters.";
+      }
+      {
+        assertion = builtins.all isValidRelayOrigin cfg.serveUi.allowRelays;
+        message = "services.epsilon-coord.serveUi.allowRelays entries must be strict https:// or wss:// origins without paths, whitespace, semicolons, or control characters.";
       }
     ];
 

@@ -15,6 +15,7 @@ pub mod multiplayer;
 pub mod pairing;
 pub mod relay;
 pub mod server;
+pub mod ui_static;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -65,6 +66,11 @@ pub use relay::{
     RelayOp, hash_slot_claim_token,
 };
 pub use server::CoordServerHandle;
+pub use ui_static::{
+    DEFAULT_UI_LOOPBACK_PORT, FAVICON_SVG_CSP, MAX_STATIC_ASSET_BYTES, PERMISSIONS_POLICY_UI,
+    PreloadedAsset, RELAY_CLIENT_WS_PATH, UiServeConfig, UiStaticBundle, WASM_MAGIC,
+    validate_relay_origin,
+};
 
 /// Production wall-clock implementation of [`epsilon_crypto::Clock`].
 #[derive(Debug, Default, Clone, Copy)]

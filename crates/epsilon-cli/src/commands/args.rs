@@ -827,6 +827,13 @@ pub struct WebArgs {
     /// Emit launch metadata as a single JSON object on stdout.
     #[arg(long)]
     pub json: bool,
+    /// Additional explicitly allowed `https://` or `wss://` relay origin emitted in CSP
+    /// `connect-src` (enables local `epsilon web` in Blind-Relay-Only mode). Repeatable.
+    #[arg(long = "allow-relay", value_name = "ORIGIN")]
+    pub allow_relays: Vec<String>,
+    /// Allow arbitrary `wss:` destinations in CSP `connect-src` for Blind-Relay-Only hosts.
+    #[arg(long = "allow-any-wss", default_value_t = false)]
+    pub allow_any_wss: bool,
 }
 
 #[derive(Debug, Args, Default)]

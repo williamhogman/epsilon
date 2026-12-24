@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
-    REFERRER_POLICY, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, SET_COOKIE,
-    UPGRADE, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HeaderName,
+    IF_NONE_MATCH, REFERRER_POLICY, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
+    SET_COOKIE, UPGRADE, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
@@ -35,10 +35,18 @@ use crate::auth::{
 use crate::bridge::{bridge_ws_to_daemon, bridge_ws_to_daemon_io};
 use crate::config::{
     BoxedDaemonStream, WASM_MAGIC, WasmAssetSource, WebServerConfig, WebServerError,
+    validate_relay_origin,
 };
+
+const SERVICE_WORKER_ALLOWED_HEADER: HeaderName = HeaderName::from_static("service-worker-allowed");
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
+const MANIFEST_WEBMANIFEST: &str = include_str!("../assets/manifest.webmanifest");
+const SW_JS: &str = include_str!("../assets/sw.js");
+const ICON_192_PNG: &[u8] = include_bytes!("../assets/icons/icon-192.png");
+const ICON_512_PNG: &[u8] = include_bytes!("../assets/icons/icon-512.png");
+const APPLE_TOUCH_ICON_PNG: &[u8] = include_bytes!("../assets/icons/apple-touch-icon.png");
 const STYLE_CSS: &str = concat!(
     include_str!("../assets/styles/tokens.css"),
     "\n",
@@ -101,6 +109,12 @@ struct SharedState {
     style_css_etag: String,
     favicon_ico_etag: String,
     favicon_svg_etag: String,
+    manifest_etag: String,
+    sw_js_etag: String,
+    icon_192_etag: String,
+    icon_512_etag: String,
+    apple_touch_icon_etag: String,
+    csp_header: HeaderValue,
 }
 
 fn fnv1a_etag(bytes: &[u8]) -> String {
@@ -241,6 +255,13 @@ impl WebServer {
             }
             _ => None,
         };
+        let csp_str = build_web_csp(
+            bound_addr.port(),
+            Some(preview_addr.port()),
+            &config.allow_relays,
+            config.allow_any_wss,
+        );
+        let csp_header = HeaderValue::from_str(&csp_str).expect("valid web CSP header");
         let state = Arc::new(SharedState {
             config,
             bound_addr,
@@ -253,6 +274,12 @@ impl WebServer {
             style_css_etag: fnv1a_etag(STYLE_CSS.as_bytes()),
             favicon_ico_etag: fnv1a_etag(FAVICON_ICO),
             favicon_svg_etag: fnv1a_etag(FAVICON_SVG.as_bytes()),
+            manifest_etag: fnv1a_etag(MANIFEST_WEBMANIFEST.as_bytes()),
+            sw_js_etag: fnv1a_etag(SW_JS.as_bytes()),
+            icon_192_etag: fnv1a_etag(ICON_192_PNG),
+            icon_512_etag: fnv1a_etag(ICON_512_PNG),
+            apple_touch_icon_etag: fnv1a_etag(APPLE_TOUCH_ICON_PNG),
+            csp_header,
         });
 
         let task_state = Arc::clone(&state);
@@ -353,46 +380,37 @@ impl WebServer {
 
 async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full<Bytes>> {
     let port = state.bound_addr.port();
-    let preview_port = Some(state.preview_addr.port());
+    let csp = &state.csp_header;
 
     // Strict HTTP Host allowlist on ALL routes before dispatch (GAP-4 DNS rebinding defense).
     if let Err(err) = validate_host_header(req.headers(), port) {
         warn!(error = %err, "rejected HTTP request due to Host allowlist");
         return match err {
-            HostError::MissingHost | HostError::MalformedHost => text_response(
-                StatusCode::BAD_REQUEST,
-                "invalid host header",
-                port,
-                preview_port,
-            ),
+            HostError::MissingHost | HostError::MalformedHost => {
+                text_response(StatusCode::BAD_REQUEST, "invalid host header", csp)
+            }
             HostError::HostNotAllowed(_) => {
-                text_response(StatusCode::FORBIDDEN, "forbidden host", port, preview_port)
+                text_response(StatusCode::FORBIDDEN, "forbidden host", csp)
             }
         };
     }
 
     if req.method() != Method::GET {
-        return text_response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method not allowed",
-            port,
-            preview_port,
-        );
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed", csp);
     }
 
     match req.uri().path() {
         "/" => {
             if let Err(err) = verify_request_token(req.headers(), req.uri(), &state.config.token) {
                 debug!(error = %err, "rejected unauthenticated GET /");
-                return unauthorized_response(port, preview_port);
+                return unauthorized_response(csp);
             }
             let is_https = request_is_https(&req);
             let mut resp = static_response(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
                 Bytes::from_static(INDEX_HTML.as_bytes()),
-                port,
-                preview_port,
+                csp,
             );
             let cookie = session_set_cookie_value(&state.config.token, is_https);
             if let Ok(val) = HeaderValue::from_str(&cookie) {
@@ -406,8 +424,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
             Bytes::from_static(FAVICON_ICO),
             &state.favicon_ico_etag,
             "public, max-age=86400",
-            port,
-            preview_port,
+            csp,
         ),
         "/favicon.svg" => {
             // GAP-6: override main WebUI CSP so SVG icon executes strictly inside an opaque sandbox.
@@ -417,8 +434,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
                 Bytes::from_static(FAVICON_SVG.as_bytes()),
                 &state.favicon_svg_etag,
                 "public, max-age=86400",
-                port,
-                preview_port,
+                csp,
             );
             resp.headers_mut().insert(
                 CONTENT_SECURITY_POLICY,
@@ -426,14 +442,58 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
             );
             resp
         }
+        "/manifest.webmanifest" => cacheable_static_response(
+            req.headers(),
+            "application/manifest+json; charset=utf-8",
+            Bytes::from_static(MANIFEST_WEBMANIFEST.as_bytes()),
+            &state.manifest_etag,
+            "no-cache",
+            csp,
+        ),
+        "/sw.js" => {
+            let mut resp = cacheable_static_response(
+                req.headers(),
+                "application/javascript; charset=utf-8",
+                Bytes::from_static(SW_JS.as_bytes()),
+                &state.sw_js_etag,
+                "no-cache",
+                csp,
+            );
+            resp.headers_mut()
+                .insert(SERVICE_WORKER_ALLOWED_HEADER, HeaderValue::from_static("/"));
+            resp
+        }
+        "/icons/icon-192.png" => cacheable_static_response(
+            req.headers(),
+            "image/png",
+            Bytes::from_static(ICON_192_PNG),
+            &state.icon_192_etag,
+            "public, max-age=86400",
+            csp,
+        ),
+        "/icons/icon-512.png" => cacheable_static_response(
+            req.headers(),
+            "image/png",
+            Bytes::from_static(ICON_512_PNG),
+            &state.icon_512_etag,
+            "public, max-age=86400",
+            csp,
+        ),
+        "/icons/apple-touch-icon.png" => cacheable_static_response(
+            req.headers(),
+            "image/png",
+            Bytes::from_static(APPLE_TOUCH_ICON_PNG),
+            &state.apple_touch_icon_etag,
+            "public, max-age=86400",
+            csp,
+        ),
         "/app.js" => cacheable_static_response(
             req.headers(),
             "application/javascript; charset=utf-8",
             Bytes::from_static(APP_JS.as_bytes()),
             &state.app_js_etag,
             "no-cache",
-            port,
-            preview_port,
+            csp,
         ),
         "/style.css" => cacheable_static_response(
             req.headers(),
@@ -441,12 +501,9 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
             Bytes::from_static(STYLE_CSS.as_bytes()),
             &state.style_css_etag,
             "no-cache",
-            port,
-            preview_port,
+            csp,
         ),
-        "/epsilon_web_ui.wasm" => {
-            handle_wasm_asset(req.headers(), &state, port, preview_port).await
-        }
+        "/epsilon_web_ui.wasm" => handle_wasm_asset(req.headers(), &state, csp).await,
         "/ws" => handle_ws_upgrade(req, state).await,
         "/api/files" => handle_files_api_route(&req, &state.config).await,
         "/api/preview-ticket" => handle_preview_ticket_route(
@@ -454,12 +511,12 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
             &state.config,
             &state.preview_tickets,
             state.preview_addr.port(),
-            |headers| apply_security_headers(headers, port, preview_port),
+            |headers| apply_security_headers(headers, csp),
         ),
         path if path.starts_with("/api/artifacts/") => {
             handle_artifacts_api_route(&req, &state.config, port).await
         }
-        _ => text_response(StatusCode::NOT_FOUND, "not found", port, preview_port),
+        _ => text_response(StatusCode::NOT_FOUND, "not found", csp),
     }
 }
 
@@ -496,8 +553,7 @@ fn cacheable_static_response(
     body: Bytes,
     etag: &str,
     cache_control: &'static str,
-    port: u16,
-    preview_port: Option<u16>,
+    csp: &HeaderValue,
 ) -> Response<Full<Bytes>> {
     let not_modified = if_none_match_matches(req_headers, etag);
     let mut resp = if not_modified {
@@ -512,7 +568,7 @@ fn cacheable_static_response(
         r
     };
     let headers = resp.headers_mut();
-    apply_security_headers(headers, port, preview_port);
+    apply_security_headers(headers, csp);
     headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
     if let Ok(val) = HeaderValue::from_str(etag) {
         headers.insert(ETAG, val);
@@ -523,8 +579,7 @@ fn cacheable_static_response(
 async fn handle_wasm_asset(
     req_headers: &http::HeaderMap,
     state: &SharedState,
-    port: u16,
-    preview_port: Option<u16>,
+    csp: &HeaderValue,
 ) -> Response<Full<Bytes>> {
     let cached: Option<CachedWasm> = match &state.config.wasm_source {
         WasmAssetSource::Embedded(_) => state
@@ -584,14 +639,12 @@ async fn handle_wasm_asset(
             entry.bytes,
             &entry.etag,
             "no-cache",
-            port,
-            preview_port,
+            csp,
         ),
         None => text_response(
             StatusCode::SERVICE_UNAVAILABLE,
             WASM_MISSING_DIAGNOSTIC,
-            port,
-            preview_port,
+            csp,
         ),
     }
 }
@@ -601,13 +654,13 @@ async fn handle_ws_upgrade(
     state: Arc<SharedState>,
 ) -> Response<Full<Bytes>> {
     let port = state.bound_addr.port();
-    let preview_port = Some(state.preview_addr.port());
+    let csp = &state.csp_header;
 
     // 1. Fail-closed capability token check (Bearer, ?token=, or HttpOnly session cookie)
     //    BEFORE upgrade or daemon connect!
     if let Err(err) = verify_request_token(req.headers(), req.uri(), &state.config.token) {
         debug!(error = %err, "rejected unauthenticated WS upgrade");
-        return unauthorized_response(port, preview_port);
+        return unauthorized_response(csp);
     }
 
     // 2. Strict CSWSH Origin validation BEFORE upgrade or daemon connect!
@@ -615,12 +668,7 @@ async fn handle_ws_upgrade(
     //    attach cookies automatically on WebSocket upgrades.
     if let Err(err) = validate_ws_origin(req.headers(), port) {
         warn!(error = %err, "rejected WebSocket upgrade due to Origin policy");
-        return text_response(
-            StatusCode::FORBIDDEN,
-            "forbidden origin",
-            port,
-            preview_port,
-        );
+        return text_response(StatusCode::FORBIDDEN, "forbidden origin", csp);
     }
 
     // 3. Validate RFC 6455 WebSocket upgrade headers.
@@ -649,20 +697,14 @@ async fn handle_ws_upgrade(
         .filter(|k| !k.is_empty())
         .map(str::to_owned)
     else {
-        return text_response(
-            StatusCode::BAD_REQUEST,
-            "missing Sec-WebSocket-Key",
-            port,
-            preview_port,
-        );
+        return text_response(StatusCode::BAD_REQUEST, "missing Sec-WebSocket-Key", csp);
     };
 
     if !upgrade_ok || !connection_ok || !version_ok {
         return text_response(
             StatusCode::BAD_REQUEST,
             "invalid WebSocket upgrade headers",
-            port,
-            preview_port,
+            csp,
         );
     }
 
@@ -684,8 +726,7 @@ async fn handle_ws_upgrade(
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     "epsilon daemon stream unavailable",
-                    port,
-                    preview_port,
+                    csp,
                 );
             }
         }
@@ -701,8 +742,7 @@ async fn handle_ws_upgrade(
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     "epsilon daemon socket unavailable",
-                    port,
-                    preview_port,
+                    csp,
                 );
             }
         }
@@ -756,7 +796,7 @@ async fn handle_ws_upgrade(
     if let Ok(val) = HeaderValue::from_str(&accept_key) {
         headers.insert(SEC_WEBSOCKET_ACCEPT, val);
     }
-    apply_security_headers(headers, port, preview_port);
+    apply_security_headers(headers, csp);
     resp
 }
 
@@ -768,8 +808,8 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-fn unauthorized_response(port: u16, preview_port: Option<u16>) -> Response<Full<Bytes>> {
-    let mut resp = text_response(StatusCode::UNAUTHORIZED, "unauthorized", port, preview_port);
+fn unauthorized_response(csp: &HeaderValue) -> Response<Full<Bytes>> {
+    let mut resp = text_response(StatusCode::UNAUTHORIZED, "unauthorized", csp);
     resp.headers_mut()
         .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     resp
@@ -778,15 +818,13 @@ fn unauthorized_response(port: u16, preview_port: Option<u16>) -> Response<Full<
 fn text_response(
     status: StatusCode,
     body: &'static str,
-    port: u16,
-    preview_port: Option<u16>,
+    csp: &HeaderValue,
 ) -> Response<Full<Bytes>> {
     static_response(
         status,
         "text/plain; charset=utf-8",
         Bytes::from_static(body.as_bytes()),
-        port,
-        preview_port,
+        csp,
     )
 }
 
@@ -794,18 +832,54 @@ fn static_response(
     status: StatusCode,
     content_type: &'static str,
     body: Bytes,
-    port: u16,
-    preview_port: Option<u16>,
+    csp: &HeaderValue,
 ) -> Response<Full<Bytes>> {
     let mut resp = Response::new(Full::new(body));
     *resp.status_mut() = status;
     let headers = resp.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    apply_security_headers(headers, port, preview_port);
+    apply_security_headers(headers, csp);
     resp
 }
 
-fn apply_security_headers(headers: &mut http::HeaderMap, port: u16, preview_port: Option<u16>) {
+fn build_web_csp(
+    port: u16,
+    preview_port: Option<u16>,
+    allow_relays: &[String],
+    allow_any_wss: bool,
+) -> String {
+    let frame_src = match preview_port {
+        Some(p) => format!("'self' http://preview.localhost:{p}"),
+        None => "'self'".to_owned(),
+    };
+    let mut connect_sources = vec![
+        "'self'".to_owned(),
+        format!("ws://127.0.0.1:{port}"),
+        format!("ws://localhost:{port}"),
+    ];
+    for raw in allow_relays {
+        if let Ok(canonical) = validate_relay_origin(raw)
+            && !connect_sources.contains(&canonical)
+        {
+            connect_sources.push(canonical);
+        }
+    }
+    if allow_any_wss {
+        connect_sources.push("wss:".to_owned());
+    }
+    let connect_src = connect_sources.join(" ");
+    let csp = format!(
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; worker-src 'self'; manifest-src 'self'; connect-src {connect_src}; frame-src {frame_src}; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    );
+    debug_assert!(
+        !csp.to_ascii_lowercase()
+            .contains("upgrade-insecure-requests"),
+        "epsilon-web CSP MUST NEVER emit upgrade-insecure-requests"
+    );
+    csp
+}
+
+fn apply_security_headers(headers: &mut http::HeaderMap, csp: &HeaderValue) {
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
@@ -816,14 +890,5 @@ fn apply_security_headers(headers: &mut http::HeaderMap, port: u16, preview_port
         HeaderValue::from_static(PERMISSIONS_POLICY_MAIN),
     );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    let frame_src = match preview_port {
-        Some(p) => format!("'self' http://preview.localhost:{p}"),
-        None => "'self'".to_owned(),
-    };
-    let csp = format!(
-        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}; frame-src {frame_src}; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-    );
-    if let Ok(val) = HeaderValue::from_str(&csp) {
-        headers.insert(CONTENT_SECURITY_POLICY, val);
-    }
+    headers.insert(CONTENT_SECURITY_POLICY, csp.clone());
 }

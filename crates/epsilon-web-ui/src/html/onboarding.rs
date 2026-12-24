@@ -955,6 +955,10 @@ pub(crate) fn render_pair_mobile_v3_modal(
     );
     out.push_str(r#"<div class="eps-modal-body" tabindex="0">"#);
 
+    if state.effective_trust_mode().is_hosted_origin_trusted() {
+        crate::html::render_trust_mode_disclosure(state, out);
+    }
+
     render_pairing_v3_section(&onboarding.pairing, onboarding.device_paired, out);
 
     if let Some(pair) = &state.rendezvous_pairing {
@@ -1016,6 +1020,7 @@ mod tests {
             status: ConnectionStatus::Disconnected {
                 reason: "socket closed".to_owned(),
             },
+            transport_path: None,
         });
         let ob = model.onboarding_view();
         assert_eq!(ob.stage, OnboardingStage::Stage0ConnectionHealth);
